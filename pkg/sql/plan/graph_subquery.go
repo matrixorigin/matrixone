@@ -96,8 +96,8 @@ func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 		// their scopes by now, so it gets one of its own: a name without a
 		// qualifier is left for the SQL binder to resolve, as in any other
 		// clause of a subquery, instead of being read as a graph property.
-		r.shadow = append(r.shadow, map[string]bool{})
-		defer func() { r.shadow = r.shadow[:len(r.shadow)-1] }()
+		r.enter(map[string]bool{})
+		defer r.leave()
 		return r.orderBy(v.OrderBy)
 	case *tree.ParenSelect:
 		return r.subquery(v.Select)
@@ -129,8 +129,8 @@ func (r *graphExprRewriter) orderBy(order tree.OrderBy) error {
 
 func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) error {
 	scope := map[string]bool{}
-	r.shadow = append(r.shadow, scope)
-	defer func() { r.shadow = r.shadow[:len(r.shadow)-1] }()
+	r.enter(scope)
+	defer r.leave()
 	if c.From != nil {
 		for _, t := range c.From.Tables {
 			if err := r.collectAliases(t, scope); err != nil {

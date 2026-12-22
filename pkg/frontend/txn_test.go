@@ -47,6 +47,55 @@ import (
 
 var _ client.Workspace = (*testWorkspace)(nil)
 
+func TestStatementExportLoggerTxnModeOverride(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	client.RunTxnTests(func(realTxnClient client.TxnClient, _ rpc.TxnSender) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+		pu := getPu("")
+		previousClient := pu.TxnClient
+		pu.TxnClient = realTxnClient
+		defer func() { pu.TxnClient = previousClient }()
+
+		moruntime.SetupServiceRuntimeTestingContext("")
+		modeConfig := moruntime.MustGetTestingContext("")
+		previousMode := modeConfig.SetTxnModeTestConfig(moruntime.TxnModeTestConfig{
+			AccountID: sysAccountID, Mode: txn.TxnMode_Optimistic, Enabled: true,
+		})
+		defer modeConfig.SetTxnModeTestConfig(previousMode)
+
+		create := func(user string, explicit, nextRC bool) txn.TxnMeta {
+			t.Helper()
+			ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: user})
+			handler := ses.txnHandler
+			if nextRC {
+				require.NoError(t, handler.setNextTxnIsolation(ctx, txn.TxnIsolation_RC, false))
+			}
+			handler.mu.Lock()
+			err := handler.createTxnOpUnsafe(&ExecCtx{
+				reqCtx: ctx, ses: ses, stmt: &tree.BeginTransaction{},
+				txnOpt: FeTxnOption{byBegin: explicit, autoCommit: true},
+			})
+			op := handler.txnOp
+			handler.txnOp = nil
+			handler.mu.Unlock()
+			require.NoError(t, err)
+			require.NotNil(t, op)
+			meta := op.Txn()
+			require.NoError(t, op.Rollback(ctx))
+			return meta
+		}
+
+		logger := create("mo_logger", true, true)
+		require.Equal(t, txn.TxnMode_Pessimistic, logger.Mode)
+		require.Equal(t, txn.TxnIsolation_RC, logger.Isolation)
+		require.Equal(t, txn.TxnMode_Optimistic, create("mo_logger", true, false).Mode)
+		require.Equal(t, txn.TxnMode_Optimistic, create("root", true, true).Mode)
+		require.Equal(t, txn.TxnMode_Optimistic, create("mo_logger", false, true).Mode)
+	})
+}
+
 type testWorkspace struct {
 	start               bool
 	incr                bool

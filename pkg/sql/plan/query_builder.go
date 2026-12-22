@@ -4766,6 +4766,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -19821,7 +19822,11 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 			}
 		} else if tsExpr.Type == tree.ASOFTIMESTAMP {
 			var ts int64
-			if ts, err = doResolveTimeStamp(lit.Sval); err != nil {
+			loc := time.Local
+			if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
+				loc = proc.GetSessionInfo().TimeZone
+			}
+			if ts, err = doResolveTimeStampInLocation(lit.Sval, loc); err != nil {
 				return
 			}
 			if err = builder.validateTimestampHint(ts, lit.Sval, false); err != nil {

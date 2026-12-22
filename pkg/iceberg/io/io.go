@@ -121,6 +121,7 @@ func (r ProviderObjectReader) Read(ctx context.Context, location string, offset,
 		Policy:   fileservice.SkipFullFilePreloads,
 		Entries:  []fileservice.IOEntry{entry},
 	}
+	defer vec.Release()
 	if err := fs.Read(ctx, &vec); err != nil {
 		return nil, api.ToMOErr(ctx, api.WrapError(api.ErrObjectIO, "Iceberg object read failed", map[string]string{
 			"location": r.Provider.RedactPath(location),

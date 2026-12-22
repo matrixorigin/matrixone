@@ -229,7 +229,7 @@ func checkExplicitIndexTargetCatalog(execCtx *ExecCtx, target explicitIndexTarge
 		snapshot, err = tcc.ResolveSnapshotWithSnapshotName(target.snapshotName)
 	case target.pitrTimestamp != "":
 		var ts int64
-		ts, err = doResolveTimeStamp(target.pitrTimestamp)
+		ts, err = doResolveTimeStampInLocation(target.pitrTimestamp, ses.GetTimeZone())
 		if err == nil {
 			snapshot = &pbplan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
 		}

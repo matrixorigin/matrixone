@@ -2049,35 +2049,39 @@ func TestAllocateBatchIDRetriesPrepareClientError(t *testing.T) {
 }
 
 func TestAllocateBatchIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) {
-	originalNew := newHAKeeperClientFunc
-	originalRetryInterval := hakeeperClientRetryInterval
-	defer func() {
-		newHAKeeperClientFunc = originalNew
-		hakeeperClientRetryInterval = originalRetryInterval
-	}()
+	// The retry interval and the deadline run on synctest's fake clock, so a
+	// slow runner cannot use up the deadline before the second attempt.
+	synctest.Test(t, func(t *testing.T) {
+		originalNew := newHAKeeperClientFunc
+		originalRetryInterval := hakeeperClientRetryInterval
+		defer func() {
+			newHAKeeperClientFunc = originalNew
+			hakeeperClientRetryInterval = originalRetryInterval
+		}()
 
-	attempts := 0
-	newHAKeeperClientFunc = func(
-		context.Context,
-		string,
-		HAKeeperClientConfig,
-	) (*hakeeperClient, error) {
-		attempts++
-		return nil, net.ErrClosed
-	}
-	hakeeperClientRetryInterval = 20 * time.Millisecond
+		attempts := 0
+		newHAKeeperClientFunc = func(
+			context.Context,
+			string,
+			HAKeeperClientConfig,
+		) (*hakeeperClient, error) {
+			attempts++
+			return nil, net.ErrClosed
+		}
+		hakeeperClientRetryInterval = 20 * time.Millisecond
 
-	c := &managedHAKeeperClient{
-		cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
-	}
-	c.allocMu.allocIDByKey = make(map[string]*allocID)
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
-	defer cancel()
+		c := &managedHAKeeperClient{
+			cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
+		}
+		c.allocMu.allocIDByKey = make(map[string]*allocID)
+		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
+		defer cancel()
 
-	_, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.GreaterOrEqual(t, attempts, 2)
-	require.Less(t, attempts, 10)
+		_, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.GreaterOrEqual(t, attempts, 2)
+		require.Less(t, attempts, 10)
+	})
 }
 
 func TestAllocateBatchIDRetriesEOFSendError(t *testing.T) {

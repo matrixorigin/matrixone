@@ -508,6 +508,7 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 		for _, cond := range conds {
 			ok, leftCol, rightCol := checkStrictJoinPred(cond)
 			if !ok {
+				builder.setOneRowExprDimension(cond, tag2Vert, vertices)
 				continue
 			}
 			var leftId, rightId int32
@@ -576,6 +577,75 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 		}
 	}
 	return vertices
+}
+
+// setOneRowExprDimension makes an input that produces at most one row a
+// dimension of the input it is compared with, when the equality has an
+// expression on either side. A flattened scalar subquery is such a case:
+// `m.id = coalesce(min(c.parent), 5)` must filter m before m joins anything
+// else, but checkStrictJoinPred accepts only a column on each side.
+func (builder *QueryBuilder) setOneRowExprDimension(cond *plan.Expr, tag2Vert map[int32]int32, vertices []*joinVertex) {
+	f := cond.GetF()
+	if f == nil || f.Func.GetObjName() != "=" || len(f.Args) != 2 || isJSONNumericComparisonArgs(f.Args) {
+		return
+	}
+	left, ok := exprVertex(f.Args[0], tag2Vert)
+	if !ok {
+		return
+	}
+	right, ok := exprVertex(f.Args[1], tag2Vert)
+	if !ok || left == right {
+		return
+	}
+	for _, pair := range [2][2]int32{{left, right}, {right, left}} {
+		dimension, fact := pair[0], pair[1]
+		if !builder.atMostOneRow(vertices[dimension].node.NodeId) {
+			continue
+		}
+		parent := vertices[dimension].parent
+		if parent == -1 || parent != fact && shouldChangeParent(dimension, parent, fact, vertices) {
+			setParent(dimension, fact, vertices)
+		}
+		return
+	}
+}
+
+// exprVertex returns the one join input that an expression reads. It fails
+// when the expression reads no input, more than one, a column of no input, or
+// contains a kind of expression whose inputs it cannot see.
+func exprVertex(expr *plan.Expr, tag2Vert map[int32]int32) (int32, bool) {
+	vertex := int32(-1)
+	var walk func(*plan.Expr) bool
+	walk = func(e *plan.Expr) bool {
+		switch impl := e.Expr.(type) {
+		case *plan.Expr_Col:
+			v, ok := tag2Vert[impl.Col.RelPos]
+			if !ok || vertex != -1 && vertex != v {
+				return false
+			}
+			vertex = v
+		case *plan.Expr_F:
+			for _, arg := range impl.F.Args {
+				if !walk(arg) {
+					return false
+				}
+			}
+		case *plan.Expr_List:
+			for _, item := range impl.List.List {
+				if !walk(item) {
+					return false
+				}
+			}
+		case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T:
+		default:
+			return false
+		}
+		return true
+	}
+	if !walk(expr) || vertex == -1 {
+		return -1, false
+	}
+	return vertex, true
 }
 
 // atMostOneRow reports whether a node provably produces at most one row: an
