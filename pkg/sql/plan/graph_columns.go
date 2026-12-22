@@ -109,7 +109,7 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	// The probe leaves references unresolved: it rejects unsupported
 	// constructs by name and records names that generated tables and columns
 	// must avoid when binding subqueries.
-	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool)}
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool), aliases: make(map[string]bool)}
 	plan.deferPredicate = make([]bool, len(predicates))
 	for i, e := range predicates {
 		if e == nil {

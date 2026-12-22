@@ -124,11 +124,10 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual(snapshot.database, "test_db")
         self.assertEqual(snapshot.table, "test_table")
 
-    def test_snapshot_invalid_level(self):
-        """Test snapshot creation with invalid level"""
-        now = datetime.now()
-        with self.assertRaises(SnapshotError):
-            Snapshot("test_snap", "invalid_level", now)
+    def test_unknown_snapshot_level_survives_show(self):
+        manager = SnapshotManager(Mock())
+        snapshot = manager._parse_snapshot_row(("snap", 0, "FutureLevel", "", "", ""))
+        self.assertEqual(snapshot.level, "FutureLevel")
 
     def test_snapshot_string_representation(self):
         """Test snapshot string representation"""

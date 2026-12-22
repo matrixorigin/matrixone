@@ -99,12 +99,18 @@ type graphPatternPlanner struct {
 	domains   map[string]*graphVariableDomain
 	paths     map[string]bool // declared path variables
 	where     tree.Expr       // the graph predicate, without the moved conditions
+	// conditions is the graph predicate split at its ANDs, to which the
+	// start filters refer by position.
+	conditions []tree.Expr
 	// startFilters holds, by the position of its start vertex, the predicates a
 	// path search starts with.
 	startFilters map[int]graphStartFilter
 	searches     map[graphSearchKey]*graphSearch
 	ctes         []*tree.CTE // of the searches
-	exprs        *graphExprPlan
+	// relations holds, in lower case, the table names the GRAPH_TABLE reads
+	// and the names of the CTEs made so far, which a new CTE must not take.
+	relations map[string]bool
+	exprs     *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during

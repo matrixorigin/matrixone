@@ -682,6 +682,11 @@ func newSelectedDecodeFS(t *testing.T, disk bool) *S3FS {
 	fs, err := NewS3FS(t.Context(), ObjectStorageArguments{Name: "selected-decode", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(context.Background()) })
+	if disk {
+		// The disk cache indexes its directory in the background; a read that
+		// overlaps the load can miss the shared decode on a loaded runner.
+		<-fs.diskCache.load.done
+	}
 	require.NoError(t, fs.Write(t.Context(), IOVector{FilePath: "columns", Policy: SkipAllCache,
 		Entries: []IOEntry{{Size: 9, Data: []byte("abcdefghi")}}}))
 	return fs

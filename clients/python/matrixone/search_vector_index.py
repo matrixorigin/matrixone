@@ -345,7 +345,7 @@ class PineconeCompatibleIndex:
                     continue
                 if not isinstance(key, str) or key.startswith('$'):
                     raise ValueError('Unsupported operator in filter: ' + str(key))
-                field = sql_identifier(key)
+                field = sql_identifier(key, force=True)
                 operators = value if isinstance(value, dict) else {'$eq': value}
                 if not operators:
                     raise ValueError('A field filter requires at least one operator')
@@ -388,19 +388,21 @@ class PineconeCompatibleIndex:
             raise ValueError('Vector dimensions do not match the column')
         return [float(v) for v in value]
 
-    def _materialize_matches(self, results, id_column, columns, info, include_values, include_metadata, namespace):
-        metadata_columns = [c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())]
+    def _materialize_matches(self, results, id_column, labels, info, namespace):
+        id_label = labels[id_column]
+        vector_label = labels.get(self.vector_column)
+        metadata = {k: v for k, v in labels.items() if k not in (id_column, self.vector_column)}
         matches = []
         for row in results:
             try:
-                values = self._numeric_vector(row[self.vector_column], info['dimensions']) if include_values else None
-                if row[id_column] is None:
+                values = self._numeric_vector(row[vector_label], info['dimensions']) if vector_label else None
+                if row[id_label] is None:
                     raise ValueError('Vector response has no primary key')
                 score = float(row['distance'])
                 if not math.isfinite(score):
                     raise ValueError('Vector response score must be finite')
-                metadata = {column: row[column] for column in metadata_columns} if include_metadata else {}
-                matches.append(VectorMatch(id=str(row[id_column]), score=score, metadata=metadata, values=values))
+                fields = {name: row[label] for name, label in metadata.items()}
+                matches.append(VectorMatch(id=str(row[id_label]), score=score, metadata=fields, values=values))
             except (ValueError, TypeError, KeyError, OverflowError) as error:
                 raise QueryError('Invalid vector response: ' + str(error)) from error
         return QueryResponse(matches=matches, namespace=namespace, usage={"read_units": len(matches)})
@@ -422,7 +424,7 @@ class PineconeCompatibleIndex:
             data = dict(vector)
             data[self.vector_column] = self._numeric_vector(data[self.vector_column], info['dimensions'])
             columns = list(data)
-            names = [sql_identifier(column) for column in columns]
+            names = [sql_identifier(column, force=True) for column in columns]
             updates = ', '.join(
                 '%s=VALUES(%s)' % (name, name) for column, name in zip(columns, names) if column != id_column
             )
@@ -437,6 +439,29 @@ class PineconeCompatibleIndex:
             sql += ' ON DUPLICATE KEY UPDATE ' + updates
             statements.append(sql)
         return statements
+
+    def _query_projection(self, id_column, columns, include_metadata, include_values):
+        # Pinecone columns are single names, even when they contain dots.
+        select_columns = [id_column]
+        if include_metadata:
+            select_columns.extend(
+                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
+            )
+        if include_values:
+            select_columns.append(self.vector_column)
+        # VectorManager reserves "distance" for its score. Alias only a
+        # colliding stored field and retain its original name in the response.
+        labels = {name: name for name in select_columns}
+        projection = []
+        for name in select_columns:
+            expression = sql_identifier(name, force=True)
+            if name.lower() == 'distance':
+                taken = {column.lower() for column in columns}
+                alias = next(f'_distance_{i}' for i in range(len(taken) + 1) if f'_distance_{i}' not in taken)
+                labels[name] = alias
+                expression += ' AS ' + sql_identifier(alias, force=True)
+            projection.append(expression)
+        return projection, labels
 
     def query(
         self,
@@ -541,29 +566,19 @@ class PineconeCompatibleIndex:
         schema = self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
         id_column, columns = self._schema_columns(schema.rows)
         index_info = self._get_index_info()
-        select_columns = [id_column]
-        if include_metadata:
-            select_columns.extend(
-                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
-            )
-        if include_values:
-            select_columns.append(self.vector_column)
-
-        # Use VectorManager.similarity_search with new API
+        projection, labels = self._query_projection(id_column, columns, include_metadata, include_values)
         results = self.client.vector_ops.similarity_search(
             self.table_name,
-            vector_column=self.vector_column,
+            vector_column=sql_identifier(self.vector_column, force=True),
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=select_columns,
+            select_columns=projection,
             where_clause=where_clause,
         )
 
         # Convert results to Pinecone format
-        return self._materialize_matches(
-            results, id_column, columns, index_info, include_values, include_metadata, namespace
-        )
+        return self._materialize_matches(results, id_column, labels, index_info, namespace)
 
     async def query_async(
         self,
@@ -599,29 +614,35 @@ class PineconeCompatibleIndex:
         schema = await self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
         id_column, columns = self._schema_columns(schema.rows)
         index_info = await self._get_index_info_async()
-        select_columns = [id_column]
-        if include_metadata:
-            select_columns.extend(
-                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
-            )
-        if include_values:
-            select_columns.append(self.vector_column)
-
-        # Use AsyncVectorManager.similarity_search with new API
+        projection, labels = self._query_projection(id_column, columns, include_metadata, include_values)
         results = await self.client.vector_ops.similarity_search(
             self.table_name,
-            vector_column=self.vector_column,
+            vector_column=sql_identifier(self.vector_column, force=True),
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=select_columns,
+            select_columns=projection,
             where_clause=where_clause,
         )
 
         # Convert results to Pinecone format
-        return self._materialize_matches(
-            results, id_column, columns, index_info, include_values, include_metadata, namespace
-        )
+        return self._materialize_matches(results, id_column, labels, index_info, namespace)
+
+    @staticmethod
+    def _check_delete_support(index_info):
+        # Check if index type supports delete operations
+        if index_info["algorithm"] == "hnsw":
+            raise ValueError(
+                "HNSW index does not support delete operations. "
+                "Only IVF index supports INSERT/UPDATE/DELETE operations."
+            )
+
+    def _delete_statement(self, id_column, ids):
+        from .sql_builder import build_delete_query
+
+        placeholders = ",".join("?" for _ in ids)
+        predicate = f"{sql_identifier(id_column, force=True)} IN ({placeholders})"
+        return build_delete_query(table_name=self.table_name, where_conditions=[predicate], where_params=ids)
 
     def delete(self, ids: List[Any], namespace: str = ""):
         """
@@ -665,24 +686,9 @@ class PineconeCompatibleIndex:
         """
         index_info = self._get_index_info()
 
-        # Check if index type supports delete operations
-        if index_info["algorithm"] == "hnsw":
-            raise ValueError(
-                "HNSW index does not support delete operations. "
-                "Only IVF index supports INSERT/UPDATE/DELETE operations."
-            )
-
+        self._check_delete_support(index_info)
         if ids:
-            # Use unified SQL builder for DELETE
-            from .sql_builder import build_delete_query
-
-            id_column = self._get_id_column()
-            placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{id_column} IN ({placeholders})"
-
-            sql, params = build_delete_query(
-                table_name=self.table_name, where_conditions=[where_condition], where_params=ids
-            )
+            sql, params = self._delete_statement(self._get_id_column(), ids)
             self.client.execute(sql, params)
 
     async def delete_async(self, ids: List[Any], namespace: str = ""):
@@ -700,24 +706,9 @@ class PineconeCompatibleIndex:
         """
         index_info = await self._get_index_info_async()
 
-        # Check if index type supports delete operations
-        if index_info["algorithm"] == "hnsw":
-            raise ValueError(
-                "HNSW index does not support delete operations. "
-                "Only IVF index supports INSERT/UPDATE/DELETE operations."
-            )
-
+        self._check_delete_support(index_info)
         if ids:
-            # Use unified SQL builder for DELETE
-            from .sql_builder import build_delete_query
-
-            id_column = await self._get_id_column_async()
-            placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{id_column} IN ({placeholders})"
-
-            sql, params = build_delete_query(
-                table_name=self.table_name, where_conditions=[where_condition], where_params=ids
-            )
+            sql, params = self._delete_statement(await self._get_id_column_async(), ids)
             await self.client.execute(sql, params)
 
     def describe_index_stats(self) -> Dict[str, Any]:
@@ -891,6 +882,13 @@ class PineconeCompatibleIndex:
 
         return await asyncio.wait_for(run(), timeout=self.client.query_timeout)
 
+    def _validate_batch(self, vectors, id_column):
+        for vector in vectors:
+            if id_column not in vector:
+                raise ValueError(f"Each vector must have '{id_column}' field (primary key)")
+            if self.vector_column not in vector:
+                raise ValueError(f"Each vector must have '{self.vector_column}' field (vector values)")
+
     def batch_insert(self, vectors: List[Dict[str, Any]], namespace: str = ""):
         """
         Batch insert vectors (Pinecone-compatible API).
@@ -910,27 +908,8 @@ class PineconeCompatibleIndex:
         if not vectors:
             return {"inserted_count": 0}
 
-        # Get the actual primary key column name
-        id_column = self._get_id_column()
-
-        # Prepare data for batch insert
-        batch_data = []
-        for vector in vectors:
-            # Check if primary key field exists
-            if id_column not in vector:
-                raise ValueError(f"Each vector must have '{id_column}' field (primary key)")
-
-            # Check if vector field exists
-            if self.vector_column not in vector:
-                raise ValueError(f"Each vector must have '{self.vector_column}' field (vector values)")
-
-            # Prepare row data
-            row_data = dict(vector)
-            batch_data.append(row_data)
-
-        # Use client's batch_insert method
-        self.client.batch_insert(self.table_name, batch_data)
-
+        self._validate_batch(vectors, self._get_id_column())
+        self.client.batch_insert(self.table_name, vectors)
         return {"inserted_count": len(vectors)}
 
     async def batch_insert_async(self, vectors: List[Dict[str, Any]], namespace: str = ""):
@@ -952,25 +931,6 @@ class PineconeCompatibleIndex:
         if not vectors:
             return {"inserted_count": 0}
 
-        # Get the actual primary key column name
-        id_column = await self._get_id_column_async()
-
-        # Prepare data for batch insert
-        batch_data = []
-        for vector in vectors:
-            # Check if primary key field exists
-            if id_column not in vector:
-                raise ValueError(f"Each vector must have '{id_column}' field (primary key)")
-
-            # Check if vector field exists
-            if self.vector_column not in vector:
-                raise ValueError(f"Each vector must have '{self.vector_column}' field (vector values)")
-
-            # Prepare row data
-            row_data = dict(vector)
-            batch_data.append(row_data)
-
-        # Use client's batch_insert_async method
-        await self.client.batch_insert_async(self.table_name, batch_data)
-
+        self._validate_batch(vectors, await self._get_id_column_async())
+        await self.client.batch_insert(self.table_name, vectors)
         return {"inserted_count": len(vectors)}

@@ -1,0 +1,86 @@
+drop database if exists issue_35514_row_compare;
+create database issue_35514_row_compare;
+use issue_35514_row_compare;
+create table t (id int primary key, e enum('1','9'), s set('a','b'));
+insert into t values (1,'9','a,b'), (2,'1','b'), (3,null,null), (4,'9','a');
+set @saved_mode_35514 = @@session.sql_mode;
+set session sql_mode = '';
+insert into t values (5,'x','');
+set session sql_mode = @saved_mode_35514;
+select id, (length(e), id) < (select 1, 2) as len_lt,
+(concat(e, ''), id) < (select '9', 2) as label_lt,
+(length(s), id) >= (select 3, 1) as set_ge
+from t order by id;
+➤ id[4,32,0]  ¦  len_lt[-6,8,0]  ¦  label_lt[-6,8,0]  ¦  set_ge[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  0  ¦  1  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  0  𝄀
+5  ¦  1  ¦  1  ¦  0
+select id from t where (select '9', 2) <= (concat(e, ''), id) order by id;
+➤ id[4,32,0]  𝄀
+4
+select (cast(concat(e, '0') as unsigned), id) < (select 100, 2) as cast_lt,
+(id, length(e)) < (select 1, 2) as last_lt,
+(length(e), id) > (select 0, 0 from t where id = 0) as empty_gt
+from t where id = 1;
+➤ cast_lt[-6,8,0]  ¦  last_lt[-6,8,0]  ¦  empty_gt[-6,8,0]  𝄀
+1  ¦  1  ¦  null
+select (50, 0) < (select cast(concat(t.e, '0') as unsigned), 1) as cast_gt_50 from t where id = 1;
+➤ cast_gt_50[-6,8,0]  𝄀
+1
+select (9, 0) < (select cast(concat(t.e, 'x') as unsigned), 1) as warn_lt from t where id = 1;
+➤ warn_lt[-6,8,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect INTEGER value: '9x'
+select (0, 9) < (select 0, cast(concat(t.e, 'x') as unsigned)) as warn_last from t where id = 1;
+➤ warn_last[-6,8,0]  𝄀
+0
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect INTEGER value: '9x'
+select (9.0, 0) < (select concat(t.e, 'x'), 1) as warn_implicit from t where id = 1;
+➤ warn_implicit[-6,8,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect DOUBLE value: '9x'
+select (concat(e, 'x'), 0) >= (select 9.0, 1) as warn_implicit_rev from t where id = 1;
+➤ warn_implicit_rev[-6,8,0]  𝄀
+0
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect DOUBLE value: '9x'
+select id, (e, id) < (select '9', 2) as enum_text_lt, (e, id) < (select t.e, 2) as enum_enum_lt,
+(length(e), e) < (select 1, 2) as enum_number_lt
+from t order by id;
+➤ id[4,32,0]  ¦  enum_text_lt[-6,8,0]  ¦  enum_enum_lt[-6,8,0]  ¦  enum_number_lt[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  0  𝄀
+5  ¦  1  ¦  0  ¦  1
+select id, (if(concat(e, '') = '1', length(e), 1), 0) < (select length(t.e), 1) as branch_enum,
+(case when concat(s, '') = 'b' then length(s) else 1 end, 0) < (select length(t.s), 1) as branch_set
+from t order by id;
+➤ id[4,32,0]  ¦  branch_enum[-6,8,0]  ¦  branch_set[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  1  ¦  1  𝄀
+5  ¦  0  ¦  0
+select id, (length(e), 2) < (select count(*), 1 from t u where u.e = 1) as filter_number,
+(length(e), 0) < (select count(*), 1 from t u where u.e = '9') as filter_text,
+(length(e), row_number() over (order by e, id)) < (select 1, 4) as window_order
+from t order by id;
+➤ id[4,32,0]  ¦  filter_number[-6,8,0]  ¦  filter_text[-6,8,0]  ¦  window_order[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  𝄀
+2  ¦  0  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  1  ¦  0  𝄀
+5  ¦  1  ¦  1  ¦  1
+select (concat(e, rand()), id) < (select '9', 2) from t;
+volatile row ordering comparison requires single evaluation is not yet implemented
+drop database issue_35514_row_compare;
