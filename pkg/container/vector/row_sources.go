@@ -33,8 +33,8 @@ import (
 // bounds check and the copy of its value.
 //
 // RowSources borrows its vectors: they must stay unchanged, and alive, while
-// it holds them. Reset drops them and keeps the arrays for the next set of
-// sources. It owns no memory a pool must free.
+// it holds them. It owns no memory a pool must free. Gathers only read it, so
+// several goroutines can share one.
 type RowSources struct {
 	typ     types.Type
 	width   int
@@ -53,21 +53,18 @@ func NewRowSources(srcs []*Vector) (*RowSources, bool) {
 	if len(srcs) == 0 {
 		return nil, false
 	}
-	s := &RowSources{}
+	s := &RowSources{
+		srcs:     make([]*Vector, 0, len(srcs)),
+		data:     make([]elemPtr, 0, len(srcs)),
+		lens:     make([]int64, 0, len(srcs)),
+		nullable: make([]bool, 0, len(srcs)),
+	}
 	for _, w := range srcs {
 		if !s.Add(w) {
 			return nil, false
 		}
 	}
 	return s, true
-}
-
-// Reset drops every source and keeps the arrays' capacity.
-func (s *RowSources) Reset() {
-	clear(s.srcs)
-	clear(s.data)
-	s.srcs, s.data, s.lens, s.nullable = s.srcs[:0], s.data[:0], s.lens[:0], s.nullable[:0]
-	s.anyNull = false
 }
 
 // Add appends w as the next source. It returns false, and leaves s

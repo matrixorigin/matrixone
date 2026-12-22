@@ -2573,6 +2573,14 @@ func (v *Vector) ShrinkByRows(sels []int64, mp *mpool.MPool) error {
 		v.length = len(sels)
 		return nil
 	}
+	if v.class == DICT {
+		// An owned DICT vector shrinks its codes; checkMP would flatten it.
+		if err := v.checkPool(mp); err != nil {
+			return err
+		}
+		v.shrinkDictByRows(sels)
+		return nil
+	}
 	if err := v.checkMP(mp); err != nil {
 		return err
 	}
@@ -2612,6 +2620,14 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, m
 		} else {
 			v.length = sels.Count()
 		}
+		return nil
+	}
+	if v.class == DICT {
+		// An owned DICT vector shrinks its codes; checkMP would flatten it.
+		if err := v.checkPool(mp); err != nil {
+			return err
+		}
+		v.shrinkDictByMask(sels, negate, offset)
 		return nil
 	}
 	if err := v.checkMP(mp); err != nil {
