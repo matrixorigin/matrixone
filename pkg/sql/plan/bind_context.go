@@ -726,7 +726,7 @@ func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms
 	}
 	leftBindings := bc.usingArms(left, leftArms)
 	rightBindings := bc.usingArms(right, rightArms)
-	if sameMemberNumberings(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
+	if bc.builder.usingMemberLists.sameNumbering(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
 		return nil
 	}
 	if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {

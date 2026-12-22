@@ -1070,31 +1070,50 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
-// sameMemberNumberings reports whether every column on the left numbers its
-// labels like every column on the right. The columns of one side already agree
-// with each other, which keeps long chains of joins cheap:
-//   - A column declared like one on the other side needs no comparison.
-//   - For ENUM columns of one collation, the longest list speaks for its side,
-//     because equal labels are transitive then. In different collations they are
-//     not: 'red' and 'Red' agree in general_ci, but only one of them is equal to
-//     'Red' in utf8mb4_bin.
-func sameMemberNumberings(left, right []*plan.Type) bool {
-	var undecided []*plan.Type
-	for _, r := range right {
-		if !slices.ContainsFunc(left, func(l *plan.Type) bool { return sameMemberDeclaration(l, r) }) {
-			undecided = append(undecided, r)
+// memberLists keeps the decoded members of ENUM and SET columns while one query
+// is planned, so that a chain of joins decodes each column once.
+type memberLists map[*plan.Type][]string
+
+// members returns nil for a list that cannot be read. It agrees with every other
+// list then, and is reported where its labels are read.
+func (lists *memberLists) members(typ *plan.Type) []string {
+	members, ok := (*lists)[typ]
+	if !ok {
+		if isSetPlanType(typ) {
+			members = types.DecodeSetValues(typ.Enumvalues)
+		} else if decoded, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding()); err == nil {
+			members = decoded
 		}
+		if *lists == nil {
+			*lists = make(memberLists)
+		}
+		(*lists)[typ] = members
 	}
-	if len(undecided) == 0 {
+	return members
+}
+
+// sameNumbering reports whether every column on the left numbers its labels like
+// every column on the right: a position that two ENUM or two SET lists both have
+// holds the same label, so one list may only append members to the other. Other
+// pairs of types have no numbering in common and are not judged here.
+//
+// The columns of one side already agree with each other. A column declared like
+// one on the other side therefore needs no comparison. And if all columns have
+// one collation, the longest list speaks for its side, because equal labels are
+// transitive then. In different collations they are not: 'red' and 'Red' agree
+// in general_ci, but only one of them is equal to 'Red' in utf8mb4_bin.
+func (lists *memberLists) sameNumbering(left, right []*plan.Type) bool {
+	left = distinctDeclarations(left, nil)
+	right = distinctDeclarations(right, left)
+	if len(left) == 0 || len(right) == 0 {
 		return true
 	}
-	right = undecided
-	if len(left)+len(right) > 2 && enumsOfOneCollation(left[0], left, right) {
-		left, right = longestEnum(left), longestEnum(right)
+	if len(left)+len(right) > 2 && haveOneLabelCollation(left[0], left, right) {
+		left, right = lists.longest(left), lists.longest(right)
 	}
 	for _, l := range left {
 		for _, r := range right {
-			if !sameMemberNumbering(l, r) {
+			if !lists.pairHasSameNumbering(l, r) {
 				return false
 			}
 		}
@@ -1102,60 +1121,11 @@ func sameMemberNumberings(left, right []*plan.Type) bool {
 	return true
 }
 
-func sameMemberDeclaration(left, right *plan.Type) bool {
-	return left.Id == right.Id && left.Charset == right.Charset &&
-		left.EnumCollation == right.EnumCollation && left.Enumvalues == right.Enumvalues
-}
-
-func enumsOfOneCollation(first *plan.Type, sides ...[]*plan.Type) bool {
-	for _, side := range sides {
-		for _, typ := range side {
-			if !isEnumPlanType(typ) || mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func longestEnum(columns []*plan.Type) []*plan.Type {
-	longest, most := 0, -1
-	for i, typ := range columns {
-		if count := enumMemberCount(typ); count > most {
-			longest, most = i, count
-		}
-	}
-	return columns[longest : longest+1]
-}
-
-// enumMemberCount counts the members without decoding them.
-func enumMemberCount(typ *plan.Type) int {
-	if typ.GetEnumEncoding() == types.EnumEncodingFramed {
-		count, _, _ := strings.Cut(typ.Enumvalues, "#")
-		n, _ := strconv.Atoi(count)
-		return n
-	}
-	return strings.Count(typ.Enumvalues, ",") + 1
-}
-
-// sameMemberNumbering reports whether two ENUM or two SET columns number their
-// labels alike: every position that both lists have holds the same label, so one
-// list may only append members to the other. Other pairs of types have no
-// numbering in common and are not judged here.
-func sameMemberNumbering(left, right *plan.Type) bool {
-	bothEnum := isEnumPlanType(left) && isEnumPlanType(right)
-	if !bothEnum && !(isSetPlanType(left) && isSetPlanType(right)) {
+func (lists *memberLists) pairHasSameNumbering(left, right *plan.Type) bool {
+	if left.Id != right.Id {
 		return true
 	}
-	if left.Enumvalues == right.Enumvalues && left.GetEnumEncoding() == right.GetEnumEncoding() {
-		return true
-	}
-	leftMembers, leftOK := mysqlSpecialMembers(left)
-	rightMembers, rightOK := mysqlSpecialMembers(right)
-	if !leftOK || !rightOK {
-		// An unreadable list is reported where its labels are read.
-		return true
-	}
+	leftMembers, rightMembers := lists.members(left), lists.members(right)
 	for i := range min(len(leftMembers), len(rightMembers)) {
 		if !sameMySQLSpecialLabel(leftMembers[i], left, rightMembers[i], right) {
 			return false
@@ -1164,12 +1134,41 @@ func sameMemberNumbering(left, right *plan.Type) bool {
 	return true
 }
 
-func mysqlSpecialMembers(typ *plan.Type) ([]string, bool) {
-	if isSetPlanType(typ) {
-		return types.DecodeSetValues(typ.Enumvalues), true
+func (lists *memberLists) longest(columns []*plan.Type) []*plan.Type {
+	longest := 0
+	for i, typ := range columns {
+		if len(lists.members(typ)) > len(lists.members(columns[longest])) {
+			longest = i
+		}
 	}
-	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
-	return members, err == nil
+	return columns[longest : longest+1]
+}
+
+// distinctDeclarations returns one ENUM or SET column per declaration that is
+// not among the known ones.
+func distinctDeclarations(columns, known []*plan.Type) []*plan.Type {
+	var distinct []*plan.Type
+	for _, typ := range columns {
+		same := func(other *plan.Type) bool {
+			return typ == other || typ.Id == other.Id && typ.Charset == other.Charset &&
+				typ.EnumCollation == other.EnumCollation && typ.Enumvalues == other.Enumvalues
+		}
+		if isEnumOrSetPlanType(typ) && !slices.ContainsFunc(known, same) && !slices.ContainsFunc(distinct, same) {
+			distinct = append(distinct, typ)
+		}
+	}
+	return distinct
+}
+
+func haveOneLabelCollation(first *plan.Type, sides ...[]*plan.Type) bool {
+	for _, side := range sides {
+		for _, typ := range side {
+			if typ.Id != first.Id || mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // sameMySQLSpecialLabel compares two members in the collations of both columns.

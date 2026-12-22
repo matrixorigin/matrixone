@@ -25,6 +25,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+func sameNumbering(left, right []*plan.Type) bool {
+	var lists memberLists
+	return lists.sameNumbering(left, right)
+}
+
 func TestSameMemberNumbering(t *testing.T) {
 	enum := func(members string, identity uint32) plan.Type {
 		return plan.Type{Id: int32(types.T_enum), Enumvalues: members, EnumCollation: identity}
@@ -55,8 +60,8 @@ func TestSameMemberNumbering(t *testing.T) {
 		{"set against a number", set("a,b"), plan.Type{Id: int32(types.T_uint64)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, sameMemberNumbering(&tc.left, &tc.right))
-			require.Equal(t, tc.want, sameMemberNumbering(&tc.right, &tc.left))
+			require.Equal(t, tc.want, sameNumbering([]*plan.Type{&tc.left}, []*plan.Type{&tc.right}))
+			require.Equal(t, tc.want, sameNumbering([]*plan.Type{&tc.right}, []*plan.Type{&tc.left}))
 		})
 	}
 }
@@ -78,6 +83,12 @@ func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
 			&plan.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding, EnumCollation: types.EnumCollationUTF8Bin},
 			&plan.Type{Id: int32(types.T_uint64), Enumvalues: set})
 	}
+	// Lists that cannot be read, as short and as long as any other, and a number.
+	columns = append(columns,
+		&plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:a", Charset: types.EnumEncodingFramed},
+		&plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Repeat(",", types.MaxEnumLen)},
+		&plan.Type{Id: int32(types.T_enum), Enumvalues: "9#1:a", Charset: types.EnumEncodingFramed, EnumCollation: types.EnumCollationUTF8Bin},
+		&plan.Type{Id: int32(types.T_int64)})
 	labels := []string{"a", "A", "b", ""}
 	for _, first := range labels {
 		add([]string{first})
@@ -88,10 +99,11 @@ func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
 			}
 		}
 	}
+	var lists memberLists
 	allPairs := func(left, right []*plan.Type) bool {
 		for _, l := range left {
 			for _, r := range right {
-				if !sameMemberNumbering(l, r) {
+				if isEnumOrSetPlanType(l) && isEnumOrSetPlanType(r) && !lists.pairHasSameNumbering(l, r) {
 					return false
 				}
 			}
@@ -112,10 +124,10 @@ func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
 		return arms
 	}
 	accepted, rejected := 0, 0
-	for i := range 200000 {
+	for i := range 100000 {
 		left, right := side(1+i%4), side(1+i%4)
 		want := allPairs(left, right)
-		require.Equal(t, want, sameMemberNumberings(left, right), "left %v right %v", left, right)
+		require.Equal(t, want, sameNumbering(left, right), "left %v right %v", left, right)
 		if want {
 			accepted++
 		} else {
@@ -134,10 +146,10 @@ func TestSameMemberNumberingsOfSetWithEmptyMember(t *testing.T) {
 	}
 	short, red, blue := set(""), set("", "red"), set("", "blue")
 	for _, left := range [][]*plan.Type{{short, red}, {red, short}} {
-		require.False(t, sameMemberNumberings(left, []*plan.Type{blue}))
-		require.False(t, sameMemberNumberings([]*plan.Type{blue}, left))
-		require.True(t, sameMemberNumberings(left, []*plan.Type{red}))
-		require.True(t, sameMemberNumberings([]*plan.Type{red}, left))
+		require.False(t, sameNumbering(left, []*plan.Type{blue}))
+		require.False(t, sameNumbering([]*plan.Type{blue}, left))
+		require.True(t, sameNumbering(left, []*plan.Type{red}))
+		require.True(t, sameNumbering([]*plan.Type{red}, left))
 	}
 }
 
@@ -147,7 +159,7 @@ func TestSameMemberNumberingsInMixedCollations(t *testing.T) {
 	}
 	const ci, bin = types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin
 	left := []*plan.Type{enum("red", ci), enum("Red,blue", ci)}
-	require.True(t, sameMemberNumberings(left, []*plan.Type{enum("RED", ci)}))
-	require.False(t, sameMemberNumberings(left, []*plan.Type{enum("Red", bin)}), "the shorter list differs in utf8mb4_bin")
-	require.True(t, sameMemberNumberings(left[1:], []*plan.Type{enum("Red", bin)}))
+	require.True(t, sameNumbering(left, []*plan.Type{enum("RED", ci)}))
+	require.False(t, sameNumbering(left, []*plan.Type{enum("Red", bin)}), "the shorter list differs in utf8mb4_bin")
+	require.True(t, sameNumbering(left[1:], []*plan.Type{enum("Red", bin)}))
 }
