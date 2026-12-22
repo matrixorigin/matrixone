@@ -17,7 +17,6 @@ package timewin
 import (
 	"bytes"
 	"context"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -775,51 +774,25 @@ func appendTimestampIntervalBoundaryVector(
 		return nil, moerr.NewInternalErrorNoCtxf(
 			"timestamp window key has non-temporal type %s", starts.GetType().Oid.String())
 	}
+	if err = vec.PreExtend(len(values), proc.Mp()); err != nil {
+		return vec, err
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	_, fixed := function.FixedTimestampWindowOffset(loc)
 	for i, value := range values {
-		if starts.IsNull(uint64(i)) {
-			err = vector.AppendFixed(vec, types.Timestamp(0), true, proc.Mp())
-			if err != nil {
-				return vec, err
+		null := starts.IsNull(uint64(i))
+		if !null && end && value != types.ZeroTimestamp {
+			if fixed {
+				value += types.Timestamp(interval)
+			} else {
+				value = function.AdvanceTimestampWindowBoundary(value, int64(interval), loc)
 			}
-			continue
 		}
-		if end && value != types.ZeroTimestamp {
-			boundary, ok := addTimestampIntervalBoundary(value, interval, proc.GetSessionInfo().TimeZone)
-			if !ok {
-				err = vector.AppendFixed(vec, types.Timestamp(0), true, proc.Mp())
-				if err != nil {
-					return vec, err
-				}
-				continue
-			}
-			value = boundary
-		}
-		if !timestampIntervalBoundaryInDomain(value) {
-			err = vector.AppendFixed(vec, types.Timestamp(0), true, proc.Mp())
-			if err != nil {
-				return vec, err
-			}
-			continue
-		}
-		err = vector.AppendFixed(vec, value, false, proc.Mp())
-		if err != nil {
+		if err = vector.AppendFixed(vec, value, null || !timestampIntervalBoundaryInDomain(value), proc.Mp()); err != nil {
 			return vec, err
 		}
 	}
 	return vec, nil
-}
-
-func addTimestampIntervalBoundary(value types.Timestamp, interval types.Datetime, loc *time.Location) (types.Timestamp, bool) {
-	raw := int64(value)
-	delta := int64(interval)
-	if delta > 0 && raw > int64(types.TimestampMaxValue)-delta {
-		return 0, false
-	}
-	if delta < 0 && raw < int64(types.TimestampMinValue)-delta {
-		return 0, false
-	}
-	boundary := function.AdvanceTimestampWindowBoundary(value, delta, loc)
-	return boundary, timestampIntervalBoundaryInDomain(boundary)
 }
 
 func timestampIntervalBoundaryInDomain(value types.Timestamp) bool {

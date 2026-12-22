@@ -15,6 +15,12 @@ from tw_dst_spring
 interval(event_ts, 1, hour)
 order by ws, we;
 
+insert into tw_dst_spring values ('2026-03-08 03:01:00', 3), ('2026-03-08 03:41:00', 4);
+select _wstart, _wend, min(event_ts) as first_ts, max(event_ts) as last_ts
+from tw_dst_spring
+interval(event_ts, 50, minute)
+order by _wstart;
+
 create table tw_dst_gap(k int, event_ts timestamp(6), value int);
 insert into tw_dst_gap values
   (1, '2026-03-08 01:30:00', 1),

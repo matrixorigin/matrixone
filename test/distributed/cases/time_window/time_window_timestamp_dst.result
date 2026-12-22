@@ -14,6 +14,15 @@ order by ws, we;
 ➤ ws[3,38,6]  ¦  we[3,38,6]  ¦  n[-5,64,0]  𝄀
 1772949600.000000  ¦  1772953200.000000  ¦  1  𝄀
 1772953200.000000  ¦  1772956800.000000  ¦  1
+insert into tw_dst_spring values ('2026-03-08 03:01:00', 3), ('2026-03-08 03:41:00', 4);
+select _wstart, _wend, min(event_ts) as first_ts, max(event_ts) as last_ts
+from tw_dst_spring
+interval(event_ts, 50, minute)
+order by _wstart;
+➤ _wstart[93,64,0]  ¦  _wend[93,64,0]  ¦  first_ts[93,64,0]  ¦  last_ts[93,64,0]  𝄀
+2026-03-08 01:10:00  ¦  2026-03-08 03:00:00  ¦  2026-03-08 01:30:00  ¦  2026-03-08 01:30:00  𝄀
+2026-03-08 03:00:00  ¦  2026-03-08 03:40:00  ¦  2026-03-08 03:01:00  ¦  2026-03-08 03:30:00  𝄀
+2026-03-08 03:40:00  ¦  2026-03-08 04:30:00  ¦  2026-03-08 03:41:00  ¦  2026-03-08 03:41:00
 create table tw_dst_gap(k int, event_ts timestamp(6), value int);
 insert into tw_dst_gap values
 (1, '2026-03-08 01:30:00', 1),

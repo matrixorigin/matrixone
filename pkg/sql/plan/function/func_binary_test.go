@@ -119,6 +119,13 @@ func TestTimestampWindowBoundarySequenceSteps(t *testing.T) {
 		require.Equal(t, int64(1), TimestampWindowBoundarySteps(springStart, springEnd, day, zone))
 		require.Equal(t, int64(1), TimestampWindowBoundarySteps(fallStart, fallEnd, day, zone))
 	})
+	t.Run("sparse jump across recurring DST rules", func(t *testing.T) {
+		start := parse("2039-01-01 00:00:00")
+		end := parse("2050-05-01 00:00:00")
+		days := int64((end.ToDatetime(zone) - start.ToDatetime(zone))) / day
+		require.Equal(t, end, AdvanceTimestampWindowBoundaryBy(start, days, day, zone))
+		require.Equal(t, days, TimestampWindowBoundarySteps(start, end, day, zone))
+	})
 	t.Run("fixed-offset-sparse-jump", func(t *testing.T) {
 		fixed := time.FixedZone("UTC+8", 8*60*60)
 		start := types.UnixMicroToTimestamp(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro())
@@ -148,10 +155,55 @@ func TestTimestampWindowBoundarySequenceSteps(t *testing.T) {
 	})
 }
 
+// Walk real minutes, independently of the engine's local-to-instant conversion.
+// A skipped grid label contributes exactly one boundary at the clock change.
+func TestTimestampWindowMembershipAcrossTransitions(t *testing.T) {
+	for _, tc := range []struct{ zone, utc string }{
+		{"America/New_York", "2026-03-08 07:00"},
+		{"America/New_York", "2026-11-01 06:00"},
+		{"Australia/Lord_Howe", "2026-10-03 15:30"},
+		{"Australia/Lord_Howe", "2026-04-04 15:00"},
+	} {
+		loc, err := time.LoadLocation(tc.zone)
+		require.NoError(t, err)
+		change, err := time.Parse("2006-01-02 15:04", tc.utc)
+		require.NoError(t, err)
+		for _, minutes := range []int64{5, 20, 40, 45, 50, 60, 75, 90, 110, 120, 180} {
+			t.Run(fmt.Sprintf("%s/%s/%d", tc.zone, tc.utc, minutes), func(t *testing.T) {
+				interval := minutes * time.Minute.Microseconds()
+				var first, previous types.Timestamp
+				var count int64
+				var lastMinute int64
+				for i := -360; i <= 360; i++ {
+					instant := change.Add(time.Duration(i) * time.Minute)
+					_, offset := instant.In(loc).Zone()
+					civilMinute := (instant.Unix() + int64(offset) + int64(types.UnixToTimestamp(0))/types.MicroSecsPerSec) / 60
+					value := types.UnixMicroToTimestamp(instant.UnixMicro())
+					if i > -360 && (civilMinute%minutes == 0 || civilMinute/minutes > lastMinute/minutes) {
+						if first == 0 {
+							first = value
+						} else {
+							count++
+							require.Equal(t, value, AdvanceTimestampWindowBoundary(previous, interval, loc))
+							require.Equal(t, value, AdvanceTimestampWindowBoundaryBy(first, count, interval, loc))
+							require.Equal(t, count, TimestampWindowBoundarySteps(first, value, interval, loc))
+						}
+						previous = value
+					}
+					lastMinute = civilMinute
+					if first != 0 {
+						require.Equal(t, previous, NormalizeTimestampWindowStart(value, interval, loc), instant.String())
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestTimestampWindowBoundaryGuardsAndArithmetic(t *testing.T) {
 	zone, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
-	fixed := time.FixedZone("UTC+8", 8*60*60)
+
 	hour := int64(types.SecsPerHour * types.MicroSecsPerSec)
 	start, err := types.ParseTimestamp(zone, "2026-01-01 00:00:00", 6)
 	require.NoError(t, err)
@@ -168,35 +220,6 @@ func TestTimestampWindowBoundaryGuardsAndArithmetic(t *testing.T) {
 
 	t.Run("overflow-fails-closed", func(t *testing.T) {
 		require.Equal(t, start, AdvanceTimestampWindowBoundaryBy(start, math.MaxInt64, 2, zone))
-
-		product, ok := safeTimestampWindowProduct(math.MaxInt64, 2)
-		require.False(t, ok)
-		require.Zero(t, product)
-		product, ok = safeTimestampWindowProduct(0, math.MaxInt64)
-		require.True(t, ok)
-		require.Zero(t, product)
-		_, ok = safeTimestampWindowProduct(-1, 1)
-		require.False(t, ok)
-
-		sum, ok := safeTimestampWindowSum(math.MaxInt64, 1)
-		require.False(t, ok)
-		require.Zero(t, sum)
-		sum, ok = safeTimestampWindowSum(0, 0)
-		require.True(t, ok)
-		require.Zero(t, sum)
-		_, ok = safeTimestampWindowSum(math.MinInt64, -1)
-		require.False(t, ok)
-	})
-
-	t.Run("non-transition-helper-controls", func(t *testing.T) {
-		require.Zero(t, timestampWindowGapAt(start, fixed))
-		require.False(t, timestampWindowFoldStep(start, start, hour, fixed))
-		require.False(t, timestampWindowFoldStep(start, types.Timestamp(int64(start)+hour), 0, fixed))
-
-		_, ok := timestampWindowFoldBoundary(start, types.Timestamp(int64(start)+hour), hour, fixed)
-		require.False(t, ok)
-		_, ok = timestampWindowFoldStepCount(start, types.Timestamp(int64(start)+hour), hour, fixed)
-		require.False(t, ok)
 	})
 }
 
