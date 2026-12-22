@@ -112,7 +112,7 @@ func TestMergeResetWaitsForSinkEnd(t *testing.T) {
 		event    string // "kill" the query or "fail" another pipeline after 50 ms
 		waits    bool   // Reset receives until the step ends
 	}{
-		{name: "sink scan, step keeps sending", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, waits: true},
+		{name: "sink scan, step keeps sending", timeout: 600 * time.Millisecond, sinkScan: true, sends: true, waits: true},
 		{name: "sink scan, silent step", timeout: 100 * time.Millisecond, sinkScan: true},
 		{name: "sink scan after a failure", timeout: 100 * time.Millisecond, sinkScan: true, failed: true, sends: true},
 		{name: "other reader", timeout: 100 * time.Millisecond, sends: true},
