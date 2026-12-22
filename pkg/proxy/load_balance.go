@@ -222,7 +222,8 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	}
 	hot, cold := extremes(p.active)
 	if p.active[hot]-p.active[cold] >= 2 {
-		if r.avoidMove(hot, cold) {
+		cold = r.activeDestination(p, limits, hot, p.active[cold], minRequests)
+		if cold == "" {
 			return poolHistory{}
 		}
 		if prev.hot != hot || prev.cold != cold {
@@ -259,6 +260,30 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 		}
 	}
 	return poolHistory{}
+}
+
+func (r *rebalancer) activeDestination(p *poolLoad, limits map[LabelHash]int, hot string, coldCount int, minRequests uint64) string {
+	hotGroups := make(map[LabelHash]struct{})
+	for _, s := range p.sessions {
+		if s.source == hot && s.requests >= minRequests {
+			hotGroups[s.hash] = struct{}{}
+		}
+	}
+
+	// Break ties only among cold CNs that can accept an active session.
+	var target string
+	for id, active := range p.active {
+		if active != coldCount || target != "" && id >= target || r.avoidMove(hot, id) {
+			continue
+		}
+		for h := range hotGroups {
+			if p.groups[h][id] < limits[h] {
+				target = id
+				break
+			}
+		}
+	}
+	return target
 }
 
 func (r *rebalancer) scheduleMove(s loadSession, id, target string, now time.Time, active bool) bool {

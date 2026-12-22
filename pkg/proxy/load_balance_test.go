@@ -144,6 +144,68 @@ func TestLoadAwareHotSessions(t *testing.T) {
 	require.Equal(t, 1, moved)
 }
 
+func TestLoadAwareExpansionUsesColdCNWithCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name, full, empty string
+	}{
+		{name: "full-sorts-first", full: "b", empty: "c"},
+		{name: "empty-sorts-first", full: "c", empty: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const hot = "a"
+			const minRequests = 2
+			m := newConnManager()
+			q := make(chan transferRequest, 1)
+			r := &rebalancer{connManager: m, interval: time.Minute, queue: q, tolerance: .3}
+			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+			withLoadBalancing(nil)(r)
+
+			// An expansion from two to three CNs puts the per-group limit
+			// at four. Both old CNs are at the limit, so the count pass
+			// has no excess to migrate.
+			ids := []string{hot, tc.full, tc.empty}
+			id := poolKey(ids)
+			p := newPoolLoad(ids)
+			for _, node := range []string{hot, tc.full} {
+				for i := range 4 {
+					cn := &CNServer{uuid: node, hash: "g"}
+					tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+					tu.mu.started = true
+					tu.mu.sc = &mockServerConn{cn: cn}
+					m.connect(cn, tu)
+					if node == hot && i < 2 {
+						tu.completed.Store(minRequests)
+					}
+				}
+			}
+			for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+				p.add(s, minRequests)
+			}
+
+			history := r.balancePool(id, p, poolHistory{}, minRequests)
+			for _, s := range p.sessions {
+				require.Nil(t, s.t.activeMove.Load(), "first pass only records the skew")
+			}
+			history = r.balancePool(id, p, history, minRequests)
+			require.False(t, history.cooldown.IsZero())
+			require.Equal(t, history, r.balancePool(id, p, history, minRequests))
+
+			moves := 0
+			for _, s := range p.sessions {
+				if plan := s.t.activeMove.Load(); plan != nil {
+					require.Equal(t, tc.empty, plan.target)
+					require.Equal(t, hot, plan.source)
+					require.GreaterOrEqual(t, s.requests, uint64(minRequests))
+					require.True(t, s.t.validMove(plan))
+					moves++
+				}
+			}
+			require.Equal(t, 1, moves)
+			require.Empty(t, q)
+		})
+	}
+}
+
 func TestLoadAwareNoBorrowedReservation(t *testing.T) {
 	m := newConnManager()
 	m.pending = make(map[string]int)
