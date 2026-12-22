@@ -244,13 +244,15 @@ func runSQL(ctx context.Context, sqlproc *SqlProcess, sql string, stmt executor.
 		// SqlCtx is the background entry point (no frontend session) —
 		// inherits the default IsFrontend=false (i.e. background).
 		opts := executor.Options{}.
-			// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
-			// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
-			WithDisableIncrStatement().
 			WithTxn(sqlctx.Txn()).
 			WithAccountID(accountId).
 			WithResolveVariableFunc(sqlctx.GetResolveVariableFunc()).
 			WithStatementOption(stmt)
+		// Borrowed transactions retry with their enclosing statement.
+		// Standalone commands use the executor's normal RC statement retries.
+		if opts.HasExistsTxn() {
+			opts = opts.WithDisableIncrStatement()
+		}
 		return exec.Exec(ctx, sql, opts)
 
 	}
