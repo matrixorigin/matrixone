@@ -2097,13 +2097,15 @@ type synthOrRangeBinding struct {
 	allowedIndexes map[string]struct{}
 }
 
-// addUniqueIndexOrRangeFilters exposes a union of bounded ranges to the
+// addIndexOrRangeFilters exposes a union of bounded integer ranges to the
 // regular-index matcher. Keep the SQL predicate as an exact residual: in_range
 // is only a candidate-producing predicate, and the original comparisons own
 // SQL evaluation (including NULL and conversion behavior).
 // It returns a map from each synthesized filter index to its original OR filter
-// index and the exact single-column unique indexes allowed to match it.
-func (builder *QueryBuilder) addUniqueIndexOrRangeFilters(node *plan.Node, eligibleIndexes []*IndexDef) map[int]synthOrRangeBinding {
+// index and the exact indexes allowed to match it. When single-column unique
+// indexes exist on the column, only those unique indexes are bound; otherwise
+// non-unique regular indexes whose leading key column matches are bound.
+func (builder *QueryBuilder) addIndexOrRangeFilters(node *plan.Node, eligibleIndexes []*IndexDef) map[int]synthOrRangeBinding {
 	if node == nil || node.TableDef == nil || len(eligibleIndexes) == 0 {
 		return nil
 	}
@@ -2119,14 +2121,30 @@ func (builder *QueryBuilder) addUniqueIndexOrRangeFilters(node *plan.Node, eligi
 			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
 			continue
 		}
+		colName := node.TableDef.Cols[col.ColPos].Name
 		var allowed map[string]struct{}
 		for _, idx := range eligibleIndexes {
 			if idx != nil && idx.Unique && idx.TableExist && len(idx.Parts) == 1 &&
-				catalog.ResolveAlias(idx.Parts[0]) == node.TableDef.Cols[col.ColPos].Name {
+				catalog.ResolveAlias(idx.Parts[0]) == colName {
 				if allowed == nil {
 					allowed = make(map[string]struct{})
 				}
 				allowed[idx.IndexName] = struct{}{}
+			}
+		}
+		// Prefer single-column unique indexes whenever available. Otherwise
+		// bind non-unique regular indexes whose leading column matches colName;
+		// multi-column unique indexes remain excluded because NULL trailing
+		// parts omit rows from the unique index table.
+		if len(allowed) == 0 {
+			for _, idx := range eligibleIndexes {
+				if idx != nil && !idx.Unique && idx.TableExist && len(idx.Parts) >= 2 &&
+					catalog.ResolveAlias(idx.Parts[0]) == colName {
+					if allowed == nil {
+						allowed = make(map[string]struct{})
+					}
+					allowed[idx.IndexName] = struct{}{}
+				}
 			}
 		}
 		if len(allowed) == 0 {
@@ -2391,7 +2409,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 
 	originalFilters := node.FilterList
 	origFilterLen := len(originalFilters)
-	synthBindings := builder.addUniqueIndexOrRangeFilters(node, indexes)
+	synthBindings := builder.addIndexOrRangeFilters(node, indexes)
 	expandedFilters := node.FilterList
 	var synthOrigins map[int]int
 	if len(synthBindings) > 0 {
@@ -2415,9 +2433,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	// Preserve the sorted-scan preference for covering and range access.
 	if allowCovering && sortedSelectivity == 1 {
 		// Apply unique/secondary indices if only indexed column is referenced.
-		// Expose each synthesized range union only to the single-column unique
-		// index(es) bound to it so non-unique indexes on the same leading column
-		// cannot pick it up.
+		// Expose each synthesized range union only to the index(es) bound to it.
 		for i := range indexes {
 			idxDef := indexes[i]
 			var idxSynthOrigins map[int]int
@@ -2519,7 +2535,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 				continue
 			}
 			for _, idxDef := range indexes {
-				if idxDef == nil {
+				if idxDef == nil || !idxDef.Unique || len(idxDef.Parts) != 1 {
 					continue
 				}
 				if _, ok := binding.allowedIndexes[idxDef.IndexName]; !ok {
@@ -3704,21 +3720,25 @@ func (builder *QueryBuilder) getIndexForNonEquiCondWithSynth(indexes []*IndexDef
 		filterType, col := checkIndexFilter(fn)
 		if filterType == NonEqualIndexCondition {
 			idxPos, ok := colPos2Idx[col.ColPos]
-			if binding, isSynth := synthBindings[i]; isSynth {
+			binding, isSynth := synthBindings[i]
+			if isSynth {
 				// Synthesized OR-range candidates are bound exclusively to their
-				// approved single-column unique index(es), even if a non-unique
-				// index shares the same leading column.
+				// approved index(es). Prefer unique over non-unique and narrower
+				// keys over wider composite keys regardless of index slice order.
 				idxPos, ok = -1, false
 				for j, idxDef := range indexes {
-					if !validIdx[j] || !idxDef.Unique || len(idxDef.Parts) != 1 {
+					if !validIdx[j] {
 						continue
 					}
 					if _, allowed := binding.allowedIndexes[idxDef.IndexName]; !allowed {
 						continue
 					}
-					if node.TableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[0])] == col.ColPos {
+					if node.TableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[0])] != col.ColPos {
+						continue
+					}
+					if !ok || (idxDef.Unique && !indexes[idxPos].Unique) ||
+						(idxDef.Unique == indexes[idxPos].Unique && len(idxDef.Parts) < len(indexes[idxPos].Parts)) {
 						idxPos, ok = j, true
-						break
 					}
 				}
 			}
@@ -3755,7 +3775,7 @@ func (builder *QueryBuilder) getIndexForNonEquiCondWithSynth(indexes []*IndexDef
 				if numParts > 1 && hasUnsafeRangeOp(fn) {
 					continue
 				}
-				if isRangeOp(fn) && shouldSkipLargeRangeIndexByStats(node) {
+				if (isRangeOp(fn) || isSynth) && shouldSkipLargeRangeIndexByStats(node) {
 					continue
 				}
 			}

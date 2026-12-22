@@ -284,3 +284,36 @@ func TestLocalETLFSSymlinkRootPath(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, []byte("test content"), vec.Entries[0].Data)
 }
+
+func TestLoadFileRoot(t *testing.T) {
+	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
+	root := t.TempDir()
+	inside := filepath.Join(root, "data.csv")
+	outside := filepath.Join(t.TempDir(), "other.csv")
+	for _, p := range []string{inside, outside} {
+		require.NoError(t, os.WriteFile(p, []byte("1"), 0600))
+	}
+	_, _, err := GetForLoad(ctx, nil, outside, root)
+	require.Error(t, err)
+	_, _, err = GetForLoad(t.Context(), nil, inside, root)
+	require.Error(t, err)
+	fs, name, err := GetForLoad(ctx, nil, inside, root)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	_, err = fs.StatFile(ctx, name)
+	require.NoError(t, err)
+	r, err := fs.(*LocalETLFS).NewReader(ctx, name)
+	require.NoError(t, err)
+	data, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "1", string(data))
+	require.NoError(t, r.Close())
+	// Check containment again on the execution path after preflight.
+	require.NoError(t, os.Remove(inside))
+	require.NoError(t, os.Symlink(outside, inside))
+	_, err = fs.(*LocalETLFS).NewReader(ctx, name)
+	require.Error(t, err)
+	_, err = fs.StatFile(ctx, name)
+	require.Error(t, err)
+	require.Error(t, fs.Read(ctx, &IOVector{FilePath: name, Entries: []IOEntry{{Size: 1}}}))
+}

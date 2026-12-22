@@ -1,0 +1,31 @@
+drop database if exists seq_group_consumer;
+create database seq_group_consumer;
+use seq_group_consumer;
+create table src(k bigint primary key);
+insert into src values (1);
+select cast(length(mo_ctl('dn','flush','seq_group_consumer.src')) > 0 as signed) as n;
+➤ n[-5,64,0]  𝄀
+1
+insert into src values (2);
+select cast(length(mo_ctl('dn','flush','seq_group_consumer.src')) > 0 as signed) as n;
+➤ n[-5,64,0]  𝄀
+1
+create sequence sq start 1;
+select cast(count(*) as signed) as cnt, max(cast(nextval('sq') as signed)) as mx
+from (select distinct k,nextval('sq') x from src) d
+where cast(x as signed) < cast(currval('sq') as signed);
+➤ cnt[-5,64,0]  ¦  mx[-5,64,0]  𝄀
+1  ¦  3
+select cast(nextval('sq') as signed) as n;
+➤ n[-5,64,0]  𝄀
+4
+create sequence read_sq start 1;
+select cast(count(*) as signed) as cnt, max(cast(currval('read_sq') as signed)) as mx
+from (select distinct k,nextval('read_sq') x from src) d
+where cast(x as signed) < cast(currval('read_sq') as signed);
+➤ cnt[-5,64,0]  ¦  mx[-5,64,0]  𝄀
+1  ¦  2
+select cast(nextval('read_sq') as signed) as n;
+➤ n[-5,64,0]  𝄀
+3
+drop database seq_group_consumer;
