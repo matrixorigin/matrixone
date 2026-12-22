@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -1068,43 +1069,99 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
-// sameMySQLSpecialMemberNumbering reports whether equal stored values of two
-// ENUM or SET columns mean equal labels: every member the lists share by
-// position is the same label, so one list may only append members to the other.
-func sameMySQLSpecialMemberNumbering(left, right *plan.Type) bool {
-	if left.Id == right.Id && left.Enumvalues == right.Enumvalues && left.Charset == right.Charset {
+// sameLabelsForStoredValues reports whether two columns whose stored numbers are
+// equal always show equal labels. Only ENUM and SET columns store such numbers;
+// text compared with one is converted to a number.
+func sameLabelsForStoredValues(left, right *plan.Type) bool {
+	if !isEnumOrSetPlanType(left) {
+		left, right = right, left
+	}
+	if !isEnumOrSetPlanType(left) {
 		return true
 	}
-	members := func(typ *plan.Type) ([]string, bool) {
-		if isSetPlanType(typ) {
-			return types.DecodeSetValues(typ.Enumvalues), true
-		}
-		decoded, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
-		return decoded, err == nil
-	}
-	leftMembers, leftOK := members(left)
-	rightMembers, rightOK := members(right)
-	if !leftOK || !rightOK {
+	leftMembers, ok := mysqlSpecialMembers(left)
+	if !ok {
 		// An unreadable list is reported where its labels are read.
 		return true
 	}
-	if left.Id != right.Id {
-		// The third member of an ENUM is stored as 3, which in a SET is its
-		// first two members together.
-		enumMembers, setMembers := leftMembers, rightMembers
-		if isSetPlanType(left) {
-			enumMembers, setMembers = rightMembers, leftMembers
-		}
-		if len(enumMembers) > 2 && len(setMembers) > 1 {
-			return false
-		}
+	if !isEnumOrSetPlanType(right) {
+		return !types.T(right.Id).IsMySQLString() || labelsAreStoredNumbers(left, leftMembers)
 	}
+	rightMembers, ok := mysqlSpecialMembers(right)
+	if !ok {
+		return true
+	}
+	switch {
+	case isSetPlanType(left) && isEnumPlanType(right):
+		return sameEnumAndSetLabels(right, rightMembers, left, leftMembers)
+	case isEnumPlanType(left) && isSetPlanType(right):
+		return sameEnumAndSetLabels(left, leftMembers, right, rightMembers)
+	}
+	// One list may only append members to the other.
 	for i := range min(len(leftMembers), len(rightMembers)) {
 		if !sameMySQLSpecialLabel(leftMembers[i], left, rightMembers[i], right) {
 			return false
 		}
 	}
+	return !hasDuplicateEnumLabel(left, leftMembers) && !hasDuplicateEnumLabel(right, rightMembers)
+}
+
+func mysqlSpecialMembers(typ *plan.Type) ([]string, bool) {
+	if isSetPlanType(typ) {
+		return types.DecodeSetValues(typ.Enumvalues), true
+	}
+	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+	return members, err == nil
+}
+
+// labelsAreStoredNumbers reports whether every member is spelled as the number
+// that stores it, as in ENUM('1','2').
+func labelsAreStoredNumbers(typ *plan.Type, members []string) bool {
+	for i, member := range members {
+		stored := uint64(i + 1)
+		if isSetPlanType(typ) {
+			stored = 1 << i
+		}
+		if member != strconv.FormatUint(stored, 10) {
+			return false
+		}
+	}
 	return true
+}
+
+// sameEnumAndSetLabels compares every ENUM member with the SET value that is
+// stored as the same number: the third member with the first two SET members.
+func sameEnumAndSetLabels(enumType *plan.Type, enumMembers []string, setType *plan.Type, setMembers []string) bool {
+	for i, label := range enumMembers {
+		bitmap := uint64(i + 1)
+		if bits.Len64(bitmap) > len(setMembers) {
+			break
+		}
+		var labels []string
+		for bit, member := range setMembers {
+			if bitmap&(1<<bit) != 0 {
+				labels = append(labels, member)
+			}
+		}
+		if !sameMySQLSpecialLabel(label, enumType, strings.Join(labels, ","), setType) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasDuplicateEnumLabel finds members that the collation of the column does not
+// tell apart. Only a statement outside strict SQL mode can declare them.
+func hasDuplicateEnumLabel(typ *plan.Type, members []string) bool {
+	if !isEnumPlanType(typ) || typ.EnumCollation == 0 {
+		return false
+	}
+	duplicate := false
+	err := types.EnumMembers(members).WalkDuplicates(typ.EnumCollation, nil, func(string) (bool, error) {
+		duplicate = true
+		return true, nil
+	})
+	return err == nil && duplicate
 }
 
 // sameMySQLSpecialLabel compares two members in the collations of both columns.
