@@ -120,8 +120,20 @@ func (tableScan *TableScan) configureLateMaterialization() {
 		return
 	}
 
+	// A filtered Top-N page can reject many entire blocks. If a wide
+	// output already requires a second read, fetch the other output-only
+	// columns with it instead of issuing cold reads for discarded rows.
+	deferPayload := false
+	if tableScan.TopValueMsgTag > 0 {
+		for pos, typ := range tableScan.Types {
+			if !filterColumns[pos] && IsLateMaterializationCandidate(typ) {
+				deferPayload = true
+				break
+			}
+		}
+	}
 	for pos, typ := range tableScan.Types {
-		if !filterColumns[pos] && IsLateMaterializationCandidate(typ) {
+		if !filterColumns[pos] && (deferPayload || IsLateMaterializationCandidate(typ)) {
 			tableScan.ctr.lateColumns = append(tableScan.ctr.lateColumns, pos)
 		} else {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, pos)

@@ -185,6 +185,21 @@ class _VectorManagerBase:
         sql += f" ORDER BY distance LIMIT {limit}"
         return sql
 
+    @classmethod
+    def _rank_sql(cls, table, column, vector, limit, columns, where, distance, mode):
+        from .ivf_rank import IVFRankMode
+
+        if mode is None:
+            mode = IVFRankMode.POST
+        elif isinstance(mode, str):
+            mode = IVFRankMode(mode.lower())
+        elif not isinstance(mode, IVFRankMode):
+            raise ValueError("rank_mode must be IVFRankMode or string")
+        sql = cls._build_similarity_search_sql(
+            _extract_table_name(table, quoted=True), column, vector, limit, columns, where, distance
+        )
+        return f"{sql} BY RANK WITH OPTION 'mode={mode.value}'"
+
     @staticmethod
     def _build_range_search_sql(
         table_name: str,
@@ -209,8 +224,8 @@ class _VectorManagerBase:
         return (
             f"SELECT column_name, data_type "
             f"FROM information_schema.columns "
-            f"WHERE table_schema = '{database}' "
-            f"AND table_name = '{table_name}' "
+            f"WHERE table_schema = {sql_literal(database)} "
+            f"AND table_name = {sql_literal(table_name)} "
             f"AND (data_type LIKE '%VEC%' OR data_type LIKE '%vec%')"
         )
 
@@ -221,9 +236,9 @@ class _VectorManagerBase:
             f"SELECT i.algo_table_type, i.index_table_name "
             f"FROM `mo_catalog`.`mo_indexes` AS i "
             f"JOIN `mo_catalog`.`mo_tables` AS t ON i.table_id = t.rel_id "
-            f"AND i.column_name = '{column_name}' "
-            f"AND t.relname = '{table_name}' "
-            f"AND t.reldatabase = '{database}' "
+            f"AND i.column_name = {sql_literal(column_name)} "
+            f"AND t.relname = {sql_literal(table_name)} "
+            f"AND t.reldatabase = {sql_literal(database)} "
             f"AND i.algo='ivfflat'"
         )
 
@@ -235,7 +250,7 @@ class _VectorManagerBase:
             f"  COUNT(*) AS centroid_count, "
             f"  __mo_index_centroid_fk_id AS centroid_id, "
             f"  __mo_index_centroid_fk_version AS centroid_version "
-            f"FROM `{database}`.`{entries_table}` "
+            f"FROM {sql_identifier(database, force=True)}.{sql_identifier(entries_table, force=True)} "
             f"GROUP BY `__mo_index_centroid_fk_id`, `__mo_index_centroid_fk_version`"
         )
 
@@ -494,34 +509,10 @@ class VectorManager(_VectorManagerBase):
             >>> client.execute("DROP TABLE documents")
             >>> client.disconnect()
         """
-        from .ivf_rank import IVFRankMode
-
         try:
-            table_name = _extract_table_name(table_name)
-
-            # Parse rank mode
-            if rank_mode is None:
-                rank_mode = IVFRankMode.POST
-            elif isinstance(rank_mode, str):
-                rank_mode = IVFRankMode(rank_mode.lower())
-            elif not isinstance(rank_mode, IVFRankMode):
-                raise ValueError(f"rank_mode must be IVFRankMode or string, got {type(rank_mode).__name__}")
-
-            # Build base similarity search SQL
-            columns = ", ".join(select_columns) if select_columns else "*"
-            vector_str = "[" + ",".join(str(v) for v in query_vector) + "]"
-
-            # Select distance function
-            distance_func = _VectorManagerBase._distance_function(distance_type)
-
-            sql = f"SELECT {columns}, {distance_func}({vector_column}, '{vector_str}') as distance FROM {table_name}"
-
-            if where_clause:
-                sql += f" WHERE {where_clause}"
-
-            # Add LIMIT BY RANK WITH OPTION clause
-            sql += f" ORDER BY distance LIMIT {limit} BY RANK WITH OPTION 'mode={rank_mode.value}'"
-
+            sql = self._rank_sql(
+                table_name, vector_column, query_vector, limit, select_columns, where_clause, distance_type, rank_mode
+            )
             result = self.executor.execute(sql, log_mode=log_mode)
             return self._result_dicts(result)
         except Exception as e:
@@ -860,34 +851,10 @@ class AsyncVectorManager(_VectorManagerBase):
             >>>
             >>> asyncio.run(example())
         """
-        from .ivf_rank import IVFRankMode
-
         try:
-            table_name = _extract_table_name(table_name)
-
-            # Parse rank mode
-            if rank_mode is None:
-                rank_mode = IVFRankMode.POST
-            elif isinstance(rank_mode, str):
-                rank_mode = IVFRankMode(rank_mode.lower())
-            elif not isinstance(rank_mode, IVFRankMode):
-                raise ValueError(f"rank_mode must be IVFRankMode or string, got {type(rank_mode).__name__}")
-
-            # Build base similarity search SQL
-            columns = ", ".join(select_columns) if select_columns else "*"
-            vector_str = "[" + ",".join(str(v) for v in query_vector) + "]"
-
-            # Select distance function
-            distance_func = _VectorManagerBase._distance_function(distance_type)
-
-            sql = f"SELECT {columns}, {distance_func}({vector_column}, '{vector_str}') as distance FROM {table_name}"
-
-            if where_clause:
-                sql += f" WHERE {where_clause}"
-
-            # Add LIMIT BY RANK WITH OPTION clause
-            sql += f" ORDER BY distance LIMIT {limit} BY RANK WITH OPTION 'mode={rank_mode.value}'"
-
+            sql = self._rank_sql(
+                table_name, vector_column, query_vector, limit, select_columns, where_clause, distance_type, rank_mode
+            )
             result = await self.executor.execute(sql, log_mode=log_mode)
             return self._result_dicts(result)
         except Exception as e:
