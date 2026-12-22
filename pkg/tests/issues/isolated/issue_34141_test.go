@@ -41,14 +41,7 @@ WITH events AS (
 )
 `
 
-func TestIssue34141TimestampAddPrecision(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+func testIssue34141TimestampAddPrecision(t *testing.T, cn embed.ServiceOperator) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
@@ -106,6 +99,7 @@ FROM normalized ORDER BY ref;`)
 			_, err := conn.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
 		}
+		cleanupSingleCNDatabase(t, db, "timestampadd_34141")
 		exec("CREATE DATABASE timestampadd_34141")
 		exec("USE timestampadd_34141")
 		exec("SET time_zone = '+00:00'")

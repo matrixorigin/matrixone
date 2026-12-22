@@ -556,9 +556,6 @@ func (c *Controller) handleToStartGC(cmd *controlCmd) {
 		err   error
 		start time.Time = time.Now()
 	)
-	if c.db.Opts.GCCfg.DisableGC {
-		return
-	}
 
 	logger := logutil.Info
 	logger(
@@ -578,12 +575,7 @@ func (c *Controller) handleToStartGC(cmd *controlCmd) {
 			zap.Error(err),
 		)
 	}()
-	if err = AddCronJob(
-		c.db, CronJobs_Name_GCDisk, true,
-	); err != nil {
-		// Rollback
-		return
-	}
+	err = AddCronJob(c.db, CronJobs_Name_GCDisk, true)
 }
 
 func (c *Controller) Start() {
@@ -728,6 +720,7 @@ func (c *Controller) AssembleDB(ctx context.Context) (err error) {
 		db.BGCheckpointRunner.GetDirtyCollector(),
 		db.IsReplayMode(),
 		checkpoint.WithFlusherInterval(db.Opts.CheckpointCfg.FlushInterval),
+		checkpoint.WithEarlyTableFlushCheck(db.Opts.CheckpointCfg.EarlyTableFlushCheck),
 		checkpoint.WithFlusherCronPeriod(db.Opts.CheckpointCfg.ScanInterval),
 	)
 

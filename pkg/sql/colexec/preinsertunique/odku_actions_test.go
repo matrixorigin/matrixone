@@ -244,6 +244,13 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{9, 2, 4, 6, 8}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[0]))
 	require.Equal(t, []int64{7, 13, 5, 1, 12}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
+	// The first four rows are new. Only the final snapshot update may
+	// carry an original image into the writer.
+	for _, old := range out.Batch.Vecs[4:8] {
+		for row := range 5 {
+			require.Equal(t, row < 4, old.IsNull(uint64(row)))
+		}
+	}
 	out, err = arg.Call(proc)
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
