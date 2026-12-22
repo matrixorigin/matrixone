@@ -140,6 +140,7 @@ const (
 
 type Session struct {
 	feSessionImpl
+	showFields atomic.Uint64
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -2865,8 +2866,9 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
-	// PREPARE and SET replay must not replace the source session's result.
+	// PREPARE and SET replay must not replace the source session's status.
 	setFoundRows(ses, ses.GetProc(), snapshot.FoundRows)
+	ses.showFields.Store(snapshot.ShowFields)
 	// A refused transfer discards the destination session. Publish its
 	// CN-wide changes only once all replay and snapshot checks have passed.
 	for name, value := range pending {

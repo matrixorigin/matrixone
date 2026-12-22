@@ -1499,3 +1499,10 @@ func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *p
 	}
 	return observer.BoundEqualityRows(tcc.GetContext(), th.GetTxn(), tcc.GetProcess(), table, column, filter)
 }
+
+func (tcc *TxnCompilerContext) SessionShowFields() uint64 {
+	if ses, ok := tcc.GetSession().(*Session); ok {
+		return ses.showFields.Load()
+	}
+	return 0
+}
