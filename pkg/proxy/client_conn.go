@@ -431,7 +431,7 @@ func rewriteProxyError(err error) (uint16, string, string) {
 		sqlState = definition.SqlStates[0]
 		msg = definition.ErrorMsgOrFormat
 	} else if errors.Is(err, frontend.ErrPacketTooLarge) {
-		definition := moerr.MysqlErrorMsgRefer[moerr.ER_SERVER_NET_PACKET_TOO_LARGE]
+		definition := moerr.MysqlErrorMsgRefer[moerr.ER_NET_PACKET_TOO_LARGE]
 		errorCode = definition.ErrorCode
 		sqlState = definition.SqlStates[0]
 		msg = definition.ErrorMsgOrFormat

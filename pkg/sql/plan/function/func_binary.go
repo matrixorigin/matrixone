@@ -1779,7 +1779,10 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := ivec.GetValue(i)
 		if null {
-			return moerr.NewNotSupported(proc.Ctx, "now args of MO_WIN_TRUNCATE can not be NULL")
+			if err = rs.Append(types.Datetime(0), true); err != nil {
+				return err
+			}
+			continue
 		}
 		// ZeroDatetime is a distinct MySQL zero-date sentinel, not the
 		// 0001-01-01 epoch. It is a valid time-window grouping key but cannot
@@ -1796,6 +1799,153 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 	}
 
 	return nil
+}
+
+func TruncateTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
+	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
+	num, err := getIntervalNum(diff, unit, proc)
+	if err != nil {
+		return err
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	offset, fixed := FixedTimestampWindowOffset(loc)
+
+	ivec := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[0])
+	rs := vector.MustFunctionResult[types.Timestamp](result)
+
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := ivec.GetValue(i)
+		if null {
+			if err = rs.Append(types.Timestamp(0), true); err != nil {
+				return err
+			}
+			continue
+		}
+		truncated := v
+		if fixed && v != types.ZeroTimestamp {
+			truncated -= types.Timestamp((int64(v) + offset) % num)
+		} else if !fixed {
+			truncated = NormalizeTimestampWindowStart(v, num, loc)
+		}
+		if err = rs.Append(truncated, false); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// FixedTimestampWindowOffset reports the offset in microseconds only when
+// there are no transitions on either side of the reference instant.
+func FixedTimestampWindowOffset(loc *time.Location) (int64, bool) {
+	t := time.Unix(0, 0).In(loc)
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	return int64(offset) * types.MicroSecsPerSec, start.IsZero() && end.IsZero()
+}
+
+// A civil grid consists of aligned instants in each constant-offset span.
+// A forward clock change collapses all skipped grid points onto the transition.
+// A backward change naturally yields both occurrences of a repeated label.
+func timestampWindowInstant(value types.Timestamp, loc *time.Location) time.Time {
+	return time.UnixMicro(int64(value - types.UnixToTimestamp(0))).In(loc)
+}
+
+// NormalizeTimestampWindowStart finds the last grid point at or before value.
+// Work backwards in instant order so an ambiguous civil label never has to be
+// converted back to a timestamp.
+func NormalizeTimestampWindowStart(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
+	if value == types.ZeroTimestamp || interval <= 0 {
+		return value
+	}
+	for {
+		t := timestampWindowInstant(value, loc)
+		start, _ := t.ZoneBounds()
+		_, offset := t.Zone()
+		floor := value - types.Timestamp((int64(value)+int64(offset)*types.MicroSecsPerSec)%interval)
+		if start.IsZero() || floor >= types.UnixToTimestamp(start.Unix()) {
+			return floor
+		}
+		transition := types.UnixToTimestamp(start.Unix())
+		// A grid point in the missing civil interval belongs to the
+		// transition itself, regardless of its distance from the gap start.
+		_, before := start.Add(-time.Microsecond).Zone()
+		if transition-floor <= types.Timestamp(offset-before)*types.MicroSecsPerSec {
+			return transition
+		}
+		value = transition - 1
+	}
+}
+
+// AdvanceTimestampWindowBoundary returns the next point on the interval grid.
+func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
+	return NextTimestampWindow(value, interval, 0, 0, loc)
+}
+
+// TimestampWindowEnd keeps both edges on the pre-aggregation grid. When
+// several starts collapse onto a spring transition, preserve the full
+// interval boundary if it is one of those starts.
+func TimestampWindowEnd(start, next types.Timestamp, width, slide, phase int64, loc *time.Location) types.Timestamp {
+	t := timestampWindowInstant(start, loc)
+	_, offset := t.Zone()
+	civil := int64(start) + int64(offset)*types.MicroSecsPerSec
+	nominal := civil - (civil-phase)%slide
+	if begin, _ := t.ZoneBounds(); t.Equal(begin) {
+		_, before := begin.Add(-time.Microsecond).Zone()
+		aligned := civil - civil%width
+		if aligned >= civil-int64(offset-before)*types.MicroSecsPerSec && aligned%slide == phase {
+			nominal = aligned
+		}
+	}
+	// Width is at least the slide. During a fold an earlier occurrence
+	// of the end label can precede the next start. Choose the first aligned
+	// end at or after that start so no row falls between windows.
+	return NextTimestampWindow(next-1, width, nominal%width, 0, loc)
+}
+
+// NextTimestampWindow returns the next instant on the civil grid phase+k*step.
+// For sparse input, cutoff is the row's civil time minus the window width.
+// Scan spans in instant order because labels can repeat at a backward jump.
+func NextTimestampWindow(value types.Timestamp, step, phase, cutoff int64, loc *time.Location) types.Timestamp {
+	if step <= 0 || value == types.ZeroTimestamp {
+		return value
+	}
+	t := timestampWindowInstant(value, loc)
+	for {
+		_, offset := t.Zone()
+		_, next := t.ZoneBounds()
+		// Recurring zone rules can report Dec 31 as the end of a leap year.
+		if !next.IsZero() && !next.After(t) {
+			next = time.Date(t.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC).In(loc)
+		}
+		off := int64(offset) * types.MicroSecsPerSec
+		civil := max(int64(value)+off, cutoff)
+		delta := step - (civil-phase)%step
+		if delta > int64(types.TimestampMaxValue)+off-civil {
+			return types.TimestampMaxValue + 1
+		}
+		candidate := types.Timestamp(civil + delta - off)
+		if next.IsZero() || candidate < types.UnixToTimestamp(next.Unix()) {
+			return candidate
+		}
+		value = types.UnixToTimestamp(next.Unix())
+		_, after := next.Zone()
+		label := int64(value) + int64(after)*types.MicroSecsPerSec
+		remainder := (label - phase) % step
+		if remainder == 0 && label > cutoff {
+			return value
+		}
+		// A collapsed start can end later than its nominal label + width:
+		// TimestampWindowEnd aligns the end at or after the next start.
+		// Keep it for exact evaluation if the next grid point could be
+		// beyond cutoff. Compare distances to avoid overflowing label+step.
+		if after > offset && remainder <= int64(after-offset)*types.MicroSecsPerSec &&
+			(label > cutoff || cutoff-label < step-remainder) {
+			return value
+		}
+		t = next
+	}
 }
 
 func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
@@ -1816,6 +1966,9 @@ func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
 		num = diff * types.SecsPerDay * types.MicroSecsPerSec
 	default:
 		return num, moerr.NewNotSupported(proc.Ctx, "now support SECOND, MINUTE, HOUR, DAY as the time unit")
+	}
+	if num <= 0 {
+		return 0, moerr.NewInvalidInput(proc.Ctx, "time window interval must be positive")
 	}
 	return num, nil
 }

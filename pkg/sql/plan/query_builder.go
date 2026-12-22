@@ -2017,6 +2017,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_TIME_WINDOW:
 		timeTag := node.BindingTags[0]
+		groupTag := node.BindingTags[1]
+
+		for _, expr := range node.FilterList {
+			increaseRefCnt(expr, 1, colRefCnt)
+		}
 
 		// Decide what survives before touching colRefCnt: a `_wstart`/`_wend`
 		// entry of AggList is a column reference to its own {timeTag, k}, so
@@ -2148,11 +2153,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(globalRef)
 
 				typ := expr.Typ
-				if isBoundary, _ := isTimeWindowBoundary(expr); isBoundary {
-					typ = node.Timestamp.Typ
-					// NULL timestamps do not form a window, so every emitted
-					// boundary is a concrete timestamp.
-					typ.NotNullable = true
+				if isBoundary, name := isTimeWindowBoundary(expr); isBoundary {
+					typ = timeWindowColumnType(TimeWindowBoundaryType(node.Timestamp.Typ), name)
 				} else {
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
@@ -2174,7 +2176,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// selectable next to the window's aggregates. The operator always
 		// evaluates them to find its boundaries, so only their output is
 		// optional.
-		groupTag := node.BindingTags[1]
 		for p, slot := range layout.PartitionSlot {
 			if partitionSrc[p] < 0 {
 				continue
@@ -2200,6 +2201,33 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 					},
 				},
 			})
+		}
+
+		if len(node.FilterList) > 0 {
+			outputMap := make(map[[2]int32][2]int32, len(newToOld)+len(layout.PartitionSlot))
+			for k, oldIdx := range newToOld {
+				slot := layout.Slot[k]
+				if slot == TimeWindowSlotNone {
+					continue
+				}
+				outputMap[[2]int32{timeTag, oldIdx}] = [2]int32{0, slot}
+			}
+			for p, slot := range layout.PartitionSlot {
+				if partitionSrc[p] < 0 {
+					continue
+				}
+				outputMap[[2]int32{groupTag, partitionSrc[p]}] = [2]int32{0, slot}
+			}
+
+			remapInfo.tip = "FilterList"
+			for idx, expr := range node.FilterList {
+				increaseRefCnt(expr, -1, colRefCnt)
+				remapInfo.srcExprIdx = idx
+				err = builder.remapColRefForExpr(expr, outputMap, &remapInfo)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 
 	case plan.Node_WINDOW:
@@ -2739,7 +2767,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if !keepKeys && colRefCnt[globalRef] == 0 {
+			// A publication projection has just one required expression
+			// (NEXTVAL or its cast). Plain key columns have already proved
+			// uniqueness and need not be copied to the spillable source.
+			if colRefCnt[globalRef] == 0 && (!keepKeys || (node.ExtraOptions == SequencePublication && expr.GetCol() != nil)) {
 				continue
 			}
 
@@ -5005,6 +5036,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		); err != nil {
 			return
 		}
+		if boundTimeWindowGroupBy != nil {
+			setTimeWindowBoundaryType(ctx, TimeWindowBoundaryType(boundTimeWindowGroupBy.Typ))
+		}
 		if selectClause.Having != nil {
 			rollupFilter = selectClause.Having.RollupHaving
 		}
@@ -5045,7 +5079,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
-	// bind TIME WINDOW
+	// bind ORDER BY clause
+	var boundOrderBys []*plan.OrderBySpec
+	if astOrderBy != nil {
+		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
+			return
+		}
+	}
+
+	// ORDER BY can introduce additional aggregates. Bind FILL once, after
+	// all time-window result columns are known.
 	var fillType plan.Node_FillType
 	var fillVals, fillCols []*Expr
 	var interval, sliding, ts, wEnd *Expr
@@ -5058,14 +5101,6 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			boundTimeWindowGroupBy,
 			helpFunc,
 		); err != nil {
-			return
-		}
-	}
-
-	// bind ORDER BY clause
-	var boundOrderBys []*plan.OrderBySpec
-	if astOrderBy != nil {
-		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
 	}
@@ -5122,6 +5157,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	// A predicate on a time-window result must see the final filled rows.
+	var windowHaving []*plan.Expr
+	if astTimeWindow != nil {
+		boundHavingList, windowHaving = splitWindowDependentHavingFilters(boundHavingList, ctx.timeTag)
+	}
 	// append AGG node or SAMPLE node
 	if ctx.sampleFunc.hasSampleFunc {
 		if nodeID, err = builder.appendSampleNode(ctx, nodeID, boundHavingList); err != nil {
@@ -5149,6 +5189,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	if len(windowHaving) > 0 {
+		for i, cond := range windowHaving {
+			if nodeID, windowHaving[i], err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+				return
+			}
+		}
+		nodeID = builder.appendRowBoundFilter(ctx, nodeID, windowHaving, nil)
+	}
 	// append WINDOW node
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
@@ -7793,6 +7841,8 @@ func (builder *QueryBuilder) bindTimeWindow(
 			return
 		}
 	}
+	boundaryType := TimeWindowBoundaryType(ts.Typ)
+	setTimeWindowBoundaryType(ctx, boundaryType)
 
 	// Copy rather than alias the group expression: remapping walks OrderBy and
 	// GroupBy separately, and rewriting one shared pointer twice would resolve
@@ -7815,69 +7865,128 @@ func (builder *QueryBuilder) bindTimeWindow(
 		if tmp, err = projectionBinder.BindExpr(helpFunc.dateAdd, 0, true); err != nil {
 			return
 		}
-		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, ts.Typ); err != nil {
+		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, boundaryType); err != nil {
 			return
 		}
 	}
 
-	if astTimeWindow.Fill != nil && astTimeWindow.Fill.Mode != tree.FillNone && astTimeWindow.Fill.Mode != tree.FillNull {
-		switch astTimeWindow.Fill.Mode {
-		case tree.FillPrev:
-			fillType = plan.Node_PREV
-		case tree.FillNext:
-			fillType = plan.Node_NEXT
-		case tree.FillValue:
-			fillType = plan.Node_VALUE
-		case tree.FillLinear:
-			fillType = plan.Node_LINEAR
-		}
+	if fillType, fillVals, fillCols, err = builder.bindTimeWindowFill(ctx, projectionBinder, astTimeWindow); err != nil {
+		return
+	}
+	return
+}
 
-		var v, castedExpr *Expr
+func (builder *QueryBuilder) bindTimeWindowFill(
+	ctx *BindContext,
+	projectionBinder *ProjectionBinder,
+	astTimeWindow *tree.TimeWindow,
+) (
+	fillType plan.Node_FillType,
+	fillVals, fillCols []*Expr,
+	err error,
+) {
+	if astTimeWindow == nil || astTimeWindow.Fill == nil ||
+		astTimeWindow.Fill.Mode == tree.FillNone || astTimeWindow.Fill.Mode == tree.FillNull {
+		return
+	}
+
+	switch astTimeWindow.Fill.Mode {
+	case tree.FillPrev:
+		fillType = plan.Node_PREV
+	case tree.FillNext:
+		fillType = plan.Node_NEXT
+	case tree.FillValue:
+		fillType = plan.Node_VALUE
+	case tree.FillLinear:
+		fillType = plan.Node_LINEAR
+	}
+
+	var v, castedExpr *Expr
+	if astTimeWindow.Fill.Val != nil {
+		if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			return
+		}
+	}
+
+	for _, t := range ctx.times {
+		if isTimeWindowFillBoundary(t) {
+			continue
+		}
 		if astTimeWindow.Fill.Val != nil {
-			if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
 				return
 			}
+			fillVals = append(fillVals, castedExpr)
+		}
+		fillCols = append(fillCols, t)
+	}
+
+	if astTimeWindow.Fill.Mode == tree.FillLinear {
+		if err = builder.validateLinearFillTypes(fillCols); err != nil {
+			return
 		}
 
-		for _, t := range ctx.times {
-			if e, ok := t.Expr.(*plan.Expr_Col); ok {
-				if e.Col.Name == TimeWindowStart || e.Col.Name == TimeWindowEnd {
-					continue
-				}
-			}
-			if astTimeWindow.Fill.Val != nil {
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
-			}
-			fillCols = append(fillCols, t)
-		}
-
-		if astTimeWindow.Fill.Mode == tree.FillLinear {
-			for i, timeAst := range ctx.timeAsts {
-				b := &tree.BinaryExpr{
-					Op: tree.DIV,
-					Left: &tree.ParenExpr{
-						Expr: &tree.BinaryExpr{
-							Op:    tree.PLUS,
-							Left:  timeAst,
-							Right: timeAst,
-						},
+		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
+		for i, timeAst := range ctx.timeAsts {
+			b := &tree.BinaryExpr{
+				Op: tree.DIV,
+				Left: &tree.ParenExpr{
+					Expr: &tree.BinaryExpr{
+						Op:    tree.PLUS,
+						Left:  timeAst,
+						Right: timeAst,
 					},
-					Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-				}
-				if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-					return
-				}
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
+				},
+				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
 			}
+			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
+				return
+			}
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
+				return
+			}
+			fillVals = append(fillVals, castedExpr)
 		}
 	}
 	return
+}
+
+func isTimeWindowFillBoundary(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	col := expr.GetCol()
+	return col != nil && (col.Name == TimeWindowStart || col.Name == TimeWindowEnd)
+}
+
+func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
+	for _, fillCol := range fillCols {
+		fillColType := makeTypeByPlan2Type(fillCol.Typ)
+		if !fillColType.IsNumeric() {
+			return moerr.NewNotSupportedf(
+				builder.GetContext(),
+				"FILL(LINEAR) does not support aggregate result type %s",
+				fillColType.String(),
+			)
+		}
+	}
+	return nil
+}
+
+func setTimeWindowBoundaryType(ctx *BindContext, typ plan.Type) {
+	ctx.timeBoundaryType = DeepCopyType(&typ)
+	// A repeated projection may carry only a slot, without the boundary name.
+	for _, list := range [][]*Expr{ctx.times, ctx.projects, ctx.results} {
+		for _, expr := range list {
+			col := expr.GetCol()
+			if col == nil || col.RelPos != ctx.timeTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.times) {
+				continue
+			}
+			if carrier := ctx.times[col.ColPos].GetCol(); carrier != nil && (carrier.Name == TimeWindowStart || carrier.Name == TimeWindowEnd) {
+				expr.Typ = timeWindowColumnType(typ, carrier.Name)
+			}
+		}
+	}
 }
 
 // groupingSetOrderResolution carries, per ORDER BY entry of a grouping-set

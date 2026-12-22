@@ -1420,6 +1420,11 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.NodeType == plan.Node_PROJECT && node.ExtraOptions == plan2.SequencePublication {
+			source := materialized.NewSource(1)
+			source.RequireCompletionOf([]*materialized.Source{source})
+			ss = c.materializeInput(ss, source)
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -5489,16 +5494,22 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) singleLocalMerge(ss []*Scope) bool {
+	return len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
+		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
+}
+
 func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// TimeWin already produces one ordered stream on the coordinator.
+	// Keep Fill on that stream instead of copying each batch through another merge.
+	if !c.singleLocalMerge(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	arg := constructFill(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
@@ -6239,9 +6250,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	if err != nil {
 		return nil, err
 	}
-	localInput := len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
-		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
-	if len(keys) > 0 || !localInput {
+	if len(keys) > 0 || !c.singleLocalMerge(ss) {
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		ss = []*Scope{c.newMergeScope(ss)}
 	}
@@ -8135,4 +8144,29 @@ func (c *Compile) isCCPRTaskTransaction() bool {
 		}
 	}
 	return false
+}
+
+// materializeInput merges producers into one local, spillable source. The
+// caller defines which producers must finish before its reader may start.
+func (c *Compile) materializeInput(ss []*Scope, source *materialized.Source) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	// CTE step IDs are below this range. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	dispatch := constructDispatchLocal(true, true, false, false, nil)
+	dispatch.MaterializedSource = source
+	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(dispatch)
+	consumer := c.newEmptyMergeScope()
+	consumer.Proc = c.proc.NewNoContextChildProc(0)
+	consumer.PreScopes = []*Scope{producer}
+	reader := merge.NewArgument().WithSinkScan(true)
+	reader.MaterializedSource = source
+	reader.MaterializedReaderID = 0
+	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	consumer.setRootOperator(reader)
+	return []*Scope{consumer}
 }
