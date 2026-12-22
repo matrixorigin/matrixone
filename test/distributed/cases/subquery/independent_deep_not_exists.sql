@@ -14,6 +14,13 @@ where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
     and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = 1)
 ));
 
+-- Quoted tenant IDs must preserve both the assignment and the shadow check.
+select a.id from acct a
+where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
+    select 1 from assignment b where b.acct_id = a.id and b.tenant_id = '1'
+    and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = '1')
+)) order by a.id;
+
 -- A comparison against an untyped NULL cannot match an assignment.
 select a.id from acct a
 where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
