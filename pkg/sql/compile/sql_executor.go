@@ -195,6 +195,7 @@ func (s *sqlExecutor) Exec(
 			},
 			opts.WithSQL(sql))
 		if err != nil {
+			res.Close()
 			return executor.Result{}, err
 		}
 		return res, nil
@@ -455,13 +456,15 @@ func (exec *txnExecutor) exec(
 	defer func() {
 		if statementCtx != nil && statementCtx.Err() != nil {
 			if cause := context.Cause(statementCtx); cause != nil {
-				if moerr.FindTxnUnknown(retErr) == nil {
-					replace := retErr == nil ||
-						errors.Is(retErr, context.Canceled) ||
-						errors.Is(retErr, context.DeadlineExceeded) ||
-						moerr.IsMoErrCode(retErr, moerr.ErrQueryInterrupted) ||
-						(!errors.Is(cause, context.Canceled) &&
-							!errors.Is(cause, context.DeadlineExceeded))
+				if moerr.FindTxnUnknown(retErr) == nil && !moerr.MustRollbackTxn(retErr) {
+					replace := moerr.MustRollbackTxn(cause)
+					if !replace &&
+						errors.Is(statementCtx.Err(), context.Canceled) &&
+						!errors.Is(cause, context.Canceled) {
+						replace = retErr == nil ||
+							errors.Is(retErr, context.Canceled) ||
+							moerr.IsMoErrCode(retErr, moerr.ErrQueryInterrupted)
+					}
 					if replace {
 						retErr = cause
 					}
@@ -473,6 +476,7 @@ func (exec *txnExecutor) exec(
 				bat.Clean(exec.s.mp)
 			}
 			batches = nil
+			execResult = executor.Result{}
 		}
 		if moerr.MustRollbackTxn(retErr) && ownerTxn != nil {
 			if owner, ok := ownerTxn.(client.DeferredTxnRollback); ok {

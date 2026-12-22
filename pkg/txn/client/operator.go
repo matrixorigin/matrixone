@@ -1507,13 +1507,20 @@ func (tc *txnOperator) doWrite(
 	}
 	if commit {
 		if abortErr := tc.abortErr(); abortErr != nil {
-			tc.mu.RLock()
-			closed := tc.mu.closed
-			txnID := tc.reset.txnID
-			tc.mu.RUnlock()
-			if closed {
+			tc.mu.Lock()
+			if tc.mu.terminalAction != txnTerminalActionNone {
+				tc.mu.Unlock()
+				return nil, abortErr
+			}
+			if tc.mu.closed {
+				txnID := tc.reset.txnID
+				tc.mu.Unlock()
 				return nil, moerr.NewTxnClosedNoCtx(txnID)
 			}
+			tc.mu.terminalAction = txnTerminalActionRollbackAfterRunningSQL
+			tc.mu.terminalOutcome = txnTerminalOutcomePending
+			tc.reset.commitErr = abortErr
+			tc.mu.Unlock()
 			rollbackErr := tc.rollback(ctx)
 			if rollbackErr != nil {
 				return nil, errors.Join(abortErr, rollbackErr)
@@ -2535,6 +2542,9 @@ func (tc *txnOperator) openRunSQLAfterRestart() error {
 	defer tc.mu.RUnlock()
 	if tc.mu.closed {
 		return moerr.NewTxnClosedNoCtx(tc.reset.txnID)
+	}
+	if !tc.opts.options.ReadOnly() && tc.markAbortedLocked() {
+		return tc.abortErrLocked()
 	}
 	tc.reset.runSQLTracker.open()
 	// Restart admission deliberately keeps both gates sealed. Publish the new

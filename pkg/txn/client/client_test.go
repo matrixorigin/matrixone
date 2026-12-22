@@ -1584,6 +1584,50 @@ func TestRestartTxnCannotReopenRunSQLAfterConcurrentClose(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed))
 }
 
+func TestRestartTxnCannotReopenRunSQLAfterConcurrentAbort(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	client := NewTxnClient("", newTestTxnSender()).(*txnClient)
+	defer func() { require.NoError(t, client.Close()) }()
+	client.Resume()
+
+	op, err := client.New(
+		context.Background(),
+		timestamp.Timestamp{},
+		WithUserTxn())
+	require.NoError(t, err)
+	operator := op.(*txnOperator)
+	require.NoError(t, operator.Rollback(context.Background()))
+	require.NoError(t, operator.claimRestart())
+	operator.initForRestart(
+		client.newTxnMeta(),
+		client.getTxnOptions([]TxnOption{WithUserTxn()})...)
+	admitted, err := client.doCreateTxn(
+		context.Background(),
+		operator,
+		timestamp.Timestamp{})
+	require.NoError(t, err)
+	require.Same(t, operator, admitted)
+
+	reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	require.True(t, operator.markAbortedIfGeneration(
+		string(operator.reset.txnID), operator.reset.createAt, reason))
+
+	err = client.completeRestartTxn(context.Background(), operator)
+	require.ErrorIs(t, err, reason)
+	require.Zero(t, client.atomic.activeTxnCount.Load())
+	client.mu.RLock()
+	users := client.mu.users
+	client.mu.RUnlock()
+	require.Zero(t, users)
+	operator.mu.RLock()
+	closed := operator.mu.closed
+	operator.mu.RUnlock()
+	require.True(t, closed)
+
+	_, err = operator.TryEnterRunSqlWithTokenAndSQLCause(nil, "select 1")
+	require.ErrorIs(t, err, reason)
+}
+
 func TestRestartTxnFinalizationRejectsClosedClient(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
 	client := NewTxnClient("", newTestTxnSender()).(*txnClient)
@@ -3197,6 +3241,78 @@ func TestAbortedCommitShortCircuitsWorkspaceAndDoesNotRollbackTwice(t *testing.T
 		require.Equal(t, 1, workspace.rollbackCount)
 		_, err = operator.WriteAndCommit(ctx, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed))
+		require.Equal(t, 1, workspace.rollbackCount)
+	})
+}
+
+func TestAbortedCommitPreservesSingleRollbackOwnerWithDeferredRollback(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		op, err := tc.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		operator := op.(*txnOperator)
+		workspace := &blockingRollbackWorkspace{
+			started: make(chan struct{}, 1),
+			release: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		releaseRollback := func() {
+			releaseOnce.Do(func() {
+				close(workspace.release)
+			})
+		}
+		defer releaseRollback()
+		operator.AddWorkspace(workspace)
+
+		_, sqlCancel := context.WithCancelCause(context.Background())
+		defer sqlCancel(nil)
+		token, err := operator.TryEnterRunSqlWithTokenAndSQLCause(sqlCancel, "select sleep(30)")
+		require.NoError(t, err)
+
+		// Commit claims the terminal call and blocks waiting for the running SQL
+		// token to drain.
+		commitErrC := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			commitErrC <- operator.Commit(ctx)
+		}()
+		require.Eventually(t, func() bool {
+			return operator.terminalCall.Load() == uint32(txnTerminalCallActive) &&
+				operator.reset.runSQLTracker.sealed.Load()
+		}, time.Second, time.Millisecond)
+
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		require.True(t, operator.markAbortedIfGeneration(
+			string(operator.reset.txnID), operator.reset.createAt, reason))
+
+		// While Commit is still waiting on the SQL token, the fenced SQL
+		// schedules deferred rollback and then exits the token, releasing both
+		// paths concurrently.
+		operator.RollbackAfterRunningSQL(reason)
+		operator.ExitRunSqlWithToken(token)
+
+		// Hold deferred rollback inside workspace.Rollback (before tc.mu.closed
+		// is set) and verify Commit returns the fence error without starting a
+		// second rollback.
+		select {
+		case <-workspace.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deferred rollback did not start")
+		}
+		select {
+		case commitErr := <-commitErrC:
+			require.ErrorIs(t, commitErr, reason)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Commit did not return while deferred rollback owned cleanup")
+		}
+
+		releaseRollback()
+		require.Eventually(t, func() bool {
+			operator.mu.RLock()
+			defer operator.mu.RUnlock()
+			return operator.mu.closed && operator.mu.terminalOutcome == txnTerminalOutcomeSucceeded
+		}, 2*time.Second, time.Millisecond)
+		require.Zero(t, workspace.commitCount)
 		require.Equal(t, 1, workspace.rollbackCount)
 	})
 }
