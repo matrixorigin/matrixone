@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,27 +69,37 @@ func (m *MockSQLExecutor) ExecTxn(ctx context.Context, execFunc func(txn executo
 	return nil
 }
 
-func TestSqlTxnError(t *testing.T) {
+func installTestSQLExecutor(t *testing.T, exec executor.SQLExecutor) {
+	t.Helper()
+	rt := moruntime.ServiceRuntime("")
+	previous, existed := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+	t.Cleanup(func() {
+		if existed {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+		}
+	})
+}
 
+func TestSqlTxnError(t *testing.T) {
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", m)
+	defer proc.Free()
 	sqlproc := NewSqlProcess(proc)
-	assert.Panics(t, func() {
+	require.PanicsWithValue(t, "missing lock service", func() {
 		RunTxn(sqlproc, func(exec executor.TxnExecutor) error {
 			return nil
 		})
-	}, "logserivce panic")
+	})
 }
 
 func TestSqlTxn(t *testing.T) {
-
-	uuid := ""
-	rt := moruntime.DefaultRuntime()
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &MockSQLExecutor{})
-	moruntime.SetupServiceBasedRuntime(uuid, rt)
-
+	installTestSQLExecutor(t, &MockSQLExecutor{})
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", m)
+	defer proc.Free()
 	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = context.Background()
 	proc.Ctx = context.WithValue(proc.Ctx, defines.TenantIDKey{}, uint32(0))
@@ -106,15 +115,7 @@ func TestSqlTxn(t *testing.T) {
 func TestProcessBackedSQLPropagatesCNLabels(t *testing.T) {
 	const service = ""
 	capturing := &labelCapturingSQLExecutor{}
-	moruntime.SetupServiceBasedRuntime(service, moruntime.DefaultRuntime())
-	rt := moruntime.ServiceRuntime(service)
-	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, capturing)
-	t.Cleanup(func() {
-		if hadPrevious {
-			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
-		}
-	})
+	installTestSQLExecutor(t, capturing)
 
 	proc := testutil.NewProcessWithMPool(t, service, mpool.MustNewZero())
 	proc.Ctx = context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(42))
@@ -159,18 +160,14 @@ func (e *callbackSQLExecutor) Exec(ctx context.Context, _ string, opts executor.
 }
 
 func TestBackgroundSQLStatementOwnership(t *testing.T) {
-	rt := moruntime.DefaultRuntime()
-	moruntime.SetupServiceBasedRuntime(t.Name(), rt)
-	defer moruntime.RemoveServiceBasedRuntime(t.Name(), rt)
-
 	var calls []executor.Options
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &callbackSQLExecutor{exec: func(_ context.Context, opts executor.Options) (executor.Result, error) {
+	installTestSQLExecutor(t, &callbackSQLExecutor{exec: func(_ context.Context, opts executor.Options) (executor.Result, error) {
 		calls = append(calls, opts)
 		return executor.Result{}, nil
 	}})
 	txn := &txnStartTestOperator{}
 	for _, op := range []client.TxnOperator{nil, txn} {
-		proc := NewSqlProcessWithContext(NewSqlContext(t.Context(), t.Name(), op, 0, nil))
+		proc := NewSqlProcessWithContext(NewSqlContext(t.Context(), "", op, 0, nil))
 		_, err := RunSql(proc, "select 1")
 		require.NoError(t, err)
 	}
@@ -185,8 +182,6 @@ func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 	top := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
 	proc.ReplaceTopCtx(top)
 	proc.BuildPipelineContext(top)
@@ -212,14 +207,7 @@ func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
 		require.NoError(t, top.Err())
 		return executor.Result{}, ctx.Err()
 	}}
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
-	t.Cleanup(func() {
-		if hadPrevious {
-			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
-		}
-	})
+	installTestSQLExecutor(t, exec)
 
 	_, err := RunIvfExactSearch(sqlproc, "select 1", keys)
 	require.True(t, called)
@@ -385,8 +373,6 @@ func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 	defer proc.Cancel(nil)
 
 	keys := []byte{0, 0x27, 0x80, 0xff}
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 	calls := 0
 	var native bool
 	capture := &callbackSQLExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
@@ -407,14 +393,7 @@ func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 		}
 		return executor.Result{}, nil
 	}}
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, capture)
-	t.Cleanup(func() {
-		if hadPrevious {
-			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, capture)
-		}
-	})
+	installTestSQLExecutor(t, capture)
 
 	for _, caller := range []*SqlProcess{NewSqlProcess(proc), NewSqlProcessWithContext(NewSqlContext(parent, proc.GetService(), nil, 7, nil))} {
 		caller.IvfMembershipFilter = []byte("outer")
