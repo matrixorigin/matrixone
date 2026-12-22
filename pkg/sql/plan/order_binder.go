@@ -301,7 +301,20 @@ func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 	return makeProjectColRef(b.ctx, pos), nil
 }
 
-func (b *distinctOrderBinder) BindAggFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
+func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _ int32, _ bool) (*plan.Expr, error) {
+	if b.ctx.normalizeGroupingSetDistinct && name == NameGroupConcat {
+		qualified, err := b.ctx.qualifyColumnNames(cloneTreeExpr(astExpr), NoAlias)
+		if err != nil {
+			return nil, err
+		}
+		// Read a direct aggregate operand from the visible branch projection.
+		// Full AST comparison preserves DISTINCT, separator and ORDER BY options.
+		for _, field := range b.ctx.projectByAst {
+			if orderExprEqual(qualified, field.ast) {
+				return b.projectColRef(field.pos)
+			}
+		}
+	}
 	return nil, errDistinctOrderNotProjected
 }
 
@@ -369,6 +382,24 @@ func (b *OrderBinder) selectedGroupConcats() (map[*tree.FuncExpr]int32, error) {
 		}
 	}
 	return slots, nil
+}
+
+// Grouping-set DISTINCT normalizes the visible projects after materialization.
+// Use their original AST nodes to identify direct GROUP_CONCAT outputs, excluding
+// calls nested inside other SELECT expressions or present only in HAVING.
+func (bc *BindContext) directGroupConcatOrderSlots(visibleProjects int) map[*tree.FuncExpr]int32 {
+	slots := make(map[*tree.FuncExpr]int32)
+	for _, field := range bc.projectByAst {
+		if field.pos < 0 || int(field.pos) >= visibleProjects {
+			continue
+		}
+		if fn, ok := groupConcatCall(unwrapParenExpr(field.ast)); ok {
+			if pos, exists := bc.groupConcatByExpr[fn]; exists {
+				slots[fn] = pos
+			}
+		}
+	}
+	return slots
 }
 
 func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectExprs) *OrderBinder {

@@ -4120,7 +4120,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				// As in OrderBinder, a fresh GROUP_CONCAT sort expression may
 				// reuse an exact visible expression. Match after source qualification
 				// and before binding, which would allocate another aggregate slot.
-				if uses, bound := orderGroupConcatUsage(qualifiedOrderExpr, branchCtx.groupConcatByExpr); uses && !bound {
+				usesGroupConcat, bound := orderGroupConcatUsage(qualifiedOrderExpr, branchCtx.groupConcatByExpr)
+				if usesGroupConcat && !bound {
 					for _, field := range branchCtx.projectByAst {
 						if field.pos >= 0 && int(field.pos) < resultLen && orderExprEqual(qualifiedOrderExpr, field.ast) {
 							expr = GetColExpr(ctx.projects[field.pos].Typ, ctx.projectTag, field.pos)
@@ -4132,6 +4133,13 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
+				if usesGroupConcat {
+					// Only directly projected aggregates can be read from the UNION.
+					// The regular projection binder can reuse those slots when a fresh
+					// sort operand has identical aggregate syntax. The remapper still
+					// enforces visibility of every operand, including GROUPING().
+					branchProjectionBinder.orderAggregates = branchCtx.directGroupConcatOrderSlots(resultLen)
+				}
 				branchExpr, bindErr := branchProjectionBinder.BindExpr(qualifiedOrderExpr, 0, true)
 				if bindErr != nil {
 					return 0, bindErr
@@ -8383,18 +8391,26 @@ func orderExprEqual(left, right tree.Expr) bool {
 
 func normalizeOrderExprIdentifiers(expr tree.Expr) tree.Expr {
 	normalized := cloneTreeExpr(expr)
-	walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
-		if fn, ok := node.(*tree.FuncExpr); ok && fn.FuncName != nil {
-			fn.FuncName = tree.NewCStr(fn.FuncName.Compare(), 0)
-		}
-		name, ok := node.(*tree.UnresolvedName)
-		if !ok {
-			return true
-		}
+	normalizeName := func(name *tree.UnresolvedName) {
 		for i := 0; i < name.NumParts; i++ {
 			if name.CStrParts[i] != nil {
 				name.CStrParts[i] = tree.NewCStr(name.CStrParts[i].Compare(), 0)
 			}
+		}
+	}
+	walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
+		switch node := node.(type) {
+		case *tree.FuncExpr:
+			if node.FuncName != nil {
+				node.FuncName = tree.NewCStr(node.FuncName.Compare(), 0)
+			}
+			// Function spelling is part of expression identity, even though
+			// the function reference itself is not a column dependency.
+			if name, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
+				normalizeName(name)
+			}
+		case *tree.UnresolvedName:
+			normalizeName(node)
 		}
 		return true
 	})
@@ -8427,7 +8443,9 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 		case *tree.FuncExpr:
 			// Fresh aggregate and window calls need the original branch scope,
 			// even when every column named by their arguments is visible.
-			if typedExpr.WindowSpec != nil || (typedExpr.FuncName != nil && function.GetFunctionIsAggregateByName(typedExpr.FuncName.Compare())) {
+			name := sqlcompat.ToLower(windowFuncAstName(typedExpr))
+			if typedExpr.WindowSpec != nil || name == "grouping" || function.GetFunctionIsAggregateByName(name) ||
+				function.GetFunctionIsWinFunByName(name) {
 				needsHidden = true
 				return false
 			}
@@ -8706,8 +8724,18 @@ func walkGroupingSetOrderByExpr(astExpr tree.Expr, visit func(tree.Expr) bool) {
 			}
 			visited[pointer] = struct{}{}
 			if value.CanInterface() {
-				if expr, ok := value.Interface().(tree.Expr); ok && !visit(expr) {
-					return
+				if expr, ok := value.Interface().(tree.Expr); ok {
+					if !visit(expr) {
+						return
+					}
+					if fn, ok := expr.(*tree.FuncExpr); ok {
+						// Func.FunctionReference may itself implement tree.Expr,
+						// but names such as ABS are not column operands.
+						walk(reflect.ValueOf(fn.Exprs))
+						walk(reflect.ValueOf(fn.OrderBy))
+						walk(reflect.ValueOf(fn.WindowSpec))
+						return
+					}
 				}
 			}
 			walk(value.Elem())
