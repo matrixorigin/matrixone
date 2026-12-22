@@ -132,6 +132,11 @@ func TestVersionedRangeOpen(t *testing.T) {
 				}
 				w.Header().Set("Last-Modified", "Mon, 21 Dec 2026 00:00:00 GMT")
 				w.Header().Set("ETag", "\""+tag+"\"")
+				w.Header().Set("X-Amz-Version-Id", "v-"+tag)
+				if r.URL.Query().Has("versionId") {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 				if r.Method == http.MethodHead {
 					heads.Add(1)
 					w.Header().Set("Content-Length", "5")

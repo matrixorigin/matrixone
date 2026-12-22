@@ -47,7 +47,7 @@ func (d *diskObjectStorage) checkRawRanges(ctx context.Context, v *IOVector, fil
 	var source *os.File
 	for i := range v.Entries {
 		e := &v.Entries[i]
-		if e.fromCache != cache || len(e.Data) == 0 {
+		if (e.fromCache != cache && !e.reusedRange) || len(e.Data) == 0 {
 			continue
 		}
 		if source == nil {

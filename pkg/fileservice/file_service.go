@@ -222,6 +222,10 @@ type IOEntry struct {
 	// inPrefetchRange marks an entry read within a prefetch range the disk cache
 	// stores in its place.
 	inPrefetchRange bool
+
+	// A range can include both a new fill and bytes from an earlier read.
+	// Such a read is not a full hit, but its reused bytes need validation.
+	reusedRange bool
 }
 
 // ReadAtMostEntry returns a raw stream limited to size bytes (or EOF for -1).

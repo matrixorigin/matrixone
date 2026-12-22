@@ -359,6 +359,9 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	// Take the bytes of each needed block, each once it is known to exist, so bytes past
 	// the end of the object are never allocated. A fill is released once the last needed
 	// block it holds is read.
+	// A run can join an existing fill even after planning a cache miss.
+	// Only a read served entirely by its own fills is known to be fresh.
+	reused := len(own) != len(runs)
 	cached := true
 	// fromFill returns the bytes of b from the fill reading them, holding it while it reads.
 	// It returns nil when they are not read, with the error failing the read.
@@ -409,6 +412,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		if r.index || o != nil && !o.caches() {
 			return nil, nil
 		}
+		reused = true
 		data, _ = d.cachedBytes(ctx, r.filePath, b.start, b.end)
 		return data, nil
 	}
@@ -425,6 +429,9 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 			continue
 		}
 		var data []byte
+		if b.state == blockCached || b.state == blockJoined {
+			reused = true
+		}
 		switch b.state {
 		case blockInFlight, blockJoined:
 			var err error
@@ -449,6 +456,13 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 			out = make([]byte, 0, hi-lo)
 			for _, part := range parts {
 				out = append(out, part...)
+			}
+		}
+	}
+	if reused {
+		for i := range entries {
+			if !entries[i].done {
+				entries[i].reusedRange = true
 			}
 		}
 	}

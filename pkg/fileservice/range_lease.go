@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +48,20 @@ func (i ObjectIdentity) Validate() error {
 		return moerr.NewInvalidInputNoCtx("object identity requires a non-negative size and version ID or ETag")
 	}
 	return nil
+}
+
+// forCurrentRead selects one condition for all ranges of a current-object
+// read. A version-specific GET can require extra permissions. Prefer a
+// single strong ETag, keeping the full identity for planning and cache keys.
+// A suspended bucket's null version can be overwritten in place.
+func (i ObjectIdentity) forCurrentRead() (ObjectIdentity, error) {
+	tag := strings.TrimSpace(i.ETag)
+	if tag != "" && tag != "*" && !strings.HasPrefix(tag, "W/") && !strings.Contains(tag, ",") {
+		i.VersionID = ""
+	} else if i.VersionID == "" || i.VersionID == "null" {
+		return ObjectIdentity{}, moerr.NewInvalidInputNoCtx("conditional read requires a strong object validator")
+	}
+	return i, i.Validate()
 }
 
 // ObjectIdentityFileService is the optional backend capability beneath a

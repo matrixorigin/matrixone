@@ -103,6 +103,7 @@ func (i *IOVector) ReleaseReadResultOnError() {
 		entry.done = false
 		entry.fromCache = nil
 		entry.inPrefetchRange = false
+		entry.reusedRange = false
 	}
 }
 

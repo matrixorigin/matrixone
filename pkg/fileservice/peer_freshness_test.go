@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"testing"
@@ -119,4 +120,30 @@ func TestPeerMutationUsesCurrentObject(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPeerReplacementAcrossPrefetchUnits(t *testing.T) {
+	const unit = 4096
+	reader, storage, original := newPrefetchRangeFS(t, unit, 2*unit)
+	writer, _ := peerFreshnessFS(t, reader.rawStorage.(*diskObjectStorage).path, "")
+
+	// Cold read, then a full hit in the first unit. Leave the next unit cold.
+	require.Equal(t, original[:8], readRangeOf(t, reader, 0, 0, 8))
+	require.EqualValues(t, unit, storage.bytes.Load())
+	require.Equal(t, original[8:16], readRangeOf(t, reader, 0, 8, 8))
+	require.EqualValues(t, unit, storage.bytes.Load())
+
+	ctx := t.Context()
+	replacement := bytes.Repeat([]byte("Z"), len(original))
+	require.NoError(t, writer.Delete(ctx, "object"))
+	require.NoError(t, writer.Write(ctx, IOVector{
+		FilePath: "object", Entries: []IOEntry{{Data: replacement, Size: int64(len(replacement))}},
+	}))
+
+	// A normal read takes four bytes from each unit. Only the second
+	// should need a fill, but all eight must reflect the replacement.
+	got := readRangeOf(t, reader, 0, unit-4, 8)
+	require.EqualValues(t, 2*unit, storage.bytes.Load())
+	require.Equal(t, replacement[unit-4:unit+4], got)
+	require.Equal(t, replacement[:8], readRangeOf(t, reader, 0, 0, 8))
 }

@@ -19,7 +19,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -61,17 +60,14 @@ func (s *S3FS) versionedReader(ctx context.Context, path Path) (*versionedReader
 		return nil, err
 	}
 	id := res.identity
-	// A null version can be overwritten on a versioning-suspended bucket.
-	if id.VersionID == "null" {
-		id.VersionID = ""
-	}
-	if id.Validate() != nil || (id.VersionID == "" && (strings.HasPrefix(id.ETag, "W/") || id.ETag == "*")) {
+	readID, err := id.forCurrentRead()
+	if err != nil {
 		return nil, nil
 	}
 	// '+' is rejected by ParsePath. The private name can never overlap a
 	// user path or a legacy unversioned range, and never reaches storage.
 	digest := sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %d", s.objectNamespace, key, id.VersionID, id.ETag, id.Size)))
-	return &versionedReaderAt{ctx: ctx, fs: s, key: key, id: id, cachePath: Path{File: fmt.Sprintf("+%x", digest)}}, nil
+	return &versionedReaderAt{ctx: ctx, fs: s, key: key, id: readID, cachePath: Path{File: fmt.Sprintf("+%x", digest)}}, nil
 }
 
 type versionedReaderAt struct {
