@@ -5302,7 +5302,10 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if rewriteErr != nil {
 		return nil, rewriteErr
 	}
-	args = rewrittenArgs
+	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
+	if rewriteErr != nil {
+		return nil, rewriteErr
+	}
 	var numericInLeft *Expr
 	if b.ctx != nil {
 		if isMixedNumericInList(name, args) {
