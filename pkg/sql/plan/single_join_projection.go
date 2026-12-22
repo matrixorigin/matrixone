@@ -171,10 +171,13 @@ func isMatchGuard(fn *plan.Function) bool {
 // values. If so, it updates the keys of these joins for the inlined projection.
 func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls) bool {
 	var updated [][]*plan.Expr
+	lost := false
+	isKey := make(map[int32]bool)
 	for nulls := single; nulls != nil; nulls = nulls.outer {
 		var keys []*plan.Expr
 		for _, key := range nulls.keys {
 			if col := key.GetCol(); slices.Contains(project.BindingTags, col.RelPos) {
+				isKey[col.ColPos] = true
 				// Test a column the key reads, not the key: computing the key for a
 				// missing row could fail.
 				keys = appendNullPropagatingColumns(keys, project.ProjectList[col.ColPos])
@@ -182,17 +185,16 @@ func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single
 				keys = append(keys, key)
 			}
 		}
-		if len(keys) == 0 && len(nulls.keys) > 0 {
-			return false
-		}
+		lost = lost || len(keys) == 0 && len(nulls.keys) > 0
 		updated = append(updated, keys)
 	}
-	if single != nil && len(updated[0]) == 0 {
-		// A value no guard can cover does not keep the PROJECT: it is inlined
-		// unguarded, as without this rewrite, and the PROJECT would only hide the
-		// scan from a runtime filter.
-		for _, expr := range project.ProjectList {
-			if !nullPropagatesFromColumn(expr) && builder.canGuard(expr) {
+	if single != nil && (lost || len(updated[0]) == 0) {
+		// Without a key, only a value that needs a guard keeps the PROJECT. One
+		// that needs none, or that no guard can cover, is inlined as without this
+		// rewrite: the PROJECT would only hide the scan from a runtime filter. A
+		// join key is read by the join itself, never above it.
+		for i, expr := range project.ProjectList {
+			if !isKey[int32(i)] && !nullPropagatesFromColumn(expr) && builder.canGuard(expr) {
 				return false
 			}
 		}
@@ -207,6 +209,13 @@ func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single
 // below a SINGLE join above that join. The project passes on the columns they read.
 func (builder *QueryBuilder) liftAboveSingleJoin(project *plan.Node, single *singleJoinNulls, colRefCnt map[[2]int32]int, projMap map[[2]int32]*plan.Expr) {
 	tag := project.BindingTags[0]
+	// A key this PROJECT computes would run for every inner row, while the join
+	// evaluates a residual condition only for candidate matches. Such a key moves
+	// back into the join condition, and the match marker drives the guard.
+	single.keys = slices.DeleteFunc(slices.Clone(single.keys), func(key *plan.Expr) bool {
+		col := key.GetCol()
+		return col.RelPos == tag && project.ProjectList[col.ColPos].GetF() != nil
+	})
 	isKey := func(pos int) bool {
 		for nulls := single; nulls != nil; nulls = nulls.outer {
 			if slices.ContainsFunc(nulls.keys, func(key *plan.Expr) bool {
@@ -327,12 +336,12 @@ func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.E
 		guarded.Typ.NotNullable = false
 		return guarded
 	}
-	// IF with a NULL of the same type keeps a type that CASE does not, such as CHAR.
+	// IF with a NULL of the same type keeps a type that CASE does not, such as CHAR,
+	// and selects GEOMETRY, YEAR, ENUM and SET values without coercing them.
 	nullType := expr.Typ
 	nullType.NotNullable = false
 	if missing, err := makePlan2CastExpr(builder.GetContext(), makePlan2NullConstExprWithType(), nullType); err == nil {
-		guarded, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if",
-			[]*plan.Expr{DeepCopyExpr(matched), DeepCopyExpr(expr), missing})
+		guarded, err = builder.guardTargetLocalExpr(matched, DeepCopyExpr(expr), missing)
 		if err == nil && sameValueType(guarded.Typ, expr.Typ) {
 			guarded.Typ = nullType
 			return guarded

@@ -209,6 +209,12 @@ select o.id, (select date_add(cast('2024-01-01' as char(10)), interval coalesce(
 -- IF with a CHAR NULL guards a whole CHAR value: no argument runs for an unmatched row.
 select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(coalesce(a.id, -9223372036854775807) - 1) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 select o.id, (select if(abs(a.id) > 0, cast('a' as char(3)), cast('b' as char(3))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+-- A computed residual condition runs only for candidate matches, as without the rewrite (abs() overflows on the smallest id).
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
+select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id) as v from null_ext_o o where o.id < 0 order by o.id;
+-- A GEOMETRY constant over a join is NULL for an unmatched row.
+select o.id, st_astext((select st_point(7, 2) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id)) as v from null_ext_o o order by o.id;
 -- The second argument only gives the type: its NULL (id 2) must not look like a missing row.
 select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
 select o.id, (select cast_strict(7, cast(a.n as char(10))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;

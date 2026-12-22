@@ -63,10 +63,14 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		{"type argument in a key", "(select abs(r.r_regionkey) from tpch.region r where cast_strict(1, r.r_regionkey) = n.n_regionkey) as v", lifted},
 		{"type argument in a value", "(select cast_strict(7, r.r_regionkey) " + table, guarded},
 		{"CHAR result of IF", "(select if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3))) " + table, guarded},
-		// No guard keeps a GEOMETRY type: the value is inlined as without this rewrite,
-		// and no PROJECT hides the scan.
-		{"value no guard covers", "(select st_point(coalesce(r.r_regionkey, 7), 2) " + table, plain},
-		{"value no guard covers, NULL without a match", "(select st_point(r.r_regionkey, 2) " + table, plain},
+		// IF selects a GEOMETRY value without coercing it.
+		{"GEOMETRY value", "(select st_point(coalesce(r.r_regionkey, 7), 2) " + table, guarded},
+		{"GEOMETRY value, NULL without a match", "(select st_point(r.r_regionkey, 2) " + table, guarded},
+		{"GEOMETRY constant over a join", "(select st_point(7, 2) " + join, guarded},
+		// A computed residual condition stays in the join, which evaluates it only
+		// for candidate matches. A plain column needs no guard, so nothing stays below.
+		{"computed residual condition", `(select r.r_regionkey from tpch.region r
+			where r.r_regionkey div 2 = n.n_regionkey and abs(r.r_regionkey) > n.n_regionkey) as v`, column},
 		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", lifted},
 		{"aggregate below", `(select abs(d.m) from (select r_name, min(r_regionkey) m, max(r_regionkey) k from tpch.region group by r_name) d
 			where abs(d.k) = n.n_regionkey) as v`, lifted},
@@ -267,5 +271,29 @@ func TestSingleJoinGuardKeepsType(t *testing.T) {
 			}
 			require.True(t, sameValueType(types[0], types[1]), "%v changed to %v", types[0], types[1])
 		})
+	}
+}
+
+// A PROJECT that stays for the match marker computes no join key: the join would
+// evaluate a residual condition only for candidate matches.
+func TestSingleJoinComputesNoKeyBelow(t *testing.T) {
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select (select coalesce(r.r_name, 'x') from tpch.region r
+			where r.r_regionkey div 2 = n.n_regionkey and abs(r.r_regionkey) > n.n_regionkey)
+		from tpch.nation n`)
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	root := query.Nodes[query.Steps[len(query.Steps)-1]]
+	require.True(t, isGuardedValue(root.ProjectList[0]), "the value is guarded")
+	single := query.Nodes[root.Children[0]]
+	require.Equal(t, plan.Node_SINGLE, single.JoinType)
+	nullChild := 1
+	if nodeNullExtendsChild(single, 0) {
+		nullChild = 0
+	}
+	inner := query.Nodes[single.Children[nullChild]]
+	require.Equal(t, plan.Node_PROJECT, inner.NodeType)
+	for _, expr := range inner.ProjectList {
+		require.Nil(t, expr.GetF(), "the PROJECT computes %s", expr.String())
 	}
 }

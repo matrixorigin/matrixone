@@ -477,6 +477,26 @@ select o.id, (select if(abs(a.id) > 0, cast('a' as char(3)), cast('b' as char(3)
 2  ¦  a  𝄀
 3  ¦  a  𝄀
 4  ¦  null
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  30  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id) as v from null_ext_o o where o.id < 0 order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]
+select o.id, st_astext((select st_point(7, 2) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id)) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[12,-1,0]  𝄀
+1  ¦  POINT(7 2)  𝄀
+2  ¦  POINT(7 2)  𝄀
+3  ¦  null  𝄀
+4  ¦  null
 select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  2  𝄀
