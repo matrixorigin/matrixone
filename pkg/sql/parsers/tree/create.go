@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 func init() {
@@ -1076,6 +1077,19 @@ func InheritedEnumSetTypes(table *planpb.TableDef) map[string]planpb.Type {
 
 func NewCreateTable() *CreateTable {
 	return reuse.Alloc[CreateTable](nil)
+}
+
+// ReplaySQL is the canonical catalog and partition-rebuild representation.
+// Preserve clustering after the partition clause even for physical children
+// whose partition option has been removed.
+func (node *CreateTable) ReplaySQL() string {
+	ctx := NewFmtCtx(dialect.MYSQL, WithQuoteIdentifier(), WithSingleQuoteString(), WithReplayableComparisonOps())
+	node.Format(ctx)
+	if node.ClusterByOption != nil {
+		ctx.WriteByte(' ')
+		node.ClusterByOption.Format(ctx)
+	}
+	return ctx.String()
 }
 
 func (node *CreateTable) Format(ctx *FmtCtx) {
@@ -4292,6 +4306,17 @@ func NewSubPartition(n Identifier, o []TableOption) *SubPartition {
 
 type ClusterByOption struct {
 	ColumnList []*UnresolvedName
+}
+
+func (node *ClusterByOption) Format(ctx *FmtCtx) {
+	ctx.WriteString("cluster by (")
+	for i, col := range node.ColumnList {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		col.Format(ctx)
+	}
+	ctx.WriteByte(')')
 }
 
 func NewClusterByOption(c []*UnresolvedName) *ClusterByOption {

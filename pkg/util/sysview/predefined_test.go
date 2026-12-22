@@ -58,6 +58,16 @@ func TestInformationSchemaStatisticsDDL_RestrictsCatalogJoins(t *testing.T) {
 	assert.True(t, strings.Contains(InformationSchemaStatisticsDDL, "`tbl`.`account_id` = current_account_id()"))
 }
 
+func TestInformationSchemaColumnsDDL_UsesConnectorCompatibleDataType(t *testing.T) {
+	ddl := InformationSchemaColumnsDataTypeDDL()
+	expr := "case when mo_show_visible_bin(mc.atttyp,2) = 'BOOL' then 'tinyint' else lower(split_part(split_part(coalesce(mo_show_visible_bin_enum(mc.atttyp,mc.attr_enum),mo_show_visible_bin(mc.atttyp,2)), '(', 1), ' ', 1)) end"
+	assert.Contains(t, ddl, expr+" as DATA_TYPE,")
+	assert.Equal(t, InformationSchemaColumnsDeclaredMetadataDDL(), strings.Replace(ddl, expr, historicalColumnsDataTypeSQL, 1))
+	assert.Contains(t, InformationSchemaColumnsDDL, historicalColumnsDataTypeSQL+" as DATA_TYPE,")
+	assert.Contains(t, InitInformationSchemaSysTables, ddl)
+	assert.NotContains(t, InitInformationSchemaSysTables, InformationSchemaColumnsDeclaredMetadataDDL())
+}
+
 func TestInformationSchemaCharacterSetsData(t *testing.T) {
 	for _, expected := range []string{
 		"('binary','binary','Binary pseudo charset',1)",
@@ -107,6 +117,6 @@ func TestInformationSchemaDeclaredMetadataAndSubPartDDLs(t *testing.T) {
 	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, "mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,")
 	assert.NotContains(t, InformationSchemaStatisticsPrefixSubPartDDL, "NULL AS `SUB_PART`,")
 
-	assert.Contains(t, InitInformationSchemaSysTables, colsDDL)
+	assert.Contains(t, InitInformationSchemaSysTables, InformationSchemaColumnsDataTypeDDL())
 	assert.Contains(t, InitInformationSchemaSysTables, InformationSchemaStatisticsPrefixSubPartDDL)
 }
