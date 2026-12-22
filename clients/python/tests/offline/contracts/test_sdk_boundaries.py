@@ -114,17 +114,28 @@ def test_index_stats_uses_literal_names_and_quoted_table_components():
     assert "`d'b`.`internal``name`" in distribution
 
 
-def test_pinecone_reserved_identifiers():
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_pinecone_reserved_identifiers(asynchronous):
     client = Mock()
-    client.vector_ops = VectorManager(client)
-    schema = SimpleNamespace(rows=[('order', '', '', 'PRI'), ('group',), ('embedding',)])
-    client.execute.side_effect = [schema, ResultSet([], []), schema, None]
-    index = PineconeCompatibleIndex(client, 'items', 'embedding')
-    index._get_index_info = lambda: {'algorithm': 'ivf', 'metric': 'l2'}
-    index.query([1.0])
-    index.delete(['a'])
-    assert 'SELECT `order`, `group`,' in client.execute.call_args_list[1].args[0]
-    assert '`order` IN' in client.execute.call_args_list[-1].args[0]
+    client.vector_ops = (AsyncVectorManager if asynchronous else VectorManager)(client)
+    schema = SimpleNamespace(rows=[('ilike', '', '', 'PRI'), ('minus',), ('v.x',)])
+    info = {'algorithm': 'ivf', 'metric': 'l2', 'dimensions': 1}
+    result = ResultSet(['ilike', 'minus', 'v.x', 'distance'], [('a', 'g', '[1]', 0)])
+    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, result, schema, None])
+    index = PineconeCompatibleIndex(client, 'items', 'v.x')
+    if asynchronous:
+        index._get_index_info_async = AsyncMock(return_value=info)
+        response = await index.query_async([1.0], include_values=True)
+        await index.delete_async(['a'])
+    else:
+        index._get_index_info = Mock(return_value=info)
+        response = index.query([1.0], include_values=True)
+        index.delete(['a'])
+    assert response.matches[0].metadata == {'minus': 'g'}
+    assert response.matches[0].values == [1.0]
+    assert 'SELECT `ilike`, `minus`, `v.x`, l2_distance(`v.x`,' in client.execute.call_args_list[1].args[0]
+    assert '`ilike` IN' in client.execute.call_args_list[-1].args[0]
 
 
 def test_rank_preserves_identifier_and_mode():

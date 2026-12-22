@@ -345,7 +345,7 @@ class PineconeCompatibleIndex:
                     continue
                 if not isinstance(key, str) or key.startswith('$'):
                     raise ValueError('Unsupported operator in filter: ' + str(key))
-                field = sql_identifier(key)
+                field = sql_identifier(key, force=True)
                 operators = value if isinstance(value, dict) else {'$eq': value}
                 if not operators:
                     raise ValueError('A field filter requires at least one operator')
@@ -422,7 +422,7 @@ class PineconeCompatibleIndex:
             data = dict(vector)
             data[self.vector_column] = self._numeric_vector(data[self.vector_column], info['dimensions'])
             columns = list(data)
-            names = [sql_identifier(column) for column in columns]
+            names = [sql_identifier(column, force=True) for column in columns]
             updates = ', '.join(
                 '%s=VALUES(%s)' % (name, name) for column, name in zip(columns, names) if column != id_column
             )
@@ -437,6 +437,17 @@ class PineconeCompatibleIndex:
             sql += ' ON DUPLICATE KEY UPDATE ' + updates
             statements.append(sql)
         return statements
+
+    def _query_projection(self, id_column, columns, include_metadata, include_values):
+        # Pinecone columns are single names, even when they contain dots.
+        select_columns = [id_column]
+        if include_metadata:
+            select_columns.extend(
+                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
+            )
+        if include_values:
+            select_columns.append(self.vector_column)
+        return [sql_identifier(name, force=True) for name in select_columns]
 
     def query(
         self,
@@ -541,22 +552,13 @@ class PineconeCompatibleIndex:
         schema = self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
         id_column, columns = self._schema_columns(schema.rows)
         index_info = self._get_index_info()
-        select_columns = [id_column]
-        if include_metadata:
-            select_columns.extend(
-                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
-            )
-        if include_values:
-            select_columns.append(self.vector_column)
-
-        # Use VectorManager.similarity_search with new API
         results = self.client.vector_ops.similarity_search(
             self.table_name,
-            vector_column=self.vector_column,
+            vector_column=sql_identifier(self.vector_column, force=True),
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=[sql_identifier(name) for name in select_columns],
+            select_columns=self._query_projection(id_column, columns, include_metadata, include_values),
             where_clause=where_clause,
         )
 
@@ -599,22 +601,13 @@ class PineconeCompatibleIndex:
         schema = await self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
         id_column, columns = self._schema_columns(schema.rows)
         index_info = await self._get_index_info_async()
-        select_columns = [id_column]
-        if include_metadata:
-            select_columns.extend(
-                c for c in columns if c.lower() not in (id_column.lower(), self.vector_column.lower())
-            )
-        if include_values:
-            select_columns.append(self.vector_column)
-
-        # Use AsyncVectorManager.similarity_search with new API
         results = await self.client.vector_ops.similarity_search(
             self.table_name,
-            vector_column=self.vector_column,
+            vector_column=sql_identifier(self.vector_column, force=True),
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=[sql_identifier(name) for name in select_columns],
+            select_columns=self._query_projection(id_column, columns, include_metadata, include_values),
             where_clause=where_clause,
         )
 
@@ -622,6 +615,22 @@ class PineconeCompatibleIndex:
         return self._materialize_matches(
             results, id_column, columns, index_info, include_values, include_metadata, namespace
         )
+
+    @staticmethod
+    def _check_delete_support(index_info):
+        # Check if index type supports delete operations
+        if index_info["algorithm"] == "hnsw":
+            raise ValueError(
+                "HNSW index does not support delete operations. "
+                "Only IVF index supports INSERT/UPDATE/DELETE operations."
+            )
+
+    def _delete_statement(self, id_column, ids):
+        from .sql_builder import build_delete_query
+
+        placeholders = ",".join("?" for _ in ids)
+        predicate = f"{sql_identifier(id_column, force=True)} IN ({placeholders})"
+        return build_delete_query(table_name=self.table_name, where_conditions=[predicate], where_params=ids)
 
     def delete(self, ids: List[Any], namespace: str = ""):
         """
@@ -665,24 +674,9 @@ class PineconeCompatibleIndex:
         """
         index_info = self._get_index_info()
 
-        # Check if index type supports delete operations
-        if index_info["algorithm"] == "hnsw":
-            raise ValueError(
-                "HNSW index does not support delete operations. "
-                "Only IVF index supports INSERT/UPDATE/DELETE operations."
-            )
-
+        self._check_delete_support(index_info)
         if ids:
-            # Use unified SQL builder for DELETE
-            from .sql_builder import build_delete_query
-
-            id_column = self._get_id_column()
-            placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{sql_identifier(id_column)} IN ({placeholders})"
-
-            sql, params = build_delete_query(
-                table_name=self.table_name, where_conditions=[where_condition], where_params=ids
-            )
+            sql, params = self._delete_statement(self._get_id_column(), ids)
             self.client.execute(sql, params)
 
     async def delete_async(self, ids: List[Any], namespace: str = ""):
@@ -700,24 +694,9 @@ class PineconeCompatibleIndex:
         """
         index_info = await self._get_index_info_async()
 
-        # Check if index type supports delete operations
-        if index_info["algorithm"] == "hnsw":
-            raise ValueError(
-                "HNSW index does not support delete operations. "
-                "Only IVF index supports INSERT/UPDATE/DELETE operations."
-            )
-
+        self._check_delete_support(index_info)
         if ids:
-            # Use unified SQL builder for DELETE
-            from .sql_builder import build_delete_query
-
-            id_column = await self._get_id_column_async()
-            placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{sql_identifier(id_column)} IN ({placeholders})"
-
-            sql, params = build_delete_query(
-                table_name=self.table_name, where_conditions=[where_condition], where_params=ids
-            )
+            sql, params = self._delete_statement(await self._get_id_column_async(), ids)
             await self.client.execute(sql, params)
 
     def describe_index_stats(self) -> Dict[str, Any]:
