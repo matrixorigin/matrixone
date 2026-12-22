@@ -511,6 +511,11 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		ParallelId:  opBase.ParallelID,
 		MaxParallel: opBase.MaxParallel,
 	}
+	// Preserve the partition operator code and analysis identity while
+	// sharing the MultiUpdate payload, including every projected key slot.
+	if partitioned, ok := op.(*multi_update.PartitionMultiUpdate); ok {
+		op = partitioned.GetMultiUpdate()
+	}
 	switch t := op.(type) {
 	case *insert.Insert:
 		in.Insert = &pipeline.Insert{
@@ -1419,7 +1424,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.TableFunction.IndexReaderParam = opr.TableFunction.IndexReaderParam
 		arg.TableFunction.RuntimeFilterSpecs = opr.TableFunction.RuntimeFilterProbeList
 		op = arg
-	case vm.MultiUpdate:
+	case vm.MultiUpdate, vm.PartitionMultiUpdate:
 		arg := multi_update.NewArgument()
 		t := opr.GetMultiUpdate()
 		arg.SetAffectedRows(t.AffectedRows)
@@ -1459,6 +1464,13 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		}
 
 		op = arg
+		if vm.OpType(opr.Op) == vm.PartitionMultiUpdate {
+			if len(arg.MultiUpdateCtx) == 0 || arg.MultiUpdateCtx[0].TableDef == nil {
+				arg.Release()
+				return nil, moerr.NewInternalErrorNoCtx("missing partition update target")
+			}
+			op = multi_update.NewPartitionMultiUpdate(arg, arg.MultiUpdateCtx[0].TableDef.TblId)
+		}
 
 	case vm.PostDml:
 		t := opr.GetPostDml()

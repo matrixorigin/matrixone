@@ -979,6 +979,32 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 			"CountDeleteAffectRows must stay false when the source op did not set it")
 	})
 
+	t.Run("PartitionMultiUpdate_ProjectedImages", func(t *testing.T) {
+		main := &multi_update.MultiUpdateCtx{
+			TableDef:   &plan.TableDef{TblId: 42},
+			InsertCols: []int{2, 0, 1, 4, 3}, DeleteCols: []int{5, 6}, PartitionCols: []int{2, 7},
+		}
+		op := multi_update.NewPartitionMultiUpdate(&multi_update.MultiUpdate{
+			Action: multi_update.UpdateWriteS3, MultiUpdateCtx: []*multi_update.MultiUpdateCtx{main},
+		}, 42)
+		_, instr, err := convertToPipelineInstruction(op, proc, ctx, 1)
+		require.NoError(t, err)
+		data, err := instr.Marshal()
+		require.NoError(t, err)
+		var wire pipeline.Instruction
+		require.NoError(t, wire.Unmarshal(data))
+		restored, err := convertToVmOperator(&wire, ctx, nil)
+		require.NoError(t, err)
+		defer restored.Release()
+		remote := restored.(*multi_update.PartitionMultiUpdate).GetMultiUpdate()
+		require.True(t, remote.IsRemote)
+		require.Equal(t, multi_update.UpdateWriteS3, remote.Action)
+		require.Equal(t, uint64(42), remote.MultiUpdateCtx[0].TableDef.TblId)
+		require.Equal(t, main.PartitionCols, remote.MultiUpdateCtx[0].PartitionCols)
+		require.Equal(t, main.InsertCols, remote.MultiUpdateCtx[0].InsertCols)
+		require.Equal(t, main.DeleteCols, remote.MultiUpdateCtx[0].DeleteCols)
+	})
+
 	t.Run("MultiUpdate_CountDeleteAffectRows", func(t *testing.T) {
 		op := &multi_update.MultiUpdate{
 			MultiUpdateCtx: []*multi_update.MultiUpdateCtx{

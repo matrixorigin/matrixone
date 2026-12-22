@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/postgresql"
@@ -781,4 +782,23 @@ func TestAddRewriteHints_ParseHintsBug_MismatchedInputs(t *testing.T) {
 	// Provide SQL with only one statement to trigger mismatch
 	err = AddRewriteHints(ctx, stmts, "/*+ {\\\"rewrites\\\": {\\\"db1.t1\\\": \\\"select 1\\\"}} */ select 1")
 	require.ErrorContains(t, err, "parse hints bug")
+}
+
+func TestParsePartitionCreateRequiresBoundGeneratedColumn(t *testing.T) {
+	const ddl = "create table t(id int primary key, `select` int, g int as (coalesce(SELECT, 7)) stored, check(id>0)) partition by hash(id) partitions 4"
+	col := &plan.ColDef{Name: "g", GeneratedCol: &plan.GeneratedCol{IsStored: true}}
+	def := &plan.TableDef{Createsql: ddl, Cols: []*plan.ColDef{{Name: "id"}, {Name: "select"}, col}}
+	_, err := ParsePartitionCreate(t.Context(), def, 1, "PIPES_AS_CONCAT")
+	require.Error(t, err)
+	col.GeneratedCol.Expr = &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+	stmt, err := ParsePartitionCreate(t.Context(), def, 1, "PIPES_AS_CONCAT")
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Same(t, col.GeneratedCol.Expr, stmt.InheritedGenerated["g"].Expr)
+	require.True(t, stmt.InheritedGenerated["g"].AllowPlaceholder)
+	require.Len(t, stmt.Defs, 4)
+	require.EqualValues(t, 4, stmt.PartitionOption.PartBy.Num)
+	def.Createsql = ddl + " partitions 6"
+	_, err = ParsePartitionCreate(t.Context(), def, 1, "")
+	require.Error(t, err)
 }

@@ -983,6 +983,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	correlationNeedsDomain := false
 	hasUngrouped := false
 	foundSet, foundWindow, fallibleWindow := false, false, false
+	fallibleProjection := false
 	unsafeEquality := false
 	unsafeSetValues := false
 	var scans []int32
@@ -1066,9 +1067,19 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		}
 		for _, exprs := range [][]*Expr{node.ProjectList, node.GroupBy, node.BlockFilterList} {
 			for _, expr := range exprs {
-				if hasCorrCol(expr) || (mysqlSpecialDisplayColumn(expr) == nil && !paginationExpressionSafeWithLiteralCasts(expr, true)) {
+				if hasCorrCol(expr) {
 					return false
 				}
+				if mysqlSpecialDisplayColumn(expr) != nil || paginationExpressionSafeWithLiteralCasts(expr, true) {
+					continue
+				}
+				// A repeatable scalar arm can still fail on rows outside its
+				// correlated filter. Keep its projection above the domain join.
+				if kind != plan.SubqueryRef_SCALAR || !inSet || node.NodeType != plan.Node_PROJECT ||
+					!exprHasColRef(expr) || !correlatedScalarDomainRepeatableExpr(expr) {
+					return false
+				}
+				fallibleProjection = true
 			}
 		}
 		for _, filter := range node.FilterList {
@@ -1115,6 +1126,15 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	}
 	if !check(subID, false) || !(foundSet || foundWindow) || len(columns) == 0 {
 		return subID, nil, false, false, nil
+	}
+	if fallibleProjection {
+		if !foundSet || unsafeSetValues || foundWindow || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
+			return subID, nil, false, false, nil
+		}
+		// A common key or a preserved scan can include unrequested rows.
+		// Evaluate each arm once per distinct tuple of actual parameters.
+		needsPartitioning = true
+		outerID = builder.beforeScalarJoins(outerID)
 	}
 	if foundWindow {
 		// Appending a GROUP BY key would lose the implicit empty group.
@@ -1165,6 +1185,17 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	var scanDomain bool
 	if singleSource {
 		outerScan, outerKey, outerFilters, scanDomain = builder.correlatedSetScanDomain(outerID, sourceTag)
+	}
+	// A filtered scan keyed by its own primary key is already an exact,
+	// duplicate-free domain. A preserved side of a join may be a superset.
+	if fallibleProjection && outerID == outerRoot {
+		input := builder.qry.Nodes[outerID]
+		if input.NodeType == plan.Node_FILTER && len(input.Children) == 1 {
+			input = builder.qry.Nodes[input.Children[0]]
+		}
+		if !scanDomain || input != outerScan || !columnSet[[2]int32{sourceTag, outerKey.GetCol().ColPos}] {
+			scanDomain, outerFilters = false, nil
+		}
 	}
 	valueDomainSafe := false
 	var whereFilters []*Expr
@@ -1234,8 +1265,12 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		}
 	}
 	if !scanDomain {
+		mode := ordinarySetDomain
+		if fallibleProjection {
+			mode = scalarSetDomain
+		}
 		if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
-			(!valueDomainSafe && !builder.correlatedSetValueDomainSafe(outerID, columns)) {
+			(!valueDomainSafe && !builder.correlatedSetValueDomainInputSafe(outerID, columns, mode, nil)) {
 			return subID, nil, false, false, nil
 		}
 		if outerKey == nil {
@@ -1251,7 +1286,7 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	guarded := selective
 	if guarded && (demand == nil || hasCorrCol(demand) || !containsOnlyTags(demand, outerTags) ||
 		!paginationExpressionSafeWithLiteralCasts(demand, true)) {
-		if strictKeys || hasUngrouped || fallibleWindow || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
+		if strictKeys || hasUngrouped || fallibleWindow || fallibleProjection || !correlationNeedsDomain || unsafeEquality || len(constrainedFilters) != 0 {
 			return subID, nil, false, false, nil
 		}
 		// The existing total non-equality domain does not require the new
@@ -1291,9 +1326,12 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 		whereFilters = splitPlanConjunctions(ctx.whereFilters)
 	}
 	for _, filter := range whereFilters {
+		// A bound parameter is stable while repeating the original WHERE
+		// within this execution, including its binder-inserted integer cast.
 		safe := containsOnlyTags(filter, outerTags) && !hasCorrCol(filter) &&
-			paginationExpressionSafeWithLiteralCasts(filter, true)
-		if fallibleWindow && !safe {
+			(paginationExpressionSafeWithLiteralCasts(filter, true) ||
+				fallibleProjection && correlatedScalarDomainPredicateSafe(filter))
+		if (fallibleProjection || fallibleWindow) && !safe {
 			current, other := correlatedScalarDomainSubqueries(filter, subID)
 			if !current || other {
 				return subID, nil, false, false, nil
@@ -1317,6 +1355,10 @@ func (builder *QueryBuilder) partitionCorrelatedInput(outerID, subID int32, kind
 	var outerPage *plan.Node
 	if scanDomain {
 		outerPage = builder.repeatableCorrelatedSetPage(outerRoot, outerScan, columns)
+	}
+	// Never evaluate a fallible arm on a superset of the selected page.
+	if fallibleProjection && outerID != outerRoot && outerPage == nil {
+		return subID, nil, false, false, nil
 	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
 		if !scanDomain {

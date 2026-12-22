@@ -108,29 +108,6 @@ func rootSQLModeFromContext(ctx CompilerContext) *string {
 	return parserSQLModeFromContext(ctx)
 }
 
-func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
-	fmtCtx := tree.NewFmtCtx(
-		dialect.MYSQL,
-		tree.WithQuoteIdentifier(),
-		tree.WithSingleQuoteString(),
-		tree.WithReplayableComparisonOps(),
-	)
-	stmt.Format(fmtCtx)
-	// CreateTable.Format does not include ClusterByOption, but rel_createsql is
-	// also consumed when a table is recreated on another node.
-	if stmt.ClusterByOption != nil {
-		fmtCtx.WriteString(" cluster by (")
-		for i, col := range stmt.ClusterByOption.ColumnList {
-			if i > 0 {
-				fmtCtx.WriteString(", ")
-			}
-			col.Format(fmtCtx)
-		}
-		fmtCtx.WriteByte(')')
-	}
-	return fmtCtx.String()
-}
-
 // createTableSQLForCatalog preserves the historical rel_createsql contract for
 // a single-statement request, including comments, constraint names, and exact
 // formatting consumed by SHOW CREATE TABLE. For a multi-statement COM_QUERY,
@@ -155,12 +132,19 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 				invisible = append(invisible, index.IndexName)
 			}
 		}
-		sql, _, err := constructCreateTableSQLWithFormat(ctx, renderDef, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
+		// The SHOW renderer puts clustering last. Append both AST clauses
+		// together so the partition clause precedes CLUSTER BY on replay.
+		base := *renderDef
+		base.ClusterBy = nil
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, &base, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
 		if err != nil {
 			return "", err
 		}
 		if stmt.PartitionOption != nil {
-			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+		}
+		if stmt.ClusterByOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.ClusterByOption, dialect.MYSQL, tree.WithQuoteIdentifier())
 		}
 		return sql, nil
 	}
@@ -169,7 +153,7 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt), nil
+		return stmt.ReplaySQL(), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -187,13 +171,13 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 			if len(statements) == 1 {
 				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
 					// Only the rewritten statement carries the source declarations.
-					return canonicalCreateTableSQL(stmt), nil
+					return stmt.ReplaySQL(), nil
 				}
 				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt), nil
+	return stmt.ReplaySQL(), nil
 }
 
 // CREATE has local FK names before the engine assigns column IDs. Give the
@@ -1114,7 +1098,7 @@ func buildCreateTable(
 	}
 
 	if stmt.PartitionOption != nil {
-		createTable.RawSQL = canonicalCreateTableSQL(stmt)
+		createTable.RawSQL = stmt.ReplaySQL()
 		createTable.TableDef.FeatureFlag |= features.Partitioned
 	}
 
@@ -1396,6 +1380,12 @@ func buildCreateTable(
 		createSQL, err := createTableSQLForCatalog(ctx, stmt, createTable)
 		if err != nil {
 			return nil, err
+		}
+		if stmt.PartitionOption != nil && len(stmt.InheritedGenerated) > 0 {
+			// Physical CREATE reparses RawSQL without inherited options. Give
+			// it the same bound declarations as the catalog, after recovery
+			// of any legacy generated-column placeholders.
+			createTable.RawSQL = createSQL
 		}
 		properties := []*plan.Property{
 			{
@@ -5185,6 +5175,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		alterTable.AlterPartition = &plan.AlterPartitionOption{}
 
 		switch p := stmt.PartitionOption.(type) {
+		case *tree.AlterPartitionCountClause:
+			sql, err := buildPartitionResizeSQL(ctx, tableDef, stmt.Table, p)
+			if err != nil {
+				return nil, err
+			}
+			// Both directions change routing. Rebuild and copy the existing rows.
+			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+			alterTable.RawSQL = sql
 		case *tree.AlterPartitionAddPartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
 			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
@@ -5847,6 +5845,79 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 			},
 		},
 	}, nil
+}
+
+func buildPartitionResizeSQL(
+	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
+) (string, error) {
+	reqCtx := ctx.GetContext()
+	create, err := parsers.ParsePartitionCreate(reqCtx, tableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+	if err != nil {
+		return "", err
+	}
+	defer create.Free()
+	if create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
+		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
+	}
+
+	option := create.PartitionOption
+	coalesce := change.Typ == tree.AlterPartitionCoalescePartition
+	switch option.PartBy.PType.(type) {
+	case *tree.HashType, *tree.KeyType:
+		// HASH and KEY share the count-based partition layout.
+	default:
+		if coalesce {
+			return "", moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
+		}
+		if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
+			return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+		}
+		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	}
+
+	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	if coalesce {
+		if change.Count == 0 {
+			return "", moerr.NewErrCoalescePartitionNoPartition(reqCtx)
+		}
+		if change.Count >= current {
+			return "", moerr.NewErrDropLastPartition(reqCtx)
+		}
+		option.PartBy.Num = current - change.Count
+		// Free the removed definitions along with the rest of the parsed CREATE.
+		if option.PartBy.Num < uint64(len(option.Partitions)) {
+			parts := option.Partitions
+			defer func() { option.Partitions = parts }()
+			option.Partitions = parts[:option.PartBy.Num]
+		}
+	} else {
+		if change.Count == 0 {
+			return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+		}
+		const maxPartitions = 8192
+		if current > maxPartitions || change.Count > maxPartitions-current {
+			return "", moerr.NewErrTooManyPartitions(reqCtx)
+		}
+		option.PartBy.Num = current + change.Count
+		if len(option.Partitions) > 0 {
+			names := make(map[string]struct{}, len(option.Partitions))
+			for _, part := range option.Partitions {
+				names[sqlcompat.ToLower(string(part.Name))] = struct{}{}
+			}
+			for i := current; i < option.PartBy.Num; i++ {
+				name := fmt.Sprintf("p%d", i)
+				if _, exists := names[name]; exists {
+					return "", moerr.NewSameNamePartition(reqCtx, name)
+				}
+				option.Partitions = append(option.Partitions, tree.NewPartition(tree.Identifier(name), nil, nil, nil))
+			}
+		}
+	}
+	redefine := &tree.AlterTable{
+		Table:           table,
+		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
+	}
+	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
 }
 
 func constructAddedPartitionDefs(
