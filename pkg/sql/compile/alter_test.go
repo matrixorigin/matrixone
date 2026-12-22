@@ -92,6 +92,45 @@ func TestShouldUseFixedAlterCopySnapshot(t *testing.T) {
 	require.False(t, shouldUseFixedAlterCopySnapshot(false, true))
 }
 
+func TestSequenceRenameRechecksRelationAfterRetry(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcess(t)
+	proc.Ctx = defines.AttachAccountId(context.Background(), catalog.System_Account)
+	proc.ReplaceTopCtx(proc.Ctx)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithModeIsolation(ctrl, txn.TxnMode_Pessimistic, txn.TxnIsolation_RC)
+	table := &plan2.TableDef{Name: "s", TblId: 1, TableType: catalog.SystemOrdinaryRel}
+	sequence := &plan2.TableDef{Name: "s", TblId: 2, TableType: catalog.SystemSequenceRel}
+	alter := &plan2.AlterTable{
+		Database: "test", TableDef: table, CopyTableDef: table,
+		Actions: []*plan2.AlterTable_Action{{
+			Action: &plan2.AlterTable_Action_AlterName{
+				AlterName: &plan2.AlterTableName{OldName: "s", NewName: "s2"},
+			},
+		}},
+	}
+	scope := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+		DdlType:    plan2.DataDefinition_ALTER_TABLE,
+		Definition: &plan2.DataDefinition_AlterTable{AlterTable: alter},
+	}}}}
+	eng := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "test", proc.Base.TxnOperator).Return(db, nil).Times(2)
+	db.EXPECT().GetDatabaseId(gomock.Any()).Return("7").Times(2)
+	db.EXPECT().Relation(gomock.Any(), "s", nil).Return(rel, nil).Times(2)
+	// The plan still describes a table. Force a definition retry and then
+	// expose its replacement. Neither attempt may reach rel.AlterTable.
+	gomock.InOrder(
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(nil),
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(sequence),
+	)
+	c := NewCompile("test", "test", "alter table s rename to s2", "", "", eng, proc, nil, false, nil, time.Now())
+	c.pn = scope.Plan
+	err := scope.AlterTableInplace(c)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	require.ErrorIs(t, scope.AlterTableInplace(c), ErrSequenceRenameInTxn)
+}
+
 func TestAlterTableHasRename(t *testing.T) {
 	rename := func(oldName, newName string) *plan2.AlterTable_Action {
 		return &plan2.AlterTable_Action{

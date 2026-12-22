@@ -1053,6 +1053,18 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
 
+	// Bind after the role-rule snapshot barrier on every attempt. Reject
+	// before taking the table lock: retaining it in an explicit transaction
+	// would block the autonomous NEXTVAL allocator. Lock conflicts below
+	// retry with a fresh relation before any rename request is applied.
+	// Standalone RENAME TABLE runs ALTER subscopes with its own implicit
+	// commit boundary, even when the session has autocommit disabled.
+	if !isTemp && alterTableHasRename(qry) && c.pn.GetDdl().GetRenameTable() == nil {
+		if err := checkSequenceRenameTxn(c.proc.Ctx, c.proc.GetTxnOperator(), rel); err != nil {
+			return err
+		}
+	}
+
 	tblId := rel.GetTableID(c.proc.Ctx)
 	extra := rel.GetExtraInfo()
 
