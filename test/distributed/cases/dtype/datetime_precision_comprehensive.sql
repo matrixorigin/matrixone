@@ -115,15 +115,30 @@ CREATE TABLE t_datetime_where (
 -- Insert value that will be rounded
 INSERT INTO t_datetime_where VALUES (1, '2024-01-15 12:34:56.789456');
 
--- Expected: 1 (should match with rounded value)
+-- Assignment rounds the stored DATETIME(3) value to milliseconds
+SELECT EXTRACT(MICROSECOND FROM dt3) AS stored_microseconds
+FROM t_datetime_where;
+
+-- Expected: 1 (the exact rounded value matches the stored value)
 SELECT COUNT(*) AS match_with_rounded
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789';
 
--- Expected: 1 (will be converted to DATETIME(3) for comparison)
+-- Expected: 0 (comparison preserves the original fractional literal;
+-- stored 56.789000 is not equal to literal 56.789456)
 SELECT COUNT(*) AS match_with_original
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789456';
+
+-- Expected: 0 (reciprocal equality preserves the same literal precision)
+SELECT COUNT(*) AS match_with_original_reversed
+FROM t_datetime_where
+WHERE '2024-01-15 12:34:56.789456' = dt3;
+
+-- Expected: 1 and 0 (BETWEEN and NOT BETWEEN are complementary at full literal precision)
+SELECT dt3 BETWEEN '2024-01-15 12:34:56.789' AND '2024-01-15 12:34:56.789456' AS between_original,
+       dt3 NOT BETWEEN '2024-01-15 12:34:56.789' AND '2024-01-15 12:34:56.789456' AS not_between_original
+FROM t_datetime_where;
 
 DROP TABLE t_datetime_where;
 
