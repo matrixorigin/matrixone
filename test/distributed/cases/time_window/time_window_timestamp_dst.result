@@ -193,6 +193,14 @@ interval(ts, 45, minute) sliding(30, minute) order by _wstart;
 ➤ _wstart[93,64,0]  ¦  _wend[93,64,0]  ¦  total[3,38,0]  𝄀
 2026-03-08 00:00:00  ¦  2026-03-08 00:45:00  ¦  82  𝄀
 2026-03-08 07:00:00  ¦  2026-03-08 07:45:00  ¦  447
+truncate table tw_sparse;
+insert into tw_sparse values ('2026-03-07 20:40:00', 1), ('2026-03-08 03:35:00', 2);
+select _wstart, _wend, sum(n) as total from tw_sparse
+interval(ts, 55, minute) sliding(30, minute) order by _wstart;
+➤ _wstart[93,64,0]  ¦  _wend[93,64,0]  ¦  total[3,38,0]  𝄀
+2026-03-07 20:40:00  ¦  2026-03-07 21:35:00  ¦  1  𝄀
+2026-03-08 03:00:00  ¦  2026-03-08 04:00:00  ¦  2  𝄀
+2026-03-08 03:10:00  ¦  2026-03-08 04:05:00  ¦  2
 set time_zone = '+00:00';
 insert into tw_sparse values ('2026-11-01 03:00:00', 1), ('2026-11-01 06:05:00', 2);
 set time_zone = 'America/New_York';

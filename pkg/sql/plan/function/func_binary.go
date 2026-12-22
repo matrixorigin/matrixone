@@ -1905,9 +1905,8 @@ func TimestampWindowEnd(start, next types.Timestamp, width, slide, phase int64, 
 }
 
 // NextTimestampWindow returns the next instant on the civil grid phase+k*step.
-// For sparse input, skip labels at or before cutoff. Their windows have
-// already ended when the input's civil time reaches cutoff+width. Scan zone
-// spans in instant order because labels can repeat when the clock goes back.
+// For sparse input, cutoff is the row's civil time minus the window width.
+// Scan spans in instant order because labels can repeat at a backward jump.
 func NextTimestampWindow(value types.Timestamp, step, phase, cutoff int64, loc *time.Location) types.Timestamp {
 	if step <= 0 || value == types.ZeroTimestamp {
 		return value
@@ -1934,9 +1933,15 @@ func NextTimestampWindow(value types.Timestamp, step, phase, cutoff int64, loc *
 		_, after := next.Zone()
 		label := int64(value) + int64(after)*types.MicroSecsPerSec
 		remainder := (label - phase) % step
-		// All skipped labels collapse onto the transition. Use the latest
-		// nominal label to keep the next start and end aligned with the grid.
-		if (remainder == 0 || remainder <= int64(after-offset)*types.MicroSecsPerSec) && label-remainder > cutoff {
+		if remainder == 0 && label > cutoff {
+			return value
+		}
+		// A collapsed start can end later than its nominal label + width:
+		// TimestampWindowEnd aligns the end at or after the next start.
+		// Keep it for exact evaluation if the next grid point could be
+		// beyond cutoff. Compare distances to avoid overflowing label+step.
+		if after > offset && remainder <= int64(after-offset)*types.MicroSecsPerSec &&
+			(label > cutoff || cutoff-label < step-remainder) {
 			return value
 		}
 		t = next

@@ -167,6 +167,12 @@ insert into tw_sparse values ('2026-03-08 00:22:00', 82), ('2026-03-08 07:27:00'
 select _wstart, _wend, sum(n) as total from tw_sparse
 interval(ts, 45, minute) sliding(30, minute) order by _wstart;
 
+-- The collapsed 03:00 start and the 03:10 start both contain 03:35.
+truncate table tw_sparse;
+insert into tw_sparse values ('2026-03-07 20:40:00', 1), ('2026-03-08 03:35:00', 2);
+select _wstart, _wend, sum(n) as total from tw_sparse
+interval(ts, 55, minute) sliding(30, minute) order by _wstart;
+
 -- The second 01:05 during a fold must still belong to a slide.
 set time_zone = '+00:00';
 insert into tw_sparse values ('2026-11-01 03:00:00', 1), ('2026-11-01 06:05:00', 2);
