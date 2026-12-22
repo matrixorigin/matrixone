@@ -16,16 +16,15 @@ package compile
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
-	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
@@ -77,7 +76,6 @@ func TestCanceledUnstartedScopeDrainsOtherStep(t *testing.T) {
 			}
 
 			const batches = 5
-			require.True(t, parent.drainsOtherSteps())
 			for range batches {
 				require.True(t, edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()))
 			}
@@ -137,27 +135,42 @@ func TestCrossStepInputs(t *testing.T) {
 	require.Same(t, step.Proc.Reg.MergeReceivers[0], inputs[0])
 }
 
-// The other step can fail first only because it is drained. The query reports
-// the failure of the step that drains it, whichever comes first.
-func TestPreferDrainingStep(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	txnOperator := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
-	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{Isolation: txn.TxnIsolation_RC}).AnyTimes()
-	proc.Base.TxnOperator = txnOperator
-	c := &Compile{proc: proc}
-	reader := scopeRunResult{err: moerr.NewInternalErrorNoCtx("reader"),
-		scope: &Scope{PreScopes: []*Scope{{drainsOtherStep: true}}}}
-	other := scopeRunResult{err: moerr.NewInternalErrorNoCtx("other"), scope: &Scope{}}
-	require.Equal(t, reader, c.preferDrainingStep(other, reader))
-	require.Equal(t, reader, c.preferDrainingStep(reader, other))
+// A branch of a lazy UNION ALL can fail after a LIMIT has stopped the union. The
+// branch that never started then needs no drain: it would let the other step run
+// on, and an error of that step could replace the one of the branch.
+func TestLazyBranchFailureDrainsNoOtherStep(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fails=%t", fails), func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			edge := process.NewPipelineEdge(1, 0)
+			edge.CrossStep = true
+			reader := newLazyUnionAllLeaf(c, merge.NewArgument())
+			reader.Proc.Reg.MergeReceivers = []*process.WaitRegister{edge}
+			var root *Scope
+			first := colexec.NewMockOperator().WithBatchs([]*batch.Batch{newLazyUnionAllInt8Batch(c, 1)}).
+				WithBatchCallback(func(int) {
+					root.Proc.Cancel(process.ErrPipelineStopped)
+					if fails {
+						panic("failed branch")
+					}
+				})
+			root = c.compileUnionAll(&planpb.Node{}, []*Scope{newLazyUnionAllLeaf(c, first)}, []*Scope{reader}, true)[0]
+			c.scopes = []*Scope{root}
+			c.InitPipelineContextToExecuteQuery()
 
-	// Without a drain, or if the reader only saw the cancellation, the first
-	// failure stays.
-	plain := scopeRunResult{err: reader.err, scope: &Scope{}}
-	require.Equal(t, other, c.preferDrainingStep(other, plain))
-	canceled := scopeRunResult{err: context.Canceled, scope: reader.scope}
-	require.Equal(t, other, c.preferDrainingStep(other, canceled))
-	retry := scopeRunResult{err: moerr.NewTxnNeedRetryNoCtx(), scope: &Scope{}}
-	require.Equal(t, retry, c.preferDrainingStep(retry, reader))
-	require.Equal(t, reader, c.preferDrainingStep(scopeRunResult{scope: &Scope{}}, reader))
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			require.True(t, edge.SendDataDirect(ctx, batch.NewWithSize(0), c.proc.Mp()))
+			err := root.MergeRun(c)
+			if fails {
+				require.ErrorContains(t, err, "failed branch")
+			} else {
+				require.NoError(t, err)
+			}
+			edge.SendEnd()
+			c.crossStepDrains.Wait()
+			require.Equal(t, fails, len(edge.Ch2) == 1)
+			freeLazyUnionAllTestScope(c, root)
+		})
+	}
 }
