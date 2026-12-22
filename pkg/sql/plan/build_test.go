@@ -7116,7 +7116,7 @@ func TestInsertRowAliasSourceColumns(t *testing.T) {
 	stmt := &tree.Insert{RowAlias: &tree.AliasClause{Alias: "n"}}
 	alias, err := resolveInsertAlias(ctx, stmt, def)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{"id": "id", "v": "v"}, alias.columns)
+	require.Equal(t, map[string]string{"id": "id", "g": "g", "v": "v"}, alias.columns)
 	b := NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
 	for table, tag := range map[string]int32{"t": 10, "n": 20} {
 		ref := tree.NewUnresolvedName(tree.NewCStr(table, 1), tree.NewCStr("v", 1))
@@ -7125,6 +7125,50 @@ func TestInsertRowAliasSourceColumns(t *testing.T) {
 		require.Equal(t, tag, expr.GetCol().RelPos)
 		require.Equal(t, int32(2), expr.GetCol().ColPos)
 	}
+
+	// The visible generated column occupies an alias slot but not a VALUES slot.
+	stmt.RowAlias.Cols = tree.IdentifierList{"i", "z", "x"}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"i": "id", "z": "g", "x": "v"}, alias.columns)
+	stmt.Columns = tree.IdentifierList{"id", "v"}
+	stmt.RowAlias.Cols = tree.IdentifierList{"i", "x"}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"i": "id", "x": "v"}, alias.columns)
+}
+
+func TestInsertRowAliasGeneratedDefaults(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	_, err := runOneStmt(opt, t, "insert into t_on_update_gen values () as n(i,x,ts,z) on duplicate key update val=n.x")
+	require.NoError(t, err)
+	_, err = runOneStmt(opt, t, "insert into t_on_update_gen values () as n(i,x,ts) on duplicate key update val=n.x")
+	require.ErrorContains(t, err, "insert column alias count does not match the target list")
+}
+
+func TestInsertRowAliasCatalogKeys(t *testing.T) {
+	// U+1C89 and U+1C8A are distinct under the catalog's Unicode 15 rules.
+	const upper, lower = "\u1c89", "\u1c8a"
+	ctx := context.Background()
+	def := &TableDef{
+		Name: "c", Cols: []*ColDef{{Name: "id"}, {Name: upper}, {Name: "v"}},
+		Name2ColIndex: map[string]int32{"id": 0, upper: 1, "v": 2},
+	}
+	stmt := &tree.Insert{RowAlias: &tree.AliasClause{Alias: "n"}}
+	alias, err := resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	b := NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
+	ref := tree.NewUnresolvedName(tree.NewCStr("N", 1), tree.NewCStr(upper, 1))
+	expr, err := b.BindColRef(ref, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, upper, expr.GetCol().Name)
+	require.Equal(t, int32(1), expr.GetCol().ColPos)
+	require.Equal(t, int32(20), expr.GetCol().RelPos)
+	stmt.Columns = tree.IdentifierList{"ID", "V"}
+	stmt.RowAlias.Cols = tree.IdentifierList{upper, lower}
+	alias, err = resolveInsertAlias(ctx, stmt, def)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{upper: "id", lower: "v"}, alias.columns)
 }
 
 func TestInsertRowAliasValidation(t *testing.T) {

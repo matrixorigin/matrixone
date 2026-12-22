@@ -35,4 +35,16 @@ insert into t(id,v) values (3,default) as n on duplicate key update v=n.v+1;
 select count(*) from t where id=3 and v=8;
 ➤ count(*)[-5,64,0]  𝄀
 1
+create table gen_alias(id int default 1 primary key, v int default 7, g int generated always as (v+1) stored);
+insert into gen_alias(id,v) values (1,20);
+insert into gen_alias values () as n(i,x,z) on duplicate key update v=n.x;
+select count(*) from gen_alias where id=1 and v=7 and g=8;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table c(id int primary key, `Ᲊ` int, v int);
+insert into c values (1,2,0);
+insert into c values (1,5,0) as n on duplicate key update v=n.`Ᲊ`;
+select count(*) from c where id=1 and `Ᲊ`=2 and v=5;
+➤ count(*)[-5,64,0]  𝄀
+1
 drop database row_alias_odku;

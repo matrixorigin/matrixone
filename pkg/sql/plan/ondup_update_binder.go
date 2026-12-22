@@ -16,10 +16,10 @@ package plan
 
 import (
 	"context"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -119,15 +119,17 @@ type insertRowAlias struct {
 
 func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableDef) (*insertRowAlias, error) {
 	a := &insertRowAlias{name: string(stmt.RowAlias.Alias)}
-	if strings.EqualFold(a.name, def.Name) {
+	if sqlcompat.EqualFold(a.name, def.Name) {
 		return nil, moerr.NewInvalidInputf(ctx, "not unique table/alias: '%s'", a.name)
 	}
 	// SET is normalized to an explicit target list by the parser. Do not
 	// expose omitted columns just because the projection supplies defaults.
 	targets := stmt.Columns
 	if targets == nil {
+		// Unlike the writable VALUES slots, the implicit row alias exposes
+		// every visible column, including materialized generated columns.
 		for _, col := range def.Cols {
-			if !col.Hidden && col.GeneratedCol == nil {
+			if !col.Hidden {
 				targets = append(targets, tree.Identifier(col.Name))
 			}
 		}
@@ -141,11 +143,16 @@ func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableD
 	}
 	a.columns = make(map[string]string, len(targets))
 	for i, name := range names {
-		key := strings.ToLower(string(name))
+		key := sqlcompat.ToLower(string(name))
 		if _, dup := a.columns[key]; dup {
 			return nil, moerr.NewErrDupFieldName(ctx, name)
 		}
-		a.columns[key] = strings.ToLower(string(targets[i]))
+		target := string(targets[i])
+		if stmt.Columns != nil {
+			// Implicit targets already carry the catalog key.
+			target = sqlcompat.ToLower(target)
+		}
+		a.columns[key] = target
 	}
 	return a, nil
 }
@@ -153,10 +160,10 @@ func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableD
 // Only the destination table can qualify an assignment target or an old-row
 // reference. The incoming row alias is visible solely in RHS expressions.
 func (b *OndupUpdateBinder) checkTargetQualifier(ref *tree.UnresolvedName) error {
-	if db := ref.DbName(); db != "" && !strings.EqualFold(db, b.tableDef.DbName) {
+	if db := ref.DbName(); db != "" && !sqlcompat.EqualFold(db, b.tableDef.DbName) {
 		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s.%s'", db, ref.TblName())
 	}
-	if table := ref.TblName(); table != "" && !strings.EqualFold(table, b.tableDef.Name) {
+	if table := ref.TblName(); table != "" && !sqlcompat.EqualFold(table, b.tableDef.Name) {
 		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s'", table)
 	}
 	return nil
@@ -168,9 +175,9 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 	if b.ctx != nil && b.ctx.insertAlias != nil {
 		a := b.ctx.insertAlias
 		qualifier := astExpr.TblName()
-		mapped, exists := a.columns[strings.ToLower(colName)]
+		mapped, exists := a.columns[sqlcompat.ToLower(colName)]
 		switch {
-		case strings.EqualFold(qualifier, a.name):
+		case sqlcompat.EqualFold(qualifier, a.name):
 			if astExpr.NumParts != 2 || !exists {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "unknown row alias column '%s'", colName)
 			}
