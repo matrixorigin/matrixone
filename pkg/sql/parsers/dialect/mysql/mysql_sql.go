@@ -26913,8 +26913,9 @@ yydefault:
 	case 1063:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7500
+//line mysql_sql.y:7499
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[2].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[1].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -26963,16 +26964,18 @@ yydefault:
 	case 1068:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7544
+//line mysql_sql.y:7543
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			yyLOCAL = tree.NewSelect(&tree.ValuesClause{Rows: yyDollar[2].rowsExprsUnion(), RowWord: true}, yyDollar[3].orderByUnion(), yyDollar[4].limitUnion())
 		}
 		yyVAL.union = yyLOCAL
 	case 1069:
 		yyDollar = yyS[yypt-7 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7550
+//line mysql_sql.y:7549
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[1].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -26992,8 +26995,9 @@ yydefault:
 	case 1070:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7567
+//line mysql_sql.y:7566
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[1].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27013,8 +27017,9 @@ yydefault:
 	case 1071:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7584
+//line mysql_sql.y:7583
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[1].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27076,8 +27081,9 @@ yydefault:
 	case 1074:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7635
+//line mysql_sql.y:7634
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[1].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27097,8 +27103,9 @@ yydefault:
 	case 1075:
 		yyDollar = yyS[yypt-8 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7652
+//line mysql_sql.y:7651
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[4].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[2].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27118,8 +27125,9 @@ yydefault:
 	case 1076:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7669
+//line mysql_sql.y:7668
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[2].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27139,8 +27147,9 @@ yydefault:
 	case 1077:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7686
+//line mysql_sql.y:7685
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[2].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27181,8 +27190,9 @@ yydefault:
 	case 1079:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		var yyLOCAL *tree.Select
-//line mysql_sql.y:7720
+//line mysql_sql.y:7719
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel(yyDollar[2].selectStatementUnion())
 			if intoErr != "" {
 				yylex.Error(intoErr)
@@ -27853,8 +27863,9 @@ yydefault:
 	case 1146:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.SelectStatement
-//line mysql_sql.y:8168
+//line mysql_sql.y:8167
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			yyLOCAL = &tree.ParenSelect{Select: tree.NewSelect(yyDollar[2].selectStatementUnion(), yyDollar[3].orderByUnion(), yyDollar[4].limitUnion())}
 		}
 		yyVAL.union = yyLOCAL
@@ -27917,8 +27928,9 @@ yydefault:
 	case 1154:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.SelectStatement
-//line mysql_sql.y:8207
+//line mysql_sql.y:8206
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			yyLOCAL = &tree.ParenSelect{Select: tree.NewSelect(yyDollar[2].selectStatementUnion(), yyDollar[3].orderByUnion(), yyDollar[4].limitUnion())}
 		}
 		yyVAL.union = yyLOCAL
@@ -28127,7 +28139,7 @@ yydefault:
 		var yyLOCAL tree.SelectStatement
 //line mysql_sql.y:8345
 		{
-			yylex.(*Lexer).markDigestToken(yyDollar[1].pos, digestHintPrefix)
+			yylex.(*Lexer).markDigestSelect(yyDollar[1].pos, yyDollar[7].groupByUnion())
 			yyLOCAL = &tree.SelectClause{
 				Distinct:   tree.QuerySpecOptionDistinct&yyDollar[2].selectOptionsUnion() != 0,
 				Exprs:      yyDollar[3].selectExprsUnion(),
@@ -28727,8 +28739,9 @@ yydefault:
 	case 1241:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:8777
+//line mysql_sql.y:8776
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[3].orderByUnion())
 			stmt := &tree.ValuesStatement{
 				Rows:    yyDollar[2].rowsExprsUnion(),
 				OrderBy: yyDollar[3].orderByUnion(),
@@ -37438,8 +37451,9 @@ yydefault:
 	case 2201:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14620
+//line mysql_sql.y:14619
 		{
+			yylex.(*Lexer).markDigestToken(yyDollar[3].pos, digestOrdinal)
 			index, ok := signedIntegral(yylex, yyDollar[3].item)
 			if !ok {
 				goto ret1
@@ -37450,8 +37464,9 @@ yydefault:
 	case 2202:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:14626
+//line mysql_sql.y:14625
 		{
+			yylex.(*Lexer).markDigestToken(yyDollar[2].pos, digestOrdinal)
 			index, ok := valueIndexFromFloatToken(yylex, yyDollar[2].str)
 			if !ok {
 				goto ret1
@@ -38673,7 +38688,7 @@ yydefault:
 	case 2313:
 		yyDollar = yyS[yypt-9 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:15477
+//line mysql_sql.y:15476
 		{
 			functionName := yyDollar[1].str
 			arguments := yyDollar[4].exprsUnion()
@@ -38705,6 +38720,7 @@ yydefault:
 			if yyDollar[8].orderByUnion() != nil {
 				orderBy = yyDollar[8].orderByUnion()
 			}
+			yylex.(*Lexer).markDigestOrderBy(orderBy)
 			yyLOCAL = &tree.FuncExpr{
 				Func:        tree.FuncName2ResolvableFunctionReference(name),
 				FuncName:    tree.NewCStr(yyDollar[1].str, 1),
@@ -39248,8 +39264,9 @@ yydefault:
 	case 2352:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL *tree.FuncExpr
-//line mysql_sql.y:15915
+//line mysql_sql.y:15914
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[4].orderByUnion())
 			// An aggregate's ORDER BY: the binder takes it for a user-defined
 			// aggregate and refuses it elsewhere.
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
@@ -40546,7 +40563,7 @@ yydefault:
 	case 2555:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.Expr
-//line mysql_sql.y:16853
+//line mysql_sql.y:16852
 		{
 			str := yyDollar[1].str
 			switch v := yyDollar[1].item.(type) {
@@ -40558,6 +40575,7 @@ yydefault:
 				yylex.Error("parse integral fail")
 				goto ret1
 			}
+			yylex.(*Lexer).markDigestInteger(yyDollar[1].pos, yyLOCAL)
 		}
 		yyVAL.union = yyLOCAL
 	case 2556:

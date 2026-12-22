@@ -7496,8 +7496,8 @@ force_quote_list:
 // simple_select so TABLE query terms can be composed with UNION without
 // introducing reduce/reduce conflicts.
 table_stmt:
-    table_query_expr order_by_opt query_limit_opt
-    {
+    table_query_expr order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($2)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7540,14 +7540,14 @@ ctas_select_stmt:
     {
         $$ = $1
     }
-|   VALUES row_constructor_list order_by_opt query_limit_opt
-    {
+|   VALUES row_constructor_list order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = tree.NewSelect(&tree.ValuesClause{Rows: $2, RowWord: true}, $3, $4)
     }
 
 select_no_parens:
-    simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt
-    {
+    simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7563,8 +7563,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_clause select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_clause select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7580,8 +7580,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_opt limit_clause rank_opt select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_opt limit_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7631,8 +7631,8 @@ select_no_parens:
             return 1
         }
     }
-|   select_with_parens time_window_opt order_by_clause offset_clause rank_opt select_into_param_opt
-    {
+|   select_with_parens time_window_opt order_by_clause offset_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($1)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7648,8 +7648,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt
-    {
+|   with_clause simple_select time_window_opt order_by_opt query_limit_opt rank_opt select_into_param_opt select_lock_opt {
+        yylex.(*Lexer).markDigestOrderBy($4)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7665,8 +7665,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_clause select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_clause select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7682,8 +7682,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_opt limit_clause rank_opt select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_opt limit_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -7716,8 +7716,8 @@ select_no_parens:
             return 1
         }
     }
-|   with_clause select_with_parens order_by_clause offset_clause rank_opt select_into_param_opt
-    {
+|   with_clause select_with_parens order_by_clause offset_clause rank_opt select_into_param_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
         if intoErr != "" {
             yylex.Error(intoErr)
@@ -8164,8 +8164,8 @@ simple_select:
 // simple-select path, and preserve top-level VALUES as the existing
 // ValuesStatement AST.
 table_query_subquery:
-    '(' table_query_expr order_by_opt query_limit_opt ')'
-    {
+    '(' table_query_expr order_by_opt query_limit_opt ')' {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = &tree.ParenSelect{Select: tree.NewSelect($2, $3, $4)}
     }
 
@@ -8203,8 +8203,8 @@ table_query_term:
     }
 
 values_query_subquery:
-    '(' values_query_expr order_by_opt query_limit_opt ')'
-    {
+    '(' values_query_expr order_by_opt query_limit_opt ')' {
+        yylex.(*Lexer).markDigestOrderBy($3)
         $$ = &tree.ParenSelect{Select: tree.NewSelect($2, $3, $4)}
     }
 
@@ -8343,7 +8343,7 @@ union_op:
 
 simple_select_clause:
     SELECT select_options_opt select_expression_list select_into_param_opt from_opt where_expression_opt group_by_opt having_opt window_clause_opt {
-        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
+        yylex.(*Lexer).markDigestSelect($<pos>1, $7)
         $$ = &tree.SelectClause{
             Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
             Exprs: $3,
@@ -8773,8 +8773,8 @@ tolerance_opt:
     }
 
 values_stmt:
-    VALUES row_constructor_list order_by_opt query_limit_opt
-    {
+    VALUES row_constructor_list order_by_opt query_limit_opt {
+        yylex.(*Lexer).markDigestOrderBy($3)
         stmt := &tree.ValuesStatement{
             Rows: $2,
             OrderBy: $3,
@@ -14616,14 +14616,14 @@ simple_expr:
     {
         $$ = $1
     }
-|   function_call_generic '.' INTEGRAL
-    {
+|   function_call_generic '.' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestOrdinal)
         index, ok := signedIntegral(yylex, $3)
         if !ok { goto ret1 }
         $$ = tree.NewValueOfIndex($1, index)
     }
-|   function_call_generic FLOAT
-    {
+|   function_call_generic FLOAT {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestOrdinal)
         index, ok := valueIndexFromFloatToken(yylex, $<str>2)
         if !ok { goto ret1 }
         $$ = tree.NewValueOfIndex($1, index)
@@ -15474,8 +15474,7 @@ window_definition:
     }
 
 function_call_aggregate:
-    GROUP_CONCAT '(' func_type_opt expression_list order_by_opt separator_opt ')' within_group_opt window_spec_opt
-	    {
+    GROUP_CONCAT '(' func_type_opt expression_list order_by_opt separator_opt ')' within_group_opt window_spec_opt {
 	        functionName := $1
 	        arguments := $4
 	        separator := tree.Expr(tree.NewNumVal($6, $6, false, tree.P_char))
@@ -15506,6 +15505,7 @@ function_call_aggregate:
 	        if $8 != nil {
 	            orderBy = $8
 	        }
+	        yylex.(*Lexer).markDigestOrderBy(orderBy)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
             FuncName: tree.NewCStr($1, 1),
@@ -15912,8 +15912,8 @@ function_call_generic:
             WindowSpec: $5,
         }
     }
-|   generic_function_name '(' expression_list order_by_clause ')'
-    {
+|   generic_function_name '(' expression_list order_by_clause ')' {
+        yylex.(*Lexer).markDigestOrderBy($4)
         // An aggregate's ORDER BY: the binder takes it for a user-defined
         // aggregate and refuses it elsewhere.
         name := tree.NewUnresolvedColName($1)
@@ -16850,8 +16850,7 @@ literal:
     {
         $$ = tree.NewNumVal($1, $1, false, tree.P_char)
     }
-|   INTEGRAL
-    {
+|   INTEGRAL {
         str := $<str>1
         switch v := $1.(type) {
         case uint64:
@@ -16862,6 +16861,7 @@ literal:
             yylex.Error("parse integral fail")
             goto ret1
         }
+        yylex.(*Lexer).markDigestInteger($<pos>1, $$)
     }
 |   FLOAT
     {

@@ -18,6 +18,7 @@ MatrixOne's grammar and keyword set differ from MySQL's (and MySQL's own digest 
 2. **Structural Distinction**: Before truncation, statements that differ in SQL structure (clauses, tables/columns, operators, expression shapes, or `SELECT` projection arity) produce **different** digest text.
 3. **Readable MySQL-Style Normalization**:
    - Literals normalize to `?` (`TRUE` / `FALSE` and syntactic `NULL` such as `IS [NOT] NULL`, `ON DELETE/UPDATE SET NULL`, and DDL `NULL`/`NOT NULL` column attributes remain keywords).
+   - Output references retain their numeric position. Both `f(x).1` and `f(x). 1` end in `. 1`. Bare integer positions in query `ORDER BY` and aggregate argument ordering stay visible. `GROUP BY` also recognizes parenthesized and unary-plus positions. Numeric constants in window ordering, DML ordering and arithmetic expressions remain placeholders.
    - Identifiers are backtick-quoted. Keywords are uppercased. User variables normalize to `@?` and system variables normalize scope prefixes (`@@GLOBAL . \`var\``).
    - Quoted names, including roles, collation names and Iceberg references, retain their identifier spelling. Passwords and string option values remain placeholders. Numeric signs in `CREATE SEQUENCE` and `ALTER SEQUENCE` options normalize with their integer operands.
    - An `IN` list of scalar literals collapses to `IN (...)`. An `IN` list of equal-width literal rows keeps one placeholder per column, as in `IN ( ( ? , ? ) , ... )`, regardless of the number of rows.

@@ -954,6 +954,49 @@ func TestComputeStatementDigestTextNameAndSequenceOptions(t *testing.T) {
 	}
 }
 
+func TestComputeStatementDigestTextOrdinals(t *testing.T) {
+	digest := func(t *testing.T, sql string, limit int) string {
+		t.Helper()
+		got, isNull, err := ComputeStatementDigestText(t.Context(), sql, "", limit)
+		require.NoError(t, err, sql)
+		require.False(t, isNull)
+		return got
+	}
+
+	for _, tc := range []struct{ sql, want string }{
+		{"SELECT f(a).1 FROM t", "SELECT `f` ( `a` ) . 1 FROM `t`"},
+		{"SELECT f(a). 2 FROM t", "SELECT `f` ( `a` ) . 2 FROM `t`"},
+		{"SELECT f(1).001, f(2). /* comment */ 002, .3, 4", "SELECT `f` ( ? ) . 1 , `f` ( ? ) . 2 , ? , ?"},
+		{"SELECT f(a).000, f(a). 0", "SELECT `f` ( `a` ) . 0 , `f` ( `a` ) . 0"},
+		{"SELECT f(1).1 IN (2,3), f(2).2+4", "SELECT `f` ( ? ) . 1 IN (...) , `f` ( ? ) . 2 + ?"},
+		{"SELECT f(a).c, f(a).* FROM t", "SELECT `f` ( `a` ) . `c` , `f` ( `a` ) . * FROM `t`"},
+		{"SELECT a,b FROM t ORDER BY 1", "SELECT `a` , `b` FROM `t` ORDER BY 1"},
+		{"SELECT a,b FROM t ORDER BY 2", "SELECT `a` , `b` FROM `t` ORDER BY 2"},
+		{"SELECT 1,2 ORDER BY 02 DESC, 1 ASC LIMIT 2", "SELECT ? , ? ORDER BY 2 DESC , 1 ASC LIMIT ?"},
+		{"SELECT 1 ORDER BY (1), +1, -1, 1+2, 1.0, '1'", "SELECT ? ORDER BY ( ? ) , ? , ? , ? + ? , ? , ?"},
+		{"SELECT 1,2 UNION SELECT 3,4 ORDER BY 2", "SELECT ? , ? UNION SELECT ? , ? ORDER BY 2"},
+		{"SELECT (SELECT 1 ORDER BY 1) ORDER BY 1", "SELECT ( SELECT ? ORDER BY 1 ) ORDER BY 1"},
+		{"VALUES ROW(1,2) ORDER BY 2", "VALUES ROW ( ? , ? ) ORDER BY 2"},
+		{"SELECT 1,2 GROUP BY 01, (+2), +(1), -2, 1+2, 1.0", "SELECT ? , ? GROUP BY 1 , ( 2 ) , ( 1 ) , ? , ? + ? , ?"},
+		{"SELECT 1,2 GROUP BY GROUPING SETS ((1),(2))", "SELECT ? , ? GROUP BY GROUPING SETS ( ( 1 ) , ( 2 ) )"},
+		{"SELECT group_concat(a,b ORDER BY 2) FROM t", "SELECT GROUP_CONCAT ( `a` , `b` ORDER BY 2 ) FROM `t`"},
+		{"SELECT sum(1) OVER (ORDER BY 2) ORDER BY 1", "SELECT SUM ( ? ) OVER ( ORDER BY ? ) ORDER BY 1"},
+		{"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1)", "SELECT PERCENTILE_CONT ( ? ) WITHIN GROUP ( ORDER BY ? )"},
+		{"UPDATE t SET a=1 ORDER BY 2 LIMIT 1", "UPDATE `t` SET `a` = ? ORDER BY ? LIMIT ?"},
+		{"DELETE FROM t ORDER BY 1 LIMIT 1", "DELETE FROM `t` ORDER BY ? LIMIT ?"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			require.Equal(t, tc.want, digest(t, tc.sql, 1024))
+		})
+	}
+
+	t.Run("selector spelling and truncation", func(t *testing.T) {
+		for _, limit := range []int{len("SELECT `f` ( `a` ) ."), 1024} {
+			require.Equal(t, digest(t, "SELECT f(a).1 FROM t", limit), digest(t, "SELECT f(a). 1 FROM t", limit))
+		}
+	})
+}
+
 func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 	ctx := context.Background()
 

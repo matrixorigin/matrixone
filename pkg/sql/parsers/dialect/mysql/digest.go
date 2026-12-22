@@ -26,6 +26,7 @@ import (
 // Digest-only roles use negative IDs, distinct from scanner tokens.
 const (
 	digestNumericSign = -iota - 1
+	digestOrdinal
 	digestInList
 	digestRow
 	digestHintPrefix
@@ -47,6 +48,7 @@ type digestToken struct {
 type digestRoles struct {
 	tokens   map[int]digestRole
 	literals map[tree.Expr]digestLiteralKind
+	integers map[tree.Expr]int // source positions of potential positional references
 }
 
 type digestRole struct {
@@ -86,6 +88,55 @@ func (l *Lexer) markDigestLiteral(expr tree.Expr, kind digestLiteralKind) {
 		l.digestRoles.literals = make(map[tree.Expr]digestLiteralKind)
 	}
 	l.digestRoles.literals[expr] = kind
+}
+
+// An integer becomes an ordinal only when the enclosing clause binds it
+// to a column. Remember its position until that clause has been reduced.
+func (l *Lexer) markDigestInteger(pos int, expr tree.Expr) {
+	r := l.digestRoles
+	if r == nil {
+		return
+	}
+	if r.integers == nil {
+		r.integers = make(map[tree.Expr]int)
+	}
+	r.integers[expr] = pos
+}
+
+// Only query and argument ordering use bare integers as positions. Window,
+// ordered-set and DML ordering share the grammar but bind constant expressions.
+func (l *Lexer) markDigestOrderBy(orders tree.OrderBy) {
+	r := l.digestRoles
+	if r == nil {
+		return
+	}
+	for _, order := range orders {
+		if pos, ok := r.integers[order.Expr]; ok {
+			l.markDigestToken(pos, digestOrdinal)
+		}
+	}
+}
+
+func (l *Lexer) markDigestSelect(pos int, group *tree.GroupByClause) {
+	if l.digestRoles == nil {
+		return
+	}
+	l.markDigestToken(pos, digestHintPrefix)
+	if group == nil {
+		return
+	}
+	// GroupBinder also accepts parentheses and one unary plus.
+	for _, set := range group.GroupByExprsList {
+		for _, expr := range set {
+			expr = unwrapDigestParens(expr)
+			if unary, ok := expr.(*tree.UnaryExpr); ok && unary.Op == tree.UNARY_PLUS {
+				expr = unwrapDigestParens(unary.Expr)
+			}
+			if offset, ok := l.digestRoles.integers[expr]; ok {
+				l.markDigestToken(offset, digestOrdinal)
+			}
+		}
+	}
 }
 
 func (l *Lexer) markDigestSign(pos int, signed, operand tree.Expr) {
@@ -355,6 +406,17 @@ func appendDigestToken(items []digestToken, id int, text string) []digestToken {
 		if n := len(items); n > 0 && items[n-1].id == ROW {
 			items = items[:n-1]
 			text = "ROW " + text
+		}
+	case digestOrdinal:
+		// The scanner returns f(x).1 as a single FLOAT after the call.
+		// Emit the same two tokens as f(x). 1, even at a truncation boundary.
+		if digits, ok := strings.CutPrefix(text, "."); ok {
+			items = append(items, digestToken{'.', "."})
+			text = digits
+		}
+		text = strings.TrimLeft(text, "0")
+		if text == "" {
+			text = "0"
 		}
 	case digestUserHost:
 		// Match the two tokens of @'host', including the truncation boundary.
