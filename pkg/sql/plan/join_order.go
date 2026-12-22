@@ -69,6 +69,8 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	semiAntiSelectivity := semiAntiStat.Selectivity
 	if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(node.NodeId); ok {
 		semiAntiSelectivity = activeSelectivity
+	} else if keep, ok := builder.semiJoinKeepFraction(node); ok {
+		semiAntiSelectivity = min(semiAntiSelectivity, keep)
 	}
 
 	for {
@@ -131,6 +133,40 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	}
 
 	return nodeID
+}
+
+// semiJoinKeepFraction estimates the share of its left input a SEMI join
+// keeps when its right input is not a single table: at most one row per
+// distinct key of the right input, so the right input's rows over the NDV of
+// the left key. The build input's own selectivity, which a UNION or a join
+// reports as 1, says nothing about this. Unknown NDVs or rows give false.
+func (builder *QueryBuilder) semiJoinKeepFraction(node *plan.Node) (float64, bool) {
+	if node.JoinType != plan.Node_SEMI || len(node.Children) != 2 {
+		return 0, false
+	}
+	build := builder.qry.Nodes[node.Children[1]].Stats
+	if build == nil || !(build.Outcnt > 0) || math.IsInf(build.Outcnt, 0) {
+		return 0, false
+	}
+	leftTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[0]) {
+		leftTags[tag] = true
+	}
+	rightTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[1]) {
+		rightTags[tag] = true
+	}
+	keep, found := 1.0, false
+	for _, cond := range node.OnList {
+		cond = DeepCopyExpr(cond) // isEquiCond orders the arguments in place
+		if !isEquiCond(cond, leftTags, rightTags) {
+			continue
+		}
+		if ndv := getExprNdv(cond.GetF().Args[0], builder); ndv >= 1 && !math.IsInf(ndv, 0) {
+			keep, found = min(keep, build.Outcnt/ndv), true
+		}
+	}
+	return keep, found
 }
 
 func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
