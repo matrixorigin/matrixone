@@ -672,7 +672,7 @@ func TestPartitionMultiUpdateReclaimsSiblingWritersUnderMemoryPressure(t *testin
 
 			partOp := &PartitionMultiUpdate{
 				raw:     tc.op,
-				writers: make(map[uint64]*s3WriterDelegate, 2),
+				writers: make(map[partitionWriterKey]*s3WriterDelegate, 2),
 			}
 			t.Cleanup(func() { partOp.freePartitionWriters(proc, false) })
 
@@ -1031,7 +1031,7 @@ func TestMultiUpdateTerminalFreeHandsOffPendingObjects(t *testing.T) {
 
 			var op vm.Operator = tc.op
 			if partitioned {
-				part := &PartitionMultiUpdate{raw: tc.op, writers: map[uint64]*s3WriterDelegate{1: writer}}
+				part := &PartitionMultiUpdate{raw: tc.op, writers: map[partitionWriterKey]*s3WriterDelegate{{tableID: 1}: writer}}
 				tc.op.ctr.s3Writer = nil
 				op = part
 			}
@@ -1261,7 +1261,7 @@ func TestMultiUpdateResetCleansUpUnpublishedObjectsAndRetriesDeleteFailure(t *te
 
 		partOp := &PartitionMultiUpdate{
 			raw:     tc.op,
-			writers: make(map[uint64]*s3WriterDelegate, 1),
+			writers: make(map[partitionWriterKey]*s3WriterDelegate, 1),
 		}
 		w, err := partOp.getS3Writer(proc.GetService(), 1)
 		require.NoError(t, err)
