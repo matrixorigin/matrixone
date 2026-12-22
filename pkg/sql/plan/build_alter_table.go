@@ -1070,29 +1070,38 @@ func buildAlterInsertDataSQL(
 	insertBuffer := bytes.NewBufferString("")
 	selectBuffer := bytes.NewBufferString("")
 
-	isFirst := true
+	appendColumn := func(name, expr string) {
+		if insertBuffer.Len() > 0 {
+			insertBuffer.WriteString(", ")
+			selectBuffer.WriteString(", ")
+		}
+		insertBuffer.WriteString(sqlquote.Ident(name))
+		selectBuffer.WriteString(expr)
+	}
 	for key, value := range alterCtx.alterColMap {
 		copyCol := FindColumn(copyTableDef.Cols, key)
 		if copyCol != nil && copyCol.GeneratedCol != nil {
 			continue
 		}
-		if isFirst {
-			insertBuffer.WriteString(sqlquote.Ident(key))
-			if value.sexprType == exprColumnName {
-				selectBuffer.WriteString(sqlquote.Ident(value.sexprStr))
-			} else {
-				selectBuffer.WriteString(value.sexprStr)
-			}
-			isFirst = false
-		} else {
-			insertBuffer.WriteString(", " + sqlquote.Ident(key))
-
-			if value.sexprType == exprColumnName {
-				selectBuffer.WriteString(", " + sqlquote.Ident(value.sexprStr))
-			} else {
-				selectBuffer.WriteString(", " + value.sexprStr)
-			}
+		expr := value.sexprStr
+		if value.sexprType == exprColumnName {
+			expr = sqlquote.Ident(expr)
 		}
+		appendColumn(key, expr)
+	}
+
+	// A new key part with no source or default has no value for existing
+	// rows. Omitting it would fail default lookup even for an empty source.
+	// Project NULL so the key constraint is checked only for rows copied.
+	for _, name := range copyTableDef.GetPkey().GetNames() {
+		if _, mapped := alterCtx.alterColMap[name]; mapped {
+			continue
+		}
+		col := FindColumn(copyTableDef.Cols, name)
+		if col == nil || col.Hidden || col.GeneratedCol != nil || col.Typ.AutoIncr || col.Default.GetExpr() != nil {
+			continue
+		}
+		appendColumn(name, "NULL")
 	}
 
 	if copyFakePKCol {
@@ -1110,9 +1119,7 @@ func buildAlterInsertDataSQL(
 		// delete from t1 where a = 2;
 		// fails, cannot find this row by join index table and the primary table.
 		//
-		str := ", " + sqlquote.Ident(catalog.FakePrimaryKeyColName)
-		insertBuffer.WriteString(str)
-		selectBuffer.WriteString(str)
+		appendColumn(catalog.FakePrimaryKeyColName, sqlquote.Ident(catalog.FakePrimaryKeyColName))
 	}
 
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s",

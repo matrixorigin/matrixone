@@ -211,6 +211,37 @@ func TestAlterTableAutoIncrementPlan(t *testing.T) {
 	}
 }
 
+func TestAlterCopyNewPrimaryKeyRowValue(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE pk_copy (a INT)")
+	for _, tc := range []struct {
+		name, clause string
+		wantNull     bool
+	}{
+		{"inline key", "ADD COLUMN b DATETIME PRIMARY KEY", true},
+		{"composite key", "ADD COLUMN b INT, ADD PRIMARY KEY (a,b)", true},
+		{"explicit default", "ADD COLUMN b INT DEFAULT 7 PRIMARY KEY", false},
+		{"auto increment", "ADD COLUMN b INT AUTO_INCREMENT PRIMARY KEY", false},
+		{"existing fill", "ADD COLUMN b INT NOT NULL PRIMARY KEY", false},
+		{"generated key", "ADD COLUMN b INT AS (a+1) STORED PRIMARY KEY", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE pk_copy "+tc.clause)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			key := FindColumn(alter.CopyTableDef.Cols, "b")
+			require.True(t, key.NotNull)
+			require.False(t, key.Default.NullAbility)
+			if tc.wantNull {
+				require.Contains(t, alter.InsertTmpDataSql, "(`a`, `b`) SELECT `a`, NULL FROM")
+			} else {
+				require.NotContains(t, alter.InsertTmpDataSql, "NULL")
+			}
+		})
+	}
+}
+
 func TestBuildAlterInsertDataSQLQuotesIdentifiers(t *testing.T) {
 	alterCtx := &AlterTableContext{
 		schemaName:      "db`name",

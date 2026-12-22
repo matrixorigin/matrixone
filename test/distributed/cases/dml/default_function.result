@@ -189,6 +189,20 @@ SELECT a,b,g,DEFAULT(b) FROM t_gen_pk_alter;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  ¦  default(`b`)[4,32,0]  𝄀
 1  ¦  2  ¦  null  ¦  null
 DROP TABLE t_gen_pk_alter;
+CREATE TABLE t_def_add_pk (a INT);
+INSERT INTO t_def_add_pk VALUES (1),(2);
+ALTER TABLE t_def_add_pk ADD COLUMN b DATETIME PRIMARY KEY;
+Column 'b' cannot be null
+SELECT a FROM t_def_add_pk ORDER BY a;
+➤ a[4,32,0]  𝄀
+1  𝄀
+2
+DELETE FROM t_def_add_pk;
+ALTER TABLE t_def_add_pk ADD COLUMN b DATETIME PRIMARY KEY;
+INSERT INTO t_def_add_pk VALUES (3,'2025-01-02 03:04:05');
+SELECT DEFAULT(b) FROM t_def_add_pk;
+Field 'b' doesn't have a default value
+DROP TABLE t_def_add_pk;
 CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);
 SELECT a, g FROM t_gen_def;
