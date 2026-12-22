@@ -54,10 +54,10 @@ func (s *trackingStreamSinker) Sync(context.Context) (*objectio.ObjectStats, err
 func (*trackingStreamSinker) Reset()       {}
 func (*trackingStreamSinker) Close() error { return nil }
 
-func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
+func TestStreamingSpillReleasesBuffers(t *testing.T) {
 	for _, offHeap := range []bool{false, true} {
 		for _, fail := range []bool{false, true} {
-			for _, rows := range []int{100, int(objectio.BlockMaxRows)} {
+			for _, rows := range []int{100, int(objectio.BlockMaxRows), int(objectio.BlockMaxRows) + 1} {
 				t.Run(fmt.Sprintf("offHeap=%t/fail=%t/rows=%d", offHeap, fail, rows), func(t *testing.T) {
 					proc := testutil.NewProc(t)
 					fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
@@ -68,7 +68,7 @@ func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
 					if fail {
 						file.err = wantErr
 					}
-					opts := []SinkerOption{WithMemorySizeThreshold(1)}
+					opts := []SinkerOption{WithTailSizeCap(0)}
 					if offHeap {
 						opts = append(opts, WithOffHeap())
 					}
@@ -78,7 +78,8 @@ func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
 					defer data.Close()
 					beforeBytes, beforeObjects := proc.Mp().OnHeapOutstanding()
 					beforeOffHeap := proc.Mp().CurrNB()
-					err = sinker.Write(context.Background(), containers.ToCNBatch(data))
+					require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+					err = sinker.Sync(context.Background())
 					if fail {
 						require.ErrorIs(t, err, wantErr)
 					} else {
@@ -86,6 +87,8 @@ func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
 						require.Equal(t, rows, file.rows)
 					}
 					require.NotNil(t, file.received)
+					require.Zero(t, sinker.staged.inMemStats.CurrentCnt)
+					require.Zero(t, sinker.staged.inMemStats.CurrentBytes)
 					require.NoError(t, sinker.Close())
 					afterBytes, afterObjects := proc.Mp().OnHeapOutstanding()
 					afterOffHeap := proc.Mp().CurrNB()

@@ -31,6 +31,15 @@ func TestFloatSumAvgBulkMatchesBatch(t *testing.T) {
 		if typ.Oid == types.T_float32 {
 			max = math.MaxFloat32
 		}
+		// First live row at a word boundary, then a full word and a partial
+		// tail. The bitmap may end well before the last live row.
+		values := make([]float64, 259)
+		missing := make([]bool, len(values))
+		for i := range values {
+			values[i] = float64(i + 1)
+			missing[i] = i < 64 || i == 65 || i == 127
+		}
+		values[64], values[66], values[67] = max, -max, 3
 		cases := []struct {
 			name     string
 			values   []float64
@@ -39,6 +48,7 @@ func TestFloatSumAvgBulkMatchesBatch(t *testing.T) {
 			n        int
 		}{
 			{name: "empty"},
+			{name: "nullable word boundaries", values: values, nulls: missing},
 			{name: "flat", values: []float64{1.25, -0.75, math.SmallestNonzeroFloat32, 3}},
 			{name: "nullable", values: []float64{42, -1.25, 42, 2.75}, nulls: []bool{true, false, true, false}},
 			{name: "all null", values: []float64{1, 2}, nulls: []bool{true, true}},

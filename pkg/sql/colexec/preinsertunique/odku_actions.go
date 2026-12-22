@@ -159,9 +159,6 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	if a.assignments, err = hashbuild.NewExpressionExecutors(proc, c.UpdateExprs, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
-	if a.changeExecs, err = odkueval.CompileUpdateChanges(c.ChangeCheckColumns, left, proc, preInsertUnique.allocationAccount); err != nil {
-		return err
-	}
 	if !a.staticKeys {
 		if a.keyExecs, err = hashbuild.NewExpressionExecutors(proc, keys, preInsertUnique.allocationAccount); err != nil {
 			return err
@@ -177,14 +174,6 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	if a.fkChanges, err = odkueval.CompileFKChanges(c.ForeignKeyChecks, left, right, proc, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
-	a.nullImage = batch.NewWithSize(len(left))
-	for i, typ := range left {
-		a.nullImage.Vecs[i], err = vector.NewConstNullWithAllocation(typ, 1, preInsertUnique.retainedAllocation)
-		if err != nil {
-			return err
-		}
-	}
-	a.nullImage.SetRowCount(1)
 	if c.ActionFinalColumn >= 0 {
 		if a.lastFKEligibility, err = preInsertUnique.newODKUBatch(proc, len(c.ForeignKeyChecks), func(int) types.Type {
 			return types.T_bool.ToType()
@@ -229,6 +218,22 @@ func (preInsertUnique *PreInsertUnique) loadODKUIncoming(proc *process.Process) 
 			return err
 		}
 		if a.old, err = preInsertUnique.newODKUImage(proc, c.OldColumns); err != nil {
+			return err
+		}
+		// Direct actions never evaluate scalar change expressions. Only
+		// unmapped columns need a typed NULL in the borrowed image.
+		left := make([]types.Type, len(c.OldColumns))
+		a.nullImage = batch.NewWithSize(len(left))
+		for i, col := range c.OldColumns {
+			left[i] = odkuType(col.Typ)
+			if c.InputColumns[i] < 0 {
+				a.nullImage.Vecs[i], err = vector.NewConstNullWithAllocation(left[i], 1, preInsertUnique.retainedAllocation)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if a.changeExecs, err = odkueval.CompileUpdateChanges(c.ChangeCheckColumns, left, proc, preInsertUnique.allocationAccount); err != nil {
 			return err
 		}
 		a.image, a.before = batch.NewWithSize(len(c.OldColumns)), batch.NewWithSize(len(c.OldColumns))
