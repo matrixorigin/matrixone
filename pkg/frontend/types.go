@@ -314,6 +314,8 @@ type PrepareStmt struct {
 
 	compile *compile.Compile
 	Ts      timestamp.Timestamp
+	// This execution high-water mark belongs to the handle, not its cached plan.
+	groupConcatMaxLen uint64
 	// tempTableVersion is the session temporary-table mapping version used to
 	// build PreparePlan and compile.
 	tempTableVersion uint64
@@ -1456,7 +1458,17 @@ func (ses *feSessionImpl) GetGlobalSysVars() *SystemVariables {
 	return ses.gSysVars
 }
 
+func (ses *feSessionImpl) secureFilePriv() string {
+	if pu := getPuIfPresent(ses.GetService()); pu != nil && pu.SV != nil {
+		return pu.SV.SecureFilePriv
+	}
+	return ""
+}
+
 func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
+	if strings.EqualFold(name, "secure_file_priv") {
+		return ses.secureFilePriv(), nil
+	}
 	name = canonicalSystemVariableName(name)
 	if sv, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
@@ -1563,6 +1575,9 @@ func (ses *feSessionImpl) GetSessionSysVars() *SystemVariables {
 }
 
 func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
+	if strings.EqualFold(name, "secure_file_priv") {
+		return ses.secureFilePriv(), nil
+	}
 	name = canonicalSystemVariableName(name)
 	if _, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())

@@ -1580,7 +1580,7 @@ func constructFill(node *plan.Node) *fill.Fill {
 	return arg
 }
 
-func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Process) *timewin.TimeWin {
+func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Process, groupConcatMaxLen uint64) *timewin.TimeWin {
 	// The planner addresses this operator's output through the same layout,
 	// so derive both from BuildTimeWindowLayout rather than re-deriving here.
 	layout := plan2.BuildTimeWindowLayout(node)
@@ -1593,7 +1593,7 @@ func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Proce
 		// Every slot the layout hands out must get an aggregate, or the
 		// operator's columns stop matching the positions the planner projects.
 		e := f.F.Args[0]
-		args, cfg := constructAggregateConfig(f.F, proc)
+		args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 		aggregationExpressions = append(
 			aggregationExpressions,
 			aggexec.MakeAggFunctionExpression(functionID, isDistinct, args, cfg))
@@ -1656,7 +1656,7 @@ func resetTimeWindowTsColRef(expr *plan.Expr) {
 	}
 }
 
-func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) *window.Window {
+func constructWindow(_ context.Context, node *plan.Node, proc *process.Process, groupConcatMaxLen uint64) *window.Window {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.WinSpecList))
 
 	for i, expr := range node.WinSpecList {
@@ -1665,7 +1665,7 @@ func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) 
 		functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
 		configType := f.F.AggConfigType
-		args, cfg := constructAggregateConfig(f.F, proc)
+		args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 		aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
 			functionID, isDistinct, args, cfg, configType)
 	}
@@ -1695,7 +1695,7 @@ func constructSample(node *plan.Node, outputRowCount bool) *sample.Sample {
 	panic("only support sample by rows / percent now.")
 }
 
-func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *group.Group {
+func constructGroup(node *plan.Node, needEval bool, proc *process.Process, groupConcatMaxLen uint64) *group.Group {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.AggList))
 	for i, expr := range node.AggList {
 		if f, ok := expr.Expr.(*plan.Expr_F); ok {
@@ -1703,7 +1703,7 @@ func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *grou
 			functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
 			configType := f.F.AggConfigType
-			args, cfg := constructAggregateConfig(f.F, proc)
+			args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 
 			aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
 				functionID, isDistinct, args, cfg, configType)
@@ -1720,7 +1720,7 @@ func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *grou
 	return arg
 }
 
-func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.Expr, []byte) {
+func constructAggregateConfig(f *plan.Function, proc *process.Process, groupConcatMaxLen uint64) ([]*plan.Expr, []byte) {
 	args := f.Args
 	switch f.Func.ObjName {
 	case plan2.NameGroupConcat:
@@ -1733,15 +1733,16 @@ func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.
 			panic(moerr.NewInternalErrorNoCtxf(
 				"group_concat_max_len has invalid value %v", value))
 		}
+		limit := max(uint64(maxLen), groupConcatMaxLen)
 		if f.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return args, aggexec.EncodeGroupConcatOrderedConfig(f.AggConfig, uint64(maxLen))
+			return args, aggexec.EncodeGroupConcatOrderedConfig(f.AggConfig, limit)
 		}
 		separator := ","
 		if len(args) > 1 {
 			separator = evaluateAggregateConfigString(proc, args[len(args)-1])
 			args = args[:len(args)-1]
 		}
-		return args, aggexec.EncodeGroupConcatConfig(separator, uint64(maxLen))
+		return args, aggexec.EncodeGroupConcatConfig(separator, limit)
 
 	case plan2.NameClusterCenters:
 		if len(args) > 1 {

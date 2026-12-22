@@ -203,6 +203,7 @@ type CDCTaskExecutor struct {
 // lifecycle fields (activeRoutine, runningReaders, and detector registration)
 // cannot be cleaned up by an older generation after being reused.
 type cdcStartAttempt struct {
+	resume       bool
 	generation   uint64
 	cancel       context.CancelFunc
 	done         chan struct{}
@@ -340,6 +341,20 @@ func (exec *CDCTaskExecutor) installStartAttempt(attempt *cdcStartAttempt) bool 
 		return false
 	}
 	exec.activeStartAttempt = attempt
+	return true
+}
+
+// A previous Start may have exited on cancellation or failure without
+// consuming its stop signal. Only the replacement owns holdCh after install.
+// Both callers recheck the generation before starting the new routine.
+func (exec *CDCTaskExecutor) installReplacementStartAttempt(attempt *cdcStartAttempt) bool {
+	if !exec.installStartAttempt(attempt) {
+		return false
+	}
+	select {
+	case <-exec.holdCh:
+	default:
+	}
 	return true
 }
 
@@ -534,9 +549,7 @@ func (exec *CDCTaskExecutor) publishStartupCatalogTransition(
 	if required {
 		from = cdc.CDCState_Restarting
 	}
-	empty := ""
-	updateErr = exec.updateOwnedCatalog(ctx, expectedDaemon,
-		taskservice.CDCTaskTransition{Status: expectedDaemon}, from, cdc.CDCState_Running, &empty, true)
+	updateErr = exec.publishStartupState(ctx, expectedDaemon, expectedDaemon, from, cdc.CDCState_Running, "")
 	return required, updateErr
 }
 
@@ -649,7 +662,6 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 				}
 
 				// Metrics: task failed
-				v2.CdcTaskTotalGauge.WithLabelValues("failed").Inc()
 				v2.CdcTaskErrorCounter.WithLabelValues("start_failed", "false").Inc()
 			}
 
@@ -837,8 +849,7 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 
 	// Metrics and readiness follow the guarded catalog transition. An in-process
 	// restart enables callbacks only after taskservice completes its daemon CAS.
-	v2.CdcTaskTotalGauge.WithLabelValues("running").Inc()
-	v2.CdcTaskStateChangeCounter.WithLabelValues("starting", "running").Inc()
+	exec.stateMachine.publishRunningMetrics()
 
 	if restartReady {
 		eventCDCExecutorRestartReady.InfoLazy(func() []zap.Field {
@@ -889,7 +900,6 @@ func (exec *CDCTaskExecutor) Resume() error {
 			return
 		}
 		// Metrics: task resumed
-		v2.CdcTaskTotalGauge.WithLabelValues("paused").Dec()
 		v2.CdcTaskStateChangeCounter.WithLabelValues("paused", "starting").Inc()
 
 		logutil.Info(
@@ -934,7 +944,8 @@ func (exec *CDCTaskExecutor) Resume() error {
 		}
 
 		startCtx, attempt := newCDCStartAttempt(lifecycleCtx, generation)
-		if !exec.installStartAttempt(attempt) {
+		attempt.resume = true
+		if !exec.installReplacementStartAttempt(attempt) {
 			// A concurrent lifecycle operation owns the newer generation. Its
 			// own result is authoritative; this stale resume must stay silent.
 			attempt.cancel()
@@ -942,7 +953,6 @@ func (exec *CDCTaskExecutor) Resume() error {
 		}
 		defer exec.finishStartAttempt(attempt)
 
-		// closed in Pause, need renew
 		if !exec.isCurrentCallbackGeneration(generation) {
 			return
 		}
@@ -1009,7 +1019,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 		exec.callbackMu.Unlock()
 		return moerr.NewInternalErrorf(context.Background(), "cannot restart: %v", err)
 	}
-	exec.recordLeavingFailedMetrics(stateBeforeRestart, StateRestarting)
+	recordLeavingFailedTransition(stateBeforeRestart, StateRestarting)
 	generation := exec.callbackGeneration.Add(1)
 	// Complete the lifecycle/generation critical section before performing
 	// potentially slow cleanup or waiting for the replacement. Existing table
@@ -1111,7 +1121,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 	})
 
 	startCtx, attempt := newCDCStartAttempt(exec.replacementStartContext(), generation)
-	if !exec.installStartAttempt(attempt) {
+	if !exec.installReplacementStartAttempt(attempt) {
 		attempt.cancel()
 		return moerr.NewInternalErrorNoCtx("CDC restart found an active startup after drain")
 	}
@@ -1199,6 +1209,7 @@ func (exec *CDCTaskExecutor) Pause() error {
 		if err := exec.stateMachine.Transition(TransitionPause); err != nil {
 			return moerr.NewInternalErrorf(context.Background(), "cannot pause: %v", err)
 		}
+		v2.CdcTaskStateChangeCounter.WithLabelValues(cdcTaskMetricStateLabel(state), "pausing").Inc()
 		// A Resume goroutine may still be waiting for the previous Start to
 		// unwind. Fence it before pause completion so it cannot revive the task
 		// after this pause wins the lifecycle transition.
@@ -1281,11 +1292,7 @@ func (exec *CDCTaskExecutor) Pause() error {
 		return moerr.NewInternalErrorf(context.Background(), "cannot complete pause: %v", err)
 	}
 
-	if wasRunning {
-		v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
-		v2.CdcTaskTotalGauge.WithLabelValues("paused").Inc()
-		v2.CdcTaskStateChangeCounter.WithLabelValues("running", "paused").Inc()
-	}
+	v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "paused").Inc()
 
 	logutil.Info(
 		"cdc.frontend.task.pause_success",
@@ -1313,7 +1320,10 @@ func (exec *CDCTaskExecutor) Cancel() error {
 	// have reached Cancelled.
 	exec.callbackGeneration.Add(1)
 	exec.cancelLifecycleContext()
-	exec.recordLeavingFailedMetrics(stateBeforeCancel, StateCancelling)
+	recordLeavingFailedTransition(stateBeforeCancel, StateCancelling)
+	if stateBeforeCancel == StatePausing {
+		v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "cancelling").Inc()
+	}
 
 	// FIX: Unmark task as paused to prevent pausedTasks leakage
 	// If task was paused before cancel, we need to clean up the pause mark
@@ -1339,7 +1349,6 @@ func (exec *CDCTaskExecutor) Cancel() error {
 
 		// Metrics: task cancelled
 		if wasRunning {
-			v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
 			v2.CdcTaskStateChangeCounter.WithLabelValues("running", "cancelled").Inc()
 		}
 
@@ -1444,11 +1453,10 @@ func (exec *CDCTaskExecutor) cancelAndDrain() error {
 	return cancelErr
 }
 
-func (exec *CDCTaskExecutor) recordLeavingFailedMetrics(fromState ExecutorState, toState ExecutorState) {
+func recordLeavingFailedTransition(fromState ExecutorState, toState ExecutorState) {
 	if fromState != StateFailed {
 		return
 	}
-	v2.CdcTaskTotalGauge.WithLabelValues("failed").Dec()
 	v2.CdcTaskStateChangeCounter.WithLabelValues("failed", cdcTaskMetricStateLabel(toState)).Inc()
 }
 
@@ -1904,13 +1912,55 @@ func (exec *CDCTaskExecutor) reportStartupFailure(
 	} else if restartAdmission {
 		from = cdc.CDCState_Restarting
 	}
+	attempt := cdcStartAttemptFromContext(ctx)
+	resume := attempt != nil && attempt.resume
 	to, targetDaemon := cdc.CDCState_Failed, task.TaskStatus_Error
 	if cdcStartupRetryable(cause) {
 		to, targetDaemon = cdc.CDCState_Restarting, expectedDaemon
+		// Resume already returned to the runner. Unlike a factory Start, it
+		// has no caller to release the failed lease. Request a local restart
+		// atomically with the catalog change while the runner still owns it.
+		if resume {
+			targetDaemon = task.TaskStatus_RestartRequested
+		}
 	}
-	errMsg := cause.Error()
-	return exec.updateOwnedCatalog(ctx, expectedDaemon,
-		taskservice.CDCTaskTransition{Status: targetDaemon}, from, to, &errMsg, false)
+	return exec.publishStartupState(ctx, expectedDaemon, targetDaemon, from, to, cause.Error())
+}
+
+// Retry only the guarded transaction, never reader or sink initialization.
+// Give a resumed task two quick retries before handing it back to the runner.
+// The handoff itself must survive a store outage while this lease is live.
+func (exec *CDCTaskExecutor) publishStartupState(
+	ctx context.Context, expected, target task.TaskStatus, from, to, message string,
+) error {
+	attempt := cdcStartAttemptFromContext(ctx)
+	ready := to == cdc.CDCState_Running
+	var lostOwner *taskservice.CDCTaskOwnerMismatch
+	var conflict *cdcCatalogStateConflict
+	delay := 100 * time.Millisecond
+	for retries := 0; ; retries++ {
+		err := exec.updateOwnedCatalog(ctx, expected,
+			taskservice.CDCTaskTransition{Status: target}, from, to, &message, ready)
+		if err == nil || attempt == nil || !attempt.resume || (ready && retries >= 2) {
+			return err
+		}
+		if errors.As(err, &lostOwner) || errors.As(err, &conflict) || !cdcStartupRetryable(err) {
+			return err
+		}
+		if retries == 0 {
+			logutil.Warn("cdc.frontend.task.retry_resume_publication",
+				zap.String("task-id", exec.spec.TaskId), zap.String("target", to), zap.Error(err))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+			delay = min(2*delay, 5*time.Second)
+		}
+		if !exec.isCurrentStartAttempt(attempt) {
+			return err
+		}
+	}
 }
 
 func execCDCSQLWithAffectedRows(
@@ -2340,10 +2390,8 @@ func (exec *CDCTaskExecutor) failTaskForPermanentTableError(ctx context.Context,
 	}
 
 	if wasRunning {
-		v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
 		v2.CdcTaskStateChangeCounter.WithLabelValues("running", "failed").Inc()
 	}
-	v2.CdcTaskTotalGauge.WithLabelValues("failed").Inc()
 	v2.CdcTaskErrorCounter.WithLabelValues("permanent_table_error", "false").Inc()
 
 	logutil.Error(

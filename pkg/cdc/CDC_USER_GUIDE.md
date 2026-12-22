@@ -1505,6 +1505,8 @@ resume cdc task <task_name> 'restart';
 
 **Note**: The RESTART operation uses the `resume` command with the `'restart'` parameter.
 
+If a pause is still in progress, the server rejects the restart so the task can finish flushing its watermark. Wait for the task to reach `paused`, then retry the restart.
+
 ### Behavior
 
 1. **Stops Task**: Gracefully stops the running task
