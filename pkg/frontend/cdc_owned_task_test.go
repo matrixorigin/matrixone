@@ -20,7 +20,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -48,6 +47,9 @@ func (*ownedStateSQL) QueryContext(context.Context, string, ...any) (*sql.Rows, 
 func (s *ownedStateSQL) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
 	s.catalog.mu.Lock()
 	defer s.catalog.mu.Unlock()
+	if query == cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, "task") {
+		return ownedCatalogTestResult(1), nil
+	}
 	var to, from string
 	if strings.Contains(query, "state=state") {
 		to = args[2].(string)
@@ -460,7 +462,7 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := &cdcCatalogStateExecutor{state: cdc.CDCState_Running}
-			storage := &ownedStartupStorage{catalog: catalog, failures: tc.failures}
+			storage := &ownedStartupStorage{catalog: catalog}
 			var replacement func(context.Context)
 			exec := &CDCTaskExecutor{
 				spec:         &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
@@ -474,6 +476,7 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 				},
 			}
 			exec.startFunc = func(ctx context.Context) error {
+				storage.failures = tc.failures
 				_, err := exec.publishStartupCatalogTransition(ctx, exec.callbackGeneration.Load(), false)
 				if err != nil {
 					require.NoError(t, exec.reportStartupFailure(ctx, err, "", false, false))
@@ -505,7 +508,7 @@ func TestCDCRestartRejectsUnconfirmedErrorClear(t *testing.T) {
 			exec := newPauseRestartExecutor(t)
 			require.NoError(t, exec.Pause())
 			rejected := &taskservice.CDCTaskStorageError{Err: errors.New(name), CommitUnknown: unknown}
-			exec.taskService = &ownedStartupStorage{firstErr: rejected}
+			exec.taskService = &ownedStartupStorage{failures: []error{rejected}}
 			started := make(chan struct{})
 			exec.startFunc = func(context.Context) error {
 				close(started)
@@ -567,7 +570,11 @@ func TestCDCResumeAfterPauseWinsFailedStartup(t *testing.T) {
 		ie:           &captureExecContextIE{},
 		stateMachine: NewExecutorStateMachine(),
 		holdCh:       make(chan int, 1),
-		lifecycleTaskScheduler: func(_ string, run func(context.Context)) error {
+		lifecycleTaskScheduler: func(name string, run func(context.Context)) error {
+			if name == "cdc-pause-cleanup" {
+				go run(t.Context())
+				return nil
+			}
 			replacement = run
 			return nil
 		},
