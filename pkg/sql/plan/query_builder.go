@@ -2380,6 +2380,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
+		// Projection cleanup can inline the projection whose binding tag a scalar
+		// reaggregation reuses, which renames this node's own HAVING refs too.
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {

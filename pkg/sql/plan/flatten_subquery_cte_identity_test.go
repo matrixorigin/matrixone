@@ -60,6 +60,45 @@ func TestCorrelatedAggregateForwardsInlineCTEIdentity(t *testing.T) {
 	}
 }
 
+// A filter that compares an outer column with the aggregate stays in the
+// aggregate's HAVING list, also after the CTE projection it reads is inlined.
+func TestCorrelatedAggregateFilterReadsInlineCTEColumns(t *testing.T) {
+	const filter = ` b WHERE b.N_NATIONKEY > (SELECT AVG(x.R_REGIONKEY) FROM REGION x WHERE x.R_REGIONKEY<=b.N_REGIONKEY)`
+	for _, tc := range []struct{ name, sql string }{
+		{"base table", `SELECT b.N_NATIONKEY FROM NATION` + filter},
+		{"CTE", `WITH q AS (SELECT * FROM NATION) SELECT b.N_NATIONKEY FROM q` + filter},
+		{"CTE without other consumers", `WITH q AS (SELECT * FROM NATION) SELECT COUNT(*) FROM q` + filter},
+		{"nested CTEs", `WITH a AS (SELECT * FROM NATION),q AS (SELECT N_REGIONKEY,N_NATIONKEY FROM a) SELECT b.N_NATIONKEY FROM q` + filter},
+		{"repeated column", `WITH q AS (SELECT N_NATIONKEY,N_NATIONKEY AS N_REGIONKEY FROM NATION) SELECT b.N_NATIONKEY FROM q` + filter},
+		{"consecutive scalars", `WITH q AS (SELECT * FROM NATION) SELECT b.N_NATIONKEY FROM q` + filter +
+			` AND b.N_REGIONKEY < (SELECT COUNT(*) FROM REGION x WHERE x.R_REGIONKEY<=b.N_NATIONKEY)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			assertReachablePlanHasNoCorrelatedExpr(t, q)
+			require.Nil(t, q.Correlation)
+			having := 0
+			for _, n := range reachableFlattenSubqueryNodes(q) {
+				if n.NodeType != planpb.Node_AGG {
+					continue
+				}
+				for _, pred := range n.FilterList {
+					require.NoError(t, planpb.VisitExprTree(pred, func(e *planpb.Expr) error {
+						if col := e.GetCol(); col != nil {
+							require.Contains(t, []int32{-1, -2}, col.RelPos, "HAVING reads this aggregate's own groups and results")
+						}
+						return nil
+					}))
+					having++
+				}
+			}
+			require.NotZero(t, having)
+		})
+	}
+}
+
 func TestCorrelatedAggregateWithoutCTEIdentityUsesCompleteRelation(t *testing.T) {
 	for _, tc := range []struct{ name, source string }{
 		{"duplicate native identity", `SELECT N_NATIONKEY,N_REGIONKEY FROM NATION UNION ALL SELECT N_NATIONKEY,N_REGIONKEY FROM NATION`},
