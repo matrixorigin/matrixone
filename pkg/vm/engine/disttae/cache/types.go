@@ -80,6 +80,7 @@ type CatalogCache struct {
 	//tables and database is safe to be read concurrently.
 	tables                 *tableCache
 	databases              *databaseCache
+	residency              *schemaResidency
 	tableQueryProbePool    sync.Pool
 	databaseQueryProbePool sync.Pool
 }
@@ -137,9 +138,13 @@ type TableItem struct {
 	deleted    bool // Mark if it is a delete
 
 	// table value
+	// An uninitialized row is the only mutable publication. Use an atomic
+	// word, not an embedded lock: table headers are copied by value.
+	columnPending    uint32
 	Id               uint64
 	Defs             []engine.TableDef
 	schema           *candidateSchema
+	ref              *schemaRef
 	replayClusterKey *readutil.ClusterKeyDescriptor
 	Version          uint32
 	Owner            uint32
@@ -172,11 +177,15 @@ func (item *TableItem) IsDeleted() bool {
 }
 
 func (item *TableItem) IsPartitionTable() bool {
-	return (item.Defs != nil || item.schema != nil) && features.IsPartitioned(item.ExtraInfo.GetFeatureFlag())
+	return item.schemaPublished() && features.IsPartitioned(item.ExtraInfo.GetFeatureFlag())
 }
 
 func (item *TableItem) IsIndexTable() bool {
-	return (item.Defs != nil || item.schema != nil) && features.IsIndexTable(item.ExtraInfo.GetFeatureFlag())
+	return item.schemaPublished() && features.IsIndexTable(item.ExtraInfo.GetFeatureFlag())
+}
+
+func (item *TableItem) schemaPublished() bool {
+	return item.Defs != nil || item.schema != nil || item.ref != nil
 }
 
 func (item *TableItem) String() string {
@@ -332,6 +341,7 @@ func copyTableItem(dst, src *TableItem) {
 	dst.CatalogVersion = src.CatalogVersion
 	dst.Defs = src.Defs
 	dst.schema = src.schema
+	dst.ref = src.ref
 	dst.replayClusterKey = src.replayClusterKey
 	dst.Kind = src.Kind
 	dst.Comment = src.Comment

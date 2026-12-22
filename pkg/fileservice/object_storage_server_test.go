@@ -826,8 +826,7 @@ func TestServerProbePeakOpensWithinRoom(t *testing.T) {
 			return err
 		})
 		run(func() error {
-			_ = fs.PrefetchFile(ctx, name)
-			return nil
+			return fs.PrefetchFile(ctx, name)
 		})
 		run(func() error {
 			_, err := fs.StatFile(ctx, name)

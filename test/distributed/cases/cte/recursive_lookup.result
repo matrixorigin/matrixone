@@ -1,0 +1,426 @@
+drop database if exists recursive_lookup;
+create database recursive_lookup;
+use recursive_lookup;
+create table reply(id bigint primary key, up bigint, kind varchar(10));
+create table edge(src bigint, dst bigint, w int, primary key(src, dst));
+create table child(parent bigint, id bigint) cluster by parent;
+create table name(id varchar(20) primary key, up varchar(20));
+create table vertex(id bigint primary key, kind int);
+insert into reply select result, if(result % 1000 = 0, null, result - 1), concat('k', result % 3) from generate_series(1, 120000) g;
+insert into edge select result, result * 7 % 120000, result % 5 from generate_series(1, 120000) g;
+insert into edge select result, result * 11 % 120000 + 120000, 9 from generate_series(1, 120000) g;
+insert into child select if(result % 10 = 0, null, result % 50000), result from generate_series(1, 120000) g;
+insert into name select concat('n', result), concat('n', result div 3) from generate_series(1, 120000) g;
+insert into vertex select result, result % 3 from generate_series(1, 50000) g;
+select mo_ctl('dn', 'flush', 'recursive_lookup.reply');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, recursive_lookup.reply)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'recursive_lookup.edge');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, recursive_lookup.edge)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'recursive_lookup.child');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, recursive_lookup.child)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'recursive_lookup.name');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, recursive_lookup.name)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table reply(id, up, kind);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+recursive_lookup.reply  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  120000  ¦  1  ¦  120000  ¦  16  ¦  13440000  ¦  OK  ¦  q=1/1
+analyze table edge(src, dst, w);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+recursive_lookup.edge  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  240000  ¦  1  ¦  240000  ¦  31  ¦  22080000  ¦  OK  ¦  q=1/1
+analyze table child(parent, id);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+recursive_lookup.child  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  120000  ¦  1  ¦  120000  ¦  16  ¦  7680000  ¦  OK  ¦  q=1/1
+analyze table name(id, up);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+recursive_lookup.name  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  120000  ¦  1  ¦  120000  ¦  16  ¦  11520000  ¦  OK  ¦  q=1/1
+explain phyplan with recursive r(id, d) as (select 5005, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.id) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── lookup join  𝄀
+                        ├── hash join  𝄀
+                        │   └── lookup join  𝄀
+                        │       └── merge recursive  𝄀
+                        │           └── merge  𝄀
+                        └── hash build  𝄀
+                            └── tablescan  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
+with recursive r(id, d) as (select 5005, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.id) select * from r order by d;
+➤ id[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5005  ¦  0  𝄀
+5004  ¦  1  𝄀
+5003  ¦  2  𝄀
+5002  ¦  3  𝄀
+5001  ¦  4  𝄀
+5000  ¦  5  𝄀
+null  ¦  6
+explain phyplan with recursive r(v, d) as (select 5, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v where r.d < 4) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── lookup join  𝄀
+                        ├── hash join  𝄀
+                        │   └── lookup join  𝄀
+                        │       └── projection  𝄀
+                        │           └── filter  𝄀
+                        │               └── merge recursive  𝄀
+                        │                   └── merge  𝄀
+                        └── hash build  𝄀
+                            └── tablescan  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
+with recursive r(v, d) as (select 5, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v where r.d < 4) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5  ¦  0  𝄀
+35  ¦  1  𝄀
+120055  ¦  1  𝄀
+245  ¦  2  𝄀
+120385  ¦  2  𝄀
+1715  ¦  3  𝄀
+122695  ¦  3  𝄀
+12005  ¦  4  𝄀
+138865  ¦  4
+explain phyplan with recursive r(v, d) as (select 7, 0 union all select c.id, r.d + 1 from r join child c on c.parent = r.v where r.d < 2) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── lookup join  𝄀
+                        ├── hash join  𝄀
+                        │   └── lookup join  𝄀
+                        │       └── projection  𝄀
+                        │           └── filter  𝄀
+                        │               └── merge recursive  𝄀
+                        │                   └── merge  𝄀
+                        └── hash build  𝄀
+                            └── tablescan  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
+with recursive r(v, d) as (select 7, 0 union all select c.id, r.d + 1 from r join child c on c.parent = r.v where r.d < 2) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+7  ¦  0  𝄀
+7  ¦  1  𝄀
+50007  ¦  1  𝄀
+100007  ¦  1  𝄀
+7  ¦  2  𝄀
+50007  ¦  2  𝄀
+100007  ¦  2
+with recursive r(id, up, d) as (select id, up, 0 from name where id in ('n99999', 'n99998', 'n4') union all select t.id, t.up, r.d + 1 from r join name t on t.id = r.up where r.d < 3) select * from r order by d, id;
+➤ id[12,20,0]  ¦  up[12,20,0]  ¦  d[-5,64,0]  𝄀
+n4  ¦  n1  ¦  0  𝄀
+n99998  ¦  n33332  ¦  0  𝄀
+n99999  ¦  n33333  ¦  0  𝄀
+n1  ¦  n0  ¦  1  𝄀
+n33332  ¦  n11110  ¦  1  𝄀
+n33333  ¦  n11111  ¦  1  𝄀
+n11110  ¦  n3703  ¦  2  𝄀
+n11111  ¦  n3703  ¦  2  𝄀
+n3703  ¦  n1234  ¦  3  𝄀
+n3703  ¦  n1234  ¦  3
+with recursive r(v, d) as (select up, 0 from reply where id in (1000, 2000, 2) union all select t.up, r.d + 1 from r join reply t on t.id = r.v) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+null  ¦  0  𝄀
+null  ¦  0  𝄀
+1  ¦  0  𝄀
+0  ¦  1
+with recursive r(v, d) as (select 5, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v and e.w < 9 where r.d < 6) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5  ¦  0  𝄀
+35  ¦  1  𝄀
+245  ¦  2  𝄀
+1715  ¦  3  𝄀
+12005  ¦  4  𝄀
+84035  ¦  5  𝄀
+108245  ¦  6
+with recursive r(v, d) as (select 35, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v and e.dst > r.v where r.d < 6) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+35  ¦  0  𝄀
+245  ¦  1  𝄀
+120385  ¦  1  𝄀
+1715  ¦  2  𝄀
+122695  ¦  2  𝄀
+12005  ¦  3  𝄀
+138865  ¦  3  𝄀
+84035  ¦  4  𝄀
+132055  ¦  4  𝄀
+108245  ¦  5  𝄀
+204385  ¦  5  𝄀
+230695  ¦  6
+with recursive r(v) as (select 5 union select e.dst from r join edge e on e.src = r.v and e.w < 9) select count(*), sum(v) from r;
+➤ count(*)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
+40  ¦  2180000
+explain phyplan with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── lookup join  𝄀
+                        ├── hash join  𝄀
+                        │   └── lookup join  𝄀
+                        │       └── lookup join  𝄀
+                        │           ├── hash join  𝄀
+                        │           │   └── lookup join  𝄀
+                        │           │       └── projection  𝄀
+                        │           │           └── filter  𝄀
+                        │           │               └── merge recursive  𝄀
+                        │           │                   └── merge  𝄀
+                        │           └── hash build  𝄀
+                        │               └── tablescan  𝄀
+                        └── hash build  𝄀
+                            └── tablescan  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
+with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5  ¦  0  𝄀
+34  ¦  1  𝄀
+237  ¦  2  𝄀
+1658  ¦  3  𝄀
+11605  ¦  4
+with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 2) select d, count(*), sum(v) from r group by d order by d;
+➤ d[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
+0  ¦  120000  ¦  7200060000  𝄀
+1  ¦  120000  ¦  7192680120  𝄀
+2  ¦  119879  ¦  7185421080
+explain phyplan with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── hash join  𝄀
+                        └── lookup join  𝄀
+                            ├── hash join  𝄀
+                            │   └── lookup join  𝄀
+                            │       └── hash join  𝄀
+                            │           └── projection  𝄀
+                            │               └── filter  𝄀
+                            │                   └── merge recursive  𝄀
+                            │                       └── merge  𝄀
+                            └── hash build  𝄀
+                                └── tablescan  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Remote, mcpu: 1, Receiver: [])  𝄀
+      DataSource: recursive_lookup.vertex[id kind]  𝄀
+      Pipeline: └── hash build  𝄀
+                    └── tablescan  𝄀
+    Scope 2 (Magic: Remote, mcpu: 1, Receiver: [])  𝄀
+      DataSource: recursive_lookup.vertex[id]  𝄀
+      Pipeline: └── hash build  𝄀
+                    └── tablescan  𝄀
+  }  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
+with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5  ¦  0  𝄀
+35  ¦  1  𝄀
+245  ¦  2  𝄀
+1715  ¦  3  𝄀
+12005  ¦  4
+with recursive r(v, d) as (select 7, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v where r.d < 2 union all select c.id, r.d + 1 from r join child c on c.parent = r.v where r.d < 2) select * from r order by d, v;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+7  ¦  0  𝄀
+7  ¦  1  𝄀
+49  ¦  1  𝄀
+50007  ¦  1  𝄀
+100007  ¦  1  𝄀
+120077  ¦  1  𝄀
+7  ¦  2  𝄀
+49  ¦  2  𝄀
+49  ¦  2  𝄀
+343  ¦  2  𝄀
+50007  ¦  2  𝄀
+50049  ¦  2  𝄀
+100007  ¦  2  𝄀
+100049  ¦  2  𝄀
+100049  ¦  2  𝄀
+110049  ¦  2  𝄀
+120077  ¦  2  𝄀
+120539  ¦  2  𝄀
+140077  ¦  2  𝄀
+190077  ¦  2
+with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r join reply t on t.id = r.v where r.d < 3) select d, count(*), sum(v) from r group by d order by d;
+➤ d[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
+0  ¦  120000  ¦  7200060000  𝄀
+1  ¦  120000  ¦  7192680120  𝄀
+2  ¦  119879  ¦  7185420360  𝄀
+3  ¦  119759  ¦  7178160720
+with recursive r(v, d) as (select 5999, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.v) select count(*), min(v), max(d) from r;
+➤ count(*)[-5,64,0]  ¦  min(v)[-5,64,0]  ¦  max(d)[-5,64,0]  𝄀
+1001  ¦  5000  ¦  1000
+begin;
+insert into reply values (900002, 900001, 'x'), (900001, 5003, 'x');
+delete from reply where id = 5001;
+update reply set up = 900003 where id = 5002;
+with recursive r(id, d) as (select 900002, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.id) select * from r order by d;
+➤ id[-5,64,0]  ¦  d[-5,64,0]  𝄀
+900002  ¦  0  𝄀
+900001  ¦  1  𝄀
+5003  ¦  2  𝄀
+5002  ¦  3  𝄀
+900003  ¦  4
+rollback;
+with recursive r(id, d) as (select 900002, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.id) select * from r order by d;
+➤ id[-5,64,0]  ¦  d[-5,64,0]  𝄀
+900002  ¦  0
+insert into reply values (900002, 900001, 'x'), (900001, 5003, 'x');
+delete from reply where id = 5001;
+with recursive r(id, d) as (select 900002, 0 union all select t.up, r.d + 1 from r join reply t on t.id = r.id) select * from r order by d;
+➤ id[-5,64,0]  ¦  d[-5,64,0]  𝄀
+900002  ¦  0  𝄀
+900001  ¦  1  𝄀
+5003  ¦  2  𝄀
+5002  ¦  3  𝄀
+5001  ¦  4
+prepare s from 'with recursive r(v, d) as (select cast(? as signed), 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v and e.w < ? where r.d < 3) select * from r order by d, v';
+set @v = 5, @w = 9;
+execute s using @v, @w;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+5  ¦  0  𝄀
+35  ¦  1  𝄀
+245  ¦  2  𝄀
+1715  ¦  3
+set @v = 35, @w = 10;
+execute s using @v, @w;
+➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+35  ¦  0  𝄀
+245  ¦  1  𝄀
+120385  ¦  1  𝄀
+1715  ¦  2  𝄀
+122695  ¦  2  𝄀
+12005  ¦  3  𝄀
+138865  ¦  3
+deallocate prepare s;
+drop database recursive_lookup;

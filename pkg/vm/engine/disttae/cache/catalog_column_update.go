@@ -38,8 +38,21 @@ func (cc *CatalogCache) columnUpdateLeavesProjectionUnchanged(key *TableItem, co
 		}
 		return false // A tombstone or different incarnation must not expose older rows.
 	})
-	if previous == nil || (previous.Defs == nil && previous.schema == nil) || len(columns) == 0 {
+	if previous == nil || !previous.schemaPublished() || len(columns) == 0 {
 		return false
+	}
+	// Column-only updates compare the original version without promoting it.
+	if ref := previous.ref; ref != nil {
+		tmp := *previous
+		tmp.schema = ref.hot.Load()
+		if tmp.schema == nil {
+			var err error
+			tmp.schema, err = ref.image.decode(previous)
+			if err != nil {
+				return false
+			}
+		}
+		previous = &tmp
 	}
 	attributes, valid := validatedColumnAttributes(previous)
 	if !valid {

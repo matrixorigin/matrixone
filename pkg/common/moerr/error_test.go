@@ -158,6 +158,13 @@ func TestNew_MyErrorCode(t *testing.T) {
 	require.Equal(t, "Prepared statement needs to be re-prepared", err.Error())
 }
 
+func TestCheckRecursiveLevelUsesMySQLCTELimitCode(t *testing.T) {
+	err := NewCheckRecursiveLevel(context.Background())
+	require.Equal(t, ErrCheckRecursiveLevel, err.ErrorCode())
+	require.Equal(t, ER_CTE_MAX_RECURSION_DEPTH, err.MySQLCode())
+	require.Equal(t, MySQLDefaultSqlState, err.SqlState())
+}
+
 func TestCollationErrorCodeContracts(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -336,6 +343,48 @@ func TestEncoding(t *testing.T) {
 	err = e2.UnmarshalBinary(data)
 	require.Nil(t, err)
 	require.Equal(t, e, e2)
+}
+
+func TestFencedTxnErrorEncoding(t *testing.T) {
+	normal := NewLockTableBindChangedNoCtx()
+	fenced := NewLockTableBindChangedForFencedTxnNoCtx()
+	require.True(t, IsMoErrCode(fenced, ErrLockTableBindChanged))
+	require.Equal(t, normal.Error(), fenced.Error())
+	require.Equal(t, normal.MySQLCode(), fenced.MySQLCode())
+	require.Equal(t, normal.SqlState(), fenced.SqlState())
+	require.False(t, IsLockTableBindChangedForFencedTxn(normal))
+	require.ErrorIs(t, fenced, normal)
+	require.NotErrorIs(t, normal, fenced)
+	joined := errors.Join(normal, fmt.Errorf("lock: %w", fenced))
+	require.True(t, IsLockTableBindChangedForFencedTxn(joined))
+	require.True(t, MustRollbackTxn(joined))
+	require.True(t, IsLockTableBindChangedForFencedTxn(ConvertPanicError(t.Context(), fenced)))
+	require.False(t, IsLockTableBindChangedForFencedTxn((*Error)(nil)))
+
+	data, err := fenced.MarshalBinary()
+	require.NoError(t, err)
+	decoded := new(Error)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.True(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.Equal(t, fenced, decoded)
+
+	require.False(t, IsFencedTxnLockRejected(decoded))
+	rejected := NewFencedTxnLockRejectedNoCtx()
+	require.Equal(t, normal.Error(), rejected.Error())
+	require.Equal(t, normal.MySQLCode(), rejected.MySQLCode())
+	require.Equal(t, normal.SqlState(), rejected.SqlState())
+	data, err = rejected.MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.True(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.True(t, IsFencedTxnLockRejected(decoded))
+
+	// Decoding an older or ordinary error into a reused object clears the flag.
+	data, err = normal.MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.False(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.Equal(t, normal, decoded)
 }
 
 func TestResourceExhaustedWithDetailsEncoding(t *testing.T) {

@@ -17,7 +17,6 @@ package lockservice
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -102,6 +101,15 @@ func newRemoteLockTable(
 	return l
 }
 
+func (l *remoteLockTable) sendLock(ctx context.Context, req *pb.Request, first *activeTxn) (*pb.Response, bool, error) {
+	if c, ok := l.client.(*client); ok {
+		return c.send(ctx, req, first)
+	}
+	// Custom transports expose no submission proof.
+	resp, err := l.client.Send(ctx, req)
+	return resp, true, err
+}
+
 func (l *remoteLockTable) lock(
 	ctx context.Context,
 	txn *activeTxn,
@@ -154,14 +162,6 @@ func (l *remoteLockTable) lock(
 	}
 	txnGeneration := txn.generation
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
-	if first {
-		txn.setBindReplyPendingLocked(l.bind, true)
-	}
-
-	// rpc maybe wait too long, to avoid deadlock, we need unlock txn, and lock again
-	// after rpc completed
-	txn.Unlock()
-
 	// Bound the RPC by the absolute lock deadline plus transport slack so the
 	// lock-table owner has enough time to return ErrLockTimeout before the
 	// client-side RPC deadline fires.
@@ -174,7 +174,18 @@ func (l *remoteLockTable) lock(
 			rpcCancel()
 		}
 	}()
-	resp, err := l.client.Send(rpcCtx, req)
+	var discovery *activeTxn
+	if first {
+		phase := bindSubmitted
+		if _, ok := l.client.(*client); ok {
+			phase = bindUnsent
+			discovery = txn
+		}
+		txn.startBindRPCLocked(l.bind, phase, rpcCancel)
+	}
+	// Do not hold txn across discovery or transport I/O.
+	txn.Unlock()
+	resp, submitted, err := l.sendLock(rpcCtx, req, discovery)
 	if writerFairAdmission && moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		// The capability-bearing method is rejected by an old or locally
 		// downgraded owner before admission. Retrying as Exclusive is stronger
@@ -183,7 +194,25 @@ func (l *remoteLockTable) lock(
 		req.Method = pb.Method_Lock
 		req.Lock.Options.Mode = pb.LockMode_Exclusive
 		req.Lock.Options.WriterFair = false
-		resp, err = l.client.Send(rpcCtx, req)
+		if discovery != nil && submitted {
+			// Rejection proves no grant. Recheck publication before permitting
+			// a second dispatch, in the same lock order as first admission.
+			s := opts.firstRemoteBind
+			s.bindChangeMu.RLock()
+			txn.Lock()
+			if txnGeneration != txn.generation || !bytes.Equal(req.Lock.TxnID, txn.txnID) {
+				err = ErrTxnNotFound
+			} else {
+				err = s.prepareWriterFairFallbackLocked(txn, l.bind)
+			}
+			s.bindChangeMu.RUnlock()
+			if err != nil {
+				cb(pb.Result{}, err)
+				return
+			}
+			txn.Unlock()
+		}
+		resp, submitted, err = l.sendLock(rpcCtx, req, discovery)
 	}
 	if resp != nil {
 		defer releaseResponse(resp)
@@ -215,17 +244,21 @@ func (l *remoteLockTable) lock(
 		}
 	}
 
-	txn.Lock()
-
-	// txn closed
-	if txnGeneration != txn.generation ||
-		!bytes.Equal(req.Lock.TxnID, txn.txnID) {
-		cb(pb.Result{}, ErrTxnNotFound)
-		return
+	if first && !submitted {
+		if e := opts.resumeUnsentLock(txn, txnGeneration, req.Lock.TxnID, l.bind, ctx.Err()); e != nil {
+			cb(pb.Result{}, e)
+			return
+		}
+	} else {
+		txn.Lock()
+		if txnGeneration != txn.generation || !bytes.Equal(req.Lock.TxnID, txn.txnID) {
+			cb(pb.Result{}, ErrTxnNotFound)
+			return
+		}
 	}
 	// Keep a redirected request visible to the bind fence until the allocator
 	// refresh below completes. NewBind itself may already be out of date.
-	if first && (err != nil || resp.NewBind == nil) {
+	if first && submitted && (err != nil || resp.NewBind == nil) {
 		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, l.logger); trackErr != nil {
 			cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
 			return
@@ -291,6 +324,9 @@ func (l *remoteLockTable) lock(
 
 	if err == nil {
 		if resp.NewBind != nil {
+			if first {
+				txn.setBindPhaseLocked(l.bind, bindUnsent)
+			}
 			txn.Unlock()
 			successor, err := l.handleReturnedBind(ctx, resp, false)
 			if first {
@@ -301,7 +337,7 @@ func (l *remoteLockTable) lock(
 			if first {
 				s := opts.firstRemoteBind
 				if sameTxn && !txn.bindChanged {
-					s.releaseRedirectedBind(txn, l.bind, successor)
+					err = s.settleRedirectedBindLocked(txn, l.bind, successor)
 				}
 				s.bindChangeMu.RUnlock()
 			}
@@ -478,13 +514,16 @@ func (l *remoteLockTable) lock(
 		return
 	}
 
-	// Transport failures are indeterminate. Keep one unconfirmed witness for
+	unsent := first && !submitted && txn.privateBindIntentLocked(l.bind)
+
+	// Transport failures after submission are indeterminate. Keep one unconfirmed witness for
 	// cleanup; remote unlock releases the owner's complete table ownership by
 	// transaction ID. Unconfirmed rows are excluded from wait-for traversal, so
 	// an ambiguous failed Lock cannot invent holder edges.
-	// ErrNotSupported is an application response proving that the owner published
-	// no ownership.
-	if !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
+	// Preserve the application's cleanup convention for ErrNotSupported.
+	// Only the capability-specific rejection above permits a fallback. A generic
+	// error cannot undo a fence set while a submitted request was in flight.
+	if !unsent && !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
 		if trackingErr := txn.ensureRemoteLockTableTracked(
 			l.bind.Group,
@@ -505,39 +544,40 @@ func (l *remoteLockTable) lock(
 		return
 	}
 	logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
+	// The owner fenced this transaction. Keep the cleanup witness above,
+	// but do not let an allocator refresh overwrite the terminal reply.
+	if moerr.IsLockTableBindChangedForFencedTxn(err) {
+		txn.markBindChangedLocked(l.logger)
+		cb(pb.Result{}, err)
+		return
+	}
 	if moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) {
 		cb(pb.Result{}, err)
 		return
 	}
-	// encounter any error, we need try to check bind is valid.
-	// And use origin error to return, because once handlerError
-	// swallows the error, the transaction will not be abort.
-	originalErr := err
+	// Keep the intent and heartbeat reference through the unlocked lookup.
+	// Otherwise a concurrent grant on another table can escape the fence.
+	if unsent {
+		txn.setBindPhaseLocked(l.bind, bindUnsent)
+	}
 	txn.Unlock()
-	e := l.handleErrorWithContext(ctx, err, true)
+	err = l.handleErrorWithContext(ctx, err, true)
+	if unsent {
+		opts.firstRemoteBind.bindChangeMu.RLock()
+	}
 	txn.Lock()
-	if txnGeneration != txn.generation ||
-		!bytes.Equal(req.Lock.TxnID, txn.txnID) {
-		cb(pb.Result{}, ErrTxnNotFound)
-		return
+	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+	if unsent {
+		s := opts.firstRemoteBind
+		if sameTxn && !txn.bindChanged {
+			err = s.settleUnacquiredBindLocked(txn, l.bind, err)
+		}
+		s.bindChangeMu.RUnlock()
 	}
-	if txn.bindChanged {
-		cb(pb.Result{}, ErrLockTableBindChanged)
-		return
-	}
-	if e != nil {
-		err = e
-	} else {
-		// handleError returned nil, meaning bind changed and error was swallowed
-		// This is a critical issue: lock failed but error was swallowed, transaction may continue incorrectly
-		// Return ErrLockTableBindChanged to trigger retry in lockWithRetry
-		l.logger.Error("CRITICAL: lock failed but error swallowed due to bind change",
-			zap.String("txn-id", hex.EncodeToString(txn.txnID)),
-			zap.Uint64("table-id", l.bind.Table),
-			zap.String("original-error", originalErr.Error()),
-			zap.String("bind", l.bind.DebugString()),
-		)
-		// Return ErrLockTableBindChanged to trigger retry, preventing transaction from continuing without lock
+	if !sameTxn {
+		err = ErrTxnNotFound
+	} else if txn.bindChanged || err == nil {
+		// A refreshed route is not a lock grant.
 		err = ErrLockTableBindChanged
 	}
 	cb(pb.Result{}, err)

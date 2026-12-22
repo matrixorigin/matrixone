@@ -333,11 +333,12 @@ func (builder *QueryBuilder) groupedSumKeyIsConstant(id int32, key *plan.Expr) b
 	if n.NodeType == plan.Node_TABLE_SCAN {
 		for _, pred := range n.FilterList {
 			fn := pred.GetF()
-			if fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
+			if fn == nil || fn.Func == nil || !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
+				fn.Args[0] == nil || fn.Args[1] == nil || !sqlEqualityJoinUsesOneIdentityDomain(fn.Args[0].Typ, fn.Args[1].Typ) {
 				continue
 			}
 			for i, arg := range fn.Args {
-				if col := arg.GetCol(); col != nil && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
+				if col := arg.GetCol(); col != nil && sqlEqualityJoinUsesOneIdentityDomain(arg.Typ, key.Typ) && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
 					if lit := fn.Args[1-i].GetLit(); lit != nil && !lit.Isnull && lit.Src == nil {
 						return true
 					}

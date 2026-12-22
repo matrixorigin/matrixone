@@ -914,6 +914,19 @@ func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type 
 	return DeepCopyType(binding.mysqlSpecialOrderTypes[col.ColPos])
 }
 
+// A compound ORDER BY can decode a scalar key from the set output's display
+// value. Keep this lookup separate from consumers of retained storage identity:
+// materializing an extra column inside the set would change its equality tuple.
+func (bc *BindContext) compoundNumericOrderTypeForExpr(expr *plan.Expr) *plan.Type {
+	if bc.compoundOrderInputTag == 0 || expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return nil
+	}
+	if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
+		return bc.mysqlSpecialOrderTypes[col.ColPos]
+	}
+	return nil
+}
+
 // mysqlSpecialGroupStorageSlotFor recovers the hidden storage-identity slot a
 // GroupBinder registered beside a visible ENUM/SET display group key. The
 // sibling is itself a group key of the same GROUP BY, so referencing it above
@@ -1129,6 +1142,77 @@ func mysqlSpecialNumericTypeReversible(typ *plan.Type) bool {
 	return mysqlSpecialOrderTypeReversible(typ)
 }
 
+// readsMySQLSpecialStorage reports whether expr is a stored ENUM or SET value,
+// or an integer that IF, CASE, NULLIF or COALESCE selects from one.
+func readsMySQLSpecialStorage(expr *plan.Expr) bool {
+	if isEnumOrSetPlanType(&expr.Typ) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn == nil || !types.T(expr.Typ.Id).IsInteger() {
+		return false
+	}
+	for _, i := range conditionalValueIndexes(fn.Func.ObjName, len(fn.Args)) {
+		value := fn.Args[i]
+		// The selector casts its values to their common type.
+		if cast := value.GetF(); cast != nil && cast.Func.ObjName == "cast" && !cast.SyntaxExplicitCast {
+			value = cast.Args[0]
+		}
+		if readsMySQLSpecialStorage(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// castStringPeerOfMySQLSpecialType converts the string operand of +, -, *, %
+// and MOD to DOUBLE when the other operand reads a stored ENUM or SET value,
+// as MySQL does. Overload resolution would otherwise convert the string to the
+// ENUM's uint16 ordinal or the SET's uint64 bitmap and reject valid numbers
+// that do not fit it (#35512).
+//
+// Stored definitions keep their existing binding: DUMP and LOAD verify them by
+// binding their SQL again, and an existing definition must keep its meaning.
+func (b *baseBinder) castStringPeerOfMySQLSpecialType(name string, args []*plan.Expr) ([]*plan.Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	switch name {
+	case "+", "-", "*", "%", "mod":
+	default:
+		return args, nil
+	}
+	switch b.impl.(type) {
+	case *GeneratedColBinder, *PartitionBinder, *DefaultBinder:
+		return args, nil
+	}
+	for i, arg := range args {
+		peer := args[1-i]
+		if arg == nil || peer == nil || !readsMySQLSpecialStorage(peer) {
+			continue
+		}
+		// HEX and BIT literals are strings only in form; they are exact integers.
+		oid := types.T(arg.Typ.Id)
+		if !oid.IsMySQLString() && !oid.IsRune() || isBinaryNumericLiteral(arg) {
+			continue
+		}
+		var err error
+		if oid.IsRune() {
+			if arg, err = runeAsString(b.GetContext(), arg); err != nil {
+				return nil, err
+			}
+		}
+		number, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_float64))
+		if err != nil {
+			return nil, err
+		}
+		result := append([]*plan.Expr(nil), args...)
+		result[i] = number
+		return result, nil
+	}
+	return args, nil
+}
+
 // useStoredMySQLSpecialTypesForNumericContractWithProvenance extends the
 // structural row-level rewrite with a narrow recovery for display values that
 // crossed a GROUP BY or transparent query boundary. It only rewrites operands
@@ -1248,7 +1332,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			continue
 		}
-		if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil {
+		if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil || b.ctx.compoundNumericOrderTypeForExpr(arg) != nil {
 			hasProvenanceCandidate = true
 			break
 		}
@@ -1312,12 +1396,18 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			continue
 		}
-		storageType := b.ctx.mysqlSpecialOrderTypeForExpr(arg)
-		if storageType == nil {
+		var recovered *plan.Expr
+		var err error
+		if storageType := b.ctx.compoundNumericOrderTypeForExpr(arg); storageType != nil {
+			if !mysqlSpecialNumericTypeReversible(storageType) {
+				continue
+			}
+			recovered, err = makeMySQLSpecialNumericValue(ctx, arg, storageType)
+		} else if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil {
+			recovered, err = b.mysqlSpecialNumericOperand(ctx, arg)
+		} else {
 			continue
 		}
-
-		recovered, err := b.mysqlSpecialNumericOperand(ctx, arg)
 		if err != nil {
 			return nil, err
 		}

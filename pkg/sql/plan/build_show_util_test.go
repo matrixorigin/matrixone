@@ -1873,3 +1873,15 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestShowCreateHiveCatalogAlias(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	td := &plan.TableDef{Name: "events", DbName: "db", TableType: catalog.SystemExternalRel, FeatureFlag: features.HiveExternal,
+		Createsql: `{"HiveTable":{"Catalog":"lake","Database":"sales","Table":"orders","CatalogID":3},"Format":"parquet","HivePartitioning":true,"ScanType":1,"Option":["hive_catalog_version","1"]}`}
+	stmtSQL, stmt, err := ConstructCreateTableSQL(&mock.ctxt, td, nil, true, nil)
+	require.NoError(t, err)
+	require.NotNil(t, stmt)
+	require.Equal(t, "CREATE EXTERNAL TABLE `db`.`events` FROM HIVE CATALOG `lake` DATABASE `sales` TABLE `orders`", stmtSQL)
+	require.False(t, IsWritableFileExternalTableDef(td))
+	require.Error(t, RejectFileExternalTruncate(t.Context(), td, td.Name))
+}

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -295,6 +296,7 @@ func refreshGroupConcatExprMaxLen(
 
 func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
+	s.buildFailed = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
 		switch op := op.(type) {
@@ -426,12 +428,29 @@ func (s *Scope) Run(c *Compile) (err error) {
 			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
 				ts.ReadPolicy = scanReadPolicy(s.DataSource.node)
 				ts.PreferSmallExtentReads = c.IsTpQuery() && c.lockingReadPlan
+				ts.DictOutput = scanDictOutput(ts, vm.GetLeafOpParent(nil, s.RootOp))
 			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
 		}
 	}
 	return err
+}
+
+// scanDictOutput reports whether the scan may pass dictionary-coded columns
+// up coded: its parent is a group that reads each of them through the
+// dictionary, and the scan outputs its columns as they are read.
+func scanDictOutput(ts *table_scan.TableScan, parent vm.Operator) bool {
+	g, ok := parent.(*group.Group)
+	if !ok || g == nil {
+		return false
+	}
+	for _, e := range ts.ProjectList {
+		if e.GetCol() == nil {
+			return false
+		}
+	}
+	return g.ReadsDictInput()
 }
 
 // scanReadPolicy returns the fileservice policy bits a table scan adds to its reads: the
@@ -585,6 +604,9 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	var wg sync.WaitGroup
 	preScopeResultReceiveChan := make(chan scopeRunResult, len(s.PreScopes))
 	startedPreScopeCount := 0
+	probeErrs := newProbeErrors(s, c.addr)
+	defer probeErrs.release()
+	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
 	var completions []*lazyBranchCompletion
@@ -654,7 +676,12 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
 					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
 				}
-				s.cancelMergeSiblingsOnError(err)
+				if s.isBuildFailure(scope, err, c.addr) {
+					buildFailed.Store(true)
+				}
+				if !probeErrs.hold(scope, err) {
+					s.cancelMergeSiblingsOnError(err)
+				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
 
@@ -731,6 +758,10 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		}()
 		// should wait all the notify-message-routine and preScopes done.
 		wg.Wait()
+		s.buildFailed = buildFailed.Load()
+		for range len(preScopeResultReceiveChan) {
+			preScopeResultReceiveChan <- probeErrs.resolve(<-preScopeResultReceiveChan)
+		}
 		if len(notifyMessageResultReceiveChan) > 0 {
 			cleanupContext()
 		}
@@ -756,7 +787,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	// receive and check error from pre-scopes and remote scopes.
 	if remoteScopeCount == 0 {
 		for i := 0; i < preScopeCount; i++ {
-			result := <-preScopeResultReceiveChan
+			result := probeErrs.resolve(<-preScopeResultReceiveChan)
 			if err = result.err; err != nil {
 				return err
 			}
@@ -767,7 +798,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	for {
 		select {
 		case result := <-preScopeResultReceiveChan:
-			err := result.err
+			err := probeErrs.resolve(result).err
 			if err != nil {
 				return s.cancelMergeSiblingsOnError(err)
 			}
@@ -1144,6 +1175,10 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	case s.IsTbFunc:
 		parallelScope, err = buildLoadParallelRun(s, c)
 
+	// probability 4: several workers read one materialized sink.
+	case s.NodeInfo.Mcpu > 1 && s.materializedSinkScan() != nil:
+		parallelScope, err = buildMaterializedScanParallelRun(s, c)
+
 	// others.
 	default:
 		parallelScope, err = s, nil
@@ -1178,6 +1213,22 @@ func buildLoadParallelRun(s *Scope, c *Compile) (*Scope, error) {
 		}
 	}
 	if err := c.attachRuntimeAllocationOwners([]*Scope{ms}); err != nil {
+		s.discardParallelGeneration(ms)
+		return nil, err
+	}
+	return ms, nil
+}
+
+// buildMaterializedScanParallelRun lets every worker take the next batch of the
+// materialized source that no other worker has taken.
+func buildMaterializedScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
+	scan := s.materializedSinkScan()
+	ms, _ := newParallelScope(s)
+	if err := c.attachRuntimeAllocationOwners([]*Scope{ms}); err != nil {
+		s.discardParallelGeneration(ms)
+		return nil, err
+	}
+	if err := scan.MaterializedSource.ShareReader(scan.MaterializedReaderID, s.NodeInfo.Mcpu); err != nil {
 		s.discardParallelGeneration(ms)
 		return nil, err
 	}
@@ -1395,7 +1446,7 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 					return nil, false, msg.BuildError.AsError()
 				}
 				if spec.MustApply && spec.UseMembershipFilter {
-					if err := validateRequiredVectorMembership(spec, msg); err != nil {
+					if err := vectorscan.ValidateRequiredMembership(spec, msg); err != nil {
 						return nil, false, err
 					}
 				}
@@ -1440,21 +1491,6 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 	}
 
 	return runtimeFilters, false, nil
-}
-
-func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.RuntimeFilterMessage) error {
-	if msg.Typ == message.RuntimeFilter_DROP || msg.Typ == message.RuntimeFilter_PASS {
-		// The caller handles terminal DROP and rejects required PASS.
-		return nil
-	}
-	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
-		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
-	}
-	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
-		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
-	}
-	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {
@@ -1537,6 +1573,18 @@ func (s *Scope) handleRuntimeFilters(c *Compile, runtimeFilters []receivedRuntim
 		return nil, nil
 	}
 	return append(runtimeInExprList, blockFilterList...), nil
+}
+
+// materializedSinkScan is the operator that feeds this pipeline from a
+// materialized source, or nil.
+func (s *Scope) materializedSinkScan() *merge.Merge {
+	if s == nil {
+		return nil
+	}
+	if op, ok := vm.GetLeafOp(s.RootOp).(*merge.Merge); ok && op.MaterializedSource != nil {
+		return op
+	}
+	return nil
 }
 
 func (s *Scope) isTableScan() bool {

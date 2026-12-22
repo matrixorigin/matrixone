@@ -111,7 +111,9 @@ func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
 		return nil
 	}
 	// Unlike a deep filter, a domain is not planned in a tree with UNION ALL.
-	tree := newSelectRuntimeFilterTree(q, root, deepRuntimeFilterOrdinaryNode)
+	tree := newSelectRuntimeFilterTree(q, root, func(n *planpb.Node) bool {
+		return deepRuntimeFilterOrdinaryNode(n) || runtimeFilterWindowNode(n)
+	})
 	if tree == nil {
 		return nil
 	}
@@ -560,7 +562,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 			continue
 		}
 		domain := &planpb.LocalRuntimeFilterDomain{SourceScanNodeId: source,
-			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType}
+			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType, BuildRows: hint.BuildRows}
 		for _, target := range hint.Targets {
 			if target == nil {
 				continue

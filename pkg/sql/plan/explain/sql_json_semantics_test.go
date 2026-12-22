@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -397,5 +398,46 @@ func TestSQLJSONPlannerSerializedPredicates(t *testing.T) {
 			}
 			require.NotEqual(t, filters[0], filters[1])
 		})
+	}
+}
+
+// EXPLAIN names the columns a recursive CTE compares in each format, and says
+// nothing about them when it compares the whole row.
+func TestExplainRecursiveDedupKey(t *testing.T) {
+	for _, keys := range [][]int32{nil, {2, 0}} {
+		stmt, err := mysql.ParseOne(t.Context(), "with recursive r(a, b, c) as (select 1, 2, 3 union select a, b+1, c from r) select b from r", 1)
+		require.NoError(t, err)
+		stmt.(*tree.Select).With.CTEs[0].DedupKeys = keys
+		query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+		require.NoError(t, err)
+
+		buffer := NewExplainDataBuffer()
+		require.NoError(t, NewExplainQueryImpl(query).ExplainPlan(t.Context(), buffer, NewExplainDefaultOptions()))
+		text := strings.Join(buffer.Lines, "\n")
+		document, err := BuildSQLJSONPlan(t.Context(), query)
+		require.NoError(t, err)
+		var marshalled []string
+		for _, node := range query.Nodes {
+			if node.NodeType != plan.Node_RECURSIVE_CTE {
+				continue
+			}
+			converted, err := ConvertNode(t.Context(), node, &MarshalPlanOptions)
+			require.NoError(t, err)
+			for _, label := range converted.Labels {
+				if label.Name == Label_Recursive_Dedup_Key {
+					marshalled = label.Value.([]string)
+				}
+			}
+		}
+
+		if keys == nil {
+			require.NotContains(t, text, "Dedup Key")
+			require.NotContains(t, string(document), "recursive_dedup_key")
+			require.Nil(t, marshalled)
+			continue
+		}
+		require.Contains(t, text, "Dedup Key: #[0,2], #[0,0]")
+		require.Contains(t, string(document), "recursive_dedup_key=#[0,2], #[0,0]")
+		require.Equal(t, []string{"#[0,2]", "#[0,0]"}, marshalled)
 	}
 }

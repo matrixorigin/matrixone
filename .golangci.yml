@@ -50,7 +50,9 @@ linters:
             - '!**/pkg/sql/colexec/external/arrowio/*.go'
             - '!**/pkg/sql/colexec/external/reader_arrow.go'
             - '!**/pkg/sql/compile/compile.go'
-            - '!**/pkg/udf/python/*.go'
+            # The remote UDF runtime speaks Arrow Flight (Python and others).
+            - '!**/pkg/xcall/remote/*.go'
+            - '!**/pkg/xcall/remote/remotetest/*.go'
           deny:
             - pkg: github.com/apache/arrow-go
               desc: Arrow dependency must stay behind an approved Arrow owner

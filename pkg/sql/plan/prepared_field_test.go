@@ -322,6 +322,7 @@ func TestStringCommonValueDeclarationBoundary(t *testing.T) {
 		value string
 		owns  bool
 	}{
+		{"case when n_nationkey=1 then n_name else _binary '' collate binary end", true},
 		{"if(n_nationkey=1,_binary 'a',n_name)", false},
 		{"case when n_nationkey=1 then _binary 'a' else n_name end", false},
 		{"ifnull(n_name,_binary '')", false},
@@ -337,11 +338,6 @@ func TestStringCommonValueDeclarationBoundary(t *testing.T) {
 			bound, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
 			require.NoError(t, err)
 			coalesce := findPlanFunctionExpr(bound, "coalesce")
-			if coalesce == nil {
-				// A binary value with a text '' peer is a mixed-domain COALESCE:
-				// REVERSE is distributed over it and tests the value with IS NOT NULL.
-				coalesce = findPlanFunctionExpr(bound, "isnotnull")
-			}
 			require.NotNil(t, coalesce)
 			arg := coalesce.GetF().Args[0]
 			for source := preparedFieldPrivateCastSource(arg, 0); source != nil; source = preparedFieldPrivateCastSource(arg, 0) {

@@ -16,16 +16,22 @@ package compile
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
@@ -744,4 +750,427 @@ func TestLazyUnionAllCancellationLeavesSecondBranchUnstarted(t *testing.T) {
 	require.Zero(t, rightCalls.Load())
 
 	freeLazyUnionAllTestScope(c, root)
+}
+
+// With workers on other CNs only, a branch of a UNION ALL that must read on the
+// coordinator is not on any node of the worker set. Its rows must reach every
+// shuffle above all the same: a join on either side, and an aggregate that
+// shuffles the join's output again, reuses its buckets, or reads the UNION ALL.
+func TestShufflesKeepCoordinatorBranchOfUnionAll(t *testing.T) {
+	sources := map[string]func() *planpb.Node{
+		"foreign table": func() *planpb.Node { return foreignTestNode("select 1") },
+		"literal":       func() *planpb.Node { return &planpb.Node{NodeType: planpb.Node_VALUE_SCAN} },
+	}
+	for source, newSource := range sources {
+		for _, dop := range []int32{1, 4} {
+			for _, plan := range []string{
+				"probe", "build", "group above probe", "group above build",
+				"reusing group above probe", "reusing group above build", "group",
+			} {
+				t.Run(fmt.Sprintf("%s %s dop %d", source, plan, dop), func(t *testing.T) {
+					testCoordinatorBranchOfUnionAll(t, newSource(), plan, dop)
+				})
+			}
+		}
+	}
+}
+
+func testCoordinatorBranchOfUnionAll(t *testing.T, source *planpb.Node, plan string, dop int32) {
+	c := newLazyUnionAllTestCompile(t)
+	c.isPrepare = false
+	c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) { return "", nil })
+	c.execType = plan2.ExecTypeAP_MULTICN
+	c.addr = "cn-local:6001"
+	c.cnList = engine.Nodes{{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: int(dop)}}
+	c.e = newStubEngineForGenerateNodes("testdb", "t")
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	col := func(rel, pos int32) *planpb.Expr {
+		return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, ColPos: pos, Name: "k"}}}
+	}
+	scan := func() *planpb.Node {
+		return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+			TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}, {Name: "v", Typ: typ}}}}
+	}
+	on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0, 0), col(1, 0)})
+	require.NoError(t, err)
+	const remote, local, union, other, joinID = 0, 1, 2, 3, 4
+	nodes := []*planpb.Node{scan(), source, {NodeType: planpb.Node_UNION_ALL, Children: []int32{remote, local}}}
+	want := map[int]map[string]int{remote: {"cn-remote:6001": 1}, local: {"cn-local:6001": 1}}
+	if plan != "group" {
+		children := []int32{other, union}
+		if strings.HasSuffix(plan, "probe") {
+			children = []int32{union, other}
+		}
+		nodes = append(nodes, scan(), &planpb.Node{NodeType: planpb.Node_JOIN, Children: children, OnList: []*planpb.Expr{on},
+			SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}})
+		want[other] = map[string]int{"cn-remote:6001": 1}
+	}
+	if strings.Contains(plan, "group") {
+		key := int32(1) // not the key of the join
+		if strings.HasPrefix(plan, "reusing") {
+			key = 0
+		}
+		nodes = append(nodes, &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{int32(len(nodes) - 1)},
+			GroupBy: []*planpb.Expr{col(0, key)}})
+	}
+	root := int32(len(nodes) - 1)
+	for i, node := range nodes {
+		node.NodeId = int32(i)
+		node.ProjectList = []*planpb.Expr{col(0, 0), col(0, 1)}
+		node.Stats = &planpb.Stats{Dop: dop, BlockNum: 1 << 10, Outcnt: 1 << 22, HashmapStats: &planpb.HashMapStats{}}
+		if node.NodeType == planpb.Node_JOIN || node.NodeType == planpb.Node_AGG {
+			node.Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+		}
+		if node.NodeType == planpb.Node_AGG {
+			node.ProjectList = []*planpb.Expr{col(-1, 0)}
+			if strings.HasPrefix(plan, "reusing") {
+				node.Stats.HashmapStats.ShuffleMethod = planpb.ShuffleMethod_Reuse
+			}
+		}
+	}
+	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{root}}}}
+	c.anal.qry = c.pn.GetQuery()
+
+	scopes, err := c.compilePlanScope(0, root, nodes)
+	require.NoError(t, err)
+	got := map[int]map[string]int{} // by plan node, the scopes that read it on each CN
+	for _, s := range requireConnectedScopes(t, scopes) {
+		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			base := op.GetOperatorBase()
+			if id := base.GetIdx(); want[id] != nil && base.NumChildren() == 0 && op.OpType() != vm.Merge {
+				if got[id] == nil {
+					got[id] = map[string]int{}
+				}
+				got[id][s.NodeInfo.Addr]++
+			}
+			return nil
+		})
+	}
+	require.Equal(t, want, got)
+}
+
+// requireConnectedScopes returns all scopes of the trees. It checks that every
+// receiver gets as many end signals from them as it waits for; with fewer it
+// waits forever. A sender in the same CN gives one per worker. The result of a
+// scope on another CN arrives as one stream.
+func requireConnectedScopes(t *testing.T, roots []*Scope) []*Scope {
+	var all []*Scope
+	seen := map[*Scope]bool{}
+	var visit func(s *Scope)
+	visit = func(s *Scope) {
+		require.False(t, seen[s], "a scope runs once")
+		seen[s] = true
+		all = append(all, s)
+		for _, pre := range s.PreScopes {
+			visit(pre)
+		}
+	}
+	for _, s := range roots {
+		visit(s)
+	}
+	local, remote := map[*process.WaitRegister][]*Scope{}, map[uuid.UUID][]*Scope{}
+	for _, s := range all {
+		switch op := s.RootOp.(type) {
+		case *connector.Connector:
+			local[op.Reg] = append(local[op.Reg], s)
+		case *dispatch.Dispatch:
+			for _, reg := range op.LocalRegs {
+				local[reg] = append(local[reg], s)
+			}
+			for _, info := range op.RemoteRegs {
+				remote[info.Uuid] = append(remote[info.Uuid], s)
+			}
+		}
+	}
+	for _, s := range all {
+		byUUID := map[int]uuid.UUID{}
+		for _, info := range s.RemoteReceivRegInfos {
+			byUUID[info.Idx] = info.Uuid
+		}
+		for i, reg := range s.Proc.Reg.MergeReceivers {
+			senders := local[reg]
+			if id, ok := byUUID[i]; ok {
+				senders = append(senders, remote[id]...)
+			}
+			ends := 0
+			for _, sender := range senders {
+				if sameExecutionNode(sender.NodeInfo, s.NodeInfo) {
+					ends += max(1, sender.NodeInfo.Mcpu)
+				} else {
+					ends++
+				}
+			}
+			require.Equal(t, max(1, reg.NilBatchCnt), ends, "end signals for receiver %d of a scope on %s", i, s.NodeInfo.Addr)
+		}
+	}
+	return all
+}
+
+func TestShuffleJoinWithLazyUnionAllProbe(t *testing.T) {
+	// Even a request to reuse the probe partition must leave the lazy
+	// branch list intact when the join falls back to shuffle receivers.
+	for _, method := range []planpb.ShuffleMethod{planpb.ShuffleMethod_Normal, planpb.ShuffleMethod_Reuse} {
+		t.Run(method.String(), func(t *testing.T) {
+			testShuffleJoinWithLazyUnionAllProbe(t, method)
+		})
+	}
+}
+
+func testShuffleJoinWithLazyUnionAllProbe(t *testing.T, method planpb.ShuffleMethod) {
+	c := newLazyUnionAllTestCompile(t)
+	defer c.proc.Free()
+	c.execType = plan2.ExecTypeAP_ONECN
+	c.addr = "local:6001"
+	c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 1}}
+	c.MessageBoard = message.NewMessageBoard()
+	c.proc.SetMessageBoard(c.MessageBoard)
+	defer c.MessageBoard.CloseAndDrain()
+
+	// SELECT b.k FROM (SELECT 1 AS k UNION ALL SELECT 2 LIMIT 1) a
+	// LEFT JOIN (SELECT 1 AS k) b ON a.k = b.k, with a one-bucket shuffle.
+	scan := func(k int64) *planpb.Node {
+		return &planpb.Node{
+			NodeType:    planpb.Node_VALUE_SCAN,
+			ProjectList: []*planpb.Expr{plan2.MakePlan2Int64ConstExprWithType(k)},
+		}
+	}
+	union := &planpb.Node{
+		NodeType:    planpb.Node_UNION_ALL,
+		Children:    []int32{0, 1},
+		Limit:       plan2.MakePlan2Uint64ConstExprWithType(1),
+		ProjectList: []*planpb.Expr{makeMarkJoinTestColumn(0, 0, false)},
+	}
+	join := newShuffleJoinTestNode(1)
+	join.JoinType = planpb.Node_LEFT
+	join.Stats.HashmapStats.ShuffleMethod = method
+	join.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 2}}
+	join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 2}}
+	join.Children = []int32{2, 3}
+	join.ProjectList = []*planpb.Expr{makeMarkJoinTestColumn(1, 0, false)}
+	nodes := []*planpb.Node{scan(1), scan(2), union, scan(1), join}
+	for i, node := range nodes {
+		node.NodeId = int32(i)
+		if node.Stats == nil {
+			node.Stats = &planpb.Stats{Dop: 1, HashmapStats: &planpb.HashMapStats{}}
+		}
+	}
+	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{join.NodeId}}}}
+	scopes, err := c.compilePlanScope(0, join.NodeId, nodes)
+	require.NoError(t, err)
+	defer ReleaseScopes(scopes)
+	c.scopes = scopes
+	defer c.FreeOperator()
+	require.Len(t, scopes, 1)
+	root := scopes[0]
+	require.False(t, root.LazyPreScopes, "the join must start its build independently")
+	lazy := 0
+	for _, s := range requireConnectedScopes(t, scopes) {
+		if s.LazyPreScopes {
+			lazy++
+			require.Len(t, s.PreScopes, 2, "only UNION ALL branches belong to the lazy scope")
+		}
+	}
+	require.Equal(t, 1, lazy)
+
+	var got []int64
+	root.setRootOperator(output.NewArgument().WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat != nil && bat.RowCount() > 0 {
+			got = append(got, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+		}
+		return nil
+	}))
+	ctx, cancel := context.WithTimeout(c.proc.GetTopContext(), 10*time.Second)
+	defer cancel()
+	c.proc.ReplaceTopCtx(ctx)
+	c.InitPipelineContextToExecuteQuery()
+	require.NoError(t, c.ensureAllocationAccountLifecycle(func(mpool.AllocationAccountTerminalSnapshot) {}))
+	_, err = c.beginAllocationAccountAttempt()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.finishAllocationAccountAttempt()) }()
+	require.NoError(t, root.MergeRun(c))
+	require.Equal(t, []int64{1}, got)
+}
+
+// Every pipeline is in exactly one group, also when its node is not a worker.
+func TestMergeScopesByStageNodesKeepsScopesOfOtherNodes(t *testing.T) {
+	c := NewMockCompile(t)
+	c.anal = &AnalyzeModule{qry: &planpb.Query{}}
+	newScopeOn := func(addr string) *Scope {
+		s := newScope(Remote)
+		s.NodeInfo = engine.Node{Addr: addr, Mcpu: 1}
+		s.setRootOperator(colexec.NewMockOperator())
+		return s
+	}
+	remote, local1, local2 := newScopeOn("cn-remote:6001"), newScopeOn("cn-local:6001"), newScopeOn("cn-local:6001")
+	groups := c.mergeScopesByStageNodes([]*Scope{local1, remote, local2},
+		engine.Nodes{{Addr: "cn-remote:6001", Mcpu: 8}, {Addr: "cn-idle:6001", Mcpu: 8}})
+	require.Len(t, groups, 2)
+	require.Equal(t, "cn-remote:6001", groups[0].NodeInfo.Addr)
+	require.Equal(t, []*Scope{remote}, groups[0].PreScopes)
+	require.Equal(t, "cn-local:6001", groups[1].NodeInfo.Addr)
+	require.Equal(t, []*Scope{local1, local2}, groups[1].PreScopes)
+}
+
+// Every pipeline of a shuffle join's input shuffles its own rows, also the
+// branches of a UNION ALL on the build side. Merged into one stream, a single
+// thread would shuffle the whole input.
+func TestShuffleJoinKeepsInputPipelinesApart(t *testing.T) {
+	const apart, merged = 3, 1
+	for _, test := range []struct {
+		name     string
+		joinType planpb.Node_JoinType
+		dop      int32
+		exec     plan2.ExecType
+		edit     func(union *planpb.Node)
+		probe    int // pipelines that shuffle the probe input, a UNION ALL of three scans
+		build    int // the same for the build input
+	}{
+		{name: "INNER", dop: 4, exec: plan2.ExecTypeAP_ONECN, probe: apart, build: apart},
+		{name: "LEFT keeps one stream per UNION ALL", joinType: planpb.Node_LEFT, dop: 4,
+			exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged},
+		{name: "more pipelines than workers", dop: 2, exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged},
+		{name: "TP", dop: 4, exec: plan2.ExecTypeTP, probe: merged, build: merged},
+		{name: "LIMIT on the UNION ALL", dop: 4, exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged,
+			edit: func(union *planpb.Node) { union.Limit = plan2.MakePlan2Uint64ConstExprWithType(1) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			c.execType = test.exec
+			c.addr = "cn-local:6001"
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: int(test.dop)}}
+			typ := planpb.Type{Id: int32(types.T_int64)}
+			col := func(rel int32) *planpb.Expr {
+				return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel}}}
+			}
+			on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0), col(1)})
+			require.NoError(t, err)
+			probe, build := nestedUnionAllPlanNodes(false), nestedUnionAllPlanNodes(false)
+			for _, node := range build {
+				for i := range node.Children {
+					node.Children[i] += int32(len(probe))
+				}
+			}
+			probeID, buildID, joinID := len(probe)-1, len(probe)+len(build)-1, len(probe)+len(build)
+			nodes := append(append(probe, build...), &planpb.Node{
+				NodeType: planpb.Node_JOIN, JoinType: test.joinType, Children: []int32{int32(probeID), int32(buildID)},
+				OnList:      []*planpb.Expr{on},
+				SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}})
+			for i, node := range nodes {
+				node.NodeId = int32(i)
+				node.ProjectList = []*planpb.Expr{col(0)}
+				node.Stats = &planpb.Stats{Dop: test.dop, HashmapStats: &planpb.HashMapStats{}}
+			}
+			nodes[joinID].Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+			if test.edit != nil {
+				test.edit(nodes[probeID])
+				test.edit(nodes[buildID])
+			}
+			c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{int32(joinID)}}}}
+
+			scopes, err := c.compilePlanScope(0, int32(joinID), nodes)
+			require.NoError(t, err)
+			shuffles := map[int]int{} // by the UNION ALL whose rows are shuffled
+			var visit func(s *Scope) int
+			visit = func(s *Scope) int {
+				union := -1
+				for _, pre := range s.PreScopes {
+					if id := visit(pre); id >= 0 {
+						union = id
+					}
+				}
+				shuffle := false
+				_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+					if id := op.GetOperatorBase().GetIdx(); id == probeID || id == buildID {
+						union = id
+					}
+					shuffle = shuffle || op.OpType() == vm.Shuffle
+					return nil
+				})
+				if !shuffle {
+					return union
+				}
+				shuffles[union]++
+				return -1
+			}
+			for _, s := range scopes {
+				visit(s)
+			}
+			require.Equal(t, map[int]int{probeID: test.probe, buildID: test.build}, shuffles)
+			for _, s := range scopes {
+				s.FreeOperator(c)
+				s.release()
+			}
+			c.proc.Free()
+		})
+	}
+}
+
+// With workers on other CNs only, a branch of a UNION ALL that must read on the
+// coordinator is not on any node of the worker set. On the build side of a
+// shuffled INNER join its rows must reach the join all the same.
+func TestShuffleJoinKeepsCoordinatorBranchOfBuildUnion(t *testing.T) {
+	for _, dop := range []int32{1, 4} {
+		t.Run(fmt.Sprintf("dop %d", dop), func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			c.isPrepare = false
+			c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) { return "", nil })
+			c.execType = plan2.ExecTypeAP_MULTICN
+			c.addr = "cn-local:6001"
+			c.cnList = engine.Nodes{{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: int(dop)}}
+			c.e = newStubEngineForGenerateNodes("testdb", "t")
+			typ := planpb.Type{Id: int32(types.T_int64)}
+			col := func(rel int32) *planpb.Expr {
+				return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, Name: "k"}}}
+			}
+			scan := func() *planpb.Node {
+				return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+					TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
+			}
+			on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0), col(1)})
+			require.NoError(t, err)
+			const remote, local, union, other, joinID = 0, 1, 2, 3, 4
+			nodes := []*planpb.Node{scan(), foreignTestNode("select 1"),
+				{NodeType: planpb.Node_UNION_ALL, Children: []int32{remote, local}}, scan(),
+				{NodeType: planpb.Node_JOIN, Children: []int32{other, union}, OnList: []*planpb.Expr{on},
+					SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}}}
+			for i, node := range nodes {
+				node.NodeId = int32(i)
+				node.ProjectList = []*planpb.Expr{col(0)}
+				node.Stats = &planpb.Stats{Dop: dop, BlockNum: 1 << 10, Outcnt: 1 << 22, HashmapStats: &planpb.HashMapStats{}}
+			}
+			nodes[joinID].Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+			c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{joinID}}}}
+			c.anal.qry = c.pn.GetQuery()
+
+			scopes, err := c.compilePlanScope(0, joinID, nodes)
+			require.NoError(t, err)
+			sources := map[int]map[string]int{} // by plan node, the scopes that read it on each CN
+			seen := map[*Scope]bool{}
+			var visit func(s *Scope)
+			visit = func(s *Scope) {
+				require.False(t, seen[s], "a scope runs once")
+				seen[s] = true
+				_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+					if id := op.GetOperatorBase().GetIdx(); (id == remote || id == local || id == other) && op.GetOperatorBase().NumChildren() == 0 {
+						if sources[id] == nil {
+							sources[id] = map[string]int{}
+						}
+						sources[id][s.NodeInfo.Addr]++
+					}
+					return nil
+				})
+				for _, pre := range s.PreScopes {
+					visit(pre)
+				}
+			}
+			for _, s := range scopes {
+				visit(s)
+			}
+			require.Equal(t, map[int]map[string]int{
+				remote: {"cn-remote:6001": 1}, local: {"cn-local:6001": 1}, other: {"cn-remote:6001": 1}}, sources)
+		})
+	}
 }

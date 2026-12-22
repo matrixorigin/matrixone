@@ -493,7 +493,7 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 		}
 		getDatabaseIdFunc := func(dbName string) (dbId uint64, rtnErr error) {
 			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabase(ctx, dbName)
+			sql, rtnErr = getSqlForCheckDatabaseByAccount(ctx, dbName)
 			if rtnErr != nil {
 				return 0, rtnErr
 			}
@@ -508,16 +508,23 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 				return 0, rtnErr
 			}
 
-			if execResultArrayHasData(erArray) {
-				for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-					dbId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-					if rtnErr != nil {
-						return 0, rtnErr
-					}
+			var (
+				rowCount uint64
+				dbResult ExecResult
+			)
+			for _, er := range erArray {
+				rowCount += er.GetRowCount()
+				if er.GetRowCount() > 0 {
+					dbResult = er
 				}
-			} else {
+			}
+			if rowCount == 0 {
 				return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
 			}
+			if rowCount != 1 {
+				return 0, moerr.NewInternalErrorf(ctx, "find %v database records by name(%v), expect only 1", rowCount, dbName)
+			}
+			dbId, rtnErr = dbResult.GetUint64(ctx, 0, 0)
 			return dbId, rtnErr
 		}
 		dbId, err = getDatabaseIdFunc(databaseName)
@@ -981,7 +988,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		retiredMongoDBAccountIDs []uint32
 	)
 	// resolve timestamp
-	ts, err = doResolveTimeStamp(stmt.TimeStamp)
+	ts, err = doResolveTimeStampInLocation(stmt.TimeStamp, ses.GetTimeZone())
 	if err != nil {
 		return stats, err
 	}
@@ -2308,15 +2315,32 @@ func getPitrByName(ctx context.Context, bh BackgroundExec, pitrName string, acco
 
 // change string timeStamp which is local time to utc timeStamp
 func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	loc, err := time.LoadLocation("Local")
-	if err != nil {
-		return
+	return doResolveTimeStampInLocation(timeStamp, time.Local)
+}
+
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+			return
+		}
+		return utc.UnixNano(), nil
+	}
+	if loc == nil {
+		loc = time.Local
 	}
 	t, err := time.ParseInLocation("2006-01-02 15:04:05", timeStamp, loc)
 	if err != nil {
 		return
 	}
-	ts = t.UTC().UnixNano()
+	utc := t.UTC()
+	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+		err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+		return
+	}
+	ts = utc.UnixNano()
 	return
 }
 

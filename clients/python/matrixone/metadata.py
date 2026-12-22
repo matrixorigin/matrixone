@@ -163,15 +163,23 @@ class BaseMetadataManager:
             return f"SELECT * FROM metadata_scan({table_token}, {column_param}) g"
 
     @staticmethod
+    def _scan_columns(columns, distinct_object_name):
+        if isinstance(columns, (str, MetadataColumn)) and columns != '*':
+            columns = [columns]
+        if columns and columns != '*':
+            columns = [MetadataColumn(column).value for column in columns]
+        if distinct_object_name and columns is not None:
+            if columns != ['object_name']:
+                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        return columns
+
+    @staticmethod
     def _needs_column_statistics(columns, source_column, distinct):
         if source_column is not None or distinct or columns is None:
             return False
         if columns == '*' or columns == []:
             return True
-        return any(
-            (column.value if isinstance(column, MetadataColumn) else column) in ('min', 'max', 'sum')
-            for column in columns
-        )
+        return any(column in ('min', 'max', 'sum') for column in columns)
 
     def _column_scan_sql(self, rows, dbname, tablename, is_tombstone, indexname):
         names = dict.fromkeys(row._mapping['col_name'] for row in rows)
@@ -222,13 +230,7 @@ class BaseMetadataManager:
                 rows = []
                 for row in result.fetchall():
                     metadata_row = MetadataRow.from_sqlalchemy_row(row)
-                    # Filter to only requested columns
-                    filtered_row = {}
-                    for col in columns:
-                        col_name = col.value if isinstance(col, MetadataColumn) else col
-                        if hasattr(metadata_row, col_name):
-                            filtered_row[col_name] = getattr(metadata_row, col_name)
-                    rows.append(filtered_row)
+                    rows.append({name: getattr(metadata_row, name) for name in columns})
                 return rows
 
         # Return raw SQLAlchemy Result
@@ -263,7 +265,7 @@ class BaseMetadataManager:
         else:
             return f"{size:.2f} {units[unit_index]}".rstrip('0').rstrip('.')
 
-    def _prepare_brief_stats(
+    def _prepare_stats_queries(
         self,
         dbname: str,
         tablename: str,
@@ -273,7 +275,7 @@ class BaseMetadataManager:
         include_indexes: Optional[List[str]] = None,
     ) -> List[tuple]:
         """
-        Prepare SQL queries for brief statistics collection.
+        Prepare scans for brief and detailed statistics without ambiguous result keys.
 
         Returns:
             List of (query_key, sql) tuples
@@ -294,6 +296,13 @@ class BaseMetadataManager:
             for index_name in include_indexes:
                 index_sql = self._build_metadata_scan_sql(dbname, tablename, indexname=index_name)
                 queries.append((index_name, index_sql))
+
+        # Repeating a scan is harmless, but distinct sources cannot share a result key.
+        scans = {}
+        for key, sql in queries:
+            if key in scans and scans[key] != sql:
+                raise ValueError(f"Ambiguous statistics key {key!r}. Request these sources separately.")
+            scans[key] = sql
 
         return queries
 
@@ -324,40 +333,6 @@ class BaseMetadataManager:
             "row_cnt": total_row_cnt,
             "null_cnt": total_null_cnt,
         }
-
-    def _prepare_detail_stats(
-        self,
-        dbname: str,
-        tablename: str,
-        is_tombstone: Optional[bool] = None,
-        indexname: Optional[str] = None,
-        include_tombstone: bool = False,
-        include_indexes: Optional[List[str]] = None,
-    ) -> List[tuple]:
-        """
-        Prepare SQL queries for detailed statistics collection.
-
-        Returns:
-            List of (query_key, sql) tuples
-        """
-        queries = []
-
-        # Main table query
-        table_sql = self._build_metadata_scan_sql(dbname, tablename, is_tombstone, indexname)
-        queries.append((tablename, table_sql))
-
-        # Tombstone query
-        if include_tombstone:
-            tombstone_sql = self._build_metadata_scan_sql(dbname, tablename, is_tombstone=True)
-            queries.append(("tombstone", tombstone_sql))
-
-        # Index queries
-        if include_indexes:
-            for index_name in include_indexes:
-                index_sql = self._build_metadata_scan_sql(dbname, tablename, indexname=index_name)
-                queries.append((index_name, index_sql))
-
-        return queries
 
     def _process_detail_stats_result(self, rows) -> List[Dict[str, Any]]:
         """
@@ -555,9 +530,7 @@ class MetadataManager(BaseMetadataManager):
             # Get all structured results
             rows = client.metadata.scan("test_db", "users", columns="*")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column
@@ -604,8 +577,11 @@ class MetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with brief statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_brief_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -643,8 +619,11 @@ class MetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with detailed statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_detail_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -763,7 +742,7 @@ class AsyncMetadataManager(BaseMetadataManager):
         tablename: str,
         is_tombstone: Optional[bool] = None,
         indexname: Optional[str] = None,
-        columns: Optional[List[Union[MetadataColumn, str]]] = None,
+        columns: Optional[Union[List[Union[MetadataColumn, str]], str]] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
     ) -> Union[Result, List[MetadataRow]]:
@@ -798,9 +777,7 @@ class AsyncMetadataManager(BaseMetadataManager):
             # Scan specific index
             result = await client.metadata.scan("test_db", "users", indexname="idx_name")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column
@@ -847,8 +824,11 @@ class AsyncMetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with brief statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_brief_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -886,8 +866,11 @@ class AsyncMetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with detailed statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_detail_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 

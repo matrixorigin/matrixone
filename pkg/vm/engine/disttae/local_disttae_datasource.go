@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -275,112 +275,29 @@ func (ls *LocalDisttaeDataSource) getBlockZMs(ctx context.Context) ([]index.ZM, 
 	}
 
 	def := ls.table.tableDef
-
-	// Find the column by name instead of using ColPos directly.
-	// In JOIN scenarios, ColPos points to the projection list position,
-	// not the table column position. We need to find the column by name.
-	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
-
-	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
-	// Use LastIndex to handle cases where column name itself might contain dots
-	if idx := strings.LastIndex(orderByColName, "."); idx >= 0 {
-		orderByColName = orderByColName[idx+1:]
-	}
-
-	// Validate RelPos: In JOIN scenarios, RelPos indicates which table the column belongs to.
-	// For LocalDisttaeDataSource, we typically only handle one table (RelPos=0 or -1).
-	// If RelPos > 0, it might indicate the column is from a joined table, which we can't handle here.
-	// However, in practice, ORDER BY columns from joined tables might still be processed,
-	// so we'll proceed but log a warning if RelPos seems inconsistent.
-	relPos := orderByCol.Col.RelPos
-	if relPos > 0 {
-		// This might be a column from a joined table, but we'll still try to find it
-		// in the current table definition as the column might have been projected.
-		logutil.Debug("getBlockZMs: ORDER BY column has RelPos > 0, might be from joined table",
-			zap.String("column", orderByCol.Col.Name),
-			zap.Int32("RelPos", relPos))
-	}
-
-	// First try to use Name2ColIndex if available (O(1) lookup)
-	// Note: Name2ColIndex keys should be lowercase according to proto definition
-	if def.Name2ColIndex != nil {
-		if colIdx, ok := def.Name2ColIndex[orderByColName]; ok {
-			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
-				// Verify the found column's type matches the ORDER BY expression type
-				foundCol := def.Cols[colIdx]
-				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(foundCol.Seqnum)
-				} else {
-					logutil.Warn("getBlockZMs: type mismatch in Name2ColIndex lookup",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", foundCol.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// If Name2ColIndex is not available or lookup failed, search by name
-	if orderByColIDX == -1 {
-		for _, col := range def.Cols {
-			if strings.ToLower(col.Name) == orderByColName {
-				// Verify type match before using this column
-				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(col.Seqnum)
-					break
-				} else {
-					logutil.Debug("getBlockZMs: found column by name but type mismatch, continuing search",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", col.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// Fallback to ColPos only if:
-	// 1. Name lookup completely failed
-	// 2. RelPos is 0 or -1 (indicating it's from the current table, not a joined table)
-	// 3. ColPos is within valid bounds
-	// This fallback is risky in JOIN scenarios, so we add extra validation
-	if orderByColIDX == -1 {
-		if relPos <= 0 && orderByCol.Col.ColPos >= 0 && int(orderByCol.Col.ColPos) < len(def.Cols) {
-			fallbackCol := def.Cols[int(orderByCol.Col.ColPos)]
-			// Verify type match before using fallback
-			if fallbackCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-				orderByColIDX = int(fallbackCol.Seqnum)
-				logutil.Debug("getBlockZMs: using ColPos fallback",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.String("foundColumn", fallbackCol.Name))
-			} else {
-				logutil.Warn("getBlockZMs: ColPos fallback type mismatch",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.Int32("foundType", fallbackCol.Typ.Id),
-					zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-			}
-		}
-	}
-
-	// If we still haven't found the column, return a plan error.
-	if orderByColIDX == -1 {
-		var availableCols []string
-		for _, col := range def.Cols {
-			availableCols = append(availableCols, fmt.Sprintf("%s(type=%d)", col.Name, col.Typ.Id))
-		}
-		return nil, nil, moerr.NewInternalErrorf(ctx,
-			"getBlockZMs: cannot find column for ORDER BY: name=%s, ColPos=%d, RelPos=%d, expectedType=%d, tableColsCount=%d, availableCols=%v",
-			orderByCol.Col.Name, orderByCol.Col.ColPos, relPos, ls.OrderBy[0].Expr.Typ.Id, len(def.Cols), availableCols)
-	}
-
 	sliceLen := ls.rangeSlice.Len()
 	blockZMS := make([]index.ZM, sliceLen)
 	// Null counts ride the same immutable metadata the zone maps come from
 	// (an upper bound of visible NULLs under any tombstone overlay), so the
 	// reader can honor a leading NULL placement without extra object reads.
 	blockNulls := make([]uint32, sliceLen)
+
+	// Only the name finds the column: ColPos counts the columns that the scan
+	// reads, and in a join those of the projection. A column that is not
+	// resolved leaves every zone map unknown, so that the scan reads all
+	// blocks. Another column's zone maps would drop rows.
+	pos, ok := sqlutil.ResolveTableColumn(def, orderByCol.Col.Name)
+	if !ok || int(pos) >= len(def.Cols) || def.Cols[pos].Typ.Id != ls.OrderBy[0].Expr.Typ.Id {
+		logutil.Warn("getBlockZMs: ORDER BY column not resolved, reading all blocks",
+			zap.String("table", def.Name),
+			zap.String("column", orderByCol.Col.Name),
+			zap.Int32("ColPos", orderByCol.Col.ColPos),
+			zap.Int32("RelPos", orderByCol.Col.RelPos),
+			zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
+		return blockZMS, blockNulls, nil
+	}
+	orderByColIDX := int(def.Cols[pos].Seqnum)
+
 	var objDataMeta objectio.ObjectDataMeta
 	var location objectio.Location
 	for i := ls.rangesCursor; i < sliceLen; i++ {
@@ -2023,7 +1940,11 @@ func (ls *LocalDisttaeDataSource) prefetchBlocks(
 
 		// prefetch blk data
 		var err error
-		if isPrefetcher && size > 0 {
+		if skip, needMeta := readutil.SparseDataPrefetch(ctx, blk); needMeta {
+			err = ioutil.PrefetchMeta(ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		} else if skip {
+			continue
+		} else if isPrefetcher && size > 0 {
 			err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
 				FilePath: blk.MetaLocation().Name().String(),
 				Size:     size, Due: due, Reads: idx - first, Blocks: blocks, Scan: ls.rc.prefetch.Scan(),

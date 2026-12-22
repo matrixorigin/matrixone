@@ -20,6 +20,7 @@ from types import MappingProxyType
 
 import pytest
 
+from matrixone.orm import Query
 from matrixone.sql_builder import MatrixOneSQLBuilder
 
 
@@ -182,3 +183,45 @@ def test_bulk_insert_rejects_unordered_or_string_columns(columns):
         builder.insert_values(columns, [[1, 'first']])
     builder.insert_values(['id', 'label'], [[2, 'second']])
     assert execute_rows(builder) == [(2, 'second')]
+
+
+@pytest.fixture
+def legacy_insert_db():
+    with closing(sqlite3.connect(':memory:')) as connection:
+        connection.execute('CREATE TABLE items (id INTEGER, label TEXT)')
+        yield connection
+
+
+def test_legacy_bulk_insert_snapshots_rows_when_queued(legacy_insert_db):
+    row = {'id': 1, 'label': 'first'}
+    query = Query('items', legacy_insert_db).bulk_insert([row])
+    row.update(id=2, label=None)
+    query.bulk_insert([row])
+    row.clear()
+
+    query.execute()
+    assert legacy_insert_db.execute('SELECT * FROM items ORDER BY id').fetchall() == [(1, 'first'), (2, None)]
+
+
+def test_legacy_bulk_insert_snapshots_each_yielded_row(legacy_insert_db):
+    def rows():
+        row = {}
+        for key, label in ((1, 'first'), (2, 'second')):
+            row.update(id=key, label=label)
+            yield row
+
+    Query('items', legacy_insert_db).bulk_insert(rows()).execute()
+    assert legacy_insert_db.execute('SELECT * FROM items ORDER BY id').fetchall() == [(1, 'first'), (2, 'second')]
+
+
+def test_legacy_bulk_insert_does_not_queue_part_of_an_interrupted_batch(legacy_insert_db):
+    def interrupted_rows():
+        yield {'id': 2, 'label': 'partial'}
+        raise RuntimeError('interrupted batch')
+
+    query = Query('items', legacy_insert_db).insert(id=1, label='prior')
+    with pytest.raises(RuntimeError, match='interrupted batch'):
+        query.bulk_insert(interrupted_rows())
+
+    query.execute()
+    assert legacy_insert_db.execute('SELECT * FROM items').fetchall() == [(1, 'prior')]

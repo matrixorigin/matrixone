@@ -146,8 +146,8 @@ func TestDAATSegmentParity(t *testing.T) {
 		{pattern: `+"a b" ~"c d"`, fallback: true},
 		{pattern: `+"a b" (c d)`, fallback: true},
 		{pattern: `+"a b" word*`, fallback: true},
-		{pattern: `+"a b" -"中"`, fallback: true},
-		{pattern: `+中文简 "中文"`, fallback: true},
+		{pattern: `+"a b" -"中"`},
+		{pattern: `+中文简 "中文"`},
 	}
 	for _, source := range []struct {
 		name string
@@ -885,6 +885,12 @@ func TestDAATAllocationDoesNotScaleWithSegment(t *testing.T) {
 	small, large := build(1024), build(65536)
 	measure := func(search func() ([]Result, error), hits int) uint64 {
 		t.Helper()
+		// sync.Pool has per-P private slots and may discard scratch at GC.
+		// Keep warmup and this bounded sample on one P without intervening
+		// automatic collections. A single cold scratch skews all 16 runs.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
 		// Warm pooled buffers and measure bytes, since the allocation count
 		// alone misses posting directories that grow with the number of blocks.
 		warm, err := search()
@@ -929,8 +935,10 @@ func TestDAATAllocationDoesNotScaleWithSegment(t *testing.T) {
 				dense := func(idx *Index, pooled bool) uint64 {
 					return measure(func() ([]Result, error) {
 						if !pooled {
-							// an empty pool makes the dense arrays a fresh allocation
-							denseScratchPool = sync.Pool{New: func() any { return new(denseScratch) }}
+							// Drop the warmed arrays without replacing a live sync.Pool.
+							ds := denseScratchPool.Get().(*denseScratch)
+							*ds = denseScratch{}
+							denseScratchPool.Put(ds)
 						}
 						return idx.segments[0].searchBooleanFull(q, BM25, k, nil, idx.newGlobalStats())
 					}, tc.hits)

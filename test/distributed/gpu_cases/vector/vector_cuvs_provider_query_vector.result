@@ -1,0 +1,704 @@
+drop database if exists vector_cuvs_provider_query_vector;
+create database vector_cuvs_provider_query_vector;
+use vector_cuvs_provider_query_vector;
+set experimental_cagra_index = 1;
+set experimental_ivfpq_index = 1;
+create table t_cagra(id bigint primary key, category int not null, v vecf32(8));
+insert into t_cagra select result, result % 50, cast(concat('[', result, ',0,0,0,0,0,0,0]') as vecf32(8)) from generate_series(1, 5000, 1) g;
+create table t_cagra_inc like t_cagra;
+insert into t_cagra_inc select * from t_cagra;
+create table t_ivfpq like t_cagra;
+insert into t_ivfpq select * from t_cagra;
+create table t_ivfpq_inc like t_cagra;
+insert into t_ivfpq_inc select * from t_cagra;
+create index i_cagra using cagra on t_cagra(v) op_type 'vector_l2_ops' intermediate_graph_degree=16 graph_degree=8;
+create index i_cagra_inc using cagra on t_cagra_inc(v) op_type 'vector_l2_ops' intermediate_graph_degree=16 graph_degree=8 include(category);
+create index i_ivfpq using ivfpq on t_ivfpq(v) op_type 'vector_l2_ops' lists=8 m=8 bits_per_code=8;
+create index i_ivfpq_inc using ivfpq on t_ivfpq_inc(v) op_type 'vector_l2_ops' lists=8 m=8 bits_per_code=8 include(category);
+create table qv(name varchar(10) primary key, v vecf32(8) not null);
+insert into qv values ('lo', '[0,0,0,0,0,0,0,0]'), ('hi', '[4000.4,0,0,0,0,0,0,0]');
+explain select id from t_cagra where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                    Filter Cond: (t_cagra.category = 49), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.category = 49)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_cagra.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                          Filter Cond: (t_cagra.category = 49)  𝄀
+                          Block Filter Cond: (t_cagra.category = 49)
+select id from t_cagra where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+explain select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_cagra ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Runtime Filter Probe: #", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_cagra.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                                Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                                Block Filter Cond: (qv.name = 'lo')  𝄀
+                          ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                          Filter Cond: (t_cagra.category = 49)  𝄀
+                          Block Filter Cond: (t_cagra.category = 49)
+explain select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_cagra ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Runtime Filter Probe: #", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_cagra.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                                Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                                Block Filter Cond: (qv.name = 'lo')  𝄀
+                          ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                          Filter Cond: (t_cagra.category = 49)  𝄀
+                          Block Filter Cond: (t_cagra.category = 49)
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+explain select d.id from t_cagra d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", false)
+-- @regex("Sort Key: l2_distance", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(d.v, qv.v) INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                    Filter Cond: (qv.v IS NOT NULL)
+select d.id from t_cagra d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_cagra d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]
+select d.id from t_cagra d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]
+explain select id from t_cagra_inc where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra_inc.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra_inc  𝄀
+                    Filter Cond: (t_cagra_inc.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_cagra_inc.id  𝄀
+              ->  Vector Index Scan on i_cagra_inc [l2_distance]  𝄀
+                    Vector Index: i_cagra_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+select id from t_cagra_inc where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+explain select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_cagra_inc ", true)
+-- @regex("Index Filter: category = 49", true)
+-- @regex("Join Type: SEMI", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra_inc  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                          Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (qv.name = 'lo')  𝄀
+                    ->  Vector Index Scan on i_cagra_inc [l2_distance]  𝄀
+                          Vector Index: i_cagra_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+explain select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_cagra_inc ", true)
+-- @regex("Index Filter: category = 49", true)
+-- @regex("Join Type: SEMI", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra_inc  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                          Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (qv.name = 'lo')  𝄀
+                    ->  Vector Index Scan on i_cagra_inc [l2_distance]  𝄀
+                          Vector Index: i_cagra_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+3949  𝄀
+4099  𝄀
+3899
+select d.id from t_cagra_inc d join qv on qv.name = 'hi' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+explain select d.id from t_cagra_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", false)
+-- @regex("Sort Key: l2_distance", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(d.v, qv.v) INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_cagra_inc  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                    Filter Cond: (qv.v IS NOT NULL)
+select d.id from t_cagra_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_cagra_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]
+select d.id from t_cagra_inc d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]
+explain select id from t_ivfpq where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                    Filter Cond: (t_ivfpq.category = 49), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.category = 49)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_ivfpq.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                          Filter Cond: (t_ivfpq.category = 49)  𝄀
+                          Block Filter Cond: (t_ivfpq.category = 49)
+select id from t_ivfpq where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+explain select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_ivfpq ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Runtime Filter Probe: #", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_ivfpq.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                                Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                                Block Filter Cond: (qv.name = 'lo')  𝄀
+                          ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                          Filter Cond: (t_ivfpq.category = 49)  𝄀
+                          Block Filter Cond: (t_ivfpq.category = 49)
+explain select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_ivfpq ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Runtime Filter Probe: #", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_ivfpq.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                                Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                                Block Filter Cond: (qv.name = 'lo')  𝄀
+                          ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 5  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                          Filter Cond: (t_ivfpq.category = 49)  𝄀
+                          Block Filter Cond: (t_ivfpq.category = 49)
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+explain select d.id from t_ivfpq d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", false)
+-- @regex("Sort Key: l2_distance", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(d.v, qv.v) INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                    Filter Cond: (qv.v IS NOT NULL)
+select d.id from t_ivfpq d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_ivfpq d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]
+select d.id from t_ivfpq d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]
+explain select id from t_ivfpq_inc where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq_inc.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq_inc  𝄀
+                    Filter Cond: (t_ivfpq_inc.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ivfpq_inc.id  𝄀
+              ->  Vector Index Scan on i_ivfpq_inc [l2_distance]  𝄀
+                    Vector Index: i_ivfpq_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+select id from t_ivfpq_inc where category = 49 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+explain select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_ivfpq_inc ", true)
+-- @regex("Index Filter: category = 49", true)
+-- @regex("Join Type: SEMI", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq_inc  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                          Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (qv.name = 'lo')  𝄀
+                    ->  Vector Index Scan on i_ivfpq_inc [l2_distance]  𝄀
+                          Vector Index: i_ivfpq_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+explain select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on i_ivfpq_inc ", true)
+-- @regex("Index Filter: category = 49", true)
+-- @regex("Join Type: SEMI", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq_inc  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                          Filter Cond: (qv.name = 'lo'), (qv.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (qv.name = 'lo')  𝄀
+                    ->  Vector Index Scan on i_ivfpq_inc [l2_distance]  𝄀
+                          Vector Index: i_ivfpq_inc, Metric: l2_distance, Candidate Limit: 5, Index Filter: category = 49
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+49  𝄀
+99  𝄀
+149  𝄀
+199  𝄀
+249
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+➤ id[-5,64,0]
+explain select d.id from t_ivfpq_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+-- @regex("CROSS APPLY", false)
+-- @regex("Sort Key: l2_distance", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(d.v, qv.v) INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.t_ivfpq_inc  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+              ->  Table Scan on vector_cuvs_provider_query_vector.qv  𝄀
+                    Filter Cond: (qv.v IS NOT NULL)
+select d.id from t_ivfpq_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_ivfpq_inc d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3999  𝄀
+4049  𝄀
+49  𝄀
+3949  𝄀
+4099
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+➤ id[-5,64,0]
+select d.id from t_ivfpq_inc d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+➤ id[-5,64,0]
+drop database vector_cuvs_provider_query_vector;

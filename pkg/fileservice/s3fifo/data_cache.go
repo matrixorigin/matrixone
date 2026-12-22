@@ -156,6 +156,11 @@ func (d *DataCache) EvictToTargetWithWait(ctx context.Context, target int64) int
 	return d.c.EvictTo(ctx, min(target, d.c.Capacity()))
 }
 
+// EvictAndReserve evicts cached data and charges bytes for a caller's allocation.
+func (d *DataCache) EvictAndReserve(ctx context.Context, n int64) bool {
+	return d.c.EvictAndReserve(ctx, n)
+}
+
 // EvictForPressure admits new batches only while the pressure walk is live.
 // It returns the remaining usage and whether any callbacks for removed entries
 // completed, so the caller can reclaim the allocator even after cancellation.

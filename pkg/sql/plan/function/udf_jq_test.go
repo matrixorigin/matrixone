@@ -20,7 +20,9 @@ import (
 	"math"
 	"reflect"
 	"testing"
-	"time"
+
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -30,20 +32,20 @@ import (
 
 func mustJqBody(t *testing.T, source string, argNames ...string) string {
 	t.Helper()
-	body, err := EncodeJqRoutineBody(NewJqRoutineBody(source, argNames))
+	body, err := jqudf.EncodeBody(jqudf.NewBody(source, argNames))
 	require.NoError(t, err)
 	return body
 }
 
 func TestJqRoutineBody(t *testing.T) {
 	raw := mustJqBody(t, ". + $b", "a", "b")
-	body, err := DecodeJqRoutineBody(raw)
+	body, err := jqudf.DecodeBody(raw)
 	require.NoError(t, err)
 	require.Equal(t, ". + $b", body.Source)
 	require.Equal(t, []string{"a", "b"}, body.ArgNames)
 
 	// No arguments still records an empty name list.
-	body, err = DecodeJqRoutineBody(mustJqBody(t, "1"))
+	body, err = jqudf.DecodeBody(mustJqBody(t, "1"))
 	require.NoError(t, err)
 	require.Equal(t, []string{}, body.ArgNames)
 
@@ -57,7 +59,7 @@ func TestJqRoutineBody(t *testing.T) {
 		// A Starlark body is not a jq body.
 		mustStarlarkBody(t, "", "def main(): return 1"),
 	} {
-		_, err := DecodeJqRoutineBody(bad)
+		_, err := jqudf.DecodeBody(bad)
 		require.Error(t, err, bad)
 	}
 	require.Error(t, DecodeScriptRoutineBody(udf.LanguageJq, mustStarlarkBody(t, "", "def main(): return 1")))
@@ -66,7 +68,7 @@ func TestJqRoutineBody(t *testing.T) {
 
 func TestJqRoutineFingerprint(t *testing.T) {
 	body := mustJqBody(t, ".", "a")
-	fp, err := JqRoutineFingerprint(body, `["int64"]`, "int64")
+	fp, err := jqudf.Fingerprint(body, `["int64"]`, "int64")
 	require.NoError(t, err)
 	require.True(t, udf.IsSHA256Digest(fp))
 
@@ -81,11 +83,11 @@ func TestJqRoutineFingerprint(t *testing.T) {
 		{body, `["int32"]`, "int64"},
 		{body, `["int64"]`, "int32"},
 	} {
-		key, err := JqRoutineFingerprint(other[0], other[1], other[2])
+		key, err := jqudf.Fingerprint(other[0], other[1], other[2])
 		require.NoError(t, err)
 		require.NotEqual(t, fp, key, other)
 	}
-	_, err = StarlarkRoutineFingerprint(body, `["int64"]`, "int64")
+	_, err = starlarkudf.Fingerprint(body, `["int64"]`, "int64")
 	require.Error(t, err)
 	_, err = InProcessRoutineFingerprint("lua", body, `["int64"]`, "int64")
 	require.Error(t, err)
@@ -103,38 +105,15 @@ func TestCheckJqSignature(t *testing.T) {
 func TestNewJqScriptBody(t *testing.T) {
 	ctx := context.Background()
 	i64 := types.T_int64.ToType()
-	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", "$a + $b + .[0]", []string{"a", "b"}, []types.Type{i64, i64}, nil)
+	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", "$a + $b + .[0]", "", "", []string{"a", "b"}, []types.Type{i64, i64}, i64, nil)
 	require.NoError(t, err)
 	// $c is not declared.
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $c", []string{"a", "b"}, []types.Type{i64, i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $c", "", "", []string{"a", "b"}, []types.Type{i64, i64}, i64, nil)
 	require.Error(t, err)
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". +", []string{"a"}, []types.Type{i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". +", "", "", []string{"a"}, []types.Type{i64}, i64, nil)
 	require.Error(t, err)
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "main", ".", []string{"a"}, []types.Type{i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "main", ".", "", "", []string{"a"}, []types.Type{i64}, i64, nil)
 	require.Error(t, err)
-	// With no arguments the input is the empty array.
-	routine, err := compileJqRoutine(ctx, NewJqRoutineBody(". == []", nil))
-	require.NoError(t, err)
-	v, err := routine.run(ctx, nil)
-	require.NoError(t, err)
-	require.Equal(t, true, v)
-	// $ENV is empty: the program cannot see the server's environment.
-	routine, err = compileJqRoutine(ctx, NewJqRoutineBody("$ENV | length", nil))
-	require.NoError(t, err)
-	v, err = routine.run(ctx, nil)
-	require.NoError(t, err)
-	require.Equal(t, 0, v)
-}
-
-func TestJqRoutineCancel(t *testing.T) {
-	routine, err := compileJqRoutine(context.Background(), NewJqRoutineBody("last(range(1e18))", nil))
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err = routine.run(ctx, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(start), 10*time.Second)
 }
 
 func runJqUdfCase(t *testing.T, info, source string, argNames []string, args []FunctionTestInput, want FunctionTestResult) {
@@ -152,7 +131,7 @@ func runJqUdfCase(t *testing.T, info, source string, argNames []string, args []F
 		NewFunctionTestConstInput(types.T_varchar.ToType(), bodies, nil),
 		NewFunctionTestConstInput(types.T_int64.ToType(), make([]int64, n), allNull(n)),
 	}, args...)
-	tc := NewFunctionTestCase(proc, inputs, want, newOpJqUdf().eval)
+	tc := NewFunctionTestCase(proc, inputs, want, newOpScriptUdfAlias(udf.LanguageJq).eval)
 	ok, msg := tc.RunAndFree()
 	require.True(t, ok, fmt.Sprintf("case %s: %s", info, msg))
 }

@@ -87,3 +87,53 @@ with recursive base as (select n from cte_26812_unfiltered_step), r(n) as (selec
 with recursive base as (select id, n from cte_26812_seed_src), r(n) as (select n from base where id = 2 union all select r.n + base.n from r join base on base.id = 2 where r.n < 8) select count(*), sum(n), min(n), max(n) from r;
 drop table cte_26812_unfiltered_step;
 drop table cte_26812_seed_src;
+
+-- the recursive reference in a tree of explicit joins: every query of this
+-- section returns the rows of its comma form
+drop table if exists cte_join_person;
+drop table if exists cte_join_knows;
+create table cte_join_person(id bigint primary key, name varchar(16));
+create table cte_join_knows(d bigint, dst bigint, primary key(d, dst));
+insert into cte_join_person values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f');
+insert into cte_join_knows values (1, 2), (1, 3), (2, 4), (3, 4), (4, 5), (5, 6), (6, 1);
+
+-- comma form, UNION and UNION ALL
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.d = k.d and p.id = k.dst and r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union all select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.d = k.d and p.id = k.dst and r.n < 3) select d, n from r order by n, d;
+
+-- the reference as first, middle and last table of two joins
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union all select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from cte_join_knows k join r on r.d = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from cte_join_knows k join cte_join_person p on p.id = k.dst join r on r.d = k.d where r.n < 3) select d, n from r order by n, d;
+
+-- three joins, parentheses, an alias, a table in the anchor
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.d join cte_join_person p on p.id = k.dst join cte_join_person q on q.id = p.id where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from (r join cte_join_knows k on r.d = k.d) join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from cte_join_person p join (cte_join_knows k join r on r.d = k.d) on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, x.n + 1 from r x join cte_join_knows r on x.d = r.d join cte_join_person p on p.id = r.dst where x.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select id, 0 from cte_join_person where name = 'a' union select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+
+-- two recursive members: the comma form, then explicit joins
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.d = k.d and p.id = k.dst and r.n < 2 union select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.d = k.dst and p.id = k.d and r.n < 2) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.d join cte_join_person p on p.id = k.dst where r.n < 2 union select p.id, r.n + 1 from r join cte_join_knows k on r.d = k.dst join cte_join_person p on p.id = k.d where r.n < 2) select d, n from r order by n, d;
+
+-- USING and NATURAL joins compare the common column d
+with recursive r(d, n) as (select cast(1 as signed), 0 union select k.dst, r.n + 1 from r join cte_join_knows k using (d) where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select k.dst, r.n + 1 from r natural join cte_join_knows k where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select k.dst, r.n + 1 from cte_join_knows k natural join r where r.n < 3) select d, n from r order by n, d;
+with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r natural join cte_join_knows k join cte_join_person p on p.id = k.dst where r.n < 3) select d, n from r order by n, d;
+
+-- the reference hides a table of the outer query with the same name
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.id = k.d and p.id = k.dst and r.n < 3) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r join cte_join_knows k on r.id = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+
+-- an alias for the reference frees the name of the CTE for another table: id is x.id,
+-- not the column of the outer query
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select x.id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+
+-- * includes the columns of the reference, which are too many here
+with recursive r(d, n) as (select cast(1 as signed), 0 union select * from r join cte_join_knows k on r.d = k.d) select d, n from r;
+drop table cte_join_person;
+drop table cte_join_knows;

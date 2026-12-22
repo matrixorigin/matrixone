@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -59,6 +60,9 @@ func (mixin *withFilterMixin) reset() {
 	}
 	mixin.filterState.filter = objectio.BlockReadFilter{}
 	mixin.filterState.memFilter = MemPKFilter{}
+	mixin.filterState.seqnums = nil
+	mixin.filterState.colTypes = nil
+	mixin.columns.sparseProjection = nil
 	mixin.columns.indexOfFirstSortedColumn = -1
 	mixin.columns.seqnums = nil
 	mixin.columns.colTypes = nil
@@ -190,6 +194,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 		colDef := mixin.tableDef.Cols[colIdx]
 		mixin.filterState.pkSeqNum = int32(colDef.Seqnum)
 	}
+	mixin.columns.sparseProjection = mixin.bindSparseProjection()
 }
 
 // -----------------------------------------------------------------
@@ -262,9 +267,10 @@ type withFilterMixin struct {
 
 	// columns used for reading
 	columns struct {
-		seqnums    []uint16
-		colTypes   []types.Type
-		phyAddrPos int
+		sparseProjection *objectio.SparseDataProjection
+		seqnums          []uint16
+		colTypes         []types.Type
+		phyAddrPos       int
 
 		indexOfFirstSortedColumn int
 	}
@@ -885,8 +891,16 @@ func (r *reader) read(
 		}
 	}()
 
+	projection := r.columns.sparseProjection
+	if r.orderByLimit != nil {
+		projection = nil
+	}
+	nextCtx := ctx
+	if projection != nil {
+		nextCtx = sparsePrefetch{Context: ctx, projection: projection}
+	}
 	blkInfo, state, err := r.source.Next(
-		ctx,
+		nextCtx,
 		cols,
 		r.columns.colTypes,
 		r.columns.seqnums,
@@ -956,6 +970,9 @@ func (r *reader) read(
 		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
 	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	if projection.EligibleBlock(blkInfo) {
+		statsCtx = ioutil.WithSparseBlockRead(statsCtx, projection, blkInfo.MetaLocation())
+	}
 	if filter.Valid {
 		numRead, numHit = r.blockCacheCounts()
 	}

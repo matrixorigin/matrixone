@@ -721,7 +721,7 @@ func TestCannotCommitTxnCanBeRemovedWithNotInActiveTxn(t *testing.T) {
 				require.True(t, ok)
 
 				c := v.(*commitCtl)
-				_, ok = c.getCommitState(string([]byte{1}))
+				_, ok = c.getCtlState(string([]byte{1}))
 				if c.size() == 1 && ok {
 					return
 				}

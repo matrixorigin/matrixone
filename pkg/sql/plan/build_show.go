@@ -1064,6 +1064,14 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt b
 		// loadable plugins; it reports the storage engine name it actually uses in
 		// DDL and the authentication method its handshake implements.
 		return buildShowPlugins(stmt, ctx, isPrepareStmt)
+	case tree.ShowEvents:
+		// Reuse the catalog types even while the event scheduler is unsupported.
+		sql = "select EVENT_SCHEMA as `Db`, EVENT_NAME as `Name`, `DEFINER` as `Definer`, " +
+			"TIME_ZONE as `Time zone`, EVENT_TYPE as `Type`, EXECUTE_AT as `Execute at`, " +
+			"INTERVAL_VALUE as `Interval value`, INTERVAL_FIELD as `Interval field`, " +
+			"STARTS as `Starts`, ENDS as `Ends`, STATUS as `Status`, ORIGINATOR as `Originator`, " +
+			"CHARACTER_SET_CLIENT as `character_set_client`, COLLATION_CONNECTION as `collation_connection`, " +
+			"DATABASE_COLLATION as `Database Collation` from information_schema.events where 0"
 	default:
 		sql = "select 1 where 0"
 	}
@@ -1227,7 +1235,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`name` as `Key_name`, " +
 		"`idx`.`ordinal_position` as `Seq_in_index`, " +
 		"if(`tcl`.`att_is_hidden` = 1 and `tcl`.`attr_has_generated` = 1, NULL, `idx`.`column_name`) as `Column_name`, " +
-		"'A' as `Collation`, 0 as `Cardinality`, " +
+		sysview.IndexCollationExpr + " as `Collation`, 0 as `Cardinality`, " +
 		// Retained prefix lengths come from the canonical index metadata:
 		// the number of indexed characters when the part carries a prefix,
 		// actual SQL NULL for whole-column index parts (#30935).

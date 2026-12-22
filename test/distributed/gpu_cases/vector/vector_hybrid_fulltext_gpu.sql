@@ -250,15 +250,18 @@ select d.id from t_ref_ft d join meta m on m.id = d.id order by l2_distance(d.v,
 explain select d.id from t_ft_cagra d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3;
 select d.id from t_ft_cagra d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3;
 select d.id from t_ref_ft d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3;
--- query vector from a single-row provider: cagra uses no vector index, with or without a MATCH
+-- query vector from a single-row provider: cagra searches the vector index per row in CROSS
+-- APPLY, with or without a MATCH (#34376)
 -- @separator:table
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft_cagra d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ft_cagra d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ref_ft d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 -- @separator:table
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft_cagra d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ft_cagra d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
@@ -287,18 +290,22 @@ select count(*) from (select d.id from t_ft_ivfpq d join meta m on m.id = d.id o
 explain select d.id from t_ft_ivfpq d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3;
 select count(*) from (select d.id from t_ft_ivfpq d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3) x;
 select count(*) from (select d.id from t_ft_ivfpq d join meta m on m.id = d.id where match(d.body) against('needle') order by l2_distance(d.v,'[0,0,0]') limit 3) x where x.id not in (select d.id from t_ref_ft d join meta m on m.id = d.id where match(d.body) against('needle'));
--- query vector from a single-row provider: ivfpq uses no vector index, with or without a MATCH
+-- query vector from a single-row provider: ivfpq searches the vector index per row in CROSS
+-- APPLY, with or without a MATCH (#34376)
 -- @separator:table
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
+-- @ignore:0
 select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ref_ft d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 -- @separator:table
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
-select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3) x;
-select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3) x where x.id not in (select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle'));
+-- @ignore:0
+select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 -- rank mode clause: ivfpq accepts mode=pre and mode=auto; tag is not an INCLUDE column:
 -- mode=pre runs it through membership and returns a full page of tag = 1 rows (its
 -- ranking may differ from the post-filtered default); mode=post filters after

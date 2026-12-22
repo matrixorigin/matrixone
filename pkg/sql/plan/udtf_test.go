@@ -18,6 +18,8 @@ import (
 	"context"
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -52,7 +54,7 @@ func starlarkUdf(t *testing.T, args []string, values ...types.Type) *function.Ud
 	for i, v := range values {
 		returns[i] = function.NewReturnValue("", v)
 	}
-	body, err := function.EncodeStarlarkRoutineBody(function.StarlarkRoutineBody{
+	body, err := starlarkudf.EncodeBody(starlarkudf.Body{
 		DefinitionSchemaVersion: udf.StarlarkDefinitionSchemaVersion,
 		Handler:                 "main",
 		Source:                  "def main(*a): return a",

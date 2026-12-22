@@ -49,6 +49,15 @@ func TestSetMembershipInputsAreTotal(t *testing.T) {
 			ProjectList: []*plan.Expr{plan2.GetColExpr(typ, -1, 0)}})
 		q.Nodes[2].Children[0] = 3
 	}
+	t.Run("only unique membership absorbs a final distinct", func(t *testing.T) {
+		q := newQuery()
+		wrapDistinct(q)
+		require.False(t, distinctConsumedBySet(q, q.Nodes[3])) // INTERSECT ALL
+		q.Nodes[2].NodeType = plan.Node_MINUS
+		require.True(t, distinctConsumedBySet(q, q.Nodes[3]))
+		q.Steps = append(q.Steps, 3)
+		require.False(t, distinctConsumedBySet(q, q.Nodes[3]))
+	})
 	for _, tc := range []struct {
 		name string
 		edit func(*plan.Query)

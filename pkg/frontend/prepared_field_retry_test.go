@@ -321,11 +321,11 @@ func TestPreparedFieldRoutineRetryGeneration(t *testing.T) {
 				require.True(t, temporalHistory == retry.temporalTypes)
 				query.BackgroundQueries = nil
 				query.RoutineDependencies = nil
-				row := []interface{}{uint64(41), uint64(7), uint64(12), uint64(8), uint64(7),
+				row := routinePlanCatalogRow([]interface{}{uint64(41), uint64(7), uint64(12), uint64(8), uint64(7),
 					udf.LanguageSQL, "VOLATILE", dependency.DefinitionFingerprint, "", "",
 					"", "", int64(0), "", body, args, ret, int64(udf.SQLDefinitionSchemaVersion),
-					"", "", "", udf.NullCallHandler, "DEFINER", "DEFINER"}
-				catalog := &routinePlanValidationExec{catalogResultSets: []interface{}{routinePlanCatalogResultSet(row)}, namespaceResultSets: []interface{}{namespaceRows(member)}}
+					"", "", "", udf.NullCallHandler, "DEFINER", "DEFINER"}, member)
+				catalog := &routinePlanValidationExec{catalogResultSets: []interface{}{routinePlanCatalogResultSet(row)}}
 				if name == "capture error" {
 					require.ErrorContains(t, retry.fieldRoutineErr, "cycle")
 				} else {

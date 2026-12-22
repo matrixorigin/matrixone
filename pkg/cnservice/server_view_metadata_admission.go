@@ -522,6 +522,30 @@ func (s *service) waitForViewMetadataAdmissionHandoff(publishIngress bool, minim
 	s.viewMetadataCatalogFenceStartupWaiting.Store(true)
 	defer s.viewMetadataCatalogFenceStartupWaiting.Store(false)
 
+	// A fresh embedded catalog can complete both admission phases between
+	// periodic heartbeats. Ask the normal heartbeat owner for a snapshot
+	// now and at most three more times while system views are blocked.
+	var refresh <-chan time.Time
+	var refreshTimer *time.Timer
+	delay := 100 * time.Millisecond
+	if minimumAuthoringProtocol > 0 && s.rt != nil {
+		if _, testing := s.rt.GetGlobalVariables(runtime.TestingContextKey); testing {
+			s.notifyHeartbeat()
+			refreshTimer = time.NewTimer(delay)
+			defer refreshTimer.Stop()
+			refresh = refreshTimer.C
+		}
+	}
+	refreshAdmission := func() {
+		s.notifyHeartbeat()
+		delay *= 2
+		if delay > 400*time.Millisecond {
+			refresh = nil
+			return
+		}
+		refreshTimer.Reset(delay)
+	}
+
 	catalogRetryTimer := time.NewTimer(time.Hour)
 	if !catalogRetryTimer.Stop() {
 		<-catalogRetryTimer.C
@@ -569,6 +593,8 @@ func (s *service) waitForViewMetadataAdmissionHandoff(publishIngress bool, minim
 					if upgradeErr != nil {
 						return upgradeErr
 					}
+				case <-refresh:
+					refreshAdmission()
 				case <-s.viewMetadataAdmissionUpdated:
 				}
 				continue
@@ -714,6 +740,8 @@ func (s *service) waitForViewMetadataAdmissionHandoff(publishIngress bool, minim
 			}
 			return moerr.AttachCause(operationCtx, operationCtx.Err())
 		case <-s.viewMetadataAdmissionUpdated:
+		case <-refresh:
+			refreshAdmission()
 		case <-catalogRetry:
 			catalogRetryReady = true
 		}

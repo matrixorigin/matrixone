@@ -402,7 +402,7 @@ func (a *QCloudSDK) Write(
 	return
 }
 
-// Only Write owns a replayable PUT body. Keep HTTP EOF recovery local to it,
+// Write and uploadPart own replayable PUT bodies. Keep HTTP EOF recovery local to them,
 // without making source-reader EOF or state-creating multipart POST retryable.
 func isRetryableQCloudPutError(err error) bool {
 	if IsRetryableError(err) {
@@ -532,7 +532,7 @@ func (a *QCloudSDK) uploadPart(ctx context.Context, key, uploadID string, num in
 	resp, err := DoWithRetryContext(ctx, "cos upload part", func() (*cos.Response, error) {
 		recordS3PutRequest(ctx, a.perfCounterSets...)
 		return a.client.Object.UploadPart(ctx, key, uploadID, int(num), io.NewSectionReader(body, 0, size), uploadOpt)
-	}, maxRetryAttemps, IsRetryableError)
+	}, maxRetryAttemps, isRetryableQCloudPutError)
 	if err != nil {
 		return "", err
 	}
@@ -709,6 +709,46 @@ func (a *QCloudSDK) putObject(
 	}
 	recordS3AcceptedBytes(ctx, n.Load(), a.perfCounterSets...)
 	return nil
+}
+
+func (*QCloudSDK) rangeBackend() string { return "cos" }
+
+func (*QCloudSDK) rangeRetryable() func(error, int) bool {
+	return func(err error, status int) bool {
+		if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+			return false
+		}
+		if errors.Is(err, errRangeOpenTimeout) {
+			return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+		}
+		return IsRetryableError(err)
+	}
+}
+
+func (a *QCloudSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
+	opts := &cos.ObjectGetOptions{Range: rangeHeader(start, end)}
+	var version []string
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		headers := make(http.Header)
+		headers.Set("If-Match", ifMatch)
+		opts.XOptionHeader = &headers
+	} else if versionID != "" {
+		version = []string{url.QueryEscape(versionID)}
+	}
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Get.Add(1)
+	}, a.perfCounterSets...)
+	resp, err := a.client.Object.Get(ctx, key, opts, version...)
+	if err != nil {
+		err = normalizeQCloudContextError(ctx, err)
+		if expected != nil {
+			err = mapQCloudConditionalReadError(err)
+		} else if a.is404(err) || capturedRangeStatus(ctx) == http.StatusNotFound {
+			err = moerr.NewFileNotFoundNoCtx(key)
+		}
+		return nil, rangeAttemptResponse{}, err
+	}
+	return resp.Body, responseRange(resp.StatusCode, resp.Header, "x-cos-version-id", "x-cos-request-id"), nil
 }
 
 func (a *QCloudSDK) getObject(ctx context.Context, key string, min *int64, max *int64) (io.ReadCloser, error) {

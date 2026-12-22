@@ -17,6 +17,7 @@ package function
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -97,4 +98,69 @@ func opUnaryBytesToBytesByStringDomain(
 		fn = binaryFn
 	}
 	return opUnaryBytesToBytes(parameters, result, proc, length, fn)
+}
+
+// SelectedStringArgument describes the value path of a binary string call.
+// Case conversion must still run on the binary input. TRIM(mode, cuts, src)
+// and the one-sided trims operate on bytes. LPAD owns its output domain.
+func SelectedStringArgument(expr *plan.Expr, fid int32) (index int, consume, forward bool) {
+	switch fid {
+	case CASE:
+		// The binder lowers NULLIF to CASE and marks its sole value
+		// source. A regular binary CASE owns its result domain.
+		if len(expr.GetF().GetArgs()) == 3 && expr.GetPreparedNumeric().GetStringDomainSource() != nil {
+			return 2, false, true
+		}
+	case UPPER, LOWER, REPEAT, LTRIM, RTRIM, NULLIF:
+		return 0, false, true
+	case TRIM:
+		return 2, false, true
+	case LEFT, RIGHT, SUBSTRING, SUBSTR, REVERSE, INSERT, RPAD, QUOTE:
+		return 0, true, true
+	case LENGTH_UTF8, ORD, LPAD:
+		return 0, true, false
+	}
+	return -1, false, false
+}
+
+// TextRowSource reports a text operand before implicit string reconciliation.
+// SQL casts and declaration casts deliberately end the value path.
+func TextRowSource(expr *plan.Expr) bool {
+	for expr != nil {
+		if lit := expr.GetLit(); lit != nil {
+			if lit.Isnull || lit.IsBin {
+				return false
+			}
+			switch lit.LiteralForm {
+			case plan.StringLiteralForm_STRING_LITERAL_TEXT:
+				return true
+			case plan.StringLiteralForm_STRING_LITERAL_BINARY_INTRODUCER, plan.StringLiteralForm_STRING_LITERAL_HEX, plan.StringLiteralForm_STRING_LITERAL_BIT:
+				return false
+			}
+		}
+		if !types.T(expr.Typ.Id).IsMySQLString() {
+			return false
+		}
+		if types.StaticStringDomain(types.MustTypeFromPlan(expr.Typ)) == types.StringDomainText {
+			return true
+		}
+		fn := expr.GetF()
+		if fn == nil || fn.SyntaxExplicitCast || fn.GetFunc().GetObj() != EncodeOverloadID(CAST, 0) || len(fn.Args) != 2 {
+			return false
+		}
+		expr = fn.Args[0]
+	}
+	return false
+}
+
+// TextRowsRef is a physical BOOL slot, never an SQL declaration. A hidden
+// projection reads a sibling, a column reads the slot in its own input.
+const TextRowsRef int32 = -4
+
+func TextRowsSlot(expr *plan.Expr) *plan.ColRef {
+	src := expr.GetPreparedNumeric().GetStringDomainSource()
+	if col := src.GetCol(); col != nil && col.RelPos == TextRowsRef && src.Typ.Id == int32(types.T_bool) {
+		return col
+	}
+	return nil
 }

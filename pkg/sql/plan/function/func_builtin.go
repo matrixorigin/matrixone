@@ -582,19 +582,40 @@ func columnDefaultValue(def *plan.Default) []byte {
 			return functionUtil.QuickStrToBytes(rendered)
 		}
 	}
-	n := len(origin)
-	if n < 2 || origin[0] != '\'' || origin[n-1] != '\'' {
-		return functionUtil.QuickStrToBytes(origin)
+	raw := functionUtil.QuickStrToBytes(origin)
+	if origin[0] != '\'' && origin[0] != '(' {
+		return raw
 	}
-	// OriginString uses the persisted formatter's escapes, independently of
-	// the querying session's SQL mode. Keep lexical decoding with its owner.
+
+	// Decode only a complete literal or a literal followed by COLLATE.
+	// The persisted formatter's escapes are independent of the reader's SQL mode.
 	scanner := mysql.NewScanner(dialect.MYSQL, origin)
 	defer mysql.PutScanner(scanner)
-	token, value := scanner.Scan()
-	if token != mysql.STRING || scanner.Pos != n {
-		return functionUtil.QuickStrToBytes(origin)
+	wrapped := origin[0] == '('
+	if wrapped {
+		scanner.Scan()
 	}
-	// A decoded empty literal is a non-NULL value, unlike an absent default.
+	token, value := scanner.Scan()
+	if token != mysql.STRING {
+		return raw
+	}
+	if !wrapped && scanner.Pos == len(origin) {
+		return []byte(value)
+	}
+	if wrapped {
+		token, _ = scanner.Scan()
+		if token != ')' {
+			return raw
+		}
+	}
+	token, _ = scanner.Scan()
+	if token != mysql.COLLATE {
+		return raw
+	}
+	token, _ = scanner.Scan()
+	if scanner.Pos != len(origin) || (token != mysql.ID && token != mysql.QUOTE_ID && token != mysql.STRING && token != mysql.BINARY) {
+		return raw
+	}
 	return []byte(value)
 }
 
@@ -2365,7 +2386,14 @@ func maxPadTextCharacterWidth(sourceType *types.Type) int {
 }
 
 func maxStringFunctionResultLength(result vector.FunctionResultWrapper) int64 {
-	switch result.GetResultVector().GetType().Oid {
+	return RepeatResultLimit(*result.GetResultVector().GetType())
+}
+
+// RepeatResultLimit is the byte limit whose overflow makes builtInRepeat
+// return NULL. It is exported for the executor's non-constructing nullability
+// proof; keeping it beside the kernel prevents proof/kernel drift.
+func RepeatResultLimit(resultType types.Type) int64 {
+	switch resultType.Oid {
 	case types.T_blob, types.T_text:
 		return int64(types.MaxBlobLen)
 	case types.T_char, types.T_varchar:
@@ -2374,6 +2402,12 @@ func maxStringFunctionResultLength(result vector.FunctionResultWrapper) int64 {
 	default:
 		return int64(types.MaxVarcharLen)
 	}
+}
+
+// RepeatWithinResultLimit reports whether a non-NULL source and count produce
+// a non-NULL REPEAT result. NULL inputs are handled by the caller.
+func RepeatWithinResultLimit(source []byte, count int64, maxResultLen int64) bool {
+	return count <= 0 || len(source) == 0 || count <= maxResultLen/int64(len(source))
 }
 
 func builtInRepeat(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -2392,7 +2426,7 @@ func builtInRepeat(parameters []*vector.Vector, result vector.FunctionResultWrap
 			err = rs.AppendMustNullForBytesResult()
 		} else if v2 <= 0 || len(v1) == 0 {
 			err = rs.AppendBytes(nil, false)
-		} else if v2 > maxResultLen/int64(len(v1)) {
+		} else if !RepeatWithinResultLimit(v1, v2, maxResultLen) {
 			err = rs.AppendMustNullForBytesResult()
 		} else {
 			resultBytes := int64(len(v1)) * v2

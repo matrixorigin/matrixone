@@ -237,6 +237,7 @@ func changeStrIteratorOwner(it *strHashmapIterator, next *StrHashMap) {
 		it.releaseScratch()
 	}
 	it.mp = next
+	it.lookups = hashtable.FilteredLookups{}
 }
 
 func (itr *strHashmapIterator) keyBufferCompatible(next *StrHashMap) bool {
@@ -384,7 +385,7 @@ func (itr *strHashmapIterator) Find(start, count int, vecs []*vector.Vector) ([]
 	hasNonMatching := markNonMatchingNaNs(
 		vecs, start, count, itr.zValues[:count], itr.nonMatching,
 	)
-	itr.mp.hashMap.FindStringBatch(itr.strHashStates, itr.keys[:count], itr.values)
+	itr.lookups.FindStringBatch(itr.mp.hashMap, itr.strHashStates, itr.keys[:count], itr.values)
 	if hasNonMatching {
 		finishNonMatchingKeys(
 			vecs, start, itr.values[:count], itr.zValues[:count], itr.nonMatching,

@@ -344,6 +344,32 @@ func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 	require.Equal(t, item.Name, firstDimension)
 }
 
+// Scans of one table have the same statistics. Their order must not depend on
+// the iteration order of a map, or a query gets another plan from time to time.
+func TestEqualDimensionsAlwaysGetTheSamePlan(t *testing.T) {
+	for name, sql := range map[string]string{
+		"one fact table": `select count(*) from lineitem, part p1, part p2, part p3
+			where l_partkey = p1.p_partkey and l_suppkey = p2.p_partkey and l_linenumber = p3.p_partkey`,
+		"a cycle of self joins": `select count(*) from nation n1, nation n2, nation n3,
+			customer c1, customer c2, customer c3, orders o1, orders o2, orders o3
+			where n1.n_regionkey = n2.n_regionkey and n1.n_regionkey = n3.n_regionkey
+			and c1.c_nationkey = n1.n_nationkey and c2.c_nationkey = n2.n_nationkey and c3.c_nationkey = n3.n_nationkey
+			and o1.o_custkey = c1.c_custkey and o1.o_shippriority = c2.c_custkey
+			and o2.o_custkey = c2.c_custkey and o2.o_shippriority = c3.c_custkey
+			and o3.o_custkey = c3.c_custkey and o3.o_shippriority = c1.c_custkey`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plans := map[string]int{}
+			for range 50 {
+				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+				require.NoError(t, err)
+				plans[logicPlan.GetQuery().String()]++
+			}
+			require.Len(t, plans, 1, "different plans of 50")
+		})
+	}
+}
+
 func makeJoinVertices(n int) []*joinVertex {
 	vertices := make([]*joinVertex, n)
 	for i := range vertices {
@@ -536,4 +562,89 @@ func TestEquiJoinConditionChecksAllOperands(t *testing.T) {
 	require.True(t, isRowCountOnlyInnerEquiJoin(&plan.Node{JoinType: plan.Node_INNER, OnList: []*plan.Expr{key}}))
 	require.False(t, IsEquiJoinCondition(bind("=", col(0), col(0))))
 	require.False(t, IsEquiJoinCondition(bind("=", col(0), makePlan2Int64ConstExprWithType(1))))
+}
+
+// A flattened scalar subquery joins on `col = f(subquery result)`. The one-row
+// input must still become a dimension of the table it filters.
+func TestJoinGraphOneRowExpressionDimension(t *testing.T) {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	builder.qry.Nodes = []*plan.Node{
+		{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{0},
+			Stats: &plan.Stats{Cost: 29_000_000, Outcnt: 29_000_000, Selectivity: 1}},
+		{NodeId: 1, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1},
+			Stats: &plan.Stats{Cost: 600_000, Outcnt: 600_000, Selectivity: 1}},
+		{NodeId: 2, NodeType: plan.Node_AGG, BindingTags: []int32{2, 3},
+			Stats: &plan.Stats{Cost: 1000, Outcnt: 1, Selectivity: 1}},
+	}
+	col := func(tag, pos int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: pos}}}
+	}
+	lit := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}}}
+	fn := func(name string, args ...*plan.Expr) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name}, Args: args}}}
+	}
+	scalar := fn("coalesce", col(3, 0), lit)
+
+	for name, cond := range map[string]*plan.Expr{
+		"column = f(one row)": fn("=", col(0, 0), scalar),
+		"f(one row) = column": fn("=", scalar, col(0, 0)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			vertices := builder.getJoinGraph(builder.qry.Nodes, []*plan.Expr{cond})
+			require.Equal(t, int32(0), vertices[2].parent)
+			require.True(t, vertices[0].children[2])
+		})
+	}
+
+	for name, cond := range map[string]*plan.Expr{
+		"both inputs on one side": fn("=", col(0, 0), fn("+", col(1, 0), col(3, 0))),
+		"no one-row input":        fn("=", col(0, 0), fn("abs", col(1, 0))),
+		"not an equality":         fn("<", col(0, 0), scalar),
+		"unknown input":           fn("=", col(0, 0), fn("coalesce", col(9, 0), lit)),
+		"constant only":           fn("=", col(0, 0), lit),
+	} {
+		t.Run(name, func(t *testing.T) {
+			vertices := builder.getJoinGraph(builder.qry.Nodes, []*plan.Expr{cond})
+			for _, vertex := range vertices {
+				require.Equal(t, int32(-1), vertex.parent)
+			}
+		})
+	}
+}
+
+// The scalar subquery's single row must reach orders before orders is joined
+// with customer, so the primary key lookup filters orders first.
+func TestBoundPlanJoinsScalarSubqueryExpressionFirst(t *testing.T) {
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select o_orderkey, c_name from orders, customer
+		where o_custkey = c_custkey
+		  and o_orderkey = (select coalesce(min(l_orderkey), 5) from lineitem where l_partkey = 3)`)
+	require.NoError(t, err)
+	nodes := logicPlan.GetQuery().Nodes
+	isOrdersScan := func(id int32) bool {
+		return nodes[id].NodeType == plan.Node_TABLE_SCAN && nodes[id].TableDef.Name == "orders"
+	}
+	found := false
+	// Walk the plan, not qry.Nodes: that also holds the replaced join tree.
+	var walk func(int32)
+	walk = func(id int32) {
+		node := nodes[id]
+		if node.NodeType == plan.Node_JOIN && len(node.Children) == 2 {
+			for i, child := range node.Children {
+				if isOrdersScan(child) {
+					found = true
+					require.Equal(t, plan.Node_AGG, nodes[node.Children[1-i]].NodeType,
+						"orders must first join the scalar subquery")
+				}
+			}
+		}
+		for _, child := range node.Children {
+			walk(child)
+		}
+	}
+	for _, step := range logicPlan.GetQuery().Steps {
+		walk(step)
+	}
+	require.True(t, found, "no join reads orders directly")
 }

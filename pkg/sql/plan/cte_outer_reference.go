@@ -1093,6 +1093,13 @@ func (d *localCTEDomain) lower(root int32) int32 {
 			for i, v := range d.values {
 				values[i] = GetColExpr(v.Typ, n.BindingTags[0], int32(len(n.ProjectList)+i))
 			}
+			if len(n.RecursiveDedupKey) > 0 {
+				// The recursion runs for every outer row at once. Each outer
+				// row keeps its own first row of a key.
+				for i := range values {
+					n.RecursiveDedupKey = append(n.RecursiveDedupKey, int32(len(n.ProjectList)+i))
+				}
+			}
 			d.scans[id] = d.appendPayload(n, values)
 			if n.TableDef != nil {
 				n.TableDef = CloneTableDefForPlan(n.TableDef, true)

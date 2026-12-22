@@ -653,4 +653,222 @@ create table wdecimal_rejected as select lead(cast(0.1 as decimal(65,64)),0,cast
 Data truncation: data out of range: data type DECIMAL, LAG/LEAD common precision exceeds SQL limit 65
 show tables like 'wdecimal_rejected';
 ➤ Tables_in_window_lag_lead_default_type[12,5000,0]
+create table wnull_domain(a int);
+insert into wnull_domain values (2),(10);
+select lead(null,100,a) over (order by a) as v from wnull_domain order by v;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lag(null,100,a) over (order by a) as v from wnull_domain order by v;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+create table wnull_lead_copy as select lead(null,100,a) over (order by a) as v from wnull_domain;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wnull_lead_copy' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+v  ¦  int  ¦  YES
+select v from wnull_lead_copy order by v;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+create view wnull_lag_view as select lag(null,100,a) over (order by a) as v from wnull_domain;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wnull_lag_view' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+v  ¦  int  ¦  YES
+select v from wnull_lag_view order by v;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lead(null,100,cast('2026-01-01' as date)) over (order by a) as v from wnull_domain order by a;
+➤ v[91,10,0]  𝄀
+2026-01-01  𝄀
+2026-01-01
+select lag(null,100,cast('2026-01-01' as date)) over (order by a) as v from wnull_domain order by a;
+➤ v[91,10,0]  𝄀
+2026-01-01  𝄀
+2026-01-01
+select lead(null,100,cast(0.5 as decimal(10,2))) over (order by a) as v from wnull_domain order by a;
+➤ v[3,10,2]  𝄀
+0.50  𝄀
+0.50
+select lag(null,100,cast(0.5 as decimal(10,2))) over (order by a) as v from wnull_domain order by a;
+➤ v[3,10,2]  𝄀
+0.50  𝄀
+0.50
+select lead(null,100,cast('12:34:56.123456' as time(6))) over (order by a) as v from wnull_domain order by a;
+➤ v[92,17,0]  𝄀
+12:34:56.123456000  𝄀
+12:34:56.123456000
+select lag(null,100,cast('12:34:56.123456' as time(6))) over (order by a) as v from wnull_domain order by a;
+➤ v[92,17,0]  𝄀
+12:34:56.123456000  𝄀
+12:34:56.123456000
+select lead(cast(null as signed),100,a) over (order by a) as v from wnull_domain order by v;
+➤ v[-5,64,0]  𝄀
+2  𝄀
+10
+select lag(cast(null as signed),100,a) over (order by a) as v from wnull_domain order by v;
+➤ v[-5,64,0]  𝄀
+2  𝄀
+10
+select lead(a,0,null) over (order by a) as v from wnull_domain order by a;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lag(a,0,null) over (order by a) as v from wnull_domain order by a;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lead(null,100,cast(null as signed)) over (order by a) as v from wnull_domain order by a;
+➤ v[-5,64,0]  𝄀
+null  𝄀
+null
+select lag(null,100,cast(null as signed)) over (order by a) as v from wnull_domain order by a;
+➤ v[-5,64,0]  𝄀
+null  𝄀
+null
+select lead(a,0) over (order by a) as v from wnull_domain order by a;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lag(a,0) over (order by a) as v from wnull_domain order by a;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+select lead(null,0) over (order by a) as v from wnull_domain order by a;
+➤ v[-1,16383,0]  𝄀
+null  𝄀
+null
+select lag(null,0) over (order by a) as v from wnull_domain order by a;
+➤ v[-1,16383,0]  𝄀
+null  𝄀
+null
+prepare st_wnull_domain from 'select lead(null,100,a) over (order by a) as v from wnull_domain order by v';
+execute st_wnull_domain;
+➤ v[4,32,0]  𝄀
+2  𝄀
+10
+deallocate prepare st_wnull_domain;
+create table wjson_binary(id int primary key, b varbinary(20), j json);
+insert into wjson_binary values
+(1,x'4142','"x"'),(2,x'3232','2'),(3,null,null),
+(4,x'C3A900FF','"é"'),(5,x'00FF','"\\u0000"');
+select id,
+hex(lead(b,0,j) over (partition by (id<=2) order by id)) as lead0,
+hex(lag(b,0,j) over (partition by (id<=2) order by id)) as lag0,
+hex(lead(b,1,j) over (partition by (id<=2) order by id)) as lead1,
+hex(lag(b,1,j) over (partition by (id<=2) order by id)) as lag1,
+hex(lead(b,100,j) over (partition by (id<=2) order by id)) as lead100,
+hex(lag(b,100,j) over (partition by (id<=2) order by id)) as lag100
+from wjson_binary order by id;
+➤ id[4,32,0]  ¦  lead0[-1,16383,0]  ¦  lag0[-1,16383,0]  ¦  lead1[-1,16383,0]  ¦  lag1[-1,16383,0]  ¦  lead100[-1,16383,0]  ¦  lag100[-1,16383,0]  𝄀
+1  ¦  4142  ¦  4142  ¦  3232  ¦  227822  ¦  227822  ¦  227822  𝄀
+2  ¦  3232  ¦  3232  ¦  32  ¦  4142  ¦  32  ¦  32  𝄀
+3  ¦  null  ¦  null  ¦  C3A900FF  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  C3A900FF  ¦  C3A900FF  ¦  00FF  ¦  null  ¦  22C3A922  ¦  22C3A922  𝄀
+5  ¦  00FF  ¦  00FF  ¦  225C753030303022  ¦  C3A900FF  ¦  225C753030303022  ¦  225C753030303022
+select id,
+hex(lead(j,0,b) over (partition by (id<=2) order by id)) as lead0,
+hex(lag(j,0,b) over (partition by (id<=2) order by id)) as lag0,
+hex(lead(j,1,b) over (partition by (id<=2) order by id)) as lead1,
+hex(lag(j,1,b) over (partition by (id<=2) order by id)) as lag1,
+hex(lead(j,100,b) over (partition by (id<=2) order by id)) as lead100,
+hex(lag(j,100,b) over (partition by (id<=2) order by id)) as lag100
+from wjson_binary order by id;
+➤ id[4,32,0]  ¦  lead0[-1,16383,0]  ¦  lag0[-1,16383,0]  ¦  lead1[-1,16383,0]  ¦  lag1[-1,16383,0]  ¦  lead100[-1,16383,0]  ¦  lag100[-1,16383,0]  𝄀
+1  ¦  227822  ¦  227822  ¦  32  ¦  4142  ¦  4142  ¦  4142  𝄀
+2  ¦  32  ¦  32  ¦  3232  ¦  227822  ¦  3232  ¦  3232  𝄀
+3  ¦  null  ¦  null  ¦  22C3A922  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  22C3A922  ¦  22C3A922  ¦  225C753030303022  ¦  null  ¦  C3A900FF  ¦  C3A900FF  𝄀
+5  ¦  225C753030303022  ¦  225C753030303022  ¦  00FF  ¦  22C3A922  ¦  00FF  ¦  00FF
+create table wjson_binary_bj_copy as
+select id, lead(b,100,j) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_bj_copy' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+v  ¦  longblob  ¦  YES
+select id, hex(v) as v from wjson_binary_bj_copy order by id;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  227822  𝄀
+2  ¦  32  𝄀
+3  ¦  null  𝄀
+4  ¦  22C3A922  𝄀
+5  ¦  225C753030303022
+create table wjson_binary_jb_copy as
+select id, lead(j,100,b) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_jb_copy' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+v  ¦  longblob  ¦  YES
+select id, hex(v) as v from wjson_binary_jb_copy order by id;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  4142  𝄀
+2  ¦  3232  𝄀
+3  ¦  null  𝄀
+4  ¦  C3A900FF  𝄀
+5  ¦  00FF
+create view wjson_binary_bj_view as
+select id, lag(b,100,j) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_bj_view' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+v  ¦  longblob  ¦  YES
+select id, hex(v) as v from wjson_binary_bj_view order by id;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  227822  𝄀
+2  ¦  32  𝄀
+3  ¦  null  𝄀
+4  ¦  22C3A922  𝄀
+5  ¦  225C753030303022
+create view wjson_binary_jb_view as
+select id, lag(j,100,b) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_jb_view' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+v  ¦  longblob  ¦  YES
+select id, hex(v) as v from wjson_binary_jb_view order by id;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  4142  𝄀
+2  ¦  3232  𝄀
+3  ¦  null  𝄀
+4  ¦  C3A900FF  𝄀
+5  ¦  00FF
+prepare st_wjson_binary_bj from 'select id, hex(lead(b,100,j) over (partition by (id<=2) order by id)) as v from wjson_binary order by id';
+execute st_wjson_binary_bj;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  227822  𝄀
+2  ¦  32  𝄀
+3  ¦  null  𝄀
+4  ¦  22C3A922  𝄀
+5  ¦  225C753030303022
+deallocate prepare st_wjson_binary_bj;
+prepare st_wjson_binary_jb from 'select id, hex(lead(j,100,b) over (partition by (id<=2) order by id)) as v from wjson_binary order by id';
+execute st_wjson_binary_jb;
+➤ id[4,32,0]  ¦  v[-1,16383,0]  𝄀
+1  ¦  4142  𝄀
+2  ¦  3232  𝄀
+3  ¦  null  𝄀
+4  ¦  C3A900FF  𝄀
+5  ¦  00FF
+deallocate prepare st_wjson_binary_jb;
+select id,
+hex(lead(b,100,b) over (order by id)) as same_binary,
+hex(cast(lead(j,100,j) over (order by id) as char)) as same_json,
+hex(lead(b,100,cast(j as char)) over (order by id)) as json_text,
+hex(lead(b,0) over (order by id)) as binary_two_arg,
+hex(cast(lead(j,0) over (order by id) as char)) as json_two_arg
+from wjson_binary order by id;
+➤ id[4,32,0]  ¦  same_binary[12,40,0]  ¦  same_json[-1,16383,0]  ¦  json_text[-1,16383,0]  ¦  binary_two_arg[12,40,0]  ¦  json_two_arg[-1,16383,0]  𝄀
+1  ¦  4142  ¦  227822  ¦  227822  ¦  4142  ¦  227822  𝄀
+2  ¦  3232  ¦  32  ¦  32  ¦  3232  ¦  32  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  C3A900FF  ¦  22C3A922  ¦  22C3A922  ¦  C3A900FF  ¦  22C3A922  𝄀
+5  ¦  00FF  ¦  225C753030303022  ¦  225C753030303022  ¦  00FF  ¦  225C753030303022
+select id, hex(b) as b, hex(cast(j as char)) as j from wjson_binary order by id;
+➤ id[4,32,0]  ¦  b[12,40,0]  ¦  j[-1,16383,0]  𝄀
+1  ¦  4142  ¦  227822  𝄀
+2  ¦  3232  ¦  32  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  C3A900FF  ¦  22C3A922  𝄀
+5  ¦  00FF  ¦  225C753030303022
 drop database window_lag_lead_default_type;

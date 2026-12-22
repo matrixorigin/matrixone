@@ -293,9 +293,11 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				return err
 			}
 			payload := message.SpillBuildPayload{
+				KeyFilter: ctr.spillBundle.keyFilter,
 				Files:     files,
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
+			ctr.spillBundle.keyFilter = nil
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
 				_ = payload.Close()
 				return moerr.NewInternalError(proc.Ctx, err.Error())
@@ -441,6 +443,16 @@ func (hashBuild *HashBuild) build(
 		ctr.releaseMemoryGrowthParticipant()
 		if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
 			return err
+		}
+		// Start before draining ANY retained input. A later allocation
+		// would miss earlier keys and could cause false negatives.
+		if hashBuild.LocalSpillKeyFilter && ctr.autoSpillTriggered && hashBuild.IsShuffle && !hashBuild.IsDedup && hashBuild.JoinDiagnostic == nil {
+			filter := message.NewSpillKeyFilter(proc.Mp(), ctr.hashmapBuilder.mapAllocationAccount,
+				HashBuildSpillAllocationSiteKeyFilter, ctr.autoSpillLimitAtTrigger)
+			if filter != nil {
+				ctr.spillBundle = &spillFileBundle{writeWindow: ctr.spillWriteWindow(), keyFilter: filter}
+				analyzer.GetOpStats().AddExtraStat("HashBuildSpillKeyFilters", 1)
+			}
 		}
 		// Drain retained copies oldest-first.  Each successful partition is
 		// followed immediately by reservation and mpool release, so the source

@@ -127,8 +127,10 @@ for input in snapshots edges; do
 done
 run_cmd join -t $'\t' -a 1 -e null -o '1.2,2.2' "$tmpdir/snapshots.sorted" "$tmpdir/edges.sorted" > "$tmpdir/joined"
 printf '%s\n' '{"format":"matrixone-catalog-snapshot-decisions-v1","target":"4.0.7"}' > "$outtmp"
-run_cmd jq -Rc '
-    split("\t") as $parts |
+# Use one streaming filter. Per-line invocations can hide an earlier jq
+# conversion error when the last row succeeds.
+run_cmd jq -Rnc '
+    inputs | split("\t") as $parts |
     if ($parts | length) != 2 then error("malformed joined row") else . end |
     ($parts[0] | fromjson) as $snapshot | ($parts[1] | fromjson) as $edge |
     if ($snapshot | type) != "object" or $snapshot.catalog_account_id != "0" or

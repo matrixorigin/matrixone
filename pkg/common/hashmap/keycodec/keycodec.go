@@ -275,6 +275,71 @@ func AppendCanonicalChar(dst, value []byte) []byte {
 	return append(dst, CanonicalCharValue(value)...)
 }
 
+// CanonicalValueCodec measures and appends equality keys for one bound type.
+// Size is the number of bytes Append writes after the destination prefix.
+type CanonicalValueCodec struct {
+	Size   func(value []byte) int
+	Append func(dst, value []byte) []byte
+}
+
+// BindCanonicalValue selects the canonical operations once for callers that
+// need to reserve an accounted key buffer before encoding each row.
+func BindCanonicalValue(typ types.Type) CanonicalValueCodec {
+	if types.IsUnicodeCollation(typ.Charset) && typ.Oid.IsMySQLString() {
+		charset := typ.Charset
+		return CanonicalValueCodec{
+			Size: func(value []byte) int { return len(types.CollationKeyOrOriginal(charset, value)) },
+			Append: func(dst, value []byte) []byte {
+				return append(dst, types.CollationKeyOrOriginal(charset, value)...)
+			},
+		}
+	}
+
+	codec := CanonicalValueCodec{
+		Size:   func(value []byte) int { return len(value) },
+		Append: func(dst, value []byte) []byte { return append(dst, value...) },
+	}
+	// typeswitch:partial Only encodings that need canonicalization override the raw-byte key.
+	switch typ.Oid {
+	case types.T_char:
+		codec.Size = func(value []byte) int { return len(CanonicalCharValue(value)) }
+		codec.Append = AppendCanonicalChar
+	case types.T_json:
+		codec.Size = CanonicalJSONSize
+		codec.Append = AppendCanonicalJSON
+	case types.T_array_float32:
+		codec.Append = AppendCanonicalVecF32
+	case types.T_array_float64:
+		codec.Append = AppendCanonicalVecF64
+	case types.T_array_bf16, types.T_array_float16:
+		codec.Append = AppendCanonicalVecF16
+	case types.T_array_float8, types.T_array_float4:
+		codec.Size = CanonicalVecBlockSize
+		codec.Append = AppendCanonicalVecBlock
+	case types.T_float32:
+		codec.Append = NewFloat32Codec(typ.Scale).appendValue
+	case types.T_float64:
+		codec.Append = appendCanonicalFloat64
+	}
+	return codec
+}
+
+func (c Float32Codec) appendValue(dst, value []byte) []byte {
+	if len(value) != types.T_float32.TypeLen() {
+		return append(dst, value...)
+	}
+	encoded := c.CanonicalBytes(types.DecodeFixed[float32](value))
+	return append(dst, encoded[:]...)
+}
+
+func appendCanonicalFloat64(dst, value []byte) []byte {
+	if len(value) != types.T_float64.TypeLen() {
+		return append(dst, value...)
+	}
+	encoded := CanonicalFloat64Bytes(types.DecodeFixed[float64](value))
+	return append(dst, encoded[:]...)
+}
+
 // CanonicalValueSize returns the exact number of bytes appended by
 // AppendCanonicalValue. Callers use it before reserving an accounted key
 // buffer; keeping the size calculation beside the codec prevents canonical
@@ -321,17 +386,9 @@ func AppendCanonicalValue(dst []byte, typ types.Type, value []byte) []byte {
 	case types.T_array_float8, types.T_array_float4:
 		return AppendCanonicalVecBlock(dst, value)
 	case types.T_float32:
-		if len(value) == types.T_float32.TypeLen() {
-			decoded := types.DecodeFixed[float32](value)
-			encoded := NewFloat32Codec(typ.Scale).CanonicalBytes(decoded)
-			return append(dst, encoded[:]...)
-		}
+		return NewFloat32Codec(typ.Scale).appendValue(dst, value)
 	case types.T_float64:
-		if len(value) == types.T_float64.TypeLen() {
-			decoded := types.DecodeFixed[float64](value)
-			encoded := CanonicalFloat64Bytes(decoded)
-			return append(dst, encoded[:]...)
-		}
+		return appendCanonicalFloat64(dst, value)
 	}
 	return append(dst, value...)
 }

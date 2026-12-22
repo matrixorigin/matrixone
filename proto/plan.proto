@@ -1585,6 +1585,12 @@ message Node {
   // its recursive rounds without re-evaluating the declaration.
   bool invocation_shared_cte = 100;
 
+  // RECURSIVE_CTE with recursive_union_distinct only: positions, in the rows
+  // the source steps deliver, of the columns that identify a row. The first
+  // row of a key is kept and later rows of it are dropped, whatever their
+  // other columns hold. Empty compares the whole row.
+  repeated int32 recursive_dedup_key = 101;
+
   reserved "query_publication_output";
 
   // One-based index into Query.query_publication_references.
@@ -2892,9 +2898,15 @@ message FunctionRef {
   uint64 database_id = 5;
 }
 
+// SqlRoutineImplementation is the in-process implementation record of a
+// SQL, Starlark or jq revision; RoutineCall.language tells them apart.
 message SqlRoutineImplementation {
   bytes definition_fingerprint = 1;
   int32 semantic_definition_schema_version = 2;
+  // The catalog body of a Starlark or jq function, which the call runs on
+  // the language's registered runtime. Empty for SQL, whose body the binder
+  // expands.
+  string body = 3;
 }
 
 message PythonRoutineImplementation {
@@ -2997,6 +3009,10 @@ message LocalRuntimeFilterDomain {
   string source_column_name = 2;
   int32 key_type = 3;
   repeated LocalRuntimeFilterTarget targets = 4;
+  // For a join-build domain, the build rows its filter is sized for when
+  // larger than the join's hashmap size: an estimate the planner keeps for
+  // capacity. Zero means the hashmap size.
+  double build_rows = 5;
 }
 
 // A table default that the 4.2 ENUM implementation could not inherit.

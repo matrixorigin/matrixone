@@ -69,6 +69,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/timewin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -3672,7 +3673,7 @@ func TestRequiredVectorDomainRejectsCharBloomMembership(t *testing.T) {
 		MustApply: true,
 		Expr:      plan2.GetColExpr(plan.Type{Id: int32(types.T_char), Width: 8}, 1, 0),
 	}
-	err = validateRequiredVectorMembership(spec, message.RuntimeFilterMessage{
+	err = vectorscan.ValidateRequiredMembership(spec, message.RuntimeFilterMessage{
 		Typ:     message.RuntimeFilter_MEMBERSHIP,
 		Card:    1,
 		Filter:  filter,

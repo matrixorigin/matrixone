@@ -17,6 +17,10 @@ package plan
 import (
 	"testing"
 
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -54,13 +58,18 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 	sqlSource := "select a + b\n  from t where s = 'x\\y'"
 	multiSQL, err := function.EncodeSQLReturnsBody(function.EncodeSQLRadixBody(sqlSource, true), values)
 	require.NoError(t, err)
-	starlark, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("f", "def f(a):\n  return a"))
+	starlark, err := starlarkudf.EncodeBody(starlarkudf.NewBody("f", "def f(a):\n  return a"))
 	require.NoError(t, err)
-	jq := function.NewJqRoutineBody(".a + 1", []string{"a"})
+	jq := jqudf.NewBody(".a + 1", []string{"a"})
 	jq.Returns = values
-	jqBody, err := function.EncodeJqRoutineBody(jq)
+	jqBody, err := jqudf.EncodeBody(jq)
 	require.NoError(t, err)
 	py := pythonBody(t, decimal, values)
+	native := nativeudf.NewBody(udf.LanguageC, "vd", "int32_t vd(void) { return 0; }")
+	vec := function.NewReturnValue("", types.New(types.T_array_float32, 3, 0))
+	native.Mode, native.Return = udf.ModeVector, &vec
+	nativeBody, err := nativeudf.EncodeBody(udf.LanguageC, native)
+	require.NoError(t, err)
 	table, err := EncodeTableUdfReturnDescriptor(ctx,
 		tree.FunctionArgs{tree.NewFunctionArgDecl(nil, typeAst(t, "decimal(12,3)"), nil)},
 		[]*tree.ReturnColumn{{Name: "Id", Type: typeAst(t, "int")}, {Name: "v", Type: typeAst(t, "varchar(5)")}})
@@ -103,6 +112,11 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "json"}), Body: jqBody},
 		want: "CREATE FUNCTION `j`(`a` json) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE jq AS '.a + 1'",
 	}, {
+		name: "c vector",
+		row: FunctionCatalogRow{Name: "vd", Language: "c", RetType: "vecf32",
+			Args: catalogArgs(t, function.Arg{Name: "v", Type: "vecf32"}), Body: nativeBody},
+		want: "CREATE FUNCTION `vd`(`v` vecf32) RETURNS VECF32(3) LANGUAGE c AS 'int32_t vd(void) { return 0; }' HANDLER 'vd' MODE VECTOR",
+	}, {
 		name: "python",
 		row: FunctionCatalogRow{Name: "py", Language: "python", RetType: function.MultiReturnTypeName(2),
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "decimal"}), Body: py},
@@ -123,6 +137,8 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 				source = ".a + 1"
 			case "python":
 				source = "def h(a):\n  return a, 'x'"
+			case "c":
+				source = "int32_t vd(void) { return 0; }"
 			}
 			require.Equal(t, source, cf.Body)
 		})

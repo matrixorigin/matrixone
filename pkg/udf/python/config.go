@@ -16,22 +16,36 @@ package python
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote"
 )
-
-// maxHandlerTimeout is part of the current Gateway/worker payload contract.
-// The worker rejects a handler timeout above one hour; reject it while loading
-// the CN configuration so an enabled runtime cannot appear healthy and then
-// fail every invocation at the Flight boundary.
-const maxHandlerTimeout = time.Hour
 
 type Config struct {
 	UUID    string `toml:"uuid"`
 	Address string `toml:"address"`
 	Path    string `toml:"path"`
 	Python  string `toml:"python"`
+
+	// The worker's slot and pool settings; zero takes the worker's default.
+	// HandlerSlots is H, the calls the worker runs at once (default: one per
+	// CPU it may run on, at least 8). PoolChildren is P, the live handler
+	// children, idle or not (default 2H). An idle child retires after
+	// PoolIdleTime (default 60s), any child after PoolMaxAge (default 10m)
+	// or PoolWorkBatches batches. PoolMemory bounds the children's resident
+	// total (default a quarter of the worker's memory limit), ChildMemory
+	// one child's (default 2 GiB). PoolPinnedPerAccount bounds the children
+	// an account's execution groups may pin (default H/2).
+	HandlerSlots         int           `toml:"handler-slots"`
+	PoolChildren         int           `toml:"pool-children"`
+	PoolIdleTime         time.Duration `toml:"pool-idle-time"`
+	PoolMaxAge           time.Duration `toml:"pool-max-age"`
+	PoolWorkBatches      int64         `toml:"pool-work-batches"`
+	PoolMemory           int64         `toml:"pool-memory"`
+	ChildMemory          int64         `toml:"child-memory"`
+	PoolPinnedPerAccount int           `toml:"pool-pinned-per-account"`
 }
 
 func (c *Config) Validate() error {
@@ -41,7 +55,45 @@ func (c *Config) Validate() error {
 	if c.Path == "" {
 		return moerr.NewInternalError(context.Background(), "missing python udf path")
 	}
+	if c.HandlerSlots < 0 || c.PoolChildren < 0 || c.PoolIdleTime < 0 || c.PoolMaxAge < 0 ||
+		c.PoolWorkBatches < 0 || c.PoolMemory < 0 || c.ChildMemory < 0 || c.PoolPinnedPerAccount < 0 {
+		return moerr.NewInternalError(context.Background(), "invalid python udf worker pool setting: a value is negative")
+	}
+	if c.HandlerSlots > 0 && c.PoolChildren > 0 && c.PoolChildren < c.HandlerSlots {
+		return moerr.NewInternalError(context.Background(), "invalid python udf worker pool setting: pool-children is below handler-slots")
+	}
 	return nil
+}
+
+// workerArgs are the worker's command-line flags for the settings c sets.
+func (c *Config) workerArgs() []string {
+	var args []string
+	add := func(flag string, value string) { args = append(args, "--"+flag+"="+value) }
+	if c.HandlerSlots > 0 {
+		add("handler-slots", strconv.Itoa(c.HandlerSlots))
+	}
+	if c.PoolChildren > 0 {
+		add("pool-children", strconv.Itoa(c.PoolChildren))
+	}
+	if c.PoolIdleTime > 0 {
+		add("pool-idle-seconds", strconv.FormatFloat(c.PoolIdleTime.Seconds(), 'f', -1, 64))
+	}
+	if c.PoolMaxAge > 0 {
+		add("pool-max-age-seconds", strconv.FormatFloat(c.PoolMaxAge.Seconds(), 'f', -1, 64))
+	}
+	if c.PoolWorkBatches > 0 {
+		add("pool-work-batches", strconv.FormatInt(c.PoolWorkBatches, 10))
+	}
+	if c.PoolMemory > 0 {
+		add("pool-memory", strconv.FormatInt(c.PoolMemory, 10))
+	}
+	if c.ChildMemory > 0 {
+		add("child-memory", strconv.FormatInt(c.ChildMemory, 10))
+	}
+	if c.PoolPinnedPerAccount > 0 {
+		add("pool-pinned-per-account", strconv.Itoa(c.PoolPinnedPerAccount))
+	}
+	return args
 }
 
 type ClientConfig struct {
@@ -60,14 +112,19 @@ type ClientConfig struct {
 	// MaxInvocationResultBytes bounds the retained MO result vector for one
 	// invocation.  Arrow frames remain subject to MaxBatchBytes; this separate
 	// limit prevents many individually valid batches from accumulating an
-	// unbounded result in the Gateway.
+	// unbounded result in the remote client.
 	MaxInvocationResultBytes int64 `toml:"max-invocation-result-bytes"`
 	// MaxActiveInvocations is K: a CN refuses a new physical invocation when
 	// all slots are in use. It deliberately does not queue, because queued
 	// execution would retain the caller's input vectors and their allocation
 	// accounts while waiting for a worker slot.
+	// Zero follows the worker's advertised H.
 	MaxActiveInvocations int           `toml:"max-active-invocations"`
 	RequestTimeout       time.Duration `toml:"request-timeout"`
+	// MaxInflightResultBytes bounds the result bytes the CN's running remote
+	// calls hold together (default 2 GiB); a call that would exceed it waits
+	// within its deadline. It caps max-invocation-result-bytes.
+	MaxInflightResultBytes int64 `toml:"max-inflight-result-bytes"`
 	// Terminal limits cover both active and retained completion tombstones.
 	// They are reserved before an invocation is sent, so a long stream of
 	// short calls cannot grow the deduplication ledger without bound.
@@ -86,32 +143,23 @@ func (c *ClientConfig) Validate() error {
 	if c.ServerAddress == "" {
 		return moerr.NewInternalError(context.Background(), "missing python udf address")
 	}
-	if c.MaxBatchBytes < 0 || c.MaxBatchBytes > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max batch bytes")
+	cfg := c.Remote()
+	return cfg.Validate()
+}
+
+// Remote is the remote endpoint configuration of c.
+func (c *ClientConfig) Remote() remote.Config {
+	return remote.Config{
+		ServerAddress:            c.ServerAddress,
+		MaxBatchBytes:            c.MaxBatchBytes,
+		MaxBatchRows:             c.MaxBatchRows,
+		MaxInvocationRows:        c.MaxInvocationRows,
+		MaxInvocationResultBytes: c.MaxInvocationResultBytes,
+		MaxActiveInvocations:     c.MaxActiveInvocations,
+		MaxInflightResultBytes:   c.MaxInflightResultBytes,
+		RequestTimeout:           c.RequestTimeout,
+		MaxTerminalEntries:       c.MaxTerminalEntries,
+		MaxTerminalBytes:         c.MaxTerminalBytes,
+		TerminalRecordTTL:        c.TerminalRecordTTL,
 	}
-	if c.MaxBatchRows < 0 || c.MaxBatchRows > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max batch rows")
-	}
-	if c.MaxInvocationRows < 0 || c.MaxInvocationRows > 1<<32 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max invocation rows")
-	}
-	if c.MaxInvocationResultBytes < 0 || c.MaxInvocationResultBytes > 1<<40 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max invocation result bytes")
-	}
-	if c.MaxActiveInvocations < 0 || c.MaxActiveInvocations > 1<<20 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max active invocations")
-	}
-	if c.RequestTimeout < 0 || c.RequestTimeout > maxHandlerTimeout {
-		return moerr.NewInternalError(context.Background(), "invalid python udf request timeout")
-	}
-	if c.MaxTerminalEntries < 0 || c.MaxTerminalEntries > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max terminal entries")
-	}
-	if c.MaxTerminalBytes < 0 || c.MaxTerminalBytes > 1<<40 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max terminal bytes")
-	}
-	if c.TerminalRecordTTL < 0 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf terminal record ttl")
-	}
-	return nil
 }

@@ -246,6 +246,9 @@ const (
 	PYTHON   FunctionLanguage = "python"
 	STARLARK FunctionLanguage = "starlark"
 	JQ       FunctionLanguage = "jq"
+	// C is C source the CN compiles; LIB a function of a shared library.
+	C   FunctionLanguage = "c"
+	LIB FunctionLanguage = "lib"
 )
 
 type CreateFunction struct {
@@ -258,9 +261,10 @@ type CreateFunction struct {
 	Import     bool
 	Body       string
 	Handler    string
-	// Mode and NullPolicy are Python routine options. Empty values mean that
-	// the language default applies; the frontend persists the resolved values
-	// in the routine body so execution never has to infer them later.
+	// Mode (Python, Starlark, jq) and NullPolicy (Python) are routine
+	// options. Empty values mean that the language default applies; the
+	// frontend persists the resolved values in the routine body so execution
+	// never has to infer them later.
 	Mode       string
 	NullPolicy string
 	// Aggregate makes the statement CREATE AGGREGATE: Args are its inputs
@@ -601,10 +605,10 @@ func (node *CreateFunction) Valid() error {
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
-			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		if err := node.validNullPolicy("Starlark"); err != nil {
+			return err
 		}
-		return nil
+		return node.validScriptMode("Starlark")
 	case string(JQ):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("jq functions take an inline body; IMPORT is not supported")
@@ -612,10 +616,25 @@ func (node *CreateFunction) Valid() error {
 		if node.Handler != "" {
 			return moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
-			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		if err := node.validNullPolicy("jq"); err != nil {
+			return err
 		}
-		return nil
+		return node.validScriptMode("jq")
+	case string(C), string(LIB):
+		label := "C"
+		if node.Language == string(LIB) {
+			label = "LIB"
+		}
+		if node.Import {
+			return moerr.NewInvalidInputNoCtxf("LANGUAGE %s functions take AS, not IMPORT", label)
+		}
+		if node.Handler == "" {
+			return moerr.NewInvalidInputNoCtxf("LANGUAGE %s functions need a HANDLER", label)
+		}
+		if err := node.validNullPolicy(label); err != nil {
+			return err
+		}
+		return node.validScriptMode(label)
 	case string(PYTHON):
 		if node.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
@@ -626,16 +645,36 @@ func (node *CreateFunction) Valid() error {
 				return moerr.NewInvalidArgNoCtx("Python function mode", node.Mode)
 			}
 		}
-		if node.NullPolicy != "" {
-			node.NullPolicy = strings.ToUpper(node.NullPolicy)
-			if node.NullPolicy != "CALLED_ON_NULL_INPUT" && node.NullPolicy != "RETURNS_NULL_ON_NULL_INPUT" {
-				return moerr.NewInvalidArgNoCtx("Python function NULL policy", node.NullPolicy)
-			}
-		}
-		return nil
+		return node.validNullPolicy("Python")
 	default:
 		return moerr.NewInvalidArgNoCtx("function language", node.Language)
 	}
+}
+
+// validNullPolicy checks the NULL policy: CALLED ON NULL INPUT, the
+// default, or RETURNS NULL ON NULL INPUT.
+func (node *CreateFunction) validNullPolicy(label string) error {
+	if node.NullPolicy == "" {
+		return nil
+	}
+	node.NullPolicy = strings.ToUpper(node.NullPolicy)
+	if node.NullPolicy != "CALLED_ON_NULL_INPUT" && node.NullPolicy != "RETURNS_NULL_ON_NULL_INPUT" {
+		return moerr.NewInvalidArgNoCtx(label+" function NULL policy", node.NullPolicy)
+	}
+	return nil
+}
+
+// validScriptMode checks the MODE of a Starlark, jq, C or LIB function: SCALAR (the
+// handler is called per row) or VECTOR (once per batch).
+func (node *CreateFunction) validScriptMode(label string) error {
+	if node.Mode == "" {
+		return nil
+	}
+	node.Mode = strings.ToUpper(node.Mode)
+	if node.Mode != "SCALAR" && node.Mode != "VECTOR" {
+		return moerr.NewInvalidArgNoCtx(label+" function mode", node.Mode)
+	}
+	return nil
 }
 
 func (node *CreateFunction) Format(ctx *FmtCtx) {

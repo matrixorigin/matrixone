@@ -25,7 +25,9 @@ import (
 )
 
 func (expr *ColumnExpressionExecutor) ResetForNextQuery() {
-	// do nothing.
+	if expr.textColumn != nil {
+		expr.textColumn.rows = textRows{}
+	}
 }
 
 func (expr *FixedVectorExpressionExecutor) ResetForNextQuery() {
@@ -51,9 +53,27 @@ type functionInformationForEval struct {
 		result vector.FunctionResultWrapper,
 		proc *process.Process,
 		rowCount int) error
-	resetFn                 func() error
-	freeFn                  func() error
-	fid                     int32
+	resetFn func() error
+	freeFn  func() error
+	// outputFn is set for a builtin that calls an xcall.Callable: it
+	// evaluates every row and returns the callable's own output, which the
+	// executor returns without copying (function.CallableOp.Output).
+	outputFn func(
+		parameters []*vector.Vector,
+		proc *process.Process,
+		rowCount int) (*vector.Vector, error)
+	// detachFn hands outputFn's last vector to the caller (Execution.Detach).
+	detachFn func() *vector.Vector
+	fid      int32
+	// strict: a constant NULL argument makes the result NULL without the
+	// call (function.Execution.Strict).
+	strict bool
+	// skipNullRows: rows with a NULL argument are not evaluated and their
+	// result is NULL (Execution.SkipNullRows).
+	skipNullRows bool
+	// allocatesResult: the call sizes its result itself
+	// (Execution.AllocatesResult).
+	allocatesResult         bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool
@@ -84,11 +104,16 @@ func (fI *functionInformationForEval) reset() {
 }
 
 func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
+	if expr.textRows != nil {
+		expr.textRows.rows = textRows{}
+	}
 	// reset the constant folding state.
 	expr.folded.reset(expr.m)
 	// reset the function information.
 	expr.functionInformationForEval.reset()
+	expr.bindByteRoundTrip()
 	expr.freeIffNullResults()
+	expr.dictEval.free(expr.m)
 
 	// reset its parameters.
 	for i, param := range expr.parameterExecutor {
@@ -298,6 +323,19 @@ func (expr *FunctionExpressionExecutor) fillSkippedFlowControlParameters() func(
 }
 
 func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, execLen int) error {
+	if expr.strict && hasConstNull(expr.parameterResults) {
+		// As in Eval: a strict call with a constant NULL argument is NULL
+		// without the call, which would bind the callable's runtime.
+		result, err := expr.makeNullResult(execLen)
+		if err != nil {
+			return err
+		}
+		if execLen == 1 {
+			result.ToConst()
+		}
+		expr.folded.canFold = true
+		return nil
+	}
 	expr.resetResultType(expr.resultVector)
 	if err := expr.resultVector.PreExtendAndReset(execLen); err != nil {
 		return err
@@ -312,7 +350,13 @@ func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, exe
 	}
 	parameters := expr.parameterResults
 	expr.publishArgumentIsBin(expr.resultVector)
-	if err := expr.evalFn(parameters, expr.resultVector, evalProc, execLen); err != nil {
+	var err error
+	if expr.textRows != nil && expr.textRows.source >= 0 {
+		err = expr.evalStringKernel(parameters, expr.resultVector, evalProc, execLen, nil)
+	} else {
+		err = expr.evalFn(parameters, expr.resultVector, evalProc, execLen)
+	}
+	if err != nil {
 		if probe != nil {
 			// Selection owns failures as well as warnings. Leave the expression
 			// executable so an inactive branch never observes a probe failure.
@@ -345,6 +389,17 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 		folded, err := expr.tryFoldFlowControl(proc, atRuntime)
 		if err != nil || !folded {
 			return err
+		}
+		if s := expr.textRows; s != nil {
+			// Lazy folding evaluated exactly one non-NULL value arm. Conditions
+			// and the typed placeholders for skipped arms never contribute.
+			for i, v := range expr.parameterResults {
+				if v == nil || v.IsNull(0) || (expr.fid == function.CASE && i != len(expr.parameterResults)-1) {
+					continue
+				}
+				s.rows = textRows{all: expr.armRows(i).contains(0)}
+				break
+			}
 		}
 		cleanup := expr.fillSkippedFlowControlParameters()
 		defer cleanup()

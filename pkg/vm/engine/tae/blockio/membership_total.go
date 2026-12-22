@@ -185,6 +185,12 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		output.SetRowCount(selected)
 		return nil
 	})
+	if err == nil && fallback && request.MembershipOnly() {
+		// The caller frees everything this stage holds and reads plainly.
+		request.Membership.Bypass = true
+		output.CleanOnlyData()
+		return false, nil
+	}
 	if err == nil && fallback {
 		// The pinned scope has returned and restored all original headers. Retire
 		// every optional row-map/bitmap allocation before baseline Select runs.

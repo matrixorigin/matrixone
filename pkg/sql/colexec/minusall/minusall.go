@@ -164,6 +164,10 @@ func (minusAll *MinusAll) probe(proc *process.Process, analyzer process.Analyzer
 		if input.Batch.IsEmpty() {
 			continue
 		}
+		if ctr.hashTable.GroupCount() == 0 && len(minusAll.KeyExprs) == 0 && !input.Batch.HasSelection() {
+			result.Batch = input.Batch
+			return false, nil
+		}
 		if ctr.bat == nil {
 			ctr.bat, err = minusAll.NewBatch(proc, input.Batch)
 			if err != nil {

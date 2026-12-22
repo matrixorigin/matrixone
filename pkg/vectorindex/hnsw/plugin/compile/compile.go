@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
@@ -213,17 +214,20 @@ func (Hooks) ValidateReindexParams(old map[string]string, alter compileplugin.Re
 	)
 }
 
-// HandleDropIndex is a no-op: the generic CDC unregister path in
-// pkg/sql/compile/ddl.go already calls DropIndexCdcTask during DROP INDEX
-// (ddl.go:2511). This hook is the seam for any algorithm-specific cleanup
-// not covered there.
-func (Hooks) HandleDropIndex(_ compileplugin.CompileContext, defs map[string]*plan.IndexDef) error {
-	logutil.Infof("[plugin] hnsw HandleDropIndex: defs=%d", len(defs))
-	// Evict the cached search index so its resources are freed NOW, rather than
-	// lingering until the 5-min VectorIndexCacheTTL. Mirrors the create-side
-	// cache.Cache.RemoveAllGenerations(storageDef.IndexTableName, "ddl").
+// HandleDropIndex evicts models immediately but retains the snapshot
+// floor until DROP commits. Without a transaction owner, keep the floor.
+func (Hooks) HandleDropIndex(ctx compileplugin.CompileContext, defs map[string]*plan.IndexDef) error {
 	if storageDef, ok := defs[catalog.Hnsw_TblType_Storage]; ok {
-		cache.Cache.RemoveAllGenerations(storageDef.IndexTableName, "ddl")
+		key := storageDef.IndexTableName
+		c := cache.Cache
+		c.RemoveAllGenerations(key, "ddl")
+		if owner, ok := ctx.(interface {
+			OnStatementCommit(func(timestamp.Timestamp))
+		}); ok {
+			owner.OnStatementCommit(func(ts timestamp.Timestamp) {
+				c.ForgetDroppedIndex(key, ts)
+			})
+		}
 	}
 	return nil
 }

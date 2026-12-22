@@ -33,6 +33,7 @@ type boundOp struct {
 	reset    executeResetOfOverload
 	free     executeFreeOfOverload
 	retained executeRetainedBytesOfOverload
+	output   func([]*vector.Vector, *process.Process, int) (*vector.Vector, error)
 	ret      types.Type
 }
 
@@ -43,7 +44,10 @@ func bindOp(t *testing.T, name string, args []types.Type) boundOp {
 	ov, err := GetFunctionById(context.Background(), bound.GetEncodedOverloadID())
 	require.NoError(t, err)
 	op := boundOp{ret: bound.GetReturnType()}
-	if ov.newOpWithFree != nil {
+	if ov.newCallableOp != nil {
+		c := ov.newCallableOp()
+		op.exec, op.reset, op.free, op.retained, op.output = c.Eval, c.Reset, c.Free, c.RetainedBytes, c.Output
+	} else if ov.newOpWithFree != nil {
 		op.exec, op.reset, op.free, op.retained = ov.newOpWithFree()
 	} else {
 		op.exec = ov.newOp()
@@ -110,15 +114,15 @@ func testXCallL2DistanceLifecycle(t *testing.T, rt string) {
 				for _, in := range [][]*vector.Vector{{a, b}, {a, c}, {c, b}} {
 					got := runOp(t, xc, proc, in, n)
 					want := runOp(t, ref, proc, in, n)
-					gv := vector.MustFixedColNoTypeCheck[float64](got)
-					wv := vector.MustFixedColNoTypeCheck[float64](want)
-					for i := 0; i < n; i++ {
-						require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "row %d", i)
-						if !want.IsNull(uint64(i)) {
-							require.InDelta(t, wv[i], gv[i], 1e-3*math.Max(1, math.Abs(wv[i])), "row %d", i)
-						}
-					}
+					requireSameDistances(t, want, got, n)
 					got.Free(mp)
+
+					// Output returns the kernel's own buffer, read-only and
+					// with the same values.
+					view, err := xc.output(in, proc, n)
+					require.NoError(t, err)
+					require.True(t, view.IsReadOnly())
+					requireSameDistances(t, want, view, n)
 					want.Free(mp)
 				}
 				require.NotZero(t, xc.retained(), "the SDK keeps its output buffer between batches")
@@ -127,8 +131,11 @@ func testXCallL2DistanceLifecycle(t *testing.T, rt string) {
 				c.Free(mp)
 			}
 
-			// A constant NULL argument short-circuits without calling the SDK.
+			// The kernel makes every row NULL for a constant NULL argument.
 			nullArg := vector.NewConstNull(typ, 4, mp)
+			view, err := xc.output([]*vector.Vector{nullArg, nullArg}, proc, 4)
+			require.NoError(t, err)
+			require.Equal(t, 4, view.GetNulls().Count())
 			got := runOp(t, xc, proc, []*vector.Vector{nullArg, nullArg}, 4)
 			for i := 0; i < 4; i++ {
 				require.True(t, got.IsNull(uint64(i)))
@@ -259,4 +266,17 @@ func TestXCallL2DistanceDimMismatch(t *testing.T) {
 	require.ErrorContains(t, xc2.exec([]*vector.Vector{a, a}, rs, proc, 1), "unsupported xcall runtime")
 	rs.Free()
 	a.Free(mp)
+}
+
+func requireSameDistances(t *testing.T, want, got *vector.Vector, n int) {
+	t.Helper()
+	require.Equal(t, n, got.Length())
+	gv := vector.MustFixedColNoTypeCheck[float64](got)
+	wv := vector.MustFixedColNoTypeCheck[float64](want)
+	for i := 0; i < n; i++ {
+		require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "row %d", i)
+		if !want.IsNull(uint64(i)) {
+			require.InDelta(t, wv[i], gv[i], 1e-3*math.Max(1, math.Abs(wv[i])), "row %d", i)
+		}
+	}
 }

@@ -337,6 +337,9 @@ func (c *LogtailClient) Receive(ctx context.Context) (*LogtailResponse, error) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 
+		case <-c.ctx.Done():
+			return nil, context.Cause(c.ctx)
+
 		case <-c.breakChan:
 			return nil, moerr.NewInternalErrorNoCtx("logtail client: reconnect breakout")
 
@@ -388,17 +391,30 @@ func (c *LogtailClient) assembleResponse(
 	buf *mpool.MessageBuffer,
 	next func() (*LogtailResponseSegment, error),
 ) (*LogtailResponse, error) {
+	if first.Sequence != 1 || first.MaxSequence < 1 {
+		return nil, moerr.NewInvalidInputNoCtxf(
+			"invalid initial logtail response segment sequence %d/%d",
+			first.Sequence, first.MaxSequence,
+		)
+	}
 	if size := int(first.MessageSize); size > 0 && size <= maxSegmentedLogtailResponseSize {
 		if err := buf.EnsureCapacity(size); err != nil {
 			return nil, err
 		}
 	}
 	segment := first
-	for {
+	maxSequence := first.MaxSequence
+	for sequence := int32(1); ; sequence++ {
+		if segment.Sequence != sequence || segment.MaxSequence != maxSequence {
+			return nil, moerr.NewInvalidInputNoCtxf(
+				"invalid logtail response segment sequence %d/%d, expected %d/%d",
+				segment.Sequence, segment.MaxSequence, sequence, maxSequence,
+			)
+		}
 		if _, err := buf.Write(segment.GetPayload()); err != nil {
 			return nil, err
 		}
-		if segment.Sequence >= segment.MaxSequence {
+		if sequence == maxSequence {
 			break
 		}
 		var err error

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -271,20 +272,24 @@ func TestStarCountCacheDiscoversCandidatesOnlyForHeavyCounts(t *testing.T) {
 		{name: "sample budget expired", rows: defaultStarCountTombstoneThreshold + 1, expireProbe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			discoverer.discoveryCalls = 0
-			rel := &starCountSamplingRelation{tombstoneRows: tc.rows, expireProbe: tc.expireProbe}
-			queryCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			actual, err := c.placeStarCountByCache(queryCtx, scan, rel, req, fallback)
-			require.NoError(t, err)
-			require.NoError(t, queryCtx.Err(), "optional sampling must not cancel SQL")
-			require.Same(t, queryCtx, rel.admissionContext)
-			require.Equal(t, fallback, actual)
-			require.Equal(t, 1, rel.samples)
-			require.Equal(t, tc.discoveryCalls, discoverer.discoveryCalls)
-			if tc.expireProbe {
-				require.ErrorIs(t, rel.sampleErr, context.DeadlineExceeded)
-			}
+			// Scheduling delays must not consume the optional probe budget.
+			// The expiry case advances virtual time by blocking on the probe.
+			synctest.Test(t, func(t *testing.T) {
+				discoverer.discoveryCalls = 0
+				rel := &starCountSamplingRelation{tombstoneRows: tc.rows, expireProbe: tc.expireProbe}
+				queryCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				actual, err := c.placeStarCountByCache(queryCtx, scan, rel, req, fallback)
+				require.NoError(t, err)
+				require.NoError(t, queryCtx.Err(), "optional sampling must not cancel SQL")
+				require.Same(t, queryCtx, rel.admissionContext)
+				require.Equal(t, fallback, actual)
+				require.Equal(t, 1, rel.samples)
+				require.Equal(t, tc.discoveryCalls, discoverer.discoveryCalls)
+				if tc.expireProbe {
+					require.ErrorIs(t, rel.sampleErr, context.DeadlineExceeded)
+				}
+			})
 		})
 	}
 }

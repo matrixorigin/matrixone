@@ -175,14 +175,14 @@ func (c *checkpointCleaner) deleteFilesWithPolicy(
 	taskName string,
 	files []string,
 ) error {
-	if len(files) == 0 {
-		return nil
-	}
 	if taskName == "" {
 		taskName = "checkpoint-cleaner-delete"
 	}
 	if c.deleter != nil {
 		return c.deleter.DeleteMany(ctx, taskName, files)
+	}
+	if len(files) == 0 {
+		return nil
 	}
 	return c.fs.Delete(ctx, files...)
 }
@@ -795,6 +795,18 @@ func (c *checkpointCleaner) deleteStaleSnapshotFilesLocked() error {
 // `t100_t200_xxx.ckp`, `t200_t300_xxx.ckp` are hard deleted
 func (c *checkpointCleaner) deleteStaleCKPMetaFileLocked() (err error) {
 	// TODO: add log
+	taskName := c.TaskNameLocked() + "-delete-stale-ckp-meta"
+	// Finish earlier deletes before reading metadata so readable stale windows
+	// cannot be queued again while their original pending paths are retried.
+	if err = c.deleteFilesWithPolicy(c.ctx, taskName+"-retry", nil); err != nil {
+		logutil.Error(
+			"GC-DELETE-CKP-FILES-ERROR",
+			zap.Error(err),
+			zap.String("task", c.TaskNameLocked()),
+		)
+		v2.GCErrorIOErrorCounter.Inc()
+		return
+	}
 	window := c.GetScannedWindowLocked()
 	metaFiles := c.CloneMetaFilesLocked()
 	filesToDelete := make([]string, 0)
@@ -815,6 +827,13 @@ func (c *checkpointCleaner) deleteStaleCKPMetaFileLocked() (err error) {
 			metaFile.GetGCFullName(),
 			c.fs,
 		); err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				// A previous delete may have completed physically before returning
+				// an error. Its pending paths remain owned by the deleter.
+				delete(metaFiles, metaFile.GetName())
+				err = nil
+				continue
+			}
 			logutil.Error(
 				"GC-WINDOW-READ-ERROR",
 				zap.Error(err),
@@ -830,10 +849,9 @@ func (c *checkpointCleaner) deleteStaleCKPMetaFileLocked() (err error) {
 		delete(metaFiles, metaFile.GetName())
 	}
 
-	// TODO: if file is not found, it should be ignored
 	if err = c.deleteFilesWithPolicy(
 		c.ctx,
-		c.TaskNameLocked()+"-delete-stale-ckp-meta",
+		taskName,
 		filesToDelete,
 	); err != nil {
 		logutil.Error(
@@ -1012,6 +1030,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	sourcer := window.MakeFilesReader(ctx, c.fs)
+	defer sourcer.Close()
 	bf, err := BuildBloomfilter(
 		ctx,
 		c.config.estimateRows,

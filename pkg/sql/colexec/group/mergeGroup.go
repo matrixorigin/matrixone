@@ -318,7 +318,8 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 			return false, retryErr
 		}
 	}
-	if err := mergeGroup.ctr.ensureMemoryGrowthParticipant(); err != nil {
+	// One merger consumes all partial groups in this lane.
+	if err := mergeGroup.ctr.ensureMemoryGrowthParticipant(1); err != nil {
 		return false, err
 	}
 
@@ -575,6 +576,31 @@ func (ctr *container) measurePartialWidth(singleGroup bool) error {
 		ctr.partialWidth += len(ag.PartialTypes())
 	}
 	return nil
+}
+
+// PartialStateTypes returns the aggregate state columns that a keyed partial
+// Group writes after its keys for aggs. Group and MergeGroup both execute the
+// list PlanGroupAggregates makes of aggs, which can derive AVG from SUM and
+// COUNT and share one COUNT, and measurePartialWidth builds that list the same
+// way. ok is false when the columns are not known before execution: a
+// user-defined aggregate makes its program at run time.
+func PartialStateTypes(mp *mpool.MPool, aggs []aggexec.AggFuncExecExpression) (typs []types.Type, ok bool, err error) {
+	run := aggexec.PlanGroupAggregates(aggs, colexec.RepeatableExpression).Run
+	for _, ag := range run {
+		if ag.GetAggID() == aggexec.AggIdOfUda {
+			return nil, false, nil
+		}
+	}
+	ctr := container{mp: mp}
+	list, err := ctr.makeAggListWithAllocationMode(run, nil, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer freeAggList(list)
+	for _, ag := range list {
+		typs = append(typs, ag.PartialTypes()...)
+	}
+	return typs, true, nil
 }
 
 // validateMergeGroupHashMetadata keeps the serialized hash mode honest before

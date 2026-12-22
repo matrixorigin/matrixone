@@ -469,17 +469,17 @@ explain SELECT * FROM t1 FULL OUTER JOIN t2 ON t1.S1 = t2.S1;
 Project  𝄀
   ->  Join  𝄀
         Join Type: FULL OUTER  𝄀
-        Join Cond: (t2.s1 = t1.s1)  𝄀
-        ->  Table Scan on fulljoin_db.t2  𝄀
-        ->  Table Scan on fulljoin_db.t1
+        Join Cond: (t1.s1 = t2.s1)  𝄀
+        ->  Table Scan on fulljoin_db.t1  𝄀
+        ->  Table Scan on fulljoin_db.t2
 explain SELECT COALESCE(t1.S1, t2.S1) FROM t1 FULL OUTER JOIN t2 ON t1.S1 = t2.S1;
 ➤ TP QUERY PLAN[12,0,0]  𝄀
 Project  𝄀
   ->  Join  𝄀
         Join Type: FULL OUTER  𝄀
-        Join Cond: (t2.s1 = t1.s1)  𝄀
-        ->  Table Scan on fulljoin_db.t2  𝄀
-        ->  Table Scan on fulljoin_db.t1
+        Join Cond: (t1.s1 = t2.s1)  𝄀
+        ->  Table Scan on fulljoin_db.t1  𝄀
+        ->  Table Scan on fulljoin_db.t2
 drop table if exists big_a;
 drop table if exists big_b;
 create table big_a(k int primary key, v int);

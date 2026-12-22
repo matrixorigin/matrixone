@@ -1,7 +1,7 @@
 # Stopped upgrade from 4.2 to main
 
 This procedure upgrades a stopped 4.2 deployment directly to current `main`,
-whose final catalog is `4.0.9` at offset `1`. The `main` binary runs all
+whose final catalog is `4.0.10` at offset `3`. The `main` binary runs all
 intermediate catalog migration steps. Intermediate development versions,
 mixed-version operation and downgrade are outside this upgrade contract.
 Existing data and snapshots in 4.2 remain in scope.

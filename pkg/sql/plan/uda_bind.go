@@ -372,7 +372,7 @@ func (b *baseBinder) bindUdaUdfValue(f *UdaFunc, args []*plan.Expr, k int, depth
 	switch strings.ToLower(u.Language) {
 	case string(tree.PYTHON):
 		return b.bindPythonUdfCall(u, args, values, k)
-	case string(tree.STARLARK), string(tree.JQ):
+	case string(tree.STARLARK), string(tree.JQ), string(tree.C), string(tree.LIB):
 		return b.bindScriptUdf(u, args, values, k)
 	case string(tree.SQL):
 		astArgs := make([]tree.Expr, len(args))

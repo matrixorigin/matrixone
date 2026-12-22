@@ -55,20 +55,16 @@ func legacyFloatStringCheck(ctx context.Context, check checkResult, inputs []typ
 
 // The formatting era is independent of the implicit width era: repaired live
 // casts use current widths while already-folded catalog constants retain bytes.
-type legacyFloatStringFormatKey struct{}
+// bytejson owns the era's context key, so the in-process UDF runtimes see it.
 
 // WithLegacyFloatStringFormatting is solely for catalog-origin folding proof.
 // It must never be installed on an executing or authoring process.
 func WithLegacyFloatStringFormatting(ctx context.Context) context.Context {
-	return context.WithValue(ctx, legacyFloatStringFormatKey{}, true)
+	return bytejson.WithLegacyFloatFormatting(ctx)
 }
 
 func LegacyFloatStringFormatting(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	legacy, _ := ctx.Value(legacyFloatStringFormatKey{}).(bool)
-	return legacy
+	return bytejson.LegacyFloatFormatting(ctx)
 }
 
 // The explicit binary-to-text nullability era predates the conservative
@@ -102,10 +98,7 @@ func legacyFloatToBytes(v float64, bitSize int) []byte {
 }
 
 func marshalJSONForFloatStringProof(ctx context.Context, bj bytejson.ByteJson) ([]byte, error) {
-	if LegacyFloatStringFormatting(ctx) {
-		return bj.MarshalJSONWithLegacyFloat()
-	}
-	return bj.MarshalJSON()
+	return bj.MarshalJSONIn(ctx)
 }
 func unquoteJSONForFloatStringProof(ctx context.Context, bj bytejson.ByteJson) (string, error) {
 	if LegacyFloatStringFormatting(ctx) {

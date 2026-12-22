@@ -80,6 +80,7 @@ type Service struct {
 	options     struct {
 		// morpc client would filter remote backend via this
 		backendFilter func(msg morpc.Message, backendAddr string) bool
+		tnWakeup      chan<- struct{}
 	}
 
 	task struct {
@@ -153,6 +154,7 @@ func NewService(
 	}
 	service.store = store
 	store.bootstrapCommandsAdded = service.requestHeartbeat
+	store.tnWakeup = service.options.tnWakeup
 	if err := store.loadMetadata(); err != nil {
 		return nil, err
 	}

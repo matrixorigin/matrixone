@@ -89,7 +89,9 @@ type TxnCompilerContext struct {
 	// cached backExec for subscription meta queries, reused within the same transaction
 	viewSchemaRead bool
 	cachedBackExec BackgroundExec
-	mu             sync.Mutex
+	// routineMemo keeps the routine reads of the statement being planned.
+	routineMemo *routineCatalogMemo
+	mu          sync.Mutex
 }
 
 // NewViewDescriptionCompilerContext returns an isolated mutable binder context
@@ -267,6 +269,13 @@ func (tcc *TxnCompilerContext) GetTxnHandler() *TxnHandler {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()
 	return tcc.execCtx.ses.GetTxnHandler()
+}
+
+// CanCreateHiveCatalogAlias reports the current session role. The DDL binder
+// asks before any catalog or HMS access, including recursive PREPARE/EXPLAIN.
+func (tcc *TxnCompilerContext) CanCreateHiveCatalogAlias() bool {
+	tenant := tcc.GetSession().GetTenantInfo()
+	return tenant != nil && tenant.IsAdminRole()
 }
 
 func (tcc *TxnCompilerContext) GetUserName() string {
@@ -1084,11 +1093,24 @@ func (tcc *TxnCompilerContext) ResolveUda(name string, args []*plan.Expr, databa
 // is one kind of routine, so the binder asks before it binds the arguments of
 // a call, which an aggregate binds in its own scope.
 func (tcc *TxnCompilerContext) IsUda(name, database string) (found bool, err error) {
-	ses := tcc.GetSession()
 	ctx := tcc.execCtx.reqCtx
 	if err = inputNameIsInvalid(ctx, name); err != nil {
 		return false, err
 	}
+	catalog, err := tcc.readRoutineCatalog(name, database)
+	if err != nil {
+		return false, err
+	}
+	if !catalog.legacy {
+		return catalog.hasAggregate(ctx)
+	}
+	return tcc.isUdaLegacy(name, database)
+}
+
+// isUdaLegacy is IsUda of a catalog that predates routineCatalogSQL.
+func (tcc *TxnCompilerContext) isUdaLegacy(name, database string) (found bool, err error) {
+	ses := tcc.GetSession()
+	ctx := tcc.execCtx.reqCtx
 	useCallerTxn := resolvesUdfInCallerTxn(ctx)
 	var bh BackgroundExec
 	if useCallerTxn {
@@ -1136,23 +1158,42 @@ func (tcc *TxnCompilerContext) routineCatalogSnapshot() *plan2.Snapshot {
 }
 
 func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Expr, database string, aggregate bool) (udf *function.Udf, err error) {
-	var matchNum int
-	var argTypeStr string
-	var sql string
-	var erArray []ExecResult
-
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementResolveUdfDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
-	ses := tcc.GetSession()
 	ctx := tcc.execCtx.reqCtx
-
-	err = inputNameIsInvalid(ctx, name)
+	if err = inputNameIsInvalid(ctx, name); err != nil {
+		return nil, err
+	}
+	memoKey := udfMemoKey(name, database, aggregate, tcc.routineCatalogSnapshot(), resolvesUdfInCallerTxn(ctx), args)
+	if resolved := tcc.memoizedUdf(memoKey); resolved != nil {
+		return resolved, nil
+	}
+	catalog, err := tcc.readRoutineCatalog(name, database)
 	if err != nil {
 		return nil, err
 	}
+	if catalog.legacy {
+		udf, err = tcc.resolveUdfInDatabaseLegacy(name, args, database, aggregate)
+	} else {
+		var source *catalogSource
+		if source, err = newCatalogSource(ctx, catalog, aggregate); err != nil {
+			return nil, err
+		}
+		udf, err = tcc.resolveUdfFrom(source, name, args)
+	}
+	if err == nil && udf != nil {
+		tcc.memoizeUdf(memoKey, udf)
+	}
+	return udf, err
+}
 
+// resolveUdfInDatabaseLegacy resolves a call by the separate reads of a
+// catalog that predates routineCatalogSQL, in one catalog transaction.
+func (tcc *TxnCompilerContext) resolveUdfInDatabaseLegacy(name string, args []*plan.Expr, database string, aggregate bool) (udf *function.Udf, err error) {
+	ses := tcc.GetSession()
+	ctx := tcc.execCtx.reqCtx
 	useCallerTxn := resolvesUdfInCallerTxn(ctx)
 	var bh BackgroundExec
 	if useCallerTxn {
@@ -1161,16 +1202,6 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 		bh = ses.GetBackgroundExec(ctx)
 	}
 	defer bh.Close()
-
-	defer func() {
-		if execResultArrayHasData(erArray) {
-			if matchNum < 1 {
-				err = errors.Join(err, moerr.NewInvalidInput(ctx, fmt.Sprintf("No matching function for call to %s(%s)", name, argTypeStr)))
-			} else if matchNum > 1 {
-				err = errors.Join(err, moerr.NewInvalidInput(ctx, fmt.Sprintf("call to %s(%s) is ambiguous", name, argTypeStr)))
-			}
-		}
-	}()
 	if !useCallerTxn {
 		err = bh.Exec(ctx, "begin;")
 		defer func() {
@@ -1185,20 +1216,41 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 	snapshot := tcc.routineCatalogSnapshot()
 	queryCtx, sql := udfCatalogLookupKind(ctx, snapshot, name, database, aggregate)
 	bh.ClearExecResultSet()
-	err = bh.Exec(queryCtx, sql)
-	if err != nil {
+	if err = bh.Exec(queryCtx, sql); err != nil {
 		return nil, err
 	}
-
-	erArray, err = getResultSet(ctx, bh)
+	erArray, err := getResultSet(ctx, bh)
 	if err != nil {
 		return nil, err
 	}
 	if len(erArray) > 1 || (len(erArray) == 1 && erArray[0] == nil) {
 		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: UDF %s lookup returned %d result sets, expected one or an empty candidate result", name, len(erArray))
 	}
-
+	source := &legacySource{ctx: ctx, queryCtx: queryCtx, bh: bh, tcc: tcc, snapshot: snapshot}
 	if execResultArrayHasData(erArray) {
+		source.rows = erArray[0]
+	}
+	return tcc.resolveUdfFrom(source, name, args)
+}
+
+// resolveUdfFrom picks the routine a call of name with args resolves to among
+// the candidates of source: the one overload of least cast cost.
+func (tcc *TxnCompilerContext) resolveUdfFrom(source routineSource, name string, args []*plan.Expr) (udf *function.Udf, err error) {
+	var matchNum int
+	var argTypeStr string
+	ctx := tcc.execCtx.reqCtx
+	candidates := source.candidates()
+	defer func() {
+		if candidates != nil {
+			if matchNum < 1 {
+				err = errors.Join(err, moerr.NewInvalidInput(ctx, fmt.Sprintf("No matching function for call to %s(%s)", name, argTypeStr)))
+			} else if matchNum > 1 {
+				err = errors.Join(err, moerr.NewInvalidInput(ctx, fmt.Sprintf("call to %s(%s) is ambiguous", name, argTypeStr)))
+			}
+		}
+	}()
+
+	if candidates != nil {
 		fromList := make([]types.Type, len(args))
 		for i, arg := range args {
 			// Reconstruct the complete SQL type instead of filling only the
@@ -1225,15 +1277,16 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			Udf      *function.Udf
 			Cost     int
 			TypeList []types.T
+			Row      uint64
 		}
 		matchedList := make([]*MatchUdf, 0)
 
-		for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-			functionID, getErr := erArray[0].GetInt64(ctx, i, 0)
+		for i := uint64(0); i < candidates.GetRowCount(); i++ {
+			functionID, getErr := candidates.GetInt64(ctx, i, 0)
 			if getErr != nil {
 				return nil, getErr
 			}
-			catalogArgs, getErr := erArray[0].GetString(ctx, i, 1)
+			catalogArgs, getErr := candidates.GetString(ctx, i, 1)
 			if getErr != nil {
 				return nil, getErr
 			}
@@ -1248,36 +1301,36 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			}
 			argstr := catalogArgs
 			udf = &function.Udf{}
-			udf.Body, err = erArray[0].GetString(ctx, i, 2)
+			udf.Body, err = candidates.GetString(ctx, i, 2)
 			if err != nil {
 				return nil, err
 			}
-			udf.Language, err = erArray[0].GetString(ctx, i, 3)
+			udf.Language, err = candidates.GetString(ctx, i, 3)
 			if err != nil {
 				return nil, err
 			}
-			udf.RetType, err = erArray[0].GetString(ctx, i, 4)
+			udf.RetType, err = candidates.GetString(ctx, i, 4)
 			if err != nil {
 				return nil, err
 			}
-			udf.Db, err = erArray[0].GetString(ctx, i, 5)
+			udf.Db, err = candidates.GetString(ctx, i, 5)
 			if err != nil {
 				return nil, err
 			}
-			udf.ModifiedTime, err = erArray[0].GetString(ctx, i, 6)
+			udf.ModifiedTime, err = candidates.GetString(ctx, i, 6)
 			if err != nil {
 				return nil, err
 			}
 			udf.ModifiedTime = strings.ReplaceAll(udf.ModifiedTime, " ", "_")
 			udf.ModifiedTime = strings.ReplaceAll(udf.ModifiedTime, ":", "-")
-			mode, getErr := erArray[0].GetString(ctx, i, 7)
+			mode, getErr := candidates.GetString(ctx, i, 7)
 			if getErr != nil {
 				return nil, getErr
 			}
 			udf.SQLMode = &mode
 			udf.FunctionID = functionID
 			if udf.Language == string(tree.PYTHON) {
-				revision, revisionErr := readPythonRevision(queryCtx, bh, functionID, tcc.GetSnapshot())
+				revision, revisionErr := source.pythonRevision(i, functionID)
 				if revisionErr != nil {
 					return nil, revisionErr
 				}
@@ -1292,7 +1345,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			} else if inProcessRoutineLanguage(udf.Language) {
 				// SQL, Starlark and jq. A script row without a revision keeps
 				// Revision 0, which the binder rejects.
-				revision, found, revisionErr := readSQLRevision(queryCtx, bh, functionID, udf.Language, tcc.GetSnapshot())
+				revision, found, revisionErr := source.sqlRevision(i, functionID, udf.Language)
 				if revisionErr != nil {
 					return nil, revisionErr
 				}
@@ -1356,7 +1409,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 				} else if fromList[j].IsDecimal() && argList[j].Type == "decimal" {
 					toList[j] = fromList[j].Oid
 				} else {
-					toList[j] = types.Types[argList[j].Type]
+					toList[j] = function.UdfTypeID(argList[j].Type)
 				}
 			}
 
@@ -1372,6 +1425,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 				Udf:      udf,
 				Cost:     cost,
 				TypeList: toList,
+				Row:      i,
 			})
 		}
 
@@ -1403,7 +1457,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 				matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
 			}
 			if plan2.IsTableUdfRetType(matchedList[0].Udf.RetType) {
-				descriptor, descErr := readTableUdfReturnDescriptor(queryCtx, bh, snapshot, matchedList[0].Udf.FunctionID)
+				descriptor, descErr := source.returnDescriptor(matchedList[0].Row, matchedList[0].Udf.FunctionID)
 				if descErr != nil {
 					return nil, descErr
 				}
@@ -1415,13 +1469,13 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 					return nil, accountErr
 				}
 				accountID = routineCatalogAccountID(accountID, tcc.GetSnapshot())
-				databaseID, databaseErr := routineCatalogDatabaseID(queryCtx, bh, matchedList[0].Udf.Db, accountID, tcc.GetSnapshot())
+				databaseID, databaseErr := source.databaseID(matchedList[0].Row, matchedList[0].Udf.Db)
 				if databaseErr != nil {
 					return nil, errutil.Wrapf(databaseErr, "python routine database identity")
 				}
 				matchedList[0].Udf.AccountID = uint64(accountID)
 				matchedList[0].Udf.DatabaseID = databaseID
-				namespaces, namespaceErr := readRoutineNamespaces(queryCtx, bh, []uint64{uint64(matchedList[0].Udf.FunctionID)}, tcc.GetSnapshot())
+				namespaces, namespaceErr := source.namespace(matchedList[0].Udf.FunctionID)
 				if namespaceErr != nil && !errors.Is(namespaceErr, errRoutineNamespaceBudget) {
 					return nil, namespaceErr
 				}
@@ -1609,12 +1663,7 @@ func readSQLRevision(
 	language string,
 	snapshot *plan2.Snapshot,
 ) (sqlRevisionCatalogRow, bool, error) {
-	expectedSchema, ok := udf.InProcessDefinitionSchemaVersion(language)
-	if !ok {
-		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has no in-process revision contract", language, functionID)
-	}
 	label := function.ScriptLanguageLabel(language)
-
 	baseTable := "mo_catalog.mo_user_defined_function"
 	revisionTable := "mo_catalog.mo_function_revisions"
 	if snapshot != nil && snapshot.TS != nil {
@@ -1641,10 +1690,47 @@ func readSQLRevision(
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
-	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("%s function %d revision head", label, functionID))
+	head, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("%s function %d revision head", label, functionID))
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
+	return decodeSQLRevision(ctx, functionID, language, head, func(revisionLabel string, activeRevision, namespaceVersion int64) (ExecResult, error) {
+		bh.ClearExecResultSet()
+		if err := bh.Exec(ctx, fmt.Sprintf(
+			"select revision, args, arg_types, body, rettype, language, "+
+				"definition_schema_version, definition_fingerprint, volatility, null_policy, security_type "+
+				"from %s where function_id = %d and revision = %d and namespace_version = %d;",
+			revisionTable, functionID, activeRevision, namespaceVersion,
+		)); err != nil {
+			if isMissingCatalogObjectError(err) {
+				return nil, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision table is unavailable", label, functionID)
+			}
+			return nil, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision is unavailable", label, functionID)
+		}
+		rows, err := getResultSet(ctx, bh)
+		if err != nil {
+			return nil, err
+		}
+		return exactlyOneCatalogRow(ctx, rows, revisionLabel)
+	})
+}
+
+// decodeSQLRevision checks the active revision of a function that uses the
+// in-process revision contract (SQL, Starlark or jq) from its revision head
+// (active_revision, namespace_version, security_type) and, when the head
+// names one, the revision that revision returns.
+func decodeSQLRevision(
+	ctx context.Context,
+	functionID int64,
+	language string,
+	row ExecResult,
+	revision func(label string, activeRevision, namespaceVersion int64) (ExecResult, error),
+) (sqlRevisionCatalogRow, bool, error) {
+	expectedSchema, ok := udf.InProcessDefinitionSchemaVersion(language)
+	if !ok {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has no in-process revision contract", language, functionID)
+	}
+	label := function.ScriptLanguageLabel(language)
 	activeRevision, err := row.GetInt64(ctx, 0, 0)
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
@@ -1664,23 +1750,7 @@ func readSQLRevision(
 		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d has an invalid revision head", label, functionID)
 	}
 
-	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, fmt.Sprintf(
-		"select revision, args, arg_types, body, rettype, language, "+
-			"definition_schema_version, definition_fingerprint, volatility, null_policy, security_type "+
-			"from %s where function_id = %d and revision = %d and namespace_version = %d;",
-		revisionTable, functionID, activeRevision, namespaceVersion,
-	)); err != nil {
-		if isMissingCatalogObjectError(err) {
-			return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision table is unavailable", label, functionID)
-		}
-		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: %s function %d revision is unavailable", label, functionID)
-	}
-	rows, err = getResultSet(ctx, bh)
-	if err != nil {
-		return sqlRevisionCatalogRow{}, false, err
-	}
-	row, err = exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("%s function %d active revision", label, functionID))
+	row, err = revision(fmt.Sprintf("%s function %d active revision", label, functionID), activeRevision, namespaceVersion)
 	if err != nil {
 		return sqlRevisionCatalogRow{}, false, err
 	}
@@ -1732,7 +1802,7 @@ func readSQLRevision(
 	if revisionValue <= 0 || uint64(revisionValue) != uint64(activeRevision) ||
 		revisionLanguage != language ||
 		definitionSchema != int64(expectedSchema) ||
-		volatility != "VOLATILE" || nullPolicy != udf.NullCallHandler ||
+		volatility != "VOLATILE" || nullPolicy != function.InProcessNullPolicy(language, body) ||
 		!strings.EqualFold(securityType, "DEFINER") ||
 		!strings.EqualFold(baseSecurityType, securityType) {
 		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d revision contract is not supported", label, functionID)
@@ -1769,6 +1839,14 @@ func readPythonRevision(ctx context.Context, bh BackgroundExec, functionID int64
 	if err != nil {
 		return pythonRevisionCatalogRow{}, err
 	}
+	return decodePythonRevision(ctx, row, functionID)
+}
+
+// decodePythonRevision checks the active revision of a Python function from
+// its row in the columns of pythonRevisionCatalogSQL. It returns a zero
+// revision only for a legacy catalog row with no published revision or
+// signature metadata.
+func decodePythonRevision(ctx context.Context, row ExecResult, functionID int64) (pythonRevisionCatalogRow, error) {
 	activeRevision, err := row.GetInt64(ctx, 0, 0)
 	if err != nil {
 		return pythonRevisionCatalogRow{}, err

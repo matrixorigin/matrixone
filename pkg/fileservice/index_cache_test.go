@@ -3384,3 +3384,20 @@ func TestIndexCacheSecondCloseKeepsSharedCache(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, written, "the cache of a service still open must take entries")
 }
+
+func TestSharedMemoryCacheCapacity(t *testing.T) {
+	const capacity = int64(512 << 20)
+	mem := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "placement")
+	t.Cleanup(func() { mem.Close(context.Background()) })
+	local := &LocalFS{name: defines.SharedFileServiceName, memCache: mem}
+	s3 := &S3FS{name: defines.SharedFileServiceName, memCache: mem}
+	for _, fs := range []FileService{local, s3} {
+		require.Equal(t, capacity, SharedMemoryCacheCapacity(fs))
+		services, err := NewFileServices("LOCAL", &LocalFS{name: "LOCAL"}, fs)
+		require.NoError(t, err)
+		require.Equal(t, capacity, SharedMemoryCacheCapacity(services))
+	}
+	require.Zero(t, SharedMemoryCacheCapacity(nil))
+	require.Zero(t, SharedMemoryCacheCapacity(&LocalFS{name: defines.SharedFileServiceName}))
+	require.Zero(t, SharedMemoryCacheCapacity(&LocalFS{name: "LOCAL", memCache: mem}))
+}

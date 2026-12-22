@@ -22,6 +22,7 @@ import (
 	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -67,6 +68,11 @@ func (a *Accountant) Bind(proc *process.Process, cached []*batch.Batch) error {
 // cache slot. The source logical payload is added to the current charge because
 // the existing slot must remain intact until the replacement commits.
 func (a *Accountant) BeginReplacement(ctx context.Context, old, src *batch.Batch) (*Replacement, error) {
+	return a.begin(ctx, old, batchLogicalPayload(src))
+}
+
+// begin admits estimate more bytes while the old slot is still charged.
+func (a *Accountant) begin(ctx context.Context, old *batch.Batch, estimate uint64) (*Replacement, error) {
 	if a.reservation == nil {
 		return nil, process.ErrCTEMemoryReservationInactive
 	}
@@ -75,7 +81,6 @@ func (a *Accountant) BeginReplacement(ctx context.Context, old, src *batch.Batch
 		return nil, process.ErrCTEMemoryBudgetInvalid
 	}
 	base := a.retained - oldBytes
-	estimate := batchLogicalPayload(src)
 	target, ok := checkedAdd(a.retained, estimate)
 	if !ok {
 		return nil, process.ErrCTEMemoryBudgetInvalid
@@ -157,6 +162,15 @@ func batchLogicalPayload(bat *batch.Batch) uint64 {
 	return uint64(size)
 }
 
+// selectedPayload estimates the payload of the selected rows of bat.
+func selectedPayload(bat *batch.Batch, selectedRows *bitmap.Bitmap) uint64 {
+	payload := batchLogicalPayload(bat)
+	if selectedRows == nil || bat.RowCount() == 0 {
+		return payload
+	}
+	return uint64(float64(payload) * float64(selectedRows.Count()) / float64(bat.RowCount()))
+}
+
 func batchAllocated(bat *batch.Batch) uint64 {
 	if bat == nil || bat.Last() {
 		return 0
@@ -187,6 +201,45 @@ func checkedAdd(left, right uint64) (uint64, bool) {
 	return left + right, true
 }
 
+// AppendRows adds the selected rows of src to the batch in a cache slot. After
+// an error the slot is empty.
+func (a *Accountant) AppendRows(proc *process.Process, analyzer process.Analyzer, cached []*batch.Batch, index int, src *batch.Batch, selectedRows *bitmap.Bitmap) error {
+	dst := cached[index]
+	replacement, err := a.begin(proc.Ctx, dst, selectedPayload(src, selectedRows))
+	if err != nil {
+		return err
+	}
+	before := dst.Allocated()
+	if err = dst.UnionByMask(src, selectedRows, proc.Mp()); err == nil {
+		err = replacement.Commit(dst)
+	}
+	if err != nil {
+		dst.Clean(proc.Mp())
+		cached[index] = nil
+		replacement.Discard()
+		return err
+	}
+	if grown := dst.Allocated() - before; grown > 0 {
+		analyzer.Alloc(int64(grown))
+	}
+	return nil
+}
+
+// copyRows copies the selected rows of src, or all of them when selectedRows is
+// nil. The copy takes the memory of the rows it has, not that of src.
+func copyRows(src *batch.Batch, selectedRows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
+	if selectedRows == nil {
+		return src.Dup(mp)
+	}
+	dst := batch.NewWithTypes(src.Types(), mp)
+	dst.Recursive, dst.ShuffleIDX = src.Recursive, src.ShuffleIDX
+	if err := dst.UnionByMask(src, selectedRows, mp); err != nil {
+		dst.Clean(mp)
+		return nil, err
+	}
+	return dst, nil
+}
+
 // CacheBatch replaces a retained CTE cache slot while preserving memory accounting.
 // A nil selectedRows disables filtering; an empty bitmap retains no rows.
 func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer, freeBats *[]*batch.Batch, index int, src *batch.Batch, selectedRows *bitmap.Bitmap) (*batch.Batch, error) {
@@ -194,23 +247,16 @@ func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer
 	if index < len(*freeBats) {
 		cached = (*freeBats)[index]
 	}
-	replacement, err := a.BeginReplacement(proc.Ctx, cached, src)
+	replacement, err := a.begin(proc.Ctx, cached, selectedPayload(src, selectedRows))
 	if err != nil {
 		return nil, err
 	}
 
 	if index == len(*freeBats) {
-		appBat, err := src.Dup(proc.Mp())
+		appBat, err := copyRows(src, selectedRows, proc.Mp())
 		if err != nil {
 			replacement.Rollback()
 			return nil, err
-		}
-		if selectedRows != nil {
-			if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
-				appBat.Clean(proc.Mp())
-				replacement.Rollback()
-				return nil, err
-			}
 		}
 		if err = replacement.Commit(appBat); err != nil {
 			appBat.Clean(proc.Mp())
@@ -224,7 +270,12 @@ func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer
 
 	if !src.Last() && sameBatchSchema(cached, src) {
 		cached.CleanOnlyData()
-		appBat, err := cached.AppendWithCopy(proc.Ctx, proc.Mp(), src)
+		appBat, err := cached, error(nil)
+		if selectedRows != nil {
+			err = cached.UnionByMask(src, selectedRows, proc.Mp())
+		} else if appBat, err = cached.AppendWithCopy(proc.Ctx, proc.Mp(), src); err == nil {
+			appBat.SetRowCount(src.RowCount())
+		}
 		if err != nil {
 			cached.Clean(proc.Mp())
 			(*freeBats)[index] = nil
@@ -233,15 +284,6 @@ func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer
 		}
 		appBat.Recursive = src.Recursive
 		appBat.ShuffleIDX = src.ShuffleIDX
-		appBat.SetRowCount(src.RowCount())
-		if selectedRows != nil {
-			if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
-				appBat.Clean(proc.Mp())
-				(*freeBats)[index] = nil
-				replacement.Discard()
-				return nil, err
-			}
-		}
 		if err = replacement.Commit(appBat); err != nil {
 			appBat.Clean(proc.Mp())
 			(*freeBats)[index] = nil
@@ -252,17 +294,10 @@ func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer
 	}
 
 	// A reused slot may have a different schema after Reset.
-	appBat, err := src.Dup(proc.Mp())
+	appBat, err := copyRows(src, selectedRows, proc.Mp())
 	if err != nil {
 		replacement.Rollback()
 		return nil, err
-	}
-	if selectedRows != nil {
-		if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
-			appBat.Clean(proc.Mp())
-			replacement.Rollback()
-			return nil, err
-		}
 	}
 	if err = replacement.Commit(appBat); err != nil {
 		appBat.Clean(proc.Mp())

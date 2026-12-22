@@ -233,6 +233,7 @@ type strHashmapIterator struct {
 	zValues       []int64
 	nonMatching   []bool
 	strHashStates [][3]uint64
+	lookups       hashtable.FilteredLookups
 }
 
 type intHashMapIterator struct {

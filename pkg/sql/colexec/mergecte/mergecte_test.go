@@ -79,6 +79,7 @@ func TestPrepare(t *testing.T) {
 func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	analyzer := process.NewAnalyzer(0, false, false, "merge cte distinct test")
 
 	first := makeMergeCTEDistinctBatch(
@@ -96,27 +97,39 @@ func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 		[]bool{false, true, false},
 	)
 
+	// add returns the batches queued after bat.
+	add := func(bat *batch.Batch) []*batch.Batch {
+		added, err := arg.ctr.addBatch(proc, analyzer, bat)
+		require.NoError(t, err)
+		require.True(t, added)
+		return arg.ctr.bats
+	}
 	require.NoError(t, arg.Prepare(proc))
-	firstOut, err := arg.ctr.cacheBatch(proc, analyzer, first)
-	require.NoError(t, err)
-	require.Equal(t, 2, firstOut.RowCount())
-	require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](firstOut.Vecs[0]))
-	require.False(t, firstOut.Vecs[1].GetNulls().Contains(0))
-	require.True(t, firstOut.Vecs[1].GetNulls().Contains(1))
+	queued := add(first)
+	require.Len(t, queued, 1)
+	require.Equal(t, 2, queued[0].RowCount())
+	require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](queued[0].Vecs[0]))
+	require.False(t, queued[0].Vecs[1].GetNulls().Contains(0))
+	require.True(t, queued[0].Vecs[1].GetNulls().Contains(1))
 
-	secondOut, err := arg.ctr.cacheBatch(proc, analyzer, second)
+	// The new row joins the batch that waits to be sent.
+	queued = add(second)
+	require.Len(t, queued, 1)
+	require.Equal(t, 3, queued[0].RowCount())
+	require.Equal(t, []int64{1, 2, 3}, vector.MustFixedColWithTypeCheck[int64](queued[0].Vecs[0]))
+	require.Equal(t, uint64(3), keyCount(&arg.ctr))
+	added, err := arg.ctr.addBatch(proc, analyzer, first)
 	require.NoError(t, err)
-	require.Equal(t, 1, secondOut.RowCount())
-	require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](secondOut.Vecs[0]))
-	require.Equal(t, uint64(3), arg.ctr.hashTable.GroupCount())
+	require.False(t, added)
+	require.Equal(t, 3, arg.ctr.bats[0].RowCount())
 
 	arg.Reset(proc, false, nil)
-	require.Nil(t, arg.ctr.hashTable)
+	require.Nil(t, arg.ctr.keys)
 	require.NoError(t, arg.Prepare(proc))
-	replayed, err := arg.ctr.cacheBatch(proc, analyzer, first)
-	require.NoError(t, err)
-	require.Equal(t, 2, replayed.RowCount())
-	require.Equal(t, uint64(2), arg.ctr.hashTable.GroupCount())
+	queued = add(first)
+	require.Len(t, queued, 1)
+	require.Equal(t, 2, queued[0].RowCount())
+	require.Equal(t, uint64(2), keyCount(&arg.ctr))
 
 	first.Clean(proc.Mp())
 	second.Clean(proc.Mp())
@@ -411,7 +424,7 @@ func TestMergeCTEMarkerReleasesBackingAndNewStatementDropsOversizedCache(t *test
 	src := batch.NewWithSize(1)
 	src.Vecs[0] = testutil.MakeVarcharVector([]string{strings.Repeat("x", 4096)}, nil, proc.Mp())
 	src.SetRowCount(1)
-	cached, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src)
+	cached, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src, nil)
 	require.NoError(t, err)
 	require.Positive(t, arg.ctr.memory.Retained())
 
@@ -423,7 +436,7 @@ func TestMergeCTEMarkerReleasesBackingAndNewStatementDropsOversizedCache(t *test
 	require.Nil(t, cached.Vecs)
 
 	arg.ctr.i = 1
-	_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src)
+	_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src, nil)
 	require.NoError(t, err)
 	retained := arg.ctr.memory.Retained()
 	require.Positive(t, retained)
@@ -459,7 +472,7 @@ func TestMergeCTECopyAndReconcileFailuresAreAtomic(t *testing.T) {
 		src := batch.NewWithSize(1)
 		src.Vecs[0] = testutil.MakeVarcharVector([]string{strings.Repeat("x", 2<<20)}, nil, sourcePool)
 		src.SetRowCount(1)
-		_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src)
+		_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src, nil)
 		require.Error(t, err)
 		require.Empty(t, arg.ctr.freeBats)
 		require.Zero(t, arg.ctr.memory.Retained())
@@ -481,14 +494,14 @@ func TestMergeCTECopyAndReconcileFailuresAreAtomic(t *testing.T) {
 		initial := batch.NewWithSize(1)
 		initial.Vecs[0] = testutil.MakeVarcharVector([]string{}, nil, proc.Mp())
 		initial.SetRowCount(0)
-		_, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, initial)
+		_, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, initial, nil)
 		require.NoError(t, err)
 		arg.ctr.i = 0
 		src := batch.NewWithSize(1)
 		src.Vecs[0] = testutil.MakeVarcharVector([]string{"x", "y", "z"}, nil, proc.Mp())
 		src.SetRowCount(3)
 		require.Equal(t, 72, src.Size())
-		_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src)
+		_, err = arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src, nil)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCteMemoryQuotaExceeded))
 		require.Len(t, arg.ctr.freeBats, 1)
@@ -794,20 +807,170 @@ func TestMergeCTEAllocationFailureAndReuse(t *testing.T) {
 				require.Zero(t, account.Snapshot().Used)
 				require.Zero(t, budget.Used())
 			}()
-			err = op.Prepare(proc)
+			require.NoError(t, op.Prepare(proc))
+			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, first)
 			if limit == 128 {
-				require.Error(t, err)
+				require.Error(t, err, "the hash table must not fit")
 				return
 			}
 			require.NoError(t, err)
-			out, err := op.ctr.cacheBatch(proc, op.OpAnalyzer, first)
+			require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](op.ctr.bats[0].Vecs[0]))
+			// The first batch is sent, so the next rows need a batch of their own.
+			op.ctr.bats = op.ctr.bats[1:]
+			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, second)
 			require.NoError(t, err)
-			require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](out.Vecs[0]))
-			out, err = op.ctr.cacheBatch(proc, op.OpAnalyzer, second)
-			require.NoError(t, err)
-			require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](out.Vecs[0]))
-			require.Equal(t, uint64(3), op.ctr.hashTable.GroupCount())
+			require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](op.ctr.bats[0].Vecs[0]))
+			require.Equal(t, uint64(3), keyCount(&op.ctr))
 			require.Positive(t, account.Snapshot().Used)
 		}()
 	}
+}
+
+// A step over a dense graph reaches mostly rows it has seen. The operator keeps
+// and sends the new ones in full batches, whatever the batches they came in.
+func TestMergeCTEDistinctPacksNewRows(t *testing.T) {
+	const batches, rows, newRows = 300, 4096, 40
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
+	require.NoError(t, arg.Prepare(proc))
+	values := func(from func(i int) int64) *batch.Batch {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		for i := range rows {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], from(i), false, proc.Mp()))
+		}
+		bat.SetRowCount(rows)
+		return bat
+	}
+	add := func(bat *batch.Batch) bool {
+		added, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+		require.NoError(t, err)
+		bat.Clean(proc.Mp())
+		return added
+	}
+	require.True(t, add(values(func(i int) int64 { return int64(i) })))
+	// The first batch is sent before the steps start.
+	sent := arg.ctr.bats[0]
+	arg.ctr.bats = arg.ctr.bats[1:]
+	for n := range batches {
+		// Every hundredth row is new.
+		require.True(t, add(values(func(i int) int64 {
+			if i%100 == 0 && i/100 < newRows {
+				return int64(rows + n*newRows + i/100)
+			}
+			return int64(i)
+		})))
+		require.False(t, add(values(func(i int) int64 { return int64(i) })))
+	}
+	require.Equal(t, rows, sent.RowCount())
+	require.Len(t, arg.ctr.bats, 2)
+	next := int64(rows)
+	for _, bat := range arg.ctr.bats {
+		require.LessOrEqual(t, bat.RowCount(), colexec.DefaultBatchSize)
+		for _, v := range vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]) {
+			require.Equal(t, next, v)
+			next++
+		}
+	}
+	require.EqualValues(t, rows+batches*newRows, next)
+	// Memory for the rows, not for the batches they came in.
+	require.Less(t, arg.ctr.memory.Retained(), uint64(4*8*(rows+batches*newRows)))
+
+	arg.Free(proc, false, nil)
+	colexec.FreeMockChildren(arg)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// An anchor batch without new rows is skipped, and the rows that follow it are
+// sent.
+func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	batches := []*batch.Batch{
+		makeMergeCTEDistinctBatch(t, proc, []int64{1, 1}, []string{"a", "a"}, []bool{false, false}),
+		makeMergeCTEDistinctBatch(t, proc, []int64{1}, []string{"a"}, []bool{false}),
+		makeMergeCTEDistinctBatch(t, proc, []int64{1, 2}, []string{"a", "b"}, []bool{false, false}),
+	}
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs(batches))
+	arg.AppendChild(colexec.NewMockOperator())
+	require.NoError(t, arg.Prepare(proc))
+	var got []int64
+	for {
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		if result.Batch.Last() {
+			break
+		}
+		require.NotZero(t, result.Batch.RowCount())
+		got = append(got, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0])...)
+	}
+	require.Equal(t, []int64{1, 2}, got)
+
+	arg.Free(proc, false, nil)
+	colexec.FreeMockChildren(arg)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// keyCount returns the number of keys the operator has seen.
+func keyCount(ctr *container) uint64 {
+	var count uint64
+	keys := ctr.keys
+	if matrix, ok := keys.(*bitMatrix); ok {
+		if matrix.packed == nil {
+			return uint64(matrix.pairs)
+		}
+		keys = matrix.packed
+	}
+	switch keys := keys.(type) {
+	case *intKeys:
+		count = setKeys(keys.set)
+		if keys.seenNull {
+			count++
+		}
+	case *rowKeys:
+		count = setKeys(keys.set)
+	case *packedKeys:
+		count = setKeys(keys.set)
+		if keys.nulls != nil {
+			count += keys.nulls.cardinality()
+		}
+	}
+	return count
+}
+
+func setKeys[S state](set *stateSet[S]) uint64 {
+	var count uint64
+	for _, table := range set.tables {
+		count += table.cardinality()
+	}
+	return count
+}
+
+// usePackedPairs gives a key of two integer columns packed keys, which it
+// would otherwise get only once the bit matrix it starts as moves.
+func usePackedPairs(tb testing.TB, arg *MergeCTE, proc *process.Process, oids []types.T) {
+	if len(oids) != 2 || !isIntegerKey(oids[0]) || !isIntegerKey(oids[1]) {
+		return
+	}
+	keys, err := newPackedKeys(proc, &arg.ctr)
+	require.NoError(tb, err)
+	arg.ctr.keys = keys
+}
+
+// stopWorkersOnFailure stops the workers of the operator's key set when the
+// test fails, which may end it before the operator is freed.
+func stopWorkersOnFailure(tb testing.TB, arg *MergeCTE) {
+	tb.Cleanup(func() {
+		if tb.Failed() && arg.ctr.keys != nil {
+			arg.ctr.keys.free()
+			arg.ctr.keys = nil
+		}
+	})
 }

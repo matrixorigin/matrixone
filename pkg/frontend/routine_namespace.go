@@ -70,42 +70,66 @@ func routineNamespacesSQL(ids []uint64, snapshot *planpb.Snapshot) string {
 	}
 	// Read both base and revision metadata: legacy SQL resolves the base, typed
 	// SQL/Python resolves the immutable revision. Never drop an unmatching sibling.
-
+	// The values are hashed here, not in SQL: hashing them in the catalog read
+	// cost more than the rest of the read.
 	return fmt.Sprintf(`select selected.function_id, f.function_id, f.active_revision, f.namespace_version,
- sha2(cast(f.args as varchar),256), sha2(f.body,256), sha2(f.language,256), sha2(f.rettype,256), sha2(f.db,256), sha2(f.sql_mode,256), sha2(f.security_type,256),
- sha2(cast(coalesce(r.args,'[]') as varchar),256), sha2(coalesce(r.body,''),256), sha2(coalesce(r.language,''),256), sha2(coalesce(r.rettype,''),256), sha2(coalesce(r.security_type,''),256)
+ cast(f.args as varchar), f.body, f.language, f.rettype, f.db, f.sql_mode, f.security_type,
+ cast(coalesce(r.args,'[]') as varchar), coalesce(r.body,''), coalesce(r.language,''), coalesce(r.rettype,''), coalesce(r.security_type,'')
  from (select db,name,min(function_id) as function_id from mo_catalog.mo_user_defined_function%s where function_id in (%s) group by db,name) selected
  join mo_catalog.mo_user_defined_function%s f on f.db=selected.db and f.name=selected.name
  left join mo_catalog.mo_function_revisions%s r on r.function_id=f.function_id and r.revision=f.active_revision and r.namespace_version=f.namespace_version
  limit %d;`, suffix, strings.Join(values, ","), suffix, suffix, maxRoutineNamespaceRows+1)
 }
 
+// routineNamespaceMember is one routine of a namespace (a database and name):
+// its group (the namespace), identity and the twelve values of its base and
+// active revision rows that the namespace state covers.
+type routineNamespaceMember struct {
+	group, id, activeRevision, namespaceVersion uint64
+	fields                                      [12]string
+}
+
 func decodeRoutineNamespaces(ctx context.Context, rows ExecResult) (map[uint64]string, error) {
 	if rows.GetRowCount() > maxRoutineNamespaceRows {
 		return nil, errutil.WrapfCauseFirst(errRoutineNamespaceBudget, "namespace rows exceed %d", maxRoutineNamespaceRows)
 	}
+	members := make([]routineNamespaceMember, rows.GetRowCount())
+	for row := range members {
+		member := &members[row]
+		for col, number := range []*uint64{&member.group, &member.id, &member.activeRevision, &member.namespaceVersion} {
+			value, err := rows.GetUint64(ctx, uint64(row), uint64(col))
+			if err != nil {
+				return nil, err
+			}
+			*number = value
+		}
+		for col := range member.fields {
+			value, err := rows.GetString(ctx, uint64(row), uint64(col+4))
+			if err != nil {
+				return nil, err
+			}
+			member.fields[col] = value
+		}
+	}
+	return routineNamespaceStates(members)
+}
+
+// routineNamespaceStates is the state digest of each member's namespace.
+func routineNamespaceStates(members []routineNamespaceMember) (map[uint64]string, error) {
+	if len(members) > maxRoutineNamespaceRows {
+		return nil, errutil.WrapfCauseFirst(errRoutineNamespaceBudget, "namespace rows exceed %d", maxRoutineNamespaceRows)
+	}
 	groups := make(map[uint64]map[uint64]string)
 	remaining := maxRoutineNamespaceBytes
-	for row := uint64(0); row < rows.GetRowCount(); row++ {
-		var numbers [4]uint64
-		for col := range numbers {
-			value, err := rows.GetUint64(ctx, row, uint64(col))
-			if err != nil {
-				return nil, err
-			}
-			numbers[col] = value
-		}
+	for _, member := range members {
 		var fields [12]string
-		for col := range fields {
-			value, err := rows.GetString(ctx, row, uint64(col+4))
-			if err != nil {
-				return nil, err
-			}
+		for col, value := range member.fields {
 			if len(value) > remaining {
 				return nil, errutil.WrapfCauseFirst(errRoutineNamespaceBudget, "namespace bytes exceed %d", maxRoutineNamespaceBytes)
 			}
 			remaining -= len(value)
-			fields[col] = value
+			digest := sha256.Sum256([]byte(value))
+			fields[col] = hex.EncodeToString(digest[:])
 		}
 		// JSON arrays give unambiguous length/escaping, with fixed version/domain.
 		// Exclude selected id so different overloads in one namespace share a token.
@@ -113,18 +137,18 @@ func decodeRoutineNamespaces(ctx context.Context, rows ExecResult) (map[uint64]s
 			Version  int
 			Identity [3]uint64
 			Fields   [12]string
-		}{1, [3]uint64{numbers[1], numbers[2], numbers[3]}, fields})
+		}{1, [3]uint64{member.id, member.activeRevision, member.namespaceVersion}, fields})
 		if err != nil {
 			return nil, err
 		}
 		digest := sha256.Sum256(encoded)
-		if groups[numbers[0]] == nil {
-			groups[numbers[0]] = make(map[uint64]string)
+		if groups[member.group] == nil {
+			groups[member.group] = make(map[uint64]string)
 		}
-		if _, duplicate := groups[numbers[0]][numbers[1]]; duplicate {
+		if _, duplicate := groups[member.group][member.id]; duplicate {
 			return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: duplicate routine namespace member")
 		}
-		groups[numbers[0]][numbers[1]] = hex.EncodeToString(digest[:])
+		groups[member.group][member.id] = hex.EncodeToString(digest[:])
 	}
 	result := make(map[uint64]string, len(groups))
 	for _, members := range groups {

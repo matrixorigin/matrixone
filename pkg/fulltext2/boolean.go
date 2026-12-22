@@ -121,7 +121,7 @@ type BoolQuery struct {
 // A pure disjunction of single terms (bare/>/< SHOULD terms, no MUST/MUST-NOT/~,
 // no phrase/prefix/group) is routed to the WAND top-k (searchWAND), which
 // early-terminates via term max-impact bounds and returns the identical ranking
-// as the full scan. Pure term conjunctions and single exact phrases
+// as the full scan. Pure term conjunctions and single-slot prefix or exact phrases
 // also have bounded top-k paths.
 func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
 	// A query with no clauses at all returns nothing. A ~-only query (adjust, no MUST/
@@ -131,11 +131,12 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil, nil
 	}
-	if c, ok := singleExactPhrase(q); ok && gs == nil && c.canDeferPhraseIDF() {
+	c, singlePhrase := singleTopKPhrase(q)
+	if singlePhrase && gs == nil && c.canDeferPhraseIDF() {
 		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
 		return top.booleanResults([]*Segment{s}, s.N, c.weight), nil
 	}
-	if _, ok := singleExactPhrase(q); !ok && isDAATBoolean(q) {
+	if !singlePhrase && isDAATBoolean(q) && prefixCursorsFit(lonePrefixWidth(q), prefixBitmapBytes(s.N)) {
 		if _, conj := conjunctiveTerms(q); !conj {
 			if _, disj := disjunctiveTerms(q); !disj {
 				return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
@@ -155,10 +156,9 @@ func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil
 	}
-	// A single MUST or SHOULD phrase emits each matching ordinal once. With no other
-	// clauses to combine, feed those scores directly into the filtered top-k.
-	if c, ok := singleExactPhrase(q); ok {
-		s.searchExactPhraseInto(c, algo, allow, gs, h, si)
+	// A single MUST or SHOULD phrase emits each matching ordinal once.
+	if c, ok := singleTopKPhrase(q); ok {
+		s.searchPhraseInto(c, algo, allow, gs, h, si)
 		return nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
@@ -169,16 +169,11 @@ func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Me
 		s.searchWANDInto(terms, algo, k, allow, gs, h, si, w)
 		return nil
 	}
-	if isDAATBoolean(q) {
-		s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
-			h.Push(segKey(si, ord), -score)
-		})
-		return nil
-	}
+	// The caller has already gated DAAT against its full search scope.
 	return s.searchBooleanFullInto(q, algo, allow, gs, h, si)
 }
 
-func singleExactPhrase(q BoolQuery) (clause, bool) {
+func singleTopKPhrase(q BoolQuery) (clause, bool) {
 	if len(q.must)+len(q.should) != 1 || len(q.mustNot) != 0 || len(q.adjust) != 0 {
 		return clause{}, false
 	}
@@ -187,7 +182,7 @@ func singleExactPhrase(q BoolQuery) (clause, bool) {
 		clauses = q.should
 	}
 	c := clauses[0]
-	return c, c.kind == clausePhrase && exactPhraseSlots(c.phrase)
+	return c, c.kind == clausePhrase && (exactPhraseSlots(c.phrase) || isLonePrefixPhrase(c.phrase))
 }
 
 // A positive finite weight preserves the ordering of the unscaled factors.
@@ -195,7 +190,7 @@ func (c clause) canDeferPhraseIDF() bool {
 	return c.weight > 0 && c.weight <= math.MaxFloat32
 }
 
-func (s *Segment) searchExactPhraseInto(c clause, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
+func (s *Segment) searchPhraseInto(c clause, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
 	var localDF int
 	if gs == nil {
 		s.visitPhrase(c.phrase, func(int64, int) { localDF++ })

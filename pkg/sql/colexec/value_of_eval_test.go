@@ -17,12 +17,15 @@ package colexec
 import (
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,12 +34,12 @@ import (
 func TestValueOfExpressionExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	before := proc.Mp().CurrNB()
-	body := function.NewStarlarkRoutineBody("", "def main(a): return (a * 2, str(a))")
+	body := starlarkudf.NewBody("", "def main(a): return (a * 2, str(a))")
 	body.Returns = []function.ReturnValue{
 		function.NewReturnValue("", types.T_int64.ToType()),
 		function.NewReturnValue("", types.T_varchar.ToType()),
 	}
-	raw, err := function.EncodeStarlarkRoutineBody(body)
+	raw, err := starlarkudf.EncodeBody(body)
 	require.NoError(t, err)
 
 	returnTypes := []*plan.Type{{Id: int32(types.T_int64)}, {Id: int32(types.T_varchar), Width: 65535}}
@@ -46,10 +49,12 @@ func TestValueOfExpressionExecutor(t *testing.T) {
 			Typ: pick,
 			Expr: &plan.Expr_F{F: &plan.Function{
 				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STARLARK_UDF, 0), ObjName: "__mo_starlark_udf"},
-				Args: []*plan.Expr{
-					{Typ: plan.Type{Id: int32(types.T_varchar), Width: 65535}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: raw}}}},
-					{Typ: pick, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
-					{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
+				Args: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}},
+				RoutineCall: &plan.RoutineCall{
+					Language:       udf.LanguageStarlark,
+					ArgumentTypes:  []*plan.Type{{Id: int32(types.T_int64)}},
+					ReturnType:     pick,
+					Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{Body: raw}},
 				},
 				ReturnTypes: returnTypes,
 				ValueIndex:  k,

@@ -469,14 +469,14 @@ func (exec *txnExecutor) exec(
 		exec.ctx = parentCtx
 	}()
 
-	// A lock-free internal statement stays lock-free through the SQL it
-	// triggers on the same transaction: the nested service executors inherit
-	// the policy from the statement context instead of re-arming catalog
-	// locks for private-preparation catalog rows.
-	if statementOption.DisableLock() {
-		exec.ctx = context.WithValue(exec.ctx, lockFreeStatementTree{}, true)
-	} else if _, ok := exec.ctx.Value(lockFreeStatementTree{}).(bool); ok {
-		statementOption = statementOption.WithDisableLock()
+	// Only private writes on the same transaction inherit lock suppression.
+	// An autonomous sequence allocation inherits the context, not the txn.
+	if ownerTxn != nil {
+		if statementOption.DisableLock() {
+			exec.ctx = context.WithValue(exec.ctx, lockFreeStatementTree{}, string(ownerTxn.Txn().ID))
+		} else if id, _ := exec.ctx.Value(lockFreeStatementTree{}).(string); id != "" && id == string(ownerTxn.Txn().ID) {
+			statementOption = statementOption.WithDisableLock()
+		}
 	}
 
 	// NOTE: This code is to restore tenantID information in the Context when temporarily switching tenants
@@ -774,6 +774,11 @@ func (exec *txnExecutor) exec(
 	c.prePipelineLockTableID = statementOption.PrePipelineLockTable()
 
 	defer c.Release()
+	if sequenceState != nil && sequenceState.parentRetry != nil {
+		child := proc.GetSequenceRetryState()
+		child.InheritRetryEpisode(sequenceState.parentRetry)
+		defer func() { sequenceState.finishRetry(child, retErr) }()
+	}
 
 	if prepared {
 		c.SetBuildPlanFunc(func(ctx context.Context) (*plan.Plan, error) {
@@ -883,7 +888,7 @@ func (exec *txnExecutor) exec(
 		)
 	}
 
-	if sequenceState != nil {
+	if sequenceState != nil && sequenceState.input != nil {
 		state := captureSequenceStatementState(proc)
 		sequenceState.output = &state
 	}

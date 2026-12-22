@@ -288,6 +288,17 @@ const (
 	ErrWrongAutoKey    uint16 = 20486
 	// MySQL error 3104 for a foreign key action that writes a generated child key.
 	ErrWrongFkOptionForGeneratedColumn uint16 = 20487
+	// ErrCannotAddForeign reports MySQL error 1215 (ER_CANNOT_ADD_FOREIGN),
+	// including a mutating foreign key on a base column of a STORED generated
+	// column during CREATE TABLE or COPY ALTER.
+	ErrCannotAddForeign uint16 = 20488
+	// ErrCannotAddForeignBaseColStored reports MySQL error 3192
+	// (ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED) when an INPLACE ALTER adds a
+	// mutating foreign key on a base column of a STORED generated column.
+	ErrCannotAddForeignBaseColStored uint16 = 20489
+
+	// DROP COLUMN cannot remove a column referenced by a generated column.
+	ErrDependentByGeneratedColumn uint16 = 20490
 
 	// Group 5: rpc errors
 	//
@@ -686,6 +697,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrForeignKeyColumnCannotChange:             {ER_FK_COLUMN_CANNOT_CHANGE, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s'"},
 	ErrFkColumnNotNull:                          {ER_FK_COLUMN_NOT_NULL, []string{MySQLDefaultSqlState}, "Column '%-.192s' cannot be NOT NULL: needed in a foreign key constraint '%-.192s' SET NULL"},
 	ErrWrongFkOptionForGeneratedColumn:          {ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, MysqlErrorMsgRefer[ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN].ErrorMsgOrFormat},
+	ErrCannotAddForeign:                         {ER_CANNOT_ADD_FOREIGN, []string{MySQLDefaultSqlState}, "Cannot add foreign key constraint"},
+	ErrCannotAddForeignBaseColStored:            {ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED, []string{MySQLDefaultSqlState}, "Cannot add foreign key on the base column of stored column."},
 	ErrForeignKeyOnPartitioned:                  {ER_FOREIGN_KEY_ON_PARTITIONED, []string{MySQLDefaultSqlState}, "Foreign keys are not yet supported in conjunction with partitioning"},
 	ErrKeyColumnDoesNotExist:                    {ER_KEY_COLUMN_DOES_NOT_EXIST, []string{"42000"}, "Key column '%-.192s' doesn't exist in table"},
 	ErrKeyDoesNotExist:                          {ER_KEY_DOES_NOT_EXIST, []string{"42000"}, "Key '%-.192s' doesn't exist in table '%-.192s'"},
@@ -696,6 +709,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrFkColumnCannotDropChild:                  {ER_FK_COLUMN_CANNOT_DROP_CHILD, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrDependentByPartitionFunction:             {ER_DEPENDENT_BY_PARTITION_FUNC, []string{MySQLDefaultSqlState}, "Column '%s' has a partitioning function dependency and cannot be dropped or renamed"},
 	ErrDependentByCheckConstraint:               {ER_DEPENDENT_BY_CHECK_CONSTRAINT, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' uses column '%-.192s', hence column cannot be dropped or renamed."},
+	ErrDependentByGeneratedColumn:               {ER_DEPENDENT_BY_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, "invalid input: Cannot modify column '%s': generated column '%s' depends on it"},
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
@@ -807,7 +821,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUniqueKeyNeedAllFieldsInPf:          {ER_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF, []string{MySQLDefaultSqlState}, "A %-.192s must include all columns in the table's partitioning function"},
 	ErrPartitionMaxvalue:                   {ER_PARTITION_MAXVALUE_ERROR, []string{MySQLDefaultSqlState}, "MAXVALUE can only be used in last partition definition"},
 	ErrRangeNotIncreasing:                  {ER_RANGE_NOT_INCREASING_ERROR, []string{MySQLDefaultSqlState}, "VALUES LESS THAN value must be strictly increasing for each partition"},
-	ErrCheckRecursiveLevel:                 {ErrCheckRecursiveLevel, []string{MySQLDefaultSqlState}, "recursive level out of range"},
+	ErrCheckRecursiveLevel:                 {ER_CTE_MAX_RECURSION_DEPTH, []string{MySQLDefaultSqlState}, "recursive level out of range"},
 	ErrSameNamePartitionField:              {ER_SAME_NAME_PARTITION_FIELD, []string{MySQLDefaultSqlState}, "Duplicate partition field name '%-.192s'"},
 	ErrMaxvalueInValuesIn:                  {ER_MAXVALUE_IN_VALUES_IN, []string{MySQLDefaultSqlState}, "Cannot use MAXVALUE as value in VALUES IN"},
 	ErrRowSinglePartitionField:             {ER_ROW_SINGLE_PARTITION_FIELD_ERROR, []string{MySQLDefaultSqlState}, "Row expressions in VALUES IN only allowed for multi-field column partitioning"},
@@ -910,6 +924,7 @@ func newError(ctx context.Context, code uint16, args ...any) *Error {
 type Error struct {
 	code      uint16
 	mysqlCode uint16
+	txnFence  moerrpb.TxnFence
 	message   string
 	sqlState  string
 	detail    string
@@ -919,14 +934,19 @@ func (e *Error) Error() string {
 	return e.Display()
 }
 
-// Is lets errors.Is see through ConvertGoError: an error it converted from a
-// cancellation or deadline still matches context.Canceled or
-// context.DeadlineExceeded, also after crossing RPC, because the code is what
-// is serialized.  Only the two codes ConvertGoError mints match, so errors
-// that never were context errors (a killed query, a statement timeout) are
-// unaffected.
+// Is preserves cancellation and deadline identities across RPC. A fenced
+// transaction also matches the ordinary bind-change sentinel, never vice versa.
 func (e *Error) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	switch e.code {
+	case ErrLockTableBindChanged:
+		t, ok := target.(*Error)
+		if !ok || t == nil || t.code != e.code || e.txnFence == moerrpb.TxnFence_NONE {
+			return false
+		}
+		return t.txnFence == moerrpb.TxnFence_NONE || t.txnFence == moerrpb.TxnFence_FENCED || e.txnFence == t.txnFence
 	case ErrContextCanceled:
 		return target == context.Canceled //nolint:errorlint // matching the sentinel itself
 	case ErrDeadlineExceeded:
@@ -979,6 +999,7 @@ func (e *Error) MarshalBinary() ([]byte, error) {
 		MysqlCode: e.mysqlCode,
 		Message:   e.message,
 		SqlState:  e.sqlState,
+		TxnFence:  e.txnFence,
 	}
 	data := make([]byte, ee.ProtoSize())
 	if _, err := ee.MarshalToSizedBuffer(data); err != nil {
@@ -998,7 +1019,37 @@ func (e *Error) UnmarshalBinary(data []byte) error {
 	e.mysqlCode = ee.MysqlCode
 	e.message = ee.Message
 	e.sqlState = ee.SqlState
+	e.txnFence = ee.TxnFence
 	return nil
+}
+
+// NewLockTableBindChangedForFencedTxnNoCtx marks an irreversible transaction
+// fence while preserving the public lock-table-bind-changed error identity.
+func NewLockTableBindChangedForFencedTxnNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_FENCED
+	return err
+}
+
+var fencedTxn = &Error{code: ErrLockTableBindChanged, txnFence: moerrpb.TxnFence_FENCED}
+
+// IsLockTableBindChangedForFencedTxn distinguishes a fenced transaction from
+// a transient lock table binding change.
+func IsLockTableBindChangedForFencedTxn(err error) bool {
+	return errors.Is(err, fencedTxn)
+}
+
+// NewFencedTxnLockRejectedNoCtx marks a fence reply that proves this Lock
+// request did not reach acquisition.
+func NewFencedTxnLockRejectedNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_REJECTED_BEFORE_LOCK
+	return err
+}
+
+func IsFencedTxnLockRejected(err error) bool {
+	e, ok := err.(*Error)
+	return ok && e != nil && e.code == ErrLockTableBindChanged && e.txnFence == moerrpb.TxnFence_REJECTED_BEFORE_LOCK
 }
 
 func IsMoErrCode(e error, rc uint16) bool {
@@ -1075,14 +1126,9 @@ func ConvertPanic(ctx context.Context, v any) error {
 // ConvertPanicError converts a runtime panic to internal error.
 func ConvertPanicError(ctx context.Context, v interface{}) *Error {
 	if e, ok := v.(*Error); ok {
-		err := &Error{
-			code:      e.code,
-			mysqlCode: e.mysqlCode,
-			message:   e.message,
-			sqlState:  e.sqlState,
-			detail:    fmt.Sprintf("%s\n%+v", e.detail, stack.Callers(3)),
-		}
-		return err
+		err := *e
+		err.detail = fmt.Sprintf("%s\n%+v", e.detail, stack.Callers(3))
+		return &err
 	}
 	return newError(ctx, ErrInternal, fmt.Sprintf("panic %v: %+v", v, stack.Callers(3)))
 }
@@ -1156,13 +1202,13 @@ func (e *Error) IsRealError() bool {
 //
 // They are both fast, one with less typing and the other is consistent
 // with other error code checking.
-var errOkStopCurrRecur = Error{OkStopCurrRecur, 0, "StopCurrRecur", "00000", ""}
-var errOkExpectedEOF = Error{OkExpectedEOF, 0, "ExpectedEOF", "00000", ""}
-var errOkExpectedEOB = Error{OkExpectedEOB, 0, "ExpectedEOB", "00000", ""}
-var errOkExpectedDup = Error{OkExpectedDup, 0, "ExpectedDup", "00000", ""}
-var errOkExpectedPossibleDup = Error{OkExpectedPossibleDup, 0, "OkExpectedPossibleDup", "00000", ""}
-var errOkExpectedNotSafeToStartTransfer = Error{OkExpectedNotSafeToStartTransfer, 0, "OkExpectedNotSafeToStartTransfer", "00000", ""}
-var errMysqlClientQuit = Error{MysqlClientQuit, 0, "MysqlClientQuit", "00000", ""}
+var errOkStopCurrRecur = Error{code: OkStopCurrRecur, message: "StopCurrRecur", sqlState: "00000"}
+var errOkExpectedEOF = Error{code: OkExpectedEOF, message: "ExpectedEOF", sqlState: "00000"}
+var errOkExpectedEOB = Error{code: OkExpectedEOB, message: "ExpectedEOB", sqlState: "00000"}
+var errOkExpectedDup = Error{code: OkExpectedDup, message: "ExpectedDup", sqlState: "00000"}
+var errOkExpectedPossibleDup = Error{code: OkExpectedPossibleDup, message: "OkExpectedPossibleDup", sqlState: "00000"}
+var errOkExpectedNotSafeToStartTransfer = Error{code: OkExpectedNotSafeToStartTransfer, message: "OkExpectedNotSafeToStartTransfer", sqlState: "00000"}
+var errMysqlClientQuit = Error{code: MysqlClientQuit, message: "MysqlClientQuit", sqlState: "00000"}
 
 /*
 GetOk is useless in general, should just use nil.
@@ -1930,6 +1976,10 @@ func NewPartitionNoTemporary(ctx context.Context) *Error {
 	return newError(ctx, ErrPartitionNoTemporary)
 }
 
+func NewPartitionFunctionIsNotAllowed(ctx context.Context) *Error {
+	return newError(ctx, ErrPartitionFunctionIsNotAllowed)
+}
+
 func NewErrForeignKeyOnPartitioned(ctx context.Context) *Error {
 	return newError(ctx, ErrForeignKeyOnPartitioned)
 }
@@ -2029,6 +2079,14 @@ func NewErrWrongFkOptionForGeneratedColumn(ctx context.Context, action string) *
 	return newError(ctx, ErrWrongFkOptionForGeneratedColumn, action)
 }
 
+func NewErrCannotAddForeign(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeign)
+}
+
+func NewErrCannotAddForeignBaseColStored(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeignBaseColStored)
+}
+
 func NewErrTableMustHaveColumns(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveColumns)
 }
@@ -2047,6 +2105,10 @@ func NewErrFkColumnCannotDrop(ctx context.Context, colName any, fKName any) *Err
 
 func NewErrDependentByCheckConstraint(ctx context.Context, checkName any, colName any) *Error {
 	return newError(ctx, ErrDependentByCheckConstraint, checkName, colName)
+}
+
+func NewErrDependentByGeneratedColumn(ctx context.Context, colName, generatedColName string) *Error {
+	return newError(ctx, ErrDependentByGeneratedColumn, colName, generatedColName)
 }
 
 func NewErrAlterOperationNotSupportedReasonFkRename(ctx context.Context) *Error {

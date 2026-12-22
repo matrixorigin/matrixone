@@ -47,14 +47,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Runtime Filter Probe: t_ft_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_cagra.id)  𝄀
@@ -93,15 +89,11 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Filter Cond: t_ft_cagra.tag in ([1 2 3])  𝄀
-                          Runtime Filter Probe: t_ft_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (t_ft_cagra.v IS NOT NULL), t_ft_cagra.tag in ([1 2 3])  𝄀
+                    Block Filter Cond: t_ft_cagra.tag in ([1 2 3])  𝄀
+                    Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_cagra.id)  𝄀
@@ -117,6 +109,7 @@ Project  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
                                       Filter Cond: t_ft_cagra.tag in ([1 2 3])  𝄀
+                                      Block Filter Cond: t_ft_cagra.tag in ([1 2 3])  𝄀
                                       Runtime Filter Probe: t_ft_cagra.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f
@@ -141,14 +134,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Runtime Filter Probe: t_ft_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_cagra.id)  𝄀
@@ -193,6 +182,7 @@ Project  𝄀
                     Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
                     Runtime Filter Build: #[-1,0]  𝄀
                     ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                          Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
                           Runtime Filter Probe: t_ft_cagra.id  𝄀
                     ->  Fulltext Index Scan on f  𝄀
                           Fulltext Index: f  𝄀
@@ -234,14 +224,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Runtime Filter Probe: t_ft_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_cagra.id)  𝄀
@@ -277,16 +263,15 @@ Project  𝄀
   ->  Sort  𝄀
         Sort Key: l2_distance(t_ft_cagra.v, 0x000000000000000000000000) INTERNAL  𝄀
         Limit: 3  𝄀
-        ->  Sort  𝄀
-              Sort Key: mo_fulltext_alias_0.score DESC  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Runtime Filter Probe: t_ft_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_cagra.id  𝄀
+              ->  Fulltext Index Scan on f  𝄀
+                    Fulltext Index: f
 select id, match(body) against('needle') as s from t_ft_cagra order by l2_distance(v,'[0,0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  s[7,5,0]  𝄀
 3  ¦  0.21361119  𝄀
@@ -308,14 +293,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
-                          Runtime Filter Probe: t_ft2_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                    Filter Cond: (t_ft2_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_cagra.id)  𝄀
@@ -354,15 +335,11 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
-                          Filter Cond: t_ft2_cagra.tag in ([1 2 3])  𝄀
-                          Runtime Filter Probe: t_ft2_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                    Filter Cond: (t_ft2_cagra.v IS NOT NULL), t_ft2_cagra.tag in ([1 2 3])  𝄀
+                    Block Filter Cond: t_ft2_cagra.tag in ([1 2 3])  𝄀
+                    Runtime Filter Probe: t_ft2_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_cagra.id)  𝄀
@@ -378,6 +355,7 @@ Project  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
                                       Filter Cond: t_ft2_cagra.tag in ([1 2 3])  𝄀
+                                      Block Filter Cond: t_ft2_cagra.tag in ([1 2 3])  𝄀
                                       Runtime Filter Probe: t_ft2_cagra.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f
@@ -402,14 +380,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
-                          Runtime Filter Probe: t_ft2_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                    Filter Cond: (t_ft2_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_cagra.id)  𝄀
@@ -453,6 +427,7 @@ Project  𝄀
                     Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
                     Runtime Filter Build: #[-1,0]  𝄀
                     ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                          Filter Cond: (t_ft2_cagra.v IS NOT NULL)  𝄀
                           Runtime Filter Probe: t_ft2_cagra.id  𝄀
                     ->  Fulltext Index Scan on f  𝄀
                           Fulltext Index: f  𝄀
@@ -494,14 +469,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_cagra.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
-                          Runtime Filter Probe: t_ft2_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                    Filter Cond: (t_ft2_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_cagra.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_cagra.id)  𝄀
@@ -537,16 +508,15 @@ Project  𝄀
   ->  Sort  𝄀
         Sort Key: l2_distance(t_ft2_cagra.v, 0x000000000000000000000000) INTERNAL  𝄀
         Limit: 3  𝄀
-        ->  Sort  𝄀
-              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
-                          Runtime Filter Probe: t_ft2_cagra.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2_cagra.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_cagra  𝄀
+                    Filter Cond: (t_ft2_cagra.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_cagra.id  𝄀
+              ->  Fulltext Index Scan on f  𝄀
+                    Fulltext Index: f
 select id, match(body) against('needle') as s from t_ft2_cagra order by l2_distance(v,'[0,0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  s[7,5,0]  𝄀
 3  ¦  0.19058396  𝄀
@@ -569,14 +539,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_ivfpq.id)  𝄀
@@ -611,15 +577,11 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Filter Cond: t_ft_ivfpq.tag in ([1 2 3])  𝄀
-                          Runtime Filter Probe: t_ft_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (t_ft_ivfpq.v IS NOT NULL), t_ft_ivfpq.tag in ([1 2 3])  𝄀
+                    Block Filter Cond: t_ft_ivfpq.tag in ([1 2 3])  𝄀
+                    Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_ivfpq.id)  𝄀
@@ -635,6 +597,7 @@ Project  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
                                       Filter Cond: t_ft_ivfpq.tag in ([1 2 3])  𝄀
+                                      Block Filter Cond: t_ft_ivfpq.tag in ([1 2 3])  𝄀
                                       Runtime Filter Probe: t_ft_ivfpq.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f
@@ -655,14 +618,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_ivfpq.id)  𝄀
@@ -702,6 +661,7 @@ Project  𝄀
                     Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
                     Runtime Filter Build: #[-1,0]  𝄀
                     ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                          Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
                           Runtime Filter Probe: t_ft_ivfpq.id  𝄀
                     ->  Fulltext Index Scan on f  𝄀
                           Fulltext Index: f  𝄀
@@ -739,14 +699,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft_ivfpq.id)  𝄀
@@ -778,16 +734,15 @@ Project  𝄀
   ->  Sort  𝄀
         Sort Key: l2_distance(t_ft_ivfpq.v, 0x000000000000000000000000) INTERNAL  𝄀
         Limit: 3  𝄀
-        ->  Sort  𝄀
-              Sort Key: mo_fulltext_alias_0.score DESC  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft_ivfpq.id  𝄀
+              ->  Fulltext Index Scan on f  𝄀
+                    Fulltext Index: f
 select id, match(body) against('needle') as s from t_ft_ivfpq order by l2_distance(v,'[0,0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  s[7,5,0]  𝄀
 3  ¦  0.21361119  𝄀
@@ -809,14 +764,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                    Filter Cond: (t_ft2_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_ivfpq.id)  𝄀
@@ -851,15 +802,11 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
-                          Filter Cond: t_ft2_ivfpq.tag in ([1 2 3])  𝄀
-                          Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                    Filter Cond: (t_ft2_ivfpq.v IS NOT NULL), t_ft2_ivfpq.tag in ([1 2 3])  𝄀
+                    Block Filter Cond: t_ft2_ivfpq.tag in ([1 2 3])  𝄀
+                    Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_ivfpq.id)  𝄀
@@ -875,6 +822,7 @@ Project  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
                                       Filter Cond: t_ft2_ivfpq.tag in ([1 2 3])  𝄀
+                                      Block Filter Cond: t_ft2_ivfpq.tag in ([1 2 3])  𝄀
                                       Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f
@@ -895,14 +843,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                    Filter Cond: (t_ft2_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_ivfpq.id)  𝄀
@@ -942,6 +886,7 @@ Project  𝄀
                     Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
                     Runtime Filter Build: #[-1,0]  𝄀
                     ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                          Filter Cond: (t_ft2_ivfpq.v IS NOT NULL)  𝄀
                           Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
                     ->  Fulltext Index Scan on f  𝄀
                           Fulltext Index: f  𝄀
@@ -979,14 +924,10 @@ Project  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
               Join Cond: (t_ft2_ivfpq.id = #[1,0])  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                    Filter Cond: (t_ft2_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
                     Join Cond: (#[0,0] = t_ft2_ivfpq.id)  𝄀
@@ -1018,16 +959,15 @@ Project  𝄀
   ->  Sort  𝄀
         Sort Key: l2_distance(t_ft2_ivfpq.v, 0x000000000000000000000000) INTERNAL  𝄀
         Limit: 3  𝄀
-        ->  Sort  𝄀
-              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
-                          Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ft2_ivfpq.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft2_ivfpq  𝄀
+                    Filter Cond: (t_ft2_ivfpq.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_ft2_ivfpq.id  𝄀
+              ->  Fulltext Index Scan on f  𝄀
+                    Fulltext Index: f
 select id, match(body) against('needle') as s from t_ft2_ivfpq order by l2_distance(v,'[0,0,0]') limit 3;
 ➤ id[-5,64,0]  ¦  s[7,5,0]  𝄀
 3  ¦  0.19058396  𝄀
@@ -1063,6 +1003,7 @@ Project  𝄀
                           Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
                           Runtime Filter Build: #[-1,0]  𝄀
                           ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                                Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
                                 Runtime Filter Probe: t_ft_cagra.id  𝄀
                           ->  Join  𝄀
                                 Join Type: SEMI  𝄀
@@ -1111,6 +1052,7 @@ Project  𝄀
                                 Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                                      Filter Cond: (t_ft_cagra.v IS NOT NULL)  𝄀
                                       Runtime Filter Probe: t_ft_cagra.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f  𝄀
@@ -1146,18 +1088,26 @@ select d.id from t_ref_ft d join meta m on m.id = d.id where match(d.body) again
 6  𝄀
 9
 explain select d.id from t_ft_cagra d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(d.v, q.v) INTERNAL, d.id INTERNAL  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 3  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-              ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
-                    Filter Cond: (q.name = 'lo')  𝄀
-                    Block Filter Cond: (q.name = 'lo')
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
+                          Filter Cond: (q.name = 'lo')  𝄀
+                          Block Filter Cond: (q.name = 'lo')  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
 select d.id from t_ft_cagra d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 1  𝄀
@@ -1170,25 +1120,41 @@ select d.id from t_ref_ft d join query_vectors q on q.name = 'lo' order by l2_di
 3
 explain select d.id from t_ft_cagra d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(d.v, q.v) INTERNAL  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 3  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
               ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (d.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                          Runtime Filter Probe: d.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
-              ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
-                    Filter Cond: (q.name = 'hi')  𝄀
-                    Block Filter Cond: (q.name = 'hi')
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_ft_cagra.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
+                                Filter Cond: (q.name = 'hi')  𝄀
+                                Block Filter Cond: (q.name = 'hi')  𝄀
+                          ->  Vector Index Scan on vi [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: vi, Metric: l2_distance, Candidate Limit: 3  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft_cagra.id = mo_fulltext_alias_0.doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
+                                      Runtime Filter Probe: t_ft_cagra.id  𝄀
+                                ->  Fulltext Index Scan on f  𝄀
+                                      Fulltext Index: f
 select d.id from t_ft_cagra d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
@@ -1220,7 +1186,8 @@ Project  𝄀
               Join Cond: (t_ft_cagra.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hybrid_ft_vec_gpu.t_ft_cagra  𝄀
-                    Filter Cond: (t_ft_cagra.tag = 1)  𝄀
+                    Filter Cond: (t_ft_cagra.tag = 1), (t_ft_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ft_cagra.tag = 1)  𝄀
                     Runtime Filter Probe: t_ft_cagra.id  𝄀
               ->  Vector Index Scan on vi [l2_distance]  𝄀
                     Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
@@ -1248,6 +1215,7 @@ Project  𝄀
                           Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
                           Runtime Filter Build: #[-1,0]  𝄀
                           ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                                Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
                                 Runtime Filter Probe: t_ft_ivfpq.id  𝄀
                           ->  Join  𝄀
                                 Join Type: SEMI  𝄀
@@ -1292,6 +1260,7 @@ Project  𝄀
                                 Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
                                 Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                                      Filter Cond: (t_ft_ivfpq.v IS NOT NULL)  𝄀
                                       Runtime Filter Probe: t_ft_ivfpq.id  𝄀
                                 ->  Fulltext Index Scan on f  𝄀
                                       Fulltext Index: f  𝄀
@@ -1323,23 +1292,31 @@ select count(*) from (select d.id from t_ft_ivfpq d join meta m on m.id = d.id w
 ➤ count(*)[-5,64,0]  𝄀
 0
 explain select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(d.v, q.v) INTERNAL, d.id INTERNAL  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 3  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,1])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-              ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
-                    Filter Cond: (q.name = 'lo')  𝄀
-                    Block Filter Cond: (q.name = 'lo')
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
+              ->  CROSS APPLY  𝄀
+                    ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
+                          Filter Cond: (q.name = 'lo')  𝄀
+                          Block Filter Cond: (q.name = 'lo')  𝄀
+                    ->  Vector Index Scan on vi [l2_distance]  𝄀
+                          Vector Index: vi, Metric: l2_distance, Candidate Limit: 3
 select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
-1  𝄀
 2  𝄀
-3
+3  𝄀
+1
 select d.id from t_ref_ft d join query_vectors q on q.name = 'lo' order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 1  𝄀
@@ -1347,31 +1324,46 @@ select d.id from t_ref_ft d join query_vectors q on q.name = 'lo' order by l2_di
 3
 explain select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("CROSS APPLY", true)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(d.v, q.v) INTERNAL  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
         Limit: 3  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
+              Join Cond: (d.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                    Filter Cond: (d.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: d.id  𝄀
               ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (d.id = mo_fulltext_alias_0.doc_id)  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                          Runtime Filter Probe: d.id  𝄀
-                    ->  Fulltext Index Scan on f  𝄀
-                          Fulltext Index: f  𝄀
-              ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
-                    Filter Cond: (q.name = 'hi')  𝄀
-                    Block Filter Cond: (q.name = 'hi')
-select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3) x;
-➤ count(*)[-5,64,0]  𝄀
-3
-select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3) x where x.id not in (select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle'));
-➤ count(*)[-5,64,0]  𝄀
-0
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,1] = t_ft_ivfpq.id)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  CROSS APPLY  𝄀
+                          ->  Table Scan on hybrid_ft_vec_gpu.query_vectors  𝄀
+                                Filter Cond: (q.name = 'hi')  𝄀
+                                Block Filter Cond: (q.name = 'hi')  𝄀
+                          ->  Vector Index Scan on vi [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: vi, Metric: l2_distance, Candidate Limit: 3  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: mo_fulltext_alias_0.score DESC  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (t_ft_ivfpq.id = mo_fulltext_alias_0.doc_id)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
+                                ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
+                                      Runtime Filter Probe: t_ft_ivfpq.id  𝄀
+                                ->  Fulltext Index Scan on f  𝄀
+                                      Fulltext Index: f
+select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
+➤ id[-5,64,0]  𝄀
+102  𝄀
+105  𝄀
+99
 select count(*), sum(tag = 1) from (select id, tag from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=pre') x;
 ➤ count(*)[-5,64,0]  ¦  sum(tag = 1)[-5,64,0]  𝄀
 3  ¦  3
@@ -1393,7 +1385,8 @@ Project  𝄀
               Join Cond: (t_ft_ivfpq.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hybrid_ft_vec_gpu.t_ft_ivfpq  𝄀
-                    Filter Cond: (t_ft_ivfpq.tag = 1)  𝄀
+                    Filter Cond: (t_ft_ivfpq.tag = 1), (t_ft_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ft_ivfpq.tag = 1)  𝄀
                     Runtime Filter Probe: t_ft_ivfpq.id  𝄀
               ->  Vector Index Scan on vi [l2_distance]  𝄀
                     Vector Index: vi, Metric: l2_distance, Candidate Limit: 3

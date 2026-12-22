@@ -74,7 +74,7 @@ func TestPrivilegeCacheTracksRemoteCatalogChanges(t *testing.T) {
 			for _, stmt := range stmts {
 				mustExec(t, opCtx, actor, stmt)
 			}
-			mustExec(t, opCtx, admin, "select mo_ctl('cn','synccommit','')")
+			waitForAuthCatalogReplay(t, opCtx, c)
 		}
 		catalogChange(t, ctx, owner,
 			"create database app", "create table app.t(id int primary key)", "insert into app.t values (1)",

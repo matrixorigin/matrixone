@@ -24,6 +24,9 @@ func (item *TableItem) BuildEngineDefs() ([]engine.TableDef, error) {
 	if item == nil {
 		return nil, nil
 	}
+	if item.ref != nil {
+		return nil, errUnresolvedSchema
+	}
 	s := item.schema
 	if s == nil {
 		s = newCandidateSchema(item)
@@ -36,6 +39,9 @@ func (item *TableItem) BuildEngineDefs() ([]engine.TableDef, error) {
 
 // ConstraintBytes returns a private copy of the original constraint stream.
 func (item *TableItem) ConstraintBytes() []byte {
+	if item.ref != nil {
+		return append([]byte(nil), item.ref.constraint.raw...)
+	}
 	if item.schema != nil {
 		return append([]byte(nil), item.schema.constraint.raw...)
 	}

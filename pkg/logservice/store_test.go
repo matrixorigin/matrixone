@@ -741,8 +741,10 @@ func TestAddScheduleCommands(t *testing.T) {
 			},
 		}
 		sc2 := pb.ScheduleCommand{
-			UUID: "uuid2",
+			UUID:        "uuid2",
+			ServiceType: pb.TNService,
 			ConfigChange: &pb.ConfigChange{
+				ChangeType: pb.StartReplica,
 				Replica: pb.Replica{
 					ShardID: 2,
 				},
@@ -756,8 +758,15 @@ func TestAddScheduleCommands(t *testing.T) {
 				},
 			},
 		}
-		require.NoError(t,
-			store.addScheduleCommands(ctx, term, []pb.ScheduleCommand{sc1, sc2, sc3}))
+		wakeup := make(chan struct{}, 1)
+		store.tnWakeup = wakeup
+		cmds := []pb.ScheduleCommand{sc1, sc2, sc3}
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		require.Error(t, store.addScheduleCommands(canceled, term, cmds))
+		require.Empty(t, wakeup)
+		require.NoError(t, store.addScheduleCommands(ctx, term, cmds))
+		require.Len(t, wakeup, 1)
 		cb, err := store.getCommandBatch(ctx, "uuid1")
 		require.NoError(t, err)
 		assert.Equal(t, []pb.ScheduleCommand{sc1, sc3}, cb.Commands)

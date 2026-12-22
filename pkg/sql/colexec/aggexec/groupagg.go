@@ -359,6 +359,23 @@ func (exec *groupAggExec) BulkFill(groupIndex int, vectors []*vector.Vector) err
 	return exec.grown()
 }
 
+// BulkFillRange is BulkFill for rows offset to offset+n-1. An aggregate without
+// a kernel for one group needs scratch for n rows, which the next call reuses.
+func BulkFillRange(exec AggFuncExec, groupIndex, offset, n int, vectors []*vector.Vector) error {
+	if agg, ok := exec.(*groupAggExec); ok && !agg.IsDistinct() && !agg.preflightsOwnFill() {
+		if err := agg.stepGroup(uint64(groupIndex), offset, n, vectors); err != nil {
+			return err
+		}
+		return agg.grown()
+	}
+	for row := offset; row < offset+n; row++ {
+		if err := exec.Fill(groupIndex, row, vectors); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // stepGroup folds rows offset to offset+n-1 into the zero-based group.
 func (exec *groupAggExec) stepGroup(group uint64, offset, n int, vectors []*vector.Vector) error {
 	if exec.def.Kernels.StepGroup != nil {

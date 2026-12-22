@@ -48,8 +48,7 @@ type cuvsSearchScan struct {
 // resolveCuvsAutoMode resolves mode=auto, and a query without a mode while
 // enable_vector_auto_mode_by_default is on, for a cagra or ivfpq search: iterative, with or
 // without a filter. A filter the PRE scans cannot both evaluate runs one search instead, and
-// autoPost is set. (A query vector from a provider row never reaches a cagra or ivfpq search:
-// both need a literal query vector.)
+// autoPost is set.
 // auto never runs force: the index is maintained asynchronously, and only mode=force reads
 // the table (#29889).
 func (builder *QueryBuilder) resolveCuvsAutoMode(vecCtx *vectorSortContext) (autoPost bool) {
@@ -102,11 +101,10 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	// membership producer.
 	usePreFilter := builder.cuvsUsesPreFilter(vecCtx,
 		hasNonDistFnFilter(residualFilters, scanNode.BindingTags[0], s.partPos, s.origFuncName, s.vecLitArg))
-	if usePreFilter && (vecCtx.providerNodeID >= 0 || vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
+	if usePreFilter && (vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
 		!builder.vectorPreFilterReplaySafe(vecCtx)) {
-		// A per-row query vector receives no membership runtime filter, a membership
-		// join of another shape cannot be copied, and a sequence or volatile filter
-		// cannot run in both PRE scans: leave the query to the exact sort.
+		// A membership join of another shape cannot be copied, and a sequence or volatile
+		// filter cannot run in both PRE scans: leave the query to the exact sort.
 		return nodeID, nil
 	}
 	if predsJSON != "" {
@@ -136,6 +134,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			Cols:      DeepCopyColDefList(s.cols),
 		},
 		BindingTags: []int32{searchTag},
+		Children:    vectorSearchProviderChildren(vecCtx),
 		// Named-snapshot read TS; DeepCopySnapshot(nil) is nil (#27927).
 		ScanSnapshot: DeepCopySnapshot(scanNode.ScanSnapshot),
 		IndexSearchScan: &plan.IndexSearchScan{
@@ -160,6 +159,18 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	err = builder.addBinding(searchNodeID, tree.AliasClause{Alias: tree.Identifier(indexSearchAlias(ctx, s.alias))}, ctx, "")
 	if err != nil {
 		return 0, err
+	}
+	// A provider row supplies the query vector: run the search per row.
+	candidateNodeID := searchNodeID
+	if len(searchNode.Children) == 1 {
+		providerNodeID := searchNode.Children[0]
+		searchNode.Children = nil
+		candidateNodeID = builder.appendNode(&plan.Node{
+			NodeType:  plan.Node_APPLY,
+			Children:  []int32{providerNodeID, searchNodeID},
+			ApplyType: plan.Node_CROSSAPPLY,
+			Stats:     DeepCopyStats(searchNode.Stats),
+		}, ctx)
 	}
 
 	// `distfn(col, vec) <op> K` predicates move from the scan to the search
@@ -217,7 +228,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			producerFilters: peeled,
 			tableFuncTag:    searchTag,
 			tableFuncNodeID: searchNodeID,
-			candidateNodeID: searchNodeID,
+			candidateNodeID: candidateNodeID,
 		})
 		if err != nil {
 			return nodeID, err
@@ -246,7 +257,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 		builder.markVectorRowFetchScan(scanNode.NodeId)
 		joinNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
-			Children: []int32{scanNode.NodeId, searchNodeID},
+			Children: []int32{scanNode.NodeId, candidateNodeID},
 			JoinType: plan.Node_INNER,
 			OnList:   []*Expr{wherePkEqPk},
 		}, ctx)

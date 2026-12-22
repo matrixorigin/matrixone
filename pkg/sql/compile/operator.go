@@ -136,14 +136,18 @@ func mergeReceiverChannelBufferSize(s *Scope) int {
 type operatorDupContext struct {
 	shufflePools       map[*shuffle.Shuffle]*shuffle.ShufflePool
 	hashJoinMailboxes  map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox
+	loopJoinMailboxes  map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox
 	dedupJoinMailboxes map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox
+	windowTotals       map[*window.Window]*window.TotalExchange
 }
 
 func newOperatorDupContext() *operatorDupContext {
 	return &operatorDupContext{
 		shufflePools:       make(map[*shuffle.Shuffle]*shuffle.ShufflePool),
 		hashJoinMailboxes:  make(map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox),
+		loopJoinMailboxes:  make(map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox),
 		dedupJoinMailboxes: make(map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox),
+		windowTotals:       make(map[*window.Window]*window.TotalExchange),
 	}
 }
 
@@ -198,6 +202,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillThreshold = t.SpillThreshold
 		op.IsDedup = t.IsDedup
 		op.LocalDedupSpill = t.LocalDedupSpill
+		op.LocalSpillKeyFilter = t.LocalSpillKeyFilter
 		op.DedupBuildKeepLast = t.DedupBuildKeepLast
 		op.OnDuplicateAction = t.OnDuplicateAction
 		op.DedupColTypes = t.DedupColTypes
@@ -280,6 +285,16 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
+			mailbox := dupCtx.loopJoinMailboxes[t]
+			if mailbox == nil {
+				mailbox = hashjoin.NewBitmapMailbox(maxParallel)
+				dupCtx.loopJoinMailboxes[t] = mailbox
+			}
+			op.Mailbox = mailbox
+			op.NumCPU = uint64(maxParallel)
+			op.IsMerger = (index == 0)
+		}
 		op.MarkPos = t.MarkPos
 		op.SetInfo(&info)
 		return op
@@ -385,6 +400,13 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Aggs = t.Aggs
 		op.PartitionTopN = t.PartitionTopN
 		op.SpillThreshold = t.SpillThreshold
+		if t.SharedTotal {
+			op.SharedTotal = true
+			if dupCtx.windowTotals[t] == nil {
+				dupCtx.windowTotals[t] = window.NewTotalExchange(maxParallel)
+			}
+			op.Total = dupCtx.windowTotals[t]
+		}
 		op.SetInfo(&info)
 		return op
 	case vm.MergeTop:
@@ -405,6 +427,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 	case vm.Intersect:
 		t := sourceOp.(*intersect.Intersect)
 		op := intersect.NewArgument()
+		op.SharedProbe = t.SharedProbe
 		op.KeyExprs = t.KeyExprs
 		op.SetInfo(&info)
 		return op
@@ -442,7 +465,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SetInfo(&info)
 		return op
 	case vm.MergeCTE:
-		op := mergecte.NewArgument()
+		t := sourceOp.(*mergecte.MergeCTE)
+		op := mergecte.NewArgument().WithNodeCnt(t.NodeCnt).WithDistinct(t.Distinct).WithDedupKeys(t.DedupKeys).
+			WithWorkers(t.Workers)
 		op.SetInfo(&info)
 		return op
 	case vm.TableFunction:
@@ -496,6 +521,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 				},
 			},
 		)
+		op.HiveRuntimeProbe, op.HiveRuntimeEnabled = t.HiveRuntimeProbe, t.HiveRuntimeEnabled
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
 		return op
@@ -663,6 +689,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
 		op.PreferSmallExtentReads = t.PreferSmallExtentReads
+		op.DictOutput = t.DictOutput
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -695,6 +722,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
 		op.VectorAttrs = slices.Clone(t.VectorAttrs)
+		op.MembershipSpec = t.MembershipSpec
 		op.TxnOffset = t.TxnOffset
 		if t.TableFunction != nil {
 			op.TableFunction = table_function.NewArgument()
@@ -1511,6 +1539,9 @@ func constructExternal(node *plan.Node, param *tree.ExternParam, ctx context.Con
 			},
 		},
 	)
+	if param.HivePartitioning && len(node.RuntimeFilterProbeList) == 1 {
+		op.HiveRuntimeProbe = node.RuntimeFilterProbeList[0]
+	}
 	if len(arrowRuntime) > 0 && arrowRuntime[0] != nil {
 		op.Es.ArrowObjectIdentities = arrowRuntime[0].identitiesFor(fileList)
 		op.Es.ArrowRecordBatchShards = arrowRuntime[0].shardsFor(fileList)
@@ -1632,7 +1663,8 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	if node.JoinType == plan.Node_ASOF || node.JoinType == plan.Node_ASOF_LEFT {
 		arg.HashOnPK = false
 	}
-	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
+	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN &&
+		runtimeFiltersCoverJoinKeys(node.RuntimeFilterBuildList, len(eqConds))
 	arg.EmitCompressedRowCount = node.EmitCompressedRowCount
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
 	arg.SpillThreshold = node.SpillMem
@@ -3487,6 +3519,12 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 		for i, col := range right.TableDef.Cols {
 			arg.VectorAttrs[i] = col.GetOriginCaseName()
 		}
+		for _, spec := range right.RuntimeFilterProbeList {
+			if spec != nil && spec.UseMembershipFilter {
+				arg.MembershipSpec = spec
+				break
+			}
+		}
 	} else {
 		arg.TableFunction = constructTableFunction(right, nil)
 	}
@@ -3588,6 +3626,27 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 	op.RowsetData = rowsetData
 
 	return op, nil
+}
+
+// runtimeFiltersCoverJoinKeys reports whether a join's runtime filters test
+// all of its keyCount equality keys, so that a probe row an exact filter keeps
+// has a match on the build side. A SEMI join skips its probe only then: a
+// filter on one key of several keeps rows that match that key alone. A filter
+// on a serialized multi-column key is built only over every key of the join.
+func runtimeFiltersCoverJoinKeys(specs []*plan.RuntimeFilterSpec, keyCount int) bool {
+	if keyCount <= 1 {
+		return true
+	}
+	for _, spec := range specs {
+		key := spec.GetBuildExpr()
+		if key == nil {
+			key = spec.GetExpr()
+		}
+		if key == nil || key.GetF() == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func extraJoinConditions(exprs []*plan.Expr) (*plan.Expr, []*plan.Expr) {

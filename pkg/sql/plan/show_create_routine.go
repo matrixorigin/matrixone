@@ -26,6 +26,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
@@ -132,18 +135,29 @@ func ShowCreateFunctionSQL(ctx context.Context, row FunctionCatalogRow) (string,
 			" MODE " + body.Mode +
 			" " + strings.ReplaceAll(body.NullPolicy, "_", " ")
 	case udf.LanguageStarlark:
-		body, err := function.DecodeStarlarkRoutineBody(row.Body)
+		body, err := starlarkudf.DecodeBody(row.Body)
 		if err != nil {
 			return "", err
 		}
 		values, source = body.Returns, body.Source
-		options = " HANDLER " + quote(body.Handler)
+		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
 	case udf.LanguageJq:
-		body, err := function.DecodeJqRoutineBody(row.Body)
+		body, err := jqudf.DecodeBody(row.Body)
 		if err != nil {
 			return "", err
 		}
 		values, source = body.Returns, body.Source
+		options = scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
+	case udf.LanguageC, udf.LanguageLib:
+		body, err := nativeudf.DecodeBody(language, row.Body)
+		if err != nil {
+			return "", err
+		}
+		values, source = body.Returns, body.Source
+		if typ, ok := body.ReturnType(); ok {
+			returns = routineTypeText(typ)
+		}
+		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
 	default:
 		return "", moerr.NewNotSupportedf(ctx, "SHOW CREATE FUNCTION of a %s function", row.Language)
 	}
@@ -163,6 +177,24 @@ func ShowCreateFunctionSQL(ctx context.Context, row FunctionCatalogRow) (string,
 	b.WriteString(quote(source))
 	b.WriteString(options)
 	return b.String(), nil
+}
+
+// scriptModeOption is the MODE option of a script function: none for
+// SCALAR, the default.
+func scriptModeOption(mode string) string {
+	if mode == "" {
+		return ""
+	}
+	return " MODE " + mode
+}
+
+// scriptNullOption is the NULL policy option of a script function: none for
+// CALLED ON NULL INPUT, the default.
+func scriptNullOption(policy string) string {
+	if policy == "" {
+		return ""
+	}
+	return " " + strings.ReplaceAll(policy, "_", " ")
 }
 
 // ShowCreateProcedureSQL rebuilds the CREATE PROCEDURE statement of a catalog

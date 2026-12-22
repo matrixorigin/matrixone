@@ -1,0 +1,190 @@
+drop database if exists runtime_filter_through_aggregate;
+create database runtime_filter_through_aggregate;
+use runtime_filter_through_aggregate;
+create table person(id bigint not null primary key, name varchar(20), code char(6));
+create table mail(pid bigint not null, addr varchar(60) not null, primary key(pid, addr));
+create table work(pid bigint not null, org int not null, year int, primary key(pid, org));
+create table org(oid int not null primary key, oname varchar(20));
+create table tag(code char(6), v int);
+insert into person select result, concat('n', result % 97), concat('c', result % 50) from generate_series(1, 5000) g;
+insert into mail select p.id, concat('m', g.result, '@', p.id) from person p, generate_series(1, 8) g where p.id % 5 <> 0;
+insert into work select p.id, g.result, 2000 + (p.id + g.result) % 20 from person p, generate_series(1, 4) g where p.id % 3 = 0;
+insert into org select result, concat('o', result) from generate_series(1, 4) g;
+insert into tag select concat('c', result % 50), result from generate_series(1, 500) g;
+select mo_ctl('dn', 'flush', 'runtime_filter_through_aggregate.person');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, runtime_filter_through_aggregate.person)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'runtime_filter_through_aggregate.mail');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, runtime_filter_through_aggregate.mail)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'runtime_filter_through_aggregate.work');
+-- @regex("returnStr.*OK", true)
+➤ mo_ctl(dn, flush, runtime_filter_through_aggregate.work)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table person(id, name);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+runtime_filter_through_aggregate.person  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  5000  ¦  1  ¦  5000  ¦  2  ¦  400000  ¦  OK  ¦  q=1/1
+analyze table mail(pid, addr);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+runtime_filter_through_aggregate.mail  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  32000  ¦  1  ¦  32000  ¦  5  ¦  2560000  ¦  OK  ¦  q=1/1
+analyze table work(pid, org);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+runtime_filter_through_aggregate.work  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  6664  ¦  1  ¦  6664  ¦  2  ¦  399840  ¦  OK  ¦  q=1/1
+explain select id, (select group_concat(addr order by addr) from mail where pid = person.id) as mails from person order by name, id limit 4;
+-- @regex("Runtime Filter Probe: mail.pid", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+        Limit: 4  𝄀
+        ->  Join  𝄀
+              Join Type: RIGHT  𝄀
+              Join Cond: (person.id = mail.pid)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: mail.pid  𝄀
+                    Aggregate Functions: group_concat(mail.addr ORDER BY mail.addr ASC SEPARATOR ',')  𝄀
+                    ->  Table Scan on runtime_filter_through_aggregate.mail  𝄀
+                          Runtime Filter Probe: mail.pid  𝄀
+              ->  Sort  𝄀
+                    Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+                    Limit: 4  𝄀
+                    ->  Table Scan on runtime_filter_through_aggregate.person
+select id, (select group_concat(addr order by addr) from mail where pid = person.id) as mails from person order by name, id limit 4;
+➤ id[-5,64,0]  ¦  mails[-1,16383,0]  𝄀
+97  ¦  m1@97,m2@97,m3@97,m4@97,m5@97,m6@97,m7@97,m8@97  𝄀
+194  ¦  m1@194,m2@194,m3@194,m4@194,m5@194,m6@194,m7@194,m8@194  𝄀
+291  ¦  m1@291,m2@291,m3@291,m4@291,m5@291,m6@291,m7@291,m8@291  𝄀
+388  ¦  m1@388,m2@388,m3@388,m4@388,m5@388,m6@388,m7@388,m8@388
+select id, (select count(*) from mail where pid = person.id) as n, (select max(addr) from mail where pid = person.id) as m from person order by id limit 6;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  ¦  m[12,60,0]  𝄀
+1  ¦  8  ¦  m8@1  𝄀
+2  ¦  8  ¦  m8@2  𝄀
+3  ¦  8  ¦  m8@3  𝄀
+4  ¦  8  ¦  m8@4  𝄀
+5  ¦  0  ¦  null  𝄀
+6  ¦  8  ¦  m8@6
+select id, (select group_concat(addr order by addr) from mail where pid = person.id) as mails,
+(select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs
+from person order by id limit 5;
+➤ id[-5,64,0]  ¦  mails[-1,16383,0]  ¦  jobs[-1,16383,0]  𝄀
+1  ¦  m1@1,m2@1,m3@1,m4@1,m5@1,m6@1,m7@1,m8@1  ¦  null  𝄀
+2  ¦  m1@2,m2@2,m3@2,m4@2,m5@2,m6@2,m7@2,m8@2  ¦  null  𝄀
+3  ¦  m1@3,m2@3,m3@3,m4@3,m5@3,m6@3,m7@3,m8@3  ¦  o1 2004,o2 2005,o3 2006,o4 2007  𝄀
+4  ¦  m1@4,m2@4,m3@4,m4@4,m5@4,m6@4,m7@4,m8@4  ¦  null  𝄀
+5  ¦  null  ¦  null
+explain select id, (select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs from person order by name, id limit 4;
+-- @regex("Runtime Filter Probe: work.pid", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+        Limit: 4  𝄀
+        ->  Join  𝄀
+              Join Type: RIGHT  𝄀
+              Join Cond: (person.id = work.pid)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: work.pid  𝄀
+                    Aggregate Functions: group_concat(concat(org.oname, ' ', cast(work.year AS VARCHAR)) ORDER BY org.oname ASC SEPARATOR ',')  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (work.org = org.oid)  𝄀
+                          ->  Table Scan on runtime_filter_through_aggregate.work  𝄀
+                                Runtime Filter Probe: work.pid  𝄀
+                          ->  Table Scan on runtime_filter_through_aggregate.org  𝄀
+              ->  Sort  𝄀
+                    Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+                    Limit: 4  𝄀
+                    ->  Table Scan on runtime_filter_through_aggregate.person
+select id, (select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs from person order by name, id limit 6;
+➤ id[-5,64,0]  ¦  jobs[-1,16383,0]  𝄀
+97  ¦  null  𝄀
+194  ¦  null  𝄀
+291  ¦  o1 2012,o2 2013,o3 2014,o4 2015  𝄀
+388  ¦  null  𝄀
+485  ¦  null  𝄀
+582  ¦  o1 2003,o2 2004,o3 2005,o4 2006
+explain select id, (select group_concat(concat(org, 10 / (year - 1990)) order by org) from work where pid = person.id) as q from person order by name, id limit 4;
+-- @regex("Runtime Filter Probe: work.pid", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+        Limit: 4  𝄀
+        ->  Join  𝄀
+              Join Type: RIGHT  𝄀
+              Join Cond: (person.id = work.pid)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: work.pid  𝄀
+                    Aggregate Functions: group_concat(concat(cast(work.org AS VARCHAR), cast((10 / cast((cast(work.year AS BIGINT) - 1990) AS DOUBLE)) AS VARCHAR)) ORDER BY work.org ASC SEPARATOR ',')  𝄀
+                    ->  Table Scan on runtime_filter_through_aggregate.work  𝄀
+              ->  Sort  𝄀
+                    Sort Key: person.name INTERNAL, person.id INTERNAL  𝄀
+                    Limit: 4  𝄀
+                    ->  Table Scan on runtime_filter_through_aggregate.person
+select p.id, t.n from (select id from person where id in (1, 2, 5, 9) ) p join (select pid, count(*) as n from mail group by pid) t on t.pid = p.id order by p.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  8  𝄀
+2  ¦  8  𝄀
+9  ¦  8
+select p.id, t.n from (select id from person where id < 12) p left join (select pid, count(*) as n from work group by pid having count(*) > 3) t on t.pid = p.id order by p.id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  4  𝄀
+4  ¦  null  𝄀
+5  ¦  null  𝄀
+6  ¦  4  𝄀
+7  ¦  null  𝄀
+8  ¦  null  𝄀
+9  ¦  4  𝄀
+10  ¦  null  𝄀
+11  ¦  null
+select id, (select sum(v) from tag where code = person.code) as s from person order by id limit 3;
+➤ id[-5,64,0]  ¦  s[3,32,0]  𝄀
+1  ¦  2260  𝄀
+2  ¦  2270  𝄀
+3  ¦  2280
+select q.id, (select group_concat(addr order by addr) from mail where pid = q.id) as mails
+from (select id from person where id = 3 union all select id from person where id between 4 and 6) q order by q.id limit 3;
+➤ id[-5,64,0]  ¦  mails[-1,16383,0]  𝄀
+3  ¦  m1@3,m2@3,m3@3,m4@3,m5@3,m6@3,m7@3,m8@3  𝄀
+4  ¦  m1@4,m2@4,m3@4,m4@4,m5@4,m6@4,m7@4,m8@4  𝄀
+5  ¦  null
+select t.k, t.c, (select count(*) from mail where pid = t.k) as n from (select id % 7 as k, count(*) as c from person group by id % 7) t order by t.k limit 7;
+➤ k[-5,64,0]  ¦  c[-5,64,0]  ¦  n[-5,64,0]  𝄀
+0  ¦  714  ¦  0  𝄀
+1  ¦  715  ¦  8  𝄀
+2  ¦  715  ¦  8  𝄀
+3  ¦  714  ¦  8  𝄀
+4  ¦  714  ¦  8  𝄀
+5  ¦  714  ¦  0  𝄀
+6  ¦  714  ¦  8
+drop database runtime_filter_through_aggregate;

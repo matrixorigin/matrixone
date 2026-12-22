@@ -1390,6 +1390,11 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 		require.Equal(t, "idx", restoredOp.IndexSearchScan.GetIndex().GetIndexName())
 		require.Equal(t, uint64(8), restoredOp.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 		require.Equal(t, 19, restoredOp.TxnOffset)
+
+		// A membership is built and delivered on the CN that builds it only.
+		op.MembershipSpec = &planpb.RuntimeFilterSpec{Tag: 3, UseMembershipFilter: true, MustApply: true}
+		_, _, err = convertToPipelineInstruction(op, proc, ctx, 1)
+		require.ErrorContains(t, err, "must execute on the CN that builds it")
 	})
 
 	t.Run("TableFunction_Limit", func(t *testing.T) {
@@ -3842,34 +3847,61 @@ func TestReceiveMessageFromCnServerIfConnector_AcknowledgesBatchOnReceiverTermin
 }
 
 func TestReceiveMessageFromCnServerIfDispatch_AcknowledgesBatchOnReceiverTerminal(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	reg := process.NewPipelineEdge(1, 0)
-	require.True(t, reg.Abort(moerr.NewInternalErrorNoCtx("receiver terminal")))
+	for _, tc := range []struct {
+		name        string
+		receiverErr error
+	}{
+		{name: "normal end"},
+		{name: "execution failure", receiverErr: moerr.NewInternalErrorNoCtx("receiver terminal")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			reg := process.NewPipelineEdge(1, 0)
+			if tc.receiverErr == nil {
+				require.True(t, reg.SendEnd())
+			} else {
+				require.True(t, reg.Abort(tc.receiverErr))
+			}
 
-	d := dispatch.NewArgument()
-	d.LocalRegs = []*process.WaitRegister{reg}
-	d.FuncId = dispatch.SendToAllLocalFunc
-	s := &Scope{Proc: proc, RootOp: d}
+			d := dispatch.NewArgument()
+			defer d.Release()
+			d.LocalRegs = []*process.WaitRegister{reg}
+			d.FuncId = dispatch.SendToAllLocalFunc
+			s := &Scope{Proc: proc, RootOp: d}
 
-	stream := &fakeStreamSender{}
-	sender := &messageSenderOnClient{
-		ctx:          context.Background(),
-		mp:           proc.Mp(),
-		streamSender: stream,
-		receiveCh:    make(chan morpc.Message, 1),
+			stream := &fakeStreamSender{}
+			sender := &messageSenderOnClient{
+				ctx:          context.Background(),
+				mp:           proc.Mp(),
+				streamSender: stream,
+				receiveCh:    make(chan morpc.Message, 2),
+			}
+			dataBat := batch.NewWithSize(0)
+			dataBat.SetRowCount(1)
+			message := makeRemoteBatchMessage(t, dataBat).(*pipeline.Message)
+			message.BatchSequence = 11
+			sender.receiveCh <- message
+			sender.receiveCh <- &pipeline.Message{Sid: pipeline.Status_MessageEnd}
+
+			err := receiveMessageFromCnServerIfDispatch(s, sender)
+			defer func() {
+				d.Reset(proc, err != nil, err)
+				d.CleanupDeferredSpool()
+			}()
+			require.Len(t, sender.receiveCh, 1, "receiver termination ends the loop before the next message")
+			if tc.receiverErr != nil {
+				require.ErrorIs(t, err, tc.receiverErr)
+				require.Empty(t, stream.sent, "a failed handoff does not acknowledge the batch")
+				return
+			}
+			require.NoError(t, err)
+			require.Zero(t, sender.pendingBatchAck)
+			require.Len(t, stream.sent, 1)
+			ack := stream.sent[0].(*pipeline.Message)
+			require.Equal(t, pipeline.Method_PipelineBatchAck, ack.GetCmd())
+			require.Equal(t, uint64(11), ack.GetBatchAckSequence())
+		})
 	}
-	dataBat := batch.NewWithSize(0)
-	dataBat.SetRowCount(1)
-	message := makeRemoteBatchMessage(t, dataBat).(*pipeline.Message)
-	message.BatchSequence = 11
-	sender.receiveCh <- message
-
-	require.NoError(t, receiveMessageFromCnServerIfDispatch(s, sender))
-	require.Zero(t, sender.pendingBatchAck)
-	require.Len(t, stream.sent, 1)
-	ack := stream.sent[0].(*pipeline.Message)
-	require.Equal(t, pipeline.Method_PipelineBatchAck, ack.GetCmd())
-	require.Equal(t, uint64(11), ack.GetBatchAckSequence())
 }
 
 func TestReceiveMsgAndForward_NilReceiverReturnsError(t *testing.T) {

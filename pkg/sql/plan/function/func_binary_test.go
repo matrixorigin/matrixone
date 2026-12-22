@@ -622,6 +622,182 @@ func TestCeil(t *testing.T) {
 	}
 }
 
+func TestCeilDecimal128RequestedScale(t *testing.T) {
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	for _, tc := range []struct {
+		name   string
+		input  string
+		digits int64
+		floor  bool
+		want   string
+	}{
+		{name: "ceil positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, want: "1.00000000000000000001"},
+		{name: "ceil negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, want: "-1.00000000000000000001"},
+		{name: "ceil positive at decimal128 digits", input: "1.00000000000000000001", digits: 39, want: "1.00000000000000000001"},
+		{name: "ceil negative at decimal128 digits", input: "-1.00000000000000000001", digits: 39, want: "-1.00000000000000000001"},
+		{name: "floor positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, floor: true, want: "1.00000000000000000001"},
+		{name: "floor negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, floor: true, want: "-1.00000000000000000001"},
+		{name: "ceil positive lower scale", input: "1.00000000000000000001", digits: 19, want: "1.00000000000000000010"},
+		{name: "ceil negative lower scale", input: "-1.00000000000000000001", digits: 19, want: "-1.00000000000000000000"},
+		{name: "floor positive lower scale", input: "1.00000000000000000001", digits: 19, floor: true, want: "1.00000000000000000000"},
+		{name: "floor negative lower scale", input: "-1.00000000000000000001", digits: 19, floor: true, want: "-1.00000000000000000010"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := types.ParseDecimal128(tc.input, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			got := ceilDecimal128(input, tc.digits, decimalType.Scale, false)
+			if tc.floor {
+				got = floorDecimal128(input, tc.digits, decimalType.Scale, false)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	value, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+
+	t.Run("positive scale above int32", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2147483648}, []bool{false}),
+			},
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{value}, []bool{false}),
+			CeilDecimal128)
+		succeeded, info := testCase.RunAndFree()
+		require.True(t, succeeded, info)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		digits int64
+	}{
+		{name: "negative scale", digits: -19},
+		{name: "negative scale wraps int32", digits: -2147483649},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, true, nil, nil),
+				CeilDecimal128)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+			var err error
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				err = CeilDecimal128(testCase.parameters, testCase.result, proc, testCase.fnLength)
+			}()
+			require.Nil(t, failure)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+			require.Contains(t, err.Error(), fmt.Sprintf("ceil(decimal128(38,20),%d)", tc.digits), err)
+		})
+	}
+}
+
+func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	positive, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+	negative, err := types.ParseDecimal128("-1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+
+	values := []struct {
+		name  string
+		value types.Decimal128
+	}{
+		{name: "positive", value: positive},
+		{name: "negative", value: negative},
+	}
+	for _, value := range values {
+		for _, digits := range []int64{math.MaxInt32, math.MaxInt32 + 1, math.MaxInt32 + 2, 1 << 32} {
+			t.Run(fmt.Sprintf("%s/%d", value.name, digits), func(t *testing.T) {
+				testCase := NewFunctionTestCase(proc,
+					[]FunctionTestInput{
+						NewFunctionTestInput(decimalType, []types.Decimal128{value.value}, []bool{false}),
+						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
+					},
+					NewFunctionTestResult(decimalType, false, []types.Decimal128{value.value}, []bool{false}),
+					FloorDecimal128)
+				succeeded, info := testCase.RunAndFree()
+				require.True(t, succeeded, info)
+			})
+		}
+	}
+
+	t.Run("null", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{true}),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{math.MaxInt32 + 1}, []bool{false}),
+			},
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{positive}, []bool{true}),
+			FloorDecimal128)
+		succeeded, info := testCase.RunAndFree()
+		require.True(t, succeeded, info)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value types.Decimal128
+		want  string
+	}{
+		{name: "positive/-17", value: positive, want: "0.00000000000000000000"},
+		{name: "negative/-17", value: negative, want: "-100000000000000000.00000000000000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{tc.value}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-17}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, []bool{false}),
+				FloorDecimal128)
+			succeeded, info := testCase.RunAndFree()
+			require.True(t, succeeded, info)
+		})
+	}
+
+	for _, digits := range []int64{-18, -2147483649} {
+		t.Run(fmt.Sprintf("overflow/%d", digits), func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, true, nil, nil),
+				FloorDecimal128)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+			var err error
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				err = FloorDecimal128(testCase.parameters, testCase.result, proc, testCase.fnLength)
+			}()
+			require.Nil(t, failure)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+			require.Contains(t, err.Error(), fmt.Sprintf("floor(decimal128(38,20),%d)", digits), err)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := newMemoryFunctionTestProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
@@ -10382,6 +10558,201 @@ func TestReplaceVectorAndConstantInputs(t *testing.T) {
 			fc.fnLength = len(tc.want)
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
+		})
+	}
+}
+
+func TestReplaceIdentitySemantics(t *testing.T) {
+	maxSource := strings.Repeat("x", types.MaxVarcharLen)
+	longNeedle := strings.Repeat("n", 64*1024)
+	longNeedleDifferent := longNeedle[:len(longNeedle)-1] + "m"
+	cases := []struct {
+		name                                      string
+		typ                                       types.Type
+		value, needle, replacement                []string
+		valueNulls, needleNulls, replacementNulls []bool
+		want                                      []string
+		wantNulls                                 []bool
+	}{
+		{
+			name:        "binary identity with embedded zeros and row varying arguments",
+			typ:         types.T_varbinary.ToType(),
+			value:       []string{"a\x00b\x00c", "", "plain"},
+			needle:      []string{"\x00", "x", "x"},
+			replacement: []string{"\x00", "x", "x"},
+			want:        []string{"a\x00b\x00c", "", "plain"},
+		},
+		{
+			name:        "longer than source needles return source",
+			typ:         types.T_varbinary.ToType(),
+			value:       []string{"tiny", "tiny"},
+			needle:      []string{longNeedle, longNeedle},
+			replacement: []string{longNeedle, longNeedleDifferent},
+			want:        []string{"tiny", "tiny"},
+		},
+		{
+			name:             "NULL propagation",
+			typ:              types.T_varbinary.ToType(),
+			value:            []string{"source", "source", "source", "source"},
+			needle:           []string{"s", "s", "s", "s"},
+			replacement:      []string{"s", "s", "s", "s"},
+			valueNulls:       []bool{true, false, false, false},
+			needleNulls:      []bool{false, true, false, false},
+			replacementNulls: []bool{false, false, true, false},
+			want:             []string{"", "", "", "source"},
+			wantNulls:        []bool{true, true, true, false},
+		},
+		{
+			name:        "empty needle keeps existing behavior",
+			typ:         types.T_varchar.ToType(),
+			value:       []string{"abc"},
+			needle:      []string{""},
+			replacement: []string{"x"},
+			want:        []string{"abc"},
+		},
+		{
+			name:        "same length unequal and case sensitive arguments",
+			typ:         types.T_varchar.ToType(),
+			value:       []string{"aaaa", "aA"},
+			needle:      []string{"aa", "a"},
+			replacement: []string{"bb", "A"},
+			want:        []string{"bbbb", "AA"},
+		},
+		{
+			name:        "ordinary expanding replacement",
+			typ:         types.T_varchar.ToType(),
+			value:       []string{"abcabc"},
+			needle:      []string{"b"},
+			replacement: []string{"XY"},
+			want:        []string{"aXYcaXYc"},
+		},
+		{
+			name:        "identity retains maximum result length checks",
+			typ:         types.T_varbinary.ToType(),
+			value:       []string{maxSource, maxSource + "x"},
+			needle:      []string{"x", "x"},
+			replacement: []string{"x", "x"},
+			want:        []string{maxSource, ""},
+			wantNulls:   []bool{false, true},
+		},
+	}
+
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(tc.typ, tc.value, tc.valueNulls),
+					NewFunctionTestInput(tc.typ, tc.needle, tc.needleNulls),
+					NewFunctionTestInput(tc.typ, tc.replacement, tc.replacementNulls),
+				},
+				NewFunctionTestResult(tc.typ, false, tc.want, tc.wantNulls), Replace)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+
+	t.Run("identity result owns a source copy", func(t *testing.T) {
+		typ := types.T_varbinary.ToType()
+		source := strings.Repeat("source\x00", 16)
+		fc := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(typ, []string{source}, nil),
+				NewFunctionTestInput(typ, []string{"\x00"}, nil),
+				NewFunctionTestInput(typ, []string{"\x00"}, nil),
+			},
+			NewFunctionTestResult(typ, false, nil, nil), Replace)
+		defer fc.Free()
+		require.NoError(t, fc.result.PreExtendAndReset(1))
+		require.NoError(t, Replace(fc.parameters, fc.result, proc, 1))
+
+		resultBytes, null := vector.GenerateFunctionStrParameter(fc.GetResultVectorDirectly()).GetStrValue(0)
+		require.False(t, null)
+		want := append([]byte(nil), resultBytes...)
+		sourceBytes, null := vector.GenerateFunctionStrParameter(fc.parameters[0]).GetStrValue(0)
+		require.False(t, null)
+		for i := range sourceBytes {
+			sourceBytes[i] = 'z'
+		}
+		require.Equal(t, want, resultBytes)
+	})
+}
+
+func TestReplaceIdentityPreservesAppendErrors(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	for _, tc := range []struct {
+		name, needle, replacement string
+	}{
+		{name: "identity", needle: "a", replacement: "a"},
+		{name: "non identity", needle: "a", replacement: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := types.T_varchar.ToType()
+			fc := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(typ, []string{"aaa"}, nil),
+					NewFunctionTestInput(typ, []string{tc.needle}, nil),
+					NewFunctionTestInput(typ, []string{tc.replacement}, nil),
+				},
+				NewFunctionTestResult(typ, true, nil, nil), Replace)
+			defer fc.Free()
+			require.NoError(t, fc.result.PreExtendAndReset(1))
+			fc.GetResultVectorDirectly().SetClass(vector.CONSTANT)
+			err := Replace(fc.parameters, fc.result, proc, 1)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "direct varlena writer does not support const result")
+		})
+	}
+}
+
+func BenchmarkReplaceIdentity(b *testing.B) {
+	const rowCount = 8
+	source := strings.Repeat("ab", 2047) + "12"
+	sourceRows := make([]string, rowCount)
+	for i := range sourceRows {
+		sourceRows[i] = fmt.Sprintf("%d%s", i, source)
+	}
+	longNeedle := strings.Repeat("n", 64*1024)
+	longReplacement := strings.Repeat("n", 64*1024)
+	longReplacementDifferent := []byte(longReplacement)
+	longReplacementDifferent[len(longReplacementDifferent)-1] = 'm'
+	for _, tc := range []struct {
+		name, needle, replacement string
+	}{
+		{name: "identity", needle: "1", replacement: "1"},
+		{name: "non identity same length", needle: "1", replacement: "2"},
+		{name: "non identity expanding", needle: "1", replacement: "xy"},
+		{name: "non identity no match", needle: "z", replacement: "y"},
+		{name: "longer than source identity", needle: longNeedle, replacement: longReplacement},
+		{name: "longer than source last byte different", needle: longNeedle, replacement: string(longReplacementDifferent)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			proc := newMemoryFunctionTestProcess(b)
+			b.Cleanup(func() { proc.Free(); require.Zero(b, proc.Mp().CurrNB()) })
+			typ := types.T_varbinary.ToType()
+			fc := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(typ, sourceRows, nil),
+					NewFunctionTestConstInput(typ, []string{tc.needle}, nil),
+					NewFunctionTestConstInput(typ, []string{tc.replacement}, nil),
+				},
+				NewFunctionTestResult(typ, false, nil, nil), Replace)
+			b.Cleanup(fc.Free)
+			b.SetBytes(int64(rowCount * len(sourceRows[0])))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := fc.result.PreExtendAndReset(rowCount); err != nil {
+					b.Fatal(err)
+				}
+				if err := Replace(fc.parameters, fc.result, proc, rowCount); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			require.Equal(b, rowCount, fc.GetResultVectorDirectly().Length())
 		})
 	}
 }

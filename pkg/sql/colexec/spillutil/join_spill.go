@@ -699,6 +699,25 @@ func classifyRows(hashValues []uint64, bucketCount int, shift uint64, rowIDs []i
 	return remaplist.SplitBuckets(hashValues, rowIDs, offsets[:bucketCount+1])
 }
 
+// partitionRows leaves proven misses at the end of the counting sort,
+// outside the writers. Only the initial probe can use the build summary.
+func (e *SpillEngine) partitionRows(hashes []uint64, count int, shift uint64) error {
+	if e.keyFilter == nil || shift != 0 {
+		return classifyRows(hashes, count, shift, e.scatterBucketRowIds, e.scatterBucketOffsets[:])
+	}
+	if count <= 0 || count > SpillNumBuckets || count&(count-1) != 0 {
+		return process.ErrExecutionResourceInvalid
+	}
+	for i, hash := range hashes {
+		bucket := uint64(count)
+		if e.keyFilter.MayContain(hash) {
+			bucket = hash & uint64(count-1)
+		}
+		hashes[i] = bucket
+	}
+	return remaplist.SplitBuckets(hashes, e.scatterBucketRowIds, e.scatterBucketOffsets[:count+2])
+}
+
 // scatterBatchBounded writes one bucket at a time. It keeps one selected batch
 // and one row-id slice, flushing them before advancing to the next bucket.
 func (e *SpillEngine) scatterBatchBounded(
@@ -795,7 +814,7 @@ func (e *SpillEngine) scatterBatchBounded(
 	if cap(e.keyVecs) < len(keyVecs) {
 		e.keyVecs = make([]*vector.Vector, len(keyVecs))
 	}
-	if err := classifyRows(hashValues, len(writers), shift, e.scatterBucketRowIds, e.scatterBucketOffsets[:]); err != nil {
+	if err := e.partitionRows(hashValues, len(writers), shift); err != nil {
 		return err
 	}
 	for bucketID := range writers {
@@ -891,6 +910,17 @@ func (e *SpillEngine) scatterBatchBounded(
 			}
 		}
 	}
+	if e.keyFilter != nil && shift == 0 {
+		rejected := int64(rows) - e.scatterBucketOffsets[len(writers)]
+		if analyzer != nil {
+			analyzer.GetOpStats().AddExtraStat("JoinSpillProbeMissRows", rejected)
+		}
+		// No saving over a full input batch: prefer giving the memory
+		// back to ordinary growth. Disabling the test only adds work.
+		if rejected == 0 && rows >= colexec.DefaultBatchSize {
+			e.dropKeyFilter()
+		}
+	}
 	return nil
 }
 
@@ -899,6 +929,7 @@ func (e *SpillEngine) reclaimOptionalScatterBuffers(
 	writers []BucketWriter,
 	analyzer process.Analyzer,
 ) error {
+	e.dropKeyFilter()
 	for bucket, buffer := range e.scatterAccountedWriteBuffers {
 		if buffer == nil {
 			continue
@@ -1503,7 +1534,8 @@ type SpillEngine struct {
 	// Reusable scatter buffers to avoid per-batch allocations.
 	scatterHashValues            []uint64
 	scatterBucketRowIds          []int64
-	scatterBucketOffsets         [SpillNumBuckets + 1]int64
+	scatterBucketOffsets         [SpillNumBuckets + 2]int64 // also covers the discard bucket
+	keyFilter                    *message.SpillKeyFilter
 	scatterAccountedWriteBuf     *mpool.AccountedBuffer
 	scatterAccountedWriteBuffers [SpillNumBuckets]*mpool.AccountedBuffer
 	scatterCoalesceDisabled      bool
@@ -1625,6 +1657,23 @@ func TakeSpillBuildPayload(
 	return payload, budget, nil
 }
 
+func (e *SpillEngine) dropKeyFilter() {
+	e.keyFilter.Free()
+	e.keyFilter = nil
+}
+
+// InitFromSpillPayload consumes both the files and an optional local summary.
+func (e *SpillEngine) InitFromSpillPayload(payload *message.SpillBuildPayload, prune bool) {
+	e.InitFromSpilledFiles(payload.Files)
+	payload.Files = nil
+	if prune && !e.cfg.NeedsProbeForEmptyBuild {
+		e.keyFilter = payload.KeyFilter
+	} else {
+		payload.KeyFilter.Free()
+	}
+	payload.KeyFilter = nil
+}
+
 // InitFromSpilledFiles transfers the sole ownership of each build spill file
 // and its resource reservations into the bucket queue.
 func (e *SpillEngine) InitFromSpilledFiles(files []*message.SpillFile) {
@@ -1647,6 +1696,7 @@ func (e *SpillEngine) ScatterProbeTable(
 	analyzer process.Analyzer,
 	evalKeysFn func(bat *batch.Batch) ([]*vector.Vector, error),
 ) error {
+	defer e.dropKeyFilter()
 	bucketCount := len(e.buckets)
 	if bucketCount == 0 ||
 		bucketCount > SpillNumBuckets ||
@@ -2551,6 +2601,7 @@ func noProgressError(proc *process.Process, depth int) error {
 
 // Cleanup releases all engine resources.
 func (e *SpillEngine) Cleanup(proc *process.Process) {
+	e.dropKeyFilter()
 	for i := range e.buckets {
 		if e.buckets[i].BuildFd != nil {
 			_ = e.buckets[i].BuildFd.Close()

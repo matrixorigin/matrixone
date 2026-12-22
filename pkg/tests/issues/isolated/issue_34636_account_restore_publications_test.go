@@ -316,10 +316,7 @@ func killIssue34636Restore(t *testing.T, parent context.Context, sys *sql.DB, re
 		done <- err
 	}()
 	defer cancel()
-	require.Eventually(t, func() bool {
-		n, _, exists := fault.TriggerFault(waiters)
-		return exists && n == 1
-	}, 8*time.Second, 10*time.Millisecond, "restore must reach "+barrier)
+	waitForRestoreBarrier(t, ctx, waiters, done)
 	_, err = sys.ExecContext(ctx, fmt.Sprintf("kill query %d", connectionID))
 	require.NoError(t, err)
 	select {

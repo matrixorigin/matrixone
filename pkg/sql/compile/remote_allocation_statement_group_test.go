@@ -290,11 +290,15 @@ func TestRemoteAllocationStatementGroupDefersSharedBoardTerminal(t *testing.T) {
 
 	first, err := acquireRemoteAllocationStatementTestParticipant(t, board, 2, nil)
 	require.NoError(t, err)
+	const poolTag = "remote-DefersSharedBoardTerminal"
+	first.ownedPool, err = mpool.NewMPool(poolTag, 0, mpool.NoFixed)
+	require.NoError(t, err)
 	first.stage(attempt, producer.proc.Mp())
 	terminal, err := first.finish(nil)
 	require.NoError(t, err)
 	require.Empty(t, terminal.allocation)
 	require.False(t, terminal.complete)
+	require.NotEqual(t, "[]", mpool.ReportMemUsage(poolTag))
 	require.Zero(t, destroyed.Load())
 	require.Equal(t, uint64(cap(buffer)), attempt.account.Snapshot().Used)
 	require.NotContains(t, board.DebugString(), "closed")
@@ -321,6 +325,7 @@ func TestRemoteAllocationStatementGroupDefersSharedBoardTerminal(t *testing.T) {
 	require.False(t, registry.AdmissionSuspended())
 	require.Zero(t, registry.LiveAllocationMetadata())
 	require.False(t, remoteAllocationStatementGroupRegistered(board))
+	require.Equal(t, "[]", mpool.ReportMemUsage(poolTag))
 }
 
 func TestRemoteAllocationStatementGroupPreservesStatementError(t *testing.T) {
@@ -399,6 +404,9 @@ func TestRemoteAllocationStatementGroupExpiresMissingFragment(t *testing.T) {
 
 	participant, err := acquireRemoteAllocationStatementTestParticipant(t, board, 2, nil)
 	require.NoError(t, err)
+	const poolTag = "remote-ExpiresMissingFragment"
+	participant.ownedPool, err = mpool.NewMPool(poolTag, 0, mpool.NoFixed)
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		stopRemoteAllocationStatementTestTimer(participant)
 		participant.stage(attempt, producer.proc.Mp())
@@ -410,6 +418,7 @@ func TestRemoteAllocationStatementGroupExpiresMissingFragment(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, terminal.allocation)
 	require.False(t, terminal.complete)
+	require.NotEqual(t, "[]", mpool.ReportMemUsage(poolTag))
 	require.True(t, stopRemoteAllocationStatementTestTimer(participant), "registration timer must still be pending after finish")
 	expireRemoteAllocationStatementGroup(participant.group)
 	require.Equal(t, int32(1), destroyed.Load())
@@ -417,6 +426,7 @@ func TestRemoteAllocationStatementGroupExpiresMissingFragment(t *testing.T) {
 	require.False(t, remoteAllocationStatementGroupRegistered(board))
 	require.Contains(t, board.DebugString(), "closed")
 	require.False(t, registry.AdmissionSuspended())
+	require.Equal(t, "[]", mpool.ReportMemUsage(poolTag))
 }
 
 // Stop the parked registration timer without clearing its pointer: a nil
@@ -682,6 +692,9 @@ func TestRemoteAllocationStatementGroupFailureCancelsActiveSibling(t *testing.T)
 		func(cause error) { canceled <- cause },
 	)
 	require.NoError(t, err)
+	const poolTag = "remote-FailureCancelsActiveSibling"
+	first.ownedPool, err = mpool.NewMPool(poolTag, 0, mpool.NoFixed)
+	require.NoError(t, err)
 	second, err := acquireRemoteAllocationStatementTestParticipant(
 		t,
 		board,
@@ -695,6 +708,7 @@ func TestRemoteAllocationStatementGroupFailureCancelsActiveSibling(t *testing.T)
 	require.NoError(t, err)
 	require.Empty(t, terminal.allocation)
 	require.False(t, terminal.complete)
+	require.NotEqual(t, "[]", mpool.ReportMemUsage(poolTag))
 	// The failing participant is already quiescent; only its active sibling
 	// needs cancellation.
 	require.ErrorIs(t, <-canceled, failure)
@@ -709,6 +723,7 @@ func TestRemoteAllocationStatementGroupFailureCancelsActiveSibling(t *testing.T)
 	require.Error(t, err)
 	require.Empty(t, terminal.allocation)
 	require.False(t, remoteAllocationStatementGroupRegistered(board))
+	require.Equal(t, "[]", mpool.ReportMemUsage(poolTag))
 }
 
 func TestRemoteAllocationStatementGroupExpirationWaitsForActiveFragment(t *testing.T) {

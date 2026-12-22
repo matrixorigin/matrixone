@@ -1816,6 +1816,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	var newRel engine.Relation
+	var population *internalSequenceState
 	var copyReadTS types.TS
 	copyTblName := qry.CopyTableDef.Name
 	replicaCreated := false
@@ -1938,24 +1939,20 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		insertTmpDataSQL, readTS := alterCopySourceRead(qry.InsertTmpDataSql, lineagePlan, lineageTxnOp.SnapshotTS())
 		copyReadTS = readTS
 		err = func() error {
-			if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
-				return c.runSqlWithOptions(insertTmpDataSQL, opt)
-			}
-
-			// Enable pipeline flush only when PK dedup can be skipped or was proven safe
-			// by the alter-copy precheck.
-			origCtx := c.proc.Ctx
-			restoreCtx := origCtx
+			restoreCtx := c.proc.Ctx
 			if restoreCtx == nil {
 				restoreCtx = c.proc.GetTopContext()
 				if restoreCtx == nil {
 					restoreCtx = context.Background()
 				}
 			}
-			c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
-			defer func() {
-				c.proc.Ctx = restoreCtx
-			}()
+			ctx := restoreCtx
+			if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+				ctx = context.WithValue(ctx, ioutil.PipelineFlushKey, true)
+			}
+			population = newPopulationSequenceState(c.proc)
+			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, population)
+			defer func() { c.proc.Ctx = restoreCtx }()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
 		}()
 		if err != nil {
@@ -1975,7 +1972,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// lock policy instead of arming catalog locks admission cannot
 			// certify as private.
 			originalCtx := c.proc.Ctx
-			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, true)
+			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, string(lineageTxnOp.Txn().ID))
 			defer func() { c.proc.Ctx = originalCtx }()
 			return c.reconcileAlterCopyAutoIncrement(
 				dbName,
@@ -2292,6 +2289,16 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 		lineagePlan = publicationPlan
 		if sourceChanged {
+			// This rebuild bypasses Compile.Run's ordinary retry arbitration.
+			if retry := c.proc.GetSequenceRetryState(); retry != nil && retry.SetvalCommitted() {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after committed SETVAL")
+			}
+			// Dropping the replica, unlike statement rollback, rewinds neither
+			// a local SETVAL nor its staged removal of the issued floor. The
+			// fresh source may no longer contain the row that ran the default.
+			if population.localSetval {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after transaction-local SETVAL")
+			}
 			// G and all source locks are held. Retire the entire stale private
 			// generation and prepare once at the fresh frontier; never enter the
 			// generic RC retry loop with retained publication locks.
@@ -2840,6 +2847,26 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		req.DbId = databaseID
 	}
 	return newRel.AlterTable(c.proc.Ctx, nil, epochReqs)
+}
+
+// ErrSequenceRenameInTxn lets the frontend discard a transaction opened
+// solely for the rejected rename without aborting an existing transaction.
+var ErrSequenceRenameInTxn = moerr.NewNotSupportedNoCtx("ALTER TABLE RENAME in an active transaction")
+
+// Use the relation bound by this execution attempt and the options of its
+// actual transaction, including when a nested CALL borrows the operator.
+func checkSequenceRenameTxn(ctx context.Context, op client.TxnOperator, rel engine.Relation) error {
+	def := rel.GetTableDef(ctx)
+	if def == nil {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if def.TableType == catalog.SystemSequenceRel {
+		opts := op.TxnOptions()
+		if isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) {
+			return ErrSequenceRenameInTxn
+		}
+	}
+	return nil
 }
 
 func alterTableHasRename(qry *plan.AlterTable) bool {

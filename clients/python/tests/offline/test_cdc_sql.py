@@ -367,6 +367,15 @@ class TestCDCManagerSQLGeneration:
         assert f"task_name = '{task_name.replace(chr(39), chr(39) * 2)}'" in calls[0].args[0]
         assert calls[1] == call("SHOW CDC ALL")
 
+    @pytest.mark.parametrize("task_name", ["", None])
+    def test_empty_task_lookup_cannot_return_an_unrelated_task(self, task_name) -> None:
+        self.mock_client.execute.return_value = Mock(rows=[("task-id", "unrelated") + (None,) * 13])
+        with pytest.raises(ValueError, match="task_name"):
+            self.manager.get(task_name)
+        assert self.manager.exists(task_name) is False
+        self.mock_client.execute.assert_not_called()
+        assert self.manager.list()[0].task_name == "unrelated"
+
     def test_get_task_not_found(self) -> None:
         self.mock_client.execute.return_value = Mock(rows=[])
         with pytest.raises(ValueError):
@@ -564,6 +573,17 @@ class TestAsyncCDCManagerSQLGeneration:
         assert "CREATE CDC async_tables" in sql
         assert "db1.orders:db2.orders_copy" in sql
         assert "'Level'='table'" in sql
+
+    @pytest.mark.parametrize("task_name", ["", None])
+    async def test_async_empty_task_lookup_cannot_return_an_unrelated_task(self, task_name) -> None:
+        executor = Mock()
+        executor.execute = AsyncMock(return_value=Mock(rows=[("task-id", "unrelated") + (None,) * 13]))
+        manager = AsyncCDCManager(client=None, executor=executor)
+        with pytest.raises(ValueError, match="task_name"):
+            await manager.get(task_name)
+        assert await manager.exists(task_name) is False
+        executor.execute.assert_not_called()
+        assert (await manager.list())[0].task_name == "unrelated"
 
     async def test_async_list(self) -> None:
         rows = [

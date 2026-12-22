@@ -65,6 +65,7 @@ const (
 	HashBuildSpillAllocationSiteRowIDs
 	HashBuildSpillAllocationSiteMarshalBuffer
 	HashBuildSpillAllocationSiteCoalesceBuffer
+	HashBuildSpillAllocationSiteKeyFilter
 )
 
 const (
@@ -169,6 +170,7 @@ type container struct {
 // handoff. Keeping all tokens together prevents a file from becoming an
 // unaccounted orphan on partial failures.
 type spillFileBundle struct {
+	keyFilter   *message.SpillKeyFilter
 	mu          sync.Mutex
 	entries     map[int]*spillFileEntry
 	released    bool
@@ -189,6 +191,13 @@ type spillFileEntry struct {
 	writeCache spillio.SequentialWriteCache
 }
 
+func (b *spillFileBundle) dropKeyFilter() {
+	if b != nil {
+		b.keyFilter.Free()
+		b.keyFilter = nil
+	}
+}
+
 func (b *spillFileBundle) release() {
 	if b == nil {
 		return
@@ -199,6 +208,7 @@ func (b *spillFileBundle) release() {
 		return
 	}
 	b.released = true
+	b.dropKeyFilter()
 	entries := b.entries
 	b.entries = nil
 	b.mu.Unlock()
@@ -483,6 +493,8 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 }
 
 type HashBuild struct {
+	// Local proof that the only consumer discards unmatched probe rows.
+	LocalSpillKeyFilter bool
 	// LocalDedupSpill is a coordinator-only proof. It does not change
 	// JoinMap routing and is deliberately absent from remote pipelines.
 	LocalDedupSpill bool

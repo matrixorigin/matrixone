@@ -423,6 +423,9 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 	// Reuse hashValues buffer
 	hashes := ctr.spillHashValues[:rows]
 	computeXXHash(keyVecs, hashes)
+	if ctr.spillBundle != nil && ctr.spillBundle.keyFilter != nil {
+		ctr.spillBundle.keyFilter.Add(hashes)
+	}
 	if err := checkHashBuildCanceled(proc); err != nil {
 		return err
 	}
@@ -562,6 +565,7 @@ func (ctr *container) reclaimOptionalSpillBuffers(
 	files []*os.File,
 	analyzer process.Analyzer,
 ) error {
+	ctr.spillBundle.dropKeyFilter()
 	for bucket, buffer := range ctr.spillAccountedBuckets {
 		if buffer == nil {
 			continue

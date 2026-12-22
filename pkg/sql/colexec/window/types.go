@@ -37,6 +37,8 @@ const (
 	emit
 	done
 	receiveAll
+	share
+	emitTotal
 )
 
 type container struct {
@@ -51,6 +53,8 @@ type container struct {
 
 	bat     *batch.Batch
 	batAggs []aggexec.AggFuncExec
+	// total replaces bat when Window.Total combines the workers' totals.
+	total sharedInput
 	// udas[i] is the program of Aggs[i] when it is a user-defined
 	// aggregate: its executors' definition. Built in each Prepare.
 	udas []*udaexec.Program
@@ -114,6 +118,7 @@ type windowAggregateState struct {
 	runningLeft      int
 	runningRight     int
 	runningPeerEnd   int
+	runningDistinct  *slidingDistinct
 
 	// Whole-partition results are finalized once and borrowed by later chunks.
 	fullPartitionResults     *vector.Vector
@@ -160,6 +165,10 @@ type Window struct {
 	// Window uses it for the internal ordering pass when a partition exceeds
 	// the configured resident sort budget.
 	SpillThreshold int64
+	// SharedTotal lets every parallel worker evaluate the OVER () aggregates on
+	// its own rows. Total, created once per run, then combines them.
+	SharedTotal bool
+	Total       *TotalExchange
 
 	vm.OperatorBase
 }
@@ -209,10 +218,12 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 		}
 	}()
 
+	window.abortTotal(err)
 	ctr := &window.ctr
 
 	ctr.freeLocalRankIndex()
 	ctr.cleanOutput(proc)
+	ctr.freeTotal(proc)
 	ctr.resetParam()
 	ctr.resetVectors()
 	// Release aggregators here too: on an error exit from Call the normal
@@ -221,6 +232,7 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 	// hashes) in the mpool until the next reuse.
 	ctr.freeAggFun()
 	ctr.freeRunningAgg()
+	ctr.freeSlidingDistinct(proc)
 	ctr.freeFullPartitionResults(proc)
 	ctr.freeAggregateStates(proc)
 	ctr.freeIndicatorState(proc)
@@ -237,10 +249,12 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 }
 
 func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error) {
+	window.abortTotal(err)
 	ctr := &window.ctr
 
 	ctr.freeLocalRankIndex()
 	ctr.cleanOutput(proc)
+	ctr.freeTotal(proc)
 	ctr.resetRowNumber()
 	ctr.runtimeFrames = nil
 	ctr.clearCivilOrder()
@@ -248,6 +262,7 @@ func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error
 	// the normal freeAggFun()) does not leak their mpool-held state.
 	ctr.freeAggFun()
 	ctr.freeRunningAgg()
+	ctr.freeSlidingDistinct(proc)
 	ctr.freeFullPartitionResults(proc)
 	ctr.freeAggregateStates(proc)
 	ctr.freeIndicatorState(proc)
@@ -302,6 +317,7 @@ func (ctr *container) cleanOutput(proc *process.Process) {
 	}
 	ctr.rBat = nil
 	ctr.rBatWindowCols = 0
+	ctr.releaseEmittedTotals(proc)
 }
 
 func (ctr *container) resetVectors() {
@@ -358,6 +374,9 @@ func (ctr *container) freeAggregateStates(proc *process.Process) {
 		state := &ctr.aggregateStates[i]
 		if state.runningAgg != nil {
 			state.runningAgg.Free()
+		}
+		if state.runningDistinct != nil {
+			state.runningDistinct.free(proc, &ctr.allocation)
 		}
 		if state.fullPartitionResults != nil {
 			ctr.allocation.FreeVector(proc, state.fullPartitionResults)

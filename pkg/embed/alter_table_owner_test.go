@@ -29,7 +29,7 @@ import (
 )
 
 func TestAlterPreservesTableOwner(t *testing.T) {
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
@@ -184,7 +184,7 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 }
 
 func TestAlterPreservesTableOwnerPrivileges(t *testing.T) {
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cn, err := cluster.GetCNService(0)

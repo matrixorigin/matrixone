@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
@@ -32,7 +33,7 @@ func TestLegacyIteratorFootprintExcludesTransactionalPlan(t *testing.T) {
 		unsafe.Sizeof((*IntHashMap)(nil))+6*sliceSize,
 		unsafe.Sizeof(intHashMapIterator{}))
 	require.Equal(t,
-		3*unsafe.Sizeof((*StrHashMap)(nil))+6*sliceSize,
+		3*unsafe.Sizeof((*StrHashMap)(nil))+6*sliceSize+unsafe.Sizeof(hashtable.FilteredLookups{}),
 		unsafe.Sizeof(strHashmapIterator{}))
 }
 
@@ -166,6 +167,7 @@ func TestIntHashMapPreviewInsertMatchesPublication(t *testing.T) {
 }
 
 func TestIntHashMapFlatAndConstKeysShareIdentity(t *testing.T) {
+	t.Run("int32", func(t *testing.T) { testFlatAndConstHashKeys[int32](t, types.T_int32) })
 	t.Run("bit", func(t *testing.T) { testFlatAndConstHashKeys[uint64](t, types.T_bit) })
 	t.Run("int64", func(t *testing.T) { testFlatAndConstHashKeys[int64](t, types.T_int64) })
 	t.Run("uint64", func(t *testing.T) { testFlatAndConstHashKeys[uint64](t, types.T_uint64) })
@@ -175,7 +177,7 @@ func TestIntHashMapFlatAndConstKeysShareIdentity(t *testing.T) {
 	t.Run("timestamp", func(t *testing.T) { testFlatAndConstHashKeys[types.Timestamp](t, types.T_timestamp) })
 }
 
-func testFlatAndConstHashKeys[T interface{ ~int64 | ~uint64 }](t *testing.T, oid types.T) {
+func testFlatAndConstHashKeys[T interface{ ~int32 | ~int64 | ~uint64 }](t *testing.T, oid types.T) {
 	t.Helper()
 	mp := mpool.MustNewZero()
 	owner, err := NewIntHashMap(false, mp)
@@ -194,7 +196,8 @@ func testFlatAndConstHashKeys[T interface{ ~int64 | ~uint64 }](t *testing.T, oid
 	}
 	flat := vector.NewVec(oid.ToType(), mp)
 	t.Cleanup(func() { flat.Free(mp) })
-	raw := []uint64{99, 0, math.MaxUint64, math.MaxUint64, 1 << 63, math.MaxInt64, 1, 88}
+	sign := uint64(1) << (oid.TypeLen()*8 - 1)
+	raw := []uint64{99, 0, math.MaxUint64, math.MaxUint64, sign, sign - 1, 1, 88}
 	input := make([]T, len(raw))
 	for i, value := range raw {
 		input[i] = T(value)
@@ -232,13 +235,16 @@ func testFlatAndConstHashKeys[T interface{ ~int64 | ~uint64 }](t *testing.T, oid
 	require.NoError(t, err)
 	require.Equal(t, want, values)
 
-	// A NULL outside the selected range forces the generic codec while
-	// preserving the logical keys, including both signed extrema.
+	// Skip only NULLs inside the requested slice.
 	flat.GetNulls().Add(0)
 	values, zValues, err := itr.Find(1, 6, vecs)
 	require.NoError(t, err)
 	require.Equal(t, want, values)
 	require.Equal(t, []int64{1, 1, 1, 1, 1, 1}, zValues)
+	flat.GetNulls().Add(3)
+	_, zValues, err = itr.Find(1, 6, vecs)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 1, 0, 1, 1, 1}, zValues)
 }
 
 func TestIntHashMapPreviewInsertGrowsBeforePublication(t *testing.T) {

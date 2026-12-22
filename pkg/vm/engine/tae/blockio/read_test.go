@@ -75,6 +75,22 @@ func (fs *releaseCountingFS) Read(ctx context.Context, v *fileservice.IOVector) 
 	return nil
 }
 
+// entryCountingFS counts the column entries read from the block's object,
+// leaving metadata reads out.
+type entryCountingFS struct {
+	fileservice.FileService
+	columnReads int
+}
+
+func (fs *entryCountingFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	for i := range v.Entries {
+		if v.Entries[i].Offset > 0 {
+			fs.columnReads++
+		}
+	}
+	return fs.FileService.Read(ctx, v)
+}
+
 func (*blockReadTestDataSource) Next(
 	context.Context,
 	[]string,
@@ -1160,7 +1176,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		require.Zero(t, target.RowCount())
 		require.Zero(t, target.Vecs[0].Length())
 	})
-	t.Run("exact unsupported projection reuses generic filtering", func(t *testing.T) {
+	t.Run("exact projection with a string column", func(t *testing.T) {
 		// Earlier subtests left output vectors of their own (now sealed)
 		// accounts; the remaining subtests read through queryMP.
 		freeTestBatchWithOwnPools(output)
@@ -1169,6 +1185,24 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			output.Vecs[i] = vector.NewVec(colTypes[i], queryMP)
 		}
 		state := objectio.NewExactScanState(objectio.NewExactScanFilter([]objectio.ExactScanPredicate{{Column: 0, Type: colTypes[0], Op: objectio.ExactScanGE, Value: 2}}))
+		t.Cleanup(state.Close)
+		request := &engine.ReaderFilterRequest{Exact: state, Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+			t.Fatal("a string column in the projection no longer needs the generic filter")
+			return engine.ReaderFilterResult{}, nil
+		}}
+		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-string-test", output, cacheBat, queryMP, fs, []int{0, 1}, request)
+		require.NoError(t, err)
+		require.Equal(t, []int32{2, 4, 5, 6, 7}, vector.MustFixedColNoTypeCheck[int32](output.Vecs[0]))
+		for i, row := range []int{2, 4, 5, 6, 7} {
+			require.Equal(t, "payload-"+string(rune('0'+row)), output.Vecs[1].GetStringAt(i))
+		}
+		output.CleanOnlyData()
+	})
+	t.Run("exact unsupported predicate type reuses generic filtering", func(t *testing.T) {
+		// The predicate's scale differs from the column's: the exact scan
+		// cannot read it and the generic filter runs instead.
+		scaled := types.New(types.T_int32, 0, 1)
+		state := objectio.NewExactScanState(objectio.NewExactScanFilter([]objectio.ExactScanPredicate{{Column: 0, Type: scaled, Op: objectio.ExactScanGE, Value: 2}}))
 		t.Cleanup(state.Close)
 		calls := 0
 		request := &engine.ReaderFilterRequest{Exact: state, Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
@@ -1192,6 +1226,52 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		require.Equal(t, []int32{2, 4, 5, 6, 7}, vector.MustFixedColNoTypeCheck[int32](output.Vecs[0]))
 		require.Equal(t, "payload-2", output.Vecs[1].GetStringAt(0))
 		output.CleanOnlyData()
+	})
+	t.Run("exact program keeps a deferred schedule", func(t *testing.T) {
+		// A scan that defers the payload column must not take the exact
+		// loader, which reads every column before filtering: a block without
+		// survivors reads only the filter column, and one with survivors
+		// reads the payload afterwards.
+		for _, tc := range []struct {
+			name  string
+			value uint64
+			want  []int32
+		}{
+			{name: "zero survivors", value: 100},
+			{name: "matching rows", value: 6, want: []int32{6}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := objectio.NewExactScanState(objectio.NewExactScanFilter([]objectio.ExactScanPredicate{{Column: 0, Type: colTypes[0], Op: objectio.ExactScanEQ, Value: tc.value}}))
+				t.Cleanup(state.Close)
+				counting := &entryCountingFS{FileService: fs}
+				request := &engine.ReaderFilterRequest{Exact: state, Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
+					require.Equal(t, []int{0}, loaded)
+					require.Zero(t, bat.Vecs[1].Length(), "payload must not be loaded before filtering")
+					var sels []int64
+					for row, value := range vector.MustFixedColNoTypeCheck[int32](bat.Vecs[0]) {
+						if uint64(value) == tc.value {
+							sels = append(sels, int64(row))
+						}
+					}
+					require.NoError(t, bat.Vecs[0].ShrinkByRows(sels, queryMP))
+					bat.SetRowCount(len(sels))
+					return engine.ReaderFilterResult{Sels: sels}, nil
+				}}
+				_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-deferred-test", output, cacheBat, queryMP, counting, []int{0}, request)
+				require.NoError(t, err)
+				require.Equal(t, len(tc.want), output.RowCount())
+				payloadReads := 0
+				if len(tc.want) > 0 {
+					require.Equal(t, tc.want, vector.MustFixedColNoTypeCheck[int32](output.Vecs[0]))
+					require.Equal(t, "payload-6", output.Vecs[1].GetStringAt(0))
+					payloadReads = 1
+				}
+				// One column read for the filter column, and one for the
+				// payload only when rows survive.
+				require.Equal(t, 1+payloadReads, counting.columnReads)
+				output.CleanOnlyData()
+			})
+		}
 	})
 
 	t.Run("partial survivors map through tombstones", func(t *testing.T) {
@@ -2990,7 +3070,7 @@ func TestBlockDataReadExactFilterKeepsDenseSelection(t *testing.T) {
 			}
 			_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: tc.deleted}, []uint16{0, 1, 2}, colTypes, -1,
 				timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-keep-selection",
-				output, cacheBat, queryMP, fs, []int{0}, request)
+				output, cacheBat, queryMP, fs, []int{0, 1, 2}, request)
 			require.NoError(t, err)
 			require.Equal(t, len(want), output.RowCount())
 			require.Equal(t, tc.keep && len(want) < rows, output.HasSelection())
@@ -3160,4 +3240,87 @@ func TestEnsureCacheVectors(t *testing.T) {
 	}
 	ensureCacheVectors(&bat, 3, true)
 	require.Len(t, bat.Vecs, 5)
+}
+
+func TestBlockDataReadBackupSparseAndNonMonotonic(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	tests := []struct {
+		name              string
+		seqnums           []uint16
+		sortKeyPos        int
+		wantSortKeySeqnum uint16
+	}{
+		{
+			name:              "sparse dropped column",
+			seqnums:           []uint16{0, 3, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        1,
+			wantSortKeySeqnum: 3,
+		},
+		{
+			name:              "non-monotonic composite pk evolved",
+			seqnums:           []uint16{0, 1, 3, 2, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        3,
+			wantSortKeySeqnum: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := testutil.NewSharedFS()
+			userColCount := len(tc.seqnums) - 2
+			input := batch.NewWithSize(len(tc.seqnums))
+			for c := range userColCount {
+				input.Vecs[c] = vector.NewVec(types.T_int32.ToType(), mp)
+				for row := range 4 {
+					require.NoError(t, vector.AppendFixed(input.Vecs[c], int32(c*100+row), false, mp))
+				}
+			}
+			input.Vecs[userColCount] = vector.NewVec(objectio.TSType, mp)
+			input.Vecs[userColCount+1] = vector.NewVec(types.T_bool.ToType(), mp)
+			commitTSs := []types.TS{
+				types.BuildTS(1, 0),
+				types.BuildTS(1, 0),
+				types.BuildTS(1, 0),
+				types.BuildTS(5, 0), // beyond cutoff=2
+			}
+			aborts := []bool{false, true, false, false}
+			for row := range 4 {
+				require.NoError(t, vector.AppendFixed(input.Vecs[userColCount], commitTSs[row], false, mp))
+				require.NoError(t, vector.AppendFixed(input.Vecs[userColCount+1], aborts[row], false, mp))
+			}
+			input.SetRowCount(4)
+
+			writer := ioutil.ConstructWriter(0, tc.seqnums, tc.sortKeyPos, true, false, fs)
+			writer.SetAppendable()
+			_, err := writer.WriteBatch(input)
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+			stats := writer.GetObjectStats(objectio.WithAppendable())
+			info := stats.ConstructBlockInfo(0)
+			input.Clean(mp)
+
+			// Row 1 is aborted, row 2 is deleted by tombstone, row 3 is beyond cutoff => only row 0 survives.
+			loaded, sortKey, err := BlockDataReadBackup(
+				ctx,
+				&info,
+				&blockReadTestDataSource{deleted: []uint64{2}},
+				nil,
+				types.BuildTS(2, 0),
+				fs,
+				engine.DebugAllocator,
+			)
+			require.NoError(t, err)
+			defer loaded.Clean(engine.DebugAllocator)
+			require.Equal(t, tc.wantSortKeySeqnum, sortKey)
+			require.Len(t, loaded.Vecs, len(tc.seqnums))
+			for c := range userColCount {
+				require.Equal(t, []int32{int32(c * 100)}, vector.MustFixedColWithTypeCheck[int32](loaded.Vecs[c]))
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
 }

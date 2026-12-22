@@ -36,7 +36,7 @@ The tree also carried dead C: `cgo/arith.c`, `cgo/compare.c`, `cgo/logic.c` and 
 ## Goals
 
 1. One C signature for every XCall function, one vector struct, one ownership rule, written
-   down in `cgo/xcall/xcall_sdk.h` and checked at load time.
+   down in `cgo/xcall/xcall_include/xcall_sdk.h` and checked at load time.
 2. The C side sees every vector class (FLAT, CONST, DICT) and every `types.T`, without Go
    converting anything first.
 3. Kernels live in `xcall_sdk.so`, built by `make`, staged into `lib/` beside mo-service, and
@@ -54,12 +54,17 @@ Not goals: faster calls; sandboxing a crashing kernel (a C crash still kills the
 ## The C interface
 
 ```c
-int32_t XCall_<name>(XCVector *inArgs,  int32_t nInArgs,
+int32_t XCall_<name>(XCContext *ctx,
+                     XCVector *inArgs,  int32_t nInArgs,
                      XCVector *outArgs, int32_t nOutArgs);
+int32_t XCall_<name>_init(XCContext *ctx);   /* optional */
+void    XCall_<name>_free(XCContext *ctx);   /* optional */
 
 void        XCall_FreeVec(XCVector *vecs, int32_t nVecs);
 const char *XCall_StrError(int32_t rc);
 int32_t     XCall_AbiInfo(XCAbiInfo *info);
+XCContext  *XCall_CtxNew(uint64_t err_cap);
+void        XCall_CtxFree(XCContext *ctx);
 ```
 
 Every XCall function has the first signature. It returns 0 on success and an error code
@@ -67,13 +72,47 @@ otherwise (see [Errors](#errors)). It processes one batch: every input and outpu
 same row count. The library is built with `-fvisibility=hidden`; only `XCall_*` symbols are
 exported.
 
+### Instances and XCContext
+
+A function runs as instances: one per call site, per pipeline, per statement. Each instance
+has its own `XCContext`, so a function never sees one context from two threads at once.
+
+```c
+typedef struct XCContext {             /* 80 bytes                                  */
+    uint64_t struct_size;              /* sizeof(XCContext)                         */
+    uint32_t abi_version;              /* XC_ABI_VERSION                            */
+    uint32_t reserved0;
+    void    *user;                     /* the function's own state, set by _init    */
+    const volatile int32_t *cancelled; /* non-zero once the statement is cancelled  */
+    char    *err;                      /* message of a failed call                  */
+    uint64_t err_cap;                  /* bytes in err, its NUL included            */
+    uint64_t reserved[4];
+} XCContext;
+```
+
+- The first call of an instance opens it: Go allocates the context with `XCall_CtxNew`
+  (C memory, so a function may keep pointers into it between calls) and runs
+  `XCall_<name>_init` if the library exports it. A failed `_init` is the call's error;
+  the context is freed and `_free` is not run.
+- The statement's end (the executor's reset), its error or its cancel, or the executor's
+  free closes the instance: `XCall_<name>_free` runs once if `_init` succeeded, then
+  `XCall_CtxFree`. Neither runs during a call. Output buffers outlive a reset; free
+  releases them.
+- A cancel of the statement sets `*cancelled`. A long call may poll it with
+  `xc_ctx_cancelled(ctx)` and return `XC_ERR_CANCELLED`; Go then reports the context's
+  error. The flag is set from a `context.AfterFunc` registered once per instance; closing
+  the instance stops it, and waits on a mutex for one that already started, before the
+  context is freed.
+- Go calls a function on whatever OS thread its goroutine runs on; nothing in the SDK is
+  thread-local.
+
 ### XCVector
 
 `XCVector` holds the fields of `pkg/container/vector.Vector` in the same order, each Go
 slice turned into a pointer and a length, followed by the buffer owner's capacities.
 
 ```c
-#define XC_ABI_VERSION 1
+#define XC_ABI_VERSION 2
 
 #define XC_FLAT  0                            /* vector.FLAT     */
 #define XC_CONST 1                            /* vector.CONSTANT */
@@ -131,7 +170,7 @@ The three classes, as the C side sees them:
 
 ### Types
 
-Every `types.T` is in `cgo/xcall/xcall_types.h`: an `XC_T_<name>` macro with the Go
+Every `types.T` is in `cgo/xcall/xcall_include/xcall_types.h`: an `XC_T_<name>` macro with the Go
 constant's name and value, `xc_type_len[256]` (`T.TypeLen`, 24 for varlena types) and
 `xc_type_varlena[256]`. The header is generated from `pkg/container/types` by
 `go test ./pkg/common/xcall -run TestTypesHeader -update`; the same test without `-update`
@@ -180,16 +219,18 @@ varlena output is also an input reads every long value it still needs before wri
 ### Errors
 
 A non-zero return is an SDK error code (`XC_ERR_NARGS`, `XC_ERR_TYPE`, `XC_ERR_NOMEM`,
-`XC_ERR_BAD_VEC`, `XC_ERR_DIM`, `XC_ERR_RUNTIME`). `XCall_StrError` maps a code to a static
-string; it keeps no per-thread state, so it is right even though two purego calls from one
-goroutine may run on different OS threads. Go reports
-`xcall XCall_<name> failed (<code>): <message>`. Domain checks the Go function already does
-(for example `checkXCallDistanceDomain`) stay in Go.
+`XC_ERR_BAD_VEC`, `XC_ERR_DIM`, `XC_ERR_RUNTIME`, `XC_ERR_CANCELLED`). `XCall_StrError`
+maps a code to a static string. A function may add its own message with
+`xc_ctx_error(ctx, fmt, ...)`, truncated to `err_cap` (1024 bytes); Go reads it after the
+failed call and clears it. Go reports `xcall XCall_<name> failed (<code>): <string>[: <message>]`,
+and `xcall XCall_<name> init failed ...` for a failed `_init`. Domain checks the Go function
+already does (for example `checkXCallDistanceDomain`) stay in Go.
 
 ### Load-time handshake
 
 `XCall_AbiInfo` reports `XC_ABI_VERSION`, `sizeof(XCVector)`, `sizeof(XCType)`, the offsets of
-`typ`, `data`, `area`, `length`, `nulls`, `flags` and `data_cap`, and the runtimes the
+`typ`, `data`, `area`, `length`, `nulls`, `flags` and `data_cap`, `sizeof(XCContext)` and the
+offsets of its `user`, `cancelled`, `err` and `err_cap`, and the runtimes the
 library was built with (`XC_RUNTIME_C`, `XC_RUNTIME_CUDA`). Go refuses a library whose
 numbers differ from its own, so a stale `xcall_sdk.so` fails to load with a clear message
 instead of corrupting memory in a query.
@@ -199,7 +240,7 @@ instead of corrupting memory in a query.
 A function is found by symbol: `XCall_<name>`, for example `XCall_l2distance_f32`. A kernel
 for another runtime has a suffix: `XCall_l2distance_f32_cuda`. Go builds the symbol from the
 builtin and the session's `cl_runtime` (`C`, the default, or `CUDA`), looks it up with
-`purego.Dlsym` once and caches it per process (a lock-free read after the first lookup). A missing symbol is an error at first use:
+`purego.Dlsym` once, with its `_init` and `_free` hooks, and caches it per process (a lock-free read after the first lookup). A missing symbol is an error at first use:
 "xcall function l2distance_f32 is not available for runtime CUDA". Any other runtime is
 "unsupported xcall runtime".
 
@@ -223,7 +264,10 @@ func Load(path string) error                // open, check XCall_AbiInfo, bind F
 func Loaded() bool
 func Runtimes() uint64                      // RuntimeC | RuntimeCUDA
 func Lookup(name, runtime string) (Func, error)
-func (f Func) Call(in, out []Vector) error
+func NewNative(fn Func) *Native              // an instance of fn: a Callable
+func (n *Native) Call(ctx context.Context, in, out []Vector) error
+func (n *Native) Reset()                    // close the instance, keep the outputs
+func (n *Native) Free()                     // close it and free the outputs
 func FreeVecs(vs []Vector)
 func RetainedBytes(vs []Vector) uint64      // sum of the SDK-held capacities
 
@@ -232,7 +276,12 @@ func (x *Vector) SetOutput(typ types.Type, length int)
 func (x *Vector) DataBytes() []byte         // reading an output
 func (x *Vector) AreaBytes() []byte
 func (x *Vector) IsNull(i int) bool
+func (x *Vector) NullWords() ([]uint64, int)
 ```
+
+`Callable` (`Call`, `Reset`, `Free`, `RetainedBytes`) is the interface a builtin runs an
+instance through; `Native` implements it for the SDK's functions, and the remote UDF
+runtimes of `docs/rfcs/20261215_xcall_remote_runtime.md` will implement it too.
 
 #### How a call reaches C
 
@@ -264,7 +313,8 @@ The result:
 
 No lookup or lock happens per call:
 
-- The SDK's own functions (`XCall_AbiInfo`, `XCall_FreeVec`, `XCall_StrError`) are resolved
+- The SDK's own functions (`XCall_AbiInfo`, `XCall_FreeVec`, `XCall_StrError`,
+  `XCall_CtxNew`, `XCall_CtxFree`) are resolved
   at `Load` and published once through an atomic pointer.
 - A `Func` carries its function pointer.
 - `Lookup` reads a copy-on-write symbol map without a lock.
@@ -294,22 +344,26 @@ null bitmap it returns a clean copy. It adds no field to `Vector`.
 
 ### Builtins over XCall
 
-`l2_distance_xc` and `l2_distance_sq_xc` use `newOpWithFree`:
+`l2_distance_xc` and `l2_distance_sq_xc` use `newCallableOp`: their op
+(`function.CallableOp`) holds an `xcall.Native` instance and runs inside the builtin
+executor (`colexec.FunctionExpressionExecutor`), so constant folding, partial selection and
+everything else the executor does still apply.
 
-- exec: a constant NULL argument gives an all-NULL result without a call. Otherwise each
-  argument becomes an input as is (FLAT, CONST or DICT), the output is set to float64 and
-  the batch length, and the kernel runs; it computes the NULLs (a NULL in either argument)
-  and rejects vectors of different dimensions. The values are copied into the function's
-  result vector, the output's NULL rows marked, and the distance domain checked as before.
-- reset: forget the bound symbol (the next execution may run under another `cl_runtime`);
-  keep the SDK buffers.
-- free: `xcall.FreeVecs` on the output.
-- retained bytes: `xcall.RetainedBytes`, so the SDK-held memory shows in the operator's
-  accounting though it is not in mpool.
-
-Copying into the Go result keeps the rule that a function's result vector is owned by its
-mpool. A later UDF path can instead wrap the SDK buffers as a read-only reference vector
-(nil mp), valid until the next call, without a copy.
+- Output (every row selected): each argument becomes an input as is (FLAT, CONST or DICT),
+  the output is set to float64 and the batch length, and the kernel runs; it computes the
+  NULLs (a NULL in either argument) and rejects vectors of different dimensions. The op
+  returns the kernel's output itself, as a read-only vector (`vector.ReferenceInto`, nil
+  mp, no copy) valid until the next call, reset or free, after the distance domain check.
+  A caller that takes the result (`EvalWithoutResultReusing`) gets a copy.
+- Eval (constant folding, a partial selection): the same call, with the values copied
+  into the executor's result vector.
+- NULLs, a constant NULL argument included, are the kernel's: no row is removed before
+  the call.
+- reset: close the instance and forget the bound symbol (the next execution may run under
+  another `cl_runtime`); keep the SDK buffers.
+- free: close the instance and `xcall.FreeVecs` on the output.
+- retained bytes: the output buffers and the open context, so the SDK-held memory shows in
+  the operator's accounting though it is not in mpool.
 
 The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the same with
 `_cuda` in a CUDA build. They accumulate in double as before.
@@ -318,9 +372,11 @@ The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the sa
 
 - `cgo/xcall/`: `xcall_sdk.h` (the interface, the only header a kernel author needs),
   `xcall_types.h` (generated), `xcall_sdk.c` (`XCall_AbiInfo`, `XCall_FreeVec`,
-  `XCall_StrError`, input check, output helpers), `l2distance.c`, `l2distance_cuda.c` and
+  `XCall_StrError`, `XCall_CtxNew`, `XCall_CtxFree`, `xc_ctx_error`, input check, output
+helpers), `l2distance.c`, `l2distance_cuda.c` and
   `xcall_cuda.h` (CUDA builds), and `xcall_test_kernels.c` (`XCall_test_copy`,
-  `XCall_test_inc_i64`, `XCall_test_fail`, used by the Go tests), and `usearch_search.c`
+  `XCall_test_inc_i64`, `XCall_test_fail`, `XCall_test_calls`, `XCall_test_badinit`,
+  `XCall_test_wait_cancel`, used by the Go tests), and `usearch_search.c`
   with `xcall_usearch.h` (the usearch filtered search, below). Its Makefile builds
   `xcall_sdk.so`, linked with `libusearch_c`; with `MO_CL_CUDA=1` it also links
   `cgo/cuda/cuda.o`.
@@ -438,8 +494,22 @@ skip, when it is missing):
 - `TestAliasing`: `XCall_test_inc_i64` with the output passed back as the input, four
   batches, NULLs kept.
 - `TestBadInput`: row-count mismatch, wrong type, wrong argument count.
+- `TestNativeInstanceLifecycle`: `_init` once per instance, its state kept across calls,
+  `_free` once on reset and on free, a new instance after a reset, outputs kept by reset
+  and released by free.
+- `TestNativeInitFailure`: a failed `_init` is the error, and `_free` never runs.
+- `TestNativeCancel`: a cancel reaches a running call through `cancelled`; a cancel after
+  the instance closed touches nothing.
+- `TestNativeMessage`: the message is truncated to the buffer and cleared once reported.
 
-`pkg/container/vector`: `TestNativeViewShiftedWindowNulls`, `TestNativeViewClasses`.
+`pkg/container/vector`: `TestNativeViewShiftedWindowNulls`, `TestNativeViewClasses`,
+`TestReferenceInto`. `pkg/common/bitmap`: `TestInitReadOnlyWords`.
+
+`pkg/sql/colexec`: `TestCallableBuiltinInExecutor` runs `l2_distance_xc` through the
+executor against `l2_distance`: every row (the kernel's read-only output), a partial
+selection, `EvalWithoutResultReusing`, under CASE, folded constants, across two statements,
+a constant NULL argument, and a parent folding over the folded call, with no mpool
+memory left.
 
 `pkg/sql/plan/function`: `TestXCallDistanceDomain`;
 `TestXCallL2DistanceLifecycle` compares `l2_distance_xc` / `l2_distance_sq_xc` with the Go
@@ -452,6 +522,60 @@ BVT: `test/distributed/cases/vector/vector_finite_extreme.sql` runs `l2_distance
 
 Not yet tested: the CUDA symbols. They compile, but this needs a GPU build (`pixi run`) to
 run.
+
+## User functions in C: `LANGUAGE C` and `LANGUAGE LIB`
+
+A user function can be native code on the same interface
+(`docs/rfcs/20261215_xcall_remote_runtime.md`, section 9). Only the sys account's
+`root` or `moadmin` creates one; `[xcall] c-udf = false` turns both languages off. The CNs
+of one process must have the same `[xcall]` C function settings.
+
+```sql
+-- per row; NULL rows never reach it
+CREATE FUNCTION c_add(a bigint, b bigint) RETURNS bigint
+LANGUAGE C AS 'int64_t add(int64_t a, int64_t b) { return a + b; }'
+HANDLER 'add' RETURNS NULL ON NULL INPUT;
+
+-- per row, NULLs as flags: a NULL argument reads 0; NULL only when both are
+CREATE FUNCTION c_sum(a bigint, b bigint) RETURNS bigint
+LANGUAGE C AS 'int64_t sum(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) {
+  if (a_null && b_null) { *r_null = true; return 0; }
+  return a + b;
+}'
+HANDLER 'sum';
+
+-- per batch: an XCall function (and optional sum_init/sum_free hooks)
+CREATE FUNCTION l_label(a bigint) RETURNS varchar(16)
+LANGUAGE LIB AS 'labels.so' HANDLER 'label' MODE VECTOR;
+```
+
+- A `SCALAR` handler (the default mode) takes and returns `bool`, `int8_t` to `int64_t`,
+  `uint8_t` to `uint64_t`, `float` or `double`. Unless the function is `RETURNS NULL ON NULL
+  INPUT`, each argument is followed by a `bool` NULL flag (a NULL argument's value is 0) and
+  the last parameter is `bool *r_null`, cleared before each row. A generated wrapper calls
+  it per row, compiled per pattern of argument classes (FLAT, CONST, DICT).
+- A `VECTOR` handler is an XCall function with the signature and hooks above; besides the
+  `SCALAR` types it may take and return character and byte strings (`char`, `varchar`,
+  `text`, `binary`, `varbinary`, `blob`) and vectors (`vecf32`, `vecf64`), and return
+  several values (`RETURNS (q bigint, r bigint)`).
+- The headers ship beside the SDK as `lib/xcall_include/` (`cgo/xcall/xcall_include/` in
+  the source tree): `xcall_sdk.h` and `xcall_types.h`, which a `LIB` author compiles
+  against, and in `jit/` the standard headers of `LANGUAGE C`.
+- `LANGUAGE C` source is compiled in the CN by libtcc (`lib/libtcc.so` beside the SDK)
+  against those headers only, never the host's. Each source starts with an implicit
+  `#include <xcall_c.h>`, which includes `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`,
+  `<limits.h>`, `<string.h>`, `<stdlib.h>`, `<math.h>` and `<xcall_sdk.h>`; including
+  them again is harmless, and no other header exists. It may call the functions they
+  declare: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`,
+  `malloc`, `calloc`, `realloc`, `free`, `abs`, `llabs` and the common `<math.h>`
+  functions. Names starting with `xc__` are reserved.
+- `LANGUAGE LIB` paths are relative to `[xcall] c-lib-dir` and must resolve inside it. A
+  library stays loaded until the CN restarts. A `VECTOR` library that calls `xc_out_*`
+  links `xcall_sdk.so`.
+- These `[xcall]` settings are read from the CN's configuration (`cn.toml` of a launch
+  configuration).
+- `[xcall] jit-cache-idle` (10 minutes) and `jit-cache-max-units` (1024) bound the compiled
+  code a CN keeps unused.
 
 ## Phases
 

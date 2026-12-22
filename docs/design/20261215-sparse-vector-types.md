@@ -332,7 +332,7 @@ an explicit switch falls to its `default`, which in several places panics.
 | `types/typeswitch_test.go` `TestTypeSwitchFamilies` + `testdata/typeswitch_baseline.txt` | a switch naming some sparse ids names all six, or is tagged `typeswitch:partial`; the baseline may not grow |
 | `types/compare_raw_test.go` | a `rawCompareRows` row or an entry in `rawCompareUnsupported` |
 | `vector/type_ops_test.go` (incl. `TestConstSetCoversTypeOps`) | a `typeOpsRows` row and a `getConstSetFunction` case |
-| `common/xcall/types_header_test.go` | regenerate `cgo/xcall/xcall_types.h` with `-update` |
+| `common/xcall/types_header_test.go` | regenerate `cgo/xcall/xcall_include/xcall_types.h` with `-update` |
 | `parsers/dialect/mysql/keyword_policy_test.go` | the six keywords listed as non-reserved |
 
 ### Group 2: needs a sparse case
@@ -367,4 +367,4 @@ an explicit switch falls to its `default`, which in several places panics.
 | Operators | `colexec/top/top.go:505`; `aggexec/percentile.go:87`; `aggexec/minmax2.go:109` (MIN/MAX on sparse rejected) |
 | External formats | `external/parquet.go` (list mapping), `external/hive_partition_fill.go:228`, `frontend/export_parquet.go:350` |
 | Vector indexes | already excluded by each plugin's `SupportedVectorTypes()` (`indexplugin/catalog/hooks.go:59`); `vectorindex/quantizer/quantizer.go` must never receive sparse; `apply_indices_vector.go:1569` (cast stripping uses `IsArray`) to be re-checked |
-| Python UDF | already rejected by the whitelist in `udf/python/arrow.go:97` |
+| Python UDF | already rejected by the whitelist in `xcall/remote/arrow.go` |

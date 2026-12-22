@@ -280,10 +280,12 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 		},
 	}
 
+	before := mpool.ReportMemUsage("compile")
 	runtime.SetGlobalVariables(rt.MOProtocolVersion, defines.MORPCVersion17)
 	compile, err := receiver.newCompile()
 	require.Error(t, err)
 	require.Nil(t, compile)
+	require.Equal(t, before, mpool.ReportMemUsage("compile"))
 
 	runtime.SetGlobalVariables(rt.MOProtocolVersion, defines.MORPCVersion18)
 	compile, err = receiver.newCompile()
@@ -312,6 +314,7 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 	require.NotPanics(t, compile.Release)
 	require.Nil(t, remoteParams.GetData())
 	require.Nil(t, remoteParams.GetArea())
+	require.Equal(t, before, mpool.ReportMemUsage("compile"))
 }
 
 func TestHandlePipelineMessage_ReleasesCompileOnDecodeError(t *testing.T) {
@@ -349,9 +352,25 @@ func TestHandlePipelineMessage_ReleasesCompileOnDecodeError(t *testing.T) {
 		scopeData: []byte{0xff},
 	}
 
+	before := mpool.ReportMemUsage("compile")
 	err := handlePipelineMessage(receiver)
 	require.Error(t, err)
+	require.Equal(t, before, mpool.ReportMemUsage("compile"))
 	require.Empty(t, messageCenter.StmtIDToBoard, "compile cleanup should unregister the remote message board on decode errors")
+
+	receiver.procBuildHelper.remoteFragmentCounts = map[string]uint32{"test-addr": 1}
+	receiver.procBuildHelper.remoteExecutionID = uuid.New()
+	require.Error(t, handlePipelineMessage(receiver))
+	require.Equal(t, before, mpool.ReportMemUsage("compile"))
+	require.Empty(t, messageCenter.StmtIDToBoard)
+
+	// A malformed transaction ID panics during construction, before the
+	// caller has received the pool owner.
+	badTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	badTxn.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte{1}})
+	receiver.procBuildHelper.txnOperator = badTxn
+	require.Panics(t, func() { _, _ = receiver.newCompile() })
+	require.Equal(t, before, mpool.ReportMemUsage("compile"))
 }
 
 // TestGenerateProcessHelper_WithSnapshot tests process helper generation from snapshot.

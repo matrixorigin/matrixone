@@ -753,6 +753,7 @@ func (c *Controller) AssembleDB(ctx context.Context) (err error) {
 		db.BGCheckpointRunner.GetDirtyCollector(),
 		db.IsReplayMode(),
 		checkpoint.WithFlusherInterval(db.Opts.CheckpointCfg.FlushInterval),
+		checkpoint.WithEarlyTableFlushCheck(db.Opts.CheckpointCfg.EarlyTableFlushCheck),
 		checkpoint.WithFlusherCronPeriod(db.Opts.CheckpointCfg.ScanInterval),
 	)
 

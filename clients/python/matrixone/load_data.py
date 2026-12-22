@@ -24,6 +24,13 @@ from ._sql_literals import sql_identifier, sql_string_token
 from ._utils import get_table_name, stage_file_uri
 
 
+def _stage_load_uri(stage_name, filename, options):
+    # Inline loaders would use the generated URI as the data itself.
+    if options.get('inline'):
+        raise ValueError('Stage file loads do not support inline=True')
+    return stage_file_uri(stage_name, filename)
+
+
 class LoadDataFormat(str, Enum):
     """Supported file formats for LOAD DATA"""
 
@@ -637,7 +644,7 @@ class LoadDataManager(BaseLoadDataManager):
                 table='users', sep='\\t', skiprows=1)
         """
         # Build stage path
-        stage_path = stage_file_uri(stage_name, filename)
+        stage_path = _stage_load_uri(stage_name, filename, kwargs)
 
         # Delegate to read_csv
         return self.read_csv(
@@ -898,7 +905,7 @@ class LoadDataManager(BaseLoadDataManager):
 
             client.load_data.read_json_stage('s3_stage', 'events.jsonl', table='events')
         """
-        stage_path = stage_file_uri(stage_name, filename)
+        stage_path = _stage_load_uri(stage_name, filename, kwargs)
         return self.read_json(
             filepath_or_buffer=stage_path,
             table=table,
@@ -1530,7 +1537,7 @@ class AsyncLoadDataManager(BaseLoadDataManager):
         **kwargs,
     ):
         """Async version of read_csv_stage (pandas-style)"""
-        stage_path = stage_file_uri(stage_name, filename)
+        stage_path = _stage_load_uri(stage_name, filename, kwargs)
         return await self.read_csv(
             filepath_or_buffer=stage_path,
             table=table,
@@ -1558,7 +1565,7 @@ class AsyncLoadDataManager(BaseLoadDataManager):
         **kwargs,
     ):
         """Async version of read_json_stage (pandas-style)"""
-        stage_path = stage_file_uri(stage_name, filename)
+        stage_path = _stage_load_uri(stage_name, filename, kwargs)
         return await self.read_json(
             filepath_or_buffer=stage_path,
             table=table,

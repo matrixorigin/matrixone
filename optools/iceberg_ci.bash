@@ -588,6 +588,35 @@ PY
   log "report artifacts verified under $dir"
 }
 
+selftest_blank_sql() (
+  cd "$1"
+  cat >blank.json <<'JSON'
+[
+  {
+    "id": "blank-query",
+    "engines": [
+      {"name": "mo", "command_template": "touch started # {sql}", "sql": " select 1 "},
+      {"name": "ref", "command_template": "printf '%s' {sql}", "sql": " \t\n"}
+    ]
+  }
+]
+JSON
+  local runner=(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py"
+    --profile selftest --scenario-file blank.json --report-dir blank-report)
+  local mode output status
+  for mode in execute validate; do
+    if [[ "$mode" == validate ]]; then
+      runner+=(--validate-only)
+    fi
+    status=0
+    output="$("${runner[@]}" 2>&1)" || status=$?
+    [[ "$status" == 1 && "$output" == *"blank-query engine ref sql must not be whitespace-only"* ]] ||
+      die "unexpected blank SQL result ($mode, exit $status): $output"
+    [[ ! -e started && ! -e blank-report ]] || die "external runner started before validating all queries"
+  done
+  rm -f blank.json
+)
+
 selftest_external_runner() {
   local tmp_dir="${REPORT_DIR}/external-runner-selftest"
   local scenario_file="${tmp_dir}/scenarios.json"
@@ -631,18 +660,27 @@ selftest_external_runner() {
     "engines": [
       {
         "name": "mo",
-        "command_template": "printf 'ICEBERG_RESIDENCY_DENIED: denied secret=raw-secret-key s3://bucket/private/path\\n'; exit 7 # {sql}",
-        "sql": "select 1",
-        "expect_error_contains": "ICEBERG_RESIDENCY_DENIED"
+        "command_template": "test {sql} = 'select 1' && printf 'ICEBERG_RESIDENCY_DENIED: denied secret=raw-secret-key s3://bucket/private/path\\n'; exit 7",
+        "sql": "${ICEBERG_SELFTEST_SQL}",
+        "expect_error_contains": "${ICEBERG_SELFTEST_ERROR}"
       }
     ]
   }
 ]
 JSON
-  run python3 "${ROOT_DIR}/optools/iceberg_external_runner.py" \
-    --profile selftest \
-    --scenario-file "$scenario_file" \
-    --report-dir "$tmp_dir"
+  local runner=(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py"
+    --profile selftest --scenario-file "$scenario_file")
+  local key output
+  for key in ICEBERG_SELFTEST_SQL ICEBERG_SELFTEST_ERROR; do
+    if output="$(env ICEBERG_SELFTEST_SQL='select 1' ICEBERG_SELFTEST_ERROR=ICEBERG_RESIDENCY_DENIED \
+        "$key=" "${runner[@]}" --report-dir "$tmp_dir/invalid" 2>&1)"; then
+      die "external runner accepted empty $key"
+    fi
+    [[ "$output" == *"missing environment variables: $key"* ]] || die "missing diagnostic for empty $key"
+    [[ ! -e "$tmp_dir/invalid" ]] || die "external runner started before validating $key"
+  done
+  ICEBERG_SELFTEST_SQL='select 1' ICEBERG_SELFTEST_ERROR=ICEBERG_RESIDENCY_DENIED \
+    run "${runner[@]}" --report-dir "$tmp_dir"
   rm -f "$scenario_file"
   local old_expected="${MO_ICEBERG_EXTERNAL_EXPECTED_TESTS:-}"
   export MO_ICEBERG_EXTERNAL_EXPECTED_TESTS="ICE-TEST-124 ICE-TEST-135"
@@ -653,6 +691,7 @@ JSON
   else
     unset MO_ICEBERG_EXTERNAL_EXPECTED_TESTS
   fi
+  selftest_blank_sql "$tmp_dir"
 }
 
 external_expected_tests_for_profile() {

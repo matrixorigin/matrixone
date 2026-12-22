@@ -41,6 +41,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 )
 
+func TestShowPluginsFilterPrivileges(t *testing.T) {
+	plain := &tree.ShowTarget{Type: tree.ShowPlugins}
+	require.Equal(t, objectTypeNone, determinePrivilegeSetOfStatement(plain).objectType())
+	for _, filtered := range []*tree.ShowTarget{
+		{Type: tree.ShowPlugins, Where: &tree.Where{}},
+		{Type: tree.ShowPlugins, Like: &tree.ComparisonExpr{}},
+	} {
+		require.Equal(t, determinePrivilegeSetOfStatement(&tree.Select{}), determinePrivilegeSetOfStatement(filtered))
+		ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(t.Context(), nil, filtered, nil)
+		require.Error(t, err)
+		require.False(t, ok)
+	}
+	require.Equal(t, objectTypeNone, determinePrivilegeSetOfStatement(&tree.ShowTarget{Type: tree.ShowEvents}).objectType())
+}
+
 func TestFormatComStatistics(t *testing.T) {
 	require.Equal(t,
 		"Uptime: 4  Threads: 2  Questions: 10  Slow queries: 0  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: 2.500",
@@ -442,6 +457,34 @@ func TestRecordStatementFinalBoundaryRedactsComposedDiagnostics(t *testing.T) {
 			require.False(t, strings.Contains(string(ses.tStmt.Statement), dummy), "%s: telemetry kept the password: %q", where, ses.tStmt.Statement)
 		}
 	}
+
+	t.Run("prepared text uses session SQL mode", func(t *testing.T) {
+		const mode = "NO_BACKSLASH_ESCAPES"
+		ses := newSession(1024)
+		defer ses.Close()
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", mode))
+		sql := "prepare p1 from 'create user u1 identified with mysql_native_password by ''" + dummy + "\\'''"
+		stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, 1, mode)
+		require.NoError(t, err)
+		ui := &UserInput{sql: sql}
+		records, err := ui.sqlForRecord(ctx, sessionSQLModeForParser(ses), 1)
+		require.NoError(t, err)
+		require.Len(t, records, 1)
+		cw := mock_frontend.NewMockComputationWrapper(gomock.NewController(t))
+		cw.EXPECT().GetUUID().Return(make([]byte, 16))
+		cw.EXPECT().GetAst().Return(stmt)
+		cw.EXPECT().BinaryExecute().Return(false, "")
+		_, err = RecordStatement(ctx, ses, ses.GetProc(), cw, time.Now(), records[0], constant.ExternSql, true)
+		require.NoError(t, err)
+		require.NotNil(t, ses.tStmt)
+		assertClean(t, "prepared record", ses)
+		require.Contains(t, ses.GetSqlOfStmt(), "******")
+		require.Contains(t, ses.GetSqlOfStmt(), "prepare p1")
+	})
+	t.Run("uncertain account text", func(t *testing.T) {
+		incomplete := "create user u1 identified by '" + dummy
+		require.Equal(t, redactedPasswordLiteral, redactStatementTextForLogging(nil, incomplete))
+	})
 
 	// Execute of a prepared account DDL: the text is envStmt + prepared SQL +
 	// parameter values, assembled after the first redaction pass. Sweep the

@@ -22,6 +22,9 @@ import (
 	"strings"
 	"testing"
 
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -851,9 +854,9 @@ func TestPersistSQLReplacePublishesNextImmutableRevision(t *testing.T) {
 // A Starlark function publishes revisions under the same in-process contract
 // as SQL, with its own fingerprint; the language must match on both sides.
 func TestReadSQLRevisionReadsScriptRevisions(t *testing.T) {
-	starlarkBody, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	starlarkBody, err := starlarkudf.EncodeBody(starlarkudf.NewBody("", "def main(v): return v + 1"))
 	require.NoError(t, err)
-	jqBody, err := function.EncodeJqRoutineBody(function.NewJqRoutineBody("$value + 1", []string{"value"}))
+	jqBody, err := jqudf.EncodeBody(jqudf.NewBody("$value + 1", []string{"value"}))
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		language, label, body string
@@ -1497,7 +1500,7 @@ func TestValidateRestoredSharedCatalogHeadsChecksSQLRevision(t *testing.T) {
 func TestValidateRestoredSharedCatalogHeadsChecksInProcessRevision(t *testing.T) {
 	argTypes := `["bigint"]`
 	retType := "bigint"
-	starlark, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	starlark, err := starlarkudf.EncodeBody(starlarkudf.NewBody("", "def main(v): return v + 1"))
 	require.NoError(t, err)
 	aggregate := `{"definition_schema_version":1,"stype":[{"oid":23,"width":64,"scale":-1}],"sfunc":{"builtin":"+"}}`
 	for _, c := range []struct{ language, body string }{

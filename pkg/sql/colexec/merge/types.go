@@ -28,7 +28,6 @@ var _ vm.Operator = new(Merge)
 
 type container struct {
 	receiver             *process.PipelineSignalReceiver
-	materializedPosition int
 	materializedReleased bool
 	// Materialized readers return independent, caller-owned batches. Most
 	// consumers release those batches themselves, but pass-through and join
@@ -159,8 +158,10 @@ func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) 
 
 func (merge *Merge) cleanMaterializedBatch(proc *process.Process) {
 	if merge.ctr.materializedBatch != nil {
-		// Next returns batches in the source's reader pool.
+		// Next returns batches in the source's reader pool. Free the batch
+		// before telling the source, which may then read the next one.
 		merge.ctr.materializedBatch.Clean(merge.MaterializedSource.ReaderMP())
+		merge.MaterializedSource.ReleaseBatch(merge.ctr.materializedBatch)
 		merge.ctr.materializedBatch = nil
 	}
 }

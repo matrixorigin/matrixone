@@ -852,6 +852,34 @@ func TestCollectRestoreSourceTableInfos(t *testing.T) {
 	})
 }
 
+func TestResolveSnapshotDatabaseID(t *testing.T) {
+	bh := &backgroundExecTest{}
+	bh.init()
+	const sysSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 0;"
+	const tenantSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 42;"
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}})
+	bh.sql2result[tenantSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(202)}})
+
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	id, err := resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.NoError(t, err)
+	require.Equal(t, uint64(101), id)
+	routed := defines.AttachAccountId(ctx, 42)
+	id, err = resolveSnapshotDatabaseID(routed, bh, "shared")
+	require.NoError(t, err)
+	require.Equal(t, uint64(202), id)
+
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase(nil)
+	_, err = resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.ErrorContains(t, err, "database shared does not exist")
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}, {uint64(303)}})
+	_, err = resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.ErrorContains(t, err, "ambiguous snapshot database")
+	_, err = resolveSnapshotDatabaseID(t.Context(), bh, "shared")
+	require.Error(t, err)
+	require.Equal(t, []string{sysSQL, tenantSQL, sysSQL, sysSQL}, bh.executedSQLs)
+}
+
 func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 	const (
 		snapshotTS = int64(100)

@@ -103,6 +103,17 @@ func WithTaskStorageFactory(factory taskservice.TaskStorageFactory) Option {
 	}
 }
 
+// WithEmbeddedHeartbeatWakeup lets a single-TN test cluster share the
+// existing heartbeat signal with its local HAKeeper. The cluster owns this
+// buffered channel and never closes it, including across service restarts.
+func WithEmbeddedHeartbeatWakeup(wakeup chan struct{}) Option {
+	return func(s *store) {
+		if cap(wakeup) > 0 {
+			s.heartbeatWakeup = wakeup
+		}
+	}
+}
+
 // WithConfigData saves the data from the config file
 func WithConfigData(data map[string]*logservicepb.ConfigItem) Option {
 	return func(s *store) {

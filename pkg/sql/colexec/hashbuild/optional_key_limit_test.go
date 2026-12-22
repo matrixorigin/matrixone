@@ -40,17 +40,26 @@ func TestOptionalRuntimeFilterKeyByteLimitPublication(t *testing.T) {
 		keys[i] = strings.Repeat("x", 505) + fmt.Sprintf("%07d", i)
 	}
 	overLimit := append(append([]string(nil), keys...), strings.Repeat("y", 512))
+	hiveKeys := make([]string, runtimefilter.HiveMaxKeys)
+	for i := range hiveKeys {
+		hiveKeys[i] = fmt.Sprintf("hive-%04d", i)
+	}
 	for _, tc := range []struct {
 		name     string
 		values   []string
 		hashOnPK bool
 		want     int32
+		hive     bool
 	}{
-		{"boundary", []string{strings.Repeat("x", 512)}, false, message.RuntimeFilter_IN},
-		{"over_boundary", []string{strings.Repeat("x", 513)}, false, message.RuntimeFilter_PASS},
-		{"wide_external_value", []string{strings.Repeat("x", 1<<20)}, false, message.RuntimeFilter_PASS},
-		{"full_count_and_width", keys, true, message.RuntimeFilter_IN},
-		{"over_count", overLimit, true, message.RuntimeFilter_PASS},
+		{"boundary", []string{strings.Repeat("x", 512)}, false, message.RuntimeFilter_IN, false},
+		{"over_boundary", []string{strings.Repeat("x", 513)}, false, message.RuntimeFilter_PASS, false},
+		{"wide_external_value", []string{strings.Repeat("x", 1<<20)}, false, message.RuntimeFilter_PASS, false},
+		{"full_count_and_width", keys, true, message.RuntimeFilter_IN, false},
+		{"over_count", overLimit, true, message.RuntimeFilter_PASS, false},
+		{"hive_key_at_limit", []string{strings.Repeat("x", runtimefilter.HiveMaxKeyBytes)}, false, message.RuntimeFilter_IN, true},
+		{"hive_key_over_limit", []string{strings.Repeat("x", runtimefilter.HiveMaxKeyBytes+1)}, false, message.RuntimeFilter_PASS, true},
+		{"hive_full_count", hiveKeys, true, message.RuntimeFilter_IN, true},
+		{"hive_over_count", append(append([]string(nil), hiveKeys...), "last"), true, message.RuntimeFilter_PASS, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			typ := types.T_varchar.ToType()
@@ -59,6 +68,10 @@ func TestOptionalRuntimeFilterKeyByteLimitPublication(t *testing.T) {
 			fixture.arg.HashOnPK = tc.hashOnPK
 			fixture.arg.RuntimeFilterSpec = rawRuntimeFilterSpec(fixture.arg.JoinMapTag+812, 128, typ)
 			fixture.arg.OptionalRuntimeFilterMaxKeyBytes = 512
+			if tc.hive {
+				fixture.arg.OptionalRuntimeFilterMaxKeyBytes = runtimefilter.HiveMaxKeyBytes
+				fixture.arg.RuntimeFilterSpec.UpperLimit = runtimefilter.HiveMaxKeys
+			}
 			fixture.arg.SetChildren([]vm.Operator{fixture.marg})
 			require.NoError(t, fixture.marg.Prepare(fixture.proc))
 			require.NoError(t, fixture.arg.Prepare(fixture.proc))

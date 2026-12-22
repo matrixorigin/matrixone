@@ -128,10 +128,13 @@ func (s *hllSketch) ensureRegisters() error {
 }
 
 func (s *hllSketch) Insert(value []byte) {
+	s.insertHash(metro.Hash64(value, 1337))
+}
+
+func (s *hllSketch) insertHash(hash uint64) {
 	if s == nil || len(s.regs) != hllRegisterCnt {
 		panic(mpool.ErrAllocationAccountInvariant)
 	}
-	hash := metro.Hash64(value, 1337)
 	index := hash >> (64 - hllPrecision)
 	word := hash<<hllPrecision | 1<<(hllPrecision-1)
 	rank := byte(bits.LeadingZeros64(word) + 1)
@@ -558,6 +561,10 @@ func canonicalValueNeedsScratch(typ types.Type) bool {
 	}
 }
 
+func hllInsertUsesRawValue(typ types.Type) bool {
+	return !hllAddUsesCanonicalTypedKey(typ)
+}
+
 // hllAddUsesCanonicalTypedKey reports whether HLL_ADD_AGG over arg hashes
 // the typed SQL equivalence key (hash version 4). HLL_ADD_AGG output is
 // persisted and consumed by HLL_MERGE_AGG. Vector, JSON, CHAR, FLOAT and
@@ -650,9 +657,38 @@ func hllReserveFill(arg types.Type) func(s *States, offset int, groups []uint64,
 }
 
 func hllInsertStep(arg types.Type) StepFunc {
+	return hllInsertStepWithHash(arg, metro.Hash64)
+}
+
+func hllInsertStepWithHash(
+	arg types.Type,
+	hashBytes func([]byte, uint64) uint64,
+) StepFunc {
 	scratched := canonicalValueNeedsScratch(arg)
+	raw := hllInsertUsesRawValue(arg)
 	return func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 		vec := args[0]
+		if raw && vec.IsConst() {
+			var hash uint64
+			hashed := false
+			for i, group := range groups {
+				row := offset + i
+				if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+					continue
+				}
+				chunk, y := s.Pos(group - 1)
+				obj, err := s.Object(chunk, y)
+				if err != nil {
+					return err
+				}
+				if !hashed {
+					hash = hashBytes(vec.GetRawBytesAt(row), 1337)
+					hashed = true
+				}
+				obj.(*hllSketch).insertHash(hash)
+			}
+			return nil
+		}
 		for i, group := range groups {
 			row := offset + i
 			if group == GroupNotMatched || vec.IsNull(uint64(row)) {

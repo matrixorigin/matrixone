@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,11 @@ XC_EXPORT int32_t XCall_AbiInfo(XCAbiInfo *info) {
     info->off_nulls = (int32_t)offsetof(XCVector, nulls);
     info->off_flags = (int32_t)offsetof(XCVector, flags);
     info->off_data_cap = (int32_t)offsetof(XCVector, data_cap);
+    info->sizeof_context = (int32_t)sizeof(XCContext);
+    info->off_ctx_user = (int32_t)offsetof(XCContext, user);
+    info->off_ctx_cancelled = (int32_t)offsetof(XCContext, cancelled);
+    info->off_ctx_err = (int32_t)offsetof(XCContext, err);
+    info->off_ctx_err_cap = (int32_t)offsetof(XCContext, err_cap);
     info->runtimes = XC_RUNTIME_C;
 #ifdef MO_CL_CUDA
     info->runtimes |= XC_RUNTIME_CUDA;
@@ -54,19 +60,44 @@ XC_EXPORT void XCall_FreeVec(XCVector *vecs, int32_t nVecs) {
     }
 }
 
-#define XC_ERR_DETAIL_SIZE 256
+/* A context is one allocation: the struct, the cancel flag (padded to 8
+ * bytes) and the message buffer, so every pointer in it stays valid for as
+ * long as the context lives. */
+#define XC_CTX_FLAG_SIZE 8
+#define XC_CTX_MIN_ERR   64
 
-static _Thread_local char xc_err_detail[XC_ERR_DETAIL_SIZE];
-static _Thread_local char xc_err_detail_out[XC_ERR_DETAIL_SIZE];
-
-void xc_set_err_detail(const char *msg) {
-    snprintf(xc_err_detail, sizeof(xc_err_detail), "%s", msg);
+XC_EXPORT XCContext *XCall_CtxNew(uint64_t err_cap) {
+    if (err_cap < XC_CTX_MIN_ERR) {
+        err_cap = XC_CTX_MIN_ERR;
+    }
+    if (err_cap > ((uint64_t)1 << 20)) {
+        return NULL;
+    }
+    uint8_t *p = (uint8_t *)calloc(1, sizeof(XCContext) + XC_CTX_FLAG_SIZE + err_cap);
+    if (p == NULL) {
+        return NULL;
+    }
+    XCContext *ctx = (XCContext *)p;
+    ctx->struct_size = sizeof(XCContext);
+    ctx->abi_version = XC_ABI_VERSION;
+    ctx->cancelled = (const volatile int32_t *)(p + sizeof(XCContext));
+    ctx->err = (char *)(p + sizeof(XCContext) + XC_CTX_FLAG_SIZE);
+    ctx->err_cap = err_cap;
+    return ctx;
 }
 
-XC_EXPORT const char *XCall_ErrDetail(void) {
-    memcpy(xc_err_detail_out, xc_err_detail, sizeof(xc_err_detail_out));
-    xc_err_detail[0] = '\0';
-    return xc_err_detail_out;
+XC_EXPORT void XCall_CtxFree(XCContext *ctx) {
+    free(ctx);
+}
+
+XC_EXPORT void xc_ctx_error(XCContext *ctx, const char *fmt, ...) {
+    if (ctx == NULL || ctx->err == NULL || ctx->err_cap == 0) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(ctx->err, ctx->err_cap, fmt, ap);
+    va_end(ap);
 }
 
 XC_EXPORT const char *XCall_StrError(int32_t rc) {
@@ -85,6 +116,8 @@ XC_EXPORT const char *XCall_StrError(int32_t rc) {
         return "vector dimensions differ";
     case XC_ERR_RUNTIME:
         return "accelerator runtime failure";
+    case XC_ERR_CANCELLED:
+        return "cancelled";
     case XC_ERR_TEST:
         return "test failure";
     default:

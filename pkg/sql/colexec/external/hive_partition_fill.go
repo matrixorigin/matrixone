@@ -46,6 +46,28 @@ func (param *ExternalParam) refreshPartitionValues(proc *process.Process) error 
 	if param.Extern == nil || !param.Extern.HivePartitioning {
 		return nil
 	}
+	if param.Extern.HiveTable != nil {
+		files := param.Extern.HiveFiles
+		if files == nil {
+			return moerr.NewInvalidInput(proc.Ctx, "Hive catalog scan has no registered files")
+		}
+		index, ok := files.FilePartition[param.Fileparam.Filepath]
+		if !ok || index < 0 || index >= len(files.Values) || len(files.Values[index]) != len(param.Extern.HivePartitionCols) {
+			return moerr.NewInvalidInput(proc.Ctx, "missing or inconsistent registered Hive partition")
+		}
+		values := make(map[string]string, len(files.Values[index]))
+		for i, value := range files.Values[index] {
+			key := strings.ToLower(param.Extern.HivePartitionCols[i])
+			if value == nil {
+				values[key] = HiveDefaultPartition
+			} else {
+				values[key] = *value
+			}
+		}
+		// The configured HMS default partition marker is reserved for SQL NULL.
+		param.currentPartValues = values
+		return param.validatePartitionValues(proc)
+	}
 	values, err := ExtractPartitionValues(
 		param.Fileparam.Filepath,
 		param.Extern.Filepath,

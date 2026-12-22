@@ -146,6 +146,8 @@ func initFileServiceMetrics() {
 	registry.MustRegister(FSObjectStorageRequestsGauge)
 	registry.MustRegister(FSObjectStorageMemoryGauge)
 	registry.MustRegister(FSObjectStorageRoom)
+	registry.MustRegister(FSFillBodyFirstByte, FSFillBodyGap, FSFillWaiterDuration, FSFillWaiters,
+		FSFillRecovery, FSFillAttempts, FSFillCloseDuration)
 
 	registry.MustRegister(FSHTTPTraceCounter)
 	registry.MustRegister(S3ConnActiveGauge)
@@ -287,6 +289,7 @@ func initRPCMetrics() {
 	registry.MustRegister(rpcClientActiveGauge)
 
 	registry.MustRegister(rpcBackendConnectDurationHistogram)
+	registry.MustRegister(rpcBackendConnectAttemptDurationHistogram)
 	registry.MustRegister(rpcWriteDurationHistogram)
 	registry.MustRegister(rpcWriteLatencyDurationHistogram)
 	registry.MustRegister(rpcBackendDoneDurationHistogram)

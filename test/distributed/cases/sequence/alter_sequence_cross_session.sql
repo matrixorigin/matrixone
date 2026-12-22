@@ -40,4 +40,38 @@ alter sequence seq_cs_03 increment by 2;
 insert into t_cs_03(v) values (20);
 select id,v from t_cs_03;
 
+-- Only NEXTVAL advances the last issued position. A wide increment must
+-- exhaust instead of reusing the existing primary key.
+create sequence edge as int minvalue 1 maxvalue 10 start 3 no cycle;
+create table issued(id int primary key);
+insert into issued values (nextval('edge'));
+alter sequence edge increment by 4294967296;
+insert into issued values (nextval('edge'));
+alter sequence edge cycle;
+insert into issued values (nextval('edge'));
+select id from issued order by id;
+
+-- A replacement belongs to the DDL transaction until commit. A rollback
+-- restores the old generation, whose allocations remain autonomous.
+set autocommit=0;
+alter sequence edge increment by 2;
+select nextval('edge') as v;
+rollback;
+set autocommit=1;
+select nextval('edge') as v;
+set autocommit=0;
+alter sequence edge increment by 2;
+select setval('edge',4,true) as v;
+commit;
+set autocommit=1;
+select nextval('edge') as v;
+
+alter sequence edge start 0;
+select setval('edge',999999999999999999999,true) as v;
+select currval('edge') as v;
+prepare p from 'alter sequence if exists edge increment by 1';
+drop sequence edge;
+execute p;
+deallocate prepare p;
+
 drop database issue30371;

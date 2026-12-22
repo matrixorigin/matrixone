@@ -380,6 +380,28 @@ func assertRoutineRestore(
 	assertRestoredRoutineValues(reader, tableRows, value, catalog, missing)
 }
 
+// The restore can spend most of its query budget replaying data. Observe
+// the actual server waiter before sending KILL, or surface an early SQL error
+// instead of reporting a second, shorter polling timeout.
+func waitForRestoreBarrier(t *testing.T, ctx context.Context, waiters string, done <-chan error) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("restore finished before %s: %v", waiters, err)
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", waiters, ctx.Err())
+		case <-ticker.C:
+			count, _, enabled := fault.TriggerFault(waiters)
+			if enabled && count == 1 {
+				return
+			}
+		}
+	}
+}
+
 func killDatabaseRoutineRestore(t *testing.T, ctx context.Context, writer *sql.DB, restore, barrier string) {
 	t.Helper()
 	conn, err := writer.Conn(ctx)
@@ -400,10 +422,7 @@ func killDatabaseRoutineRestore(t *testing.T, ctx context.Context, writer *sql.D
 		_, err := conn.ExecContext(queryCtx, restore)
 		done <- err
 	}()
-	require.Eventually(t, func() bool {
-		count, _, enabled := fault.TriggerFault(waiters)
-		return enabled && count == 1
-	}, 10*time.Second, 10*time.Millisecond, "restore stalled before the post-replay barrier")
+	waitForRestoreBarrier(t, queryCtx, waiters, done)
 	execSQLRequire(t, ctx, writer, fmt.Sprintf("kill query %d", connectionID))
 	select {
 	case err := <-done:

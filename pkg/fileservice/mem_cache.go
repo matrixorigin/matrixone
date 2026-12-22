@@ -38,6 +38,7 @@ type memoryCacheBacking interface {
 	// Unreserve gives back what no entry claimed.
 	Reserve(n, limit int64) bool
 	Unreserve(n int64)
+	EvictAndReserve(ctx context.Context, n int64) bool
 }
 
 type MemCache struct {
@@ -441,25 +442,19 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 	want := int64(bytes)
 	for {
 		capacity := m.cache.Capacity()
-		if m.cache.Reserve(want, capacity) {
-			m.reservedBytes.Add(want)
-			m.backingBytes.Add(want)
-			return &memoryCacheReservation{cache: m, bytes: want}
+		if !m.cache.Reserve(want, capacity) {
+			// Idle buffers keep their reservations in Used without being cached.
+			// Release them before evicting live cache entries.
+			if m.releaseIdleCacheData() > 0 {
+				continue
+			}
+			if want > capacity || !m.cache.EvictAndReserve(withoutEventLogger(ctx), want) {
+				return nil
+			}
 		}
-
-		// Idle buffers keep their reservations in Used without being cached.
-		// Release them before evicting live cache entries.
-		if m.releaseIdleCacheData() > 0 {
-			continue
-		}
-
-		target := capacity - want
-		if target < 0 {
-			return nil
-		}
-		if m.cache.EvictToTargetWithWait(withoutEventLogger(ctx), target) > target {
-			return nil
-		}
+		m.reservedBytes.Add(want)
+		m.backingBytes.Add(want)
+		return &memoryCacheReservation{cache: m, bytes: want}
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
@@ -38,6 +39,13 @@ type vectorSource struct {
 	txnOffset int
 	reader    engine.Reader
 	output    *batch.Batch
+
+	// membershipSpec is the membership runtime filter of the search, nil when none.
+	// membership is received once per generation, at its first provider row, and
+	// every row's search borrows it.
+	membershipSpec     *plan.RuntimeFilterSpec
+	membership         vectorscan.Membership
+	membershipReceived bool
 }
 
 var _ AppliedSource = (*vectorSource)(nil)
@@ -94,6 +102,18 @@ func (s *vectorSource) ApplyStart(row int, proc *process.Process, _ process.Anal
 	if err := vectorscan.ApplySearchKnobs(&req, s.execution.Spec(), proc.GetResolveVariableFunc()); err != nil {
 		return err
 	}
+	if s.membershipSpec != nil {
+		if !s.membershipReceived {
+			if s.membership, err = vectorscan.ReceiveMembership(proc.Ctx, proc.GetMessageBoard(), s.membershipSpec); err != nil {
+				return err
+			}
+			s.membershipReceived = true
+		}
+		if s.membership.Dropped {
+			hasQuery = false
+		}
+		s.membership.Apply(&req)
+	}
 	if !hasQuery {
 		s.reader = new(readutil.EmptyReader)
 		return nil
@@ -111,7 +131,11 @@ func (s *vectorSource) ApplyStart(row int, proc *process.Process, _ process.Anal
 	if err != nil {
 		return err
 	}
-	s.reader = reader
+	readers, err := searchplugin.RetainReaderKeys([]engine.Reader{reader}, req.MembershipFilter)
+	if err != nil {
+		return err
+	}
+	s.reader = readers[0]
 	return nil
 }
 
@@ -161,6 +185,8 @@ func (s *vectorSource) closeGeneration() error {
 		s.execution.Close()
 		s.execution = nil
 	}
+	s.membership.Release()
+	s.membershipReceived = false
 	return err
 }
 

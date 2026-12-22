@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -97,4 +98,23 @@ func (c *Compile) compileParallelPartitionWindow(node *plan.Node, source *Scope,
 	}
 	c.anal.isFirst = false
 	return []*Scope{c.newMergeScope(owners)}
+}
+
+// sharedTotalWindow keeps an OVER () aggregate in the parallel scope of its
+// input: each worker aggregates its own rows and the workers exchange partial
+// states. It returns nil when the rows must be gathered by one worker. The
+// exchange lives in memory, so all workers must run on this CN.
+func (c *Compile) sharedTotalWindow(node *plan.Node, ss []*Scope) *window.Window {
+	if c.IsTpQuery() || c.isPrepare || len(ss) != 1 || ss[0] == nil || ss[0].NodeInfo.Mcpu <= 1 ||
+		len(c.cnList) != 1 || c.addr == "" || c.cnList[0].Addr != c.addr ||
+		!sameExecutionNode(ss[0].NodeInfo, c.cnList[0]) {
+		return nil
+	}
+	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	if !window.CanShareTotal(arg.WinSpecList, arg.Aggs) {
+		arg.Release()
+		return nil
+	}
+	arg.SharedTotal = true
+	return arg
 }

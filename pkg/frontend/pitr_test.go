@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,76 @@ func Test_checkPitrInValidDurtion(t *testing.T) {
 		err := checkPitrInValidDurtion(time.Now().Add(time.Duration(25)*time.Hour).UnixNano(), pitr)
 		assert.Error(t, err)
 	})
+}
+
+func TestDoResolveTimeStampUnixNanoRange(t *testing.T) {
+	loc, err := time.LoadLocation("Local")
+	require.NoError(t, err)
+	const layout = "2006-01-02 15:04:05"
+	minSecond := int64(math.MinInt64) / int64(time.Second)
+	maxSecond := int64(math.MaxInt64) / int64(time.Second)
+	formatSecond := func(sec int64) string {
+		return time.Unix(sec, 0).In(loc).Format(layout)
+	}
+	ordinary := "2024-03-02 01:02:03"
+	ordinaryTime, err := time.ParseInLocation(layout, ordinary, loc)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		input   string
+		want    int64
+		wantErr bool
+	}{
+		{name: "minimum representable second", input: formatSecond(minSecond), want: minSecond * int64(time.Second)},
+		{name: "below minimum", input: formatSecond(minSecond - 1), wantErr: true},
+		{name: "maximum representable second", input: formatSecond(maxSecond), want: maxSecond * int64(time.Second)},
+		{name: "above maximum", input: formatSecond(maxSecond + 1), wantErr: true},
+		{name: "ordinary local time", input: ordinary, want: ordinaryTime.UnixNano()},
+		{name: "issue overflow example", input: "2611-07-05 11:14:26", wantErr: true},
+		{name: "issue wrapped error example", input: "2999-01-01 00:00:00", wantErr: true},
+		{name: "ordinary future control", input: "2027-01-01 00:00:00", want: time.Date(2027, 1, 1, 0, 0, 0, 0, loc).UnixNano()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Logf("location %s, input %q", loc, tc.input)
+			got, err := doResolveTimeStamp(tc.input)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "outside the range representable by UnixNano")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err = doResolveTimeStamp("not-a-time")
+	var parseErr *time.ParseError
+	require.ErrorAs(t, err, &parseErr)
+}
+
+func TestDoResolveTimeStampUsesSessionLocation(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	got, err := doResolveTimeStampInLocation("2026-12-20 12:00:00", loc)
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2026, 12, 20, 12, 0, 0, 0, loc).UTC().UnixNano(), got)
+}
+
+func TestDoResolveTimeStampAcceptsExplicitOffset(t *testing.T) {
+	got, err := doResolveTimeStampInLocation("2026-11-01 01:30:00 -05:00", time.FixedZone("UTC+8", 8*60*60))
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixNano(), got)
+}
+
+func TestRestorePitrRejectsTimestampOutsideUnixNanoRangeBeforeWork(t *testing.T) {
+	ses, bh, ctx := newPitrLifecycleTestSession(t)
+	_, err := doRestorePitr(ctx, ses, &tree.RestorePitr{
+		Level:        tree.RESTORELEVELDATABASE,
+		Name:         "pitr01",
+		DatabaseName: "db01",
+		TimeStamp:    "2999-01-01 00:00:00",
+	})
+	require.ErrorContains(t, err, "outside the range representable by UnixNano")
+	require.Empty(t, bh.executedSQLs)
 }
 
 func Test_checkPitrValidOrNot_AllowsExplicitCurrentAccountForScopedRestore(t *testing.T) {

@@ -72,9 +72,10 @@ func (q *rejectingFlushQueue) Enqueue(item any) (any, error) {
 	return item, q.err
 }
 
-func flusherWithQueue(t *testing.T, sourcer logtail.Collector, queue sm.Queue) (Flusher, *observedFlushQueue) {
+func flusherWithQueue(t *testing.T, sourcer logtail.Collector, queue sm.Queue, opts ...FlusherOption) (Flusher, *observedFlushQueue) {
 	t.Helper()
-	impl := newFlusherImpl(nil, nil, nil, sourcer, WithFlusherForceCheckInterval(time.Hour))
+	opts = append(opts, WithFlusherForceCheckInterval(time.Hour))
+	impl := newFlusherImpl(nil, nil, nil, sourcer, opts...)
 	impl.flushRequestQ.Stop()
 	observed := &observedFlushQueue{Queue: queue}
 	impl.flushRequestQ = observed
@@ -102,6 +103,56 @@ func flushTestContext(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+func TestEarlyTableFlushCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		early, cleanAt, want time.Duration
+		requests             int
+	}{
+		{"disabled", 0, time.Millisecond, time.Hour, 1},
+		{"already_clean_at_probe", time.Second, time.Millisecond, time.Second, 1},
+		{"still_dirty_at_probe", time.Second, time.Minute, time.Hour, 1},
+		{"ordinary_retry", time.Second, time.Hour + time.Millisecond, 2 * time.Hour, 2},
+		{"probe_after_retry", 2 * time.Hour, time.Millisecond, time.Hour, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				sourcer := &timedFlushCollector{cleanAt: start.Add(tc.cleanAt)}
+				f, observed := flusherWithQueue(t, sourcer, newFlushRequestQueue(), WithEarlyTableFlushCheck(tc.early))
+				observed.onAdded = func() {
+					require.Equal(t, time.Duration(observed.calls-1)*time.Hour, time.Since(start))
+				}
+				require.NoError(t, f.FlushTable(t.Context(), 1, 2, types.BuildTS(42, 0)))
+				require.Equal(t, tc.want, time.Since(start))
+				require.Equal(t, tc.requests, observed.calls)
+			})
+		})
+	}
+	t.Run("canceled_after_enqueue", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cause := errors.New("caller stopped")
+			f, observed := flusherWithQueue(t, &stalledCheckpointFlushCollector{}, newFlushRequestQueue(), WithEarlyTableFlushCheck(time.Second))
+			observed.onAdded = func() { cancel(cause) }
+			start := time.Now()
+			require.ErrorIs(t, f.FlushTable(ctx, 1, 2, types.BuildTS(42, 0)), cause)
+			require.Zero(t, time.Since(start))
+			require.Equal(t, 1, observed.calls)
+		})
+	})
+}
+
+type timedFlushCollector struct {
+	stalledCheckpointFlushCollector
+	cleanAt time.Time
+}
+
+func (c *timedFlushCollector) ScanInRangePruned(from, to types.TS) *logtail.DirtyTreeEntry {
+	c.empty = !time.Now().Before(c.cleanAt)
+	return c.stalledCheckpointFlushCollector.ScanInRangePruned(from, to)
 }
 
 func TestForcedFlushQueueAdmission(t *testing.T) {

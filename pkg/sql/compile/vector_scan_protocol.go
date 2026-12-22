@@ -18,10 +18,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/brute_force"
+	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 )
 
 // Required PRE can only use workers that can receive the complete local domain
@@ -31,7 +33,7 @@ func (c *Compile) constrainRequiredIVFWorkers(qry *plan.Query) error {
 	if c.execType != plan2.ExecTypeAP_MULTICN {
 		return nil
 	}
-	id, _, _, qualified := plan2.RequiredIVFPlacement(qry)
+	id, coveredSourcePK, _, qualified := plan2.RequiredIVFPlacement(qry)
 	if !qualified {
 		return nil
 	}
@@ -61,11 +63,23 @@ func (c *Compile) constrainRequiredIVFWorkers(qry *plan.Query) error {
 	} else {
 		device = brute_force.DispatchesToDevice[float32](gpu)
 	}
-	if coordinator && readonly && !device {
+	if coordinator && readonly && !device &&
+		(!coveredSourcePK || distributeCoveredIVF(spec, fileservice.SharedMemoryCacheCapacity(c.proc.GetFileService()))) {
 		return nil
 	}
 	var err error
 	c.execType = plan2.ExecTypeAP_ONECN
 	c.cnList, err = c.scheduleQueryWorkers()
 	return err
+}
+
+// Different probes can collectively touch the entire index. For a covered
+// source-key filter, keep the original single-CN plan unless the full vector
+// payload exceeds one SHARED cache. ScanWork.Rows estimates just one probe set.
+func distributeCoveredIVF(spec *plan.IndexSearchScan, capacity int64) bool {
+	if capacity <= 0 {
+		return false
+	}
+	opts, err := ivfflatplan.DecodeScanOptions(spec.AlgoOptions)
+	return err == nil && opts.EstimatedEntryBytes > capacity
 }

@@ -162,6 +162,8 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 					}
 				default:
 					require.NoError(t, err)
+					// CN1 committed the restore. Order CN0's first read after replay.
+					waitForAuthCatalogReplay(t, ctx, c)
 				}
 				require.Equal(t, parentRows, value("select group_concat(concat(id, ':', v) order by id) from restore_fk_parent.p"))
 				require.Equal(t, auditValue, value("select v from restore_fk_parent.audit_w"))
@@ -187,9 +189,11 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 				if tc.table {
 					_, err := restorer.ExecContext(ctx, "restore database restore_fk_parent table audit_w"+pitrSuffix)
 					require.NoError(t, err)
+					waitForAuthCatalogReplay(t, ctx, c)
 					require.Equal(t, "before", value("select v from restore_fk_parent.audit_w"))
 					_, err = restorer.ExecContext(ctx, "restore database restore_fk_parent"+pitrSuffix)
 					require.NoError(t, err)
+					waitForAuthCatalogReplay(t, ctx, c)
 					require.Equal(t, "before", value("select v from restore_fk_parent.p where id = 1"))
 				}
 			})

@@ -138,65 +138,89 @@ func (g *Deleter) DeleteMany(
 	// Use concurrent workers to delete batches
 	if g.workerNum <= 1 || len(batches) <= 1 {
 		// Single worker mode (original behavior)
-		for _, batch := range batches {
+		for i, batch := range batches {
 			select {
 			case <-ctx.Done():
 				err = context.Cause(ctx)
+				g.toDeletePaths = append([]string(nil), toDeletePaths[i*g.deleteBatchSize:]...)
 				return
 			default:
 			}
 			if deleteErr := g.deleteBatch(ctx, taskName, batch); deleteErr != nil {
 				if !moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
 					err = deleteErr
+					g.toDeletePaths = append([]string(nil), toDeletePaths[i*g.deleteBatchSize:]...)
 					return
 				}
 			}
 		}
 	} else {
 		// Concurrent worker mode
+		type batchResult struct {
+			index int
+			err   error
+		}
 		var wg sync.WaitGroup
-		errCh := make(chan error, len(batches))
+		errCh := make(chan batchResult, len(batches))
 		semaphore := make(chan struct{}, g.workerNum)
 
 		// Use a separate context to allow cancellation of pending goroutines
 		workerCtx, cancelWorkers := context.WithCancel(ctx)
 		defer cancelWorkers()
 
-		for _, batch := range batches {
+	schedule:
+		for i, batch := range batches {
 			// Try to acquire semaphore or check context cancellation
 			select {
 			case <-ctx.Done():
 				err = context.Cause(ctx)
-				// Wait for already started goroutines to finish
-				wg.Wait()
-				return
+				break schedule
 			case semaphore <- struct{}{}: // Acquire semaphore
 				// Got semaphore, continue
+			}
+			if ctx.Err() != nil {
+				<-semaphore
+				err = context.Cause(ctx)
+				break schedule
 			}
 
 			wg.Add(1)
 
-			go func(paths []string) {
+			go func(index int, paths []string) {
 				defer wg.Done()
 				defer func() { <-semaphore }() // Release semaphore
 
-				if deleteErr := g.deleteBatch(workerCtx, taskName, paths); deleteErr != nil {
-					if !moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
-						errCh <- deleteErr
-					}
+				deleteErr := g.deleteBatch(workerCtx, taskName, paths)
+				if moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
+					deleteErr = nil
 				}
-			}(batch)
+				errCh <- batchResult{index: index, err: deleteErr}
+			}(i, batch)
 		}
 
+		// Wait for every started worker before rebuilding pending work. Each
+		// unfinished batch is retained once, in its original order.
 		wg.Wait()
 		close(errCh)
-
-		// Check for errors
-		for e := range errCh {
-			if e != nil {
-				err = e
-				return
+		completed := make([]bool, len(batches))
+		for result := range errCh {
+			if result.err == nil {
+				completed[result.index] = true
+				continue
 			}
+			if err == nil {
+				err = result.err
+			}
+		}
+		if err != nil {
+			pending := make([]string, 0, cnt)
+			for i, batch := range batches {
+				if !completed[i] {
+					pending = append(pending, batch...)
+				}
+			}
+			g.toDeletePaths = pending
+			return
 		}
 	}
 

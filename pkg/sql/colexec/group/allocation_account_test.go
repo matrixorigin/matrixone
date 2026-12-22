@@ -580,6 +580,10 @@ func TestRecoveryCapacityCoverCheckMatchesExactTarget(t *testing.T) {
 }
 
 func TestGroupAutoSpillRespectsExecutionCapacity(t *testing.T) {
+	require.Equal(t, int64(128<<20), autoGroupSpillMem(64<<30, 16<<30, 64))
+	require.Equal(t, int64(2<<30), autoGroupSpillMem(64<<30, 16<<30, 1))
+	require.Equal(t, int64(1<<30), autoGroupSpillMem(8<<30, 16<<30, 1))
+
 	budget := process.MustNewExecutionResourceBudget(1<<30, 1<<30)
 	gen, err := budget.OpenGeneration(1)
 	require.NoError(t, err)
@@ -587,10 +591,10 @@ func TestGroupAutoSpillRespectsExecutionCapacity(t *testing.T) {
 	// A host-sized threshold can exceed the whole generation. The existing
 	// 128 MiB minimum applies even on a single worker with this budget.
 	ctr := container{budget: gen, mtyp: H8, spillMem: 2 << 30}
-	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant(1))
 	require.Equal(t, int64(2<<30), ctr.spillMem, "explicit limit")
 	ctr.autoSpill = true
-	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant(1))
 	defer ctr.releaseMemoryGrowthParticipant()
 	require.Equal(t, int64(128<<20), ctr.spillMem)
 }
@@ -605,7 +609,7 @@ func TestGroupAdaptiveSpillBeforeHashResize(t *testing.T) {
 		finalizeGroupTestAllocation(t, g, allocation)
 	}()
 	require.NoError(t, g.Prepare(proc))
-	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant(1))
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
 	input.Vecs[0] = testutil.MakeVarcharVector([]string{"a"}, nil, proc.Mp())
@@ -934,7 +938,7 @@ func TestGroupReleasesRecoveryFloorBeforeFinalFlush(t *testing.T) {
 	require.NoError(t, g.Prepare(proc))
 	_, err := g.buildOneBatch(proc, input)
 	require.NoError(t, err)
-	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant())
+	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant(1))
 	require.NotNil(t, g.ctr.memoryGrowthParticipant)
 	require.NotNil(t, g.ctr.recoveryCapacity)
 	reserved, borrowed := g.ctr.recoveryCapacity.Snapshot()

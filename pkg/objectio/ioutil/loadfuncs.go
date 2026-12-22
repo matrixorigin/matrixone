@@ -17,6 +17,7 @@ package ioutil
 import (
 	"context"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -49,6 +50,7 @@ func LoadColumnsData(
 		return
 	}
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, columns, meta, policy)
 	release, fromCache, err = LoadColumnsDataFromMeta(
 		ctx, dataMeta, columns, typs, fs, location, cacheBat, m, policy,
 	)
@@ -151,6 +153,7 @@ func readColumnsData(
 	}
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, readColumns, meta, policy)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy, objectio.ShareInFlightArray,
 	)
@@ -192,19 +195,17 @@ func LoadColumnsDataInto(
 		rows, visibilityTS, m, policy, false, nil, nil)
 }
 
-type dictOutputKey struct{}
-
-// WithDictOutput marks the whole-block reads made under ctx to keep
-// dictionary-coded columns coded: LoadColumnsDataIntoReadonly copies a DICT
-// cache entry as an owned DICT vector instead of expanding its rows. Only
-// readers whose consumers take DICT vectors natively set it.
+// WithDictOutput marks the reads made under ctx to keep dictionary-coded
+// columns coded: LoadColumnsDataIntoReadonly copies a DICT cache entry as an
+// owned DICT vector instead of expanding its rows, and the exact-scan filter
+// compacts a DICT column's codes. Only readers whose consumers take DICT
+// vectors natively set it.
 func WithDictOutput(ctx context.Context) context.Context {
-	return context.WithValue(ctx, dictOutputKey{}, true)
+	return objectio.WithDictOutput(ctx)
 }
 
 func dictOutput(ctx context.Context) bool {
-	keep, _ := ctx.Value(dictOutputKey{}).(bool)
-	return keep
+	return objectio.DictOutput(ctx)
 }
 
 // LoadColumnsDataIntoReadonly materializes complete, non-appendable columns
@@ -858,11 +859,10 @@ func LoadOneBlockWithSpecialLayout(
 	if data.BlockHeader().Appendable() {
 		sortKey = data.BlockHeader().SortKey()
 	}
-	layout = objectio.ResolveSpecialColumnLayout(data.GetBlockMeta(uint32(key.ID())))
-	idxes := make([]uint16, data.BlockHeader().ColumnCount())
-	for i := range idxes {
-		idxes[i] = uint16(i)
-	}
+	blockMeta := data.GetBlockMeta(uint32(key.ID()))
+	rawLayout := objectio.ResolveSpecialColumnLayout(blockMeta)
+	idxes := objectio.PersistedColumnSeqnums(blockMeta)
+	layout = objectio.RemapSpecialColumnLayout(rawLayout, idxes)
 	bat, err := objectio.ReadOneBlockAllColumns(ctx, &data, key.Name().String(),
 		uint32(key.ID()), idxes, fileservice.SkipAllCache, fs)
 	return bat, sortKey, layout, err
@@ -941,22 +941,32 @@ func LoadBlocksWithSpecialLayouts(
 	blockIDs []uint16,
 	mp *mpool.MPool,
 ) ([]*batch.Batch, []objectio.SpecialColumnLayout, error) {
+	if len(blockIDs) == 0 {
+		return nil, nil, nil
+	}
 	meta, err := objectio.FastLoadObjectMeta(ctx, &key, false, fs)
 	if err != nil {
 		return nil, nil, err
 	}
 	data := meta.MustGetMeta(objectio.SchemaData)
-	cols := make([]uint16, data.BlockHeader().ColumnCount())
-	for i := range cols {
-		cols[i] = uint16(i)
+	cols := objectio.PersistedColumnSeqnums(data.GetBlockMeta(uint32(blockIDs[0])))
+	layouts := make([]objectio.SpecialColumnLayout, len(blockIDs))
+	for i, id := range blockIDs {
+		blockMeta := data.GetBlockMeta(uint32(id))
+		if i > 0 {
+			blockCols := objectio.PersistedColumnSeqnums(blockMeta)
+			if !slices.Equal(blockCols, cols) {
+				return nil, nil, moerr.NewInternalErrorNoCtx("block column layout mismatch within object")
+			}
+		}
+		layouts[i] = objectio.RemapSpecialColumnLayout(
+			objectio.ResolveSpecialColumnLayout(blockMeta),
+			cols,
+		)
 	}
 	batches, err := objectio.ReadBlocksAllColumns(ctx, &data, key.Name().String(), blockIDs, cols, fileservice.SkipAllCache, fs, mp)
 	if err != nil {
 		return nil, nil, err
-	}
-	layouts := make([]objectio.SpecialColumnLayout, len(blockIDs))
-	for i, id := range blockIDs {
-		layouts[i] = objectio.ResolveSpecialColumnLayout(data.GetBlockMeta(uint32(id)))
 	}
 	return batches, layouts, nil
 }

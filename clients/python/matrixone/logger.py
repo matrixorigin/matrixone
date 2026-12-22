@@ -348,16 +348,21 @@ class MatrixOneLogger:
             valid_modes = ['off', 'auto', 'simple', 'full']
             if sql_log_mode not in valid_modes:
                 raise ValueError(f"Invalid sql_log_mode '{sql_log_mode}'. Must be one of {valid_modes}")
-            self.sql_log_mode = sql_log_mode
 
         if slow_query_threshold is not None:
             if slow_query_threshold < 0:
                 raise ValueError("slow_query_threshold must be non-negative")
-            self.slow_query_threshold = slow_query_threshold
 
         if max_sql_display_length is not None:
             if max_sql_display_length < 1:
                 raise ValueError("max_sql_display_length must be positive")
+
+        # Apply only after every requested setting has passed validation.
+        if sql_log_mode is not None:
+            self.sql_log_mode = sql_log_mode
+        if slow_query_threshold is not None:
+            self.slow_query_threshold = slow_query_threshold
+        if max_sql_display_length is not None:
             self.max_sql_display_length = max_sql_display_length
 
     def log_query(

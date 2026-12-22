@@ -282,39 +282,31 @@ func (lp *localLockTableProxy) lock(
 		return
 	}
 
-	// wait first done
+	// The leader's RPC cannot grant a lock to this independent follower.
+	// Revalidate its route before cache admission or direct fallback.
 	if w != nil {
 		txnID := bytes.Clone(txn.txnID)
 		txnGeneration := txn.generation
+		if options.firstRemoteBind != nil {
+			txn.setBindPhaseLocked(lp.getBind(), bindUnsent)
+		}
 		txn.Unlock()
 		value := w.wait(ctx, lp.logger)
-		txn.Lock()
-		if txnGeneration != txn.generation {
+		failure := value.err
+		retryDirect := errors.Is(failure, errRetryUncachedProxyLock)
+		if retryDirect {
+			failure = nil // direct fallback still owns the intent
+		}
+		if err := options.resumeUnsentLock(txn, txnGeneration, txnID, lp.getBind(), failure); err != nil {
 			lp.mu.Lock()
-			lp.removeTxnLocked(key, v, txn, ErrTxnNotFound)
+			lp.removeTxnLocked(key, v, txn, err)
 			lp.mu.Unlock()
-			cb(pb.Result{}, ErrTxnNotFound)
+			cb(pb.Result{}, err)
 			return
 		}
-		if terminalErr := txn.terminalLockErrorLocked(txnID); terminalErr != nil {
-			lp.mu.Lock()
-			lp.removeTxnLocked(key, v, txn, terminalErr)
-			lp.mu.Unlock()
-			cb(pb.Result{}, terminalErr)
-			return
-		}
-		if errors.Is(value.err, errRetryUncachedProxyLock) {
-			// This follower was never checked under its own transaction ID.
-			// Bypass the cache for this attempt instead of serially rebuilding
-			// generations that may each prove uncacheable for the same reason.
+		if retryDirect {
+			// The leader couldn't seed the cache. Retry under our own identity.
 			lp.remote.lock(ctx, txn, rows, options, cb)
-			return
-		}
-		if value.err != nil {
-			lp.mu.Lock()
-			lp.removeTxnLocked(key, v, txn, value.err)
-			lp.mu.Unlock()
-			cb(pb.Result{}, value.err)
 			return
 		}
 	}
@@ -625,7 +617,13 @@ func (s *sharedOps) done(
 	s.remoteInFlight = false
 	if err != nil {
 		for idx := range s.pending {
-			s.pending[idx].complete(r, err, logger)
+			// Only the leader and its reentrant callers share the owner's
+			// transaction fence. Followers must check their own binding.
+			reply := err
+			if idx > 0 && moerr.IsLockTableBindChangedForFencedTxn(err) {
+				reply = ErrLockTableBindChanged
+			}
+			s.pending[idx].complete(r, reply, logger)
 		}
 		clear(s.pending)
 		s.pending = nil

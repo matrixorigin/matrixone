@@ -511,7 +511,6 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		syntaxHasColumnNames = true
 	}
 
-	var astSlt *tree.Select
 	switch slt := stmt.Rows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -547,27 +546,17 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSlt = stmt.Rows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
+		info.rootId, err = builder.bindSelect(stmt.Rows, subCtx, false)
 		if err != nil {
 			return false, nil, nil, err
 		}
-		ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		astSlt = slt.Select
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
-		if err != nil {
-			return false, nil, nil, err
+		// The legacy uniqueness shortcut only applies to unparenthesized sources.
+		if _, parenthesized := slt.(*tree.ParenSelect); !parenthesized {
+			ifInsertFromUniqueColMap = make(map[string]bool)
 		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return false, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")

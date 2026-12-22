@@ -34,7 +34,7 @@ show procedure status;
 show config;
 ➤ 1[-5,64,0]
 show events;
-➤ 1[-5,64,0]
+➤ Db[12,0,0]  ¦  Name[12,0,0]  ¦  Definer[12,0,0]  ¦  Time zone[12,0,0]  ¦  Type[12,0,0]  ¦  Execute at[93,19,0]  ¦  Interval value[12,0,0]  ¦  Interval field[12,0,0]  ¦  Starts[93,19,0]  ¦  Ends[93,19,0]  ¦  Status[12,0,0]  ¦  Originator[-5,64,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]
 show plugins;
 ➤ Name[12,21,0]  ¦  Status[12,6,0]  ¦  Type[12,14,0]  ¦  Library[12,64,0]  ¦  License[12,10,0]  𝄀
 Tae  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  Apache 2.0  𝄀
@@ -132,7 +132,7 @@ show procedure status;
 show config;
 ➤ 1[-5,64,0]
 show events;
-➤ 1[-5,64,0]
+➤ Db[12,0,0]  ¦  Name[12,0,0]  ¦  Definer[12,0,0]  ¦  Time zone[12,0,0]  ¦  Type[12,0,0]  ¦  Execute at[93,19,0]  ¦  Interval value[12,0,0]  ¦  Interval field[12,0,0]  ¦  Starts[93,19,0]  ¦  Ends[93,19,0]  ¦  Status[12,0,0]  ¦  Originator[-5,64,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]
 show plugins;
 ➤ Name[12,21,0]  ¦  Status[12,6,0]  ¦  Type[12,14,0]  ¦  Library[12,64,0]  ¦  License[12,10,0]  𝄀
 Tae  ¦  ACTIVE  ¦  STORAGE ENGINE  ¦  null  ¦  Apache 2.0  𝄀

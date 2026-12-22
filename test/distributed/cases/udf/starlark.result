@@ -28,6 +28,16 @@ select sum(sl_add(a, 1)) from t;
 select sl_u(18446744073709551615);
 ➤ sl_u(18446744073709551615)[-5,64,0]  𝄀
 18446744073709551615
+create function sl_strict(a int) returns int language starlark as 'def main(a): return a + 1' returns null on null input;
+select a, sl_strict(a) from t order by a;
+➤ a[4,32,0]  ¦  sl_strict(a)[4,32,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  2  𝄀
+2  ¦  3  𝄀
+3  ¦  4
+show create function sl_strict;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+sl_strict  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `sl_strict`(`a` int) RETURNS int LANGUAGE starlark AS 'def main(a): return a + 1' HANDLER 'main' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
 select sl_add('7', 8), sl_half(3);
 ➤ sl_add(7, 8)[4,32,0]  ¦  sl_half(3)[8,53,31]  𝄀
 15  ¦  1.5
@@ -130,6 +140,7 @@ sl_none  ¦  starlark  𝄀
 sl_rep  ¦  starlark  𝄀
 sl_state  ¦  starlark  𝄀
 sl_str  ¦  starlark  𝄀
+sl_strict  ¦  starlark  𝄀
 sl_total  ¦  starlark  𝄀
 sl_tri  ¦  starlark  𝄀
 sl_u  ¦  starlark
@@ -145,6 +156,47 @@ select sl_add(5, 6), sl_flag(true, 'ok');
 30  ¦  ok!
 drop database udf_starlark_clone;
 use udf_starlark;
+create function sl_vec(a int, b varchar(20)) returns varchar(64) language starlark as 'def main(n, a, b):\n    return ["%d:%s:%s" % (n, a[i], b[i]) for i in range(n)]' mode vector;
+select a, sl_vec(a, b) from t order by a;
+➤ a[4,32,0]  ¦  sl_vec(a, b)[12,65535,0]  𝄀
+null  ¦  4:None:zz  𝄀
+1  ¦  4:1:x  𝄀
+2  ¦  4:2:None  𝄀
+3  ¦  4:3:yy
+select a, sl_vec(a, 'k') from t where a > 1 order by a;
+➤ a[4,32,0]  ¦  sl_vec(a, k)[12,65535,0]  𝄀
+2  ¦  2:2:k  𝄀
+3  ¦  2:3:k
+select a from t where sl_vec(a, b) like '4:None%';
+➤ a[4,32,0]  𝄀
+null
+show create function sl_vec;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+sl_vec  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `sl_vec`(`a` int, `b` varchar) RETURNS varchar LANGUAGE starlark AS 'def main(n, a, b):
+    return ["%d:%s:%s" % (n, a[i], b[i]) for i in range(n)]' HANDLER 'main' MODE VECTOR  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function sl_vec_pair(a int) returns (lo int, hi varchar(10)) language starlark as 'def main(n, a):\n    return ([None if x == None else x * 10 for x in a], [None if x == None else str(x) for x in a])' mode vector;
+select a, sl_vec_pair(a).lo, sl_vec_pair(a).hi from t order by a;
+➤ a[4,32,0]  ¦  sl_vec_pair(a).lo[4,32,0]  ¦  sl_vec_pair(a).hi[12,10,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  2  𝄀
+3  ¦  30  ¦  3
+create function sl_vec_short(a int) returns int language starlark as 'def main(n, a): return a[:1]' mode vector;
+select sl_vec_short(a) from t;
+invalid input: Starlark function main returned 1 values for 4 rows
+create function sl_vec_mutate(a int) returns int language starlark as 'def main(n, a):\n    a.append(1)\n    return a' mode vector;
+select sl_vec_mutate(a) from t;
+invalid input: Starlark function main: Traceback (most recent call last):
+  <starlark udf>:2:13: in main
+Error in append: append: cannot append to frozen list
+create function sl_vec_scalar(a int) returns int language starlark as 'def main(a): return a' mode vector;
+invalid input: Starlark handler "main" cannot be called with 2 arguments
+create function sql_vec(a int) returns int language sql as '$1' mode vector;
+invalid input: Python function options require LANGUAGE PYTHON
+create table sl_part(a int) partition by hash(sl_add(a, 1)) partitions 2;
+This partition function is not allowed
+create table sl_part(a int) partition by range(sl_add(a, 1)) (partition p0 values less than (10), partition p1 values less than maxvalue);
+This partition function is not allowed
 drop function sl_add(int, int);
 select sl_add(1, 2);
 not supported: function or operator 'sl_add'

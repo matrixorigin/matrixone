@@ -17,6 +17,8 @@ package group
 import (
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -25,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,12 +35,12 @@ import (
 // argument are bound to share one evaluation of f, and group correctly.
 func TestGroupByValuePicks(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	body := function.NewStarlarkRoutineBody("", "def main(a): return (a * 10, a + 1)")
+	body := starlarkudf.NewBody("", "def main(a): return (a * 10, a + 1)")
 	body.Returns = []function.ReturnValue{
 		function.NewReturnValue("", types.T_int64.ToType()),
 		function.NewReturnValue("", types.T_int64.ToType()),
 	}
-	raw, err := function.EncodeStarlarkRoutineBody(body)
+	raw, err := starlarkudf.EncodeBody(body)
 	require.NoError(t, err)
 	i64 := types.T_int64.ToType().PlanType()
 	pick := func(k int32) *plan.Expr {
@@ -45,10 +48,12 @@ func TestGroupByValuePicks(t *testing.T) {
 			Typ: i64,
 			Expr: &plan.Expr_F{F: &plan.Function{
 				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STARLARK_UDF, 0), ObjName: "__mo_starlark_udf"},
-				Args: []*plan.Expr{
-					{Typ: plan.Type{Id: int32(types.T_varchar), Width: 65535}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: raw}}}},
-					{Typ: i64, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
-					colExpr(0, types.T_int64),
+				Args: []*plan.Expr{colExpr(0, types.T_int64)},
+				RoutineCall: &plan.RoutineCall{
+					Language:       udf.LanguageStarlark,
+					ArgumentTypes:  []*plan.Type{&i64},
+					ReturnType:     i64,
+					Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{Body: raw}},
 				},
 				ReturnTypes: []*plan.Type{&i64, &i64},
 				ValueIndex:  k,

@@ -747,9 +747,10 @@ type cacheFill struct {
 	endedCh   chan struct{}
 	dropped   atomic.Bool
 
-	mu       sync.Mutex
-	download *objectDownload
-	holds    int
+	mu          sync.Mutex
+	download    *objectDownload
+	fileBacking bool // run selected the file path before it opens its download
+	holds       int
 	// retireDue is set once its download is done: it is retired once no hold is left.
 	retireDue   bool
 	stopOnClose func() bool
@@ -955,6 +956,19 @@ func (p *cacheFill) joinableDownload() *objectDownload {
 }
 
 // started gives p its download o, which reads can join from then.
+// canBufferForRecovery includes a range registered before its first admission.
+func (p *cacheFill) canBufferForRecovery() bool {
+	if p.whole || p.size() <= 0 || p.size() > p.d.memoryPrefetchMax || p.src.g == nil {
+		return false
+	}
+	if _, ok := p.src.g.raw.(rangeAttemptStorage); !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.fileBacking && (p.download == nil || p.download.memory)
+}
+
 func (p *cacheFill) started(o *objectDownload) {
 	p.mu.Lock()
 	p.download = o
@@ -1068,11 +1082,14 @@ func (p *cacheFill) run(admitted func()) {
 		p.finish(nil)
 		return
 	}
+	p.mu.Lock()
+	p.fileBacking = true
+	p.mu.Unlock()
 	once()
 	d.downloadFile(p)
 }
 
-// runBuffered reads the bytes of p into a buffer in one request, once its request holds
+// runBuffered reads the bytes of p into a buffer, once its first request holds
 // room and the buffer fits the memory of the server, and caches them unless skipCache is
 // set. It reports false, with no error, when the buffer does not fit.
 func (p *cacheFill) runBuffered(admitted func()) (bool, error) {
@@ -1089,10 +1106,9 @@ func (p *cacheFill) runBuffered(admitted func()) (bool, error) {
 	o := newBufferDownload(getFlightBuf(n), d.server, charge, room.class)
 	p.started(o)
 	admitted()
-	ctx, idle := newIdleReader(p.ctx)
-	defer idle.Close()
-	defer o.idle.add(idle)()
-	_, err = p.src.g.doHeld(ctx, room, rangeRead{key: p.src.key, start: p.start, end: p.end, buf: o.buf, progress: fillProgress{download: o}, idle: idle})
+	err = p.src.g.readBufferedRange(p.ctx, p.closing, room, p.filePath, rangeRead{
+		key: p.src.key, start: p.start, end: p.end, buf: o.buf, progress: fillProgress{download: o},
+	})
 	written := o.writtenFrom(0)
 	failure := err
 	if err != nil && (sourceStopped(err) || p.ctx.Err() != nil) {
@@ -1257,13 +1273,23 @@ type coverPiece struct {
 
 // coverLocked splits [lo, hi) into pieces in order: each run of bytes a fill of diskPath
 // that joinsLocked allows holds, taking at each byte the one that holds the most bytes from
-// it, and each run of bytes none holds. With whole set, the fills are the running ones
-// other than whole.
+// it, and each run of bytes none holds. A whole download joins only running fills.
 func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64, cached bool, whole *cacheFill) []coverPiece {
 	var held []*cacheFill
+	pastSelf := false
 	for _, o := range f.m[diskPath] {
-		if whole != nil && (o == whole || !o.running) {
-			continue
+		if whole != nil {
+			// Whole downloads can overlap while the object size is being
+			// learned. Only join earlier ones in registration order so two
+			// downloads cannot wait for each other's unwritten bytes.
+			// Range fills fetch their own bytes and can be joined in either order.
+			if o == whole {
+				pastSelf = true
+				continue
+			}
+			if !o.running || (pastSelf && o.whole) {
+				continue
+			}
 		}
 		if o.start < hi && lo < o.end && joinsLocked(o, index, max(o.start, lo), min(o.end, hi), cached) {
 			held = append(held, o)
@@ -1299,8 +1325,21 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		if joinsLocked(o, p.index, p.start, p.end, !p.skipCache || p.joinsCaching) ||
-			o.start <= p.start && p.end <= o.end && !o.skipCache && o.hasBytes(p.start, p.end) {
+		end := p.end
+		if p.whole && o.whole && !o.content {
+			// A queued fill may still be waiting for a slot or the merge key.
+			// It can yield to PrefetchFile, so the leader cannot delegate to
+			// it or infer EOF from it until its download exists.
+			if o.queued && (p.prefetched || end == math.MaxInt64) && o.joinableDownload() == nil {
+				continue
+			}
+			// A whole download can learn its end before publishing the size hint.
+			if o.running && end == math.MaxInt64 {
+				end = o.end
+			}
+		}
+		if joinsLocked(o, p.index, p.start, end, !p.skipCache || p.joinsCaching) ||
+			o.start <= p.start && end <= o.end && !o.skipCache && o.hasBytes(p.start, end) {
 			return o
 		}
 	}

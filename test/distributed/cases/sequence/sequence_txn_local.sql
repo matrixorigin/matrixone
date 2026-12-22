@@ -242,18 +242,44 @@ use stl_base;
 drop database stl_shd;
 drop database stl_sh1;
 
--- Supported-path controls: foreground sequence DDL is rejected inside an
--- explicit transaction (transaction-local generations come only from the
--- supported clone/restore routes).
+-- An explicit BEGIN rejects sequence DDL. With autocommit off, ALTER
+-- as the first statement is covered by alter_sequence_cross_session.sql.
 use stl_base;
 begin;
 -- @regex("Only CREATE of DDL is supported in transactions", true)
 create sequence rejected_seq;
 rollback;
+prepare alter_s from 'alter sequence stl_base.s start with 5';
 begin;
--- @regex("unclassified statement appears in uncommitted transaction", true)
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
 alter sequence stl_base.s start with 5;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+execute alter_s;
 rollback;
+deallocate prepare alter_s;
+
+-- The first ALTER opens a transaction. A second ALTER must not replace it.
+-- A competing allocator must surface the lock timeout without consuming a value.
+set autocommit=0;
+-- Connector/J probes the session access mode before sending a write.
+select @@session.transaction_read_only as session_ro;
+alter sequence s increment by 2;
+select @@session.tx_read_only as session_ro;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+alter sequence s increment by 3;
+-- @session:id=1{
+use stl_base;
+set session lock_wait_timeout = 1;
+-- @regex("^Lock wait timeout exceeded; try restarting transaction$", true)
+select nextval('s');
+-- @session}
+rollback;
+-- A table read starts a user transaction even when it projects the same variable.
+select @@session.transaction_read_only as session_ro from s;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+alter sequence s increment by 3;
+rollback;
+set autocommit=1;
 select last_seq_num, is_called from s;
 
 drop database stl_base;

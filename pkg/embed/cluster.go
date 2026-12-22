@@ -532,6 +532,12 @@ func (c *cluster) adjust() error {
 }
 
 func (c *cluster) createServiceOperators(from int) error {
+	// The initial topology has one LOG and one TN. Share only a coalesced
+	// heartbeat hint, never a command or a reference to a service generation.
+	var tnWakeup chan struct{}
+	if c.options.testing && from == 0 {
+		tnWakeup = make(chan struct{}, 1)
+	}
 	for i, f := range c.files[from:] {
 		s, err := newService(
 			f,
@@ -544,6 +550,11 @@ func (c *cluster) createServiceOperators(from int) error {
 						c.ports.raftPort,
 						c.ports.gossipPort,
 					)
+					// Short-lived test clusters only need space for actual Raft
+					// writes. Keep log rotation and restart/replay semantics intact.
+					if c.options.testing {
+						o.cfg.LogService.LogDBDisablePrealloc = true
+					}
 					o.cfg.LogService.UUID = uuid.NewString()
 					o.cfg.LogService.BootstrapConfig.InitHAKeeperMembers = []string{"131072:" + o.cfg.LogService.UUID}
 				}
@@ -552,6 +563,9 @@ func (c *cluster) createServiceOperators(from int) error {
 		)
 		if err != nil {
 			return err
+		}
+		if s.serviceType == metadata.ServiceType_LOG || s.serviceType == metadata.ServiceType_TN {
+			s.testingTNWakeup = tnWakeup
 		}
 		if c.options.heartbeatTimeout > 0 {
 			s.Adjust(func(cfg *ServiceConfig) {

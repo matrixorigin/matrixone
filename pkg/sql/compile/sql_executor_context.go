@@ -314,7 +314,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 				if from[j].IsDecimal() && arg.Type == "decimal" {
 					to[j] = from[j].Oid
 				} else {
-					to[j] = types.Types[arg.Type]
+					to[j] = function.UdfTypeID(arg.Type)
 				}
 			}
 			if ok, cost := function.UdfArgTypeMatch(from, to); ok {

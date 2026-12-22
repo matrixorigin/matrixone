@@ -299,7 +299,6 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	if err := tempFile.Sync(); err != nil {
 		return "", err
 	}
-	fadviseDontNeed(tempFile, 0, 0)
 	if err := tempFile.Close(); err != nil {
 		return "", err
 	}
@@ -321,13 +320,16 @@ func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil && !os.IsExist(err) {
 		return err
 	}
+	staged := stagedFile(tempPath)
 	if exclusiveWrite(ctx) {
 		owned = false
-		return publishExclusive(tempPath, path, key)
+		err = publishExclusive(tempPath, path, key)
+	} else if err = os.Rename(tempPath, path); err == nil {
+		owned = false
 	}
-	if err := os.Rename(tempPath, path); err != nil {
+	if err != nil {
 		return err
 	}
-	owned = false
+	fadviseDontNeedPublished(path, staged, 0, 0)
 	return nil
 }

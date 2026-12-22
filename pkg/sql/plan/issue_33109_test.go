@@ -85,8 +85,9 @@ func TestIssue33109ReplaceCascadeSetNullGrandchild(t *testing.T) {
 		"REPLACE SET NULL source must collapse duplicate join matches")
 }
 
-// setNullSourceIsGrouped reports whether the INNER join that scans the SET NULL
-// child table is followed by an AGG before the step's SINK.
+// setNullSourceIsGrouped reports whether the SET NULL child scan either uses a
+// child-left SEMI join (which emits each physical child row at most once) or
+// follows an INNER join with an AGG before the step's SINK.
 func setNullSourceIsGrouped(query *plan.Query, child string) bool {
 	parent := make(map[int32]int32, len(query.Nodes))
 	for _, n := range query.Nodes {
@@ -101,6 +102,10 @@ func setNullSourceIsGrouped(query *plan.Query, child string) bool {
 		id, ok := parent[n.NodeId]
 		if !ok || query.Nodes[id].NodeType != plan.Node_JOIN {
 			continue
+		}
+		join := query.Nodes[id]
+		if join.JoinType == plan.Node_SEMI && len(join.Children) > 0 && join.Children[0] == n.NodeId {
+			return true
 		}
 		for {
 			id, ok = parent[id]

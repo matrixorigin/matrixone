@@ -321,14 +321,39 @@ func (zma ZoneMapArea) BlockCount() uint32 {
 	return types.DecodeUint32(zma[:blockCountLen])
 }
 
-func (zma ZoneMapArea) GetZoneMap(idx uint16, BlockID uint32) ZoneMap {
-	offStart := blockCountLen + BlockID*posLen
-	offEnd := blockCountLen + BlockID*posLen + blockOffset
-	blockOff := types.DecodeUint32(zma[offStart:offEnd])
-	blockLength := types.DecodeUint32(zma[offStart+blockLen : offEnd+blockLen])
-	offset := blockOff + uint32(idx)*ZoneMapSize
-	return persistedZoneMapView(ZoneMap(zma[offset : offset+blockLength]))
+// GetZoneMap returns a view bounded by the owning block, or nil when the
+// slot is missing or the persisted index cannot identify the block safely.
+func (zma ZoneMapArea) GetZoneMap(idx uint16, blockID uint32) ZoneMap {
+	areaLength := uint64(len(zma))
+	if areaLength < blockCountLen {
+		return nil
+	}
+	blockIndex := BlockIndex(zma)
+	blockCount := blockIndex.BlockCount()
+	indexLength := blockCountLen + uint64(blockCount)*posLen
+	if blockID >= blockCount || indexLength > areaLength {
+		return nil
+	}
 
+	blockOff, blockLength := blockIndex.BlockMetaPos(blockID)
+	blockEnd := uint64(blockOff) + uint64(blockLength)
+	lastOff, lastLength := blockIndex.BlockMetaPos(blockCount - 1)
+	if uint64(lastOff)+uint64(lastLength) != areaLength {
+		// Old writers used uint16 arithmetic for indexed lengths and offsets,
+		// but emitted every slot. Only a single-block area identifies the full
+		// block unambiguously without separate per-block metadata.
+		if blockCount != 1 || uint64(blockOff) != indexLength ||
+			blockEnd >= areaLength || (areaLength-blockEnd)%(1<<16) != 0 {
+			return nil
+		}
+		blockEnd = areaLength
+	}
+
+	offset := uint64(blockOff) + uint64(idx)*ZoneMapSize
+	if uint64(blockOff) < indexLength || blockEnd > areaLength || offset+ZoneMapSize > blockEnd {
+		return nil
+	}
+	return persistedZoneMapView(ZoneMap(zma[offset:blockEnd:blockEnd]))
 }
 
 type Header []byte
@@ -354,8 +379,8 @@ func (h Header) SetSchemaVersion(ver uint32) {
 	copy(h[8+2+ExtentSize:8+2+ExtentSize+4], types.EncodeUint32(&ver))
 }
 
-func (h Header) SchemaVersion(ver uint32) {
-	types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
+func (h Header) SchemaVersion() uint32 {
+	return types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
 }
 
 // Magic returns the object magic stored in the first 8 bytes of the header

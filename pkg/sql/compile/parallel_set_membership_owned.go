@@ -373,6 +373,7 @@ func (c *Compile) compileOwnedSetMembership(node *plan.Node, left, right []*Scop
 		switch node.NodeType {
 		case plan.Node_INTERSECT:
 			a := intersect.NewArgument()
+			a.SharedProbe = len(owners) > 1
 			a.KeyExprs = node.PhysicalEqualityKeyList
 			op = a
 		case plan.Node_INTERSECT_ALL:

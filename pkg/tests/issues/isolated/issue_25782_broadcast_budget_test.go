@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -35,12 +34,11 @@ import (
 )
 
 const (
-	issue25782QueryBudget = int64(1 << 20)
-	// Eight full two-BIGINT batches contain exactly 1 MiB of vector data.
-	// Hash cells and vector metadata therefore make the resident broadcast
-	// build exceed the 1 MiB hard budget without an oversized fixture. A small
-	// tail also retains non-full-batch ingestion behavior from the old fixture.
-	issue25782BuildRows = int64(colexec.DefaultBatchSize*8 + colexec.DefaultBatchSize/16)
+	issue25782QueryBudget  = int64(1 << 20)
+	issue25782PayloadBytes = 1 << 10
+	// The projected payload alone exceeds the budget by one row. Keep the
+	// grouped keys narrow so spill recovery cannot reject the Group first.
+	issue25782BuildRows = issue25782QueryBudget/issue25782PayloadBytes + 1
 )
 
 // TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget proves the
@@ -110,20 +108,28 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 		"create table broadcast_probe (k bigint not null) cluster by k")
 	execJoinSpillSQL(t, ctx, conn,
 		"create table broadcast_build (k bigint not null, payload bigint not null) cluster by k")
-	// Include an unmatched probe as well: COUNT(b.payload) must exclude the
+	// Include an unmatched probe as well: COUNT(b.padded) must exclude the
 	// NULL-extended LEFT JOIN row in the admitted control.
 	execJoinSpillSQL(t, ctx, conn, "insert into broadcast_probe values (1),(65)")
 
 	// The outer aggregate is intentionally blocking: the SQL protocol may send
 	// SELECT metadata before execution, but it must not publish a result row
 	// until every parallel join dependency has reached a terminal state.
-	query := `select count(b.payload)
+	query := fmt.Sprintf(`select count(b.padded)
 		from broadcast_probe p
 		left join (
-			select k, payload
+			select k, rpad(cast(payload as char), %d, 'x') as padded
 			from broadcast_build
 			group by k, payload
-		) b on p.k = b.k`
+		) b on p.k = b.k`, issue25782PayloadBytes)
+	checkBroadcastPlan := func() {
+		t.Helper()
+		plan := queryJoinSpillText(t, ctx, conn, "explain "+query)
+		require.Contains(t, plan, "Join Type: LEFT")
+		// The outer COUNT is also an Aggregate, but only the build has a group key.
+		require.Contains(t, plan, "Group Key:", "the plan must retain the grouped build child:\n%s", plan)
+		require.NotContains(t, plan, "shuffle:", "low-NDV join must remain broadcast:\n%s", plan)
+	}
 
 	// The control changes only the build cardinality. It establishes the SQL
 	// result oracle under the same broadcast topology and hard budget.
@@ -131,9 +137,7 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 		"insert into broadcast_build select mod(result, 64), result from generate_series(1, 64) g")
 	patchJoinSpillStats(t, ctx, conn, dbName, "broadcast_probe", 2)
 	patchJoinSpillStatsWithNDV(t, ctx, conn, dbName, "broadcast_build", 64, 64)
-	controlPlan := queryJoinSpillText(t, ctx, conn, "explain "+query)
-	require.Contains(t, controlPlan, "Aggregate", "the public witness must retain the grouped build child:\n%s", controlPlan)
-	require.NotContains(t, controlPlan, "shuffle:", "low-NDV join must remain broadcast:\n%s", controlPlan)
+	checkBroadcastPlan()
 	controlCount, err := func() (_ int64, err error) {
 		controlResult, err := conn.QueryContext(ctx, query)
 		if err != nil {
@@ -165,9 +169,7 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 		issue25782BuildRows,
 	))
 	patchJoinSpillStatsWithNDV(t, ctx, conn, dbName, "broadcast_build", issue25782BuildRows, 64)
-	plan := queryJoinSpillText(t, ctx, conn, "explain "+query)
-	require.Contains(t, plan, "Aggregate", "the rejected plan must retain the grouped build child:\n%s", plan)
-	require.NotContains(t, plan, "shuffle:", "low-NDV join must remain broadcast:\n%s", plan)
+	checkBroadcastPlan()
 	// The parallel plan above is the public topology witness. Execute the
 	// protocol error check with one consumer: independent parallel pipelines can
 	// legitimately stream rows before a sibling pipeline fails, and MySQL has no

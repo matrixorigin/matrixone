@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,14 +43,7 @@ func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 
 func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupView bool) {
 	t.Helper()
-	// This disk-backed three-store fixture needs an uninterrupted Raft quorum.
-	// Share the embedded-cluster admission budget instead of competing with
-	// pooled cluster startups, which can deliver several elections' worth of
-	// queued ticks together under coverage. Keep the recovery deadline scoped
-	// to the scenario, after admission, and release only after service cleanup.
-	lease, err := clusteradmission.Acquire(t.Context(), clusteradmission.Exclusive)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, lease.Release()) })
+	acquireRecoveryCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	var configs [3]Config
@@ -60,7 +52,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
-		configs[i].RTTMillisecond = 100
+		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "exported-snapshot")
 		configs[i].FS = vfs.Default
@@ -164,6 +156,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	c = services[2]
 	require.True(t, c.store.nh.HasNodeInfo(1, 13))
 	if staleStartupView {
+		waitForRecoveryPeers(t, ctx, []*Service{a, c})
 		// Gossip can omit a newly committed voter. A quorum-backed check
 		// prevents that stale view from permanently skipping its local files.
 		require.False(t, c.store.isSkippedZombie(1, 13))

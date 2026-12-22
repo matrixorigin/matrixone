@@ -46,16 +46,23 @@ input, NULLs, zero arguments, nested calls and default VOLATILE semantics.
 
 The Gateway is a CN library, not a separately deployed service. It connects to
 Arrow Flight served by the Python worker. No second Flight daemon is required.
-A worker creates bounded handler subprocesses; each handler/module can be reused
-only within the invocation's bounded burst. It does not pool user heaps across
-invocations. SCALAR handlers receive `(ctx, scalar...)`; VECTOR handlers receive
+A worker keeps a pool of warm handler subprocesses. A child serves calls of one
+account, principal and definition fingerprint, and is never shared across them;
+it keeps the loaded module between calls, so module-level state (globals, a
+cache, a model loaded at import) may persist across calls and statements of the
+same function, account and principal. A child can be retired at any time, so
+user code must rely neither on that state persisting nor on it being fresh.
+SCALAR handlers receive `(ctx, scalar...)`; VECTOR handlers receive
 `(ctx, arrays...)` and use `ctx.num_rows` for output shape. Arrow field/schema
 metadata comes from the trusted adapter, not handler-supplied identity.
 
 ## Completion and resources
 
 K bounds active Gateway invocations, H bounds handler execution slots, and W=1
-bounds stream batch progress. Admission, group/member state, terminal records and
+bounds stream batch progress. A call holds an H slot only while it runs; idle
+pooled children hold none. A child returns to the pool after a clean finish, or
+after a user error (other than `MemoryError`) with a clean pipe. A deadline,
+cancel, worker-side error, `MemoryError` or `BaseException` kills it. Admission, group/member state, terminal records and
 per-account/per-owner quotas have independent owners and budgets. Protocol steps
 include EndInput, InputConsumed, result ACK and Finish/FinishAck. Started work is
 never transparently replayed. After an execution attempt that can call Python,

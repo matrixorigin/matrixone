@@ -28,12 +28,14 @@ import (
 
 func Test_RestartFlusher(t *testing.T) {
 	var cfg FlushCfg
+	cfg.EarlyTableFlushCheck = time.Millisecond
 	cfg.ForceFlushTimeout = time.Millisecond * 7
 	cfg.ForceFlushCheckInterval = time.Millisecond * 9
 	cfg.FlushInterval = time.Millisecond * 11
 	cfg.CronPeriod = time.Millisecond * 2
 	f := NewFlusher(
 		nil, nil, nil, nil, false,
+		WithEarlyTableFlushCheck(cfg.EarlyTableFlushCheck),
 		WithFlusherInterval(cfg.FlushInterval),
 		WithFlusherCronPeriod(cfg.CronPeriod),
 		WithFlusherForceTimeout(cfg.ForceFlushTimeout),

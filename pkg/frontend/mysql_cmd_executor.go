@@ -202,7 +202,8 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 		copy(stmID[:], cw.GetUUID())
 		statement = cw.GetAst()
 	}
-	envStmt = redactStatementTextForLogging(statement, envStmt)
+	recordMode := sessionSQLModeForParser(ses)
+	envStmt = redactStatementTextForLoggingWithMode(statement, envStmt, recordMode)
 
 	if cw != nil {
 		ses.ast = statement
@@ -218,7 +219,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// envStmt has been redacted. Redact the completed diagnostic payload too:
 	// this is the final boundary before either session state or statement
 	// telemetry can retain it.
-	text = redactStatementTextForLogging(nil, text)
+	text = redactStatementTextForLoggingWithMode(nil, text, recordMode)
 	ses.SetStmtId(stmID)
 	stmtTyp := getStatementType(statement).GetStatementType()
 	queryTyp := getStatementType(statement).GetQueryType()
@@ -343,6 +344,10 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 }
 
 func redactStatementTextForLogging(statement tree.Statement, text string) string {
+	return redactStatementTextForLoggingWithMode(statement, text, "")
+}
+
+func redactStatementTextForLoggingWithMode(statement tree.Statement, text, sqlMode string) string {
 	// __mo_query is a user-supplied MongoDB filter or pipeline. It is valid in
 	// ordinary SELECT statements, whose AST formatting deliberately preserves
 	// string literals, so neither the default branch nor a re-rendered AST is a
@@ -362,7 +367,7 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 	// only known as text here: PREPARE ... FROM '<account DDL>' wrappers (the
 	// outer PrepareString/PrepareStmt is not a CreateUser/AlterUser) and
 	// parse-error records, which have no AST at all.
-	return redactAccountPasswordLiterals(redactStatementASTForLogging(statement, text))
+	return redactAccountPasswordLiteralsAt(redactStatementASTForLogging(statement, text), mysql.ParseSQLModeFlags(sqlMode), 0)
 }
 
 func redactStatementASTForLogging(statement tree.Statement, text string) string {
@@ -393,12 +398,18 @@ func redactStatementASTForLogging(statement tree.Statement, text string) string 
 // redactStatementErrorForLogging replaces a parser echo of __mo_query before it
 // reaches a client, statement telemetry, or the terminal statement logger.
 func redactStatementErrorForLogging(err error, text string) error {
+	return redactStatementErrorForLoggingWithMode(err, text, "")
+}
+
+func redactStatementErrorForLoggingWithMode(err error, text, sqlMode string) error {
 	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) {
 		return err
 	}
 	if sqlmongodb.RedactSQLForDiagnostics(text) == text {
-		if msg := err.Error(); redactAccountPasswordLiterals(msg) != msg {
-			return moerr.NewParseErrorNoCtx(redactAccountPasswordLiterals(msg))
+		if msg := err.Error(); containsIdentified(msg) {
+			if safe := redactAccountPasswordLiteralsAt(msg, mysql.ParseSQLModeFlags(sqlMode), 0); safe != msg {
+				return moerr.NewParseErrorNoCtx(safe)
+			}
 		}
 		return err
 	}
@@ -958,10 +969,11 @@ func estimatePreparedCursorBatchBytes(bat *batch.Batch) (uint64, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return 0, nil
 	}
+	// The cursor retains values copied out of the current batch, not the
+	// batch's backing storage. Prepared expression vectors can retain spare
+	// capacity from an earlier execution, so Allocated would charge historical
+	// memory that this cursor does not own. Size describes the live payload.
 	dataBytes := bat.Size()
-	if allocated := bat.Allocated(); allocated > dataBytes {
-		dataBytes = allocated
-	}
 	if dataBytes < 0 {
 		return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
 	}
@@ -1013,6 +1025,39 @@ func estimatePreparedCursorMaterializedBytes(bat *batch.Batch) (uint64, error) {
 		}
 		rows := bat.RowCount()
 		switch vec.GetType().Oid {
+		case types.T_json, types.T_char, types.T_varchar, types.T_blob, types.T_text,
+			types.T_binary, types.T_varbinary, types.T_datalink:
+			if vec.IsConst() && rows > 1 {
+				// Size includes one physical copy of a constant payload, while
+				// fillResultSet clones it once per logical row. Charge the extra
+				// copies without charging any unused vector capacity.
+				copies := uint64(rows - 1)
+				payloadBytes := uint64(len(vec.GetBytesAt(0)))
+				if payloadBytes > math.MaxUint64/copies {
+					return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
+				}
+				if err := add(copies * payloadBytes); err != nil {
+					return 0, err
+				}
+			} else if vec.IsDict() {
+				// Size includes each dictionary entry once. Only second and later
+				// uses of a code add a retained clone; NULL rows produce no copy.
+				var seen [256]bool
+				codes := vec.DictCodes()
+				for row := 0; row < rows; row++ {
+					code := codes[row]
+					if code == vector.DictNullCode || vec.GetNulls().Contains(uint64(row)) {
+						continue
+					}
+					if seen[code] {
+						if err := add(uint64(len(vec.GetBytesAt(row)))); err != nil {
+							return 0, err
+						}
+					} else {
+						seen[code] = true
+					}
+				}
+			}
 		case types.T_array_uint8:
 			for row := 0; row < rows; row++ {
 				if vec.GetNulls().Contains(uint64(row)) {
@@ -4435,6 +4480,10 @@ func buildPlanWithPrepareMode(
 	planningInput *plan2.PlanningInput,
 	execOwner *tree.Select,
 ) (*plan2.Plan, error) {
+	if tcc, ok := ctx.(*TxnCompilerContext); ok {
+		// A statement reads each routine it calls once while it is planned.
+		defer tcc.beginRoutineCatalogMemo()()
+	}
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
 		// Authorize its target table at this common planning boundary so direct
@@ -4733,6 +4782,8 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 }
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
+	// A check of an earlier input never stands for this one.
+	ses.routineCheckedPlan = nil
 	if !input.canUsePlanCache() {
 		return nil
 	}
@@ -5116,6 +5167,9 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	if proc == nil || proc.Base == nil {
 		return
 	}
+	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
+	}
 	// Refresh the authenticated snapshot at every statement boundary, including
 	// later statements within a COM_QUERY and prepared EXECUTE.
 	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.User, proc.Base.SessionInfo.Role = "", "", ""
@@ -5454,6 +5508,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 			ses.InvalidatePrivilegeCache()
 		}
 		ses.SetPrivilege(determinePrivilegeSetOfStatement(stmt))
+		if s, ok := stmt.(*tree.CreateTable); ok && s.Param != nil && s.Param.HiveTable != nil && !ses.GetTenantInfo().IsAdminRole() {
+			return stats, moerr.NewInvalidInput(reqCtx, "creating Hive external table aliases requires the account admin role")
+		}
 		if !canCreateMongoDBTableMapping(stmt, ses.GetTenantInfo()) {
 			// The privilege model has no external-connection USAGE object yet.
 			// Fail closed instead of letting any ordinary CREATE TABLE holder use
@@ -6195,30 +6252,41 @@ func effectiveStatementForTxn(
 	ses FeSession,
 	stmt tree.Statement,
 ) (tree.Statement, string, error) {
+	effective, prepared, err := resolveTxnStatement(ctx, ses, stmt)
+	if prepared == nil {
+		return effective, "", err
+	}
+	return effective, prepared.defaultDatabase, err
+}
+
+// Keep the binding together with the innermost saved AST so background
+// EXECUTE can restore the same database and remap without another lookup.
+func resolveTxnStatement(
+	ctx context.Context,
+	ses FeSession,
+	stmt tree.Statement,
+) (tree.Statement, *PrepareStmt, error) {
 	seen := make(map[string]struct{})
-	defaultDatabase := ""
+	var binding *PrepareStmt
 	for {
 		execute, ok := stmt.(*tree.Execute)
 		if !ok {
-			return stmt, defaultDatabase, nil
+			return stmt, binding, nil
 		}
 		name := strings.ToLower(string(execute.Name))
 		if _, ok = seen[name]; ok {
-			return nil, "", moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
+			return nil, nil, moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
 		}
 		seen[name] = struct{}{}
 		prepared, err := ses.GetPrepareStmt(ctx, name)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, err
 		}
 		if prepared == nil || prepared.PrepareStmt == nil {
-			return nil, "", moerr.NewInternalError(ctx, "prepared statement has no executable statement")
+			return nil, nil, moerr.NewInternalError(ctx, "prepared statement has no executable statement")
 		}
 		stmt = prepared.PrepareStmt
-		// Unqualified names in the saved AST were bound against this database.
-		// Admission must resolve them exactly like the prepared plan, regardless
-		// of the session database when EXECUTE runs.
-		defaultDatabase = prepared.defaultDatabase
+		binding = prepared
 	}
 }
 
@@ -6577,9 +6645,11 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
-		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
-		if err != nil {
-			return err
+		var routineChanged bool
+		if !takeRoutineCheckedPlan(ses, execCtx.cw.Plan()) {
+			if routineChanged, err = validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan()); err != nil {
+				return err
+			}
 		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause
@@ -6613,6 +6683,42 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+func statementExportParam(stmt tree.Statement) *tree.ExportParam {
+	switch st := stmt.(type) {
+	case *tree.Select:
+		return st.Ep
+	case *tree.ExplainAnalyze:
+		if selectStmt, ok := st.Statement.(*tree.Select); ok {
+			return selectStmt.Ep
+		}
+	}
+	return nil
+}
+
+// initStatementExport admits and initializes the statement-scoped export owner.
+// The caller defers the returned cleanup for the rest of statement execution.
+func initStatementExport(ses *Session, execCtx *ExecCtx) (cleanup func(), err error) {
+	ep := statementExportParam(execCtx.stmt)
+	if ep == nil {
+		return nil, nil
+	}
+	if getPu(ses.GetService()).SV.DisableSelectInto {
+		return nil, moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
+	}
+	ses.InitExportConfig(ep)
+	initialized := false
+	defer func() {
+		if !initialized {
+			ses.ClearExportParam()
+		}
+	}()
+	if err = doCheckFilePath(execCtx.reqCtx, ses, ep); err != nil {
+		return nil, err
+	}
+	initialized = true
+	return ses.ClearExportParam, nil
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -6637,22 +6743,15 @@ func executeStmt(ses *Session,
 		//in the computation engine
 	}
 
+	clearExport, err := initStatementExport(ses, execCtx)
+	if err != nil {
+		return err
+	}
+	if clearExport != nil {
+		defer clearExport()
+	}
+
 	switch st := execCtx.stmt.(type) {
-	case *tree.Select:
-		if st.Ep != nil {
-			if getPu(ses.GetService()).SV.DisableSelectInto {
-				err = moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
-				return
-			}
-			ses.InitExportConfig(st.Ep)
-			defer func() {
-				ses.ClearExportParam()
-			}()
-			err = doCheckFilePath(execCtx.reqCtx, ses, st.Ep)
-			if err != nil {
-				return
-			}
-		}
 	case *tree.CreateDatabase:
 		err = inputNameIsInvalid(execCtx.reqCtx, string(st.Name))
 		if err != nil {
@@ -6734,6 +6833,17 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if ses.GetExportConfig() == nil {
+		// A prepared EXECUTE exposes its wrapped statement only after Compile.
+		// Admit and initialize its export owner before any pipeline can run.
+		clearExport, err = initStatementExport(ses, execCtx)
+		if err != nil {
+			return err
+		}
+		if clearExport != nil {
+			defer clearExport()
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)
@@ -7073,7 +7183,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			resetDiagnosticsForStatement(ses, execCtx, errorInput, nil)
 		}
 		statsInfo.ParseStage.ParseDuration = time.Since(beginInstant)
-		diagnosticErr := normalizeStatementParseError(execCtx.reqCtx, redactStatementErrorForLogging(parseErr, errorInput.getSql()))
+		recordMode := sessionSQLModeForParser(ses)
+		diagnosticErr := normalizeStatementParseError(execCtx.reqCtx, redactStatementErrorForLoggingWithMode(parseErr, errorInput.getSql(), recordMode))
 		records, sources := errorInput.parseErrorRecords(ses)
 		var recordErr error
 		execCtx.reqCtx, recordErr = RecordParseErrorStatement(
@@ -7090,7 +7201,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		}
 		// Use the same normalized, redacted error for accounting, logging and
 		// the client. There is no AST to redact on this path.
-		logStatementStringStatus(execCtx.reqCtx, ses, redactStatementTextForLogging(nil, errorInput.getSql()), fail, diagnosticErr)
+		logStatementStringStatus(execCtx.reqCtx, ses, redactStatementTextForLoggingWithMode(nil, errorInput.getSql(), recordMode), fail, diagnosticErr)
 		return diagnosticErr
 	}
 

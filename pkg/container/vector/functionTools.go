@@ -579,6 +579,9 @@ type FunctionResultWrapper interface {
 	ResultLength() int
 	Free()
 	PreExtendAndReset(size int) error
+	// AppendVector appends the first n rows of src, a FLAT vector of the
+	// result's type (a native function's output, say).
+	AppendVector(src *Vector, n int) error
 
 	// SetArgumentIsBin publishes, for each argument of the call, whether its
 	// value was spelled as a hex/bit literal or comes from a binary-flagged
@@ -765,6 +768,44 @@ func (fr *FunctionResult[T]) Append(val T, isnull bool) error {
 		fr.cols[fr.length] = val
 	}
 	fr.length++
+	return nil
+}
+
+func (fr *FunctionResult[T]) AppendVector(src *Vector, n int) error {
+	if src.class != FLAT || src.typ.Oid != fr.vec.typ.Oid || n > src.length {
+		return moerr.NewInternalErrorNoCtxf("cannot append %d rows of a %s vector to a %s result",
+			n, src.typ.String(), fr.vec.typ.String())
+	}
+	if fr.isVarlena {
+		// a NULL row's header is not read: a producer may leave it unset
+		for i := 0; i < n; i++ {
+			var err error
+			if src.nsp.Contains(uint64(i)) {
+				err = fr.AppendBytes(nil, true)
+			} else {
+				err = fr.AppendBytes(src.GetBytesAt(i), false)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if int(fr.length)+n > len(fr.cols) {
+		return moerr.NewInternalErrorNoCtxf("function result holds %d rows, %d appended", len(fr.cols), int(fr.length)+n)
+	}
+	copy(fr.cols[fr.length:int(fr.length)+n], MustFixedColNoTypeCheck[T](src)[:n])
+	if src.nsp.Any() {
+		base := fr.length
+		src.nsp.Foreach(func(i uint64) bool {
+			if i >= uint64(n) {
+				return false
+			}
+			fr.vec.nsp.Add(base + i)
+			return true
+		})
+	}
+	fr.length += uint64(n)
 	return nil
 }
 

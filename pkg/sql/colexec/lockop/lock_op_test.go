@@ -593,6 +593,7 @@ func TestApplyLockWaitDeadlineUsesOneAbsoluteBudget(t *testing.T) {
 	aggregateDeadline := now.Add(5 * time.Minute).UnixNano()
 
 	options, err := applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, 10*time.Minute, now)
 	require.NoError(t, err)
 	require.Equal(t, aggregateDeadline, options.LockWaitDeadline,
@@ -600,17 +601,20 @@ func TestApplyLockWaitDeadlineUsesOneAbsoluteBudget(t *testing.T) {
 
 	sessionDeadline := now.Add(time.Minute).UnixNano()
 	options, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, time.Minute, now)
 	require.NoError(t, err)
 	require.Equal(t, sessionDeadline, options.LockWaitDeadline,
 		"the session timeout must still clamp a longer aggregate budget")
 
 	options, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, 0, now)
 	require.NoError(t, err)
 	require.Equal(t, aggregateDeadline, options.LockWaitDeadline)
 
 	_, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, now.Add(-time.Second).UnixNano(), time.Minute, now)
 	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
 }
@@ -1385,6 +1389,19 @@ func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
+}
+
+func TestLockWithRetryStopsOnTxnFence(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx := context.Background()
+	fence := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
+		Return(lock.Result{}, fence)
+	_, err := lockWithRetry(ctx, svc, 1, nil, []byte("txn1"), lock.LockOptions{}, txn)
+	require.Same(t, fence, err)
+	require.True(t, moerr.MustRollbackTxn(err))
 }
 
 func TestLockWithRetryRetriesInsideLoopAndReturnsSecondResult(t *testing.T) {
@@ -2364,14 +2381,14 @@ func runLockNonBlockingOpTest(
 }
 
 func runLockOpTest(
-	t *testing.T,
+	t testing.TB,
 	fn func(*process.Process),
 	opts ...client.TxnClientCreateOption) {
 	runLockOpTestWithTxnOptions(t, fn, nil, opts...)
 }
 
 func runLockOpTestWithTxnOptions(
-	t *testing.T,
+	t testing.TB,
 	fn func(*process.Process),
 	txnOptions []client.TxnOption,
 	opts ...client.TxnClientCreateOption) {
@@ -2848,6 +2865,178 @@ func TestLockOpSkipLockedFiltersRowsAndContinuesAfterAllSkippedBatch(t *testing.
 	})
 }
 
+func TestLockOpSkipLockedAllSkippedNonTerminalDoesNotAllocateOutput(t *testing.T) {
+	runLockOpTest(t, func(proc *process.Process) {
+		const tableID = uint64(884)
+		service := proc.GetLockService()
+		holder := []byte("skip-locked-copy-holder")
+		keys := [][]byte{int32LockTestKey(7), int32LockTestKey(8)}
+		_, err := lockTestRows(proc, tableID, keys, holder,
+			lock.LockMode_Exclusive, lock.WaitPolicy_Wait)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, service.Unlock(proc.Ctx, holder, timestamp.Timestamp{}))
+		}()
+
+		input := makeLockTestInt32Batch(proc, []int32{7, 8}, []int32{70, 80})
+		defer input.Clean(proc.Mp())
+		arg := NewArgumentByEngine(nil)
+		defer arg.Free(proc, false, nil)
+		arg.AddLockTargetWithPolicy(
+			tableID, nil, lock.LockMode_Shared, 0, types.T_int32.ToType(),
+			-1, -1, nil, false, false, true,
+		)
+		arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+
+		// Warm the reusable selection so its one-time allocation cannot hide the
+		// output copy made by the unfixed operator.
+		require.NoError(t, arg.ctr.accepted.InitWithSize(int64(input.RowCount()), proc.Mp()))
+		stats := proc.Mp().Stats()
+		beforeAllocs := stats.NumAlloc.Load()
+		beforeBytes := stats.NumAllocBytes.Load()
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.Nil(t, result.Batch)
+		require.Equal(t, beforeAllocs, stats.NumAlloc.Load(),
+			"an all-skipped nonterminal batch must not allocate an output copy")
+		require.Equal(t, beforeBytes, stats.NumAllocBytes.Load(),
+			"an all-skipped nonterminal batch must not copy vector storage")
+	})
+}
+
+type skipLockedBenchmarkInput struct {
+	*colexec.MockOperator
+	batches []*batch.Batch
+	status  vm.ExecStatus
+	current int
+}
+
+func (input *skipLockedBenchmarkInput) Call(_ *process.Process) (vm.CallResult, error) {
+	if input.current >= len(input.batches) {
+		return vm.CallResult{Status: vm.ExecStop}, nil
+	}
+	result := vm.NewCallResult()
+	result.Batch = input.batches[input.current]
+	result.Status = input.status
+	input.current++
+	return result, nil
+}
+
+func BenchmarkLockOpSkipLocked(b *testing.B) {
+	for _, scenario := range []struct {
+		name    string
+		mixed   bool
+		last    bool
+		status  vm.ExecStatus
+		wantRow int
+	}{
+		{name: "all_skipped_nonterminal", status: vm.ExecNext, wantRow: 0},
+		{name: "mixed", mixed: true, status: vm.ExecNext, wantRow: 1},
+		{name: "terminal_last", last: true, status: vm.ExecNext, wantRow: 0},
+		{name: "terminal_exec_stop", status: vm.ExecStop, wantRow: 0},
+	} {
+		b.Run(scenario.name, func(b *testing.B) {
+			runLockOpTest(b, func(proc *process.Process) {
+				const (
+					tableID = uint64(885)
+					rows    = 1024
+				)
+				service := proc.GetLockService()
+				holder := []byte("skip-locked-benchmark-holder")
+				lockedKeys := make([][]byte, 0, rows-1)
+				for value := int32(0); value < rows-1; value++ {
+					lockedKeys = append(lockedKeys, int32LockTestKey(value))
+				}
+				_, err := lockTestRows(proc, tableID, lockedKeys, holder,
+					lock.LockMode_Exclusive, lock.WaitPolicy_Wait)
+				require.NoError(b, err)
+				defer func() {
+					require.NoError(b, service.Unlock(proc.Ctx, holder, timestamp.Timestamp{}))
+				}()
+
+				rowCount := rows - 1
+				if scenario.mixed {
+					rowCount = rows
+				}
+				values := make([]int32, rowCount)
+				payload := make([]string, rowCount)
+				padding := string(bytes.Repeat([]byte{'x'}, 2048))
+				for i := range values {
+					values[i] = int32(i)
+					payload[i] = padding
+				}
+				input := batch.NewWithSize(2)
+				input.Vecs[0] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+				input.Vecs[1] = testutil.MakeVarcharVector(payload, nil, proc.Mp())
+				input.SetRowCount(rowCount)
+				if scenario.last {
+					input.SetLast()
+				}
+				defer input.Clean(proc.Mp())
+
+				child := &skipLockedBenchmarkInput{
+					MockOperator: colexec.NewMockOperator(),
+					batches:      []*batch.Batch{input},
+					status:       scenario.status,
+				}
+				arg := NewArgumentByEngine(nil)
+				defer arg.Free(proc, false, nil)
+				arg.AddLockTargetWithPolicy(
+					tableID, nil, lock.LockMode_Shared, 0, types.T_int32.ToType(),
+					-1, -1, nil, false, false, true,
+				)
+				arg.AppendChild(child)
+				require.NoError(b, arg.Prepare(proc))
+				arg.ctr.hasNewVersionInRange = testFunc
+
+				checkResult := func(result vm.CallResult, err error) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					if !scenario.mixed && !scenario.last && scenario.status != vm.ExecStop {
+						if result.Batch != nil {
+							b.Fatalf("expected the all-skipped stream to reach EOF, got %d rows", result.Batch.RowCount())
+						}
+						if result.Status != vm.ExecStop {
+							b.Fatalf("expected all-skipped EOF status %v, got %v", vm.ExecStop, result.Status)
+						}
+						return
+					}
+					if result.Batch == nil {
+						b.Fatal("unexpected nil result batch")
+					}
+					if result.Batch.RowCount() != scenario.wantRow {
+						b.Fatalf("unexpected result batch: rows=%d want=%d", result.Batch.RowCount(), scenario.wantRow)
+					}
+					if result.Status != scenario.status {
+						b.Fatalf("unexpected result status: got=%v want=%v", result.Status, scenario.status)
+					}
+					if result.Batch.Last() != scenario.last {
+						b.Fatalf("unexpected Last marker: got=%v want=%v", result.Batch.Last(), scenario.last)
+					}
+				}
+
+				// Warm the reusable selection and establish the expected output owner.
+				checkResult(vm.Exec(arg, proc))
+				stats := proc.Mp().Stats()
+				beforeAllocs := stats.NumAlloc.Load()
+				beforeBytes := stats.NumAllocBytes.Load()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					child.current = 0
+					checkResult(vm.Exec(arg, proc))
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(stats.NumAllocBytes.Load()-beforeBytes)/float64(b.N), "mpool-B/op")
+				b.ReportMetric(float64(stats.NumAlloc.Load()-beforeAllocs)/float64(b.N), "mpool-allocs/op")
+			})
+		})
+	}
+}
+
 func TestLockOpSkipLockedAllSkippedEOFDoesNotSynthesizeLockRows(t *testing.T) {
 	runLockOpTest(t, func(proc *process.Process) {
 		const tableID = uint64(754)
@@ -3317,4 +3506,52 @@ func TestClassifyLockRetryMemoryPressure(t *testing.T) {
 			require.Equal(t, tc.want, classifyLockRetryMemoryPressure(tc.host, tc.cgroup, tc.available, tc.measured))
 		})
 	}
+}
+
+func TestSequenceLockDeadlineAcrossRefresh(t *testing.T) {
+	ctx := process.WithSequenceLockBudget(context.Background(), 0)
+	start := time.Now()
+	first, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, 0, time.Minute, start)
+	require.NoError(t, err)
+	retry, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, 0, time.Minute, start.Add(45*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, first.LockWaitDeadline, retry.LockWaitDeadline)
+	require.Equal(t, start.Add(time.Minute).UnixNano(), retry.LockWaitDeadline)
+	earlier := start.Add(50 * time.Second).UnixNano()
+	shorter, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, earlier, time.Minute, start.Add(45*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, earlier, shorter.LockWaitDeadline)
+
+	expired := process.WithSequenceLockBudget(context.Background(), 0)
+	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start.Add(-2*time.Minute))
+	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
+	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start)
+	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
+}
+
+func TestRefreshedLockRouteBackoff(t *testing.T) {
+	old := getLockRetryMemoryPressureLevel
+	defer func() { getLockRetryMemoryPressureLevel = old }()
+	level := lockRetryMemoryPressureNormal
+	getLockRetryMemoryPressureLevel = func() lockRetryMemoryPressureLevel { return level }
+	var state lockRetryState
+	wait, ok := getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &state)
+	require.True(t, ok)
+	require.Zero(t, wait)
+	deadline := state.backendRetryDeadline
+	require.False(t, deadline.IsZero())
+	wait, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &state)
+	require.True(t, ok)
+	require.Positive(t, wait)
+	require.Equal(t, deadline, state.backendRetryDeadline)
+	wait, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &lockRetryState{})
+	require.True(t, ok)
+	require.Positive(t, wait)
+	level = lockRetryMemoryPressureHigh
+	wait, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &lockRetryState{})
+	require.True(t, ok)
+	require.Positive(t, wait)
+	level = lockRetryMemoryPressureCritical
+	_, ok = getRetryWaitDuration(lockservice.ErrLockRouteRefreshed, &lockRetryState{})
+	require.False(t, ok)
 }

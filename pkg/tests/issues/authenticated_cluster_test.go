@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,6 +37,30 @@ const (
 func runAuthenticatedClusterTest(t *testing.T, fn func(embed.Cluster)) {
 	t.Helper()
 	embed.RunBaseClusterTests(t, fn)
+}
+
+// Both fixture CNs can commit catalog changes. Cluster discovery can still
+// omit a running CN, so address the participants directly and require both
+// to have replayed the same frontier before checking a warm session.
+func waitForAuthCatalogReplay(t *testing.T, ctx context.Context, c embed.Cluster) {
+	t.Helper()
+	var services [2]cnservice.Service
+	var frontier timestamp.Timestamp
+	for i := range services {
+		cn, err := c.GetCNService(i)
+		require.NoError(t, err)
+		services[i] = cn.RawService().(cnservice.Service)
+		if ts := services[i].GetTxnClient().GetLatestCommitTS(); frontier.Less(ts) {
+			frontier = ts
+		}
+	}
+	require.False(t, frontier.IsEmpty())
+	for i, svc := range services {
+		applied, err := svc.GetTxnClient().WaitLogTailAppliedAt(ctx, frontier)
+		require.NoErrorf(t, err, "CN%d waiting for catalog commit %s", i, frontier.DebugString())
+		require.Truef(t, frontier.Less(applied), "CN%d snapshot %s must follow catalog commit %s",
+			i, applied.DebugString(), frontier.DebugString())
+	}
 }
 
 func TestAuthenticatedTestsReuseBaseCluster(t *testing.T) {

@@ -63,10 +63,16 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 					out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 					defer out.Free()
 					// The same closure processes multiple batches and vector shapes.
-					for _, rows := range []int{len(probes), 0, len(probes)} {
+					// A LIMIT shortens a vector without clearing its NULL bits past
+					// the new length: the shortened batch drops the NULL last row.
+					for _, rows := range []int{len(probes), 0, len(probes) - 1, len(probes)} {
+						if !constant {
+							input.SetLength(rows)
+						}
 						require.NoError(t, out.PreExtendAndReset(rows))
 						require.NoError(t, fn([]*vector.Vector{input, list}, out, proc, rows))
 						result := out.GetResultVector()
+						wantNulls := 0
 						for i := 0; i < rows; i++ {
 							physical := i
 							v := probes[physical]
@@ -82,10 +88,14 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 							}
 							wantNull := mode == "all_null" || mode == "const_null" || !constant && physical == len(probes)-1 || !found && nullable
 							require.Equal(t, wantNull, result.IsNull(uint64(i)), "row %d", i)
-							if !wantNull {
+							if wantNull {
+								wantNulls++
+							} else {
 								require.Equal(t, found != (name == "not_in"), vector.GetFixedAtWithTypeCheck[bool](result, i), "row %d", i)
 							}
 						}
+						// Sort trusts the NULL count, so no NULL may sit past the rows.
+						require.Equal(t, wantNulls, result.GetNulls().Count(), "rows %d", rows)
 					}
 				})
 			}
@@ -178,7 +188,7 @@ func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 }
 
 // Each list shape gets exactly one representation: the bitmap where it fits,
-// comparisons for a short list, otherwise the map.
+// comparisons for a short list, otherwise the set.
 func TestIntegerMembershipRepresentation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -194,9 +204,9 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 		{"linear_limit_unsorted", maxLinearIntegerIn, 1, false, false, "linear"},
 		{"linear_limit_sparse", maxLinearIntegerIn, 1 << 20, true, false, "linear"},
 		{"dense_sorted", 16, 1, true, false, "bitmap"},
-		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "map"},
-		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "map"},
-		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "map"},
+		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "set"},
+		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "set"},
+		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -218,11 +228,14 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 			op := newOpOperatorIntegerIn[int64]()
 			defer func() { require.NoError(t, op.free()) }()
 			require.NoError(t, op.operatorIn([]*vector.Vector{input, list}, out, proc, 1))
-			got := "map"
-			if op.bits != nil {
+			got := "none"
+			switch {
+			case op.bits != nil:
 				got = "bitmap"
-			} else if op.linear {
+			case op.linear:
 				got = "linear"
+			case op.set != nil:
+				got = "set"
 			}
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.count > 0, vector.GetFixedAtWithTypeCheck[bool](out.GetResultVector(), 0))
@@ -232,6 +245,50 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 				require.True(t, op.containsLinear(0))
 				require.False(t, op.containsLinear(-1))
 			}
+			if got == "set" {
+				vector.MustFixedColWithTypeCheck[int64](list)[0] = -1
+				require.True(t, op.set.contains(0))
+				require.False(t, op.set.contains(-1))
+			}
+		})
+	}
+}
+
+// TestIntegerMembershipShortenedProbeNulls: a fresh result over a probe
+// shortened to two rows, whose NULL bits span 128 words, gets the NULLs of
+// its two rows and a one-word bitmap, not the probe's full bitmap.
+func TestIntegerMembershipShortenedProbeNulls(t *testing.T) {
+	const n, rows = 8192, 2
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	list := vector.NewVec(types.T_int64.ToType(), mp)
+	defer list.Free(mp)
+	for _, v := range []int64{0, 3, 70000} {
+		require.NoError(t, vector.AppendFixed(list, v, false, mp))
+	}
+	probe := vector.NewVec(types.T_int64.ToType(), mp)
+	defer probe.Free(mp)
+	for i := 0; i < n; i++ {
+		require.NoError(t, vector.AppendFixed(probe, int64(i%5), i == 1 || i%64 == 63, mp))
+	}
+	probe.SetLength(rows)
+	for _, name := range []string{"in", "not_in"} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
+			require.NoError(t, err)
+			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
+			require.NoError(t, err)
+			fn, _, _, _ := ov.GetExecuteMethod()
+			out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
+			defer out.Free()
+			require.NoError(t, out.PreExtendAndReset(rows))
+			require.NoError(t, fn([]*vector.Vector{probe, list}, out, proc, rows))
+			result := out.GetResultVector()
+			require.False(t, result.IsNull(0))
+			require.Equal(t, name == "in", vector.GetFixedAtWithTypeCheck[bool](result, 0))
+			require.True(t, result.IsNull(1))
+			require.Equal(t, 1, result.GetNulls().Count())
+			require.LessOrEqual(t, result.GetNulls().GetBitmap().CapWords(), 1)
 		})
 	}
 }

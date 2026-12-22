@@ -45,7 +45,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 		}},
 		{name: "lazy startup", edit: func(_ *Compile, c, _ *Scope) { c.LazyPreScopes = true }},
 		{name: "unstarted prescope", edit: func(_ *Compile, c, _ *Scope) { c.Magic = Normal }},
-		{name: "serial execution", edit: func(c *Compile, _, _ *Scope) { c.execType = plan2.ExecTypeTP }},
+		{name: "serial execution, producer finishes first", keep: true, edit: func(c *Compile, _, _ *Scope) { c.execType = plan2.ExecTypeTP }},
 		{name: "unproved complete input", edit: func(c *Compile, _, _ *Scope) { c.completeDeepRuntimeFilterBuilds = nil }},
 		{name: "cloned publisher", edit: func(_ *Compile, _, p *Scope) {
 			scan := table_scan.NewArgument()
@@ -85,6 +85,59 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 			c.validateDeepRuntimeFilterTopology([]int32{tag}, true, []*Scope{consumer})
 			require.Empty(t, collectRuntimeFilterTopology([]*Scope{consumer}, []int32{tag}).consumers[tag])
 			require.Nil(t, build.RuntimeFilterSpec)
+		})
+	}
+}
+
+// A TP query runs pre-scopes from last to first on one goroutine. A scan keeps
+// its filter only when the scope that builds the filter has finished by then.
+func TestDeepRuntimeFilterSerialOrder(t *testing.T) {
+	const tag int32 = 7
+	for _, tc := range []struct {
+		name     string
+		arrange  func(scan, producer *Scope) []*Scope
+		serial   bool
+		wantKeep bool
+	}{
+		{"producer below the scan", func(scan, producer *Scope) []*Scope {
+			scan.PreScopes = []*Scope{{Magic: Merge, PreScopes: []*Scope{producer}}}
+			return []*Scope{scan}
+		}, true, true},
+		{"producer is a later sibling", func(scan, producer *Scope) []*Scope {
+			return []*Scope{{Magic: Merge, PreScopes: []*Scope{scan, producer}}}
+		}, true, true},
+		{"producer is an earlier sibling", func(scan, producer *Scope) []*Scope {
+			return []*Scope{{Magic: Merge, PreScopes: []*Scope{producer, scan}}}
+		}, true, false},
+		{"producer is an earlier sibling, parallel query", func(scan, producer *Scope) []*Scope {
+			return []*Scope{{Magic: Merge, PreScopes: []*Scope{producer, scan}}}
+		}, false, true},
+		{"another step", func(scan, producer *Scope) []*Scope { return []*Scope{producer, scan} }, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
+				deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			if tc.serial {
+				c.execType = plan2.ExecTypeTP
+			}
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			cn := engine.Node{Id: "local", Addr: c.addr, Mcpu: 1}
+			scan := makeRuntimeFilterConsumerScope(tag, cn)
+			producer, build := makeRuntimeFilterProducerScope(tag, cn)
+			t.Cleanup(build.Release)
+			c.noteCompleteBroadcastRuntimeFilterBuild(build)
+			roots := tc.arrange(scan, producer)
+			var prepare func([]*Scope)
+			prepare = func(scopes []*Scope) {
+				for _, scope := range scopes {
+					scope.Proc = c.proc.NewNoContextChildProc(0)
+					prepare(scope.PreScopes)
+				}
+			}
+			prepare(roots)
+			c.validateDeepRuntimeFilterTopology([]int32{tag}, true, roots)
+			require.Equal(t, tc.wantKeep, build.RuntimeFilterSpec != nil)
+			require.Equal(t, tc.wantKeep, len(scan.DataSource.RuntimeFilterSpecs) == 1)
 		})
 	}
 }

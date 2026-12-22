@@ -31,9 +31,11 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -1767,6 +1769,84 @@ func TestRemoteUnlockReturnsDeterministicOwnerErrorWithoutRetryLoop(t *testing.T
 	require.ErrorIs(t, err, ErrTxnNotFound)
 	require.Equal(t, int32(1), client.calls.Load(),
 		"a deterministic owner rejection must be returned, not replayed forever")
+}
+
+type coldUnlockClient struct {
+	Client
+	bind    pb.LockTable
+	methods []pb.Method
+	unlock  func(context.Context, *pb.Request) error
+}
+
+func (c *coldUnlockClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	c.methods = append(c.methods, req.Method)
+	switch req.Method {
+	case pb.Method_Lock:
+		resp := acquireResponse()
+		resp.Lock.Result.LockedOn = c.bind
+		resp.Lock.Result.NewLockAdd = true
+		return resp, nil
+	case pb.Method_GetBind:
+		resp := acquireResponse()
+		resp.GetBind.LockTable = c.bind
+		return resp, nil
+	case pb.Method_Unlock:
+		if err := c.unlock(ctx, req); err != nil {
+			return nil, err
+		}
+		return acquireResponse(), nil
+	default:
+		return nil, errors.New("unexpected cold unlock RPC")
+	}
+}
+
+func TestColdUnlockTimeoutRetainsTxnUntilAck(t *testing.T) {
+	logger := getLogger("")
+	fsp := newFixedSlicePool(16)
+	s := &service{
+		serviceID:        "origin",
+		logger:           logger,
+		fsp:              fsp,
+		clock:            clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, 0),
+		tableGroups:      &lockTableHolders{service: "origin", logger: logger, holders: make(map[uint32]*lockTableHolder)},
+		activeTxnHolder:  newMapBasedTxnHandler("origin", logger, fsp, nil, nil, nil),
+		deadlockDetector: &detector{},
+	}
+	s.cfg.MaxLockRowCount = 16
+	s.mu.lockTableRef = make(map[uint32]refs.KeyedCount[uint64])
+	s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
+	s.mu.status = pb.Status_ServiceLockEnable
+	s.lifecycle.ctx, s.lifecycle.cancel = context.WithCancel(t.Context())
+	defer s.lifecycle.cancel()
+	bind := pb.LockTable{Table: 2, OriginTable: 2, ServiceID: "owner", Version: 1, Valid: true}
+	transport := &coldUnlockClient{bind: bind}
+	s.remote.client = transport
+	s.tableGroups.set(0, bind.Table, newRemoteLockTable(s.serviceID, bind, transport, nil, logger))
+	id := []byte("cold-replacement")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := s.Lock(ctx, bind.Table, newTestRows(1), id, newTestRowExclusiveOptions())
+	require.NoError(t, err)
+	s.checkCanMoveGroupTables()
+	attempt := 0
+	transport.unlock = func(ctx context.Context, req *pb.Request) error {
+		attempt++
+		require.NoError(t, ctx.Err())
+		require.Equal(t, id, req.Unlock.TxnID)
+		require.Equal(t, bind, req.LockTable)
+		require.False(t, s.activeTxnHolder.empty())
+		require.Len(t, s.mu.remoteBindRefs, 1)
+		require.True(t, s.isStatus(pb.Status_ServiceLockWaiting))
+		if attempt == 1 {
+			return moerr.NewRPCTimeoutNoCtx()
+		}
+		return nil
+	}
+	require.NoError(t, s.UnlockWithContext(ctx, id, timestamp.Timestamp{}))
+	require.Equal(t, []pb.Method{pb.Method_Lock, pb.Method_Unlock, pb.Method_GetBind, pb.Method_Unlock}, transport.methods)
+	require.True(t, s.activeTxnHolder.empty())
+	require.Empty(t, s.mu.remoteBindRefs)
+	require.True(t, s.isStatus(pb.Status_ServiceUnLockSucc))
 }
 
 func TestRemoteUnlockConnectionFailureRefreshesBind(t *testing.T) {

@@ -168,7 +168,14 @@ func TestIndexFileCacheLifecycle(t *testing.T) {
 	cdc := &vectorindex.VectorIndexCdc[float32]{Data: []vectorindex.VectorIndexCdcEntry[float32]{
 		{Type: vectorindex.CDC_UPSERT, PKey: 2, Vec: []float32{7, 8, 9}},
 	}}
-	require.NoError(t, sync.RunOnce(background, cdc))
+	defer sync.Destroy()
+	require.NoError(t, sync.Update(background, cdc))
+	invalidate, err := sync.SaveInTxn(background)
+	require.NoError(t, err)
+	require.NotNil(t, invalidate)
+	require.EqualValues(t, 1, veccache.Cache.CountKey(tblcfg.IndexTable), "keep the old generation until commit")
+	invalidate()
+	require.Zero(t, veccache.Cache.CountKey(tblcfg.IndexTable))
 	require.Len(t, written, 2)
 	require.Equal(t, written[0].IndexID, written[1].IndexID, "the sync rewrites the model under its id")
 	require.NotEqual(t, written[0].Checksum, written[1].Checksum)

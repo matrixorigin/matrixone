@@ -58,6 +58,7 @@ type operator struct {
 	// interrupted upgrade target without rewriting persisted upgrade records.
 	testingCNOptions  []cnservice.Option
 	testingLogOptions []logservice.Option
+	testingTNWakeup   chan struct{}
 
 	reset struct {
 		svc        service
@@ -308,6 +309,7 @@ func (op *operator) startLogServiceLocked(
 	}
 	if op.testing {
 		options = append(options, op.testingLogOptions...)
+		options = append(options, logservice.WithEmbeddedTNWakeup(op.testingTNWakeup))
 	}
 	s, err := logservice.NewService(
 		op.cfg.getLogServiceConfig(),
@@ -351,12 +353,16 @@ func (op *operator) startTNServiceAfterReadyLocked(
 	//notify the tn service it is in the standalone cluster
 	c.InStandalone = op.cfg.IsStandalone
 	commonConfigKVMap, _ := dumpCommonConfig(op.cfg)
+	options := []tnservice.Option{tnservice.WithConfigData(commonConfigKVMap)}
+	if op.testingTNWakeup != nil {
+		options = append(options, tnservice.WithEmbeddedHeartbeatWakeup(op.testingTNWakeup))
+	}
 	s, err := tnservice.NewService(
 		&c,
 		op.reset.rt,
 		fs,
 		func(owner tnservice.Service) { op.reset.svc = owner },
-		tnservice.WithConfigData(commonConfigKVMap),
+		options...,
 	)
 	if err != nil {
 		return err

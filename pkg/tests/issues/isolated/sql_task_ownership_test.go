@@ -106,12 +106,14 @@ func TestSQLTaskRunBarrierAcrossDropAndRecreate(t *testing.T) {
 	root := openIssue27719DB(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	defer root.Close()
 	require.NoError(t, waitSystemBootstrap(ctx, root))
-	require.NoError(t, waitSQLTaskReady(ctx, root))
+	require.NoError(t, testutil.WaitSQLTaskReady(ctx, root))
 	execSQLRequire(t, ctx, root, "create database task_ownership")
 	db := openIssue27719DB(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/task_ownership", port))
 	defer db.Close()
 	peerDB := openIssue27719DB(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/task_ownership", peer.GetServiceConfig().CN.Frontend.Port))
 	defer peerDB.Close()
+	// Task service readiness is local to each CN. Check both before holding the gate.
+	require.NoError(t, testutil.WaitSQLTaskReady(ctx, peerDB))
 	db.SetMaxOpenConns(4)
 	execSQLRequire(t, ctx, db, "create table sink(v int)")
 	execSQLRequire(t, ctx, db, "create table rollback_ids(id bigint primary key auto_increment)")
@@ -330,7 +332,16 @@ func TestSQLTaskRunBarrierAcrossDropAndRecreate(t *testing.T) {
 		err = db.QueryRowContext(ctx, "select task_id from mo_task.sys_async_task where sql_task_run_id=?", scheduledRunID).Scan(&scheduledAsyncID)
 		return err == nil && scheduledAsyncID != 0
 	}, 30*time.Second, 50*time.Millisecond)
-	execSQLRequire(t, ctx, db, fmt.Sprintf("alter task scheduled_force reset runs %d force", scheduledRunID))
+	// A lost commit acknowledgement explicitly permits repeating the same
+	// recovery. Keep the gate locked and verify both durable records below.
+	reset := fmt.Sprintf("alter task scheduled_force reset runs %d force", scheduledRunID)
+	_, err = db.ExecContext(ctx, reset)
+	var recoveryErr *mysql.MySQLError
+	if errors.As(err, &recoveryErr) && recoveryErr.Number == moerr.ER_UNKNOWN_ERROR &&
+		recoveryErr.Message == "SQL task recovery may have committed; check the run or repeat the same recovery command: context deadline exceeded" {
+		_, err = db.ExecContext(ctx, reset)
+	}
+	require.NoError(t, err)
 	var asyncStatus int
 	require.NoError(t, db.QueryRowContext(ctx, "select task_status from mo_task.sys_async_task where task_id=?", scheduledAsyncID).Scan(&asyncStatus))
 	require.Equal(t, 2, asyncStatus)

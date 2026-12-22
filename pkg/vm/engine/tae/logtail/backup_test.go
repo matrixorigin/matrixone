@@ -693,3 +693,283 @@ func TestRemoveRowRange(t *testing.T) {
 	require.Equal(t, int64(66), values[60])
 	require.Equal(t, int64(69), values[63])
 }
+
+func TestRewriteCheckpointPreservesSparseAndNonMonotonicDataObjects(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name              string
+		sourceSeqnums     []uint16
+		userSeqnums       []uint16
+		sortKeyPos        int
+		wantSortKeySeqnum uint16
+		wantMaxSeqnum     uint16
+		// Per-column rows before filtering (4 rows: row 1 aborted, row 3 > backupTS).
+		// Surviving rows are row 0 (PK=30) and row 2 (PK=20), sorted to PK=[20, 30].
+		colRows   [][]int64
+		wantBySeq map[uint16][]int64
+		wantPKMin int64
+		wantPKMax int64
+	}{
+		{
+			name:              "sparse dropped column",
+			sourceSeqnums:     []uint16{0, 3, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			userSeqnums:       []uint16{0, 3},
+			sortKeyPos:        1,
+			wantSortKeySeqnum: 3,
+			wantMaxSeqnum:     3,
+			colRows: [][]int64{
+				{100, 101, 200, 300}, // seq 0
+				{30, 10, 20, 40},     // seq 3 (PK, unsorted)
+			},
+			wantBySeq: map[uint16][]int64{
+				0: {200, 100},
+				3: {20, 30},
+			},
+			wantPKMin: 20,
+			wantPKMax: 30,
+		},
+		{
+			name:              "non-monotonic composite pk evolved layout",
+			sourceSeqnums:     []uint16{0, 1, 3, 2, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			userSeqnums:       []uint16{0, 1, 3, 2},
+			sortKeyPos:        3,
+			wantSortKeySeqnum: 2,
+			wantMaxSeqnum:     3,
+			colRows: [][]int64{
+				{100, 101, 200, 300},     // seq 0
+				{1000, 1001, 2000, 3000}, // seq 1
+				{9000, 8000, 7000, 6000}, // seq 3 (added col at idx 2)
+				{30, 10, 20, 40},         // seq 2 (composite PK at idx 3, unsorted)
+			},
+			wantBySeq: map[uint16][]int64{
+				0: {200, 100},
+				1: {2000, 1000},
+				3: {7000, 9000},
+				2: {20, 30},
+			},
+			wantPKMin: 20,
+			wantPKMax: 30,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srcFS := testutil.NewSharedFS()
+			dstFS := testutil.NewSharedFS()
+
+			sourceBatch := batch.NewWithSize(len(tc.sourceSeqnums))
+			for i, vals := range tc.colRows {
+				vec := vector.NewVec(types.T_int64.ToType(), engine.DebugAllocator)
+				require.NoError(t, vector.AppendFixedList(vec, vals, nil, engine.DebugAllocator))
+				sourceBatch.Vecs[i] = vec
+			}
+			commitVec := vector.NewVec(types.T_TS.ToType(), engine.DebugAllocator)
+			require.NoError(t, vector.AppendFixedList(commitVec, []types.TS{
+				types.BuildTS(10, 0),
+				types.BuildTS(10, 0),
+				types.BuildTS(12, 0),
+				types.BuildTS(25, 0), // beyond backupTS=15
+			}, nil, engine.DebugAllocator))
+			abortVec := vector.NewVec(types.T_bool.ToType(), engine.DebugAllocator)
+			require.NoError(t, vector.AppendFixedList(abortVec, []bool{false, true, false, false}, nil, engine.DebugAllocator))
+			sourceBatch.Vecs[len(tc.colRows)] = commitVec
+			sourceBatch.Vecs[len(tc.colRows)+1] = abortVec
+			sourceBatch.SetRowCount(4)
+			defer sourceBatch.Clean(engine.DebugAllocator)
+
+			objectID := objectio.NewObjectid()
+			sourceName := objectio.BuildObjectNameWithObjectID(&objectID)
+			const sourceSchemaVersion = 17
+			sourceWriter, err := ioutil.NewBlockWriterNew(srcFS, sourceName, sourceSchemaVersion, tc.sourceSeqnums, false)
+			require.NoError(t, err)
+			sourceWriter.SetAppendable()
+			sourceWriter.SetPrimaryKey(uint16(tc.sortKeyPos))
+			_, err = sourceWriter.WriteBatch(sourceBatch)
+			require.NoError(t, err)
+			_, _, err = sourceWriter.Sync(ctx)
+			require.NoError(t, err)
+			sourceStats := sourceWriter.GetObjectStats(objectio.WithAppendable())
+
+			cata := catalog.MockCatalog(nil)
+			defer cata.Close()
+			db, err := cata.CreateDBEntry("backup_sparse_test", "", "", nil)
+			require.NoError(t, err)
+			table, err := db.CreateTableEntry(catalog.MockSchema(len(tc.userSeqnums), 0), nil, nil)
+			require.NoError(t, err)
+			createTS := types.BuildTS(5, 0)
+			backupTS := types.BuildTS(15, 0)
+			dropTS := types.BuildTS(30, 0)
+			sourceEntry, err := table.CreateCommittedObject(
+				createTS,
+				&objectio.CreateObjOpt{Stats: &sourceStats, IsTombstone: false},
+				nil,
+			)
+			require.NoError(t, err)
+			catalog.MockDroppedObjectEntry2List(sourceEntry, dropTS)
+
+			collector := NewBaseCollector_V2(backupTS, dropTS, 0, srcFS)
+			defer collector.Close()
+			require.NoError(t, collector.Collect(cata))
+			checkpointData := collector.OrphanData()
+			defer checkpointData.Close()
+			checkpointLocation, _, err := checkpointData.Sync(ctx, srcFS)
+			require.NoError(t, err)
+
+			lastReader, err := GetCheckpointReader(ctx, "backup-test", srcFS, checkpointLocation, CheckpointCurrentVersion)
+			require.NoError(t, err)
+
+			rewrittenLocation, _, _, err := ReWriteCheckpointAndBlockFromKey(
+				ctx,
+				"backup-test",
+				srcFS,
+				dstFS,
+				checkpointLocation,
+				lastReader,
+				CheckpointCurrentVersion,
+				backupTS,
+			)
+			require.NoError(t, err)
+
+			rewrittenReader, err := GetCheckpointReader(ctx, "backup-test", dstFS, rewrittenLocation, CheckpointCurrentVersion)
+			require.NoError(t, err)
+			var rewrittenStats objectio.ObjectStats
+			err = rewrittenReader.ForEachRow(
+				ctx,
+				func(
+					_ uint32,
+					_, _ uint64,
+					objectType int8,
+					stats objectio.ObjectStats,
+					_ types.TS,
+					deleteTS types.TS,
+					_ types.Rowid,
+				) error {
+					if objectType == ckputil.ObjectType_Data &&
+						deleteTS.IsEmpty() &&
+						stats.ObjectName().String() != sourceName.String() {
+						rewrittenStats = stats
+					}
+					return nil
+				},
+			)
+			require.NoError(t, err)
+			require.False(t, rewrittenStats.IsZero())
+			require.False(t, rewrittenStats.GetAppendable())
+			require.True(t, rewrittenStats.GetSorted())
+			require.Equal(t, uint32(2), rewrittenStats.Rows())
+
+			zm := rewrittenStats.SortKeyZoneMap()
+			require.True(t, zm.IsInited())
+			require.Equal(t, tc.wantPKMin, types.DecodeInt64(zm.GetMinBuf()))
+			require.Equal(t, tc.wantPKMax, types.DecodeInt64(zm.GetMaxBuf()))
+
+			rewrittenObjLoc := rewrittenStats.ObjectLocation()
+			var objectReader objectio.ObjectReader
+			objectReader.Init(rewrittenObjLoc, dstFS)
+			header, err := objectReader.ReadHeader(ctx, engine.DebugAllocator)
+			require.NoError(t, err)
+			require.Equal(t, uint32(sourceSchemaVersion), header.SchemaVersion())
+			rewrittenMeta, err := objectio.FastLoadObjectMeta(ctx, &rewrittenObjLoc, false, dstFS)
+			require.NoError(t, err)
+			dataMeta := rewrittenMeta.MustDataMeta()
+			require.Equal(t, tc.wantSortKeySeqnum, dataMeta.BlockHeader().SortKey())
+			rewrittenBlk := dataMeta.GetBlockMeta(0)
+			require.Equal(t, tc.wantMaxSeqnum, rewrittenBlk.GetMaxSeqnum())
+			require.Equal(t, tc.wantMaxSeqnum+1, rewrittenBlk.GetMetaColumnCount())
+			require.Equal(t, tc.userSeqnums, objectio.PersistedColumnSeqnums(rewrittenBlk))
+
+			for seq, expected := range tc.wantBySeq {
+				bat, err := objectio.ReadOneBlockAllColumns(
+					ctx,
+					&dataMeta,
+					rewrittenObjLoc.Name().String(),
+					0,
+					[]uint16{seq},
+					fileservice.SkipAllCache,
+					dstFS,
+				)
+				require.NoError(t, err)
+				require.Equal(t, expected, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]), "seqnum=%d", seq)
+				bat.Clean(engine.DebugAllocator)
+			}
+		})
+	}
+}
+
+func TestRewriteCheckpointRejectsUnmatchedDataSortKey(t *testing.T) {
+	ctx := context.Background()
+	srcFS := testutil.NewSharedFS()
+	dstFS := testutil.NewSharedFS()
+
+	sourceBatch := batch.NewWithSize(4)
+	sourceBatch.Vecs[0] = vector.NewVec(types.T_int64.ToType(), engine.DebugAllocator)
+	sourceBatch.Vecs[1] = vector.NewVec(types.T_int64.ToType(), engine.DebugAllocator)
+	sourceBatch.Vecs[2] = vector.NewVec(types.T_TS.ToType(), engine.DebugAllocator)
+	sourceBatch.Vecs[3] = vector.NewVec(types.T_bool.ToType(), engine.DebugAllocator)
+	require.NoError(t, vector.AppendFixed(sourceBatch.Vecs[0], int64(1), false, engine.DebugAllocator))
+	require.NoError(t, vector.AppendFixed(sourceBatch.Vecs[1], int64(2), false, engine.DebugAllocator))
+	require.NoError(t, vector.AppendFixed(sourceBatch.Vecs[2], types.BuildTS(10, 0), false, engine.DebugAllocator))
+	require.NoError(t, vector.AppendFixed(sourceBatch.Vecs[3], false, false, engine.DebugAllocator))
+	sourceBatch.SetRowCount(1)
+	defer sourceBatch.Clean(engine.DebugAllocator)
+
+	objectID := objectio.NewObjectid()
+	sourceName := objectio.BuildObjectNameWithObjectID(&objectID)
+	rawWriter, err := objectio.NewObjectWriter(
+		sourceName,
+		srcFS,
+		0,
+		[]uint16{0, 3, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+		nil,
+	)
+	require.NoError(t, err)
+	rawWriter.SetAppendable()
+	rawWriter.SetSortKeySeqnum(1) // dropped hole seqnum absent from user columns [0, 3]
+	_, err = rawWriter.Write(sourceBatch)
+	require.NoError(t, err)
+	blocks, err := rawWriter.WriteEnd(ctx)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+	sourceStats := rawWriter.GetObjectStats(objectio.WithAppendable())
+
+	cata := catalog.MockCatalog(nil)
+	defer cata.Close()
+	db, err := cata.CreateDBEntry("backup_bad_sortkey", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), nil, nil)
+	require.NoError(t, err)
+	createTS := types.BuildTS(5, 0)
+	backupTS := types.BuildTS(15, 0)
+	dropTS := types.BuildTS(30, 0)
+	sourceEntry, err := table.CreateCommittedObject(
+		createTS,
+		&objectio.CreateObjOpt{Stats: &sourceStats, IsTombstone: false},
+		nil,
+	)
+	require.NoError(t, err)
+	catalog.MockDroppedObjectEntry2List(sourceEntry, dropTS)
+
+	collector := NewBaseCollector_V2(backupTS, dropTS, 0, srcFS)
+	defer collector.Close()
+	require.NoError(t, collector.Collect(cata))
+	checkpointData := collector.OrphanData()
+	defer checkpointData.Close()
+	checkpointLocation, _, err := checkpointData.Sync(ctx, srcFS)
+	require.NoError(t, err)
+
+	lastReader, err := GetCheckpointReader(ctx, "backup-test", srcFS, checkpointLocation, CheckpointCurrentVersion)
+	require.NoError(t, err)
+
+	_, _, _, err = ReWriteCheckpointAndBlockFromKey(
+		ctx,
+		"backup-test",
+		srcFS,
+		dstFS,
+		checkpointLocation,
+		lastReader,
+		CheckpointCurrentVersion,
+		backupTS,
+	)
+	require.ErrorContains(t, err, "sort key seqnum 1 not found in user columns")
+}

@@ -255,6 +255,7 @@ func (e *Engine) Close() error {
 		// Statistics roots and accepted jobs can issue internal SQL and subscribe
 		// through pClient. Cancel and join producers before closing logtail.
 		if err := e.dynamicCtx.Close(); err != nil {
+			e.GetLatestCatalogCache().CloseSchemaCache()
 			e.closeErr = err
 			return
 		}
@@ -288,6 +289,7 @@ func (e *Engine) Close() error {
 		if err := e.pClient.Close(); err != nil {
 			e.closeErr = err
 		}
+		e.GetLatestCatalogCache().CloseSchemaCache()
 		if e.ccprTxnCache != nil {
 			e.ccprTxnCache.Close()
 		}

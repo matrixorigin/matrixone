@@ -82,6 +82,10 @@ func TestLocalDomainSharedFilterTakesOver(t *testing.T) {
 			"select mo_ctl('dn','flush','" + schema + ".fact')",
 			"select mo_ctl('dn','flush','" + schema + ".build')",
 			"select mo_ctl('dn','flush','" + schema + ".shared')",
+			// Size the shared Bloom filter for the 40 matching keys. A stale
+			// one-row estimate fits only one block, whose false positives
+			// can legitimately push the domain past the 10% pass limit.
+			"analyze table shared(k,tag) fullscan",
 		} {
 			_, err := conn.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)

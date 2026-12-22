@@ -32,7 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-var updateHeader = flag.Bool("update", false, "rewrite cgo/xcall/xcall_types.h")
+var updateHeader = flag.Bool("update", false, "rewrite cgo/xcall/xcall_include/xcall_types.h")
 
 // typeConsts returns every T_ constant declared in pkg/container/types with
 // its value, read from the source so the C names match the Go names.
@@ -155,11 +155,11 @@ static const uint8_t xc_type_varlena[256] = {
 	return b.Bytes()
 }
 
-// TestTypesHeader keeps cgo/xcall/xcall_types.h in step with the types
+// TestTypesHeader keeps cgo/xcall/xcall_include/xcall_types.h in step with the types
 // package: a new T_ constant fails here until the header is regenerated.
 func TestTypesHeader(t *testing.T) {
 	want := renderTypesHeader(t)
-	path := filepath.Join(repoRoot(), "cgo", "xcall", "xcall_types.h")
+	path := filepath.Join(repoRoot(), "cgo", "xcall", "xcall_include", "xcall_types.h")
 	if *updateHeader {
 		require.NoError(t, os.WriteFile(path, want, 0o644))
 		return
@@ -167,5 +167,5 @@ func TestTypesHeader(t *testing.T) {
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, string(want), string(got),
-		"cgo/xcall/xcall_types.h is stale: run go test ./pkg/common/xcall -run TestTypesHeader -update")
+		"cgo/xcall/xcall_include/xcall_types.h is stale: run go test ./pkg/common/xcall -run TestTypesHeader -update")
 }

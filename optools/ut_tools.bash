@@ -197,17 +197,27 @@ function partition_race_test_inventory() {
                 }
                 END {
                     if (failed) exit 2
-                    # Switching CN topology retires the shared cluster. Allocate
-                    # batches by measured work, then balance within each pool.
-                    # Use ordinary LPT when the rounded shares do not fit;
-                    # giving all rounding error to one pool can overload it.
-                    if (weight["single-cn"] && weight["dual-cn"]) {
-                        single = int(groups * weight["single-cn"] / total + 0.5)
-                        dual = int(groups * weight["dual-cn"] / total + 0.5)
-                        other = int(groups * weight[""] / total + 0.5)
-                        usePools = single && dual && other && single + dual + other == groups &&
-                                   single <= size["single-cn"] && dual <= size["dual-cn"] && other <= size[""]
+                    # A topology change retires a cluster. Start with one batch
+                    # per pool, then split the heaviest average batch. Rounding
+                    # the three shares independently can lose isolation for
+                    # every batch when the profile changes by just one root.
+                    single = dual = other = 1
+                    usePools = groups >= 3 && weight["single-cn"] && weight["dual-cn"] && weight[""]
+                    for (n = 3; usePools && n < groups; n++) {
+                        singleCost = single < size["single-cn"] ? weight["single-cn"] / single : 0
+                        dualCost = dual < size["dual-cn"] ? weight["dual-cn"] / dual : 0
+                        privateCost = other < size[""] ? weight[""] / other : 0
+                        if (!(singleCost || dualCost || privateCost)) usePools = 0
+                        else if (singleCost >= dualCost && singleCost >= privateCost) single++
+                        else if (dualCost >= privateCost) dual++
+                        else other++
                     }
+                    # Preserve the worst-case load of nearest rounding: a pool
+                    # just below 1.5 ideal batches used to receive one batch.
+                    # Fall back to ordinary LPT for more extreme skew.
+                    maxAverage = 1.5 * total / groups
+                    usePools = usePools && weight["single-cn"] <= single * maxAverage &&
+                               weight["dual-cn"] <= dual * maxAverage && weight[""] <= other * maxAverage
                     for (i = 1; i <= count; i++) {
                         name = roots[i]
                         first = 0

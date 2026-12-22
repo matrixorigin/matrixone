@@ -760,7 +760,8 @@ func TestViewSchemaPlanningNumericCteScope(t *testing.T) {
 			cte := statements[0].(*tree.Select).With.CTEs[0]
 			ctx.numericCteByName = map[string]*CTERef{"q": {ast: cte}}
 			ctx.cteByName = ctx.numericCteByName
-			ctx.numericTableProjectionTypes = map[string][]Type{"q": {{Id: int32(types.T_int64)}}}
+			source := cteBodySelect(ctx.cteByName["q"])
+			ctx.numericTableProjectionTypes = map[*tree.Select][]Type{source: {{Id: int32(types.T_int64)}}}
 			wantDatabase, wantSnapshot := ctx.defaultDatabase, ctx.snapshot
 			if mode != "inherited" {
 				declaration := NewBindContext(builder, nil)

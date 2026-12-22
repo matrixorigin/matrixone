@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -65,12 +66,21 @@ func loadSpecialColumnLayout(
 	fs fileservice.FileService,
 	location objectio.Location,
 ) (objectio.SpecialColumnLayout, error) {
+	_, layout, err := loadBlockColumnLayout(ctx, fs, location)
+	return layout, err
+}
+
+func loadBlockColumnLayout(
+	ctx context.Context,
+	fs fileservice.FileService,
+	location objectio.Location,
+) ([]uint16, objectio.SpecialColumnLayout, error) {
 	objectMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
 	if err != nil {
-		return objectio.SpecialColumnLayout{}, err
+		return nil, objectio.SpecialColumnLayout{}, err
 	}
 	blockMeta := objectMeta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
-	return objectio.ResolveSpecialColumnLayout(blockMeta), nil
+	return objectio.PersistedColumnSeqnums(blockMeta), objectio.ResolveSpecialColumnLayout(blockMeta), nil
 }
 
 func visibleAppendableRows(
@@ -867,7 +877,7 @@ func ReWriteCheckpointAndBlockFromKey(
 
 	insertBatchFun := func(
 		objsData map[string]*objData,
-		initData func(*objData, *ioutil.BlockWriter) (bool, error),
+		initData func(*objData, objectio.ObjectName) (*ioutil.BlockWriter, bool, error),
 	) error {
 		for _, objectData := range objsData {
 			if insertObjBatch[objectData.tid] == nil {
@@ -881,23 +891,8 @@ func ReWriteCheckpointAndBlockFromKey(
 			fileNum := uint16(1000) + objectName.Num()
 			segment := objectName.SegmentId()
 			name := objectio.BuildObjectName(&segment, fileNum)
-			var writer *ioutil.BlockWriter
-			if objectData.dataType == objectio.SchemaTombstone {
-				writer, err = ioutil.NewBlockWriterNew(
-					dstFs,
-					name,
-					0,
-					objectio.TombstoneSeqnums_DN_Created,
-					true,
-				)
-			} else {
-				writer, err = ioutil.NewBlockWriter(dstFs, name.String())
-			}
+			writer, isEmpty, err := initData(objectData, name)
 			if err != nil {
-				return err
-			}
-			var isEmpty bool
-			if isEmpty, err = initData(objectData, writer); err != nil {
 				return err
 			}
 			if isEmpty {
@@ -957,49 +952,102 @@ func ReWriteCheckpointAndBlockFromKey(
 	}
 	err = insertBatchFun(
 		objectsData,
-		func(oData *objData, writer *ioutil.BlockWriter) (bool, error) {
+		func(oData *objData, name objectio.ObjectName) (*ioutil.BlockWriter, bool, error) {
 			ds := NewBackupDeltaLocDataSource(ctx, fs, ts, dsTombstone)
 			blk := oData.stats.ConstructBlockInfo(uint16(0))
 			bat, sortKey, err := blockio.BlockDataReadBackup(ctx, &blk, ds, nil, ts, fs, engine.DebugAllocator)
 			if err != nil {
-				return true, err
+				return nil, true, err
 			}
-			if bat.Vecs[0].Length() == 0 {
+			if len(bat.Vecs) == 0 || bat.Vecs[0].Length() == 0 {
 				logutil.Info("[Data Empty] ReWrite Checkpoint",
 					zap.String("object", oData.stats.ObjectName().String()),
 					zap.Uint64("tid", oData.tid))
 				bat.Clean(engine.DebugAllocator)
-				return true, nil
+				return nil, true, nil
 			}
-			oData.sortKey = sortKey
-			oData.data = make([]*batch.Batch, 0, 1)
-			oData.data = append(oData.data, bat)
-			if oData.sortKey != math.MaxUint16 {
-				writer.SetPrimaryKey(oData.sortKey)
-			}
-			layout, err := loadSpecialColumnLayout(ctx, fs, oData.stats.ObjectLocation())
+			sourceLocation := oData.stats.ObjectLocation()
+			persistedSeqnums, rawLayout, err := loadBlockColumnLayout(ctx, fs, sourceLocation)
 			if err != nil {
-				return true, err
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, err
 			}
-			specialPositions := map[uint16]struct{}{}
-			for _, pos := range []uint16{layout.PhysicalAddr, layout.CommitTS, layout.Abort} {
-				if pos != objectio.InvalidSpecialColumnPosition {
-					specialPositions[pos] = struct{}{}
-				}
+			if len(persistedSeqnums) != len(bat.Vecs) {
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, moerr.NewInternalErrorf(
+					ctx,
+					"backup data object %s column layout mismatch: metadata has %d columns, batch has %d",
+					oData.stats.ObjectName().String(),
+					len(persistedSeqnums),
+					len(bat.Vecs),
+				)
 			}
-			result := batch.NewWithSize(len(oData.data[0].Vecs) - len(specialPositions))
-			resultPos := 0
-			for pos, vec := range oData.data[0].Vecs {
-				if _, special := specialPositions[uint16(pos)]; special {
+			sourceReader, err := objectio.NewObjectReaderWithStr(
+				sourceLocation.Name().String(), fs,
+				objectio.WithMetaCachePolicyOption(fileservice.SkipFullFilePreloads|fileservice.ExactRead),
+			)
+			if err != nil {
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, err
+			}
+			sourceHeader, err := sourceReader.ReadHeader(ctx, engine.DebugAllocator)
+			if err != nil {
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, err
+			}
+			userVecs := make([]*vector.Vector, 0, len(bat.Vecs))
+			userSeqnums := make([]uint16, 0, len(bat.Vecs))
+			for pos, vec := range bat.Vecs {
+				seq := persistedSeqnums[pos]
+				if rawLayout.IsSpecial(seq) {
 					vec.Free(engine.DebugAllocator)
 					continue
 				}
-				result.Vecs[resultPos] = vec
-				resultPos++
+				userVecs = append(userVecs, vec)
+				userSeqnums = append(userSeqnums, seq)
 			}
+			bat.Vecs = nil
+			bat.SetRowCount(0)
+			if len(userVecs) == 0 {
+				return nil, true, moerr.NewInternalErrorf(
+					ctx,
+					"backup data object %s has no user columns after stripping special columns",
+					oData.stats.ObjectName().String(),
+				)
+			}
+			result := batch.NewWithSize(len(userVecs))
+			copy(result.Vecs, userVecs)
+			result.SetRowCount(userVecs[0].Length())
+
+			sortKeyIdx := uint16(math.MaxUint16)
+			if sortKey != math.MaxUint16 {
+				idx := slices.Index(userSeqnums, sortKey)
+				if idx < 0 {
+					result.Clean(engine.DebugAllocator)
+					return nil, true, moerr.NewInternalErrorf(
+						ctx,
+						"backup data object %s sort key seqnum %d not found in user columns %v",
+						oData.stats.ObjectName().String(),
+						sortKey,
+						userSeqnums,
+					)
+				}
+				sortKeyIdx = uint16(idx)
+			}
+
+			writer, err := ioutil.NewBlockWriterNew(dstFs, name, sourceHeader.SchemaVersion(), userSeqnums, false)
+			if err != nil {
+				result.Clean(engine.DebugAllocator)
+				return nil, true, err
+			}
+			if sortKeyIdx != math.MaxUint16 {
+				writer.SetPrimaryKey(sortKeyIdx)
+			}
+
 			result = formatData(result)
-			oData.data[0] = result
-			return false, nil
+			oData.sortKey = sortKeyIdx
+			oData.data = []*batch.Batch{result}
+			return writer, false, nil
 		})
 
 	if err != nil {
@@ -1008,12 +1056,22 @@ func ReWriteCheckpointAndBlockFromKey(
 
 	err = insertBatchFun(
 		tombstonesData,
-		func(oData *objData, writer *ioutil.BlockWriter) (bool, error) {
+		func(oData *objData, name objectio.ObjectName) (*ioutil.BlockWriter, bool, error) {
 			if oData.data[0].Vecs[0].Length() == 0 {
 				logutil.Info("[Data Empty] ReWrite Checkpoint",
 					zap.String("tombstone", oData.stats.ObjectName().String()),
 					zap.Uint64("tid", oData.tid))
-				return true, nil
+				return nil, true, nil
+			}
+			writer, err := ioutil.NewBlockWriterNew(
+				dstFs,
+				name,
+				0,
+				objectio.TombstoneSeqnums_DN_Created,
+				true,
+			)
+			if err != nil {
+				return nil, true, err
 			}
 			writer.SetTombstone()
 			writer.SetPrimaryKeyWithType(
@@ -1022,7 +1080,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				index.ObjectPrefixFn,
 				index.BlockPrefixFn,
 			)
-			return false, nil
+			return writer, false, nil
 		})
 
 	if err != nil {

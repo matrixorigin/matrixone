@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -451,4 +452,26 @@ func TestPythonInvocationTupleUsesOneShotGroupsByDefault(t *testing.T) {
 func TestLegacyPythonCheckerRejectsMissingMetadata(t *testing.T) {
 	require.Equal(t, failedFunctionParametersWrong, checkPythonUdf(nil, nil).status)
 	require.Equal(t, failedFunctionParametersWrong, checkPythonUdf(nil, []types.Type{types.T_blob.ToType()}).status)
+}
+
+func TestUdfTypeIDResolvesVectorNames(t *testing.T) {
+	require.Equal(t, types.T_array_float32, UdfTypeID("vecf32"))
+	require.Equal(t, types.T_array_float64, UdfTypeID("vecf64"))
+	require.Equal(t, types.T_int64, UdfTypeID("bigint"))
+	ok, _ := UdfArgTypeMatch([]types.Type{types.New(types.T_array_float32, 3, 0)}, []types.T{UdfTypeID("vecf32")})
+	require.True(t, ok)
+	u := &Udf{Language: udf.LanguageC, RetType: "vecf64"}
+	require.Equal(t, types.T_array_float64, u.GetRetType().Oid)
+
+	// The catalog names a vector return without its dimension; a C or LIB
+	// body holds the declared type, which the call's ABI takes.
+	body := nativeudf.NewBody(udf.LanguageC, "vd", "int32_t vd(void) { return 0; }")
+	ret := udf.NewReturnValue("", types.New(types.T_array_float32, 3, 0))
+	body.Mode, body.Return = udf.ModeVector, &ret
+	raw, err := nativeudf.EncodeBody(udf.LanguageC, body)
+	require.NoError(t, err)
+	u = &Udf{Language: udf.LanguageC, RetType: "vecf32"}
+	require.NoError(t, u.SetCatalogBody(raw))
+	require.Equal(t, types.New(types.T_array_float32, 3, 0), u.GetRetType())
+	require.Equal(t, int32(3), u.GetRetPlanType().Width)
 }

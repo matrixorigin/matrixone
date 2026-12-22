@@ -994,7 +994,7 @@ func TestIssue25590ReceiveLoopsAdoptBeforeForwardAndAckR29(t *testing.T) {
 		r29PrepareBeacon(t, ws4, "filler-dispatch-stopped")
 		relayStopped, _ := r29RelayBatch(t, s4.Proc.Mp(), 1, false)
 		edge4 := process.NewPipelineEdge(2, 1)
-		edge4.Abort(moerr.NewInternalErrorNoCtx("receiver stopped"))
+		require.True(t, edge4.SendEnd())
 		newDispatchScope(s4, edge4, true)
 		sender4, acks4 := r29StubSender(t, s4.Proc, []morpc.Message{
 			r29WireBatch(t, relayStopped), r29EndMessage(),

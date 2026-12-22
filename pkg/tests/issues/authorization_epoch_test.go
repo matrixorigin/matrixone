@@ -75,8 +75,7 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			for _, q := range []string{"create database app", "create table app.marker(id int)", "create table app.t(id int primary key, tenant int)", "insert into app.t values (1,1),(2,2)", "create role reader", "create user learner identified by '111' default role reader", "grant reader to learner", "grant connect on account * to reader"} {
 				mustExec(t, ctx, owner, q)
 			}
-			syncCatalog := func() { mustExec(t, ctx, root, "select mo_ctl('cn','synccommit','')") }
-			syncCatalog()
+			waitForAuthCatalogReplay(t, ctx, c)
 			reader := open(1, "epoch_auth#learner#reader")
 			if fault.EnableDomain(fault.DomainFrontend) {
 				defer fault.DisableDomain(fault.DomainFrontend)
@@ -106,7 +105,7 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			// Reading grants at the later B would incorrectly allow both unfiltered rows.
 			mustExec(t, ctx, owner, "alter role reader add rule 'select id, tenant from app.t where tenant=1' on table app.t")
 			mustExec(t, ctx, owner, "grant select on table app.t to reader")
-			syncCatalog()
+			waitForAuthCatalogReplay(t, ctx, c)
 			_, err := fault.RemoveFaultPointFromDomain(ctx, fault.DomainFrontend, barrier)
 			require.NoError(t, err)
 			select {
@@ -150,7 +149,7 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			// This first batch statement replaces the epoch before its sibling base
 			// is needed. The continuation must still descend from the live request.
 			mustExec(t, ctx, owner, "truncate table app.marker; insert into app.marker values (9)")
-			syncCatalog()
+			waitForAuthCatalogReplay(t, ctx, c)
 			observer := open(1, "epoch_auth#admin#accountadmin")
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
 			require.Equal(t, 3, count)
@@ -170,7 +169,7 @@ func TestStatementAuthorizationEpochAcrossCatalogCommit(t *testing.T) {
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
 			require.Equal(t, 3, count)
 			mustExec(t, ctx, owner, "commit")
-			syncCatalog()
+			waitForAuthCatalogReplay(t, ctx, c)
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from app.t").Scan(&count))
 			require.Equal(t, 4, count)
 		})

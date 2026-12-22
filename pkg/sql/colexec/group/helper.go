@@ -1419,6 +1419,12 @@ func (ctr *container) getNextFinalResult(
 	ctr.currBatchIdx += 1
 
 	if curr == 0 {
+		// Once input is exhausted each bucket owns independent result
+		// vectors. Drop its lookup table before Flush and downstream work;
+		// any subsequent spill bucket builds a new table in loadSpilledData.
+		if ctr.inputDone {
+			ctr.hr.Free0()
+		}
 		// flush aggs final result to vectors, all aggs follow groupby columns.
 		if !ctr.aggPlan.Derived() {
 			for _, ag := range ctr.aggList {
@@ -1588,8 +1594,8 @@ func (ctr *container) needAdaptiveSpill(
 
 // needAdaptiveSpillForChunk is the check made for every input chunk which adds
 // groups. A chunk well below the last advisory limit keeps it: the limit is
-// advisory, the allocation ledger stays the hard boundary, and the per-batch
-// check refreshes the limit. Asking the CN budget for every chunk made all
+// advisory, the allocation ledger stays the hard boundary, and a full batch's
+// worth of rows refreshes the limit. Asking the CN budget for every chunk made all
 // group workers of a statement queue on its locks.
 func (ctr *container) needAdaptiveSpillForChunk(
 	opAnalyzer process.Analyzer,
@@ -1649,13 +1655,19 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	return spill, nil
 }
 
-func (ctr *container) shouldSpill(
-	opAnalyzer process.Analyzer,
-) (bool, error) {
+func (ctr *container) shouldSpill(opAnalyzer process.Analyzer) (bool, error) {
+	return ctr.shouldSpillAtBoundary(opAnalyzer, true)
+}
+
+func (ctr *container) shouldSpillAtBoundary(opAnalyzer process.Analyzer, refresh bool) (bool, error) {
 	if !ctr.canSpill() {
 		return false, nil
 	}
 	staticSpill := ctr.needSpill(opAnalyzer)
+	if !refresh {
+		adaptiveSpill, err := ctr.needAdaptiveSpillForChunk(opAnalyzer, 0)
+		return staticSpill || adaptiveSpill, err
+	}
 	adaptiveSpill, err := ctr.needAdaptiveSpill(opAnalyzer)
 	if err != nil {
 		return false, err

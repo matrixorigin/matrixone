@@ -449,10 +449,9 @@ type QueryBuilder struct {
 	// user-written reference to the same name keeps its typed ambiguity.
 	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
 
-	// mixedDomainCoalesce is set when the statement binds a binary-typed
-	// COALESCE that can return a text value; see coalesce_text_domain.go.
-	mixedDomainCoalesce bool
-	updateTargetScope   *updateTargetScope
+	// Only binary string selectors can require projected text masks.
+	binarySelectors   bool
+	updateTargetScope *updateTargetScope
 
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
@@ -549,6 +548,9 @@ type QueryBuilder struct {
 	preserveInsertProjection    map[int32]struct{}
 	preserveScanProjection      map[int32]struct{}
 	positionalSinkScans         map[int32]struct{}
+	logicalDeleteSteps          map[uint64][]replaceDeleteSource
+	recursiveUpdateSteps        map[uint64][]recursiveUpdateSource
+	deferredGeneratedFkGuards   []func(replaceTarget *replaceTargetInfo) error
 	// fullTableUpdateLockTargets contains only the exclusive targets admitted for
 	// an unrestricted, single-target UPDATE after complete-keyspace and lock-order
 	// checks. Planner-local metadata lets the final cardinality pass choose table
@@ -594,6 +596,9 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// sinkScanNdvVisiting holds the Sink Scans whose column NDV is being
+	// followed into their producer (sinkScanColNdv).
+	sinkScanNdvVisiting map[int32]bool
 	// syntheticNDVCols is an explicit allowlist for planner-generated column
 	// bindings whose Expr.Ndv was copied from a real source expression. Unknown
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
@@ -666,6 +671,9 @@ type QueryBuilder struct {
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
 
+	// Only the snapshot PK/UNIQUE lookup joins generated for a single
+	// VALUES row. Each lookup can match at most one stored identity.
+	singleRowOnDupProbes       map[int32]bool
 	insertHasOnDuplicateUpdate bool // statement-local: keep pure INSERT IGNORE auto-increment handling out of ODKU
 
 	// spill memory for aggregate function
@@ -705,6 +713,18 @@ type QueryBuilder struct {
 	// optimizationHistory records key optimization steps for debugging remap errors
 	// Only records when optimizations actually change the plan structure
 	optimizationHistory []string
+
+	// orderingJoins is set from the start of a step's optimization until its
+	// joins are ordered and rotated. Estimates that are right on average but
+	// compound an input's underestimate are left out then: see
+	// fewKeysJoinRows.
+	orderingJoins bool
+
+	// capacityRows holds each node's output rows under the estimate join
+	// ordering uses, recorded once its joins are ordered. A filter sized
+	// before its input runs is sized for the larger of these and the final
+	// estimate: too small a filter passes most of what it should reject.
+	capacityRows map[*plan.Node]float64
 
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
@@ -1118,6 +1138,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	// Reversible display values from this input can supply scalar numeric keys.
+	compoundOrderInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.
@@ -1316,8 +1339,8 @@ type BindContext struct {
 	orderResolution *orderResolutionMetadata
 
 	numericProjectionTypes          []Type
-	numericTableProjectionTypes     map[string][]Type
-	numericTableProjectionAmbiguous map[string][]bool
+	numericTableProjectionTypes     map[*tree.Select][]Type
+	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
 
 	timeAsts []tree.Expr
@@ -1329,6 +1352,10 @@ type BindContext struct {
 	bindingByTag   map[int32]*Binding //rel_pos
 	bindingByTable map[string]*Binding
 	bindingByCol   map[string]*Binding
+	// recursiveRef is the binding of the recursive CTE's reference to itself
+	// when the FROM item of this context contains it. Its columns are not in
+	// bindingByCol; see bindingOfColumn.
+	recursiveRef *Binding
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one
@@ -1600,6 +1627,11 @@ type LimitBinder struct {
 
 type PartitionBinder struct {
 	baseBinder
+	// stored is set when the binder re-binds a table's stored partition
+	// definition (ADD PARTITION, and a CREATE that replays a table: LIKE,
+	// CLONE, TRUNCATE, a copying ALTER), which may call a user-defined
+	// function created before new definitions refused them.
+	stored bool
 }
 
 // SetBinder for 'set @var = expr'

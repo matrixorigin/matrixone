@@ -5585,6 +5585,16 @@ func TestWindowTimestampRangeFoldAggregateMembership(t *testing.T) {
 	require.NoError(t, err)
 	requireInt32SumValues(t, result, []int64{12, 23, 16, 12, 23, 16, 15, 8})
 	result.Free(result.MPool())
+
+	// Both occurrences of 01:00 contribute the same key across the fold.
+	// The civil frame can skip rows between the two occurrences, so the
+	// DISTINCT window must use the exact span selection.
+	require.NoError(t, vector.SetFixedAtWithTypeCheck(values, 3, int32(1)))
+	distinct := distinctTestWindow(aggexec.AggIdOfSum, "sum", *values.GetType(), frame)
+	result, err = ctr.processAggregateFuncRange(0, distinct, proc, 0, bat.RowCount())
+	require.NoError(t, err)
+	defer ctr.allocation.FreeVector(proc, result)
+	requireInt32SumValues(t, result, []int64{8, 23, 16, 8, 23, 16, 15, 8})
 }
 
 func TestWindowTimestampRangeFoldAggregateMembershipHandlesConstOrderVector(t *testing.T) {

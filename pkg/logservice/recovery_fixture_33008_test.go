@@ -22,6 +22,8 @@ import (
 	"time"
 
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
+	"github.com/stretchr/testify/require"
 )
 
 func (l *store) isSkippedZombie(shardID, replicaID uint64) bool {
@@ -31,11 +33,27 @@ func (l *store) isSkippedZombie(shardID, replicaID uint64) bool {
 	return ok
 }
 
+// Give disk-backed voters room to process delayed ticks without repeatedly
+// starting elections under instrumentation. Keep the phase deadlines fixed.
+const recoveryRTTMillis = 200
+
+func acquireRecoveryCluster(t *testing.T) {
+	t.Helper()
+	// This disk-backed three-store fixture needs an uninterrupted Raft quorum.
+	// Share the embedded-cluster admission budget instead of competing with
+	// pooled cluster startups, which can deliver several elections' worth of
+	// queued ticks together under coverage. Keep the recovery deadline scoped
+	// to the scenario, after admission, and release only after service cleanup.
+	lease, err := clusteradmission.Acquire(t.Context(), clusteradmission.Exclusive)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lease.Release()) })
+}
+
 // waitForRecovery runs each probe synchronously so a timeout cannot leave a
 // callback using a service after test cleanup has started.
 // raftAttemptTimeout bounds one attempt of a probe that needs a Raft quorum
 // round trip: a proposal, or a linearizable read such as a membership query.
-// Dragonboat counts the deadline in ticks of RTTMillisecond (100ms in these
+// Dragonboat counts the deadline in ticks of RTTMillisecond (200ms in these
 // tests), and a loaded runner delivers ticks in bursts. A few hundred
 // milliseconds can then expire before the leader has written, replicated and
 // applied an entry that does commit, on every attempt. A probe that fails

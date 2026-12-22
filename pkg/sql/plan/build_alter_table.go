@@ -640,9 +640,15 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	); err != nil {
 		return nil, err
 	}
-	// A surviving SET NULL constraint must remain executable over the final
-	// schema: reject an ALTER that makes its child column generated or NOT NULL.
-	if err = checkAlterSurvivingFkSetNull(cctx, tableName, droppedFkNames(validAlterSpecs), tableDef, copyTableDef); err != nil {
+	// A surviving constraint must remain executable over the final schema:
+	// reject an ALTER that makes a surviving SET NULL child column generated or
+	// NOT NULL, or newly turns a surviving mutating FK's child column into a
+	// generated column or base column of a STORED generated column.
+	droppedFks := droppedFkNames(validAlterSpecs)
+	if err = checkAlterSurvivingFkSetNull(cctx, tableName, droppedFks, tableDef, copyTableDef); err != nil {
+		return nil, err
+	}
+	if err = checkAlterSurvivingFkGeneratedColumns(cctx, tableName, droppedFks, tableDef, copyTableDef); err != nil {
 		return nil, err
 	}
 	for _, check := range pendingChecks {
@@ -823,6 +829,9 @@ func addAlterCopyForeignKeys(
 		// schema view so a NOT NULL column introduced by an earlier action of
 		// this same ALTER statement is caught as well.
 		if err = checkFkSetNullColumnsRequireNullable(ctx, finalTableDef.Cols, fkData.Def, fkData.Cols.Cols); err != nil {
+			return err
+		}
+		if err = checkFkGeneratedColumns(ctx, finalTableDef.Cols, fkData.Def, fkData.Cols.Cols, false); err != nil {
 			return err
 		}
 		if fkData.IsSelfRefer {

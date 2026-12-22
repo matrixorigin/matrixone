@@ -160,15 +160,16 @@ exit 127
 			continue
 		}
 		switch key {
-		case "HEAVY_RACE_PARALLEL", "PLAN_RACE_PARALLEL", "PLAN_RACE_SHARDS", "MO_TEST_CLUSTER_ADMISSION_POOL_SIZE":
+		// A scheduled CI run would otherwise put every fixture in nightly mode.
+		case "HEAVY_RACE_PARALLEL", "PLAN_RACE_PARALLEL", "PLAN_RACE_SHARDS", "MO_TEST_CLUSTER_ADMISSION_POOL_SIZE", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH":
 			continue
 		}
 		cmd.Env = append(cmd.Env, value)
 	}
 	// Scheduling fixtures model one test binary per package. The race-scope
 	// split (a second binary built without -race) has its own fixtures, which
-	// set UT_EMBEDDED_RACE_SCOPE=racy.
-	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=", "UT_EMBEDDED_RACE_SCOPE=all")
+	// set UT_RACE_SCOPE=rotate.
+	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=", "UT_RACE_SCOPE=all")
 	if python3 != "" {
 		cmd.Env = append(cmd.Env, "MATRIXONE_TEST_REAL_PYTHON3="+python3)
 	}

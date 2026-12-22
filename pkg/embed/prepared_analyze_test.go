@@ -33,8 +33,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The test code is sequential, but it runs ANALYZE with parallel workers in the server.
-// ut:race
 func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

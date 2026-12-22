@@ -156,6 +156,7 @@ type store struct {
 	bootstrapMgr           *bootstrap.Manager
 	lastBootstrapLogTime   time.Time
 	bootstrapCommandsAdded func()
+	tnWakeup               chan<- struct{}
 
 	taskScheduler hakeeper.TaskScheduler
 
@@ -1660,7 +1661,26 @@ func (l *store) addScheduleCommands(ctx context.Context,
 		return moerr.NewInternalError(ctx,
 			"HAKeeper rejected schedule commands while recovery ID watermarks are pending")
 	}
+	l.notifyTNStart(cmds)
 	return nil
+}
+
+// A successful proposal can still contain obsolete commands. Only hint
+// the TN to fetch current work through its usual heartbeat and ack path.
+func (l *store) notifyTNStart(cmds []pb.ScheduleCommand) {
+	if l.tnWakeup == nil {
+		return
+	}
+	for i := range cmds {
+		cmd := &cmds[i]
+		if cmd.ServiceType == pb.TNService && cmd.ConfigChange != nil && cmd.ConfigChange.ChangeType == pb.StartReplica {
+			select {
+			case l.tnWakeup <- struct{}{}:
+			default:
+			}
+			return
+		}
+	}
 }
 
 func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error {

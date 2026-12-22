@@ -1334,11 +1334,33 @@ func sourceFailure(readCtx context.Context, err error) error {
 	return source.err
 }
 
+// sourceErrorRoot follows single-error wrappers. A join remains a distinct
+// error because one sentinel cannot account for its other causes.
+func sourceErrorRoot(err error) error {
+	for next := errors.Unwrap(err); next != nil; next = errors.Unwrap(err) {
+		err = next
+	}
+	return err
+}
+
+func isJoinedSourceError(err error) bool {
+	_, joined := sourceErrorRoot(err).(interface{ Unwrap() []error })
+	return joined
+}
+
+func isSingleSourceError(err, target error) bool {
+	root := sourceErrorRoot(err)
+	_, joined := root.(interface{ Unwrap() []error })
+	return !joined && errors.Is(root, target)
+}
+
 // sourceStopped reports whether err ends a source without failing the reads of its
 // bytes: it was canceled, sent no bytes within the idle timeout, or ended short of its
 // range, so the reads read their own bytes.
 func sourceStopped(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, errSourceIdle) || errors.Is(err, errSourceShort)
+	root := sourceErrorRoot(err)
+	_, joined := root.(interface{ Unwrap() []error })
+	return !joined && (errors.Is(root, context.Canceled) || errors.Is(root, errSourceIdle) || errors.Is(root, errSourceShort))
 }
 
 // fileWrite is what a write of a cache file holds until it hands the file to its
@@ -1432,8 +1454,6 @@ func (d *DiskCache) finalizeFileTo(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fadviseDontNeed(f, 0, 0)
-
 	tempPath := f.Name()
 	if err := f.Close(); err != nil {
 		return err

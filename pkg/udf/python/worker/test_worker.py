@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import ast
 import datetime
 import decimal
 import errno
@@ -296,15 +297,10 @@ class WorkerContractTest(unittest.TestCase):
         )
         value = json.loads(encoded)
         self.assertEqual(17, value["lease_epoch"])
-        self.assertEqual(worker.MAX_HANDLER_PROCESSES, value["max_handler_processes"])
-        self.assertEqual(
-            worker.MAX_ACCOUNT_HANDLER_PROCESSES,
-            value["max_account_handler_processes"],
-        )
-        self.assertEqual(
-            worker.MAX_OWNER_HANDLER_PROCESSES,
-            value["max_owner_handler_processes"],
-        )
+        # A version 1 CN accepts only the values it was built with.
+        self.assertEqual(8, value["max_handler_processes"])
+        self.assertEqual(8, value["max_account_handler_processes"])
+        self.assertEqual(4, value["max_owner_handler_processes"])
         with self.assertRaisesRegex(ValueError, "invalid worker lease epoch"):
             worker._encode_capabilities(
                 {"protocol_version": worker.PROTOCOL_VERSION}, lease_epoch=0
@@ -790,6 +786,34 @@ class WorkerContractTest(unittest.TestCase):
             if server_thread.is_alive():
                 server_thread.join(2)
 
+    def test_handler_bootstrap_loads_a_cached_module(self):
+        """A handler child sees what "python worker.py --execute-handler"
+        gives it, but its code comes from the bytecode cache: a script would
+        be compiled again for every invocation burst."""
+        with tempfile.TemporaryDirectory(prefix="mo-udf-bootstrap-") as directory:
+            path = pathlib.Path(directory) / "entry.py"
+            path.write_text(
+                "import sys\n"
+                "def main():\n"
+                "    print(repr((sys.argv, sys.path[0], __name__)))\n",
+                encoding="utf-8",
+            )
+            command = [sys.executable, "-c", worker._HANDLER_BOOTSTRAP, str(path), "--execute-handler"]
+            for _ in range(2):
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=30,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": ""},
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                argv, path0, name = ast.literal_eval(result.stdout)
+                self.assertEqual([str(path), "--execute-handler"], argv)
+                self.assertEqual(directory, path0)
+                self.assertEqual("_mo_udf_handler", name)
+            self.assertTrue(
+                list((pathlib.Path(directory) / "__pycache__").glob("entry.*.pyc")),
+                "the module's bytecode is cached for the next child",
+            )
+
     def test_inline_contract_rejects_external_handler_import(self):
         with self.assertRaisesRegex(ValueError, "immutable artifact catalog"):
             worker._load_handler("def add(ctx, value): return value", "module:add")
@@ -811,7 +835,7 @@ class WorkerContractTest(unittest.TestCase):
             )
 
     def test_go_python_type_descriptor_fixtures(self):
-        fixture_path = WORKER_PATH.parent.parent / "testdata" / "type_descriptors.json"
+        fixture_path = WORKER_PATH.parents[3] / "xcall" / "remote" / "testdata" / "type_descriptors.json"
         fixtures = json.loads(fixture_path.read_text())
         self.assertGreaterEqual(len(fixtures), 20)
         for fixture in fixtures:
@@ -829,7 +853,7 @@ class WorkerContractTest(unittest.TestCase):
             )
 
     def test_all_type_fixtures_round_trip_scalar_values_and_nulls(self):
-        fixture_path = WORKER_PATH.parent.parent / "testdata" / "type_descriptors.json"
+        fixture_path = WORKER_PATH.parents[3] / "xcall" / "remote" / "testdata" / "type_descriptors.json"
         fixtures = json.loads(fixture_path.read_text())
         values = {
             "bool": False,
@@ -1915,13 +1939,14 @@ print('ipc-gc-ok')
 
     @unittest.skipUnless(os.name == "posix", "process-group cleanup race")
     def test_handler_error_after_leader_exit_releases_quota(self):
-        """A normal handler error must not strand H while its leader exits."""
+        """A child that ends after an error must not strand H while its
+        leader exits. A module that fails to load ends the child."""
         descriptor = {"type_id": worker.INT64, "offset_width": 32}
         batch = pa.RecordBatch.from_arrays(
             [pa.array([1], type=pa.int64())], ["arg_0"]
         )
         request = {
-            "source": "def f(ctx, x): return 1 / 0",
+            "source": "raise RuntimeError('import failed')\ndef f(ctx, x): return x",
             "handler": "f",
             "mode": worker.MODE_SCALAR,
             "null_policy": worker.NULL_CALL,
@@ -1955,7 +1980,7 @@ print('ipc-gc-ok')
             self.assertEqual(({}, {}), quota.counts())
             self.assertEqual(worker.MAX_HANDLER_PROCESSES, slots._value)
 
-    def test_handler_burst_has_explicit_rollover_budget(self):
+    def test_handler_child_has_a_work_budget(self):
         descriptor = {"type_id": worker.INT64, "offset_width": 32}
         batch = pa.RecordBatch.from_arrays([pa.array([1], type=pa.int64())], ["arg_0"])
         request = {
@@ -1970,20 +1995,19 @@ print('ipc-gc-ok')
             "max_batch_bytes": 1 << 20,
             "input": worker._serialize_record_batch(batch),
         }
-        old_batches = worker.DEFAULT_BURST_BATCHES
-        worker.DEFAULT_BURST_BATCHES = 1
-        session = None
+        pool = worker._HandlerPool(worker.PoolLimits(handler_slots=2, max_batches=1))
+        slots = threading.BoundedSemaphore(2)
+        session = pool.acquire(slots, None, 1, "user:2/role:3", "f1")
         try:
-            session = worker._HandlerProcessSession()
             output = worker._deserialize_record_batch(session.run(None, request, 3))
             self.assertEqual([1], output.column(0).to_pylist())
             self.assertTrue(session.should_rollover)
-            self.assertGreater(worker.DEFAULT_BURST_BYTES, 0)
-            self.assertGreater(worker.DEFAULT_BURST_SECONDS, 0)
+            self.assertEqual("budget", session.retire_reason)
+            self.assertFalse(pool.release(session))
         finally:
-            if session is not None:
-                session.close()
-            worker.DEFAULT_BURST_BATCHES = old_batches
+            session.close()
+        self.assertEqual(1, pool.status()["retirements"]["budget"])
+        self.assertEqual(2, slots._value)
 
     def test_handler_slot_rejection_does_not_create_a_hidden_queue(self):
         descriptor = {"type_id": worker.INT64, "offset_width": 32}
@@ -2499,6 +2523,10 @@ print('ipc-gc-ok')
                     if metadata["kind"] != "ResultBatch":
                         continue
                     saw_result = True
+                    # A version 1 client (a CN of the previous release) keeps
+                    # its single "result" column.
+                    self.assertEqual(1, metadata["version"])
+                    self.assertEqual(["result"], chunk.data.schema.names)
                     self.assertEqual([1.0, 2.0], chunk.data.column(0).to_pylist())
                     list(
                         client.do_action(
@@ -2925,23 +2953,23 @@ except Exception:
 
             try:
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and not marker.exists():
+                # The handler publishes the child first. Only the live relay can
+                # complete the marker with the watchdog PID before we kill it.
+                while time.monotonic() < deadline:
+                    if marker.exists():
+                        observed = json.loads(marker.read_text())
+                        if "watchdog_pid" in observed:
+                            break
                     if relay.poll() is not None:
                         break
                     time.sleep(0.01)
-                self.assertTrue(marker.exists(), "handler did not exit after creating its descendant")
-                observed = json.loads(marker.read_text())
+                self.assertIsNotNone(observed, "handler did not publish its descendant")
+                self.assertIn("watchdog_pid", observed, "relay did not publish the watchdog PID")
                 self.assertTrue(process_is_running(observed["child_pid"]))
                 relay.kill()
                 relay.wait(timeout=2)
 
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and "watchdog_pid" not in observed:
-                    if marker.exists():
-                        observed = json.loads(marker.read_text())
-                    if "watchdog_pid" not in observed:
-                        time.sleep(0.01)
-                self.assertIn("watchdog_pid", observed, "watchdog did not register before leader exit")
                 while time.monotonic() < deadline and any(
                     process_is_running(observed[key])
                     for key in ("child_pid", "watchdog_pid")
@@ -3788,7 +3816,8 @@ except Exception:
         session._process = FakeProcess()
         session._selector = FakeSelector()
         session._response_buffer = bytearray()
-        session._burst_batches = 0
+        session._call_batches = 0
+        session.loaded_fingerprint = None
 
         request_parts = tuple(b"x" for _ in range(100))
 
@@ -4591,6 +4620,198 @@ except Exception:
 
 
 
+def v2_open_payload(v1, returns, want):
+    """The version 2 form of a complete version 1 open payload."""
+    payload = {k: v for k, v in v1.items() if k in worker._OPEN_PAYLOAD_V2_KEYS}
+    payload.update(
+        language=worker.LANGUAGE,
+        definition={k: v1[k] for k in worker._PYTHON_DEFINITION_KEYS},
+        artifact=v1["source"],
+        returns=returns,
+        want=want,
+    )
+    return payload
+
+
+class ProtocolVersion2Test(unittest.TestCase):
+    INT64 = {"type_id": worker.INT64, "offset_width": 32}
+    TEXT = {"type_id": worker.VARCHAR, "width": 65535, "charset": 3, "offset_width": 32}
+
+    def _three_value_payload(self, source):
+        returns = [self.INT64, self.TEXT, self.INT64]
+        v1 = complete_open_payload({
+            "function_ref": {"account_id": 1, "database_id": 2, "function_id": 3, "revision": 1, "namespace_version": 1},
+            "source": source,
+            "handler": "f",
+            "mode": worker.MODE_SCALAR,
+            "null_policy": worker.NULL_CALL,
+            "abi_contract": worker.ABI_CONTRACT,
+            "adapter_version": worker.ADAPTER_VERSION,
+            "sdk_version": worker.SDK_VERSION,
+            "args": [self.INT64],
+            "return": returns[0],
+            "returns": returns,
+            "value_index": 1,
+            "max_batch_bytes": 1 << 20,
+            "max_batch_rows": 8,
+            "handler_timeout_seconds": 5,
+        })
+        return v1, returns
+
+    def test_open_payload_maps_onto_version_1(self):
+        v1, returns = self._three_value_payload("def f(ctx, x): return (x, str(x), x)")
+        mapped, want = worker._open_payload_from_v2(v2_open_payload(v1, returns, [2, 0]))
+        self.assertEqual([2, 0], want)
+        self.assertEqual(v1["source"], mapped["source"])
+        self.assertEqual(returns, mapped["returns"])
+        self.assertEqual(3, mapped["value_index"])
+        self.assertEqual(returns[2], mapped["return"])
+        self.assertEqual(v1["definition_fingerprint"], worker._definition_fingerprint(mapped))
+        single = complete_open_payload({
+            "function_ref": v1["function_ref"], "source": "def f(ctx, x): return x", "handler": "f",
+            "mode": worker.MODE_SCALAR, "null_policy": worker.NULL_CALL,
+            "abi_contract": worker.ABI_CONTRACT, "adapter_version": worker.ADAPTER_VERSION,
+            "sdk_version": worker.SDK_VERSION, "args": [self.INT64], "return": self.INT64,
+            "max_batch_bytes": 1 << 20, "max_batch_rows": 8, "handler_timeout_seconds": 5,
+        })
+        mapped, want = worker._open_payload_from_v2(v2_open_payload(single, [self.INT64], [0]))
+        self.assertEqual([0], want)
+        self.assertNotIn("returns", mapped)
+        self.assertNotIn("value_index", mapped)
+        self.assertEqual(single["definition_fingerprint"], worker._definition_fingerprint(mapped))
+
+    def test_open_payload_rejects_malformed_fields(self):
+        v1, returns = self._three_value_payload("def f(ctx, x): return (x, str(x), x)")
+        valid = v2_open_payload(v1, returns, [0])
+        for name, mutate in (
+            ("another language", lambda p: p.update(language="java")),
+            ("unknown field", lambda p: p.update(handler="f")),
+            ("no want", lambda p: p.pop("want")),
+            ("empty want", lambda p: p.update(want=[])),
+            ("want out of range", lambda p: p.update(want=[3])),
+            ("want twice", lambda p: p.update(want=[1, 1])),
+            ("want not an integer", lambda p: p.update(want=[True])),
+            ("no returns", lambda p: p.update(returns=[])),
+            ("incomplete definition", lambda p: p["definition"].pop("mode")),
+            ("extra definition field", lambda p: p["definition"].update(source="x")),
+            ("no artifact", lambda p: p.pop("artifact")),
+        ):
+            with self.subTest(name):
+                payload = json.loads(json.dumps(valid))
+                mutate(payload)
+                with self.assertRaises(ValueError):
+                    worker._open_payload_from_v2(payload)
+
+    def test_capabilities_list_both_versions_and_the_python_contract(self):
+        value = json.loads(worker._encode_capabilities_v2(7))
+        self.assertEqual([1, 2], value["protocol_versions"])
+        self.assertEqual(7, value["lease_epoch"])
+        self.assertNotIn("abi_contract", value)
+        python = value["languages"]["python"]
+        self.assertEqual([worker.DEFINITION_SCHEMA_VERSION], python["definition_schema_versions"])
+        self.assertEqual(worker.ABI_CONTRACT, python["abi_contract"])
+        self.assertEqual([worker.MODE_SCALAR, worker.MODE_VECTOR], python["modes"])
+        worker._decode_capability_request(b'{"protocol_version":2}', worker.PROTOCOL_VERSION_2)
+        with self.assertRaises(ValueError):
+            worker._decode_capability_request(b'{"protocol_version":1}', worker.PROTOCOL_VERSION_2)
+
+    def test_definition_validation_maps_onto_version_1(self):
+        v1 = complete_definition_validation_payload()
+        v2 = {
+            "protocol_version": 2,
+            "language": "python",
+            "account_id": v1["account_id"],
+            "definition": {k: v1[k] for k in worker._PYTHON_DEFINITION_KEYS},
+            "definition_fingerprint": v1["definition_fingerprint"],
+            "artifact": v1["source"],
+            "args": v1["args"],
+            "returns": [v1["return"]],
+            "null_policy": v1["null_policy"],
+        }
+        decoded = worker._decode_definition_validation_v2(json.dumps(v2).encode())
+        self.assertEqual(v1, decoded)
+        result = json.loads(worker._encode_definition_validation_result(decoded, "OK", version=2))
+        self.assertEqual({"status": "OK", "definition_fingerprint": v1["definition_fingerprint"]}, result)
+        for name, mutate in (
+            ("version 1", lambda p: p.update(protocol_version=1)),
+            ("another language", lambda p: p.update(language="java")),
+            ("source at the top level", lambda p: p.update(source="x")),
+            ("artifact of another digest", lambda p: p.update(artifact="def f(ctx, value): return 0")),
+        ):
+            with self.subTest(name):
+                payload = json.loads(json.dumps(v2))
+                mutate(payload)
+                with self.assertRaises(ValueError):
+                    worker._decode_definition_validation_v2(json.dumps(payload).encode())
+
+    def test_real_flight_ships_the_wanted_outputs(self):
+        server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        client = flight.FlightClient(("127.0.0.1", server.port))
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+        writer = None
+        try:
+            capabilities = json.loads(next(iter(client.do_action(
+                flight.Action("GetCapabilities", b'{"protocol_version":2}')
+            ))).body.to_pybytes())
+            self.assertIn(2, capabilities["protocol_versions"])
+            v1, returns = self._three_value_payload("def f(ctx, x): return (x + 1, str(x), x * 2)")
+            fence = {
+                "account_id": 1, "statement_id": "v2", "group_id": _test_group_id("v2-group"),
+                "group_epoch": 1, "invocation_id": "v2-want", "lease_epoch": 1,
+            }
+
+            def control(kind, **fields):
+                return worker._encode_control({"version": 2, "kind": kind, "tuple": fence, **fields})
+
+            writer, reader = client.do_exchange(
+                flight.FlightDescriptor.for_command(
+                    control("OpenInvocation", payload=v2_open_payload(v1, returns, [2, 0]))
+                ),
+                options=flight.FlightCallOptions(timeout=5),
+            )
+            schema = pa.schema([worker._field("arg_0", self.INT64)])
+            writer.begin(schema)
+            writer.write_with_metadata(
+                pa.RecordBatch.from_arrays([pa.array([1, 2], type=pa.int64())], schema=schema),
+                control("InputBatch", sequence=1),
+            )
+            writer.write_metadata(control("EndInput", last_sequence=1))
+            writer.done_writing()
+            saw_result = saw_finish = False
+            for _ in range(8):
+                chunk = reader.read_chunk()
+                if chunk.app_metadata:
+                    metadata = worker._decode_control(chunk.app_metadata)
+                    self.assertEqual(2, metadata["version"], metadata["kind"])
+                if chunk.data is not None and chunk.app_metadata and metadata["kind"] == "ResultBatch":
+                    saw_result = True
+                    self.assertEqual(["out0", "out1"], chunk.data.schema.names)
+                    self.assertEqual([2, 4], chunk.data.column(0).to_pylist())
+                    self.assertEqual([2, 3], chunk.data.column(1).to_pylist())
+                    ack = next(iter(client.do_action(flight.Action(
+                        "AcknowledgeResults", control("AcknowledgeResults", ack_sequence=1)
+                    ))))
+                    self.assertEqual(2, worker._decode_control(ack.body.to_pybytes())["version"])
+                elif chunk.app_metadata and metadata["kind"] == "Finish":
+                    saw_finish = True
+                    list(client.do_action(flight.Action(
+                        "AcknowledgeFinish", control("AcknowledgeFinish", finish_id=metadata["finish_id"])
+                    )))
+                    break
+            self.assertTrue(saw_result)
+            self.assertTrue(saw_finish)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            client.close()
+            server.shutdown()
+            thread.join(3)
+
+
 class MultiValueContractTest(unittest.TestCase):
     INT64 = {"type_id": worker.INT64, "offset_width": 32}
     TEXT = {"type_id": worker.VARCHAR, "width": 20, "offset_width": 32}
@@ -4632,13 +4853,14 @@ class MultiValueContractTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=broken):
                 worker._value_selection(broken)
 
-    def test_value_output(self):
+    def test_value_arrays(self):
         returns = [self.INT64, self.TEXT]
         rows = [(1, "a"), None, [3, "c"]]
-        self.assertEqual(worker._value_output(rows, returns, 1, 3, False).to_pylist(), [1, None, 3])
-        self.assertEqual(worker._value_output(rows, returns, 2, 3, False).to_pylist(), ["a", None, "c"])
+        first, second = worker._value_arrays(rows, returns, 3, False)
+        self.assertEqual(first.to_pylist(), [1, None, 3])
+        self.assertEqual(second.to_pylist(), ["a", None, "c"])
         arrays = (pa.array([1, 2], pa.int64()), pa.array(["x", None], pa.string()))
-        self.assertEqual(worker._value_output(arrays, returns, 2, 2, True).to_pylist(), ["x", None])
+        self.assertEqual(worker._value_arrays(arrays, returns, 2, True)[1].to_pylist(), ["x", None])
         for output, vector in (
             ([(1,)], False),
             (["ab"], False),
@@ -4647,7 +4869,473 @@ class MultiValueContractTest(unittest.TestCase):
             ((pa.array([1], pa.int64()), [1]), True),
         ):
             with self.assertRaises(ValueError, msg=output):
-                worker._value_output(output, returns, 1, 1, vector)
+                worker._value_arrays(output, returns, 1, vector)
+
+_POOL_SOURCE = """
+import os
+calls = [0]
+
+def f(ctx, x):
+    calls[0] += 1
+    if x == 0:
+        raise ZeroDivisionError("zero")
+    if x == -1:
+        raise MemoryError()
+    if x == -2:
+        import time
+        time.sleep(5)
+    if x == -3:
+        return len(ctx.statement.current_database)
+    if x == -4:
+        return calls[0]
+    return os.getpid()
+"""
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie still answers kill(0); the worker reaps its own children.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:
+            return stat.read().split(b") ", 1)[1][:1] != b"Z"
+    except OSError:
+        return True
+
+
+class HandlerPoolTest(unittest.TestCase):
+    """The warm pool through real Flight calls, and its limits directly."""
+
+    def _server(self, **limits):
+        server = worker.RoutineFlightServer(
+            "grpc://127.0.0.1:0", pool_limits=worker.PoolLimits(**limits) if limits else None
+        )
+        client = flight.FlightClient(("127.0.0.1", server.port))
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+
+        def stop():
+            client.close()
+            server.shutdown()
+            thread.join(3)
+
+        self.addCleanup(stop)
+        self._epochs = {}
+        return server, client
+
+    def _call(self, client, value, *, account=1, user=0, source=_POOL_SOURCE,
+              group="pool", database="test", timeout=2, sequences=(1,)):
+        """One call of f(value); returns (result, error)."""
+        epoch = self._epochs.get((account, group), 0) + 1
+        self._epochs[(account, group)] = epoch
+        fence = {"account_id": account, "statement_id": "pool", "group_id": _test_group_id(group),
+                 "group_epoch": epoch, "invocation_id": f"{group}-{epoch}", "lease_epoch": 1}
+        descriptor = {"type_id": worker.INT64, "offset_width": 32}
+        payload = complete_open_payload({
+            "function_ref": {"account_id": account, "database_id": 2, "function_id": 3,
+                             "revision": 1, "namespace_version": 1},
+            "source": source, "handler": "f",
+            "mode": worker.MODE_SCALAR, "null_policy": worker.NULL_CALL,
+            "abi_contract": worker.ABI_CONTRACT, "adapter_version": worker.ADAPTER_VERSION,
+            "sdk_version": worker.SDK_VERSION, "args": [descriptor], "return": descriptor,
+            "max_batch_bytes": 1 << 20, "max_batch_rows": 8, "handler_timeout_seconds": timeout,
+            "security_frame": {"contract_version": 1, "mode": "INVOKER",
+                               "invoker_user_id": user, "invoker_role_id": 0,
+                               "effective_user_id": user, "effective_role_id": 0},
+        })
+        payload["statement_context"] = dict(payload["statement_context"], current_database=database)
+        payload["definition_fingerprint"] = worker._definition_fingerprint(payload)
+
+        def control(kind, **fields):
+            return worker._encode_control({"kind": kind, "tuple": fence, **fields})
+
+        writer, reader = client.do_exchange(
+            flight.FlightDescriptor.for_command(control("OpenInvocation", payload=payload)),
+            options=flight.FlightCallOptions(timeout=10),
+        )
+        schema = pa.schema([worker._field("arg_0", descriptor)])
+        result, error = None, None
+        try:
+            writer.begin(schema)
+            for sequence in sequences:
+                batch = pa.RecordBatch.from_arrays([pa.array([value], type=pa.int64())], schema=schema)
+                writer.write_with_metadata(batch, control("InputBatch", sequence=sequence))
+            writer.write_metadata(control("EndInput", last_sequence=sequences[-1]))
+            writer.done_writing()
+            while True:
+                chunk = reader.read_chunk()
+                metadata = worker._decode_control(chunk.app_metadata) if chunk.app_metadata else {}
+                if metadata.get("kind") == "ResultBatch":
+                    result = chunk.data.column(0).to_pylist()[0]
+                    list(client.do_action(flight.Action(
+                        "AcknowledgeResults", control("AcknowledgeResults", ack_sequence=metadata["sequence"]))))
+                elif metadata.get("kind") == "Finish":
+                    list(client.do_action(flight.Action(
+                        "AcknowledgeFinish", control("AcknowledgeFinish", finish_id=metadata["finish_id"]))))
+                    break
+                elif metadata.get("kind") == "Error":
+                    error = metadata["reason"]
+                    break
+        except (flight.FlightError, pa.ArrowException, StopIteration) as exc:
+            error = error or str(exc)
+        try:
+            writer.close()
+        except (flight.FlightError, pa.ArrowException) as exc:
+            error = error or str(exc)
+        return result, error
+
+    def _status(self, server):
+        return server._pool.status()
+
+    def test_a_child_serves_later_calls_of_its_key(self):
+        server, client = self._server()
+        first, error = self._call(client, 1)
+        self.assertIsNone(error)
+        second, error = self._call(client, 1)
+        self.assertIsNone(error)
+        self.assertEqual(first, second)
+        # Module state persists across calls of the same function.
+        self.assertEqual(3, self._call(client, -4)[0])
+        status = self._status(server)
+        self.assertEqual(1, status["children_spawned"])
+        self.assertEqual(2, status["reused_calls"])
+        self.assertEqual(1, status["idle_children"])
+
+    def test_a_child_is_never_shared_across_keys(self):
+        server, client = self._server()
+        base = self._call(client, 1)[0]
+        other_account = self._call(client, 1, account=2)[0]
+        other_principal = self._call(client, 1, user=5)[0]
+        other_definition = self._call(client, 1, source=_POOL_SOURCE + "\n# v2\n")[0]
+        self.assertEqual(4, len({base, other_account, other_principal, other_definition}))
+        self.assertEqual(base, self._call(client, 1)[0])
+        self.assertEqual(4, self._status(server)["children_spawned"])
+
+    def test_a_user_error_keeps_the_child(self):
+        server, client = self._server()
+        pid = self._call(client, 1)[0]
+        _, error = self._call(client, 0)
+        self.assertIn("USER_CODE", error)
+        self.assertEqual(pid, self._call(client, 1)[0])
+
+    def test_a_memory_error_kills_the_child(self):
+        server, client = self._server()
+        pid = self._call(client, 1)[0]
+        _, error = self._call(client, -1)
+        self.assertIsNotNone(error)
+        self.assertNotEqual(pid, self._call(client, 1)[0])
+        self.assertFalse(_pid_alive(pid))
+        self.assertEqual(1, self._status(server)["retirements"]["error"])
+
+    def test_a_deadline_kills_the_child(self):
+        server, client = self._server()
+        pid = self._call(client, 1, timeout=1)[0]
+        _, error = self._call(client, -2, timeout=1)
+        self.assertIn("DEADLINE_EXCEEDED", error)
+        self.assertNotEqual(pid, self._call(client, 1, timeout=1)[0])
+        self.assertFalse(_pid_alive(pid))
+
+    def test_a_worker_error_kills_the_child(self):
+        server, client = self._server()
+        pid = self._call(client, 1)[0]
+        # A sequence gap is a protocol error after the child served batch 1.
+        _, error = self._call(client, 1, sequences=(1, 3))
+        self.assertIn("PROTOCOL", error)
+        self.assertNotEqual(pid, self._call(client, 1)[0])
+
+    def test_a_reused_child_reads_each_calls_statement_context(self):
+        server, client = self._server()
+        self.assertEqual(len("test"), self._call(client, -3)[0])
+        self.assertEqual(len("another"), self._call(client, -3, database="another")[0])
+        self.assertEqual(1, self._status(server)["children_spawned"])
+
+    def test_the_source_is_sent_only_to_load_the_module(self):
+        server, client = self._server()
+        sent = []
+        encode = worker._encode_execution_request
+
+        def spy(request, *, compact=False):
+            if not compact:
+                sent.append(request.get("source"))
+            return encode(request, compact=compact)
+
+        with mock.patch.object(worker, "_encode_execution_request", side_effect=spy):
+            self._call(client, 1)
+            self._call(client, 1)
+        self.assertEqual([_POOL_SOURCE, None], sent)
+
+    def test_close_group_fences_the_group(self):
+        server, client = self._server()
+        self._call(client, 1, group="closed")
+        body = json.dumps({"version": 2, "account_id": 1, "group_id": _test_group_id("closed"),
+                           "lease_epoch": 1}).encode()
+        reply = json.loads(list(client.do_action(flight.Action("CloseGroup", body)))[0].body.to_pybytes())
+        self.assertEqual("OK", reply["status"])
+        _, error = self._call(client, 1, group="closed")
+        self.assertIn("already closed", error)
+        with self.assertRaisesRegex(pa.ArrowException, "STALE_LEASE_EPOCH"):
+            stale = json.dumps({"version": 2, "account_id": 1, "group_id": _test_group_id("x"),
+                                "lease_epoch": 9}).encode()
+            list(client.do_action(flight.Action("CloseGroup", stale)))
+
+    def test_status_action_reports_the_pool(self):
+        server, client = self._server()
+        body = json.dumps({"protocol_version": 2}).encode()
+        action = flight.Action("GetStatus", body)
+        reply = json.loads(list(client.do_action(action))[0].body.to_pybytes())
+        self.assertEqual(0, reply["pool"]["resident_bytes"])
+
+        pid, error = self._call(client, 1)
+        self.assertIsNone(error)
+        self.assertGreater(pid, 0)
+        reply = json.loads(list(client.do_action(action))[0].body.to_pybytes())
+        self.assertEqual(1, reply["pool"]["children_spawned"])
+        self.assertEqual(1, reply["pool"]["idle_children"])
+        self.assertGreater(reply["pool"]["resident_bytes"], 0)
+
+    def test_resident_memory_budgets_retire_a_child(self):
+        for limits in ({"child_memory": 1}, {"pool_memory": 1, "child_memory": 1 << 60}):
+            with self.subTest(**limits):
+                server, client = self._server(**limits)
+                pid, error = self._call(client, 1)
+                self.assertIsNone(error)
+                self.assertGreater(pid, 0)
+
+                status = self._status(server)
+                self.assertEqual(0, status["idle_children"])
+                self.assertEqual(0, status["resident_bytes"])
+                self.assertEqual(1, status["retirements"]["memory"])
+                self.assertFalse(_pid_alive(pid))
+
+    def test_shutdown_reaps_every_child(self):
+        server, client = self._server()
+        pids = [self._call(client, 1, account=account)[0] for account in (1, 2, 3)]
+        self.assertTrue(all(_pid_alive(pid) for pid in pids))
+        server.shutdown()
+        self.assertFalse(any(_pid_alive(pid) for pid in pids))
+
+    # Limits, directly on the pool ----------------------------------------
+
+    def _pool(self, **limits):
+        now = [100.0]
+        rss = {}
+        pool = worker._HandlerPool(
+            worker.PoolLimits(**limits), clock=lambda: now[0],
+            resident=lambda pid: rss.get(pid, 1), on_group_expired=self._expired.append,
+        )
+        self.addCleanup(pool.close)
+        return pool, now, rss
+
+    def setUp(self):
+        self._expired = []
+        self._slots = threading.BoundedSemaphore(64)
+
+    def _take(self, pool, account=1, owner="u", fingerprint="f", group=None, pin=False):
+        child = pool.acquire(self._slots, None, account, owner, fingerprint,
+                             (account, group) if group else None, 1.0, pin=pin)
+        # A child that has not run a call has a clean pipe.
+        child.reusable = True
+        return child
+
+    def _give(self, pool, child, group=None, account=1):
+        self.assertTrue(pool.release(child, (account, group) if group else None))
+
+    def test_slots_default_to_the_cpus_and_live_children_to_twice_that(self):
+        limits = worker.PoolLimits()
+        self.assertEqual(max(8, worker._cpu_count()), limits.handler_slots)
+        self.assertEqual(2 * limits.handler_slots, limits.max_children)
+        self.assertEqual(max(1, limits.handler_slots // 2), limits.owner_slots)
+        self.assertEqual(max(1, limits.handler_slots // 2), limits.max_pinned_per_account)
+        self.assertGreater(limits.pool_memory, 0)
+        value = json.loads(worker._encode_capabilities_v2(1, worker.PoolLimits(handler_slots=24)))
+        self.assertEqual((24, 24, 12), (value["max_handler_processes"],
+                                        value["max_account_handler_processes"],
+                                        value["max_owner_handler_processes"]))
+        with self.assertRaisesRegex(ValueError, "fewer live children"):
+            worker.PoolLimits(handler_slots=4, max_children=2)
+
+    def test_the_least_recently_used_idle_child_is_evicted(self):
+        # P = 2, one account may hold 1.
+        pool, now, _ = self._pool(handler_slots=2, max_children=2)
+        a = self._take(pool, account=1, fingerprint="a")
+        self._give(pool, a)
+        b = self._take(pool, account=1, fingerprint="b")  # account cap: evicts a
+        self.assertIsNone(a.pid)
+        self._give(pool, b)
+        now[0] += 1
+        c = self._take(pool, account=2, fingerprint="c")
+        self._give(pool, c)
+        d = self._take(pool, account=3, fingerprint="d")  # P: evicts b, the LRU
+        self.assertIsNone(b.pid)
+        self.assertIsNotNone(c.pid)
+        self.assertEqual(2, pool.status()["retirements"]["eviction"])
+        # Every live child active: the pool is full.
+        e = self._take(pool, account=2, fingerprint="c")
+        self.assertIs(c, e)
+        with self.assertRaisesRegex(ValueError, "RESOURCE_EXHAUSTED: handler pool is full"):
+            self._take(pool, account=4, fingerprint="x")
+        for child in (d, e):
+            child.close()
+
+    def test_an_evicted_child_counts_until_it_is_closed(self):
+        # P = 2, one account may hold 1.
+        pool, _, _ = self._pool(handler_slots=2, max_children=2)
+        a = self._take(pool, account=1, fingerprint="a")
+        self._give(pool, a)
+
+        def reap_timeout():
+            raise OSError("reap timed out")
+
+        a.close = reap_timeout
+        # a cannot be closed: it keeps its capacity, so b cannot start and
+        # gives its slot back.
+        with self.assertRaisesRegex(ValueError, "RESOURCE_EXHAUSTED: handler pool is full"):
+            self._take(pool, account=1, fingerprint="b")
+        self.assertIsNotNone(a.pid)
+        self.assertEqual(64, self._slots._value)
+        # Another account still has room: only the failed child's capacity is
+        # held.
+        c = self._take(pool, account=2, fingerprint="c")
+        self._give(pool, c, account=2)
+        # Once the maintenance thread closes a, its capacity is free.
+        del a.close
+        pool.maintain()
+        self.assertIsNone(a.pid)
+        b = self._take(pool, account=1, fingerprint="b")
+        self.assertEqual(1, pool.status()["retirements"]["eviction"])
+        b.close()
+
+    def test_a_full_worker_does_not_evict(self):
+        pool, _, _ = self._pool(handler_slots=1, max_children=2)
+        self._slots = threading.BoundedSemaphore(1)
+        a = self._take(pool, fingerprint="a")
+        with self.assertRaisesRegex(ValueError, "slots are full"):
+            self._take(pool, fingerprint="b")
+        self._give(pool, a)
+        self.assertEqual(1, pool.status()["idle_children"])
+        b = self._take(pool, account=2, fingerprint="b")
+        self.assertIsNotNone(a.pid)
+        b.close()
+
+    def test_idle_and_old_children_retire(self):
+        pool, now, _ = self._pool(idle_seconds=60, max_age_seconds=600)
+        idle = self._take(pool, fingerprint="idle")
+        self._give(pool, idle)
+        now[0] += 61
+        pool.maintain()
+        self.assertIsNone(idle.pid)
+        old = self._take(pool, fingerprint="old")
+        self._give(pool, old)
+        for _ in range(10):
+            now[0] += 59
+            self.assertIs(old, self._take(pool, fingerprint="old"))
+            self._give(pool, old)
+        now[0] += 11
+        pool.maintain()
+        self.assertIsNone(old.pid)
+        retired = pool.status()["retirements"]
+        self.assertEqual((1, 1), (retired["idle"], retired["age"]))
+
+    def test_a_child_over_child_memory_retires(self):
+        pool, _, rss = self._pool(child_memory=1000)
+        child = self._take(pool)
+        rss[child.pid] = 1001
+        self.assertFalse(pool.release(child))
+        self.assertEqual("memory", child.retire_reason)
+        child.close()
+        self.assertEqual(1, pool.status()["retirements"]["memory"])
+
+    def test_pool_memory_retires_the_least_recently_used(self):
+        pool, now, rss = self._pool(pool_memory=250)
+        first, second, third = (self._take(pool, fingerprint=name) for name in "abc")
+        for child in (first, second, third):
+            rss[child.pid] = 100
+        self._give(pool, first)
+        now[0] += 1
+        self._give(pool, second)
+        now[0] += 1
+        self._give(pool, third)
+        self.assertIsNone(first.pid)
+        self.assertIsNotNone(second.pid)
+        self.assertEqual(200, pool.status()["resident_bytes"])
+
+    def test_a_child_that_died_idle_is_not_reused(self):
+        pool, _, _ = self._pool()
+        child = self._take(pool)
+        pid = child.pid
+        self._give(pool, child)
+        os.kill(pid, signal.SIGKILL)
+        child._process.wait(timeout=5)
+        fresh = self._take(pool)
+        self.assertIsNot(child, fresh)
+        self.assertIsNone(child.pid)
+        self.assertEqual(1, pool.status()["retirements"]["error"])
+        fresh.close()
+
+    def test_group_records_are_bounded(self):
+        pool, _, _ = self._pool()
+        with mock.patch.object(worker, "MAX_POOL_GROUPS", 2):
+            children = [self._take(pool, group=name) for name in ("g1", "g2", "g3")]
+        self.assertEqual([(1, "g2"), (1, "g3")], list(pool._groups))
+        for child in children:
+            child.close()
+
+    def test_a_group_prefers_its_own_child(self):
+        pool, _, _ = self._pool()
+        mine = self._take(pool, group="g1")
+        other = self._take(pool, group="g2")
+        self._give(pool, mine, "g1")
+        self._give(pool, other, "g2")
+        # The most recently used idle child is "other"; g1 still gets "mine".
+        self.assertIs(mine, self._take(pool, group="g1"))
+        self.assertIs(other, self._take(pool, group="g3"))
+        mine.close()
+        other.close()
+
+    def test_a_group_lease_runs_from_its_last_call(self):
+        pool, now, _ = self._pool(idle_seconds=60)
+        child = self._take(pool, group="g")
+        now[0] += 120
+        pool.maintain()
+        # A call is running: the lease does not expire under it.
+        self.assertIn((1, "g"), pool._groups)
+        self._give(pool, child, "g")
+        now[0] += 59
+        pool.maintain()
+        self.assertIn((1, "g"), pool._groups)
+        now[0] += 2
+        pool.maintain()
+        self.assertNotIn((1, "g"), pool._groups)
+        # An unpinned group had no state to lose.
+        self.assertEqual([], self._expired)
+
+    def test_pins_are_bounded_per_account(self):
+        pool, now, _ = self._pool(max_pinned_per_account=1, idle_seconds=60)
+        pinned = self._take(pool, group="g1", pin=True)
+        with self.assertRaisesRegex(ValueError, "RESOURCE_EXHAUSTED: pinned handler budget is full"):
+            self._take(pool, group="g2", pin=True)
+        self.assertEqual(1, pool.status()["pinned_groups"])
+        self._give(pool, pinned, "g1")
+        status = pool.status()
+        self.assertEqual((1, 0), (status["pinned_children"], status["idle_children"]))
+        # A parked child does not retire while its group holds it.
+        now[0] += 30
+        pool.maintain()
+        self.assertIsNotNone(pinned.pid)
+        self.assertIs(pinned, self._take(pool, group="g1"))
+        self._give(pool, pinned, "g1")
+        self.assertTrue(pool.close_group((1, "g1")))
+        status = pool.status()
+        self.assertEqual((0, 1, 0), (status["pinned_children"], status["idle_children"], status["pinned_groups"]))
+        # Another account has its own bound; an expired pin is reported.
+        other = self._take(pool, account=2, group="g", pin=True)
+        self._give(pool, other, "g", account=2)
+        now[0] += 61
+        pool.maintain()
+        self.assertEqual([(2, "g")], self._expired)
+
 
 if __name__ == "__main__":
     unittest.main()

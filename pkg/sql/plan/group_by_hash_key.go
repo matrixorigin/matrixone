@@ -290,6 +290,31 @@ func hasInactiveGroupingColumn(flags []bool) bool {
 	return false
 }
 
+// Apply only to physical equality after distribution is chosen. Retain
+// every visible group value and at least one physical key for empty input.
+func (builder *QueryBuilder) dropConstantHashKeys(n *pbplan.Node) {
+	if len(n.GroupBy) < 2 || len(n.Children) != 1 || len(n.GroupByHashKey) != 0 || len(n.PhysicalEqualityKeyList) != 0 ||
+		hasInactiveGroupingColumn(n.GroupingFlag) || IsSortRollupOption(n.ExtraOptions) {
+		return
+	}
+	var keep []int32
+	for i, key := range n.GroupBy {
+		if key.GetCol() != nil && types.T(key.Typ.Id).IsInteger() && builder.groupedSumKeyIsConstant(n.Children[0], key) {
+			if keep == nil {
+				keep = make([]int32, i, len(n.GroupBy))
+				for j := range keep {
+					keep[j] = int32(j)
+				}
+			}
+		} else if keep != nil {
+			keep = append(keep, int32(i))
+		}
+	}
+	if len(keep) > 0 {
+		n.GroupByHashKey = keep
+	}
+}
+
 func isPhysicalGroupByKey(node *pbplan.Node, groupByPos int) bool {
 	if len(node.GroupingFlag) > 0 {
 		if len(node.GroupingFlag) != len(node.GroupBy) ||

@@ -39,15 +39,26 @@ const (
 	ExactScanLE
 	ExactScanGT
 	ExactScanGE
+	// ExactScanIn is membership of a CHAR or VARCHAR column in Values.
+	ExactScanIn
 )
 
 // ExactScanPredicate uses the bound execution type, not the stored vector's
 // historical width/scale. Value stores the exact scalar's physical bits.
+// With Compare set, the predicate compares Column with the column Against,
+// of the same Type (Column Op Against), and Value is unused. ExactScanIn
+// takes its members from Values, compared byte for byte, after trailing
+// spaces are removed from both sides when PadSpace is set (CHAR).
 type ExactScanPredicate struct {
-	Column int
-	Type   types.Type
-	Op     ExactScanOp
-	Value  uint64
+	Column   int
+	Type     types.Type
+	Op       ExactScanOp
+	Value    uint64
+	Compare  bool
+	Against  int
+	Values   [][]byte
+	PadSpace bool
+	members  *exactStringSet
 }
 
 // ExactScanFilter is immutable after admission and owns its scalar descriptors.
@@ -57,9 +68,19 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 	if len(predicates) == 0 {
 		return nil
 	}
-	for _, p := range predicates {
-		if p.Column < 0 || p.Op > ExactScanGE {
+	predicates = slices.Clone(predicates)
+	for i := range predicates {
+		p := &predicates[i]
+		if p.Column < 0 || p.Op > ExactScanIn || p.Compare && (p.Against < 0 || p.Against == p.Column) {
 			return nil
+		}
+		if p.Op == ExactScanIn {
+			if p.Compare || len(p.Values) == 0 || (p.Type.Oid != types.T_char && p.Type.Oid != types.T_varchar) {
+				return nil
+			}
+			p.members = newExactStringSet(p.Values, p.PadSpace)
+			p.Values = nil
+			continue
 		}
 		switch p.Type.Oid {
 		case types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_date, types.T_decimal64:
@@ -67,7 +88,7 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 			return nil
 		}
 	}
-	return &ExactScanFilter{predicates: slices.Clone(predicates)}
+	return &ExactScanFilter{predicates: predicates}
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
@@ -165,9 +186,6 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		if destinations[i] == nil || destinations[i].GetType().Oid != typs[i].Oid {
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan destination type")
 		}
-		if !typs[i].IsFixedLen() {
-			eligible = false
-		}
 		if err = bindCachedVectorForScope(&state.views[i], entries[i].CachedData); err != nil {
 			return stats, err
 		}
@@ -186,10 +204,20 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan input selection")
 		}
 	}
-	for _, p := range state.filter.predicates {
+	for i := range state.filter.predicates {
+		p := &state.filter.predicates[i]
 		if p.Column >= len(typs) || typs[p.Column].Oid != p.Type.Oid || typs[p.Column].Scale != p.Type.Scale {
 			eligible = false
 			break
+		}
+		if p.Compare {
+			// Column comparisons read both columns' plain values. A block
+			// with a coded or constant one takes the generic path.
+			if p.Against >= len(typs) || typs[p.Against].Oid != p.Type.Oid || typs[p.Against].Scale != p.Type.Scale ||
+				exactCompareNeedsGeneric(&state.views[p.Column]) || exactCompareNeedsGeneric(&state.views[p.Against]) {
+				eligible = false
+				break
+			}
 		}
 	}
 	if n > int(BlockMaxRows) {
@@ -199,8 +227,12 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	if selection != nil {
 		stats.InputRows = selection.Count()
 	}
-	for _, typ := range typs {
+	for i, typ := range typs {
 		stats.InputBytes += int64(typ.TypeSize()) * int64(stats.InputRows)
+		if typ.IsVarlen() && n > 0 {
+			// Out-of-line string bytes, the input rows' share of them.
+			stats.InputBytes += int64(len(state.views[i].GetArea())) * int64(stats.InputRows) / int64(n)
+		}
 	}
 	// kept is nil when every row is kept.
 	kept, count := selection, stats.InputRows
@@ -232,6 +264,7 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		stats.Selection = kept
 		return stats, nil
 	}
+	keepDict := DictOutput(ctx)
 	for i := range destinations {
 		if stats.Applied && out.skips(i) {
 			continue
@@ -240,12 +273,20 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, err
 		}
 		dm := exactDestinationMP(destinations[i], mp)
+		view := &state.views[i]
+		// Under WithDictOutput a DICT column keeps its codes: the 1-byte
+		// codes are compacted and the dictionary is copied.
+		coded := keepDict && count > 0 && view.IsDict() && destinations[i].Length() == 0
 		switch {
 		case count == 0:
+		case coded && kept == nil:
+			_, err = vector.CopyDict(destinations[i], view, dm)
+		case coded:
+			_, err = vector.CopyDictByMask(destinations[i], view, kept, dm)
 		case kept == nil:
-			err = destinations[i].UnionBatch(&state.views[i], 0, n, nil, dm)
+			err = destinations[i].UnionBatch(view, 0, n, nil, dm)
 		default:
-			err = destinations[i].UnionByMask(&state.views[i], kept, dm)
+			err = destinations[i].UnionByMask(view, kept, dm)
 		}
 		if err != nil {
 			return stats, err
@@ -312,8 +353,17 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 			words[nw-1] = 1<<uint(tail) - 1
 		}
 	}
-	for _, p := range s.filter.predicates {
+	for i := range s.filter.predicates {
+		p := &s.filter.predicates[i]
 		v := &s.views[p.Column]
+		if p.Compare {
+			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			continue
+		}
+		if p.Op == ExactScanIn {
+			andExactStringIn(v, p.members, words, n)
+			continue
+		}
 		switch p.Type.Oid {
 		case types.T_int8:
 			andExactOrdered[int8, int8](v, p, words, n)
@@ -355,7 +405,7 @@ type exactOrdered interface {
 
 // andExactOrdered clears in words, the kept rows of the block's n rows, every
 // row where v fails p. NULL never passes.
-func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+func andExactOrdered[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
 	if v.IsConstNull() {
 		clear(words)
 		return
@@ -414,7 +464,7 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, 
 // andExactDict is andExactOrdered for a DICT vector: p is tested once per
 // dictionary entry, and each row looks its code up. The NULL code never
 // passes.
-func andExactDict[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+func andExactDict[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
 	var dict vector.Vector
 	v.DictEntries(&dict)
 	values := vector.MustFixedColNoTypeCheck[T](&dict)

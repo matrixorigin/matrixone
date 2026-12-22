@@ -55,6 +55,14 @@ func WithDataSync(ds DataSync) Option {
 	}
 }
 
+// WithEmbeddedTNWakeup hints that the local test TN can fetch a replica
+// start command. The embedded cluster owns the channel and never closes it.
+func WithEmbeddedTNWakeup(wakeup chan<- struct{}) Option {
+	return func(s *Service) {
+		s.options.tnWakeup = wakeup
+	}
+}
+
 // WithConfigData saves the data from the config file
 func WithConfigData(data map[string]*pb.ConfigItem) Option {
 	return func(s *Service) {

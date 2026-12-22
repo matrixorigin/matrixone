@@ -808,6 +808,35 @@ func TestStartClusterRejectsMisclassifiedManifestBeforeAnyService(t *testing.T) 
 	}
 }
 
+// The CNs of one process share the C UDF settings: a launch whose CNs differ
+// is refused before any service starts.
+func TestStartClusterRejectsDifferentCUDFSettingsBeforeAnyService(t *testing.T) {
+	setLaunchTestHooks(t)
+	*withProxy = false
+	logConfig := writeLaunchTestFile(t, "log.toml", "service-type=\"LOG\"\n")
+	tnConfig := writeLaunchTestFile(t, "tn.toml", "service-type=\"TN\"\n[tn.GCCfg]\ndisable-gc=true\n")
+	off := writeLaunchTestFile(t, "cn-off.toml", "service-type=\"CN\"\n[xcall]\nc-udf = false\n")
+	def := writeLaunchTestFile(t, "cn-default.toml", "service-type=\"CN\"\n")
+	started := 0
+	launchStartService = func(context.Context, *Config, *stopper.Stopper, chan struct{}) error {
+		started++
+		return nil
+	}
+	*launchFile = writeLaunchTestFile(t, "launch.toml", fmt.Sprintf("logservices=[%q]\ntnservices=[%q]\ncnservices=[%q, %q]\n", logConfig, tnConfig, off, def))
+	require.ErrorContains(t, startCluster(context.Background(), nil, nil), "must have the same [xcall]")
+	require.Zero(t, started)
+
+	*launchFile = writeLaunchTestFile(t, "launch-same.toml", fmt.Sprintf("logservices=[%q]\ntnservices=[%q]\ncnservices=[%q, %q]\n", logConfig, tnConfig, off, off))
+	require.NoError(t, validateLaunchManifest(mustParseLaunchConfig(t, *launchFile)))
+}
+
+func mustParseLaunchConfig(t *testing.T, file string) *LaunchConfig {
+	t.Helper()
+	cfg := &LaunchConfig{}
+	require.NoError(t, parseConfigFromFile(file, cfg))
+	return cfg
+}
+
 func TestCNProxyStartErrorAndSingleCN(t *testing.T) {
 	setLaunchTestHooks(t)
 	valid := writeLaunchTestFile(t, "cn.toml", "service-type=\"CN\"\n")

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	fj "github.com/matrixorigin/matrixone/pkg/sql/plan/function/fault"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -2879,15 +2880,15 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
-	// call. Arguments are the catalog body, a NULL of the return type and the
-	// declared arguments; the result has the return type. For f(x).k of a
-	// function that returns several values, the NULL has the type of value k.
+	// function `__mo_starlark_udf`: the id a CREATE FUNCTION ... LANGUAGE
+	// starlark call carries; the executor runs the call's RoutineCall. A
+	// stored expression may still call it as (catalog body, NULL of the return
+	// type, declared arguments): it runs the body on the Starlark runtime.
 	{
 		functionId: STARLARK_UDF,
 		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    scriptUdfTypeCheck(StarlarkTypeSupported),
+		checkFn:    scriptUdfTypeCheck(scriptTypeSupported(udf.LanguageStarlark)),
 		Overloads: []overload{
 			{
 				overloadId: 0,
@@ -2895,22 +2896,23 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpStarlarkUdf().eval
+				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+					op := newOpScriptUdfAlias(udf.LanguageStarlark)
+					return op.eval, nil, op.free, nil
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
-					return newOpStarlarkUdf().evalMulti
+					return newOpScriptUdfAlias(udf.LanguageStarlark).evalMulti
 				},
 			},
 		},
 	},
 
-	// function `__mo_jq_udf`: a CREATE FUNCTION ... LANGUAGE jq call
+	// function `__mo_jq_udf`: the same, for LANGUAGE jq
 	{
 		functionId: JQ_UDF,
 		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    scriptUdfTypeCheck(JqTypeSupported),
+		checkFn:    scriptUdfTypeCheck(scriptTypeSupported(udf.LanguageJq)),
 		Overloads: []overload{
 			{
 				overloadId: 0,
@@ -2918,11 +2920,38 @@ var supportedStringBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				newOp: func() executeLogicOfOverload {
-					return newOpJqUdf().eval
+				newOpWithFree: func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+					op := newOpScriptUdfAlias(udf.LanguageJq)
+					return op.eval, nil, op.free, nil
 				},
 				newMultiOp: func() executeMultiLogicOfOverload {
-					return newOpJqUdf().evalMulti
+					return newOpScriptUdfAlias(udf.LanguageJq).evalMulti
+				},
+			},
+		},
+	},
+
+	// function `__mo_native_udf`: the id a CREATE FUNCTION ... LANGUAGE C or
+	// LIB call carries; the executor runs the call's RoutineCall. No stored
+	// expression calls it any other way.
+	{
+		functionId: NATIVE_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func([]overload, []types.Type) checkResult {
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		},
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_any.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
+						return moerr.NewInternalErrorNoCtx("a native function call has no routine")
+					}
 				},
 			},
 		},
@@ -7970,7 +7999,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F32),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F32),
 			},
 			{
 				overloadId: 1,
@@ -7978,7 +8007,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F64),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F64),
 			},
 		},
 	},
@@ -8052,7 +8081,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
 			},
 			{
 				overloadId: 1,
@@ -8060,7 +8089,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
 			},
 		},
 	},

@@ -49,11 +49,11 @@ def evidence():
                     {"oid": 23, "precision": 64, "scale": -1, "nullable": False}
                 ],
                 "observations": {
-                    "host_process": {"samples": 2},
-                    "go_heap": {"samples": 2},
+                    "host_process": {"samples": 2, "peak_bytes": 4096},
+                    "go_heap": {"samples": 2, "peak_bytes": 1024},
                     "cpu": {"value": 1.0},
                     "gpu_residency": (
-                        {"samples": 2}
+                        {"samples": 2, "peak_bytes": 512}
                         if spec["backend"] == "embedded"
                         else {"status": "N/A"}
                     ),
@@ -496,6 +496,29 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(
             ["required-CI", "reviewer-approval"], result["remaining_gates"]
         )
+
+    def test_process_measurements_must_be_observed(self):
+        inputs = evidence()
+        timing = next(row for row in inputs[1] if row["backend"] == "native")
+        resource = next(row for row in inputs[3] if row["backend"] == "embedded")
+        timing["observations"]["cpu"]["value"] = 0
+        resource["observations"]["go_heap"]["peak_bytes"] = 0
+        self.assertTrue(acceptance.validate(*inputs)["local_acceptance_complete"])
+        for row, metric, reading in (
+            (timing, "host_process", {}),
+            (resource, "go_heap", {"samples": 0, "peak_bytes": 42}),
+            (timing, "go_heap", {"samples": 1}),
+            (resource, "host_process", {"samples": True, "peak_bytes": 42}),
+            (resource, "gpu_residency", {"samples": 1, "peak_bytes": 0}),
+            (timing, "cpu", {}),
+            (resource, "cpu", {"value": False}),
+            (timing, "cpu", {"value": float("inf")}),
+            (resource, "cpu", {"status": "N/A", "value": 0}),
+        ):
+            with self.subTest(metric=metric, reading=reading), patch.dict(
+                row["observations"], {metric: reading}
+            ), self.assertRaises(campaign.CampaignError):
+                acceptance.validate(*inputs)
 
     def test_required_evidence_cannot_be_removed_or_misattributed(self):
         mutations = [

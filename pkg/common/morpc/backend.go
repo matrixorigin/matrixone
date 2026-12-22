@@ -107,6 +107,15 @@ func WithBackendConnectAttemptTimeout(timeout time.Duration) BackendOption {
 	}
 }
 
+// WithBackendInitialDialTimeout reserves a retry after one backoff tick when
+// creating a backend. It only caps the first dial, and only if the budget can
+// fit two such attempts. Reconnecting an existing backend is unaffected.
+func WithBackendInitialDialTimeout(timeout time.Duration) BackendOption {
+	return func(rb *remoteBackend) {
+		rb.options.initialDialTimeout = timeout
+	}
+}
+
 // WithBackendHasPayloadResponse has payload response means read a response that hold
 // a slice of data in the read buffer to avoid data copy.
 func WithBackendHasPayloadResponse() BackendOption {
@@ -215,6 +224,7 @@ type remoteBackend struct {
 		goettyOptions         []goetty.Option
 		connectTimeout        time.Duration
 		connectAttemptTimeout time.Duration
+		initialDialTimeout    time.Duration
 		connectNow            func() time.Time
 		connectWait           func(context.Context, time.Duration) error
 		bufferSize            int
@@ -328,7 +338,7 @@ func NewRemoteBackend(
 	}
 	rb.conn = goetty.NewIOSession(rb.options.goettyOptions...)
 
-	if err := rb.resetConn(); err != nil {
+	if err := rb.resetConn(initialConnect); err != nil {
 		rb.logger.Error(
 			"connect to remote failed",
 			append(rb.logFields(), zap.Error(err))...,
@@ -1021,7 +1031,7 @@ func (rb *remoteBackend) makeAllWaitingFutureFailed(err error) {
 }
 
 func (rb *remoteBackend) handleResetConn() error {
-	if err := rb.resetConn(); err != nil {
+	if err := rb.resetConn(reconnect); err != nil {
 		rb.rateLimitLogger.Error("reset-conn",
 			"fail to reset backend connection",
 			append(rb.logFields(), zap.Error(err))...)
@@ -1257,7 +1267,14 @@ func (rb *remoteBackend) running() bool {
 	return rb.runningLocked()
 }
 
-func (rb *remoteBackend) resetConn() error {
+type connectPhase string
+
+const (
+	initialConnect connectPhase = "initial"
+	reconnect      connectPhase = "reconnect"
+)
+
+func (rb *remoteBackend) resetConn(phase connectPhase) error {
 	start := rb.options.connectNow()
 	deadline := start.Add(rb.options.connectTimeout)
 	defer func() {
@@ -1267,7 +1284,7 @@ func (rb *remoteBackend) resetConn() error {
 
 	wait := time.Second
 	sleep := time.Millisecond * 200
-	for {
+	for attempt := 1; ; attempt++ {
 		if !rb.running() {
 			return backendClosed
 		}
@@ -1276,23 +1293,39 @@ func (rb *remoteBackend) resetConn() error {
 			return backendClosed
 		default:
 		}
-		remaining := deadline.Sub(rb.options.connectNow())
+		rb.logger.Debug("start connect to remote", rb.logFields()...)
+		rb.closeConn(false)
+		dialStart := rb.options.connectNow()
+		remaining := deadline.Sub(dialStart)
 		if remaining <= 0 {
 			err := moerr.NewRPCTimeoutNoCtx()
 			rb.metrics.observeBackendError(rb.remote, "connect", err)
 			return err
 		}
 
-		rb.logger.Debug("start connect to remote", rb.logFields()...)
-		rb.closeConn(false)
 		rb.metrics.connectCounter.Inc()
-		attemptTimeout := rb.options.connectAttemptTimeout
-		if attemptTimeout > remaining {
-			attemptTimeout = remaining
+		attemptTimeout := min(rb.options.connectAttemptTimeout, remaining)
+		retryWait := wait
+		if limit := rb.options.initialDialTimeout; phase == initialConnect && attempt == 1 &&
+			limit > 0 && limit < attemptTimeout && limit <= (remaining-sleep)/2 {
+			attemptTimeout = limit
+			retryWait = sleep
 		}
 		err := rb.conn.Connect(rb.remote, attemptTimeout)
+		finished := rb.options.connectNow()
+		rb.metrics.observeConnectAttempt(phase, finished.Sub(dialStart), err)
+		attemptFields := func() []zap.Field {
+			return append(rb.logFields(),
+				zap.String("connect-phase", string(phase)),
+				zap.Int("attempt", attempt),
+				zap.Duration("attempt-timeout", attemptTimeout),
+				zap.Duration("attempt-elapsed", finished.Sub(dialStart)),
+				zap.Duration("remaining-budget", max(0, deadline.Sub(finished))))
+		}
 		if err == nil {
-			rb.logger.Debug("connect to remote succeed", rb.logFields()...)
+			if ce := rb.logger.Check(zap.DebugLevel, "connect to remote succeed"); ce != nil {
+				ce.Write(attemptFields()...)
+			}
 			// Transport-progress evidence belongs to one physical connection.
 			// Never carry a stalled old-generation latch onto a fresh socket.
 			rb.resetDataProgress()
@@ -1309,8 +1342,10 @@ func (rb *remoteBackend) resetConn() error {
 			rb.metrics.observeBackendError(rb.remote, "connect", err)
 		}
 		rb.rateLimitLogger.Error("connect-retry",
-			"init remote connection failed, retry later",
-			append(rb.logFields(), zap.Bool("can-retry", canRetry), zap.Error(err))...)
+			"backend connection attempt failed",
+			append(attemptFields(),
+				zap.Bool("can-retry", canRetry && deadline.Sub(finished) > retryWait),
+				zap.Error(err))...)
 
 		if !canRetry {
 			err = moerr.NewBackendCannotConnectNoCtx(err)
@@ -1333,15 +1368,17 @@ func (rb *remoteBackend) resetConn() error {
 				return backendClosed
 			}
 			duration += delay
-			if duration >= wait {
+			if duration >= retryWait {
 				break
 			}
 		}
-		wait += wait / 2
-
-		// reconnect failed, notify all future failed
-		backendErr := moerr.NewBackendCannotConnectNoCtx()
-		rb.notifyAllWaitWritesFailed(backendErr)
+		if retryWait == wait {
+			wait += wait / 2
+		}
+		// Only a published backend can have pending writes.
+		if phase == reconnect {
+			rb.notifyAllWaitWritesFailed(moerr.NewBackendCannotConnectNoCtx())
+		}
 	}
 }
 

@@ -325,14 +325,85 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCastDifferentDecimalScale(t *t
 	})
 }
 
-func TestLeadLagDomainlessNullDefault(t *testing.T) {
+func TestLeadLagDomainlessNullValueUsesDefaultDomain(t *testing.T) {
+	nullExpr := func(typ types.Type) *plan.Expr {
+		return &plan.Expr{Typ: makePlan2Type(&typ), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	}
 	for _, name := range []string{"lag", "lead"} {
-		for _, defaultExpr := range []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_any)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}, makeInt64ConstPlanExpr(7), MakePlan2NullTextConstExprWithType("")} {
-			result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_any)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}, makeInt64ConstPlanExpr(1), defaultExpr})
+		for _, tc := range []struct {
+			name       string
+			defaultArg *plan.Expr
+			want       types.Type
+		}{
+			{"domainless default", nullExpr(types.T_any.ToType()), types.T_text.ToType()},
+			{"integer default", makeInt64ConstPlanExpr(7), types.T_int64.ToType()},
+			{"typed integer NULL default", nullExpr(types.T_int64.ToType()), types.T_int64.ToType()},
+			{"date default", nullExpr(types.T_date.ToType()), types.T_date.ToType()},
+			{"decimal default", nullExpr(types.New(types.T_decimal128, 10, 2)), types.New(types.T_decimal128, 10, 2)},
+			{"time default", nullExpr(types.New(types.T_time, 6, 6)), types.New(types.T_time, 6, 6)},
+			{"text default", MakePlan2NullTextConstExprWithType(""), types.New(types.T_text, types.MaxLongTextLen, 0)},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+					nullExpr(types.T_any.ToType()), makeInt64ConstPlanExpr(1), tc.defaultArg,
+				})
+				require.NoError(t, err)
+				require.Equal(t, int32(tc.want.Oid), result.Typ.Id)
+				require.Equal(t, tc.want.Width, result.Typ.Width)
+				require.Equal(t, tc.want.Scale, result.Typ.Scale)
+				for _, idx := range []int{0, 2} {
+					require.Equal(t, result.Typ.Id, result.GetF().Args[idx].Typ.Id)
+					require.Equal(t, result.Typ.Width, result.GetF().Args[idx].Typ.Width)
+					require.Equal(t, result.Typ.Scale, result.GetF().Args[idx].Typ.Scale)
+				}
+			})
+		}
+		t.Run(name+"/two arguments keep NULL transport", func(t *testing.T) {
+			result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+				nullExpr(types.T_any.ToType()), makeInt64ConstPlanExpr(1),
+			})
 			require.NoError(t, err)
 			require.Equal(t, int32(types.T_text), result.Typ.Id)
-			require.Equal(t, result.Typ.Id, result.GetF().Args[0].Typ.Id)
-			require.Equal(t, result.Typ.Id, result.GetF().Args[2].Typ.Id)
+		})
+	}
+}
+
+func TestLeadLagJSONBinaryDefaultDomain(t *testing.T) {
+	for _, name := range []string{"lag", "lead"} {
+		for _, tc := range []struct {
+			name              string
+			value, defaultArg types.Type
+			jsonIndex         int
+		}{
+			{"JSON value VARBINARY default", types.T_json.ToType(), types.New(types.T_varbinary, 20, 0), 0},
+			{"VARBINARY value JSON default", types.New(types.T_varbinary, 20, 0), types.T_json.ToType(), 2},
+			{"JSON value BINARY default", types.T_json.ToType(), types.New(types.T_binary, 20, 0), 0},
+			{"BLOB value JSON default", types.T_blob.ToType(), types.T_json.ToType(), 2},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+					{Typ: makePlan2Type(&tc.value)}, makeInt64ConstPlanExpr(0), {Typ: makePlan2Type(&tc.defaultArg)},
+				})
+				require.NoError(t, err)
+				require.Equal(t, int32(types.T_blob), result.Typ.Id)
+				for _, idx := range []int{0, 2} {
+					arg := result.GetF().Args[idx]
+					require.Equal(t, result.Typ.Id, arg.Typ.Id)
+					if idx == tc.jsonIndex {
+						require.True(t, isCastExpr(arg))
+						require.True(t, isCastOverload(arg, 1), "JSON must use explicit serialization, not an opaque binary payload or an unquoted implicit string cast")
+					}
+				}
+			})
 		}
+		t.Run(name+"/same domain controls", func(t *testing.T) {
+			for _, typ := range []types.Type{types.T_json.ToType(), types.New(types.T_varbinary, 20, 0)} {
+				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+					{Typ: makePlan2Type(&typ)}, makeInt64ConstPlanExpr(0), {Typ: makePlan2Type(&typ)},
+				})
+				require.NoError(t, err)
+				require.Equal(t, int32(typ.Oid), result.Typ.Id)
+			}
+		})
 	}
 }

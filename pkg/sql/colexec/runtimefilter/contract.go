@@ -33,6 +33,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// Hive filters are optional. Keep the per-reader decoded key copies bounded,
+// including when a native TEXT build key is much larger than an S3 path.
+const (
+	HiveMaxKeys     = 1024
+	HiveMaxKeyBytes = 1024
+	// Headroom for the flat vector envelope and per-row varlena descriptors.
+	HiveMaxPayloadBytes = 2 << 20
+)
+
 // optionalAllocationError marks only recoverable allocation failures while
 // materializing an optional runtime-filter vector or payload. Contract,
 // cancellation, and budget lifecycle errors deliberately remain unmarked.

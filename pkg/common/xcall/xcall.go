@@ -13,11 +13,13 @@
 // limitations under the License.
 
 // Package xcall loads the XCall SDK (xcall_sdk.so) with purego and calls its
-// kernels over vectors. The interface is cgo/xcall/xcall_sdk.h; the design is
+// kernels over vectors. The interface is cgo/xcall/xcall_include/xcall_sdk.h; the design is
 // docs/sql/xcall-sdk.md.
 package xcall
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -34,10 +36,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
 // ABIVersion is XC_ABI_VERSION of the header this package was written for.
-const ABIVersion = 1
+const ABIVersion = 2
 
 // Vector classes, the XC_* values; they equal vector.FLAT, CONSTANT, DICT.
 const (
@@ -78,17 +81,45 @@ type Vector struct {
 }
 
 type abiInfo struct {
-	abiVersion   int32
-	sizeofVector int32
-	sizeofType   int32
-	offTyp       int32
-	offData      int32
-	offArea      int32
-	offLength    int32
-	offNulls     int32
-	offFlags     int32
-	offDataCap   int32
-	runtimes     uint64
+	abiVersion      int32
+	sizeofVector    int32
+	sizeofType      int32
+	offTyp          int32
+	offData         int32
+	offArea         int32
+	offLength       int32
+	offNulls        int32
+	offFlags        int32
+	offDataCap      int32
+	sizeofContext   int32
+	offCtxUser      int32
+	offCtxCancelled int32
+	offCtxErr       int32
+	offCtxErrCap    int32
+	_               int32 // reserved0
+	runtimes        uint64
+}
+
+// cContext is XCContext. It lives in C memory, allocated by XCall_CtxNew;
+// its pointers are C pointers, held as integers.
+type cContext struct {
+	structSize uint64
+	abiVersion uint32
+	reserved0  uint32
+	user       uintptr
+	cancelled  uintptr // const volatile int32_t *
+	err        uintptr // char *, errCap bytes
+	errCap     uint64
+	reserved   [4]uint64
+}
+
+// cptr converts a C address to a pointer; C memory is not the GC's.
+func cptr(u uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&u))
+}
+
+func contextAt(c uintptr) *cContext {
+	return (*cContext)(cptr(c))
 }
 
 // A C call goes through runtime.cgocall exactly as a cgo call does. The
@@ -262,6 +293,16 @@ func (x *Vector) IsNull(i int) bool {
 	return w[i>>6]&(uint64(1)<<(i&63)) != 0
 }
 
+// NullWords returns the output's null bitmap, row i at bit i%64 of word
+// i/64, and the number of rows it covers; nil and 0 when no row is NULL. It
+// is valid as DataBytes.
+func (x *Vector) NullWords() ([]uint64, int) {
+	if x.Nulls == nil || x.NullsLen == 0 {
+		return nil, 0
+	}
+	return unsafe.Slice((*uint64)(x.Nulls), (x.NullsLen+63)/64), int(x.NullsLen)
+}
+
 // HasNulls reports whether the output's bitmap marks any row.
 func (x *Vector) HasNulls() bool {
 	return x.Nulls != nil && x.NullsLen > 0
@@ -281,6 +322,18 @@ type Config struct {
 	// SDKPath is the SDK library. Empty means lib/xcall_sdk.so (.dylib on
 	// macOS) in the directory of the running binary.
 	SDKPath string `toml:"sdk-path"`
+	// CUDF turns LANGUAGE C and LANGUAGE LIB functions on or off; on by
+	// default.
+	CUDF *bool `toml:"c-udf"`
+	// CLibDir is the directory LANGUAGE LIB paths are relative to; empty
+	// means LANGUAGE LIB cannot load a library.
+	CLibDir string `toml:"c-lib-dir"`
+	// JitCacheIdle is how long a compiled unit nothing uses is kept; 10
+	// minutes by default.
+	JitCacheIdle toml.Duration `toml:"jit-cache-idle"`
+	// JitCacheMaxUnits bounds the compiled units kept while unused; 1024 by
+	// default.
+	JitCacheMaxUnits int `toml:"jit-cache-max-units"`
 }
 
 // LibName is the SDK's file name on this platform.
@@ -302,15 +355,17 @@ type sdkFuncs struct {
 	handle   uintptr
 	freeVec  uintptr
 	strError uintptr
-	// errDetail is XCall_ErrDetail, or 0 for an SDK built without it.
-	errDetail uintptr
+	ctxNew   uintptr
+	ctxFree  uintptr
+	// The JIT (xcall_jit.c): XCJit_Available, _Compile, _Symbol, _Free.
+	jitAvailable, jitCompile, jitSymbol, jitFree uintptr
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
 	usearchSearch uintptr
 	runtimes      uint64
-	// funcs holds the XCall_* symbols resolved so far. It is never written
-	// once published; Lookup publishes a copy with the new symbol.
-	funcs map[string]uintptr
+	// funcs holds the XCall_* functions resolved so far. It is never written
+	// once published; Lookup publishes a copy with the new function.
+	funcs map[string]Func
 }
 
 // LoadAtStartup loads the SDK named by cfg. A failure is logged, not
@@ -321,7 +376,9 @@ type sdkFuncs struct {
 // where the images install it. A test binary tries the source tree's SDK
 // last.
 func LoadAtStartup(cfg Config) {
-	startupOnce.Do(func() { loadAtStartup(cfg) })
+	startupOnce.Do(func() {
+		loadAtStartup(cfg)
+	})
 }
 
 // startupOnce makes LoadAtStartup run once per process: a launch config
@@ -403,15 +460,31 @@ func Load(path string) (err error) {
 	if err := checkABI(&info); err != nil {
 		return moerr.NewInternalErrorNoCtxf("xcall: %s: %v", path, err)
 	}
-	f := &sdkFuncs{handle: h, runtimes: info.runtimes, funcs: map[string]uintptr{}}
+	f := &sdkFuncs{handle: h, runtimes: info.runtimes, funcs: map[string]Func{}}
 	if f.freeVec, err = sym("XCall_FreeVec"); err != nil {
 		return err
 	}
 	if f.strError, err = sym("XCall_StrError"); err != nil {
 		return err
 	}
-	if p, err := purego.Dlsym(h, "XCall_ErrDetail"); err == nil {
-		f.errDetail = p
+	if f.ctxNew, err = sym("XCall_CtxNew"); err != nil {
+		return err
+	}
+	if f.ctxFree, err = sym("XCall_CtxFree"); err != nil {
+		return err
+	}
+	for _, j := range []struct {
+		name string
+		p    *uintptr
+	}{
+		{"XCJit_Available", &f.jitAvailable},
+		{"XCJit_Compile", &f.jitCompile},
+		{"XCJit_Symbol", &f.jitSymbol},
+		{"XCJit_Free", &f.jitFree},
+	} {
+		if *j.p, err = sym(j.name); err != nil {
+			return err
+		}
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
@@ -424,18 +497,24 @@ func Load(path string) (err error) {
 
 func checkABI(info *abiInfo) error {
 	var v Vector
+	var c cContext
 	want := abiInfo{
-		abiVersion:   ABIVersion,
-		sizeofVector: int32(unsafe.Sizeof(v)),
-		sizeofType:   int32(unsafe.Sizeof(v.Typ)),
-		offTyp:       int32(unsafe.Offsetof(v.Typ)),
-		offData:      int32(unsafe.Offsetof(v.Data)),
-		offArea:      int32(unsafe.Offsetof(v.Area)),
-		offLength:    int32(unsafe.Offsetof(v.Length)),
-		offNulls:     int32(unsafe.Offsetof(v.Nulls)),
-		offFlags:     int32(unsafe.Offsetof(v.Flags)),
-		offDataCap:   int32(unsafe.Offsetof(v.DataCap)),
-		runtimes:     info.runtimes,
+		abiVersion:      ABIVersion,
+		sizeofVector:    int32(unsafe.Sizeof(v)),
+		sizeofType:      int32(unsafe.Sizeof(v.Typ)),
+		offTyp:          int32(unsafe.Offsetof(v.Typ)),
+		offData:         int32(unsafe.Offsetof(v.Data)),
+		offArea:         int32(unsafe.Offsetof(v.Area)),
+		offLength:       int32(unsafe.Offsetof(v.Length)),
+		offNulls:        int32(unsafe.Offsetof(v.Nulls)),
+		offFlags:        int32(unsafe.Offsetof(v.Flags)),
+		offDataCap:      int32(unsafe.Offsetof(v.DataCap)),
+		sizeofContext:   int32(unsafe.Sizeof(c)),
+		offCtxUser:      int32(unsafe.Offsetof(c.user)),
+		offCtxCancelled: int32(unsafe.Offsetof(c.cancelled)),
+		offCtxErr:       int32(unsafe.Offsetof(c.err)),
+		offCtxErrCap:    int32(unsafe.Offsetof(c.errCap)),
+		runtimes:        info.runtimes,
 	}
 	if *info != want {
 		return moerr.NewInternalErrorNoCtxf("interface mismatch: SDK reports %+v, MatrixOne expects %+v", *info, want)
@@ -480,10 +559,11 @@ func notLoaded() error {
 	return moerr.NewInternalErrorNoCtx("xcall sdk not loaded")
 }
 
-// Func is an XCall function of the loaded SDK.
+// Func is an XCall function of the loaded SDK, with its optional instance
+// hooks XCall_<name>_init and XCall_<name>_free.
 type Func struct {
-	fn   uintptr
-	name string
+	fn, init, free uintptr
+	name           string
 }
 
 // Lookup returns XCall_<name>, or XCall_<name>_cuda for runtime "CUDA".
@@ -504,29 +584,36 @@ func Lookup(name, rt string) (Func, error) {
 		return Func{}, notLoaded()
 	}
 	if fn, ok := f.funcs[sym]; ok {
-		return Func{fn: fn, name: sym}, nil
+		return fn, nil
 	}
 
-	// a miss: resolve under the lock and publish a copy with the symbol
+	// a miss: resolve under the lock and publish a copy with the function
 	sdk.mu.Lock()
 	defer sdk.mu.Unlock()
 	f = sdk.loaded.Load()
 	if fn, ok := f.funcs[sym]; ok {
-		return Func{fn: fn, name: sym}, nil
+		return fn, nil
 	}
-	fn, err := purego.Dlsym(f.handle, sym)
+	p, err := purego.Dlsym(f.handle, sym)
 	if err != nil {
 		return Func{}, moerr.NewInternalErrorNoCtxf(
 			"xcall function %s is not available for runtime %s", name, runtimeName(rt))
 	}
+	fn := Func{fn: p, name: sym}
+	if p, err := purego.Dlsym(f.handle, sym+"_init"); err == nil {
+		fn.init = p
+	}
+	if p, err := purego.Dlsym(f.handle, sym+"_free"); err == nil {
+		fn.free = p
+	}
 	next := *f
-	next.funcs = make(map[string]uintptr, len(f.funcs)+1)
+	next.funcs = make(map[string]Func, len(f.funcs)+1)
 	for k, v := range f.funcs {
 		next.funcs[k] = v
 	}
 	next.funcs[sym] = fn
 	sdk.loaded.Store(&next)
-	return Func{fn: fn, name: sym}, nil
+	return fn, nil
 }
 
 func runtimeName(rt string) string {
@@ -539,8 +626,94 @@ func runtimeName(rt string) string {
 // Name is the function's symbol.
 func (f Func) Name() string { return f.name }
 
-// Call runs f over in and out.
-func (f Func) Call(in, out []Vector) error {
+// Callable is one instance of a function that MatrixOne calls batch by
+// batch (docs/rfcs/20261215_xcall_remote_runtime.md): an XCall function of
+// the SDK here, a UDF runtime's function later. The runtime that fills an
+// output owns its buffers, and Free releases them.
+type Callable interface {
+	// Call evaluates one batch: every input and output has the same row
+	// count. ctx is the statement's context. in and out are values; out
+	// must be the same slice on every call, as its buffers are reused.
+	Call(ctx context.Context, in, out []Vector) error
+	// Reset ends the instance's per-statement state at statement end and
+	// keeps reusable buffers.
+	Reset()
+	// Free releases the outputs and everything the instance holds. It may be
+	// called more than once.
+	Free()
+	// RetainedBytes is the memory the instance holds outside the operator's
+	// mpool accounting.
+	RetainedBytes() uint64
+}
+
+// contextErrCap is the size of an instance's message buffer.
+const contextErrCap = 1024
+
+// errCancelled is XC_ERR_CANCELLED.
+const errCancelled = 7
+
+// Native is the native runtime's Callable: an instance of an XCall function
+// of the loaded SDK, with its own XCContext. The first call opens the
+// instance: it allocates the context, runs the function's _init hook and has
+// a cancel of the call's context set the context's cancel flag. Reset and
+// Free close it: they stop that hook and run the _free hook. An instance is
+// used by one goroutine at a time.
+type Native struct {
+	fn     Func
+	ctx    uintptr // the open instance's XCContext; 0 when none is open
+	cancel *cancelFlag
+	stop   func() bool
+	out    []Vector // the outputs of the last call; Free releases them
+}
+
+var _ Callable = (*Native)(nil)
+
+// cancelFlag lets a statement's cancel reach an open instance's flag without
+// racing with the instance's close.
+type cancelFlag struct {
+	mu   sync.Mutex
+	flag uintptr // the context's cancel flag; 0 once the instance is closed
+}
+
+func (c *cancelFlag) set() {
+	c.mu.Lock()
+	if c.flag != 0 {
+		atomic.StoreInt32((*int32)(cptr(c.flag)), 1)
+	}
+	c.mu.Unlock()
+}
+
+// NewNative returns an instance of fn; nothing is allocated until its first
+// call.
+func NewNative(fn Func) *Native {
+	return &Native{fn: fn}
+}
+
+// SetFunc makes n an instance of fn. An open instance of another function is
+// closed first; output buffers are kept. A function of the same name and
+// hooks is the same function at another entry point (a JIT wrapper compiled
+// for other input classes): its open instance is kept.
+func (n *Native) SetFunc(fn Func) {
+	if n.ctx != 0 && (n.fn.name != fn.name || n.fn.init != fn.init || n.fn.free != fn.free) {
+		n.close()
+	}
+	n.fn = fn
+}
+
+// Func is the function n calls.
+func (n *Native) Func() Func { return n.fn }
+
+// Call runs the function over in and out, opening the instance first if
+// none is open.
+func (n *Native) Call(ctx context.Context, in, out []Vector) error {
+	if n.fn.fn == 0 {
+		return moerr.NewInternalErrorNoCtx("xcall: call of an unbound function")
+	}
+	if n.ctx == 0 {
+		if err := n.open(ctx); err != nil {
+			return err
+		}
+	}
 	var pin, pout *Vector
 	if len(in) > 0 {
 		pin = &in[0]
@@ -548,25 +721,108 @@ func (f Func) Call(in, out []Vector) error {
 	if len(out) > 0 {
 		pout = &out[0]
 	}
-	// The error detail is kept per thread, so read it on the thread that
-	// made the call.
-	runtime.LockOSThread()
-	rc := int32(callC(f.fn, Ptr(pin), Int(len(in)), Ptr(pout), Int(len(out))))
-	var detail string
-	if rc != 0 {
-		if p := sdk.loaded.Load().errDetail; p != 0 {
-			detail = goString(callC(p))
+	if len(n.out) > 0 && &n.out[0] != pout {
+		// other outputs than the last call's: the last call's are released
+		FreeVecs(n.out)
+	}
+	n.out = out
+	rc := int32(callC(n.fn.fn, Int(n.ctx), Ptr(pin), Int(len(in)), Ptr(pout), Int(len(out))))
+	if rc == 0 {
+		return nil
+	}
+	if rc == errCancelled && ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return n.fn.failure(n.ctx, rc, "")
+}
+
+// open allocates the instance's context and runs its _init hook.
+func (n *Native) open(ctx context.Context) error {
+	f := sdk.loaded.Load()
+	c := callC(f.ctxNew, Int(contextErrCap))
+	if c == 0 {
+		return moerr.NewInternalErrorNoCtxf("xcall %s: cannot allocate its context", n.fn.name)
+	}
+	if n.fn.init != 0 {
+		if rc := int32(callC(n.fn.init, Int(c))); rc != 0 {
+			err := n.fn.failure(c, rc, " init")
+			callC(f.ctxFree, Int(c))
+			return err
 		}
 	}
-	runtime.UnlockOSThread()
-	if rc != 0 {
-		msg := strError(rc)
-		if detail != "" {
-			msg += ": " + detail
-		}
-		return moerr.NewInternalErrorNoCtxf("xcall %s failed (%d): %s", f.name, rc, msg)
+	n.ctx = c
+	if ctx != nil && ctx.Done() != nil {
+		n.cancel = &cancelFlag{flag: contextAt(c).cancelled}
+		n.stop = context.AfterFunc(ctx, n.cancel.set)
 	}
 	return nil
+}
+
+// close ends the open instance, if any: the cancel hook is stopped, and once
+// a cancel that already started has finished, the _free hook runs and the
+// context is released.
+func (n *Native) close() {
+	if n.ctx == 0 {
+		return
+	}
+	if n.stop != nil {
+		n.stop()
+		n.stop = nil
+	}
+	if n.cancel != nil {
+		n.cancel.mu.Lock()
+		n.cancel.flag = 0
+		n.cancel.mu.Unlock()
+		n.cancel = nil
+	}
+	if n.fn.free != 0 {
+		callC(n.fn.free, Int(n.ctx))
+	}
+	callC(sdk.loaded.Load().ctxFree, Int(n.ctx))
+	n.ctx = 0
+}
+
+// Reset closes the instance at statement end; output buffers are kept for
+// the next statement.
+func (n *Native) Reset() {
+	n.close()
+}
+
+// Free closes the instance and releases its output buffers.
+func (n *Native) Free() {
+	n.close()
+	FreeVecs(n.out)
+	n.out = nil
+}
+
+// RetainedBytes is the memory the SDK holds for the instance.
+func (n *Native) RetainedBytes() uint64 {
+	b := RetainedBytes(n.out)
+	if n.ctx != 0 {
+		b += uint64(unsafe.Sizeof(cContext{})) + contextErrCap
+	}
+	return b
+}
+
+// failure is the error of a call (or of a hook, named by what) that
+// returned rc, with the message the function left in context c, which it
+// clears.
+func (f Func) failure(c uintptr, rc int32, what string) error {
+	msg := strError(rc)
+	cc := contextAt(c)
+	if cc.err != 0 && cc.errCap > 0 {
+		// bounded by the buffer: a function may have written it without
+		// xc_ctx_error and its NUL
+		buf := unsafe.Slice((*byte)(cptr(cc.err)), cc.errCap)
+		if i := bytes.IndexByte(buf, 0); i != 0 {
+			if i < 0 {
+				i = len(buf)
+			}
+			msg += ": " + string(buf[:i])
+		}
+		buf[0] = 0
+	}
+	return moerr.NewInternalErrorNoCtxf("xcall %s%s failed (%d): %s", f.name, what, rc, msg)
 }
 
 func strError(rc int32) string {

@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 const (
@@ -90,9 +91,11 @@ type PartitionPruneExpr interface {
 }
 
 type PartitionAtom struct {
-	ColName string
-	Op      PartitionOp
-	Values  []string
+	// Bound SQL text/date comparisons. Unbound hints retain their conservative semantics.
+	typedMatch func(string, tree.HivePartColType) MatchResult
+	ColName    string
+	Op         PartitionOp
+	Values     []string
 }
 
 type PartitionAnd struct {
@@ -114,6 +117,9 @@ func (a *PartitionAtom) EvalPartial(values map[string]string, colTypes map[strin
 	colType, ok := colTypes[strings.ToLower(a.ColName)]
 	if !ok {
 		colType = tree.HivePartColType{Id: int32(types.T_any)}
+	}
+	if a.typedMatch != nil {
+		return a.typedMatch(dirValue, colType)
 	}
 	switch a.Op {
 	case PartOpEq, PartOpIn:
@@ -1178,8 +1184,23 @@ func subsetOf(refs map[string]bool, allowed map[string]bool) bool {
 	return true
 }
 
+// bareColName returns the lower-case name of the column that col reads. ColPos
+// is a position in the pruned TableDef. If it is out of range, the name finds
+// the column. A name that is not resolved is returned whole: the part after
+// its last dot could be the name of a partition column, and the filter would
+// then skip partitions by the wrong column.
+func bareColName(tableDef *plan.TableDef, col *plan.ColRef) string {
+	pos, ok := col.ColPos, true
+	if pos < 0 || int(pos) >= len(tableDef.Cols) {
+		pos, ok = sqlutil.ResolveTableColumn(tableDef, col.Name)
+	}
+	if !ok || int(pos) >= len(tableDef.Cols) {
+		return strings.ToLower(col.Name)
+	}
+	return strings.ToLower(tableDef.Cols[pos].Name)
+}
+
 // collectBareColNames extracts the set of bare column names referenced by an expression.
-// Uses ColPos to look up names from the pruned TableDef (not col.Name which may contain table prefix).
 func collectBareColNames(tableDef *plan.TableDef, expr *plan.Expr) map[string]bool {
 	names := map[string]bool{}
 	var walk func(e *plan.Expr)
@@ -1189,16 +1210,7 @@ func collectBareColNames(tableDef *plan.TableDef, expr *plan.Expr) map[string]bo
 		}
 		switch v := e.Expr.(type) {
 		case *plan.Expr_Col:
-			colPos := v.Col.ColPos
-			if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-				names[strings.ToLower(tableDef.Cols[colPos].Name)] = true
-			} else {
-				name := v.Col.Name
-				if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
-					name = name[idx+1:]
-				}
-				names[strings.ToLower(name)] = true
-			}
+			names[bareColName(tableDef, v.Col)] = true
 		case *plan.Expr_F:
 			for _, arg := range v.F.Args {
 				walk(arg)
@@ -1326,11 +1338,8 @@ func tryExtractPruneExpr(
 		if !bumpPartitionPruneNode(count) {
 			return nil, false, true
 		}
-		return &PartitionAtom{
-			ColName: pred.ColName,
-			Op:      pred.Op,
-			Values:  pred.Values,
-		}, true, false
+		return &PartitionAtom{ColName: pred.ColName, Op: pred.Op, Values: pred.Values,
+			typedMatch: bindTypedPartitionComparison(pred, fn.F.Args)}, true, false
 
 	default:
 		return nil, false, false
@@ -1519,7 +1528,11 @@ func tryExtractBetween(tableDef *plan.TableDef, args []*plan.Expr, partColSet ma
 }
 
 // extractVecValues decodes a folded LiteralVec into string values for pruning.
-func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, ok bool) {
+func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) ([]string, bool) {
+	return extractBoundedVecValues(litVec, typ, 0)
+}
+
+func extractBoundedVecValues(litVec *plan.LiteralVec, typ plan.Type, maxKeyBytes int) (values []string, ok bool) {
 	if litVec == nil || litVec.Len <= 0 || len(litVec.Data) == 0 {
 		return nil, false
 	}
@@ -1541,6 +1554,14 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 
 	n := vec.Length()
 	values = make([]string, 0, n)
+	// Hive supports DATE partition values. Other temporal types must fall back
+	// to row filtering since they have no matching Hive partition parser.
+	if oid == types.T_date {
+		for _, d := range vector.MustFixedColNoTypeCheck[types.Date](vec) {
+			values = append(values, dateLiteralText(d))
+		}
+		return values, true
+	}
 	switch oid {
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
@@ -1587,7 +1608,7 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 		area := vec.GetArea()
 		for i := 0; i < n; i++ {
 			bs, ok := safeVarlenaBytes(&col[i], area)
-			if !ok {
+			if !ok || (maxKeyBytes > 0 && len(bs) > maxKeyBytes) {
 				return nil, false
 			}
 			values = append(values, string(bs))
@@ -1643,17 +1664,7 @@ func getPartColName(tableDef *plan.TableDef, expr *plan.Expr, partColSet map[str
 	if !ok {
 		return "", false
 	}
-	colPos := col.Col.ColPos
-	var name string
-	if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-		name = strings.ToLower(tableDef.Cols[colPos].Name)
-	} else {
-		name = col.Col.Name
-		if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
-			name = name[idx+1:]
-		}
-		name = strings.ToLower(name)
-	}
+	name := bareColName(tableDef, col.Col)
 	if !partColSet[name] {
 		return "", false
 	}
@@ -1675,6 +1686,8 @@ func getLiteralString(expr *plan.Expr) (string, bool) {
 		return "", false
 	}
 	switch v := lit.Lit.Value.(type) {
+	case *plan.Literal_Dateval:
+		return dateLiteralText(types.Date(v.Dateval)), true
 	case *plan.Literal_Sval:
 		return v.Sval, true
 	case *plan.Literal_I8Val:

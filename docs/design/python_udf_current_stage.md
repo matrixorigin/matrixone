@@ -332,19 +332,28 @@ The current defaults are:
 
 | Resource | Owner and default | Contract |
 | --- | --- | --- |
-| K, active invocations | CN Gateway: 8 per CN | Non-blocking admission for nonempty calls before artifact reads or capability negotiation. The slot is held through preparation and any exchange. |
+| K, active invocations | CN Gateway: the worker's advertised H; 8 until the CN has the worker's capabilities, and after a worker restart until it has them again | `max-active-invocations` overrides it. Non-blocking admission for nonempty calls before artifact reads. The slot is held through preparation and any exchange. |
+| In-flight result bytes | CN Gateway: 2 GiB per CN (`max-inflight-result-bytes`) | A call reserves its largest possible result (the per-invocation limit when a result has variable width) before it takes a K slot, and waits within its deadline when the budget is full. |
 | W, stream window | Gateway/worker: 1 batch | No multiple in-flight batches or cumulative ACK. |
-| H, handler subprocesses | Worker: 8 total, 8/account, 4/owner | Worker constants and capability contract; admission is all-or-nothing. |
+| H, running calls | Worker: one per CPU the worker may run on, at least 8; H per account, H/2 per owner (`handler-slots`) | Advertised in version 2 capabilities (version 1 still reports 8/8/4); admission is all-or-nothing. |
+| P, live handler children | Worker: 2H, half of them per account (`pool-children`) | At P, the least recently used idle child is killed first; when every child is active the call fails as when H is full. |
+| Child retirement | Worker: 60 s idle, 10 min age, 65,536 batches or 64 GiB of work (`pool-idle-time`, `pool-max-age`, `pool-work-batches`) | Checked when a call ends and by the pool's maintenance thread. |
+| Child memory | Worker: 2 GiB per child (`child-memory`); a quarter of the worker's memory limit for the pool (`pool-memory`) | Resident memory is sampled when a reusable child returns to the pool. A child over its limit retires. Over the pool limit, idle children retire in least recently used order. |
+| Execution groups | Worker: lease of at least the request timeout and the idle time; H/2 pinned groups per account (`pool-pinned-per-account`) | Reset, Free and cancel send `CloseGroup` asynchronously; it never delays a statement, and the lease ends a group whose close is lost. |
 | Batch | CN/worker: 16 MiB and 65,536 rows | Each Arrow batch is bounded before transfer. |
-| Invocation | CN/worker: 1,048,576 rows; CN result: 256 MiB | Result bound is per invocation. At K=8, retained result vectors alone can reach 2 GiB per CN. |
+| Invocation | CN/worker: 1,048,576 rows; CN result: 256 MiB | Result bound is per invocation; the in-flight budget bounds their sum. |
 | Request | CN: 30 s default; worker ACK: 60 s | Configured handler timeout and protocol ACK timeout have distinct owners. |
 | CN terminal state | 8,192 entries, 8 MiB, 10 min | Active entries plus tombstones and separately reserved closed-group fences are bounded. |
 | Worker terminal state | 10,000 entries, 16 MiB, 5 min | Independent bound; worker values intentionally differ from CN values. |
 | Worker pending cleanup | 10,000 invocations | Derived from worker ledger capacity; cleanup failure retains ownership rather than releasing H. |
-| Same-invocation burst reuse | Worker: 64 batches, 64 MiB, or 30 s | The first reached limit ends reuse; statement deadline and started inputs do not reset. |
 
-The per-invocation result maximum multiplied by K is a deliberate worst-case
-capacity implication, not a process-wide RSS limit. Arrow/IPC, pickle/pipe,
+The worker reads child RSS in bytes from `/proc/<pid>/statm` on Linux and
+from the system process API in macOS development and test environments. RSS
+sampling on other platforms is best effort. An unavailable sample counts as
+zero, which can underestimate the pool's resident memory.
+
+The in-flight result budget bounds the result vectors of running calls, whatever
+K is; it is not a process-wide RSS limit. Arrow/IPC, pickle/pipe,
 temporary snapshots, materialization, Python heap, queues, file descriptors,
 and child processes have different owners; wire-byte limits do not cap arbitrary
 Python heap growth. New artifact publication is capped at 1,024 immutable
@@ -370,7 +379,7 @@ test/development correctness and backpressure, not hostile-code containment.
 | Exact FunctionRef and overload invalidation | `pkg/frontend/routine_plan_validation_test.go`; `pkg/frontend/routine_namespace_test.go`; `test/distributed/cases/udf_python/overload_namespace.sql` | Unit and SQL prepared-plan cases present. |
 | SQL expression placement and result semantics | `pkg/sql/colexec/external_routine_eval.go`; `test/distributed/cases/udf_python/relational_positions.sql`, `dml_positions.sql`, `vector_mode.sql` | Physical evaluator and ordinary BVT cases present. |
 | Current-contract restore | `pkg/frontend/clone_database_source.go`; `pkg/frontend/snapshot_catalog_restore.go`; `snapshot_restore.sql` | Same-contract account restore case present; cross-version restore not verified. |
-| Flight state, ACK, cancellation, resource limits | `pkg/udf/python/gateway_test.go`, `gateway_admission_test.go`, `capability_lifecycle_test.go`, `gateway_integration_test.go`, `pkg/udf/python/worker/test_worker.py`, `test_watchdog.py` | Unit, process, and real Flight cases present; this design does not substitute for implementation/lifecycle review. |
+| Flight state, ACK, cancellation, resource limits | `pkg/xcall/remote/client_test.go`, `client_admission_test.go`, `capability_lifecycle_test.go`, `pkg/xcall/remote/remotetest` (conformance), `pkg/udf/python/runtime_integration_test.go`, `pkg/udf/python/worker/test_worker.py`, `test_watchdog.py` | Unit, process, and real Flight cases present; this design does not substitute for implementation/lifecycle review. |
 | Historical CI at the reviewed implementation baseline | PR #29152 baseline `9847da80d6c7096cb0460e46a5cf710e9714af3a`; [MatrixOne ALL CI run 35953275189](https://github.com/matrixorigin/matrixone/actions/runs/35953275189) passed | Exact-head run 35988821412 is tracked separately; its UT coverage producer failed, so it is not passing coverage evidence. Upgrade-compatibility checks skipped; no downgrade evidence. |
 
 The reviewed change is not declared production-ready. Artifact GC/total-storage

@@ -96,6 +96,28 @@ select jq_add(5, 6), jget(cast('{"a":1}' as json), 'a');
 drop database udf_jq_clone;
 
 use udf_jq;
+-- MODE VECTOR runs the program once per batch: . and $ARGS are the array of
+-- the rows, $name is a column, and the program emits one array of n results.
+create function jq_vec(id int, k varchar(20)) returns varchar(64) language jq as '. as $rows | [range(length) as $i | "\\(length):\\($id[$i]):\\($rows[$i][1])"]' mode vector;
+select id, jq_vec(id, k) from t order by id;
+select id, jq_vec(id, 'c') from t where id > 2 order by id;
+show create function jq_vec;
+create function jq_vec_pair(id int) returns (lo int, hi varchar(10)) language jq as '$id | map([. * 10, tostring])' mode vector;
+select id, jq_vec_pair(id).lo, jq_vec_pair(id).hi from t order by id;
+create function jq_vec_short(id int) returns int language jq as '$id[:1]' mode vector;
+select jq_vec_short(id) from t;
+create function jq_vec_many(id int) returns int language jq as '$id[]' mode vector;
+select jq_vec_many(id) from t;
+-- RETURNS NULL ON NULL INPUT: NULL rows never reach the program (null * 2
+-- would fail), and their result is NULL.
+create function jq_vec_null(id int) returns int language jq as '$id | map(. * 2)' mode vector returns null on null input;
+select id, jq_vec_null(nullif(id, 2)) from t order by id;
+create function jq_strict(id int) returns int language jq as '$id * 2' returns null on null input;
+select id, jq_strict(nullif(id, 3)) from t order by id;
+show create function jq_strict;
+-- As in MySQL, a partition expression calls built-in functions only.
+create table jq_part(id int) partition by hash(jq_add(id, 1)) partitions 2;
+
 drop function jq_add(int, int);
 select jq_add(1, 2);
 drop database udf_jq;

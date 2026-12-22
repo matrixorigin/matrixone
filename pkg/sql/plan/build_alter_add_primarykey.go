@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -125,7 +126,28 @@ func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *A
 			return coldef.Hidden && pkey.PkeyColName == coldef.Name
 		})
 	}
-	tableDef.Pkey = nil
+	// Keep the intermediate COPY schema in the same keyless form used by
+	// CREATE TABLE. Later clauses and index builders require a bound key payload.
+	pkeyName := catalog.FakePrimaryKeyColName
+	colDef := &ColDef{
+		ColId:  nextAlterCopyColumnID(tableDef.Cols),
+		Name:   pkeyName,
+		Hidden: true,
+		Typ: Type{
+			Id:       int32(types.T_uint64),
+			AutoIncr: true,
+		},
+		Default: &plan.Default{
+			NullAbility: false,
+		},
+		NotNull: true,
+		Primary: true,
+	}
+	tableDef.Cols = append(tableDef.Cols, colDef)
+	tableDef.Pkey = &PrimaryKeyDef{
+		Names:       []string{pkeyName},
+		PkeyColName: pkeyName,
+	}
 	return nil
 }
 

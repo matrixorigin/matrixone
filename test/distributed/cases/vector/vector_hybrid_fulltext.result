@@ -902,7 +902,8 @@ Project  𝄀
 select d.id from t_ft_ivfflat d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
-99
+99  𝄀
+102
 select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
@@ -936,7 +937,8 @@ Project  𝄀
 select d.id from t_ft2_ivfflat d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀
-99
+99  𝄀
+102
 select d.id from t_ref_ft2 d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 ➤ id[-5,64,0]  𝄀
 100  𝄀

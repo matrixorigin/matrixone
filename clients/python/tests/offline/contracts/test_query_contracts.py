@@ -91,6 +91,51 @@ def test_legacy_filter_by_excluded_columns_do_not_break_valid_fields():
     assert q._build_select_sql()[1] == [1]
 
 
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_legacy_update_targets_mapped_attribute_even_when_another_column_has_its_name(query_client):
+    from matrixone.orm import Query
+
+    class Renamed(declarative_base()):
+        __tablename__ = 'items'
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        amount = sa.Column('value', sa.Numeric)
+        value = sa.Column('text', sa.String)
+
+    query = Query(Renamed, query_client).filter_by(key=1)
+    query.update(value='17').execute()
+    assert query_client.execute('SELECT id,value,text FROM items ORDER BY id').rows == [
+        (1, 2, '17'),
+        (2, 1, 'blue'),
+        (3, None, None),
+    ]
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.update(amount=99, typo='ignored')
+    query.update(value="O'Reilly").execute()
+    assert query_client.execute('SELECT value,text FROM items WHERE id=1').rows == [(2, "O'Reilly")]
+
+
+def test_legacy_update_preserves_quoted_column_names_and_rejects_unmapped_fields():
+    from matrixone.orm import Query
+
+    class Partial(declarative_base()):
+        __tablename__ = 'partial_update'
+        __mapper_args__ = {'exclude_properties': ['ignored']}
+        id = sa.Column(sa.Integer, primary_key=True)
+        display = sa.Column('select', sa.String)
+        price = sa.Column('cost = price', sa.Integer)
+        ignored = sa.Column(sa.Integer)
+
+    client = Mock()
+    query = Query(Partial, client).filter_by(id=3)
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.update(price=99, ignored=1).execute()
+    client.execute.assert_not_called()
+    query.update(display='new', price=12).execute()
+    client.execute.assert_called_once_with(
+        'UPDATE partial_update SET `select` = ?, `cost = price` = ? WHERE id = ?', ['new', 12, 3]
+    )
+
+
 @pytest.fixture(params=['sync', 'async'])
 def query_client(request):
     db = sqlite3.connect(':memory:')
@@ -137,6 +182,34 @@ async def test_invalid_additional_predicate_does_not_modify_query(query_client):
     with pytest.raises(ValueError, match='carry their own parameters'):
         query.filter(Item.text == 'blue', Item.value == 1, 'bound-value')
     assert [row.id for row in await resolve(query.all())] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('next_action', ['read', 'retry', 'finish_prior_write'])
+async def test_rejected_update_preserves_query(query_client, next_action):
+    class TypedItem(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column(sa.Integer)
+        text = sa.Column(sa.Enum('red', 'blue', validate_strings=True))
+
+    query = query_client.query(TypedItem).filter_by(id=1)
+    if next_action == 'finish_prior_write':
+        query.update(value=TypedItem.value + 3)
+    with pytest.raises(LookupError, match='bogus'):
+        query.update(value=100, text='bogus')
+
+    if next_action == 'finish_prior_write':
+        await resolve(query.execute())
+        row = await resolve(query_client.query(TypedItem).filter_by(id=1).first())
+        assert (row.value, row.text) == (5, 'red')
+    elif next_action == 'retry':
+        await resolve(query.update(text='blue').execute())
+        row = await resolve(query_client.query(TypedItem).filter_by(id=1).first())
+        assert (row.value, row.text) == (2, 'blue')
+    else:
+        result = await resolve(query.execute())
+        assert result.rows == [(1, 2, 'red')]
 
 
 def test_multiple_fulltext_and_column_predicates(query_client):
@@ -793,3 +866,83 @@ def test_export_clause_remains_separate_for_plain_select():
     for builder in (_build_csv_export_sql, _build_jsonl_export_sql):
         sql = builder('SELECT 1', '/tmp/export.out')
         assert sql.startswith('SELECT 1\nINTO OUTFILE ')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize('clause', ['group_by', 'having', 'both'])
+@pytest.mark.parametrize(
+    'query_client,legacy', [('sync', False), ('async', False), ('sync', True)], indirect=['query_client']
+)
+async def test_grouped_mutation_cannot_discard_select_clauses(query_client, legacy, clause, operation):
+    from matrixone.orm import Query
+
+    query = Query(Item, query_client) if legacy else query_client.query(Item)
+    query.select('id')
+    if clause != 'having':
+        query.group_by('id')
+    if clause != 'group_by':
+        query.having('COUNT(*) > ?', 1)
+    if clause == 'both':
+        assert await resolve(query.count()) == 0
+
+    with pytest.raises(ValueError, match='GROUP BY.*HAVING'):
+        if operation == 'update':
+            await resolve(query.update(value=99).execute())
+        else:
+            await resolve(query.delete())
+
+    rows = await resolve(query_client.query(Item).order_by(Item.id).all())
+    assert [(row.id, row.value) for row in rows] == [(1, 2), (2, 1), (3, None)]
+
+
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize('clause', ['group_by', 'having', 'join', 'cte'])
+def test_sql_builder_rejects_unrepresentable_mutation_clauses(operation, clause):
+    from matrixone.sql_builder import MatrixOneSQLBuilder
+
+    builder = MatrixOneSQLBuilder()
+    if operation == 'update':
+        builder.update('items').set(value=99)
+    else:
+        builder.delete_from('items')
+    if clause == 'group_by':
+        builder.group_by('id')
+    elif clause == 'having':
+        builder.having('COUNT(*) > ?', 1)
+    elif clause == 'cte':
+        builder.with_cte('items', 'SELECT 7 AS id')
+    else:
+        builder.join('other', 'items.id = other.ref')
+
+    error = {'join': 'Joined UPDATE/DELETE', 'cte': 'CTE'}.get(clause, 'GROUP BY.*HAVING')
+    with pytest.raises(ValueError, match=error):
+        builder.clone().build_with_parameter_substitution()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+async def test_cte_mutations_never_target_the_same_named_table(query_client, operation):
+    from matrixone.orm import CTE
+
+    query = query_client.query(CTE('items', 'SELECT 7 AS id, 42 AS value'))
+    assert [(r.id, r.value) for r in await resolve(query.all())] == [(7, 42)]
+    with pytest.raises(ValueError, match='CTE'):
+        if operation == 'update':
+            await resolve(query.update(value=99).execute())
+        else:
+            await resolve(query.delete())
+    rows = await resolve(query_client.query(Item).order_by(Item.id).all())
+    assert [(r.id, r.value) for r in rows] == [(1, 2), (2, 1), (3, None)]
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_mutation_cannot_drop_a_cte_used_in_a_predicate(query_client):
+    from matrixone.orm import CTE
+
+    # The CTE selects item 2; the physical table "other" would select item 1.
+    query = query_client.query(Item).with_cte(CTE('other', 'SELECT 2 AS ref')).filter('id IN (SELECT ref FROM other)')
+    assert [r.id for r in query.all()] == [2]
+    with pytest.raises(ValueError, match='CTE'):
+        query.delete()
+    assert [r.id for r in query_client.query(Item).order_by(Item.id).all()] == [1, 2, 3]

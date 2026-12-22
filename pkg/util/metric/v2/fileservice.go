@@ -504,3 +504,34 @@ var (
 			Buckets:   getDurationBuckets(),
 		})
 )
+
+var (
+	FSFillBodyFirstByte = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_body_first_byte_seconds",
+		Help: "Time from receiving range response headers to the first body bytes.", Buckets: getDurationBuckets(),
+	})
+	FSFillBodyGap = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_body_gap_seconds",
+		Help: "Time between successive body progress events of a range attempt.", Buckets: getDurationBuckets(),
+	})
+	FSFillWaiterDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_waiter_duration_seconds",
+		Help: "Time from requesting unavailable shared fill bytes until satisfaction, cancellation, or failure.", Buckets: getDurationBuckets(),
+	})
+	FSFillWaiters = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_waiters",
+		Help: "Readers currently waiting for shared fill bytes.",
+	})
+	FSFillRecovery = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_recovery_total",
+		Help: "Shared range stalls by trigger and recovery outcome.",
+	}, []string{"reason", "result"})
+	FSFillAttempts = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_attempts",
+		Help: "Open attempts per recoverable buffered fill.", Buckets: []float64{1, 2, 3, 4, 6, 8, 16, 32, 64, 128, 130},
+	})
+	FSFillCloseDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "fill_close_duration_seconds",
+		Help: "Time to close a stalled range body after its canceled read returns.", Buckets: getDurationBuckets(),
+	})
+)

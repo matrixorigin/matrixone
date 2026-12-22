@@ -68,6 +68,9 @@ func (ov *overload) GetPlanExecuteMethod(f *plan.Function) (
 // a ValueCall: its caller can also read the other values each evaluation
 // produces, which allocate from mp (nil: the process's pool).
 func (ov *overload) GetValueCall(f *plan.Function, mp *mpool.MPool) (*ValueCall, error) {
+	if isScriptRoutineCall(f) {
+		return scriptValueCall(f, mp)
+	}
 	returnTypes := make([]types.Type, len(f.ReturnTypes))
 	for i, rt := range f.ReturnTypes {
 		returnTypes[i] = types.MustTypeFromPlan(*rt)
@@ -76,11 +79,24 @@ func (ov *overload) GetValueCall(f *plan.Function, mp *mpool.MPool) (*ValueCall,
 }
 
 // SameValueCall reports whether the value picks a and b can share one
-// evaluation: they differ at most in the value they pick. Their arguments are
-// those of a script builtin, the body, a NULL of the picked value's type and
-// the routine's arguments; the multi-value logic writes each value at its
-// declared type and does not read the NULL, so it is not compared.
+// evaluation: they differ at most in the value they pick. Of a script
+// routine call, the picked value's type is not compared.
+// A stored call of a script builtin has for arguments the body, a NULL of the
+// picked value's type and the routine's arguments; the multi-value logic
+// writes each value at its declared type and does not read the NULL, so it
+// is not compared.
 func SameValueCall(a, b *plan.Function) bool {
+	if isScriptRoutineCall(a) || isScriptRoutineCall(b) {
+		if !isScriptRoutineCall(a) || !isScriptRoutineCall(b) {
+			return false
+		}
+		ca, cb := *a, *b
+		ca.ValueIndex, cb.ValueIndex = 0, 0
+		ra, rb := *a.RoutineCall, *b.RoutineCall
+		ra.ReturnType, rb.ReturnType = plan.Type{}, plan.Type{}
+		ca.RoutineCall, cb.RoutineCall = &ra, &rb
+		return proto.Equal(&ca, &cb)
+	}
 	if len(a.Args) != len(b.Args) || len(a.Args) < 2 {
 		return false
 	}
@@ -95,8 +111,11 @@ func SameValueCall(a, b *plan.Function) bool {
 // the function's multi-value logic once, filling the caller's result with
 // value k and a result of its own for each other value.
 type ValueCall struct {
+	// newLogic makes the logic of a new query; a script routine call keeps
+	// its logic, script, across queries.
 	newLogic func() executeMultiLogicOfOverload
 	logic    executeMultiLogicOfOverload
+	script   *scriptCall
 	types    []types.Type
 	pick     int
 	results  []vector.FunctionResultWrapper
@@ -145,6 +164,9 @@ func (v *ValueCall) DetachResult(i int) vector.FunctionResultWrapper {
 // Reset prepares the logic for the next query: like the reset of a
 // single-value call, it starts from a new logic, and keeps the results.
 func (v *ValueCall) Reset() error {
+	if v.script != nil {
+		return v.script.reset()
+	}
 	v.logic = v.newLogic()
 	return nil
 }
@@ -156,5 +178,35 @@ func (v *ValueCall) Free() error {
 			v.results[i] = nil
 		}
 	}
+	if v.script != nil {
+		return v.script.free()
+	}
 	return nil
+}
+
+func (v *ValueCall) retainedBytes() uint64 {
+	if v.script == nil {
+		return 0
+	}
+	return v.script.retainedBytes()
+}
+
+// scriptValueCall is the ValueCall of the script routine call f, a value
+// pick. The other values allocate from mp (nil: the process's pool).
+func scriptValueCall(f *plan.Function, mp *mpool.MPool) (*ValueCall, error) {
+	if f.ValueIndex < 1 || int(f.ValueIndex) > len(f.ReturnTypes) {
+		return nil, moerr.NewInternalErrorNoCtxf("value %d of a function that returns %d values", f.ValueIndex, len(f.ReturnTypes))
+	}
+	s, err := newScriptCall(f)
+	if err != nil {
+		return nil, err
+	}
+	return &ValueCall{
+		logic:   s.evalMulti,
+		script:  s,
+		types:   s.def.ReturnTypes,
+		pick:    int(f.ValueIndex) - 1,
+		results: make([]vector.FunctionResultWrapper, len(s.def.ReturnTypes)),
+		mp:      mp,
+	}, nil
 }

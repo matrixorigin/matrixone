@@ -29,14 +29,19 @@ const redactedPasswordLiteral = "'******'"
 // a string literal (PREPARE p FROM followed by a quoted CREATE USER) and text
 // that could not be parsed. Text without the construct is returned unchanged.
 func redactAccountPasswordLiterals(text string) string {
-	return redactAccountPasswordLiteralsAt(text, 0)
+	return redactAccountPasswordLiteralsAt(text, 0, 0)
 }
 
-func redactAccountPasswordLiteralsAt(text string, depth int) string {
-	if depth > 3 || !containsIdentified(text) {
+func redactAccountPasswordLiteralsAt(text string, mode mysql.SQLModeFlags, depth int) string {
+	if !containsIdentified(text) {
 		return text
 	}
-	scanner := mysql.NewScanner(dialect.MYSQL, text)
+	// Never retain uncertain account text when a nested statement is too
+	// deep, truncated, or cannot be tokenized with the active SQL mode.
+	if depth > 3 {
+		return redactedPasswordLiteral
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, text, mode)
 	defer mysql.PutScanner(scanner)
 
 	type edit struct {
@@ -49,6 +54,9 @@ func redactAccountPasswordLiteralsAt(text string, depth int) string {
 	pending := 0
 	for scanner.Pos < len(text) {
 		typ, val := scanner.Scan()
+		if typ == mysql.LEX_ERROR {
+			return redactedPasswordLiteral
+		}
 		if typ == mysql.EofChar() || typ == 0 {
 			break
 		}
@@ -86,8 +94,8 @@ func redactAccountPasswordLiteralsAt(text string, depth int) string {
 			continue
 		}
 		pending = 0
-		if typ == mysql.STRING && depth < 3 && containsIdentified(val) {
-			if inner := redactAccountPasswordLiteralsAt(val, depth+1); inner != val {
+		if typ == mysql.STRING && containsIdentified(val) {
+			if inner := redactAccountPasswordLiteralsAt(val, mode, depth+1); inner != val {
 				quote := byte('\'')
 				if start < len(text) && (text[start] == '\'' || text[start] == '"') {
 					quote = text[start]

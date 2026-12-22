@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -45,21 +46,46 @@ type tableLockHolder struct {
 	// for remote, uncertain, Shared or sharded ownership. Keeping them inline
 	// doubles the common holder allocation size and regresses Lock+Unlock.
 	extra *tableLockHolderExtra
-	// tableBindIntents is common admission bookkeeping and remains inline.
+	// Store intents by value, without a separate heap object per table.
 	tableBindIntents map[uint64]bindIntent
 }
 
 // A bind intent is owned by one transaction and table. Only the first
 // outstanding remote RPC can prove that the intent never became a grant.
 type bindIntent struct {
-	pb.LockTable
-	shared        bool
-	awaitingReply bool
+	key       remoteBindKey
+	valid     bool
+	shared    bool
+	phase     bindRPCPhase
+	cancelRPC context.CancelFunc
 }
+
+// The key already contains the entire bind identity. Keep validity separate:
+// it is part of the snapshot, but must not affect route identity.
+func (intent bindIntent) bind() pb.LockTable {
+	return pb.LockTable{
+		Group:       intent.key.group,
+		Table:       intent.key.table,
+		OriginTable: intent.key.originTable,
+		Sharding:    intent.key.sharding,
+		ServiceID:   intent.key.serviceID,
+		Version:     intent.key.version,
+		AllocatorID: intent.key.allocatorID,
+		Valid:       intent.valid,
+	}
+}
+
+type bindRPCPhase uint8
+
+const (
+	bindIdle      bindRPCPhase = iota
+	bindUnsent                 // no accepted RPC, including discovery and rejected requests
+	bindSubmitted              // MORPC accepted the request and the reply is outstanding
+)
 
 func (h *tableLockHolder) intentBind(table uint64) (pb.LockTable, bool) {
 	intent, ok := h.tableBindIntents[table]
-	return intent.LockTable, ok
+	return intent.bind(), ok
 }
 
 type tableLockHolderExtra struct {
@@ -174,9 +200,14 @@ type activeTxn struct {
 	// cleanup while holding bindChangeMu.
 	closing atomic.Bool
 
-	// Only restart redirects need generation evidence. Keep it out of the
+	// Record revoked routes and their first known replacements. Keep this out of the
 	// per-table intent value so ordinary lock maps stay in their size class.
-	restartFences map[remoteBindKey]remoteBindKey
+	bindReplacements map[remoteBindKey]remoteBindKey
+
+	// Index granted remote binds by CN UUID across tables and groups.
+	// Keep the common single-owner case allocation-free.
+	firstRemoteOwner  string
+	otherRemoteOwners map[string]string
 
 	// test-only hook: called before lockAdded; return non-nil to abort
 	beforeLockAdded func(txnID []byte, locks [][]byte) error
@@ -240,7 +271,7 @@ func (txn *activeTxn) terminalLockErrorLocked(txnID []byte) error {
 		return ErrDeadLockDetected
 	}
 	if txn.bindChanged {
-		return ErrLockTableBindChanged
+		return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
 	}
 	if txn.closing.Load() {
 		return ErrTxnNotFound
@@ -1065,7 +1096,7 @@ func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable) bool {
 	if _, ok := h.tableBindIntents[bind.Table]; ok {
 		return false
 	}
-	h.tableBindIntents[bind.Table] = bindIntent{LockTable: bind}
+	h.tableBindIntents[bind.Table] = bindIntent{key: makeRemoteBindKey(bind), valid: bind.Valid}
 	return true
 }
 
@@ -1079,9 +1110,9 @@ func (txn *activeTxn) iterLockTableBindsLocked(
 		for table, bind := range h.tableBinds {
 			fn(group, table, bind)
 		}
-		for table, bind := range h.tableBindIntents {
+		for table, intent := range h.tableBindIntents {
 			if _, ok := h.tableBinds[table]; !ok {
-				fn(group, table, bind.LockTable)
+				fn(group, table, intent.bind())
 			}
 		}
 	}
@@ -1360,7 +1391,9 @@ func (txn *activeTxn) reset() {
 	txn.remoteService = ""
 	txn.deadlockFound = false
 	txn.bindChanged = false
-	txn.restartFences = nil
+	txn.bindReplacements = nil
+	txn.firstRemoteOwner = ""
+	txn.otherRemoteOwners = nil
 	txn.closing.Store(false)
 }
 
@@ -1398,45 +1431,135 @@ func (txn *activeTxn) markDeadlockLocked(
 	}
 }
 
-// The first ordinary RPC can defer a restart fence until its outcome is
-// known. A redirect stays pending through the allocator refresh.
-func (txn *activeTxn) setBindReplyPendingLocked(bind pb.LockTable, pending bool) {
+// Only this request's private intent can be retired. Called under txn's mutex.
+func (txn *activeTxn) privateBindIntentLocked(bind pb.LockTable) bool {
+	h := txn.lockHolders[bind.Group]
+	intent, ok := h.tableBindIntents[bind.Table]
+	if !ok || intent.key != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
+		return false
+	}
+	_, held := h.tableBinds[bind.Table]
+	return !held && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table)
+}
+
+// Store only the current RPC's cancellation handle. The exclusive fallback
+// shares its deadline with the original writer-fair attempt.
+func (txn *activeTxn) startBindRPCLocked(bind pb.LockTable, phase bindRPCPhase, cancel context.CancelFunc) {
 	h := txn.lockHolders[bind.Group]
 	intent := h.tableBindIntents[bind.Table]
-	intent.awaitingReply = pending
+	intent.phase, intent.cancelRPC = phase, cancel
 	h.tableBindIntents[bind.Table] = intent
 }
 
-// A grant or ambiguous outcome cannot discharge a deferred restart fence.
-// Preserve the old physical route even if recording the rows fails.
+func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) bindIntent {
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	intent.phase = phase
+	if phase == bindIdle {
+		intent.cancelRPC = nil
+	}
+	h.tableBindIntents[bind.Table] = intent
+	return intent
+}
+
+// A route change during discovery revokes permission to send. Backend
+// creation can still fail before MORPC accepts the request.
+func (txn *activeTxn) canSendBind(bind pb.LockTable) bool {
+	txn.Lock()
+	defer txn.Unlock()
+	_, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]
+	return !txn.bindChanged && !txn.closing.Load() && !revoked &&
+		txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindUnsent
+}
+
+// Once the route changes, allow only a short window for an explicit
+// pre-admission rejection already on its way back. Cancel just this RPC:
+// its normal reply handler fences ambiguous outcomes and preserves cleanup.
+// The timer never references a transaction that could be returned to the pool.
+const revokedLockReplyGrace = 100 * time.Millisecond
+
+func (intent bindIntent) awaitRejection(next remoteBindKey) bool {
+	if next == (remoteBindKey{}) || intent.cancelRPC == nil {
+		return false
+	}
+	time.AfterFunc(revokedLockReplyGrace, intent.cancelRPC)
+	return true
+}
+
+// Invalidation can race with transport acceptance in either order.
+func (txn *activeTxn) markBindSubmitted(bind pb.LockTable, logger *log.MOLogger) {
+	txn.Lock()
+	defer txn.Unlock()
+	intent := txn.setBindPhaseLocked(bind, bindSubmitted)
+	if next, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]; revoked && !intent.awaitRejection(next) {
+		txn.markBindChangedLocked(logger)
+	}
+}
+
+// A submitted request may have acquired locks before a concurrent fence
+// canceled the RPC. Keep its cleanup route even if no reply was received.
 func (txn *activeTxn) finishBindReplyLocked(bind pb.LockTable, rows [][]byte, opts pb.LockOptions, logger *log.MOLogger) error {
-	txn.setBindReplyPendingLocked(bind, false)
-	if _, deferred := txn.restartFences[makeRemoteBindKey(bind)]; !deferred {
+	txn.setBindPhaseLocked(bind, bindIdle)
+	_, deferred := txn.bindReplacements[makeRemoteBindKey(bind)]
+	if !deferred && !txn.bindChanged {
 		return nil
 	}
 	txn.markRemoteUnlockRequiredLocked(bind.Group, bind.Table)
 	err := txn.ensureRemoteLockTableTracked(bind.Group, bind, rows, opts, false, logger)
-	txn.markBindChangedLocked(logger)
+	if !txn.bindChanged {
+		txn.markBindChangedLocked(logger)
+	}
 	return err
 }
 
-// A redirect settles only one request. TN rebinds individual tables, so a
-// grant on another table can still pass commit validation after its owner
-// has restarted. Include outstanding intents since their grants may be in
-// flight. After multiple restarts different tables can still refer to
-// different generations of the same CN. A current or newer grant is safe.
-// Only called on route changes, never on ordinary lock admission.
-func (txn *activeTxn) hasStaleOwnerDependencyLocked(bind pb.LockTable, restartTS int64) bool {
-	uuid := getUUIDFromServiceIdentifier(bind.ServiceID)
+// A retry can see a new owner after its old table intent is gone. Check
+// against the transaction's grants even if another caller published the route.
+// An older cached route may still redirect without a grant. Once an RPC
+// succeeds, neither completion order may expose two generations of one CN.
+func (txn *activeTxn) checkRemoteOwnerLocked(serviceID string, granted bool, logger *log.MOLogger) error {
+	held := txn.firstRemoteOwner
+	if held == serviceID {
+		return nil
+	}
+	uuid := getUUIDFromServiceIdentifier(serviceID)
+	if getUUIDFromServiceIdentifier(held) != uuid {
+		held = txn.otherRemoteOwners[uuid]
+	}
+	if held != "" && held != serviceID {
+		previous, _ := parseServiceID(held)
+		current, _ := parseServiceID(serviceID)
+		if granted || current > previous {
+			txn.markBindChangedLocked(logger)
+			return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+		}
+	}
+	if !granted || held != "" {
+		return nil
+	}
+	if txn.firstRemoteOwner == "" {
+		txn.firstRemoteOwner = serviceID
+		return nil
+	}
+	if txn.otherRemoteOwners == nil {
+		txn.otherRemoteOwners = make(map[string]string)
+	}
+	txn.otherRemoteOwners[uuid] = serviceID
+	return nil
+}
+
+// TN rebinds tables independently. A move from X to Y can reveal that Y
+// restarted even while TN still accepts another table's grant on the old Y.
+// Without a known successor for X, no generation of X is proven safe.
+func (txn *activeTxn) hasStaleOwnerDependencyLocked(bind pb.LockTable, successor remoteBindKey) bool {
+	oldID := getUUIDFromServiceIdentifier(bind.ServiceID)
+	nextTS, nextID := parseServiceID(successor.serviceID)
 	stale := func(serviceID string) bool {
-		if serviceID == bind.ServiceID {
-			return true
+		id := getUUIDFromServiceIdentifier(serviceID)
+		if nextTS > 0 && id == nextID {
+			ts, _ := parseServiceID(serviceID)
+			return ts < nextTS
 		}
-		if getUUIDFromServiceIdentifier(serviceID) != uuid {
-			return false
-		}
-		ts, _ := parseServiceID(serviceID)
-		return ts < restartTS
+		return id == oldID
 	}
 
 	for group, h := range txn.lockHolders {
@@ -1446,7 +1569,7 @@ func (txn *activeTxn) hasStaleOwnerDependencyLocked(bind pb.LockTable, restartTS
 			}
 		}
 		for table, intent := range h.tableBindIntents {
-			if (group != bind.Group || table != bind.Table) && stale(intent.ServiceID) {
+			if (group != bind.Group || table != bind.Table) && stale(intent.key.serviceID) {
 				return true
 			}
 		}
@@ -1468,48 +1591,18 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
 	if (!actualOK || !actual.Changed(bind)) &&
-		(!intentOK || !intent.Changed(bind)) {
+		(!intentOK || !intent.bind().Changed(bind)) {
 		return false
 	}
 
-	// A concurrent redirect can publish the restarted owner before our own
-	// reply arrives. Let that RPC settle its intent under txn.Lock before
-	// publishing any result. Other ownership changes still cancel immediately.
-	if !actualOK && intent.awaitingReply && !intent.shared && bind.Valid &&
-		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
-		oldTS, oldID := parseServiceID(intent.ServiceID)
-		newTS, newID := parseServiceID(bind.ServiceID)
-		if oldTS > 0 && newTS > oldTS && oldID == newID &&
-			!txn.hasStaleOwnerDependencyLocked(intent.LockTable, newTS) {
-			if txn.restartFences == nil {
-				txn.restartFences = make(map[remoteBindKey]remoteBindKey)
-			}
-			// Pin the first replacement. A later publication cannot rewrite
-			// the evidence against which the outstanding reply must settle.
-			key := makeRemoteBindKey(intent.LockTable)
-			next := makeRemoteBindKey(bind)
-			if saved, ok := txn.restartFences[key]; !ok || saved == next {
-				txn.restartFences[key] = next
-				return false
-			}
-		}
+	if intentOK && bind.Valid && txn.deferBindChangeLocked(intent, makeRemoteBindKey(bind)) {
+		return false
 	}
 	txn.markBindChangedLocked(logger)
 	return true
 }
 
-// A deferred fence applies only to the exact replacement confirmed by TN.
-// A failed lookup or a retirement without a replacement passes a zero key.
-func (txn *activeTxn) matchesRestartLocked(old pb.LockTable, successor remoteBindKey) bool {
-	saved, ok := txn.restartFences[makeRemoteBindKey(old)]
-	if !ok || saved != successor {
-		return false
-	}
-	ts, _ := parseServiceID(saved.serviceID)
-	return ts > 0 && !txn.hasStaleOwnerDependencyLocked(old, ts)
-}
-
-func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, duplicate remoteBindKey, logger *log.MOLogger) bool {
+func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, successor remoteBindKey, logger *log.MOLogger) bool {
 	if txn.bindChanged {
 		return false
 	}
@@ -1521,17 +1614,55 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, duplicate remote
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
 	actualMatches := actualOK && makeRemoteBindKey(actual) == key
-	intentMatches := intentOK && makeRemoteBindKey(intent.LockTable) == key
+	intentMatches := intentOK && intent.key == key
 	if !actualMatches && !intentMatches {
 		return false
 	}
 
-	// A duplicate refresh may retire the same old generation again.
-	if !actualOK && intent.awaitingReply && !intent.shared && txn.matchesRestartLocked(bind, duplicate) {
+	if intentMatches && txn.deferBindChangeLocked(intent, successor) {
 		return false
 	}
 	txn.markBindChangedLocked(logger)
 	return true
+}
+
+// Losing a route revokes dispatch. Only the operation that owns a private
+// intent can prove it acquired nothing. A keeper miss may precede TN's reply,
+// so remember the revocation even when no successor is known yet. Never
+// overwrite an observed generation with a later, conflicting one.
+func (txn *activeTxn) deferBindChangeLocked(intent bindIntent, next remoteBindKey) bool {
+	bind := intent.bind()
+	if intent.phase == bindIdle || !txn.privateBindIntentLocked(bind) {
+		return false
+	}
+	key := intent.key
+	saved, revoked := txn.bindReplacements[key]
+	if next == (remoteBindKey{}) {
+		next = saved
+	} else if !canReplaceRemoteBind(bind, saved, next) {
+		return false
+	}
+	if txn.hasStaleOwnerDependencyLocked(bind, next) {
+		return false
+	}
+	if !revoked && intent.phase == bindSubmitted && !intent.awaitRejection(next) {
+		return false
+	}
+	if txn.bindReplacements == nil {
+		txn.bindReplacements = make(map[remoteBindKey]remoteBindKey)
+	}
+	txn.bindReplacements[key] = next
+	return true
+}
+
+func canReplaceRemoteBind(old pb.LockTable, saved, next remoteBindKey) bool {
+	if saved != (remoteBindKey{}) {
+		return saved == next
+	}
+	oldTS, oldID := parseServiceID(old.ServiceID)
+	newTS, newID := parseServiceID(next.serviceID)
+	return old.AllocatorID == next.allocatorID && oldTS > 0 && newTS > 0 &&
+		(oldID != newID || newTS > oldTS)
 }
 
 // markBindChangedLocked fences every in-flight operation of this transaction,
@@ -1542,8 +1673,11 @@ func (txn *activeTxn) markBindChangedLocked(logger *log.MOLogger) {
 	if txn.cancelLockOps != nil {
 		txn.cancelLockOps()
 	}
-	for _, w := range txn.blockedWaiters {
-		w.notify(notifyValue{err: ErrLockTableBindChanged}, logger)
+	if len(txn.blockedWaiters) > 0 {
+		err := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+		for _, w := range txn.blockedWaiters {
+			w.notify(notifyValue{err: err}, logger)
+		}
 	}
 }
 

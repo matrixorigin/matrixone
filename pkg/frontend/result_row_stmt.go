@@ -551,6 +551,21 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		}
 
 	case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		var ep *ExportConfig
+		exportCompleted := false
+		if _, ok := statement.(*tree.ExplainAnalyze); ok {
+			ep = ses.GetExportConfig()
+			if ep.needExportToFile() {
+				defer func() {
+					err = finishStatementExport(ses, ep, exportCompleted, err)
+				}()
+				// Keep export metadata separate from the EXPLAIN result schema.
+				if err = openStatementExport(ses, execCtx, &MysqlResultSet{}); err != nil {
+					return
+				}
+			}
+		}
+
 		query := execCtx.cw.Plan().GetQuery()
 		var reqCtx = execCtx.reqCtx
 		var txnHaveDDL bool
@@ -594,6 +609,12 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		*/
 		if _, err = execCtx.runner.Run(0); err != nil {
 			return
+		}
+		if ep.needExportToFile() {
+			if err = exportAllDataFromBatches(ep); err != nil {
+				return
+			}
+			exportCompleted = true
 		}
 
 		// only log if run time is longer than 1s

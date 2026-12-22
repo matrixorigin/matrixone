@@ -215,6 +215,53 @@ class TestFeatureRequirements(unittest.TestCase):
         self.assertIn("Test context", hint)
 
 
+class TestPublicVersionError(unittest.TestCase):
+    def test_imports_share_one_exception(self):
+        from matrixone import MatrixOneError, VersionError as public_error
+        from matrixone.exceptions import VersionError as canonical_error
+        from matrixone.version import MatrixOneError as legacy_base
+
+        self.assertIs(legacy_base, MatrixOneError)
+        self.assertIs(public_error, canonical_error)
+        self.assertIs(VersionError, public_error)
+
+    def test_rejected_sync_and_async_calls_raise_public_exception(self):
+        from matrixone import VersionError as public_error
+
+        class Client:
+            _version_manager = VersionManager()
+
+            @requires_version(min_version="2.0.0")
+            def sync(self):
+                raise AssertionError("Version-gated method must not run")
+
+            @requires_version(min_version="2.0.0")
+            async def async_call(self):
+                raise AssertionError("Version-gated method must not run")
+
+        client = Client()
+        client._version_manager.set_backend_version("1.0.0")
+        for invoke in (client.sync, lambda: asyncio.run(client.async_call())):
+            with self.subTest(invoke=invoke), self.assertRaisesRegex(public_error, r"2[.]0[.]0 or higher"):
+                invoke()
+
+    def test_maximum_hint_covers_inclusive_maximum(self):
+        class Client:
+            _version_manager = VersionManager()
+
+            @requires_version(max_version="3.2.0")
+            def guarded(self):
+                return "allowed"
+
+        client = Client()
+        client._version_manager.set_backend_version("3.2.0")
+        self.assertEqual(client.guarded(), "allowed")
+
+        client._version_manager.set_backend_version("3.2.1")
+        with self.assertRaisesRegex(VersionError, r"3[.]2[.]0 or lower, but current version is 3[.]2[.]1"):
+            client.guarded()
+
+
 class TestVersionDecorator(unittest.TestCase):
     """Test version checking decorator"""
 
@@ -392,6 +439,7 @@ def run_tests():
         TestVersionParsing,
         TestVersionComparison,
         TestFeatureRequirements,
+        TestPublicVersionError,
         TestVersionDecorator,
         TestAsyncVersionDecorator,
     ]

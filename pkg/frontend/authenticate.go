@@ -72,6 +72,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
@@ -1027,6 +1028,7 @@ var (
 		icebergsql.TablePublishJobs:     0,
 		icebergsql.TableOrphanFiles:     0,
 		icebergsql.TableMaintenanceJobs: 0,
+		catalog.HiveCatalogs:            0,
 		mongodb.TableConnections:        0,
 		mongodb.TableMappings:           0,
 	}
@@ -1093,6 +1095,7 @@ var (
 		icebergsql.PublishJobsDDL,
 		icebergsql.OrphanFilesDDL,
 		icebergsql.MaintenanceJobsDDL,
+		catalog.HiveCatalogsDDL,
 		mongodb.ConnectionsDDL,
 		mongodb.MappingsDDL,
 	}
@@ -1128,6 +1131,7 @@ var (
 		"mo_iceberg_principal_map",
 		"mo_iceberg_catalogs",
 		"mo_mongodb_tables",
+		catalog.HiveCatalogs,
 		"mo_mongodb_connections",
 	}
 	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
@@ -6962,7 +6966,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		dbName = string(st.Name)
 		writeDatabaseTargets = append(writeDatabaseTargets, string(st.Name))
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog,
-		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -7237,8 +7241,19 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		if st.TableName != nil {
 			dbName = string(st.TableName.SchemaName)
 		}
+	case *tree.ShowTarget:
+		// SHOW PLUGINS binds its filter in a SELECT. Apply the same plan-based
+		// checks to any objects it reads. Plain metadata has no table sources.
+		if st.Type == tree.ShowPlugins && (st.Where != nil || st.Like != nil) {
+			objType = objectTypeTable
+			typs = append(typs, PrivilegeTypeSelect, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
+		} else {
+			objType = objectTypeNone
+			kind = privilegeKindNone
+		}
+		canExecInRestricted = true
 	case *tree.ShowProcessList, *tree.ShowErrors, *tree.ShowWarnings, *tree.ShowVariables,
-		*tree.ShowStatus, *tree.ShowTarget, *tree.ShowTableStatus,
+		*tree.ShowStatus, *tree.ShowTableStatus,
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber,
 		*tree.ShowTableValues, *tree.ShowNodeList, *tree.ShowRolesStmt,
@@ -7253,7 +7268,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		kind = privilegeKindNone
 		canExecInRestricted = true
 	case *tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables,
-		*tree.ShowMongoDBConnections:
+		*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -10125,6 +10140,9 @@ func authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ctx conte
 		return false, stats, moerr.NewInternalError(ctx, "do not have privilege to execute the statement")
 	}
 	if priv.objectType() == objectTypeTable {
+		if st, ok := stmt.(*tree.ShowTarget); ok && st.Type == tree.ShowPlugins && p.GetQuery() == nil {
+			return false, stats, moerr.NewInternalError(ctx, "missing query plan for SHOW PLUGINS filter")
+		}
 		if isTargetSysWhiteList(p) && verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
 			return true, stats, nil
 		}
@@ -11452,8 +11470,8 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			*tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables:
 			yes, err := checkIcebergCatalogPrivilege()
 			return yes, stats, err
-		case *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
-			*tree.ShowMongoDBConnections:
+		case *tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
+			*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 			return tenant.IsAdminRole(), stats, nil
 		}
 	}
@@ -12790,9 +12808,9 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 	if err != nil {
 		return "", err
 	}
+	var retType types.Type
 	if returns == nil {
-		retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
-		if err != nil {
+		if retType, err = plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType()); err != nil {
 			return "", err
 		}
 		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
@@ -12805,7 +12823,21 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			}
 		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes, returns)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, cf.NullPolicy, argNames, argTypes, retType, returns)
+}
+
+// checkNativeFunctionCreator refuses a C or LIB function to anyone but the
+// sys account's root or a user acting as its moadmin: native code runs in the
+// CN's address space, with access to every account's data.
+func checkNativeFunctionCreator(tenant *TenantInfo, language string) error {
+	if err := nativeudf.Enabled(); err != nil {
+		return err
+	}
+	if tenant == nil || !tenant.IsSysTenant() || (tenant.GetUser() != rootName && !tenant.IsMoAdminRole()) {
+		return moerr.NewInternalErrorNoCtxf("do not have privilege to execute the statement: LANGUAGE %s functions are created by the sys account's root or moadmin only",
+			function.ScriptLanguageLabel(language))
+	}
+	return nil
 }
 
 // multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
@@ -12852,6 +12884,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var pythonReturns function.PythonRoutineBody
 	if isPython {
 		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+	}
+	if function.IsNativeLanguage(scriptLanguage) {
+		if err := checkNativeFunctionCreator(tenant, scriptLanguage); err != nil {
 			return err
 		}
 	}
@@ -13893,7 +13930,7 @@ func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDe
 		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
 		functionID, revision, namespace, quote(definition.name), quote(definition.args),
 		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
-		schemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+		schemaVersion, quote(function.InProcessNullPolicy(language, definition.body)), quote(fingerprint), created,
 	)
 	return bh.Exec(ctx, sql)
 }

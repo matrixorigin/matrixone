@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -50,67 +49,6 @@ func sequenceRow[T sequenceTestInteger](lastSeq, minV, maxV, startV T, incr int6
 	return []interface{}{lastSeq, minV, maxV, startV, incr, cycle, isCalled}
 }
 
-// Issue #30371: ALTER SEQUENCE from a session that never called NEXTVAL (no
-// curval cache) must not reset is_called to false; otherwise the next NEXTVAL
-// replays the last issued value and sequence-backed default inserts hit
-// duplicate-key errors.
-func TestMakeAlterSequenceParamPreservesIssuedStateWithoutCurval(t *testing.T) {
-	ctx := testutil.NewProc(t).Ctx
-
-	t.Run("cross-session alter preserves called state and last value", func(t *testing.T) {
-		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 2")
-		// stored row: last=1, increment changed to 2, sequence already issued
-		row := sequenceRow[int64](1, 1, 100, 1, 1, false, true)
-
-		last, incr, _, _, _, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
-		require.NoError(t, err)
-		require.Equal(t, int64(2), incr)
-		require.Equal(t, int64(1), last, "last value must not be pre-advanced without a curval cache")
-		require.True(t, isCalled, "is_called must be preserved so NEXTVAL advances from the last issued value")
-	})
-
-	t.Run("cross-session alter on a never-issued sequence stays not-called", func(t *testing.T) {
-		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 2")
-		// stored row: fresh sequence, nothing issued yet
-		row := sequenceRow[int64](1, 1, 100, 1, 1, false, false)
-
-		last, _, _, _, _, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
-		require.NoError(t, err)
-		require.Equal(t, int64(1), last)
-		require.False(t, isCalled, "a fresh sequence must keep is_called=false so the first NEXTVAL returns the start value")
-	})
-
-	t.Run("same-session alter keeps the pre-advance behavior", func(t *testing.T) {
-		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 2")
-		row := sequenceRow[int64](1, 1, 100, 1, 1, false, true)
-
-		last, incr, _, _, _, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "1")
-		require.NoError(t, err)
-		require.Equal(t, int64(2), incr)
-		require.Equal(t, int64(3), last, "the curval path still pre-advances the stored last value")
-		require.False(t, isCalled, "the curval path keeps writing is_called=false as before")
-	})
-}
-
-// The full sequence-backed insert from #30371: connection A issues value 1,
-// connection B alters the increment to 2 with no prior NEXTVAL in B, and the
-// next NEXTVAL must return 3 (last issued value 1 + new increment 2), not
-// replay 1.
-func TestAlterSequenceParamMatchesIssue30371Scenario(t *testing.T) {
-	ctx := testutil.NewProc(t).Ctx
-	stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 2")
-
-	// after connection A: sequence row (last=1, incr=1, is_called=true)
-	row := sequenceRow[int64](1, 1, 9223372036854775807, 1, 1, false, true)
-	last, incr, _, _, _, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
-	require.NoError(t, err)
-	require.Equal(t, int64(1), last)
-	require.Equal(t, int64(2), incr)
-	require.True(t, isCalled)
-	// next NEXTVAL over this state advances with the new increment: 1+2=3,
-	// which no existing row holds, so the default insert succeeds.
-}
-
 // Exercise the batch owner, not just its parameter helper: is_called must reach
 // the persisted vector for every supported signed and unsigned sequence type.
 func TestSequenceAlterBatchPreservesIssuedState(t *testing.T) {
@@ -125,23 +63,19 @@ func TestSequenceAlterBatchPreservesIssuedState(t *testing.T) {
 func testSequenceAlterBatch[T sequenceTestInteger](t *testing.T, oid types.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		name, curval string
-		storedCalled bool
-		last         T
-		called       bool
+		name   string
+		called bool
 	}{
-		{"cross-session issued", "", true, 1, true},
-		{"cross-session fresh", "", false, 1, false},
-		{"same-session issued", "1", true, 3, false},
+		{"issued", true},
+		{"pending", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			defer proc.Free()
 			baseline := proc.Mp().CurrNB()
 			stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 2")
-			row := sequenceRow[T](1, 1, 100, 1, 1, true, tc.storedCalled)
-			table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(oid)}}}}
-			bat, _, err := makeSequenceAlterBatch(proc.Ctx, stmt, table, proc, row, tc.curval)
+			row := sequenceRow[T](1, 1, 100, 1, 1, true, tc.called)
+			bat, _, err := makeSequenceAlterBatch(proc.Ctx, stmt, oid.ToType(), proc, row)
 			require.NoError(t, err)
 			require.NotNil(t, bat)
 			defer func() {
@@ -150,14 +84,14 @@ func testSequenceAlterBatch[T sequenceTestInteger](t *testing.T, oid types.T) {
 			}()
 			require.Equal(t, 1, bat.RowCount())
 			require.Len(t, bat.Vecs, 7)
-			for i, want := range []T{tc.last, 1, 100, 1} {
+			for i, want := range []T{1, 1, 100, 1} {
 				require.Equal(t, oid, bat.Vecs[i].GetType().Oid)
 				require.Equal(t, []T{want}, vector.MustFixedColWithTypeCheck[T](bat.Vecs[i]))
 			}
 			require.Equal(t, []int64{2}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[4]))
 			require.Equal(t, []bool{true}, vector.MustFixedColWithTypeCheck[bool](bat.Vecs[5]))
 			require.Equal(t, []bool{tc.called}, vector.MustFixedColWithTypeCheck[bool](bat.Vecs[6]))
-			require.Equal(t, sequenceRow[T](1, 1, 100, 1, 1, true, tc.storedCalled), row, "building a batch must not mutate its input row")
+			require.Equal(t, sequenceRow[T](1, 1, 100, 1, 1, true, tc.called), row, "building a batch must not mutate its input row")
 		})
 	}
 }
@@ -176,8 +110,7 @@ func TestSequenceAlterBatchRejectsInvalidValues(t *testing.T) {
 			defer proc.Free()
 			baseline := proc.Mp().CurrNB()
 			row := sequenceRow[int64](1, 1, 100, 1, 1, false, true)
-			table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(types.T_int64)}}}}
-			bat, _, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), table, proc, row, "")
+			bat, _, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), types.T_int64.ToType(), proc, row)
 			require.ErrorContains(t, err, tc.message)
 			require.Nil(t, bat)
 			require.Equal(t, baseline, proc.Mp().CurrNB(), "rejected input must not retain a partial batch")
@@ -202,33 +135,29 @@ func TestMakeAlterSequenceParamStartWithRestartMatrix(t *testing.T) {
 		name   string
 		sql    string
 		row    []interface{}
-		curval string
 		last   int64
 		start  int64
 		called bool
 	}{
 		// ascending, increment +2, stored position last=10
-		{"ascending called ahead restarts", "ALTER SEQUENCE s START WITH 20", sequenceRow[int64](10, 1, 100, 1, 2, false, true), "", 20, 20, false},
-		{"ascending called equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, 1, 100, 1, 2, false, true), "", 10, 10, true},
-		{"ascending called behind keeps position", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, 1, 100, 1, 2, false, true), "", 10, 10, true},
-		{"ascending uncalled ahead restarts", "ALTER SEQUENCE s START WITH 20", sequenceRow[int64](10, 1, 100, 1, 2, false, false), "", 20, 20, false},
-		{"ascending uncalled equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, 1, 100, 1, 2, false, false), "", 10, 10, false},
-		{"ascending uncalled behind keeps position and records the declared start", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, 1, 100, 1, 2, false, false), "", 10, 5, false},
+		{"ascending called ahead restarts", "ALTER SEQUENCE s START WITH 20", sequenceRow[int64](10, 1, 100, 1, 2, false, true), 20, 20, false},
+		{"ascending called equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, 1, 100, 1, 2, false, true), 10, 10, true},
+		{"ascending called behind keeps position", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, 1, 100, 1, 2, false, true), 10, 10, true},
+		{"ascending uncalled ahead restarts", "ALTER SEQUENCE s START WITH 20", sequenceRow[int64](10, 1, 100, 1, 2, false, false), 20, 20, false},
+		{"ascending uncalled equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, 1, 100, 1, 2, false, false), 10, 10, false},
+		{"ascending uncalled behind keeps position and records the declared start", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, 1, 100, 1, 2, false, false), 10, 5, false},
 		// descending, increment -2, stored position last=10
-		{"descending called ahead restarts", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, -100, 100, 100, -2, false, true), "", 5, 5, false},
-		{"descending called equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, -100, 100, 100, -2, false, true), "", 10, 10, true},
-		{"descending called behind keeps position", "ALTER SEQUENCE s START WITH 15", sequenceRow[int64](10, -100, 100, 100, -2, false, true), "", 10, 10, true},
-		{"descending uncalled ahead restarts", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, -100, 100, 100, -2, false, false), "", 5, 5, false},
-		{"descending uncalled equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, -100, 100, 100, -2, false, false), "", 10, 10, false},
-		{"descending uncalled behind keeps position and records the declared start", "ALTER SEQUENCE s START WITH 15", sequenceRow[int64](10, -100, 100, 100, -2, false, false), "", 10, 15, false},
-		// the restart lives in the row, so it applies in every session; the
-		// altering session's curval cache must not pre-advance past it
-		{"restart ignores the altering session's curval", "ALTER SEQUENCE s START WITH 20", sequenceRow[int64](10, 1, 100, 1, 2, false, true), "10", 20, 20, false},
+		{"descending called ahead restarts", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, -100, 100, 100, -2, false, true), 5, 5, false},
+		{"descending called equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, -100, 100, 100, -2, false, true), 10, 10, true},
+		{"descending called behind keeps position", "ALTER SEQUENCE s START WITH 15", sequenceRow[int64](10, -100, 100, 100, -2, false, true), 10, 10, true},
+		{"descending uncalled ahead restarts", "ALTER SEQUENCE s START WITH 5", sequenceRow[int64](10, -100, 100, 100, -2, false, false), 5, 5, false},
+		{"descending uncalled equal keeps position", "ALTER SEQUENCE s START WITH 10", sequenceRow[int64](10, -100, 100, 100, -2, false, false), 10, 10, false},
+		{"descending uncalled behind keeps position and records the declared start", "ALTER SEQUENCE s START WITH 15", sequenceRow[int64](10, -100, 100, 100, -2, false, false), 10, 15, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt := parseAlterSequence(t, tc.sql)
 			row := append([]interface{}(nil), tc.row...)
-			last, _, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, tc.curval)
+			last, _, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 			require.NoError(t, err)
 			require.Equal(t, tc.last, last)
 			require.Equal(t, tc.start, start)
@@ -248,7 +177,7 @@ func TestMakeAlterSequenceParamStartWithIncrementDirectionFlip(t *testing.T) {
 		// stored state still belongs to the ascending generation
 		row := sequenceRow[int64](10, -100, 100, 1, 2, false, true)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY -2 START WITH 5")
-		last, incr, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, incr, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(-2), incr)
 		require.Equal(t, int64(5), last, "5 is strictly ahead of 10 for the new descending direction")
@@ -259,7 +188,7 @@ func TestMakeAlterSequenceParamStartWithIncrementDirectionFlip(t *testing.T) {
 	t.Run("descending sequence flips to ascending and restarts upward", func(t *testing.T) {
 		row := sequenceRow[int64](10, 1, 100, 100, -2, false, true)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY 3 START WITH 40")
-		last, incr, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, incr, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(3), incr)
 		require.Equal(t, int64(40), last)
@@ -277,7 +206,7 @@ func TestMakeAlterSequenceParamStartWithIncrementDirectionFlip(t *testing.T) {
 	t.Run("never-issued sequence accepts a wholesale flip and rebase", func(t *testing.T) {
 		row := sequenceRow[int64](1, 1, 9223372036854775807, 1, 1, false, false)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s INCREMENT BY -2 MINVALUE 3 MAXVALUE 9 START WITH 9 CYCLE")
-		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(-2), incr)
 		require.Equal(t, int64(3), minV)
@@ -299,6 +228,18 @@ func TestSequenceAlterBatchRejectsInvalidFinalState(t *testing.T) {
 		name, sql, message string
 		row                []interface{}
 	}{
+		{
+			"ascending start below the tightened minimum",
+			"ALTER SEQUENCE s MINVALUE 20 START WITH 5",
+			"STARTVALUE (5) for sequence must between MINVALUE (20) and MAXVALUE (1000)",
+			sequenceRow[int64](100, 1, 1000, 1, 1, false, true),
+		},
+		{
+			"descending start above the tightened maximum",
+			"ALTER SEQUENCE s MAXVALUE 150 START WITH 200",
+			"STARTVALUE (200) for sequence must between MINVALUE (1) and MAXVALUE (150)",
+			sequenceRow[int64](100, 1, 1000, 1000, -1, false, true),
+		},
 		{
 			// ascending last=100: START WITH 50 is behind and clamps to the
 			// frontier 100, which the new MAXVALUE 60 puts out of bounds.
@@ -336,8 +277,7 @@ func TestSequenceAlterBatchRejectsInvalidFinalState(t *testing.T) {
 			defer proc.Free()
 			baseline := proc.Mp().CurrNB()
 			row := append([]interface{}(nil), tc.row...)
-			table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(types.T_int64)}}}}
-			bat, _, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), table, proc, row, "")
+			bat, _, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), types.T_int64.ToType(), proc, row)
 			require.ErrorContains(t, err, tc.message)
 			require.Nil(t, bat)
 			require.Equal(t, baseline, proc.Mp().CurrNB(), "rejected input must not retain a partial batch")
@@ -362,7 +302,7 @@ func TestMakeAlterSequenceParamUncalledOutOfBoundsRestart(t *testing.T) {
 		// F3: last=100 pending, uncalled; ALTER MAXVALUE 20 START WITH 10.
 		row := sequenceRow[int64](100, 1, 1000, 1, 1, false, false)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 20 START WITH 10")
-		last, _, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), last, "the out-of-bounds pending value is replaced by the declared start")
 		require.Equal(t, int64(10), start)
@@ -375,7 +315,7 @@ func TestMakeAlterSequenceParamUncalledOutOfBoundsRestart(t *testing.T) {
 	t.Run("descending no-cycle restarts when the pending value falls below the new min", func(t *testing.T) {
 		row := sequenceRow[int64](5, 1, 1000, 5, -1, false, false)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MINVALUE 500 START WITH 900")
-		last, _, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(900), last)
 		require.Equal(t, int64(900), start)
@@ -392,7 +332,7 @@ func TestMakeAlterSequenceParamUncalledOutOfBoundsRestart(t *testing.T) {
 	t.Run("cycle restarts the out-of-bounds pending value at the declared start", func(t *testing.T) {
 		row := sequenceRow[int64](100, 1, 1000, 1, 1, false, false)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 20 START WITH 10 CYCLE")
-		last, _, _, _, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, _, _, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), last, "the out-of-bounds pending value can never escape the new bounds")
 		require.Equal(t, int64(10), start)
@@ -403,7 +343,7 @@ func TestMakeAlterSequenceParamUncalledOutOfBoundsRestart(t *testing.T) {
 	t.Run("in-bounds pending value still keeps the position", func(t *testing.T) {
 		row := sequenceRow[int64](10, 1, 100, 1, 2, false, false)
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s START WITH 5")
-		last, _, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, _, _, start, _, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), last)
 		require.Equal(t, int64(5), start)
@@ -414,9 +354,8 @@ func TestMakeAlterSequenceParamUncalledOutOfBoundsRestart(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		defer proc.Free()
 		row := sequenceRow[int64](100, 1, 1000, 1, 1, false, false)
-		table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(types.T_int64)}}}}
 		bat, _, err := makeSequenceAlterBatch(proc.Ctx,
-			parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 20 START WITH 50"), table, proc, row, "")
+			parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 20 START WITH 50"), types.T_int64.ToType(), proc, row)
 		require.ErrorContains(t, err, "STARTVALUE (50) for sequence must between MINVALUE (1) and MAXVALUE (20)")
 		require.Nil(t, bat)
 		require.Equal(t, sequenceRow[int64](100, 1, 1000, 1, 1, false, false), row,
@@ -465,6 +404,15 @@ func TestSequenceAlterEffectiveDefinitionForCatalog(t *testing.T) {
 			},
 		},
 		{
+			name: "negative upper bound remains part of the definition",
+			sql:  "ALTER SEQUENCE s MAXVALUE -1",
+			oid:  types.T_int32,
+			row:  sequenceRow[int32](-8, -10, 10, -8, 1, false, true),
+			want: plan2.AlterSequenceEffectiveDefinition{
+				TypeSQL: "int", Increment: 1, MinValue: "-10", MaxValue: "-1", Start: "-8", Cycle: false,
+			},
+		},
+		{
 			name: "descending sequence keeps its negative increment",
 			sql:  "ALTER SEQUENCE s START WITH 60",
 			oid:  types.T_int32,
@@ -479,8 +427,7 @@ func TestSequenceAlterEffectiveDefinitionForCatalog(t *testing.T) {
 			defer proc.Free()
 			baseline := proc.Mp().CurrNB()
 			row := append([]interface{}(nil), tc.row...)
-			table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(tc.oid)}}}}
-			bat, def, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), table, proc, row, "")
+			bat, def, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), tc.oid.ToType(), proc, row)
 			require.NoError(t, err)
 			require.NotNil(t, bat)
 			defer func() {
@@ -568,7 +515,7 @@ func TestMakeAlterSequenceParamCycleOutOfBoundsPendingRestarts(t *testing.T) {
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 30 START WITH 10")
 		// never-issued CYCLE sequence with pending 100 and final bounds [1,30]
 		row := sequenceRow[int64](100, 1, 1000, 100, 1, true, false)
-		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), last, "the out-of-bounds pending value restarts at the declared start")
 		require.False(t, isCalled, "the restart is pending: the first NEXTVAL emits the declared start 10")
@@ -583,7 +530,7 @@ func TestMakeAlterSequenceParamCycleOutOfBoundsPendingRestarts(t *testing.T) {
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MINVALUE 950 START WITH 980")
 		// never-issued descending CYCLE: pending 900 below final min 950
 		row := sequenceRow[int64](900, 1, 1000, 900, -1, true, false)
-		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, incr, minV, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(980), last, "the out-of-bounds pending value restarts at the declared start")
 		require.False(t, isCalled, "the restart is pending: the first NEXTVAL emits the declared start 980")
@@ -598,7 +545,7 @@ func TestMakeAlterSequenceParamCycleOutOfBoundsPendingRestarts(t *testing.T) {
 		// Control: a pending value inside the final bounds is untouched.
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 300 START WITH 50")
 		row := sequenceRow[int64](100, 1, 1000, 100, 1, true, false)
-		last, _, _, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, _, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(100), last, "an in-bounds pending value stays pending")
 		require.Equal(t, int64(50), start)
@@ -610,7 +557,7 @@ func TestMakeAlterSequenceParamCycleOutOfBoundsPendingRestarts(t *testing.T) {
 	t.Run("no-cycle restart arm is unchanged", func(t *testing.T) {
 		stmt := parseAlterSequence(t, "ALTER SEQUENCE s MAXVALUE 20 START WITH 10")
 		row := sequenceRow[int64](100, 1, 1000, 100, 1, false, false)
-		last, _, _, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row, "")
+		last, _, _, maxV, start, cycle, isCalled, err := makeAlterSequenceParam[int64](ctx, stmt, row)
 		require.NoError(t, err)
 		require.Equal(t, int64(10), last)
 		require.Equal(t, int64(10), start)

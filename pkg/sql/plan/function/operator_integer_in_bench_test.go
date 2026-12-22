@@ -26,15 +26,18 @@ import (
 )
 
 // Include registry dispatch, result reuse, and optionally the lifetime of a
-// fresh expression. Sparse/unsorted/NULL controls exercise the map fallback.
+// fresh expression. Sparse/unsorted/NULL controls exercise the hash set.
 func BenchmarkIntegerMembership(b *testing.B) {
 	for _, shape := range []string{"dense", "sparse", "unsorted", "null_set", "null_probe", "sparse_null_probe", "all_null_probe", "sparse_all_null_probe", "constant", "miss"} {
 		sizes := []int{256}
 		switch shape {
 		case "dense":
 			sizes = []int{0, 1, 4, 16, 256, 4096}
-		case "unsorted", "sparse":
-			sizes = []int{4, 8, 9, 16, 256}
+		case "sparse":
+			sizes = []int{4, 8, 9, 16, 256, 4096}
+		case "unsorted":
+			// The largest list's table outgrows the L2 cache.
+			sizes = []int{4, 8, 9, 16, 256, 4096, 65536}
 		}
 		for _, n := range sizes {
 			for _, rows := range []int{1, 8192} {

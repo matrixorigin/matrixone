@@ -1068,3 +1068,77 @@ func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
 		})
 	}
 }
+
+// Exercise planning independently of whole-object admission, which normally
+// coalesces a second unsized request before it starts downloading.
+func TestOverlappingWholeFillsCannotWaitOnEachOther(t *testing.T) {
+	const first, size = 128 << 10, 300 << 10
+	d := new(DiskCache)
+	start := func(ctx context.Context) *cacheFill {
+		p := d.newWholeObject(ctx, "object", false)
+		t.Cleanup(p.cancel)
+		p.running, p.end = true, size
+		f := &d.prefetchObjects
+		f.mu.Lock()
+		registered := f.registerLocked(p, nil)
+		f.mu.Unlock()
+		require.True(t, registered)
+		return p
+	}
+	read := start(t.Context())
+	prefetch := start(withPrefetchFile(withBackgroundRequests(t.Context())))
+
+	// Plan the newer download first. It can reuse the read's tail, so the
+	// read must fetch those bytes itself even while both fills are live.
+	tail := func(p *cacheFill) *cacheFill {
+		pieces := d.planWhole(p, first, size, size, 0)
+		for _, piece := range pieces {
+			if piece.o != nil {
+				t.Cleanup(piece.o.release)
+			}
+		}
+		require.Len(t, pieces, 1)
+		return pieces[0].o
+	}
+	require.Same(t, read, tail(prefetch))
+	require.Nil(t, tail(read))
+}
+
+func TestUnsizedWholeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*cacheFill, *cacheFill)
+		join   bool
+	}{
+		{"promote background download", func(o, p *cacheFill) {}, true},
+		{"another object", func(o, p *cacheFill) { p.diskPath = "other" }, false},
+		{"another tier", func(o, p *cacheFill) { p.index = true }, false},
+		{"larger known end", func(o, p *cacheFill) { p.endAt(301) }, false},
+		{"range", func(o, p *cacheFill) { o.whole = false }, false},
+		{"write", func(o, p *cacheFill) { o.content = true }, false},
+		{"canceled", func(o, p *cacheFill) { o.cancel() }, false},
+		{"deleted", func(o, p *cacheFill) { o.d.stopFills(o.diskPath) }, false},
+		{"failed", func(o, p *cacheFill) {
+			dl := newObjectDownload("", nil)
+			dl.endWith(false, io.ErrUnexpectedEOF)
+			o.started(dl)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := new(DiskCache)
+			o := d.newWholeObject(withBackgroundRequests(t.Context()), "object", false)
+			ok, err := o.admitWhole(nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			defer o.endWhole(nil)
+			o.endAt(300)
+			p := d.newWholeObject(t.Context(), "object", false)
+			defer p.endWhole(nil)
+			tc.change(o, p)
+			ok, err = p.admitWhole(nil)
+			require.NoError(t, err)
+			require.Equal(t, !tc.join, ok)
+			require.Equal(t, tc.join, o.isPromoted())
+		})
+	}
+}

@@ -1,3 +1,12 @@
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 0;
+➤ n[-5,64,0]
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 0 offset 1;
+➤ n[-5,64,0]
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q limit 0;
+➤ n[-5,64,0]
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 1;
+➤ n[-5,64,0]  𝄀
+1
 with recursive c(n) as (select 1 union all select n + 1 from c where n < 10 limit 3 offset 1) select n from c order by n;
 ➤ n[-5,64,0]  𝄀
 2  𝄀

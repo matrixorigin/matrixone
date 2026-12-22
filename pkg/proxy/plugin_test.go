@@ -175,7 +175,7 @@ func TestPluginRouter_SelectHonorsBreaker(t *testing.T) {
 	base := newRouter(mc, re, newMockSQLWorker(), true, withCNHealthCheckFailThreshold(1)).(*router)
 	// Trip the plugin-selected CN and leave it in active cooldown. Since this
 	// is the only CN in the cluster, pluginRouter must surface allBusy.
-	base.health.reportFailure("cn0", "8.8.8.8:6001")
+	base.health.fail("cn0")
 
 	p := &mockPlugin{mockRecommendCNFn: func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
 		return &plugin.Recommendation{
@@ -214,7 +214,7 @@ func TestPluginRouter_SelectBypassesBreakerOnTransfer(t *testing.T) {
 	re := testRebalancer(t, st, logger, mc)
 
 	base := newRouter(mc, re, newMockSQLWorker(), true, withCNHealthCheckFailThreshold(1)).(*router)
-	base.health.reportFailure("cn0", "8.8.8.8:6001")
+	base.health.fail("cn0")
 
 	p := &mockPlugin{mockRecommendCNFn: func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
 		return &plugin.Recommendation{
@@ -384,7 +384,7 @@ func TestPluginRouter_SelectCooldownFallsBackToDelegatedRoute(t *testing.T) {
 
 	base := newRouter(mc, re, newMockSQLWorker(), true, withCNHealthCheckFailThreshold(1)).(*router)
 	// Trip the plugin-selected CN so pluginRouter must not return it.
-	base.health.reportFailure("cn0", "8.8.8.8:6001")
+	base.health.fail("cn0")
 
 	p := &mockPlugin{mockRecommendCNFn: func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
 		return &plugin.Recommendation{

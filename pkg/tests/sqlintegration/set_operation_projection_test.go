@@ -28,6 +28,318 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInsertParenthesizedSourcePagination(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		const target = "insert_source_pagination.dst"
+		execSQLRequire(t, ctx, db, "create database insert_source_pagination")
+		defer cleanupSQLIntegration(t, cn, "drop database insert_source_pagination")
+		execSQLRequire(t, ctx, db, "create table "+target+"(i int)")
+		t.Run("outer order subquery uses physical table", func(t *testing.T) {
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			for _, statement := range []string{
+				"use insert_source_pagination",
+				"create table dst2(v int, i int)",
+				"create table sort_direction(dir int)",
+				"insert into sort_direction values (-1)",
+			} {
+				_, err := conn.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+			}
+
+			const inner = "(with sort_direction as (select 1 as dir) select i from (select 1 as i, 10 as k union all select 2, 20) src)"
+			const order = " order by i * (select max(dir) from sort_direction) limit 1"
+			const valuesOrder = " order by i * (with pick as (values row(-1), row(1) " +
+				"order by column_0 * (select max(dir) from sort_direction) * %s desc limit 1) select column_0 from pick) limit 1"
+			parenthesizedValuesOrder := strings.Replace(valuesOrder, "(values row(-1), row(1)", "((values row(-1), row(1))", 1)
+			const twoPages = " order by i * (with pick as ((values row(-1), row(1) " +
+				"order by column_0 * (select max(dir) from sort_direction)"
+			const finishPages = " desc limit 1) order by column_0 limit 1) select column_0 from pick) limit 1"
+			const layered = "(with sort_direction as (select 1 as dir) select i from (select 1 as i union all select 2) as src)" +
+				twoPages + finishPages
+			const layeredCarry = inner + twoPages + " * k" + finishPages
+			const aliasedCTE = "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(%s)) "
+			const aliasSource = "(with sort_direction as (select 1 as dir) select i from src) " +
+				"order by k * (select max(dir) from sort_direction) limit 1"
+			const outerWith = "with sort_direction as (select 1 as dir) "
+			innerNegative := strings.Replace(inner, "select 1 as dir", "select -1 as dir", 1)
+			const physicalWith = "with other_direction as (select 0 as dir) "
+			const insert = "insert into dst (i) "
+			const replace = "replace into dst (i) "
+			const legacy = " on duplicate key update i = 0"
+
+			const subject = "with stub as (select 0 as z) " +
+				"(with sort_direction as (select 1 as dir) (select i from (select 1 as i union all select 2) as src))" +
+				" order by i * (with pick as ("
+			const local = "with sort_direction as (select -1 as dir) (values row(-1), row(1))"
+			const pickOrder = " order by column_0 * (select max(dir) from sort_direction) desc limit 1) select column_0 from pick) limit 1"
+
+			checkRows := func(name, statement, table, want string) {
+				t.Run(name, func(t *testing.T) {
+					query := statement
+					if table != "" {
+						_, err := conn.ExecContext(ctx, "truncate table "+table)
+						require.NoError(t, err)
+						result, err := conn.ExecContext(ctx, statement)
+						require.NoError(t, err, statement)
+						affected, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, affected)
+						query = "select * from " + table
+					}
+					rows, err := conn.QueryContext(ctx, query)
+					require.NoError(t, err, statement)
+					require.Equal(t, []string{want}, readWindowNullRows(t, rows))
+				})
+			}
+			check := func(name, statement, want string) {
+				var table string
+				if strings.HasPrefix(statement, insert) || strings.HasPrefix(statement, replace) {
+					table = "dst"
+				}
+				checkRows(name, statement, table, want)
+			}
+			checkPage := func(name, prefix, source, table, columns, want string) {
+				target := " into " + table + " (" + columns + ") "
+				checkRows(name+"_select", prefix+source, "", want)
+				checkRows(name+"_insert", prefix+"insert"+target+source, table, want)
+				// REPLACE admits WITH on its SELECT source.
+				checkRows(name+"_replace", "replace"+target+prefix+source, table, want)
+				checkRows(name+"_legacy", prefix+"insert"+target+source+legacy, table, want)
+			}
+			checkSource := func(name, source string) {
+				checkPage(name, "", source, "dst", "i", "2")
+			}
+			checkSource("outside_with", subject+"("+local+")"+pickOrder)
+
+			for _, tc := range []struct{ name, sql, want string }{
+				{"direct", insert + inner + order, "2"},
+				{"values_order", insert + inner + fmt.Sprintf(valuesOrder, "i"), "2"},
+				{"values_order_legacy", insert + inner + fmt.Sprintf(valuesOrder, "k") + legacy, "2"},
+				{"values_order_unprojected", insert + inner + fmt.Sprintf(valuesOrder, "k"), "2"},
+				{"parenthesized_values_insert", insert + inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"parenthesized_values_replace", replace + inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"parenthesized_values_legacy", insert + inner + fmt.Sprintf(parenthesizedValuesOrder, "k") + legacy, "2"},
+				{"parenthesized_values_select", inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"two_pages_insert", insert + layered, "2"},
+				{"two_pages_replace", replace + layered, "2"},
+				{"two_pages_legacy", insert + layered + legacy, "2"},
+				{"two_pages_select", layered, "2"},
+				{"two_pages_carry_insert", insert + layeredCarry, "2"},
+				{"two_pages_carry_replace", replace + layeredCarry, "2"},
+				{"two_pages_carry_legacy", insert + layeredCarry + legacy, "2"},
+				{"two_pages_carry_select", layeredCarry, "2"},
+				{"outer_with_insert", insert + outerWith + innerNegative + order, "1"},
+				{"outer_with_legacy", insert + outerWith + innerNegative + order + legacy, "1"},
+				{"outer_with_replace", replace + outerWith + innerNegative + order, "1"},
+				{"outer_with_select", outerWith + innerNegative + order, "1"},
+				{"outer_with_physical", physicalWith + inner + order, "2"},
+			} {
+				check(tc.name, tc.sql, tc.want)
+			}
+			t.Run("derived_alias_carry", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "truncate table dst")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k")+insert+aliasSource)
+				require.ErrorContains(t, err, "SELECT list and column names list have different column counts")
+				result, err := conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k, i")+insert+aliasSource)
+				require.NoError(t, err)
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, affected)
+				rows, err := conn.QueryContext(ctx, "select i from dst")
+				require.NoError(t, err)
+				require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
+			})
+
+			const carry = "(with sort_direction as (select -1 as dir) "
+			const hidden = "(select 0 as __mo_filepath)"
+			const tail = " cross join (select 1 as i, 10 as k union all select 2, 20) as src)" +
+				" order by k * (select max(dir) from sort_direction) limit 1"
+			checkSource("empty_star_derived", carry+"select j.*, src.i from "+hidden+" as j"+tail)
+			checkSource("empty_star_cte", carry+", j as "+hidden+" select j.*, src.i from j"+tail)
+			checkSource("empty_star_json_table", carry+"select j.*, src.i from "+
+				"json_table('[0]', '$[*]' columns (__mo_filepath int path '$')) as j"+tail)
+			check("empty_bare_star", carry+"select *, j.__mo_filepath as i from "+
+				"(select 1 as __mo_filepath union all select 2) as j) "+
+				"order by __mo_filepath * (select max(dir) from sort_direction) limit 1", "2")
+			t.Run("empty_projection", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, carry+"select j.* from "+hidden+" as j"+tail)
+				require.ErrorContains(t, err, "No tables used")
+			})
+
+			// r sees its sibling q, even when its consumer hides q. For a
+			// bare star, hide the sort key so the same two slots survive.
+			const declarations = "q as (select 9 as v), r as (select * from q) "
+			const consumer = "(with q as " + hidden + " select * from r) as j"
+			const shadow = carry + ", " + declarations + "select j.*, src.i from " + consumer + tail
+			const bare = carry + ", " + declarations + "select * from " + consumer +
+				" cross join (select 1 as i, 10 as __mo_filepath union all select 2, 20) as src)" +
+				" order by __mo_filepath * (select max(dir) from sort_direction) limit 1"
+			const nested = carry + "select j.*, src.i from (with " + declarations +
+				"select * from " + consumer + ") as j" + tail
+			for _, tc := range []struct{ name, source string }{
+				{"shadow_qualified", shadow},
+				{"shadow_bare", bare},
+				{"shadow_nested", nested},
+			} {
+				t.Run(tc.name+"_mismatch", func(t *testing.T) {
+					_, err := conn.ExecContext(ctx, "truncate table dst")
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, insert+tc.source)
+					require.ErrorContains(t, err, "insert values does not match the number of columns")
+					var count int
+					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst").Scan(&count))
+					require.Zero(t, count)
+				})
+				checkPage(tc.name, "", tc.source, "dst2", "v, i", "9:2")
+			}
+			check("shadow_self", carry+", a as (select 9 as v) select j.*, src.i from "+
+				"(with a as (select * from a) select * from a) as j"+tail, "9:2")
+			check("shadow_self_scopes", "with a as (select 9 as v) "+carry+
+				", a as (select * from a) select a.*, src.i from a"+tail, "9:2")
+			// Resolving r pushes a local WITH. Its consumer's q must be
+			// restored for the next star, which contributes no columns.
+			check("shadow_restore", carry+"select j.*, src.i from (with q as (select 9 as v), "+
+				"r as (with temp as (select 7 as local_value) select * from q) "+
+				"select * from (with q as "+hidden+" select r.*, q.* from r cross join q) as c) as j"+tail, "9:2")
+
+			const page = carry + "select j.*, src.i from j" + tail
+			for _, tc := range []struct{ name, star string }{
+				{"inherited_bare", "*"},
+				{"inherited_qualified", "h.*"},
+			} {
+				prefix := "with j as (select " + tc.star + ", 0 as __mo_filepath from " + hidden + " as h) "
+				checkPage(tc.name, prefix, page, "dst", "i", "2")
+			}
+			t.Run("inherited_empty_projection", func(t *testing.T) {
+				const prefix = "with j as (select * from " + hidden + " as h) "
+				_, err := conn.ExecContext(ctx, prefix+insert+page)
+				require.ErrorContains(t, err, "No tables used")
+			})
+
+			// Reverse the physical sign so only the same-level WITH picks -1.
+			_, err = conn.ExecContext(ctx, "update sort_direction set dir = 1")
+			require.NoError(t, err)
+			check("same_level_with", insert+subject+local+pickOrder, "2")
+
+			// A terminal SELECT owns this WITH directly. The later sibling q is
+			// masked while r expands, and a nonrecursive q can read the outer q.
+			const terminalOuter = "with q as (select 9 as v) "
+			const terminalLater = carry + ", r as (select * from q), q as (select 8 as v) "
+			const terminalSelf = carry + ", q as (select * from q) "
+			const terminalQualifiedTail = " cross join (select 2 as i, 20 as k) as src)" +
+				" order by k * (select max(dir) from sort_direction) limit 1"
+			const terminalBareTail = " cross join (select 2 as i, 20 as __mo_filepath) as src)" +
+				" order by __mo_filepath * (select max(dir) from sort_direction) limit 1"
+			checkPage("terminal_later_qualified", terminalOuter,
+				terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_later_bare", terminalOuter,
+				terminalLater+"select * from r"+terminalBareTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_self_qualified", terminalOuter,
+				terminalSelf+"select q.*, src.i from q"+terminalQualifiedTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_self_bare", terminalOuter,
+				terminalSelf+"select * from q"+terminalBareTail, "dst2", "v, i", "9:2")
+
+			t.Run("terminal_missing_outer_q", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "truncate table dst2")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, insert+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail)
+				require.Error(t, err)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst2").Scan(&count))
+				require.Zero(t, count)
+			})
+
+			// With no enclosing q, the same declaration must fall through to a
+			// physical table and must not capture its later sibling.
+			_, err = conn.ExecContext(ctx, "create table q(v int)")
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, "insert into q values (7)")
+			require.NoError(t, err)
+			checkRows("terminal_catalog_fallback_select", terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "", "7:2")
+			checkRows("terminal_catalog_fallback_insert", "insert into dst2(v, i) "+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "dst2", "7:2")
+			_, err = conn.ExecContext(ctx, "drop table q")
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, "create table sort_rows(a int, b int)")
+			require.NoError(t, err)
+			defer conn.ExecContext(ctx, "drop table sort_rows")
+			_, err = conn.ExecContext(ctx, "insert into sort_rows values (1, 2), (1, 3), (2, 1)")
+			require.NoError(t, err)
+
+			// A nested declaration remains distinct from its enclosing WITH while
+			// the inner page is composed and then limited by the outer page.
+			const nestedWith = "(with inner_b as (select 1 as i union all select 2) " +
+				"select outer_a.v, inner_b.i from outer_a cross join inner_b " +
+				"order by inner_b.i desc limit 2) limit 1"
+			checkPage("nested_with_declarations", "with outer_a as (select 9 as v) ", nestedWith,
+				"dst2", "v, i", "9:2")
+
+			// DISTINCT carries a projected sort key directly through the terminal
+			// WITH. This exercises the path without an extra WITH carrier.
+			const distinctTerminal = "(with sort_rows as (select -1 as b) " +
+				"select distinct insert_source_pagination.sort_rows.a from insert_source_pagination.sort_rows limit 2) " +
+				"order by insert_source_pagination.sort_rows.a * (select max(b) from sort_rows) desc limit 1"
+			checkPage("terminal_distinct_projected_carry", "", distinctTerminal, "dst", "i", "2")
+		})
+		const source = "(select 2 as i union all select 1 union all select 3)"
+		for _, tc := range []struct {
+			query string
+			want  []string
+		}{
+			{source + " limit 0", nil},
+			{source + " order by i limit 1", []string{"1"}},
+			{source + " order by i desc limit 1", []string{"3"}},
+			{source + " order by i limit 1 offset 1", []string{"2"}},
+			{"(select 2 as i union all select 1 order by i) limit 1", []string{"1"}},
+			{"(with s as (select 2 as i union all select 1) select i from s) order by i limit 1", []string{"1"}},
+			{"with s(i) as (values row(2), row(1), row(3)) (select * from s) order by i desc limit 1 offset 1", []string{"2"}},
+			// A keyless ON DUPLICATE KEY UPDATE routes through the legacy INSERT planner.
+			{source + " order by i limit 1 offset 1 on duplicate key update i = 0", []string{"2"}},
+			{"with s as (select 1 as i) (select i from s) on duplicate key update i = 0", []string{"1"}},
+			{"with s as (select 2 as i union all select 1) (select i from s) order by i limit 1 on duplicate key update i = 0", []string{"1"}},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				execSQLRequire(t, ctx, db, "truncate table "+target)
+				result, err := db.ExecContext(ctx, "insert into "+target+" "+tc.query)
+				require.NoError(t, err)
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.EqualValues(t, len(tc.want), affected)
+				rows, err := db.QueryContext(ctx, "select i from "+target+" order by i")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, readWindowNullRows(t, rows))
+			})
+		}
+		execSQLRequire(t, ctx, db, "truncate table "+target)
+		result, err := db.ExecContext(ctx, "replace into "+target+" (select 1 union all select 2) limit 0")
+		require.NoError(t, err)
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.Zero(t, affected)
+		_, err = db.ExecContext(ctx, "replace into "+target+" (select 1) limit 1 by rank with option 'unknown_knob=1'")
+		require.ErrorContains(t, err, "unsupported rank option 'unknown_knob'")
+		// An ORDER BY without LIMIT still has to resolve its column, and
+		// duplicate bounds are rejected just as in an ordinary SELECT.
+		_, err = db.ExecContext(ctx, "insert into "+target+" "+source+" order by missing_sort_column")
+		require.ErrorContains(t, err, "missing_sort_column")
+		const duplicate = "(select 1 union all select 2 limit 2) limit 0"
+		_, err = db.ExecContext(ctx, "insert into "+target+" "+duplicate)
+		require.ErrorContains(t, err, "multiple LIMIT clauses")
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+target).Scan(&count))
+		require.Zero(t, count)
+	})
+}
+
 func TestSetOperationExternalColumnPruning(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)

@@ -838,6 +838,10 @@ type CNServer struct {
 	hash LabelHash
 	// uuid of the CN server.
 	uuid string
+	// healthGeneration and healthAttemptID identify this connection's health
+	// admission so late results cannot mutate a newer breaker state.
+	healthGeneration uint64
+	healthAttemptID  uint64
 	// admissionGeneration distinguishes same-UUID process replacements. A
 	// cached backend from generation N cannot be reused for generation N+1.
 	admissionGeneration uint64

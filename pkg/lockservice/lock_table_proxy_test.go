@@ -2293,3 +2293,19 @@ func TestProxyPendingFollowerIsNotHandoffEligible(t *testing.T) {
 		},
 	)
 }
+
+func TestSharedOpsFenceAppliesOnlyToLeader(t *testing.T) {
+	var ops sharedOps
+	var replies [3]error
+	for i := range replies {
+		ops.pending = append(ops.pending, proxyPendingTxn{
+			cb: func(_ pb.Result, err error) { replies[i] = err },
+		})
+	}
+	ops.done(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx(), getLogger(""))
+	require.True(t, moerr.IsLockTableBindChangedForFencedTxn(replies[0]))
+	for _, err := range replies[1:] {
+		require.Same(t, ErrLockTableBindChanged, err)
+	}
+	require.Empty(t, ops.pending)
+}

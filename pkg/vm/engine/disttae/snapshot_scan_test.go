@@ -707,9 +707,10 @@ func TestBuildSnapshotBlockFilter_MissingPrimaryKeyColumn(t *testing.T) {
 	expr, cerr := readutil.ConstructInExpr(context.Background(), "missing_pk", filterVec)
 	require.NoError(t, cerr)
 
-	_, _, _, _, err := buildSnapshotBlockFilter(tableDef, expr, mp)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "cannot resolve primary key column")
+	// A filter on a column that the table does not have skips no data.
+	_, _, _, ok, err := buildSnapshotBlockFilter(tableDef, expr, mp)
+	require.NoError(t, err)
+	require.False(t, ok)
 }
 
 type snapshotDataSourceStep struct {

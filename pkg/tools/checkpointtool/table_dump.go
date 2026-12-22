@@ -575,6 +575,8 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 			appendIndexAlgorithmDDL(&sb, key.Algo)
 		}
 		sb.WriteString("(")
+		order := indexKeyPartOrder(key.AlgoParams)
+		prefixLengths := catalog.IndexPrefixLengthsFromParams(key.AlgoParams)
 		for i, col := range key.Columns {
 			if i > 0 {
 				sb.WriteString(", ")
@@ -582,7 +584,10 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 			if expression := key.Expressions[col]; expression != "" && !hasVisibleColumn(cols, col) {
 				sb.WriteString("(" + expression + ")")
 			} else {
-				sb.WriteString(quoteDDLIdent(col))
+				appendIndexColumnDDL(&sb, col, prefixLengths[col])
+			}
+			if i < len(order) && order[i] == 'D' {
+				sb.WriteString(" DESC")
 			}
 		}
 		sb.WriteString(")")
@@ -4891,6 +4896,29 @@ func needsExplicitPartitionDefinitions(method string) bool {
 	}
 }
 
+// Both catalog sources omit the hidden primary-key suffix before rendering.
+// Key part order uses the remaining logical positions, including expressions.
+func indexKeyPartOrder(params string) string {
+	if params == "" {
+		return ""
+	}
+	values, err := catalog.IndexParamsStringToMap(params)
+	if err != nil {
+		// The trailing options renderer handles malformed metadata.
+		return ""
+	}
+	return values[catalog.IndexAlgoParamKeyPartOrder]
+}
+
+func appendIndexColumnDDL(sb *strings.Builder, column string, prefixLength int) {
+	sb.WriteString(quoteDDLIdent(column))
+	if prefixLength > 0 {
+		sb.WriteByte('(')
+		sb.WriteString(strconv.Itoa(prefixLength))
+		sb.WriteByte(')')
+	}
+}
+
 func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, error) {
 	if info == nil || tableName == "" || len(info.columns) == 0 {
 		return "", nil
@@ -4934,6 +4962,8 @@ func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, e
 		appendIndexAlgorithmDDL(&sb, info.algo)
 	}
 	sb.WriteString("(")
+	order := indexKeyPartOrder(info.algoParams)
+	prefixLengths := catalog.IndexPrefixLengthsFromParams(info.algoParams)
 	for i, col := range cols {
 		if i > 0 {
 			sb.WriteString(", ")
@@ -4941,7 +4971,10 @@ func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, e
 		if expression := info.expressions[col.name]; expression != "" {
 			sb.WriteString("(" + expression + ")")
 		} else {
-			sb.WriteString(quoteDDLIdent(col.name))
+			appendIndexColumnDDL(&sb, col.name, prefixLengths[col.name])
+		}
+		if i < len(order) && order[i] == 'D' {
+			sb.WriteString(" DESC")
 		}
 	}
 	sb.WriteString(")")

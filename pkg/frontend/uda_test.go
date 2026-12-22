@@ -170,34 +170,44 @@ func TestIsUda(t *testing.T) {
 	t.Cleanup(func() { NewBackgroundExec = previous })
 	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
 
-	_, aggregateSQL := udfCatalogLookupKind(ctx, nil, "my_sum", "app", true)
-	_, scalarSQL := udfCatalogLookup(ctx, nil, "my_sum", "app")
-	require.Contains(t, aggregateSQL, "language = 'aggregate'")
-	require.Contains(t, scalarSQL, "language != 'aggregate'")
-	background.sql2result[aggregateSQL] = resolveUdfCatalogResult(
-		[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
-		[]interface{}{int64(9), `[{"name":"x","type":"bigint"}]`, "{}", "aggregate", "bigint", "app", "2026-12-14 00:00:00", ""},
-	)
+	aggregate := catalogTestRoutine{id: 9, args: `[{"name":"x","type":"bigint"}]`, body: "{}", language: "aggregate", rettype: "bigint", db: "app", modified: "2026-12-14 00:00:00"}
+	mySumSQL := catalogSQLOf(t, compiler, "my_sum", "app")
+	background.sql2result[mySumSQL] = routineCatalogReadResult(aggregate)
 	found, err := compiler.IsUda("my_sum", "app")
 	require.NoError(t, err)
 	require.True(t, found)
-	require.True(t, background.hasExecuted(aggregateSQL))
+	require.True(t, background.hasExecuted(mySumSQL))
 
-	_, otherSQL := udfCatalogLookupKind(ctx, nil, "other", "app", true)
-	background.sql2result[otherSQL] = &MysqlResultSet{}
+	// A name of another kind of routine, and no routine.
+	scalar := aggregate
+	scalar.language = "sql"
+	background.sql2result[catalogSQLOf(t, compiler, "scalar", "app")] = routineCatalogReadResult(scalar)
+	found, err = compiler.IsUda("scalar", "app")
+	require.NoError(t, err)
+	require.False(t, found)
+	background.sql2result[catalogSQLOf(t, compiler, "other", "app")] = &MysqlResultSet{}
 	found, err = compiler.IsUda("other", "app")
 	require.NoError(t, err)
 	require.False(t, found)
 
+	// An older catalog is read as before.
+	readRoutinesLegacy(t, background, compiler, "old", "app")
+	_, oldSQL := udfCatalogLookupKind(ctx, nil, "old", "app", true)
+	background.sql2result[oldSQL] = routineCatalogReadResult(aggregate)
+	found, err = compiler.IsUda("old", "app")
+	require.NoError(t, err)
+	require.True(t, found)
+
 	// An account being created has no catalog of routines yet; any other
 	// error is the caller's.
+	missing := moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_user_defined_function")
+	background.sql2err[catalogSQLOf(t, compiler, "f", "new")] = missing
 	_, newSQL := udfCatalogLookupKind(ctx, nil, "f", "new", true)
-	background.sql2err[newSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_user_defined_function")
+	background.sql2err[newSQL] = missing
 	found, err = compiler.IsUda("f", "new")
 	require.NoError(t, err)
 	require.False(t, found)
-	_, brokenSQL := udfCatalogLookupKind(ctx, nil, "f", "broken", true)
-	background.sql2err[brokenSQL] = moerr.NewInternalErrorNoCtx("boom")
+	background.sql2err[catalogSQLOf(t, compiler, "f", "broken")] = moerr.NewInternalErrorNoCtx("boom")
 	_, err = compiler.IsUda("f", "broken")
 	require.ErrorContains(t, err, "boom")
 

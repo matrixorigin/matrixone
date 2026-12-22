@@ -58,6 +58,14 @@ var (
 	ewmKeySize = int(unsafe.Sizeof(ewm.KeyVal{}))
 )
 
+// The Go header sizes a kept OVER () total chunk is charged for: its batch,
+// and per column a vector plus the slot that points at it. They live here for
+// the same reason as the EWM factors above.
+const (
+	batchHeaderSize  = uint64(unsafe.Sizeof(batch.Batch{}))
+	vectorHeaderSize = uint64(unsafe.Sizeof(vector.Vector{}) + unsafe.Sizeof((*vector.Vector)(nil)))
+)
+
 // A Window call can spend a long time inside one frame evaluation, especially
 // for running frames whose aggregate work is quadratic in the partition size.
 // Keep the cancellation polling overhead bounded while still allowing KILL
@@ -337,14 +345,18 @@ func (ctr *container) appendInput(proc *process.Process, input *batch.Batch) err
 }
 
 func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, callErr error) {
+	ctr := &window.ctr
 	defer func() {
+		if callErr != nil {
+			ctr.freeSlidingDistinct(proc)
+			ctr.freeAggregateStates(proc)
+		}
 		callErr = hashbuild.TerminalBudgetErrorForOperator(proc.Ctx, "window", callErr)
 	}()
 
 	analyzer := window.OpAnalyzer
 
 	var err error
-	ctr := &window.ctr
 	// A returned batch is valid through the caller's processing of it. Once the
 	// next Call begins, release its borrowed input windows and owned result
 	// vector before reusing any operator state.
@@ -372,7 +384,9 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 					return result, nil
 				}
 				if result.Batch == nil {
-					if ctr.bat != nil && !ctr.bat.IsEmpty() {
+					if window.Total != nil {
+						ctr.status = share
+					} else if ctr.bat != nil && !ctr.bat.IsEmpty() {
 						ctr.status = eval
 					} else {
 						ctr.status = done
@@ -382,11 +396,31 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 				if result.Batch.IsEmpty() {
 					continue
 				}
-				err = ctr.appendInput(proc, result.Batch)
+				if window.Total != nil {
+					err = ctr.appendTotalInput(window, proc, result.Batch)
+				} else {
+					err = ctr.appendInput(proc, result.Batch)
+				}
 				if err != nil {
 					return result, err
 				}
 			}
+		case share:
+			if err = ctr.shareTotals(window, proc); err != nil {
+				return vm.NewCallResult(), err
+			}
+			ctr.status = emitTotal
+		case emitTotal:
+			result := vm.NewCallResult()
+			if result.Batch, err = ctr.emitTotal(proc, analyzer); err != nil {
+				return result, err
+			}
+			if result.Batch == nil {
+				ctr.status = done
+				continue
+			}
+			result.Status = vm.ExecNext
+			return result, nil
 		case receive:
 			result, err := vm.ChildrenCall(window.GetChildren(0), proc, analyzer)
 			if err != nil {
@@ -416,6 +450,7 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			// this also closes reuse after an interrupted or failed generation.
 			ctr.freeLocalRankIndex()
 			ctr.freeRunningAgg()
+			ctr.freeSlidingDistinct(proc)
 			ctr.freeFullPartitionResults(proc)
 			ctr.freeAggregateStates(proc)
 			if len(window.WinSpecList) > 1 {
@@ -764,6 +799,19 @@ func (ctr *container) processAggregateFuncRange(
 			idx, ap, proc, outputStart, outputEnd)
 	}
 
+	// Only the local scalar DISTINCT protocol uses the active-key table.
+	// RANGE frames that can select disjoint civil-time spans continue below.
+	ag := ap.Aggs[idx]
+	prefixRows := cumulativeRowsFrame(frame, ctr.ps, ctr.bat.RowCount())
+	if ag.IsDistinct() && len(ag.GetArgExpressions()) == 1 && ag.GetExtraConfig() == nil &&
+		(frame.Type == plan.FrameClause_ROWS && frame.Start != nil && !frame.Start.UnBounded && !prefixRows ||
+			boundedSlidingRangeFrame(frame, ctr.orderVecs)) {
+		switch ag.GetAggID() {
+		case aggexec.AggIdOfCountColumn, aggexec.AggIdOfSum, aggexec.AggIdOfAvg:
+			return ctr.processSlidingDistinctRange(idx, ap, proc, outputStart, outputEnd, frame)
+		}
+	}
+
 	if err := ctr.makeAggregateExecutor(idx, ap, proc, outputEnd-outputStart); err != nil {
 		return nil, err
 	}
@@ -780,8 +828,7 @@ func (ctr *container) processAggregateFuncRange(
 			return ctr.processSlidingAggregateFuncRange(idx, ap, proc, outputStart, outputEnd, frame, true)
 		}
 	}
-	if cumulativeRowsFrame(frame, ctr.ps, ctr.bat.RowCount()) &&
-		aggexec.MergePreservesSource(ctr.batAggs[idx]) {
+	if prefixRows && aggexec.MergePreservesSource(ctr.batAggs[idx]) {
 		return ctr.processCumulativeAggregateFuncRange(idx, ap, proc, outputStart, outputEnd)
 	}
 	if (boundedSlidingRowsFrame(frame) || boundedSlidingRangeFrame(frame, ctr.orderVecs)) &&
@@ -2830,9 +2877,16 @@ func (ctr *container) evalAggVector(bat *batch.Batch, proc *process.Process) (er
 			if err != nil {
 				return err
 			}
-			if ctr.aggVecs[i].Vec[j] != nil {
-				ctr.aggVecs[i].Vec[j].CleanOnlyData()
-				if err = ctr.aggVecs[i].Vec[j].UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
+			// CleanOnlyData keeps a CONSTANT vector constant, and a union into
+			// it would read every row as its first: keep only a FLAT one.
+			kept := ctr.aggVecs[i].Vec[j]
+			if kept != nil && kept.IsConst() {
+				ctr.allocation.FreeVector(proc, kept)
+				ctr.aggVecs[i].Vec[j], kept = nil, nil
+			}
+			if kept != nil {
+				kept.CleanOnlyData()
+				if err = kept.UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
 					return err
 				}
 			} else {

@@ -105,6 +105,13 @@ func TestGetPythonUdfStatusReturnsCNLocalBoundedRuntimeState(t *testing.T) {
 		LeaseEpoch:                 42,
 		Modes:                      []string{"SCALAR", "VECTOR"},
 		NullPolicies:               []string{"CALLED_ON_NULL_INPUT", "RETURNS_NULL_ON_NULL_INPUT"},
+		ActiveInvocations:          2,
+		MaxActiveInvocations:       8,
+		WaitingForResultBytes:      1,
+		Pool: udf.RuntimePoolStatus{
+			ChildrenSpawned: 3, ReusedCalls: 40, IdleChildren: 1, ActiveChildren: 2, PinnedChildren: 0,
+			ResidentBytes: 120 << 20, Retirements: map[string]int64{"idle": 1, "error": 2},
+		},
 	}
 	s := &service{
 		metadata:   metadata.CNStore{UUID: "cn-local"},
@@ -123,6 +130,18 @@ func TestGetPythonUdfStatusReturnsCNLocalBoundedRuntimeState(t *testing.T) {
 	require.Equal(t, uint64(42), got.LeaseEpoch)
 	require.Equal(t, []string{"SCALAR", "VECTOR"}, got.Modes)
 	require.Equal(t, []string{"CALLED_ON_NULL_INPUT", "RETURNS_NULL_ON_NULL_INPUT"}, got.NullPolicies)
+	require.Equal(t, [3]int32{2, 8, 1}, [3]int32{got.ActiveInvocations, got.MaxActiveInvocations, got.WaitingForResultBytes})
+	require.Equal(t, [6]int64{3, 40, 1, 2, 0, 120 << 20}, [6]int64{
+		got.PoolChildrenSpawned, got.PoolReusedCalls, got.PoolIdleChildren,
+		got.PoolActiveChildren, got.PoolPinnedChildren, got.PoolResidentBytes,
+	})
+	require.Equal(t, map[string]int64{"idle": 1, "error": 2}, got.PoolRetirements)
+	// The status survives the query service's wire encoding.
+	wire, err := response.Marshal()
+	require.NoError(t, err)
+	var decoded query.Response
+	require.NoError(t, decoded.Unmarshal(wire))
+	require.Equal(t, got, decoded.GetPythonUdfStatus)
 
 	// The query service has a stable fail-closed status if an older/custom
 	// Runtime implementation does not provide the bounded status contract.

@@ -48,7 +48,7 @@ var importBoundaryPolicies = []importBoundaryPolicy{
 			"pkg/iceberg/adapter/iceberggo",
 			"pkg/container/arrowbridge",
 			"pkg/sql/colexec/external/arrowio",
-			"pkg/udf/python",
+			"pkg/xcall/remote",
 		},
 		allowedFiles: []string{
 			"pkg/sql/colexec/external/reader_arrow.go",
@@ -135,16 +135,16 @@ func TestImportBoundaryPolicies(t *testing.T) {
 		allowed      bool
 	}{
 		{
-			name:         "UDF owns Arrow but not Iceberg",
+			name:         "remote UDF client owns Arrow but not Iceberg",
 			policy:       importBoundaryPolicies[1],
-			relativePath: "pkg/udf/python/gateway.go",
+			relativePath: "pkg/xcall/remote/client.go",
 			importPath:   "github.com/apache/arrow-go/v18/arrow/flight/gen/flight",
 			allowed:      true,
 		},
 		{
-			name:         "UDF cannot own Iceberg",
+			name:         "remote UDF client cannot own Iceberg",
 			policy:       importBoundaryPolicies[0],
-			relativePath: "pkg/udf/python/gateway.go",
+			relativePath: "pkg/xcall/remote/client.go",
 			importPath:   "github.com/apache/iceberg-go/io",
 			allowed:      false,
 		},
@@ -158,7 +158,7 @@ func TestImportBoundaryPolicies(t *testing.T) {
 		{
 			name:         "sibling package is not an Arrow owner",
 			policy:       importBoundaryPolicies[1],
-			relativePath: "pkg/udf/pythonish/gateway.go",
+			relativePath: "pkg/xcall/remoteish/client.go",
 			importPath:   "github.com/apache/arrow-go/v18/arrow",
 			allowed:      false,
 		},

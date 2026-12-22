@@ -78,11 +78,12 @@ func releaseResponse(v morpc.Message) {
 }
 
 type client struct {
-	service string
-	logger  *log.MOLogger
-	cfg     *morpc.Config
-	cluster clusterservice.MOCluster
-	client  morpc.RPCClient
+	service          string
+	logger           *log.MOLogger
+	cfg              *morpc.Config
+	cluster          clusterservice.MOCluster
+	client           morpc.RPCClient
+	retryInitialDial bool
 	// Control traffic is ping/pong only and uses a separate MORPC client. A
 	// data read timeout can therefore verify peer liveness without queueing
 	// behind the data TCP, writer, Flush, or reconnect lifecycle it diagnoses.
@@ -116,6 +117,23 @@ type recoveryBackend struct {
 }
 
 type ClientOption func(c *client)
+
+func withInitialDialRetry(c *client) {
+	c.retryInitialDial = true
+}
+
+func (c *client) normalClientConfig() morpc.Config {
+	cfg := *c.cfg
+	if c.retryInitialDial {
+		// Leave ~2.8s of the default 5s budget for a second dial after
+		// the 200ms backoff. Keep all other transports on their own policy.
+		cfg.BackendOptions = append(
+			append([]morpc.BackendOption(nil), cfg.BackendOptions...),
+			morpc.WithBackendInitialDialTimeout(2*time.Second),
+		)
+	}
+	return cfg
+}
 
 func WithMOCluster(cluster clusterservice.MOCluster) ClientOption {
 	return func(c *client) {
@@ -176,7 +194,7 @@ func NewClient(
 	)
 	recoveryConfig := withBackendCreateWaitTimeout(*c.cfg)
 
-	client, err := c.cfg.NewClient(
+	client, err := c.normalClientConfig().NewClient(
 		service,
 		"lock-client",
 		func() morpc.Message { return acquireResponse() })
@@ -251,22 +269,33 @@ func closeCreatedClients(clients []io.Closer) error {
 }
 
 func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, error) {
+	resp, _, err := c.send(ctx, request, nil)
+	return resp, err
+}
+
+// Only a failure before MORPC accepts the request proves that the owner
+// cannot have granted it. The same error code from Future.Get or a peer
+// does not carry that guarantee.
+func (c *client) send(ctx context.Context, request *pb.Request, first *activeTxn) (resp *pb.Response, submitted bool, err error) {
 	method := request.Method
 	if err := checkMethodVersion(ctx, c.service, request); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	f, err := c.asyncSend(ctx, request, false)
+	f, err := c.asyncSend(ctx, request, false, first)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
+	if first != nil {
+		first.markBindSubmitted(request.LockTable, c.logger)
+	}
 
 	v, err := f.Get()
 	if err != nil {
 		observeLockserviceRemoteRPCError(method, err)
-		return nil, err
+		return nil, true, err
 	}
-	resp := v.(*pb.Response)
+	resp = v.(*pb.Response)
 	if err := resp.UnwrapError(); err != nil {
 		observeLockserviceRemoteRPCError(method, err)
 		releaseResponse(resp)
@@ -274,9 +303,9 @@ func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, e
 		if moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 			c.cluster.ForceRefresh(false)
 		}
-		return nil, err
+		return nil, true, err
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func checkMethodVersion(
@@ -315,7 +344,7 @@ func checkMethodVersion(
 }
 
 func (c *client) AsyncSend(ctx context.Context, request *pb.Request) (*morpc.Future, error) {
-	return c.asyncSend(ctx, request, true)
+	return c.asyncSend(ctx, request, true, nil)
 }
 
 // lookupLockServiceAddress resolves an internal lock protocol endpoint from
@@ -396,6 +425,7 @@ func (c *client) asyncSend(
 	ctx context.Context,
 	request *pb.Request,
 	useKeeperTransport bool,
+	first *activeTxn,
 ) (*morpc.Future, error) {
 	// FIXME(fagongzi): too many mem alloc in trace
 	ctx, span := trace.Debug(ctx, "lockservice.client.send")
@@ -491,6 +521,9 @@ func (c *client) asyncSend(
 	} else if isActiveTxnMethod(request.Method) {
 		address = c.activeTxnBackend(sid, address)
 		transport = c.activeTxnTransport()
+	}
+	if first != nil && !first.canSendBind(request.LockTable) {
+		return nil, ErrLockTableBindChanged
 	}
 	f, err := transport.Send(ctx, address, request)
 	if err != nil {

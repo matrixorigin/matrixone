@@ -206,7 +206,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				}
 			case "unsubscribe cleanup", "unsubscribe action":
 				message = "logtail.consumer.set.table.unsubscribe"
-				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Subscribed}
+				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Unsubscribing}
 				c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
 				c.eng.globalStats.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{{DatabaseID: diagnosticDB, TableID: diagnosticCold}: nil, {DatabaseID: diagnosticDB, TableID: diagnosticWarm}: nil}
 				action = func(ctx context.Context) error {
@@ -214,7 +214,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 						cmd := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}}}
 						return cmd.action(ctx, c.eng, nil)
 					}
-					c.subscribed.setTableUnsubscribe(diagnosticDB, diagnosticCold)
+					c.subscribed.setTableUnsubscribeFromClient(diagnosticDB, diagnosticCold, nil)
 					return nil
 				}
 			case "unsubscribe absent", "unsubscribe sent", "unsubscribe failed":
@@ -228,6 +228,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					message = "cannot unsubscribe table"
 					wantErr = transportErr
 				}
+				bindMockUnsubscribeToClient(c.subscriber)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error { sends.Add(1); sent = id; return wantErr }
 				action = func(ctx context.Context) error { return c.UnsubscribeTable(ctx, 0, 9999, diagnosticCold) }
 			case "GC rollback":
@@ -237,6 +238,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					ent.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 					c.subscribed.m[id] = ent
 				}
+				bindMockUnsubscribeToClient(c.subscriber)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error {
 					sends.Add(1)
 					if id.TbId == diagnosticCold+1 {
@@ -340,7 +342,11 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 			case "unsubscribe sent", "unsubscribe failed":
 				require.Equal(t, int32(1), sends.Load())
 				require.Equal(t, api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}, sent)
-				require.Equal(t, Unsubscribing, c.subscribed.m[diagnosticCold].state)
+				wantState := Unsubscribing
+				if scenario == "unsubscribe failed" {
+					wantState = Subscribed
+				}
+				require.Equal(t, wantState, c.subscribed.m[diagnosticCold].state)
 				require.Contains(t, events[0].entry.Message, "1000-100")
 			case "GC rollback":
 				require.Equal(t, int32(3), sends.Load())
@@ -367,12 +373,8 @@ func TestSubscriptionStartDiagnostics(t *testing.T) {
 		{"checkpoint retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
 			return c.loadAndConsumeLatestCkp(ctx, 0, diagnosticCold, "cold", diagnosticDB, "db")
 		}},
-		{"subscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotSubscribing(ctx, diagnosticDB, diagnosticCold)
-			return state, err
-		}},
-		{"unsubscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotUnsubscribing(ctx, diagnosticDB, diagnosticCold)
+		{"retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
+			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold)
 			return state, err
 		}},
 	}
