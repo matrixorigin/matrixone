@@ -3933,16 +3933,41 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	ctx.groupTag = builder.genNewBindTag()
 	ctx.aggregateTag = builder.genNewBindTag()
 	ctx.projectTag = builder.genNewBindTag()
-	for i, v := range ctx.headings {
-		ctx.aliasMap[v] = &aliasItem{
-			idx: int32(i),
-		}
-		ctx.aliasFrequency[v]++
-		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
-	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
 	if reuseUnionInput {
 		setOutputProjectList = builder.qry.Nodes[reusedOutputID].ProjectList
+	}
+	// Determine the star-expanded visible width before exposing ORDER BY names.
+	// Appended branch sort keys are internal projections, even when their
+	// display headings coincide with a visible column or alias.
+	resultLen := len(setOutputProjectList)
+	if hiddenResultLen > resultLen {
+		return 0, moerr.NewInternalError(builder.GetContext(), "hidden UNION result length exceeds project length")
+	}
+	resultLen -= hiddenResultLen
+	for i, heading := range ctx.headings {
+		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = heading
+		if i >= resultLen {
+			continue
+		}
+		name := heading
+		if groupingOrderResolve != nil {
+			name = sqlcompat.ToLower(heading)
+		}
+		ctx.aliasMap[name] = &aliasItem{idx: int32(i)}
+		ctx.aliasFrequency[name]++
+	}
+	if groupingOrderResolve != nil {
+		// The branch distinguishes explicit aliases from display headings and
+		// records their positions after star expansion. Preserve that precedence
+		// and frequency while exposing only references to materialized values.
+		branchCtx := subCtxList[0]
+		for name, alias := range branchCtx.aliasMap {
+			if alias.idx >= 0 && int(alias.idx) < resultLen {
+				ctx.aliasMap[name] = &aliasItem{idx: alias.idx}
+				ctx.aliasFrequency[name] = branchCtx.aliasFrequency[name]
+			}
+		}
 	}
 	for i, expr := range setOutputProjectList {
 		ctx.projects = append(ctx.projects, &plan.Expr{
@@ -4007,14 +4032,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	havingBinder := NewHavingBinder(builder, ctx)
 	projectionBinder := NewProjectionBinder(builder, ctx, havingBinder)
 
-	// Track the original number of columns before ORDER BY binding
-	// ORDER BY may add new expressions to ctx.projects, but these should not be in the final output
-	resultLen := len(ctx.projects)
-	if hiddenResultLen > resultLen {
-		return 0, moerr.NewInternalError(builder.GetContext(), "hidden UNION result length exceeds project length")
-	}
-	resultLen -= hiddenResultLen
-
 	// bind orderBy BEFORE creating PROJECT node, so that any new expressions
 	// added to ctx.projects by ORDER BY are included in the PROJECT node
 	var orderBys []*plan.OrderBySpec
@@ -4058,7 +4075,13 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				branchCtx := subCtxList[0]
 				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
 				branchOrderBinder := NewOrderBinder(branchProjectionBinder, nil)
+				// Rebinding must also exclude hidden fields from bare-name
+				// ambiguity checks against the branch's select list.
+				branchFields := branchCtx.projectByAst
+				branchCtx.projectByAst = branchFields[:min(resultLen, len(branchFields))]
+				branchOrderBinder.visibleProjects = resultLen
 				branchExpr, bindErr := branchOrderBinder.BindExpr(groupingOrderResolve.visibleExpr[oi])
+				branchCtx.projectByAst = branchFields
 				if bindErr != nil {
 					return 0, bindErr
 				}
@@ -8202,6 +8225,24 @@ func prepareGroupingSetOrderByProjects(
 			continue
 		}
 
+		rootExpr := order.Expr
+		if distinct {
+			rootExpr = unwrapParenExpr(rootExpr)
+		}
+		if name, ok := rootExpr.(*tree.UnresolvedName); ok && !name.Star && name.NumParts == 1 {
+			for _, item := range selectList {
+				if item.As != nil && !item.As.Empty() && item.As.Compare() == name.ColName() {
+					// Let the branch detect ambiguity among explicit aliases and
+					// visible source columns for a bare ORDER BY name.
+					resolve.bindVisible[i] = true
+					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					break
+				}
+			}
+			if resolve.bindVisible[i] {
+				continue
+			}
+		}
 		if distinct {
 			if containsGroupingFunction(order.Expr) {
 				resolve.bindDistinct[i] = true

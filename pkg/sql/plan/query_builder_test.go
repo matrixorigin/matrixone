@@ -6413,63 +6413,180 @@ func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBran
 }
 
 func TestGroupConcatGroupingSetOrderUsesMaterializedVolatileAlias(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		groupBy     string
-		extraSelect string
-		headings    []string
-		perBranch   int
+	for _, groupBy := range []string{
+		"GROUP BY k WITH ROLLUP",
+		"GROUP BY GROUPING SETS ((k), ())",
+		"GROUP BY CUBE(k)",
+	} {
+		t.Run(groupBy, func(t *testing.T) {
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT k, LENGTH(GROUP_CONCAT(v)) + RAND() AS g FROM t "+groupBy+" ORDER BY g + 1")
+			require.NoError(t, err)
+			require.Equal(t, []string{"k", "g"}, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 2, 0, 1)
+		})
+	}
+	t.Run("structurally matching sibling computes its own RAND", func(t *testing.T) {
+		p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT k, LENGTH(GROUP_CONCAT(v)) + RAND() AS g, LENGTH(GROUP_CONCAT(v)) + RAND() + 1 AS h "+
+				"FROM t GROUP BY k WITH ROLLUP ORDER BY g + 1")
+		require.NoError(t, err)
+		require.Equal(t, []string{"k", "g", "h"}, p.GetQuery().Headings)
+		requireGroupingSetMaterializedOrder(t, p.GetQuery(), 2, 4, 0, 1)
+	})
+
+	for _, alias := range []struct {
+		declaration string
+		heading     string
+		references  []string
 	}{
-		{name: "rollup", groupBy: "GROUP BY k WITH ROLLUP", headings: []string{"k", "g"}, perBranch: 1},
-		{name: "grouping sets", groupBy: "GROUP BY GROUPING SETS ((k), ())", headings: []string{"k", "g"}, perBranch: 1},
-		{name: "cube", groupBy: "GROUP BY CUBE(k)", headings: []string{"k", "g"}, perBranch: 1},
+		{"G", "G", []string{"g", "G"}},
+		{"`My_G`", "My_G", []string{"my_g", "MY_G", "`My_G`"}},
+	} {
+		for _, ref := range alias.references {
+			for _, tc := range []struct {
+				name      string
+				distinct  string
+				value     string
+				extra     string
+				perBranch int
+				randCalls int
+			}{
+				{"deterministic sibling", "", "LENGTH(GROUP_CONCAT(v))", ", LENGTH(GROUP_CONCAT(v)) + 1 AS h", 2, 0},
+				{"distinct deterministic sibling", "DISTINCT ", "LENGTH(GROUP_CONCAT(v))", ", LENGTH(GROUP_CONCAT(v)) + 1 AS h", 2, 0},
+				{"volatile", "", "LENGTH(GROUP_CONCAT(v)) + RAND()", "", 1, 2},
+				{"distinct volatile", "DISTINCT ", "LENGTH(GROUP_CONCAT(v)) + RAND()", "", 1, 2},
+			} {
+				t.Run(tc.name+"/"+alias.declaration+"/"+ref, func(t *testing.T) {
+					p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+						"SELECT "+tc.distinct+"k, "+tc.value+" AS "+alias.declaration+tc.extra+
+							" FROM t GROUP BY k WITH ROLLUP ORDER BY "+ref+" + 1")
+					require.NoError(t, err)
+					headings := []string{"k", alias.heading}
+					if tc.extra != "" {
+						headings = append(headings, "h")
+					}
+					require.Equal(t, headings, p.GetQuery().Headings)
+					if tc.distinct != "" {
+						require.True(t, hasAggAboveUnionAll(p))
+					}
+					requireGroupingSetMaterializedOrder(t, p.GetQuery(), tc.perBranch, tc.randCalls, 0, 1)
+				})
+			}
+		}
+	}
+}
+
+func TestGroupConcatGroupingSetOrderMaterializedAliasPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		headings  []string
+		key       int
+		pos       int32
+		perBranch int
+		randCalls int
+	}{
 		{
-			name:        "structurally matching sibling computes its own RAND",
-			groupBy:     "GROUP BY k WITH ROLLUP",
-			extraSelect: ", LENGTH(GROUP_CONCAT(v)) + RAND() + 1 AS h",
-			headings:    []string{"k", "g", "h"},
-			perBranch:   2,
+			name: "explicit alias shadows source heading",
+			sql: "SELECT LENGTH(GROUP_CONCAT(v)) AS k, t.k, LENGTH(GROUP_CONCAT(v)) + 1 AS h " +
+				"FROM t GROUP BY t.k WITH ROLLUP ORDER BY k + 1",
+			headings: []string{"k", "k", "h"}, perBranch: 2,
+		},
+		{
+			name: "hidden source heading cannot shadow visible alias",
+			sql: "SELECT LENGTH(GROUP_CONCAT(v)) AS k, LENGTH(GROUP_CONCAT(v)) + 1 AS h " +
+				"FROM t GROUP BY t.k WITH ROLLUP ORDER BY t.k, k + 1",
+			headings: []string{"k", "h"}, key: 1, perBranch: 2,
+		},
+		{
+			name: "alias after expanded star",
+			sql: "SELECT t.*, LENGTH(GROUP_CONCAT(v)) + RAND() AS G " +
+				"FROM t GROUP BY GROUPING SETS ((k, v), ()) ORDER BY g + 1",
+			headings: []string{"k", "v", "G"}, pos: 2, perBranch: 1, randCalls: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
-				"SELECT k, LENGTH(GROUP_CONCAT(v)) + RAND() AS g"+tc.extraSelect+" FROM t "+tc.groupBy+" ORDER BY g + 1")
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t, tc.sql)
 			require.NoError(t, err)
-			query := p.GetQuery()
-			require.Equal(t, tc.headings, query.Headings)
-			requireGroupConcatGroupingSetCalls(t, query, tc.perBranch)
-
-			// The visible alias is evaluated once in each grouping branch.
-			var randCalls int
-			countRand := func(expr *plan.Expr) error {
-				if expr.GetF().GetFunc().GetObjName() == "rand" {
-					randCalls++
-				}
-				return nil
-			}
-			for _, node := range query.Nodes {
-				for _, project := range node.ProjectList {
-					require.NoError(t, visitPlanExprTree(project, countRand))
-				}
-				for _, order := range node.OrderBy {
-					require.NoError(t, visitPlanExprTree(order.Expr, countRand))
-				}
-			}
-			require.Equal(t, 2*tc.perBranch, randCalls)
-
-			sortNodes := collectReachableSortNodes(query)
-			require.Len(t, sortNodes, 1)
-			require.Len(t, sortNodes[0].OrderBy, 1)
-			key := sortNodes[0].OrderBy[0].Expr
-			require.Equal(t, "+", key.GetF().GetFunc().GetObjName())
-			var cols []int32
-			require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
-				if col := expr.GetCol(); col != nil {
-					cols = append(cols, col.ColPos)
-				}
-				return nil
-			}))
-			require.Equal(t, []int32{1}, cols)
+			require.Equal(t, tc.headings, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), tc.perBranch, tc.randCalls, tc.key, tc.pos)
 		})
 	}
+
+	for _, distinct := range []string{"", "DISTINCT "} {
+		_, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT "+distinct+"LENGTH(GROUP_CONCAT(v)) AS G, LENGTH(GROUP_CONCAT(v)) + 1 AS g "+
+				"FROM t GROUP BY k WITH ROLLUP ORDER BY g")
+		require.ErrorContains(t, err, "Column 'g' in order clause is ambiguous")
+		_, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT "+distinct+"LENGTH(GROUP_CONCAT(v)) AS k, t.k "+
+				"FROM t GROUP BY t.k WITH ROLLUP ORDER BY k")
+		require.ErrorContains(t, err, "Column 'k' in order clause is ambiguous")
+	}
+
+	// An auxiliary t.k key must not make the bare visible alias ambiguous.
+	p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT LENGTH(GROUP_CONCAT(v)) AS K FROM t GROUP BY t.k WITH ROLLUP ORDER BY t.k, k")
+	require.NoError(t, err)
+	require.Equal(t, []string{"K"}, p.GetQuery().Headings)
+	requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 1)
+	sorts := collectReachableSortNodes(p.GetQuery())
+	require.Len(t, sorts, 1)
+	require.Len(t, sorts[0].OrderBy, 2)
+	require.NotNil(t, sorts[0].OrderBy[1].Expr.GetCol())
+	require.EqualValues(t, 0, sorts[0].OrderBy[1].Expr.GetCol().ColPos)
+
+	// A same-named column in an outer scope cannot capture the local alias.
+	p, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT (SELECT LENGTH(GROUP_CONCAT(v)) + RAND() AS G FROM t "+
+			"GROUP BY k WITH ROLLUP ORDER BY g + 1 LIMIT 1) AS result FROM (SELECT 9 AS g) AS outer_t")
+	require.NoError(t, err)
+	requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 2, 0, 0)
+}
+
+func requireGroupingSetMaterializedOrder(t *testing.T, query *plan.Query, perBranch, wantRand, keyIndex int, wantPos int32) {
+	t.Helper()
+	requireGroupConcatGroupingSetCalls(t, query, perBranch)
+
+	// Count scalar evaluations throughout the plan, including any sort keys.
+	var randCalls int
+	countRand := func(expr *plan.Expr) error {
+		if expr.GetF().GetFunc().GetObjName() == "rand" {
+			randCalls++
+		}
+		return nil
+	}
+	for _, node := range query.Nodes {
+		for _, project := range node.ProjectList {
+			require.NoError(t, visitPlanExprTree(project, countRand))
+		}
+		for _, order := range node.OrderBy {
+			require.NoError(t, visitPlanExprTree(order.Expr, countRand))
+		}
+	}
+	require.Equal(t, wantRand, randCalls)
+
+	sortNodes := collectReachableSortNodes(query)
+	require.Len(t, sortNodes, 1)
+	require.Len(t, sortNodes[0].OrderBy, keyIndex+1)
+	key := sortNodes[0].OrderBy[keyIndex].Expr
+	if col := key.GetCol(); col != nil {
+		// DISTINCT materializes derived order keys in a projection above
+		// duplicate elimination. Follow the sort reference into that projection.
+		child := query.Nodes[sortNodes[0].Children[0]]
+		require.Equal(t, plan.Node_PROJECT, child.NodeType)
+		require.GreaterOrEqual(t, int(col.ColPos), len(query.Headings))
+		require.Less(t, int(col.ColPos), len(child.ProjectList))
+		key = child.ProjectList[col.ColPos]
+	}
+	require.Equal(t, "+", key.GetF().GetFunc().GetObjName())
+	var cols []int32
+	require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
+		if col := expr.GetCol(); col != nil {
+			cols = append(cols, col.ColPos)
+		}
+		return nil
+	}))
+	require.Equal(t, []int32{wantPos}, cols)
 }
