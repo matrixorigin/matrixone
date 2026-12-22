@@ -44,6 +44,9 @@ type localLockTableProxy struct {
 		holders              map[string]*sharedOps // key: row
 		currentHolder        map[string][]byte
 		pendingRemoteHolders map[string][]byte // nil value means a pending last-holder unlock
+		// handoffDone tracks only active owner RPCs. A lost response can leave
+		// pendingRemoteHolders populated after the attempt has finished.
+		handoffDone map[string]chan struct{}
 		// cachedTxnEntries tracks every proxy registration, including entries
 		// waiting for the leader RPC. The count is keyed by transaction ID so
 		// route decisions do not scan unrelated rows or transactions.
@@ -82,6 +85,7 @@ func newLockTableProxy(
 	lp.mu.holders = make(map[string]*sharedOps)
 	lp.mu.currentHolder = make(map[string][]byte)
 	lp.mu.pendingRemoteHolders = make(map[string][]byte)
+	lp.mu.handoffDone = make(map[string]chan struct{})
 	lp.mu.cachedTxnEntries = make(map[string]int)
 	lp.mu.directOwnerConfirmed = make(map[string]map[*activeTxn]struct{})
 	return lp
@@ -108,7 +112,6 @@ func (lp *localLockTableProxy) lock(
 			route = proxyRouteCached
 		}
 	case proxyRouteCached, proxyRouteMixed:
-		keys := h.tableKeys[bind.Table]
 		switch {
 		case options.ExactRows:
 			// Restore must bypass the cache from its first request to
@@ -117,7 +120,12 @@ func (lp *localLockTableProxy) lock(
 			return
 		case requiresOwner && options.Granularity == pb.Granularity_Range:
 			// A range merge can consume a point needed for a proxy handoff.
-			if !lp.detachCachedGrants(txn, keys, rows, options.Granularity) {
+			detached, err := lp.detachCachedGrants(ctx, txn, h, bind.Table, rows, options)
+			if err != nil {
+				cb(pb.Result{}, err)
+				return
+			}
+			if !detached {
 				cb(pb.Result{}, ErrMergeRangeLockNotSupport)
 				return
 			}
@@ -132,14 +140,20 @@ func (lp *localLockTableProxy) lock(
 			// promotion, stop representing proxy readers on the requested rows.
 			// Pin every exclusive request before releasing txn.Lock so a
 			// concurrent shared request cannot publish a cached representative.
-			if lp.hasCachedGrant(txn, rows, options.Granularity) &&
-				!lp.detachCachedGrants(txn, keys, rows, options.Granularity) {
-				err := moerr.NewNotSupported(ctx, "exclusive lock with an active proxy shared grant")
-				if options.Policy == pb.WaitPolicy_FastFail {
-					err = moerr.NewLockConflict(ctx)
+			if lp.hasCachedGrant(txn, rows, options.Granularity) {
+				detached, err := lp.detachCachedGrants(ctx, txn, h, bind.Table, rows, options)
+				if err != nil {
+					cb(pb.Result{}, err)
+					return
 				}
-				cb(pb.Result{}, err)
-				return
+				if !detached {
+					err := moerr.NewNotSupported(ctx, "exclusive lock with an active proxy shared grant")
+					if options.Policy == pb.WaitPolicy_FastFail {
+						err = moerr.NewLockConflict(ctx)
+					}
+					cb(pb.Result{}, err)
+					return
+				}
 			}
 			route = proxyRouteOwner
 			if lp.hasAnyCachedGrant(txn) {
@@ -151,8 +165,12 @@ func (lp *localLockTableProxy) lock(
 			// retaining an unrelated cache in mixed mode.
 			if route == proxyRouteCached {
 				route = proxyRouteMixed
-				if lp.detachCachedGrants(txn, keys, rows, options.Granularity) &&
-					!lp.hasAnyCachedGrant(txn) {
+				detached, err := lp.detachCachedGrants(ctx, txn, h, bind.Table, rows, options)
+				if err != nil {
+					cb(pb.Result{}, err)
+					return
+				}
+				if detached && !lp.hasAnyCachedGrant(txn) {
 					route = proxyRouteOwner
 				}
 			}
@@ -372,39 +390,100 @@ func (lp *localLockTableProxy) lockRemote(
 	})
 }
 
-// detachCachedGrants switches sole representatives to direct ownership and
-// settles non-representative follower registrations that already hold a
-// confirmed direct owner grant. The owner already holds these grants under
-// txn's ID, so no unlock or RPC is needed. Validate the whole set before
-// removing any cache entries.
+// detachCachedGrants waits for active handoffs only when the caller already
+// has a confirmed direct grant. An unacknowledged but idle handoff still pins
+// its cohort until a release retry reconciles the owner's state.
 func (lp *localLockTableProxy) detachCachedGrants(
+	ctx context.Context,
+	txn *activeTxn,
+	h *tableLockHolder,
+	table uint64,
+	requested [][]byte,
+	options LockOptions,
+) (bool, error) {
+	lp.mu.Lock()
+	defer lp.mu.Unlock()
+
+	var waitCtx context.Context
+	for {
+		if lp.mu.closed {
+			return false, ErrLockTableBindChanged
+		}
+		if txn.remoteInFlight != 0 {
+			return false, nil
+		}
+		detached, pending := lp.tryDetachCachedGrantsLocked(txn, h.tableKeys[table], requested, options)
+		if pending == nil {
+			return detached, nil
+		}
+		if waitCtx == nil {
+			var cancel context.CancelFunc
+			waitCtx, cancel = newLockWaitContext(ctx, options.LockOptions)
+			if cancel != nil {
+				defer cancel()
+			}
+		}
+
+		// Pin the transaction while allowing a bind refresh to fence it.
+		// Re-read its ledger on each pass, since another request may change
+		// the keys while this transaction mutex is released.
+		lp.mu.Unlock()
+		txn.remoteInFlight++
+		txn.Unlock()
+		select {
+		case <-pending:
+		case <-waitCtx.Done():
+		}
+		txn.Lock()
+		txn.finishRemoteLock()
+		lp.mu.Lock()
+		if err := waitCtx.Err(); err != nil {
+			return false, lockWaitContextError(waitCtx, err)
+		}
+		if txn.closing.Load() {
+			return false, ErrTxnNotFound
+		}
+		if txn.isFenced() {
+			return false, moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+		}
+		if txn.deadlockFound {
+			return false, ErrDeadLockDetected
+		}
+	}
+}
+
+// tryDetachCachedGrantsLocked switches sole representatives to direct
+// ownership and settles redundant follower registrations. Validate the entire
+// set before removing any cache entries or waiting on an active handoff.
+func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 	txn *activeTxn,
 	keys *cowSlice,
 	requested [][]byte,
-	granularity pb.Granularity,
-) bool {
-	if txn.remoteInFlight != 0 {
-		return false
-	}
+	options LockOptions,
+) (bool, <-chan struct{}) {
 	if keys == nil {
-		return true
+		return true, nil
 	}
-	lp.mu.Lock()
-	defer lp.mu.Unlock()
 
 	rows := keys.slice()
 	defer rows.unref()
 	var detached []string
 	var settled []string
+	var waitFor <-chan struct{}
 	canDetach := true
 	rows.iter(func(row []byte) bool {
 		key := util.UnsafeBytesToString(row)
-		if !proxyKeyInRows(key, requested, granularity) {
+		if !proxyKeyInRows(key, requested, options.Granularity) {
 			return true
 		}
 		if v := lp.mu.holders[key]; v != nil {
 			if replacement, held := v.lastExcept(txn); held {
 				if _, pending := lp.mu.pendingRemoteHolders[key]; pending {
+					if done := lp.mu.handoffDone[key]; done != nil &&
+						options.Policy != pb.WaitPolicy_FastFail && lp.hasDirectOwnerConfirmedLocked(txn, key) {
+						waitFor = done
+						return true
+					}
 					canDetach = false
 					return false
 				}
@@ -433,7 +512,10 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		return true
 	})
 	if !canDetach {
-		return false
+		return false, nil
+	}
+	if waitFor != nil {
+		return false, waitFor
 	}
 	for _, key := range detached {
 		if v := lp.mu.holders[key]; v != nil {
@@ -454,7 +536,7 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		}
 		lp.clearDirectOwnerConfirmedLocked(txn, key)
 	}
-	return true
+	return true, nil
 }
 
 func proxyKeyInRows(key string, requested [][]byte, granularity pb.Granularity) bool {
@@ -664,6 +746,13 @@ func (lp *localLockTableProxy) releaseLocks(
 	// route new admissions to the owner while lp.mu is dropped.
 	var err error
 	if skipped != n {
+		if !lp.mu.closed {
+			for _, update := range updates {
+				if update.clearPendingRemoteHolder && lp.mu.handoffDone[update.row] == nil {
+					lp.mu.handoffDone[update.row] = make(chan struct{})
+				}
+			}
+		}
 		lp.mu.Unlock()
 		if unlocker, ok := lp.remote.(contextUnlocker); ok {
 			err = unlocker.unlockWithContext(ctx, txn, ls, commitTS, remoteMutations...)
@@ -673,6 +762,7 @@ func (lp *localLockTableProxy) releaseLocks(
 		lp.mu.Lock()
 	}
 	defer lp.mu.Unlock()
+	defer lp.finishHandoffsLocked()
 
 	// close retires the membership and confirmation indices, but keeps the
 	// old cohorts for their transactions' original-route unlocks. Finish
@@ -716,6 +806,15 @@ func (lp *localLockTableProxy) releaseLocks(
 		return true
 	})
 	return nil
+}
+
+// releaseMu serializes handoff RPCs, so all active notifications belong to
+// the same release attempt. Close can retire them before that attempt returns.
+func (lp *localLockTableProxy) finishHandoffsLocked() {
+	for row, done := range lp.mu.handoffDone {
+		close(done)
+		delete(lp.mu.handoffDone, row)
+	}
 }
 
 func (lp *localLockTableProxy) isRemoteHolderLocked(
@@ -763,6 +862,7 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 	// original proxy, but retire the transaction membership index with the
 	// table. No later route decision may observe stale cache entries.
 	lp.mu.closed = true
+	lp.finishHandoffsLocked()
 	clear(lp.mu.cachedTxnEntries)
 	lp.mu.cachedEntries = 0
 	clear(lp.mu.directOwnerConfirmed)

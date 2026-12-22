@@ -1620,8 +1620,9 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 					txn.Lock()
 					hold := txn.getHoldLocksLocked(0)
 					route := hold.proxyRoutes[table]
-					detached := proxy.detachCachedGrants(txn, hold.tableKeys[table], rows, pb.Granularity_Row)
+					detached, err := proxy.detachCachedGrants(ctx, txn, hold, table, rows, LockOptions{LockOptions: newTestRowExclusiveOptions()})
 					txn.Unlock()
+					require.NoError(t, err)
 					require.Equal(t, proxyRouteMixed, route)
 					require.True(t, detached)
 					unlock(client, follower)
@@ -3128,6 +3129,348 @@ func TestProxyCachedGrantMembershipPromotion(t *testing.T) {
 					} else {
 						require.Zero(t, proxy.mu.cachedEntries)
 					}
+				}()
+			})
+		})
+	}
+}
+
+// pausedProxyHandoffTable holds the source's first owner unlock at the RPC
+// boundary, after the proxy has published the pending handoff.
+type pausedProxyHandoffTable struct {
+	lockTable
+	entered        chan struct{}
+	release        chan struct{}
+	unlockErr      error
+	paused         atomic.Bool
+	exclusiveCalls atomic.Int32
+}
+
+func (t *pausedProxyHandoffTable) unlockWithContext(
+	ctx context.Context,
+	txn *activeTxn,
+	locks *cowSlice,
+	commitTS timestamp.Timestamp,
+	mutations ...pb.ExtraMutation,
+) error {
+	if t.paused.CompareAndSwap(false, true) {
+		close(t.entered)
+		select {
+		case <-t.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if t.unlockErr != nil {
+			return t.unlockErr
+		}
+	}
+	return t.lockTable.(contextUnlocker).unlockWithContext(ctx, txn, locks, commitTS, mutations...)
+}
+
+func (t *pausedProxyHandoffTable) lock(
+	ctx context.Context,
+	txn *activeTxn,
+	rows [][]byte,
+	options LockOptions,
+	cb func(pb.Result, error),
+) {
+	if options.Mode == pb.LockMode_Exclusive {
+		t.exclusiveCalls.Add(1)
+	}
+	t.lockTable.lock(ctx, txn, rows, options, cb)
+}
+
+func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
+	const table = uint64(36)
+	lost := errors.New("handoff response lost")
+	for _, tc := range []struct {
+		name       string
+		cachedOnly bool
+		partial    bool
+		fastFail   bool
+		rangeLock  bool
+		cancel     bool
+		deadline   bool
+		unlockErr  error
+		closeProxy bool
+		rebind     bool
+	}{
+		{name: "row-batch"},
+		{name: "range", rangeLock: true},
+		{name: "cancellation", cancel: true},
+		{name: "deadline", deadline: true},
+		{name: "fast-fail", fastFail: true},
+		{name: "cached-only", cachedOnly: true},
+		{name: "partially-confirmed-batch", partial: true},
+		{name: "rollback", unlockErr: resolverUnlockDeferred{}},
+		{name: "uncertain-response", unlockErr: lost},
+		{name: "close", closeProxy: true},
+		{name: "bind-replacement", rebind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				client.cfg.EnableRemoteLocalProxy = true
+				rows := newTestRows(1, 2)
+				seed, leader, upgrader := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+				shared := newTestRowSharedOptions()
+				unlock := func(s *service, id []byte) {
+					t.Helper()
+					require.NoError(t, s.unlockWithContext(ctx, id, timestamp.Timestamp{}))
+				}
+				_, err := owner.Lock(ctx, table, rows, seed, shared)
+				require.NoError(t, err)
+				unlock(owner, seed)
+				for _, id := range [][]byte{leader, upgrader} {
+					for _, row := range rows {
+						_, err := client.Lock(ctx, table, [][]byte{row}, id, shared)
+						require.NoError(t, err)
+					}
+					defer unlock(client, id)
+				}
+				if !tc.cachedOnly {
+					bypass := shared
+					bypass.BypassLocalProxy = true
+					directRows := rows
+					if tc.partial {
+						directRows = rows[:1]
+					}
+					_, err = client.Lock(ctx, table, directRows, upgrader, bypass)
+					require.NoError(t, err)
+				}
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
+				require.NotNil(t, txn)
+
+				// The keeper reads proxy.remote, so join it before installing the
+				// gate and keep the gate installed until both requests have joined.
+				require.NoError(t, client.remote.keeper.Close())
+				remote := proxy.remote
+				gate := &pausedProxyHandoffTable{
+					lockTable: remote,
+					entered:   make(chan struct{}),
+					release:   make(chan struct{}),
+					unlockErr: tc.unlockErr,
+				}
+				proxy.remote = gate
+				resume := sync.OnceFunc(func() { close(gate.release) })
+				released := make(chan error, 1)
+				go func() {
+					defer close(released)
+					released <- client.unlockUnknownCommit(ctx, leader, timestamp.Timestamp{})
+				}()
+				defer func() {
+					resume()
+					for range released {
+					}
+					proxy.remote = remote
+				}()
+				select {
+				case <-gate.entered:
+				case <-ctx.Done():
+					t.Fatal("release never reached the handoff RPC")
+				}
+
+				notifications := make(map[string]<-chan struct{}, len(rows))
+				checkPending := func() {
+					t.Helper()
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Len(t, proxy.mu.handoffDone, len(rows))
+					require.Len(t, proxy.mu.pendingRemoteHolders, len(rows))
+					require.Equal(t, 2*len(rows), proxy.mu.cachedEntries)
+					for i, row := range rows {
+						key := string(row)
+						done := proxy.mu.handoffDone[key]
+						require.NotNil(t, done)
+						if previous := notifications[key]; previous != nil {
+							require.Equal(t, previous, (<-chan struct{})(done))
+						} else {
+							notifications[key] = done
+						}
+						select {
+						case <-done:
+							t.Fatal("handoff notified before the RPC completed")
+						default:
+						}
+						require.Equal(t, leader, proxy.mu.currentHolder[key])
+						require.Equal(t, upgrader, proxy.mu.pendingRemoteHolders[key])
+						require.Equal(t, !tc.cachedOnly && (!tc.partial || i == 0), proxy.hasDirectOwnerConfirmedLocked(txn, key))
+						require.Len(t, proxy.mu.holders[key].txns, 2)
+					}
+				}
+				checkPending()
+				checkNotificationsClosed := func() {
+					t.Helper()
+					for row, done := range notifications {
+						select {
+						case <-done:
+						default:
+							t.Fatalf("handoff notification for %q remains open", row)
+						}
+					}
+				}
+				options := newTestRowExclusiveOptions()
+				if tc.fastFail {
+					options.Policy = pb.WaitPolicy_FastFail
+				}
+				if tc.rangeLock {
+					options.Granularity = pb.Granularity_Range
+				}
+				var waitCtx context.Context
+				var stop context.CancelFunc
+				if tc.deadline {
+					waitCtx, stop = context.WithTimeout(ctx, time.Second)
+				} else {
+					waitCtx, stop = context.WithCancel(ctx)
+				}
+				promoted := make(chan error, 1)
+				go func() {
+					defer close(promoted)
+					_, err := client.Lock(waitCtx, table, rows, upgrader, options)
+					promoted <- err
+				}()
+				defer func() {
+					stop()
+					resume()
+					for range promoted {
+					}
+				}()
+				result := func(ch <-chan error) error {
+					t.Helper()
+					select {
+					case err := <-ch:
+						return err
+					case <-ctx.Done():
+						t.Fatal("operation did not return")
+						return ctx.Err()
+					}
+				}
+
+				if !tc.fastFail && !tc.cachedOnly && !tc.partial {
+					// A pinned transaction with no owner dispatch proves Lock is
+					// waiting inside the proxy, rather than at the physical lock.
+					require.Eventually(t, func() bool {
+						if !txn.TryLock() {
+							return false
+						}
+						defer txn.Unlock()
+						return txn.remoteInFlight == 1
+					}, 3*time.Second, time.Millisecond)
+					require.Zero(t, gate.exclusiveCalls.Load())
+					checkPending()
+				}
+
+				switch {
+				case tc.cancel:
+					stop()
+					require.ErrorIs(t, result(promoted), context.Canceled)
+				case tc.deadline:
+					require.ErrorIs(t, result(promoted), context.DeadlineExceeded)
+				case tc.fastFail:
+					require.True(t, moerr.IsMoErrCode(result(promoted), moerr.ErrLockConflict))
+				case tc.cachedOnly, tc.partial:
+					require.True(t, moerr.IsMoErrCode(result(promoted), moerr.ErrNotSupported))
+				case tc.closeProxy, tc.rebind:
+					retired := make(chan struct{})
+					go func() {
+						defer close(retired)
+						if tc.rebind {
+							bind := proxy.getBind()
+							bind.Version++
+							client.handleBindChanged(bind)
+						} else {
+							proxy.close(closeReasonServiceClose)
+						}
+					}()
+					defer func() {
+						stop()
+						resume()
+						<-retired
+					}()
+					err := result(promoted)
+					require.True(t, err == ErrLockTableBindChanged || moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+					select {
+					case <-retired:
+					case <-ctx.Done():
+						t.Fatal("proxy retirement did not complete")
+					}
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.True(t, proxy.mu.closed)
+						require.Empty(t, proxy.mu.handoffDone)
+					}()
+					checkNotificationsClosed()
+				}
+				promotionReturned := tc.cancel || tc.deadline || tc.fastFail || tc.cachedOnly || tc.partial || tc.closeProxy || tc.rebind
+				if promotionReturned {
+					require.Zero(t, gate.exclusiveCalls.Load())
+					if !tc.closeProxy && !tc.rebind {
+						checkPending()
+					}
+					func() {
+						txn.Lock()
+						defer txn.Unlock()
+						require.Zero(t, txn.remoteInFlight)
+					}()
+				}
+
+				resume()
+				err = result(released)
+				checkNotificationsClosed()
+				if tc.unlockErr != nil {
+					require.ErrorIs(t, err, tc.unlockErr)
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Empty(t, proxy.mu.handoffDone)
+						if tc.unlockErr == lost {
+							require.Len(t, proxy.mu.pendingRemoteHolders, len(rows))
+						} else {
+							require.Empty(t, proxy.mu.pendingRemoteHolders)
+						}
+					}()
+					if tc.unlockErr == lost {
+						require.True(t, moerr.IsMoErrCode(result(promoted), moerr.ErrNotSupported))
+						require.Zero(t, gate.exclusiveCalls.Load())
+						promotionReturned = true
+					} else {
+						// Rollback leaves the original grant in place. The
+						// confirmed follower may now wait at the actual owner.
+						require.NoError(t, waitLocalWaiters(local, rows[0], 1))
+					}
+					unlock(client, leader)
+				} else {
+					require.NoError(t, err)
+				}
+				if !promotionReturned {
+					require.NoError(t, result(promoted))
+					require.EqualValues(t, 1, gate.exclusiveCalls.Load())
+					for _, row := range rows {
+						checkLock(t, local, row, [][]byte{upgrader}, nil, nil)
+						require.NoError(t, local.getLock(ctx, row, pb.WaitTxn{}, func(lock Lock) {
+							require.False(t, lock.isShared())
+						}))
+					}
+				}
+				unlock(client, upgrader)
+				for _, row := range rows {
+					checkLock(t, local, row, nil, nil, nil)
+				}
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Empty(t, proxy.mu.handoffDone)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
+					require.Empty(t, proxy.mu.cachedTxnEntries)
+					require.Zero(t, proxy.mu.cachedEntries)
 				}()
 			})
 		})
