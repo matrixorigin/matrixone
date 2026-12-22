@@ -116,7 +116,7 @@ class BaseMatrixOneClient:
         columns = list(data)
         return "INSERT INTO %s (%s) VALUES (%s)" % (
             sql_identifier(table_name, qualified=True),
-            ", ".join(sql_identifier(column) for column in columns),
+            ", ".join(sql_identifier(column, force=True) for column in columns),
             ", ".join(sql_literal(data[column]) for column in columns),
         )
 
@@ -143,7 +143,7 @@ class BaseMatrixOneClient:
         ]
         return "INSERT INTO %s (%s) VALUES %s" % (
             sql_identifier(table_name, qualified=True),
-            ", ".join(sql_identifier(column) for column in columns),
+            ", ".join(sql_identifier(column, force=True) for column in columns),
             ", ".join(values),
         )
 

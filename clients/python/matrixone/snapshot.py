@@ -54,7 +54,7 @@ class Snapshot:
     Attributes::
 
         name (str): Snapshot name (unique identifier)
-        level (SnapshotLevel): Snapshot level (CLUSTER, ACCOUNT, DATABASE, or TABLE)
+        level (SnapshotLevel or str): Snapshot level (CLUSTER, ACCOUNT, DATABASE, or TABLE)
         created_at (datetime): Snapshot creation timestamp
         description (Optional[str]): Optional description/comment
         database (Optional[str]): Database name (for DATABASE/TABLE level snapshots)
@@ -89,7 +89,7 @@ class Snapshot:
             try:
                 self.level = SnapshotLevel(level.lower())
             except ValueError:
-                raise SnapshotError(f"Invalid snapshot level: {level}")
+                self.level = level  # Preserve levels introduced by newer servers.
         else:
             self.level = level
         self.created_at = created_at
@@ -166,17 +166,9 @@ class BaseSnapshotManager:
         seconds, nanoseconds = divmod(int(row[1]), 1_000_000_000)
         timestamp = datetime.fromtimestamp(seconds, timezone.utc) + timedelta(microseconds=nanoseconds // 1000)
 
-        # Convert level string to enum
-        level_str = row[2]
-        try:
-            level_enum = SnapshotLevel(level_str.lower())
-        except ValueError:
-            # If enum conversion fails, keep as string for backward compatibility
-            level_enum = level_str
-
         return Snapshot(
             name=row[0],  # sname
-            level=level_enum,  # level (now as enum)
+            level=row[2],
             created_at=timestamp,  # ts
             description=None,  # Not available
             database=row[4],  # database_name
