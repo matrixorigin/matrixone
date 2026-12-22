@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -1070,7 +1071,17 @@ func (sinker *Sinker) canSpillSingleBlock() bool {
 		return false
 	}
 	for _, v := range sinker.staged.inMemory[0].Vecs {
-		if v.IsConst() || (len(v.GetArea()) > 0 && !v.CanCopyWholeVarlenaArea()) {
+		if v.IsConst() || v.NeedDup() {
+			return false
+		}
+		area := len(v.GetArea())
+		if area == 0 || v.VarlenaAreaIsDisjoint() {
+			continue
+		}
+		// Byte-bounded runs copy an oversized row with UnionOne, which
+		// clears the disjoint flag. A single live value occupying the
+		// entire owned area needs no further materialization.
+		if v.Length() != 1 || vector.VarlenaPayloadSize(v, 0) != int64(area) {
 			return false
 		}
 	}
