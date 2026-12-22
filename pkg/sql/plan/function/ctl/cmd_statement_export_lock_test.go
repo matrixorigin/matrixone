@@ -19,8 +19,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,6 +48,22 @@ func (e *statementExportAdmissionEngine) LatestLogtailAdmissionTime(ctx context.
 type statementExportAppliedEngine struct {
 	engine.Engine
 	wait func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+func TestStatementExportLockRequiresLoggerAndTransaction(t *testing.T) {
+	proc := &process.Process{
+		Ctx:  defines.AttachAccountId(t.Context(), 0),
+		Base: &process.BaseProcess{SessionInfo: process.SessionInfo{User: "root"}},
+	}
+	_, err := handleStatementExportLock(proc, cn, "0:write", nil)
+	require.ErrorContains(t, err, "requires the system logger")
+
+	proc.Base.SessionInfo.User = "mo_logger"
+	_, err = handleStatementExportLock(proc, cn, "256:write", nil)
+	require.ErrorContains(t, err, "invalid statement export lock shard")
+
+	_, err = handleStatementExportLock(proc, cn, "0:write", nil)
+	require.ErrorContains(t, err, "requires an explicit pessimistic RC transaction")
 }
 
 func (e *statementExportAppliedEngine) WaitLogtailAppliedSnapshot(ctx context.Context, target timestamp.Timestamp) (timestamp.Timestamp, error) {
