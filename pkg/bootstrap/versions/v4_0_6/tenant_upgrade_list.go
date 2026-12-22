@@ -147,7 +147,7 @@ func populateInformationSchemaCharacterSets() versions.UpgradeEntry {
 					"AND EXISTS (SELECT 1 FROM information_schema.CHARACTER_SETS "+
 					"WHERE CHARACTER_SET_NAME = 'utf8' AND DEFAULT_COLLATE_NAME = 'utf8_bin' AND MAXLEN = 4) "+
 					"AND EXISTS (SELECT 1 FROM information_schema.CHARACTER_SETS "+
-					"WHERE CHARACTER_SET_NAME = 'utf8mb4' AND DEFAULT_COLLATE_NAME = 'utf8mb4_bin' AND MAXLEN = 4) "+
+					"WHERE CHARACTER_SET_NAME = 'utf8mb4' AND DEFAULT_COLLATE_NAME = 'utf8mb4_0900_ai_ci' AND MAXLEN = 4) "+
 					"LIMIT 1")
 		},
 	}

@@ -1453,3 +1453,17 @@ func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 		})
 	}
 }
+
+func TestShowPluginsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show plugins", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	var names []string
+	for _, col := range GetResultColumnsFromPlan(p) {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)
+}

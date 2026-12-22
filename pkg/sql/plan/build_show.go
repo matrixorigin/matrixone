@@ -1068,10 +1068,29 @@ func showTableStatusProjection(autoIncr string, publishedViews bool, owners map[
 }
 
 // TODO: Implement show target
+// Native prepares need a plan even though text SHOW COLLATION is handled by the frontend.
+func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
+	const sql = "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, " +
+		"IS_DEFAULT AS `Default`, IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS"
+	const typ = plan.DataDefinition_SHOW_TARGET
+	if stmt.Where != nil {
+		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, typ)
+	}
+	if stmt.Like != nil {
+		like := *stmt.Like
+		like.Left = tree.NewUnresolvedColName("collation_name")
+		return returnByLikeAndSQL(ctx, sql, &like, typ)
+	}
+	return returnByRewriteSQL(ctx, sql, typ)
+}
+
 func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	sql := ""
 	switch stmt.Type {
+	case tree.ShowPlugins:
+		// Expose the protocol schema without advertising uninstalled MySQL plugins.
+		sql = "select '' as `Name`, '' as `Status`, '' as `Type`, cast(null as varchar(64)) as `Library`, '' as `License` where 0"
 	case tree.ShowCharset:
 		sql = "select '' as `Charset`, '' as `Description`, '' as `Default collation`, '' as `Maxlen` where 0"
 	case tree.ShowTriggers:
