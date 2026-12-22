@@ -148,21 +148,24 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 	}
 }
 
-// sinkEndCheckInterval is how often waitEnd checks the query context.
+// sinkEndCheckInterval is how often waitEnd checks whether the query failed.
 var sinkEndCheckInterval = time.Second
 
 // waitEnd receives until the inputs end, for at most the cleanup timeout. A
 // CTE reader that stopped normally, such as below a LIMIT, gets that timeout
 // from its last batch instead: the CTE's step runs on, would block for good
-// once nobody receives, and the query waits for it anyway. A killed query ends
-// that wait. After a failure the query cancels the step instead.
+// once nobody receives, and the query waits for it anyway. Once another
+// pipeline of the query fails or the query is killed, the step is cancelled
+// only after the readers return, so the timeout counts from the stop again.
 func (merge *Merge) waitEnd(proc *process.Process, pipelineFailed bool) bool {
 	if !merge.SinkScan || pipelineFailed {
 		return merge.ctr.receiver.WaitingEndWithTimeout(process.PipelineCleanupWaitTimeout)
 	}
 	return merge.ctr.receiver.WaitingEndWhileReceiving(
 		process.PipelineCleanupWaitTimeout, sinkEndCheckInterval,
-		func() bool { return proc.GetQueryContextError() != nil })
+		func() bool {
+			return proc.Base.GetContextBase().Failed() || proc.GetQueryContextError() != nil
+		})
 }
 
 func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) {

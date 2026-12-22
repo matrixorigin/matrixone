@@ -95,9 +95,9 @@ func TestMergePreservesQueryTerminalOverLateEdgeFailure(t *testing.T) {
 
 // A CTE reader that stopped early, such as below a LIMIT, must receive from a
 // CTE step that keeps sending, however long that takes; otherwise the step
-// blocks for good. A step that sends nothing for the cleanup timeout is given up
-// as on main, and so is every input after a failure, every other reader and
-// the input of a killed query.
+// blocks for good. Everything else gets main's wait, counted from the stop: a
+// step that sends nothing, every input after a failure, every other reader, and
+// a reader whose query was killed or failed in another pipeline.
 func TestMergeResetWaitsForSinkEnd(t *testing.T) {
 	oldTimeout, oldInterval := process.PipelineCleanupWaitTimeout, sinkEndCheckInterval
 	defer func() { process.PipelineCleanupWaitTimeout, sinkEndCheckInterval = oldTimeout, oldInterval }()
@@ -108,15 +108,16 @@ func TestMergeResetWaitsForSinkEnd(t *testing.T) {
 		timeout  time.Duration
 		sinkScan bool
 		failed   bool
-		kill     bool
-		sends    bool // the step sends every 30 ms for 10 times the timeout
-		givesUp  time.Duration
+		sends    bool   // the step sends every 30 ms for 10 times the timeout
+		event    string // "kill" the query or "fail" another pipeline after 50 ms
+		waits    bool   // Reset receives until the step ends
 	}{
-		{name: "sink scan, step keeps sending", timeout: 100 * time.Millisecond, sinkScan: true, sends: true},
-		{name: "sink scan, silent step", timeout: 100 * time.Millisecond, sinkScan: true, givesUp: 100 * time.Millisecond},
-		{name: "sink scan after a failure", timeout: 100 * time.Millisecond, sinkScan: true, failed: true, sends: true, givesUp: 100 * time.Millisecond},
-		{name: "other reader", timeout: 100 * time.Millisecond, sends: true, givesUp: 100 * time.Millisecond},
-		{name: "killed query", timeout: time.Minute, sinkScan: true, kill: true},
+		{name: "sink scan, step keeps sending", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, waits: true},
+		{name: "sink scan, silent step", timeout: 100 * time.Millisecond, sinkScan: true},
+		{name: "sink scan after a failure", timeout: 100 * time.Millisecond, sinkScan: true, failed: true, sends: true},
+		{name: "other reader", timeout: 100 * time.Millisecond, sends: true},
+		{name: "killed query", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, event: "kill"},
+		{name: "another pipeline failed", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, event: "fail"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			process.PipelineCleanupWaitTimeout = test.timeout
@@ -139,22 +140,17 @@ func TestMergeResetWaitsForSinkEnd(t *testing.T) {
 				merge.Reset(proc, test.failed, nil)
 				done <- time.Since(start)
 			}()
-
-			if test.kill {
-				time.Sleep(50 * time.Millisecond)
-				cancelQuery()
-				select {
-				case took := <-done:
-					require.Less(t, took, 5*time.Second)
-				case <-time.After(20 * time.Second):
-					t.Fatal("Reset went on waiting for a killed query")
-				}
-				return
+			switch test.event {
+			case "kill":
+				time.AfterFunc(50*time.Millisecond, cancelQuery)
+			case "fail":
+				time.AfterFunc(50*time.Millisecond, proc.Base.GetContextBase().MarkFailed)
 			}
+
 			if !test.sends {
 				select {
 				case took := <-done:
-					require.GreaterOrEqual(t, took, test.givesUp)
+					require.GreaterOrEqual(t, took, test.timeout)
 				case <-time.After(20 * time.Second):
 					t.Fatal("Reset did not give up a silent step")
 				}
@@ -163,20 +159,25 @@ func TestMergeResetWaitsForSinkEnd(t *testing.T) {
 
 			// Send for 10 times the timeout. A reader that waits receives it
 			// all; one that gives up leaves the edge full and the send fails.
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+			send := func() bool {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*test.timeout)
+				defer cancel()
+				return edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp())
+			}
 			sent := true
 			for range 10 * int(test.timeout/(30*time.Millisecond)) {
 				time.Sleep(30 * time.Millisecond)
-				if !edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()) {
+				if !send() {
 					sent = false
 					break
 				}
 			}
-			if test.givesUp > 0 {
+			if !test.waits {
 				require.False(t, sent, "nobody should receive after Reset gave up")
 				took := <-done
-				require.GreaterOrEqual(t, took, test.givesUp)
+				// main's wait, counted from the stop
+				require.GreaterOrEqual(t, took, test.timeout)
+				require.Less(t, took, 5*test.timeout)
 				return
 			}
 			require.True(t, sent)
