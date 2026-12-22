@@ -64,9 +64,9 @@ show table status like 't1';
 Name    Engine    Row_format    Rows    Avg_row_length    Data_length    Max_data_length    Index_length    Data_free    Auto_increment    Create_time    Update_time    Check_time    Collation    Checksum    Create_options    Comment    Role_id    Role_name
 t1    Tae    Dynamic    3    0    156    0    0    NULL    0    2024-12-02 16:47:50    NULL    NULL    utf8mb4_bin    NULL            0    moadmin
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    YES        null        
-b    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    YES        null
+b    int    YES        null
 show create table t1;
 Table    Create Table
 t1    CREATE TABLE `t1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -117,8 +117,8 @@ show table status like 't1';
 Name    Engine    Row_format    Rows    Avg_row_length    Data_length    Max_data_length    Index_length    Data_free    Auto_increment    Create_time    Update_time    Check_time    Collation    Checksum    Create_options    Comment    Role_id    Role_name
 t1    Tae    Dynamic    3    0    144    0    0    NULL    0    2024-12-02 16:47:50    NULL    NULL    utf8mb4_bin    NULL            0    moadmin
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    FLOAT(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    float(0)    YES        null
 show create table t1;
 Table    Create Table
 t1    CREATE TABLE `t1` (\n  `a` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -183,9 +183,9 @@ show table status from sys_sub_part_tbls;
 Name    Engine    Row_format    Rows    Avg_row_length    Data_length    Max_data_length    Index_length    Data_free    Auto_increment    Create_time    Update_time    Check_time    Collation    Checksum    Create_options    Comment    Role_id    Role_name
 t1    Tae    Dynamic    3    0    156    0    0    NULL    0    2024-12-02 16:47:50    NULL    NULL    utf8mb4_bin    NULL            0    moadmin
 desc sys_sub_part_tbls.t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    YES        null        
-b    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    YES        null
+b    int    YES        null
 show create table sys_sub_part_tbls.t1;
 Table    Create Table
 t1    CREATE TABLE `t1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -208,9 +208,9 @@ show table status;
 Name    Engine    Row_format    Rows    Avg_row_length    Data_length    Max_data_length    Index_length    Data_free    Auto_increment    Create_time    Update_time    Check_time    Collation    Checksum    Create_options    Comment    Role_id    Role_name
 t1    Tae    Dynamic    3    0    156    0    0    NULL    0    2024-12-02 16:47:50    NULL    NULL    utf8mb4_bin    NULL            0    moadmin
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    YES        null        
-b    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    YES        null
+b    int    YES        null
 show create table t1;
 Table    Create Table
 t1    CREATE TABLE `t1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin

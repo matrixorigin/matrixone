@@ -470,7 +470,7 @@ func (c *Conn) Close() error {
 func (c *Conn) CheckAllowedPacketSize(totalLength int) error {
 	var err error
 	if int64(totalLength) > c.allowedPacketSize.Load() {
-		errMsg := moerr.MysqlErrorMsgRefer[moerr.ER_SERVER_NET_PACKET_TOO_LARGE]
+		errMsg := moerr.MysqlErrorMsgRefer[moerr.ER_NET_PACKET_TOO_LARGE]
 		err = c.respErr(errMsg.ErrorCode, strings.Join(errMsg.SqlStates, ","), errMsg.ErrorMsgOrFormat)
 		if err != nil {
 			return err

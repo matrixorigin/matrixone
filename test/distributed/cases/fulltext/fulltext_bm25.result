@@ -235,10 +235,10 @@ Project
                     Runtime Filter Probe: src.id
               ->  Table Function on fulltext_index_scan
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-body    VARCHAR(65535)    YES    MUL    null        
-title    TEXT(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+body    varchar(65535)    YES    MUL    null
+title    text    YES        null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `body` varchar(65535) DEFAULT NULL,\n  `title` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `ftidx`(`body`,`title`),\n FULLTEXT `ftidx2`(`body`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -290,10 +290,10 @@ select * from src where match(json1, json2) against('中文學習教材' in natu
 id    json1    json2
 1    {"a": 2, "b": "中文學習教材"}    ["apple", "orange", "banana", "指引"]
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-json1    JSON(0)    YES    MUL    null        
-json2    JSON(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+json1    json(0)    YES    MUL    null
+json2    json(0)    YES        null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `json1` json DEFAULT NULL,\n  `json2` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `ftidx`(`json1`) WITH PARSER json,\n FULLTEXT `ftidx2`(`json1`,`json2`) WITH PARSER json\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -318,10 +318,10 @@ select * from src where match(json1, json2) against('中文學習教材' in natu
 id    json1    json2
 1    {"a":2, "b":"中文學習教材"}    ["apple", "orange", "banana", "指引"]
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-json1    TEXT(0)    YES    MUL    null        
-json2    VARCHAR(65535)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+json1    text    YES    MUL    null
+json2    varchar(65535)    YES        null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `json1` text DEFAULT NULL,\n  `json2` varchar(65535) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `ftidx`(`json1`) WITH PARSER json,\n FULLTEXT `ftidx2`(`json1`,`json2`) WITH PARSER json\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -432,10 +432,10 @@ select count(*) from src;
 count(*)
 0
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-body    VARCHAR(65535)    YES        null        
-title    TEXT(0)    YES    MUL    null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+body    varchar(65535)    YES        null
+title    text    YES    MUL    null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `body` varchar(65535) DEFAULT NULL,\n  `title` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT (`title`,`body`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -458,11 +458,11 @@ id1    id2    body    title    MATCH (body, title) AGAINST (blue)
 id2    2    blue    t3    0.09538849
 id3    3    blue red    t4    0.07879918
 desc src2;
-Field    Type    Null    Key    Default    Extra    Comment
-id1    VARCHAR(65535)    NO    PRI    null        
-id2    BIGINT(64)    NO    PRI    null        
-body    CHAR(128)    YES    MUL    null        
-title    TEXT(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id1    varchar(65535)    NO    PRI    null
+id2    bigint    NO    PRI    null
+body    char(128)    YES    MUL    null
+title    text    YES        null
 show create table src2;
 Table    Create Table
 src2    CREATE TABLE `src2` (\n  `id1` varchar(65535) NOT NULL,\n  `id2` bigint NOT NULL,\n  `body` char(128) DEFAULT NULL,\n  `title` text DEFAULT NULL,\n  PRIMARY KEY (`id1`,`id2`),\n FULLTEXT (`body`,`title`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -487,10 +487,10 @@ id    json1    json2
 1    {"a": 2, "b": "中文學習教材"}    ["apple", "orange", "banana", "指引"]
 update src set json1='{"c":"update json"}' where id=0;
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-json1    JSON(0)    YES    MUL    null        
-json2    JSON(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+json1    json(0)    YES    MUL    null
+json2    json(0)    YES        null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `json1` json DEFAULT NULL,\n  `json2` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT (`json1`) WITH PARSER json,\n FULLTEXT `ftidx2`(`json1`,`json2`) WITH PARSER json\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -518,10 +518,10 @@ select * from src where match(json1, json2) against('"update json"' in boolean m
 id    json1    json2
 0    {"c":"update json"}    {"d": "happy birthday", "f":"winter"}
 desc src;
-Field    Type    Null    Key    Default    Extra    Comment
-id    BIGINT(64)    NO    PRI    null        
-json1    TEXT(0)    YES    MUL    null        
-json2    VARCHAR(65535)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    bigint    NO    PRI    null
+json1    text    YES    MUL    null
+json2    varchar(65535)    YES        null
 show create table src;
 Table    Create Table
 src    CREATE TABLE `src` (\n  `id` bigint NOT NULL,\n  `json1` text DEFAULT NULL,\n  `json2` varchar(65535) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT (`json1`) WITH PARSER json,\n FULLTEXT `ftidx2`(`json1`,`json2`) WITH PARSER json\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin

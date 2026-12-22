@@ -5775,3 +5775,12 @@ func TestSelectIntoUserVariables(t *testing.T) {
 	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
 	require.Error(t, err)
 }
+
+func TestPreparedDescribeColumns(t *testing.T) {
+	for _, sql := range []string{"desc m", "describe m amount", "desc m 'am%'"} {
+		stmt, err := ParseOne(t.Context(), "prepare st from "+sql, 1)
+		require.NoError(t, err)
+		require.IsType(t, &tree.ShowColumns{}, stmt.(*tree.PrepareStmt).Stmt)
+		stmt.Free()
+	}
+}

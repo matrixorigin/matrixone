@@ -47,22 +47,24 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 		if colPos, ok := b.ctx.groupByAst[astStr]; ok {
 			return b.groupedColumnRef(colPos, 0)
 		}
+		if colPos, ok := b.ctx.timeByAst[astStr]; ok {
+			return makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
+		}
 	}
 
 	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
-		if !b.insideAgg {
-			return &plan.Expr{
-				Typ: b.ctx.aggregates[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.aggregateTag,
-						ColPos: colPos,
-					},
-				},
-			}, nil
-		} else {
-			return nil, moerr.NewInvalidInput(b.GetContext(), "nestted aggregate function")
+		if b.insideAgg {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "nested aggregate function")
 		}
+		return &plan.Expr{
+			Typ: b.ctx.aggregates[colPos].Typ,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: b.ctx.aggregateTag,
+					ColPos: colPos,
+				},
+			},
+		}, nil
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
@@ -640,6 +642,7 @@ func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExp
 
 	astStr := semanticAstKey(astExpr)
 	b.ctx.timeByAst[astStr] = colPos
+	b.ctx.timeAsts = append(b.ctx.timeAsts, astExpr)
 
 	return makeTimeWindowProjectionExpr(b.GetContext(), b.ctx, astExpr, colPos)
 }

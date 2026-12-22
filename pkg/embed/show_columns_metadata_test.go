@@ -78,7 +78,8 @@ func TestTemporaryCTASShowColumnsWireMetadata(t *testing.T) {
 			sql     string
 			columns uint16
 		}{
-			{"SHOW COLUMNS FROM temp_ctas", 7},
+			{"SHOW COLUMNS FROM temp_ctas", 6},
+			{"DESCRIBE temp_ctas", 6},
 			{"SHOW FULL COLUMNS FROM temp_ctas", 9},
 		} {
 			t.Run(show.sql, func(t *testing.T) {
