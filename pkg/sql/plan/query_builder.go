@@ -4791,6 +4791,8 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
 		rootID = builder.applyAssociativeLaw(rootID)
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.recordCapacityRows(rootID)
 		builder.orderingJoins = false
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
@@ -5020,6 +5022,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			}
 			return stats.GetStats().NdvMap[column]
 		})
+		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
 	return builder.qry, nil
 }
