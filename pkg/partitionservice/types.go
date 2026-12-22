@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -193,12 +194,13 @@ func GetService(
 }
 
 type PruneResult struct {
+	mp         *mpool.MPool
 	batches    []*batch.Batch
 	partitions []partition.Partition
 }
 
-func NewPruneResult(bats []*batch.Batch, partitions []partition.Partition) PruneResult {
-	var pr PruneResult
+func NewPruneResult(bats []*batch.Batch, partitions []partition.Partition, mp *mpool.MPool) PruneResult {
+	pr := PruneResult{mp: mp}
 	for i := range bats {
 		if bats[i].RowCount() != 0 {
 			pr.batches = append(pr.batches, bats[i])
@@ -217,7 +219,9 @@ func (res PruneResult) Iter(fn func(partition partition.Partition, bat *batch.Ba
 }
 
 func (res PruneResult) Close() {
-
+	for _, b := range res.batches {
+		b.Clean(res.mp)
+	}
 }
 
 func (res PruneResult) Empty() bool {

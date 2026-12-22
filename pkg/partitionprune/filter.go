@@ -19,8 +19,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -29,6 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	p "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -39,7 +39,7 @@ func Filter(
 	filters []*plan.Expr,
 	metadata partition.PartitionMetadata,
 ) ([]int, error) {
-	if len(filters) == 0 {
+	if len(filters) == 0 || len(metadata.Partitions) == 0 {
 		res := make([]int, len(metadata.Partitions))
 		for i, pt := range metadata.Partitions {
 			res[i] = int(pt.Position)
@@ -47,20 +47,21 @@ func Filter(
 		return res, nil
 	}
 	switch metadata.Method {
-	case partition.PartitionMethod_Range:
-		return rangeFilter(proc, filters, metadata)
-	case partition.PartitionMethod_Hash,
-		partition.PartitionMethod_Key:
-		return hashFilter(proc, filters, metadata)
+	case partition.PartitionMethod_Range,
+		partition.PartitionMethod_Hash,
+		partition.PartitionMethod_Key,
+		partition.PartitionMethod_LinearHash,
+		partition.PartitionMethod_LinearKey:
+		return equalityFilter(proc, filters, metadata)
 	case partition.PartitionMethod_List:
 		return listFilter(proc, filters, metadata)
 	}
 	return nil, nil
 }
 
-// hashFilter handles partition pruning for hash-based partitioning.
-// It evaluates the filters against hash partition expressions and returns matching partition tables.
-func hashFilter(
+// RANGE and hash-based methods both test equalities against the bound
+// partition predicates. Unsupported predicates must leave all candidates.
+func equalityFilter(
 	proc *process.Process,
 	filters []*plan.Expr,
 	metadata partition.PartitionMetadata,
@@ -68,7 +69,7 @@ func hashFilter(
 	colPosition := mustGetColPosition(metadata.Partitions[0].Expr)
 	tm := map[int]struct{}{}
 	for _, expr := range filters {
-		targets, ok, err := hashFilterExpr(proc, colPosition, expr, metadata)
+		targets, ok, err := equalityFilterExpr(proc, colPosition, expr, metadata)
 		if err != nil {
 			return nil, err
 		}
@@ -92,212 +93,40 @@ func hashFilter(
 	return res, nil
 }
 
-// hashFilterExpr evaluates a single filter expression against hash partitions.
+// equalityFilterExpr evaluates a single filter expression against partition predicates.
 // Returns the matching partition positions, whether the expression could be evaluated, and any error.
-func hashFilterExpr(
+func equalityFilterExpr(
 	proc *process.Process,
 	colPosition int32,
 	expr *plan.Expr,
 	metadata partition.PartitionMetadata,
 ) ([]int, bool, error) {
-	var err error
-	exprs := make([]*plan.Expr, len(metadata.Partitions))
-	for i, pt := range metadata.Partitions {
-		// Deep copy partition expressions to avoid modifying the original expressions
-		// when replacing column references with actual filter values
-		exprs[i] = p.DeepCopyExpr(pt.Expr)
+	fn := expr.GetF()
+	if fn == nil || len(fn.Args) != 2 {
+		return nil, false, nil
 	}
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		switch exprImpl.F.Func.ObjName {
-		case "or":
-			// For OR operator, recursively evaluate both left and right expressions
-			// and merge their results to get all matching partitions
-			left, can, err := hashFilterExpr(proc, colPosition, exprImpl.F.Args[0], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			right, can, err := hashFilterExpr(proc, colPosition, exprImpl.F.Args[1], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			sort.Ints(left)
-			sort.Ints(right)
+	switch fn.Func.GetObjName() {
+	case "or", "and":
+		left, can, err := equalityFilterExpr(proc, colPosition, fn.Args[0], metadata)
+		if err != nil || !can {
+			return nil, false, err
+		}
+		right, can, err := equalityFilterExpr(proc, colPosition, fn.Args[1], metadata)
+		if err != nil || !can {
+			return nil, false, err
+		}
+		sort.Ints(left)
+		sort.Ints(right)
+		if fn.Func.ObjName == "or" {
 			return mergeSortedSlices(left, right), true, nil
-
-		case "and":
-			// For AND operator, recursively evaluate both left and right expressions
-			// and find the intersection of their results to get matching partitions
-			left, can, err := hashFilterExpr(proc, colPosition, exprImpl.F.Args[0], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			right, can, err := hashFilterExpr(proc, colPosition, exprImpl.F.Args[1], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			sort.Ints(left)
-			sort.Ints(right)
-			return intersectSortedSlices(left, right), true, nil
-		case "=":
-			left, ok := exprImpl.F.Args[0].Expr.(*plan.Expr_Col)
-			if !ok {
-				return nil, false, nil
-			}
-			if !matchesPartitionColumn(left.Col, colPosition, metadata.Partitions[0].Expr) {
-				return nil, false, nil
-			}
-			for i := range exprs {
-				mustReplaceCol(exprs[i], exprImpl.F.Args[1])
-				exprs[i], err = ConvertFoldExprToNormal(exprs[i])
-				if err != nil {
-					return nil, false, err
-				}
-				if exprs[i] == nil {
-					return nil, false, nil
-				}
-			}
-			targets, err := filterResult(proc, exprs, metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			return targets, true, nil
 		}
-	}
-	return nil, false, nil
-}
-
-// rangeFilter handles partition pruning for range-based partitioning.
-// It evaluates the filters against range partition expressions and returns matching partition positions.
-func rangeFilter(
-	proc *process.Process,
-	filters []*plan.Expr,
-	metadata partition.PartitionMetadata,
-) ([]int, error) {
-	colPosition := mustGetColPosition(metadata.Partitions[0].Expr)
-	tm := map[int]struct{}{}
-	for _, expr := range filters {
-		targets, ok, err := rangeFilterExpr(proc, colPosition, expr, metadata)
-		if err != nil {
-			return nil, err
+		return intersectSortedSlices(left, right), true, nil
+	case "=":
+		left := fn.Args[0].GetCol()
+		if left == nil || !matchesPartitionColumn(left, colPosition, metadata.Partitions[0].Expr) {
+			return nil, false, nil
 		}
-		if ok {
-			for _, target := range targets {
-				tm[target] = struct{}{}
-			}
-		}
-	}
-	if len(tm) > 0 {
-		res := make([]int, 0, len(tm))
-		for target := range tm {
-			res = append(res, target)
-		}
-		return res, nil
-	}
-	res := make([]int, len(metadata.Partitions))
-	for i, pt := range metadata.Partitions {
-		res[i] = int(pt.Position)
-	}
-	return res, nil
-
-}
-
-// rangeFilterExpr evaluates a single filter expression against range partitions.
-// Returns the matching partition positions, whether the expression could be evaluated, and any error.
-func rangeFilterExpr(
-	proc *process.Process,
-	colPosition int32,
-	expr *plan.Expr,
-	metadata partition.PartitionMetadata,
-) ([]int, bool, error) {
-	exprs := make([]*plan.Expr, len(metadata.Partitions))
-	for i, pt := range metadata.Partitions {
-		// Deep copy partition expressions to avoid modifying the original expressions
-		// when replacing column references with actual filter values
-		exprs[i] = p.DeepCopyExpr(pt.Expr)
-	}
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		switch exprImpl.F.Func.ObjName {
-		case "or":
-			left, can, err := rangeFilterExpr(proc, colPosition, exprImpl.F.Args[0], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			right, can, err := rangeFilterExpr(proc, colPosition, exprImpl.F.Args[1], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			sort.Ints(left)
-			sort.Ints(right)
-			return mergeSortedSlices(left, right), true, nil
-
-		case "and":
-			left, can, err := rangeFilterExpr(proc, colPosition, exprImpl.F.Args[0], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			right, can, err := rangeFilterExpr(proc, colPosition, exprImpl.F.Args[1], metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			if !can {
-				return nil, false, nil
-			}
-			sort.Ints(left)
-			sort.Ints(right)
-			return intersectSortedSlices(left, right), true, nil
-
-		case "=":
-			left, ok := exprImpl.F.Args[0].Expr.(*plan.Expr_Col)
-			if !ok {
-				return nil, false, nil
-			}
-			if !matchesPartitionColumn(left.Col, colPosition, metadata.Partitions[0].Expr) {
-				return nil, false, nil
-			}
-			for i := range exprs {
-				// a = 1 =>
-				// p1 <= 1 < p2
-				mustReplaceCol(exprs[i], exprImpl.F.Args[1])
-				// 块过滤边界可能已物化为 Fold；通用执行器只接受普通表达式。
-				// 与 hash/list 路径一致，仅转换上面复制的分区表达式。
-				normalized, err := ConvertFoldExprToNormal(exprs[i])
-				if err != nil {
-					return nil, false, err
-				}
-				if normalized == nil {
-					return nil, false, nil
-				}
-				exprs[i] = normalized
-			}
-			targets, err := filterResult(proc, exprs, metadata)
-			if err != nil {
-				return nil, false, err
-			}
-			return targets, true, nil
-		}
+		return filterByEquality(proc, left, fn.Args[1], metadata)
 	}
 	return nil, false, nil
 }
@@ -382,73 +211,72 @@ func inPartition(proc *process.Process, expr *plan.Expr) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if vec.IsConstNull() {
+		return false, nil
+	}
 	return vector.MustFixedColNoTypeCheck[bool](vec)[0], nil
 }
 
-// filterResult evaluates partition expressions and returns positions of partitions that match.
-// It processes each partition expression and collects matching partition positions.
-func filterResult(
-	proc *process.Process,
-	exprs []*plan.Expr,
-	metadata partition.PartitionMetadata,
-) ([]int, error) {
+func filterByEquality(
+	proc *process.Process, col *plan.ColRef, value *plan.Expr, metadata partition.PartitionMetadata,
+) ([]int, bool, error) {
+	if value == nil {
+		return nil, false, nil
+	}
+	// Fold normalization mutates its input. The reader still owns the filter.
+	value, err := ConvertFoldExprToNormal(p.DeepCopyExpr(value))
+	if err != nil || value == nil || !rule.IsConstant(value, false) || value.GetVec() != nil || value.GetList() != nil {
+		return nil, false, err
+	}
 	var targets []int
-	for i, expr := range exprs {
+	for _, pt := range metadata.Partitions {
+		expr := p.DeepCopyExpr(pt.Expr)
+		if !replacePartitionColumns(proc.Ctx, expr, col, value) {
+			return nil, false, nil
+		}
+		// EmptyForConstFoldBatch has no vectors. Never submit an unresolved
+		// operand (including an unsupported expression node) to its executor.
+		if !rule.IsConstant(expr, false) {
+			return nil, false, nil
+		}
 		ok, err := inPartition(proc, expr)
 		if err != nil {
-			return nil, err
+			// An unusable cast or out-of-domain value cannot prove exclusion.
+			return nil, false, proc.Ctx.Err()
 		}
 		if ok {
-			targets = append(targets, int(metadata.Partitions[i].Position))
+			targets = append(targets, int(pt.Position))
 		}
 	}
-	return targets, nil
+	return targets, true, nil
 }
 
-// mustReplaceCol replaces column references in an expression with a given value expression.
-// It recursively traverses the expression tree to find and replace column references.
-func mustReplaceCol(expr, value *plan.Expr) {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				// Normalization mutates function arguments. The filter remains owned
-				// by the reader, so its replacement subtree must not be shared.
-				e.F.Args[i], _ = appendCastBeforeExpr(context.Background(), p.DeepCopyExpr(value), e.F.Args[i].Typ)
-				return
-			case *plan.Expr_F:
-				mustReplaceCol(e.F.Args[i], value)
-			}
-		}
-	}
-}
-
-// mustReplaceColPos recursively traverses the expression tree to find and replace
-// the column position with the specified position. This is used in list partitioning
-// to reset column positions when evaluating expressions against constructed batches.
-func mustReplaceColPos(expr *plan.Expr, pos int32) {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				if pos == -1 {
-					pos = col.Col.ColPos + 1
+// Visit every argument, including repeated siblings such as a+a. Check each
+// stored reference independently, also for older scans with only a position.
+func replacePartitionColumns(ctx context.Context, expr *plan.Expr, col *plan.ColRef, value *plan.Expr) bool {
+	if fn := expr.GetF(); fn != nil {
+		for i, arg := range fn.Args {
+			if ref := arg.GetCol(); ref != nil {
+				if !matchesPartitionColumn(col, ref.ColPos, arg) {
+					return false
 				}
-				col.Col.ColPos = pos
-				return
-			case *plan.Expr_F:
-				mustReplaceColPos(e.F.Args[i], pos)
+				cast, err := appendCastBeforeExpr(ctx, value, arg.Typ)
+				if err != nil {
+					return false
+				}
+				fn.Args[i] = cast
+			} else if !replacePartitionColumns(ctx, arg, col, value) {
+				return false
 			}
 		}
 	}
+	return true
 }
 
 // mustGetColPosition extracts the column position from an expression.
 // Returns the column position if found, -1 otherwise.
 func mustGetColPosition(expr *plan.Expr) int32 {
-	switch e := expr.Expr.(type) {
+	switch e := expr.GetExpr().(type) {
 	case *plan.Expr_Col:
 		return e.Col.ColPos
 	case *plan.Expr_F:
