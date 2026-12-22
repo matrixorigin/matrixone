@@ -5430,11 +5430,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	}
 	if name == "between" && len(args) == 3 && b.builder != nil &&
 		containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
-		if _, expandRange := dateStringBetweenNormalization(args); expandRange {
-			// The DATE/string range expansion (normalizeDateStringComparisonArgs)
-			// rebinds its left operand in each of the two comparisons. Memoize it
-			// so a volatile source such as nextval still runs once, the same
-			// contract the IN expansion above uses.
+		_, expandDateRange := dateStringBetweenNormalization(args)
+		castBothDatetimeBounds, expandDatetimeRange := datetimeStringBetweenNormalization(args)
+		if tableDumpPreDatetimeFractionalComparison(b.GetContext()) {
+			castBothDatetimeBounds = false
+			expandDatetimeRange = false
+		}
+		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds {
+			// Temporal/string range expansion rebinds its left operand in each
+			// comparison. Fractional DATETIME bounds that stay fused here can still
+			// be expanded by the later order check. Memoize every such volatile
+			// source so all expansion paths evaluate it once.
 			if err := b.markVolatileInLeft(args[0]); err != nil {
 				return nil, err
 			}
@@ -9538,6 +9544,13 @@ func bindFuncExprImplByPlanExpr(
 	if dateRangeExpr != nil {
 		return dateRangeExpr, nil
 	}
+	datetimeRangeExpr, err := normalizeDatetimeStringComparisonArgs(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
+	if datetimeRangeExpr != nil {
+		return datetimeRangeExpr, nil
+	}
 	if strings.EqualFold(name, "inet_ntoa") {
 		normalizeInetNtoaBinaryPlanLiteral(args)
 	}
@@ -13577,6 +13590,13 @@ func dateStringBetweenNormalization(args []*Expr) (castBothBounds bool, expandRa
 	}
 	promote1, parseable1 := dateStringLiteralPromotion(args[1])
 	promote2, parseable2 := dateStringLiteralPromotion(args[2])
+	return temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2)
+}
+
+// temporalStringBetweenNormalization is the shared fused-versus-expanded
+// policy for temporal string bounds. DATE and DATETIME keep their distinct
+// per-bound promotion rules but cannot diverge on the resulting range shape.
+func temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2 bool) (castBothBounds bool, expandRange bool) {
 	if !promote1 && !promote2 {
 		return false, false
 	}
@@ -13627,6 +13647,100 @@ func dateStringLiteralPromotion(expr *Expr) (promote bool, datetimeParseable boo
 func datetimeMaxScaleType() *types.Type {
 	datetimeType := types.T_datetime.ToTypeWithScale(6)
 	return &datetimeType
+}
+
+// MySQL preserves a string literal's fractional seconds when comparing it
+// with DATETIME, even when the DATETIME operand has a smaller scale. Promote
+// only a literal whose value would change if rounded to the column scale;
+// lossless literals keep the existing column domain and index fast path.
+// BETWEEN uses the same per-bound decision as the independent comparisons
+// produced by NOT BETWEEN. Both parseable bounds can keep the fused range with
+// DATETIME(6) casts while the column retains its declared domain and fast path;
+// a mixed bound requires expansion to independent comparisons.
+func normalizeDatetimeStringComparisonArgs(ctx context.Context, name string, args []*Expr) (*Expr, error) {
+	if tableDumpPreDatetimeFractionalComparison(ctx) {
+		return nil, nil
+	}
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=":
+		if len(args) != 2 {
+			return nil, nil
+		}
+		for _, pos := range []int{0, 1} {
+			if args[pos] == nil || args[1-pos] == nil || args[pos].Typ.Id != int32(types.T_datetime) {
+				continue
+			}
+			promote, _ := datetimeStringLiteralPromotion(args[1-pos], args[pos].Typ.Scale)
+			if !promote {
+				continue
+			}
+			castExpr, err := appendCastBeforeExpr(ctx, args[1-pos], makePlan2Type(datetimeMaxScaleType()))
+			if err != nil {
+				return nil, err
+			}
+			args[1-pos] = castExpr
+			return nil, nil
+		}
+	case "between":
+		castBothBounds, expandRange := datetimeStringBetweenNormalization(args)
+		if castBothBounds {
+			for _, pos := range []int{1, 2} {
+				castExpr, err := appendCastBeforeExpr(ctx, args[pos], makePlan2Type(datetimeMaxScaleType()))
+				if err != nil {
+					return nil, err
+				}
+				args[pos] = castExpr
+			}
+			return nil, nil
+		}
+		if !expandRange {
+			return nil, nil
+		}
+		// Keep a volatile operand single-evaluated when no binder-issued memo is
+		// available. The query binder assigns the shared memo before this hook.
+		if containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
+			return nil, nil
+		}
+		return bindBetweenAsComparisons(ctx, args)
+	}
+	return nil, nil
+}
+
+// datetimeStringBetweenNormalization mirrors the DATE range decision using
+// the DATETIME column scale. The binder consults the same decision before
+// expansion so both comparisons share one evaluation of a volatile operand.
+func datetimeStringBetweenNormalization(args []*Expr) (castBothBounds bool, expandRange bool) {
+	if len(args) != 3 || args[0] == nil || args[1] == nil || args[2] == nil ||
+		args[0].Typ.Id != int32(types.T_datetime) {
+		return false, false
+	}
+	scale := args[0].Typ.Scale
+	promote1, parseable1 := datetimeStringLiteralPromotion(args[1], scale)
+	promote2, parseable2 := datetimeStringLiteralPromotion(args[2], scale)
+	return temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2)
+}
+
+func datetimeStringLiteralPromotion(expr *Expr, scale int32) (promote bool, datetimeParseable bool) {
+	if scale < 0 || scale > 6 || !isDateComparisonStringLiteral(expr) {
+		return false, false
+	}
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || lit.IsBin {
+		return false, false
+	}
+	text, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false, false
+	}
+	fullPrecision, err := types.ParseDatetime(text.Sval, 6)
+	if err != nil {
+		return false, false
+	}
+	columnPrecision, err := types.ParseDatetime(text.Sval, scale)
+	if err != nil {
+		return false, true
+	}
+	return fullPrecision != columnPrecision, true
 }
 
 // MySQL compares scalar TIME expressions to strings as text, but converts a

@@ -361,15 +361,15 @@ func ParseInt64ToTime(input int64, scale int32) (Time, error) {
 }
 
 func ParseDecimal64ToTime(input Decimal64, scale1, scale2 int32) (Time, error) {
-	input, _ = input.Scale(scale2 - scale1)
-	s := input.Format(scale2)
-	return ParseTime(s, scale2)
+	// Preserve the source fraction until ParseTime validates the original fields
+	// and applies destination-scale carry.
+	return ParseTime(input.Format(scale1), scale2)
 }
 
 func ParseDecimal128ToTime(input Decimal128, scale1, scale2 int32) (Time, error) {
-	input, _ = input.Scale(scale2 - scale1)
-	s := input.Format(scale2)
-	return ParseTime(s, scale2)
+	// Preserve the source fraction until ParseTime validates the original fields
+	// and applies destination-scale carry.
+	return ParseTime(input.Format(scale1), scale2)
 }
 
 func (t Time) ToInt64() int64 {
