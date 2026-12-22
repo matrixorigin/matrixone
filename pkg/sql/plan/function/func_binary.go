@@ -8531,6 +8531,14 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 			}
 			continue
 		}
+		// MySQL finds nothing in a list with fewer bytes than the needle, even
+		// where the collation makes a shorter member equal to it.
+		if len(listBytes) < len(strBytes) {
+			if err = rs.Append(toResult(0), false); err != nil {
+				return err
+			}
+			continue
+		}
 		// The needle's comparison representation is row-invariant: prepare
 		// it once and reuse it across every list member instead of folding
 		// or keying the needle again per member (issue #31175 review).
