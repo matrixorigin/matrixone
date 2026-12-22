@@ -64,14 +64,19 @@ func (s *S3FS) currentReadIdentity(i ObjectIdentity) (ObjectIdentity, error) {
 	return i, i.Validate()
 }
 
-// RFC 9110 §8.8.3 allows commas inside an opaque tag. MinIO strips the
-// quotes on HEAD and restores them on GET. Other adapters send the value
-// verbatim, so an unquoted comma there could select multiple validators.
+// MinIO strips the surrounding quotes on HEAD and adds them back on GET.
+// Its value is opaque, so W/ and * are literal there. Only interpret HTTP
+// syntax on adapters that send the raw tag (RFC 9110 §8.8.3).
 func singleStrongETag(tag string, minio bool) bool {
-	if !minio && len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
-		tag = tag[1 : len(tag)-1]
-	} else if tag == "" || tag == "*" || strings.HasPrefix(tag, "W/") || (!minio && strings.Contains(tag, ",")) {
+	if tag == "" {
 		return false
+	}
+	if !minio {
+		if len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
+			tag = tag[1 : len(tag)-1]
+		} else if tag == "*" || strings.HasPrefix(tag, "W/") || strings.Contains(tag, ",") {
+			return false
+		}
 	}
 	for j := 0; j < len(tag); j++ {
 		if tag[j] < 0x21 || tag[j] == '"' || tag[j] == 0x7f {
