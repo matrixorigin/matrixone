@@ -33,8 +33,8 @@ import (
 
 // A scope that is canceled before it starts must still receive what another
 // step sends to it: that step is not canceled with it, and one of its other
-// readers may need the rest of its rows. The scope itself does not wait for the
-// step, so that a failure is reported, and cancels the step, at once.
+// readers may need the rest of its rows. After a failure nothing is received:
+// the query cancels the step, which must not run on and fail first.
 func TestCanceledUnstartedScopeDrainsOtherStep(t *testing.T) {
 	failure := moerr.NewInternalErrorNoCtx("failed sibling")
 	for _, cause := range []error{process.ErrPipelineStopped, failure} {
@@ -67,6 +67,10 @@ func TestCanceledUnstartedScopeDrainsOtherStep(t *testing.T) {
 			err := parent.MergeRun(c)
 			if cause == failure {
 				require.ErrorIs(t, err, failure)
+				edge.SendEnd()
+				c.crossStepDrains.Wait()
+				require.Len(t, edge.Ch2, 1)
+				return
 			}
 
 			const batches = 5

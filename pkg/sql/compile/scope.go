@@ -602,7 +602,11 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 
 	// Merge Run normally.
 	retireUnstarted := func(scope *Scope, cause error) error {
-		c.drainCrossStepInputs(scope)
+		// A failure cancels the other steps as soon as this scope has returned it.
+		// Draining before that would let them run on, and fail first.
+		if process.IsPipelineCancellationError(cause) {
+			c.drainCrossStepInputs(scope)
+		}
 		return cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
 	}
 	var wg sync.WaitGroup
@@ -923,9 +927,9 @@ const crossStepDrainCheckInterval = time.Second
 // all its readers stops for all of them when one aborts.
 //
 // It must be called before the tree is cleaned. Only runOnce waits for the
-// drain: the scope must report a failure at once, because that is what cancels
-// the senders. A step that panicked leaves its edges open, so the drain gives up
-// once every step has returned.
+// drain: a failure found later in this step must not wait for the senders. A
+// step that panicked leaves its edges open, so the drain gives up once every
+// step has returned.
 func (c *Compile) drainCrossStepInputs(tree *Scope) {
 	inputs := tree.crossStepInputs(nil)
 	if len(inputs) == 0 {
