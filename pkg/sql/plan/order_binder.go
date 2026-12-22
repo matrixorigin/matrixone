@@ -26,13 +26,15 @@ import (
 )
 
 // distinctOrderBinder binds an ORDER BY expression against the output of a
-// DISTINCT projection. It deliberately exposes only select-list aliases and
-// directly selected columns; it never falls back to the input-table scope.
+// materialized projection. It exposes only select-list aliases, directly
+// selected columns and supported directly selected aggregate operands.
 type distinctOrderBinder struct {
 	baseBinder
 	projectColBySource         map[[2]int32][]SelectField
 	projectMergedUsingBySource map[string][]SelectField
 	sourceProjects             []*plan.Expr
+	aliasFirst                 bool
+	groupingOrder              bool
 }
 
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
@@ -40,12 +42,16 @@ var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER B
 var _ Binder = (*distinctOrderBinder)(nil)
 
 func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBinder {
-	b := &distinctOrderBinder{}
+	return newMaterializedOrderBinder(projectionBinder, false)
+}
+
+func newMaterializedOrderBinder(projectionBinder *ProjectionBinder, aliasFirst bool) *distinctOrderBinder {
+	b := &distinctOrderBinder{aliasFirst: aliasFirst}
 	b.sysCtx = projectionBinder.sysCtx
 	b.builder = projectionBinder.builder
 	b.ctx = projectionBinder.ctx
 	b.impl = b
-	if b.ctx.normalizeGroupingSetDistinct {
+	if b.ctx.normalizeGroupingSetDistinct || aliasFirst {
 		// A generated grouping-set branch retains its source bindings.
 		// Only directly selected columns, including syntactic merged USING
 		// columns recorded during unfolding, participate in source lookup.
@@ -53,7 +59,7 @@ func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBi
 		// The generated branch normalizes each visible slot through a separate
 		// reference to the materialized projection. Compare the expressions that
 		// produced those slots, while they still carry the group-output identity.
-		if nodeID, ok := b.builder.tag2NodeID[b.ctx.projectTag]; ok {
+		if nodeID, ok := b.builder.tag2NodeID[b.ctx.projectTag]; b.ctx.normalizeGroupingSetDistinct && ok {
 			node := b.builder.qry.Nodes[nodeID]
 			if node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 {
 				input := b.builder.qry.Nodes[node.Children[0]]
@@ -165,6 +171,14 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 }
 
 func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if fn, ok := astExpr.(*tree.FuncExpr); ok && b.groupingOrder &&
+		fn.FuncName != nil && fn.FuncName.Compare() == "grouping" {
+		pos, err := b.directGroupingOrderOperandPosition(fn)
+		if err != nil {
+			return nil, err
+		}
+		return b.projectColRef(pos)
+	}
 	if _, ok := astExpr.(*tree.FullTextMatchExpr); ok {
 		return nil, errDistinctOrderNotProjected
 	}
@@ -182,7 +196,7 @@ func (b *distinctOrderBinder) BindColRef(astExpr *tree.UnresolvedName, depth int
 func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, isRoot bool) (int32, error) {
 	if astExpr.NumParts == 1 {
 		name := astExpr.ColName()
-		if isRoot {
+		if isRoot || b.aliasFirst {
 			if b.ctx.aliasFrequency[name] > 1 {
 				return 0, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", name)
 			}
@@ -301,19 +315,29 @@ func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 	return makeProjectColRef(b.ctx, pos), nil
 }
 
+// directGroupingOrderOperandPosition resolves an already selected call without
+// visiting its arguments as independent DISTINCT operands. The full AST
+// identifies the aggregate options or GROUPING argument provenance.
+func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.FuncExpr) (int32, error) {
+	qualified, err := b.ctx.qualifyColumnNames(cloneTreeExpr(astExpr), NoAlias)
+	if err != nil {
+		return 0, err
+	}
+	for _, field := range b.ctx.projectByAst {
+		if orderExprEqual(qualified, field.ast) {
+			return field.pos, nil
+		}
+	}
+	return 0, errDistinctOrderNotProjected
+}
+
 func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _ int32, _ bool) (*plan.Expr, error) {
-	if b.ctx.normalizeGroupingSetDistinct && name == NameGroupConcat {
-		qualified, err := b.ctx.qualifyColumnNames(cloneTreeExpr(astExpr), NoAlias)
+	if b.ctx.normalizeGroupingSetDistinct && (name == NameGroupConcat || b.groupingOrder) {
+		pos, err := b.directGroupingOrderOperandPosition(astExpr)
 		if err != nil {
 			return nil, err
 		}
-		// Read a direct aggregate operand from the visible branch projection.
-		// Full AST comparison preserves DISTINCT, separator and ORDER BY options.
-		for _, field := range b.ctx.projectByAst {
-			if orderExprEqual(qualified, field.ast) {
-				return b.projectColRef(field.pos)
-			}
-		}
+		return b.projectColRef(pos)
 	}
 	return nil, errDistinctOrderNotProjected
 }

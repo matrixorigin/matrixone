@@ -6743,6 +6743,191 @@ func TestGroupConcatGroupingSetOrderSpecialStorage(t *testing.T) {
 	}
 }
 
+func TestGroupingSetPhysicalGroupKeyIndependentSlots(t *testing.T) {
+	for _, distinct := range []string{"", "DISTINCT "} {
+		t.Run("SELECT "+distinct, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			mock.ctxt.dbs["d"] = true
+			mock.ctxt.objects["t"].SchemaName = "d"
+			mock.ctxt.tables["t"].Cols[0].Name = "e"
+			mock.ctxt.tables["t"].Cols[0].Typ = plan.Type{Id: int32(types.T_enum), Enumvalues: "9,2"}
+			p, err := runOneStmt(mock, t, "SELECT "+distinct+"t.e AS ea, d.t.e AS eb, GROUP_CONCAT(v) AS g "+
+				"FROM d.t GROUP BY GROUPING SETS ((1), (2)) ORDER BY ABS(ea)")
+			require.NoError(t, err)
+			query := p.GetQuery()
+			require.Equal(t, []string{"ea", "eb", "g"}, query.Headings)
+			requireGroupConcatGroupingSetCalls(t, query, 1)
+			branches := 0
+			for _, node := range query.Nodes {
+				if node.NodeType != plan.Node_AGG || len(node.AggList) == 0 || len(node.GroupingFlag) < 2 {
+					continue
+				}
+				if node.GroupingFlag[0] || !node.GroupingFlag[1] {
+					continue
+				}
+				// ea and its raw payload are omitted. Only eb's active raw
+				// ordinal can distinguish its two non-null groups.
+				require.Len(t, node.GroupBy, len(node.GroupingFlag))
+				require.GreaterOrEqual(t, len(node.GroupBy), 4)
+				require.False(t, node.GroupingFlag[2])
+				require.NotContains(t, node.GroupByHashKey, int32(2))
+				activeKeys := 0
+				for _, key := range node.GroupByHashKey {
+					if node.GroupingFlag[key] {
+						require.Equal(t, int32(types.T_enum), node.GroupBy[key].Typ.Id)
+						activeKeys++
+					} else {
+						require.EqualValues(t, 0, key, "only the omitted source equality slot may be hashed")
+					}
+				}
+				require.Equal(t, 1, activeKeys)
+				branches++
+			}
+			require.Equal(t, 1, branches)
+		})
+	}
+}
+
+func TestGroupConcatGroupingSetDistinctComposedSpecialStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  plan.Type
+		raw  types.T
+	}{
+		{"enum", plan.Type{Id: int32(types.T_enum), Enumvalues: ",9,2"}, types.T_uint16},
+		{"set", plan.Type{Id: int32(types.T_uint64), Enumvalues: ",9,2"}, types.T_uint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newMock := func() *MockOptimizer {
+				mock := newGroupConcatGroupingSetOptimizer()
+				mock.ctxt.tables["t"].Cols[0].Name = "e"
+				mock.ctxt.tables["t"].Cols[0].Typ = tc.typ
+				return mock
+			}
+			for _, order := range []struct {
+				selection, expr string
+				headings        []string
+				cols            []int32
+			}{
+				{"e, GROUP_CONCAT(v) AS g", "ABS(e) + LENGTH(GROUP_CONCAT(v))", []string{"e", "g"}, []int32{2, 1}},
+				{"e, GROUPING(e) AS grp, GROUP_CONCAT(v) AS g", "grp + ABS(e) + LENGTH(GROUP_CONCAT(v))", []string{"e", "grp", "g"}, []int32{1, 3, 2}},
+				{"e, GROUPING(e) AS grp, GROUP_CONCAT(v) AS g", "GROUPING(e) + ABS(e)", []string{"e", "grp", "g"}, []int32{1, 3}},
+				{"e, GROUPING(e) AS grp, GROUP_CONCAT(v) AS g", "GROUPING(e) + ABS(e) + LENGTH(GROUP_CONCAT(v))", []string{"e", "grp", "g"}, []int32{1, 3, 2}},
+				{"e, GROUPING(e) AS grp, GROUP_CONCAT(v) AS g", "GROUPING(e) + ABS(e) + LENGTH(e) + LENGTH(GROUP_CONCAT(v))", []string{"e", "grp", "g"}, []int32{1, 3, 0, 2}},
+				{"e, GROUPING(e) AS grp, GROUP_CONCAT(v) AS g, COUNT(*) AS c", "GROUPING(e) + ABS(e) + COUNT(*)", []string{"e", "grp", "g", "c"}, []int32{1, 4, 3}},
+			} {
+				t.Run(order.expr, func(t *testing.T) {
+					p, err := runOneStmt(newMock(), t, "SELECT DISTINCT "+order.selection+" FROM t GROUP BY e WITH ROLLUP ORDER BY "+order.expr)
+					require.NoError(t, err)
+					query := p.GetQuery()
+					require.Equal(t, order.headings, query.Headings)
+					width := len(order.headings)
+					require.Len(t, query.Nodes[query.Steps[0]].ProjectList, width)
+					requireGroupConcatGroupingSetCalls(t, query, 1)
+					var equality []int32
+					for i := range order.headings {
+						equality = append(equality, int32(i))
+					}
+					distinctAggs := 0
+					for _, node := range query.Nodes {
+						if node.NodeType == plan.Node_UNION_ALL {
+							require.Len(t, node.ProjectList, width+1)
+							require.Equal(t, int32(tc.raw), node.ProjectList[width].Typ.Id)
+						}
+						if node.NodeType == plan.Node_AGG && len(node.AggList) == 0 && len(node.GroupBy) == width+1 {
+							require.Equal(t, equality, node.GroupByHashKey)
+							distinctAggs++
+						}
+					}
+					require.Equal(t, 3, distinctAggs)
+					key := groupingSetDerivedSortKey(t, query, 0)
+					var cols []int32
+					absCalls := 0
+					require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
+						if col := expr.GetCol(); col != nil {
+							cols = append(cols, col.ColPos)
+							if int(col.ColPos) == width {
+								require.Equal(t, int32(tc.raw), expr.Typ.Id)
+							}
+						}
+						if expr.GetF().GetFunc().GetObjName() == "abs" {
+							absCalls++
+							require.NoError(t, visitPlanExprTree(expr, func(arg *plan.Expr) error {
+								if col := arg.GetCol(); col != nil {
+									require.EqualValues(t, width, col.ColPos, "ABS must read the raw payload")
+								}
+								return nil
+							}))
+						}
+						return nil
+					}))
+					require.Equal(t, 1, absCalls)
+					require.Equal(t, order.cols, cols)
+				})
+			}
+			for _, order := range []struct{ selection, expr string }{
+				{"e", "ABS(e) + LENGTH(GROUP_CONCAT(v))"},
+				{"e, GROUP_CONCAT(v) AS g", "GROUPING(e) + ABS(e)"},
+			} {
+				t.Run("reject "+order.expr, func(t *testing.T) {
+					_, err := runOneStmt(newMock(), t, "SELECT DISTINCT "+order.selection+" FROM t GROUP BY e WITH ROLLUP ORDER BY "+order.expr)
+					require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+				})
+			}
+		})
+	}
+}
+
+func TestGroupConcatGroupingSetMixedStorageVolatileAlias(t *testing.T) {
+	for _, order := range []string{"ABS(e) + 100 * ABS(g)", "ABS(t.e) + 100 * ABS(g)"} {
+		t.Run(order, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			mock.ctxt.tables["t"].Cols[0].Name = "e"
+			mock.ctxt.tables["t"].Cols[0].Typ = plan.Type{Id: int32(types.T_enum), Enumvalues: ",9,2"}
+			p, err := runOneStmt(mock, t, "SELECT e, LENGTH(GROUP_CONCAT(v)) + RAND() AS g FROM t GROUP BY e WITH ROLLUP ORDER BY "+order)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			require.Equal(t, []string{"e", "g"}, query.Headings)
+			require.Len(t, query.Nodes[query.Steps[0]].ProjectList, 2)
+			requireGroupConcatGroupingSetCalls(t, query, 1)
+			key := groupingSetDerivedSortKey(t, query, 0)
+			var cols []int32
+			require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
+				if col := expr.GetCol(); col != nil {
+					cols = append(cols, col.ColPos)
+					if col.ColPos != 1 {
+						require.Equal(t, int32(types.T_uint16), expr.Typ.Id)
+					}
+				}
+				return nil
+			}))
+			require.Len(t, cols, 2)
+			require.GreaterOrEqual(t, cols[0], int32(2))
+			require.EqualValues(t, 1, cols[1])
+			branches := 0
+			for _, node := range query.Nodes {
+				if node.NodeType != plan.Node_UNION_ALL {
+					continue
+				}
+				for _, child := range node.Children {
+					calls := 0
+					for _, project := range query.Nodes[child].ProjectList {
+						require.NoError(t, visitPlanExprTree(project, func(expr *plan.Expr) error {
+							if expr.GetF().GetFunc().GetObjName() == "rand" {
+								calls++
+							}
+							return nil
+						}))
+					}
+					require.Equal(t, 1, calls)
+					branches++
+				}
+			}
+			require.Equal(t, 2, branches)
+		})
+	}
+}
+
 // Ignore duplicate-elimination aggregates when counting grouping branches.
 func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBranch int) {
 	t.Helper()

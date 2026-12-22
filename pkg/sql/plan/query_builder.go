@@ -3663,21 +3663,36 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					storageOrders = builder.groupingSetStorageOrders(binder.ctx, astOrderBy, groupingOrderResolve, visible, distinct)
 					if !distinct {
 						for _, order := range storageOrders {
-							if !order.existing {
+							if !order.existing && !order.materialized {
 								groupingOrderResolve.hiddenIdx[order.index] = hiddenResultLen
 								hiddenResultLen++
 							}
 						}
 					}
 				}
-				if distinct {
-					payloads, err := builder.bindGroupingSetDistinctStorage(binder.ctx, storageOrders)
-					if idx == 0 {
-						hiddenResultLen += len(binder.ctx.mysqlSpecialRawProjectPositions)
-					}
-					return payloads, err
+				if len(storageOrders) == 0 {
+					return nil, nil
 				}
-				return builder.bindGroupingSetStorageOrders(binder, astOrderBy, groupingOrderResolve, storageOrders, visible)
+				rawGroups := make(map[int32]int32)
+				payloads := make(map[int32]int32)
+				var materializedOrders []groupingSetStorageOrder
+				if distinct {
+					materializedOrders = storageOrders
+				} else {
+					if err := builder.bindGroupingSetStorageOrders(binder, astOrderBy, groupingOrderResolve, storageOrders, visible, rawGroups, payloads); err != nil {
+						return nil, err
+					}
+					for _, order := range storageOrders {
+						if order.materialized {
+							materializedOrders = append(materializedOrders, order)
+						}
+					}
+				}
+				err := builder.bindGroupingSetRawStorage(binder.ctx, materializedOrders, rawGroups, payloads)
+				if idx == 0 {
+					hiddenResultLen += len(binder.ctx.mysqlSpecialRawProjectPositions)
+				}
+				return payloads, err
 			}
 		}
 		nodeID, err = builder.bindSelectWithGroupingOrder(slt, subCtx, isRoot, bindStorageOrders)
@@ -4086,8 +4101,34 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				continue
 			}
 
+			var storageOrder *groupingSetStorageOrder
+			for i := range storageOrders {
+				if storageOrders[i].index == oi {
+					storageOrder = &storageOrders[i]
+					break
+				}
+			}
 			var expr *plan.Expr
 			switch {
+			case storageOrder != nil && storageOrder.rawExpr != nil &&
+				(storageOrder.materialized || groupingOrderResolve.bindDistinct[oi]):
+				// Bind the mixed key to materialized values, including raw shadows.
+				// GROUPING and direct aggregate operands retain their visible slots;
+				// a volatile visible alias is evaluated only in its branch.
+				branchCtx := subCtxList[0]
+				binder := newMaterializedOrderBinder(NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx)), !distinct)
+				binder.groupingOrder = distinct
+				branchExpr, bindErr := binder.BindExpr(storageOrder.rawExpr, 0, true)
+				if bindErr != nil {
+					if bindErr == errDistinctOrderNotProjected {
+						return 0, moerr.NewSyntaxError(builder.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+					}
+					return 0, bindErr
+				}
+				expr, bindErr = remapGroupingSetDistinctOrderExpr(builder.GetContext(), branchExpr, branchCtx, ctx, resultLen, true)
+				if bindErr != nil {
+					return 0, bindErr
+				}
 			case groupingOrderResolve != nil && oi < len(groupingOrderResolve.hiddenIdx) && groupingOrderResolve.hiddenIdx[oi] >= 0:
 				// Reference to a hidden grouping-set sort key. Hidden projections
 				// occupy the star-expanded projection tail [resultLen, projectLen);
@@ -4194,11 +4235,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				// Bind only those operand occurrences whose typed scalar
 				// contract consumes storage through their raw shadows.
 				sortExpr := order.Expr
-				for _, storageOrder := range storageOrders {
-					if storageOrder.index == oi && storageOrder.rawExpr != nil {
-						sortExpr = storageOrder.rawExpr
-						break
-					}
+				if storageOrder != nil && storageOrder.rawExpr != nil {
+					sortExpr = storageOrder.rawExpr
 				}
 				expr, err = distinctBranchOrderBinder.BindExpr(sortExpr)
 				if err != nil {
@@ -8198,9 +8236,15 @@ func remapGroupingSetDistinctOrderExpr(
 	resultLen int,
 	allowWholeProjection bool,
 ) (*plan.Expr, error) {
-	if col := expr.GetCol(); col != nil && col.RelPos == branchCtx.projectTag &&
-		col.ColPos >= 0 && int(col.ColPos) < resultLen {
-		return GetColExpr(unionCtx.projects[col.ColPos].Typ, unionCtx.projectTag, col.ColPos), nil
+	if col := expr.GetCol(); col != nil && col.RelPos == branchCtx.projectTag && col.ColPos >= 0 {
+		if int(col.ColPos) < resultLen {
+			return GetColExpr(unionCtx.projects[col.ColPos].Typ, unionCtx.projectTag, col.ColPos), nil
+		}
+		for _, raw := range branchCtx.mysqlSpecialRawProjectPositions {
+			if col.ColPos == raw && int(raw) < len(unionCtx.projects) {
+				return GetColExpr(unionCtx.projects[raw].Typ, unionCtx.projectTag, raw), nil
+			}
+		}
 	}
 
 	exprKey, err := projectExprKey(expr)
@@ -8530,10 +8574,28 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 // groupingSetStorageOrder records a scalar key whose selected operands need
 // their special-type numeric representation before the grouping-set UNION.
 type groupingSetStorageOrder struct {
-	index    int
-	columns  []int32
-	existing bool
-	rawExpr  tree.Expr
+	index        int
+	columns      []int32
+	existing     bool
+	materialized bool
+	rawExpr      tree.Expr
+}
+
+// groupingSetStorageProbe binds selected aggregate and GROUPING calls as
+// synthetic columns, just like the other selected operands. Their arguments
+// belong to the branch's materialized result rather than the sort expression.
+type groupingSetStorageProbe struct {
+	*GeneratedColBinder
+	calls map[*tree.FuncExpr]*tree.UnresolvedName
+}
+
+func (b *groupingSetStorageProbe) BindExpr(expr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if fn, ok := expr.(*tree.FuncExpr); ok {
+		if name, found := b.calls[fn]; found {
+			return b.BindColRef(name, depth, isRoot)
+		}
+	}
+	return b.GeneratedColBinder.BindExpr(expr, depth, isRoot)
 }
 
 // groupingSetStorageOrders uses the regular scalar binder's overload and
@@ -8559,10 +8621,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 	if len(special) == 0 {
 		return nil
 	}
-	var distinctBinder *distinctOrderBinder
-	if distinct {
-		distinctBinder = newDistinctOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)))
-	}
+	operandBinder := newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
 	var result []groupingSetStorageOrder
 	for i, order := range orders {
 		switch unwrapParenExpr(order.Expr).(type) {
@@ -8581,48 +8640,46 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		var operands []operand
 		var probeNames []string
 		var probeTypes []plan.Type
+		calls := make(map[*tree.FuncExpr]*tree.UnresolvedName)
 		var referenced []int32
 		available := true
+		materialized := false
 		walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
 			switch node := node.(type) {
 			case *tree.Subquery:
 				available = false
 			case *tree.FuncExpr:
 				name := sqlcompat.ToLower(windowFuncAstName(node))
+				if node.WindowSpec == nil && distinct && (name == "grouping" || name == NameGroupConcat ||
+					(resolve.bindDistinct[i] && function.GetFunctionIsAggregateByName(name))) {
+					pos, err := operandBinder.directGroupingOrderOperandPosition(node)
+					if err != nil || pos < 0 || int(pos) >= visible {
+						available = false
+						return false
+					}
+					probeName := fmt.Sprintf("column_%d", len(operands))
+					operands = append(operands, operand{pos: pos})
+					probeNames = append(probeNames, probeName)
+					probeTypes = append(probeTypes, columnTypes[pos])
+					calls[node] = tree.NewUnresolvedColName(probeName)
+					return false
+				}
 				if node.WindowSpec != nil || name == "grouping" ||
 					function.GetFunctionIsAggregateByName(name) || function.GetFunctionIsWinFunByName(name) {
 					available = false
 				}
 			case *tree.UnresolvedName:
-				pos := int32(-1)
-				if distinctBinder != nil {
-					var err error
-					pos, err = distinctBinder.projectColPosition(node, false)
-					if err != nil {
-						available = false
-						break
-					}
-				} else if node.NumParts == 1 {
-					if alias := ctx.aliasMap[node.ColName()]; alias != nil {
-						pos = alias.idx
-					}
-				}
-				if pos < 0 {
-					for _, field := range ctx.projectByAst {
-						name, ok := unwrapParenExpr(field.ast).(*tree.UnresolvedName)
-						if !ok || field.pos >= int32(visible) || field.aliasName != "" && node.NumParts == 1 {
-							continue
-						}
-						if node.ColName() == name.ColName() &&
-							(node.NumParts == 1 || orderExprEqual(node, name)) {
-							pos = field.pos
-							break
-						}
-					}
-				}
-				if pos < 0 || int(pos) >= visible {
+				pos, err := operandBinder.projectColPosition(node, false)
+				if err != nil || pos < 0 || int(pos) >= visible {
 					available = false
 					break
+				}
+				if !distinct && node.NumParts == 1 {
+					if alias := ctx.aliasMap[node.ColName()]; alias != nil && alias.idx == pos {
+						if _, direct := unwrapParenExpr(alias.astExpr).(*tree.UnresolvedName); !direct {
+							materialized = true
+						}
+					}
 				}
 				if special[pos] {
 					referenced = append(referenced, pos)
@@ -8641,7 +8698,11 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if !available || len(referenced) == 0 {
 			continue
 		}
-		probe := NewGeneratedColBinder(builder.GetContext(), probeNames, probeTypes)
+		probe := &groupingSetStorageProbe{
+			GeneratedColBinder: NewGeneratedColBinder(builder.GetContext(), probeNames, probeTypes),
+			calls:              calls,
+		}
+		probe.impl = probe
 		bound, err := probe.BindExpr(expr, 0, true)
 		if err != nil {
 			// If the scalar cannot be classified without its query scope,
@@ -8652,7 +8713,9 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			continue
 		}
 		for _, operand := range operands {
-			*operand.name = operand.original
+			if operand.name != nil {
+				*operand.name = operand.original
+			}
 		}
 		var columns []int32
 		var visit func(*plan.Expr)
@@ -8677,7 +8740,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			}
 			if col := expr.GetCol(); col != nil && col.ColPos >= 0 && int(col.ColPos) < len(operands) {
 				operand := operands[col.ColPos]
-				if special[operand.pos] {
+				if operand.name != nil && special[operand.pos] {
 					operand.name.StoredValue = true
 					if !slices.Contains(columns, operand.pos) {
 						columns = append(columns, operand.pos)
@@ -8690,7 +8753,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		}
 		visit(bound)
 		if len(columns) > 0 {
-			result = append(result, groupingSetStorageOrder{index: i, columns: columns, existing: resolve.hiddenIdx[i] >= 0, rawExpr: expr})
+			result = append(result, groupingSetStorageOrder{index: i, columns: columns, existing: resolve.hiddenIdx[i] >= 0, materialized: materialized, rawExpr: expr})
 		}
 	}
 	return result
@@ -8721,17 +8784,12 @@ func retainGroupingSetRawGroup(
 	return rawPos, true
 }
 
-// DISTINCT must deduplicate exactly the visible row. Keep the requested
-// ordinal/bitmap as an equality-neutral representative so the derived sort
-// expression can read the original numeric value after deduplication.
-func (builder *QueryBuilder) bindGroupingSetDistinctStorage(
-	ctx *BindContext, orders []groupingSetStorageOrder,
-) (map[int32]int32, error) {
-	if len(orders) == 0 {
-		return nil, nil
-	}
-	rawGroups := make(map[int32]int32)
-	payloads := make(map[int32]int32)
+// Keep the requested ordinal/bitmap as an equality-neutral representative
+// so the derived sort expression can read the original numeric value after
+// materialization (and, for DISTINCT, visible-row deduplication).
+func (builder *QueryBuilder) bindGroupingSetRawStorage(
+	ctx *BindContext, orders []groupingSetStorageOrder, rawGroups, payloads map[int32]int32,
+) error {
 	for _, order := range orders {
 		for _, pos := range order.columns {
 			typ := ctx.mysqlSpecialOrderTypeForProject(pos)
@@ -8754,12 +8812,12 @@ func (builder *QueryBuilder) bindGroupingSetDistinctStorage(
 				var err error
 				raw, err = makeMySQLSpecialNumericValue(builder.GetContext(), ctx.projects[pos], typ)
 				if err != nil {
-					return nil, err
+					return err
 				}
 				ok = true
 			}
 			if !ok {
-				return nil, newNonReversibleMySQLSpecialOrderError(builder.GetContext())
+				return newNonReversibleMySQLSpecialOrderError(builder.GetContext())
 			}
 			// Set-operation coercion must see a numeric payload, independent
 			// of the visible column's ENUM/SET display metadata.
@@ -8767,7 +8825,7 @@ func (builder *QueryBuilder) bindGroupingSetDistinctStorage(
 				var err error
 				raw, err = appendCastBeforeExpr(builder.GetContext(), raw, plan.Type{Id: int32(types.T_uint16)})
 				if err != nil {
-					return nil, err
+					return err
 				}
 			} else {
 				raw = DeepCopyExpr(raw)
@@ -8786,24 +8844,39 @@ func (builder *QueryBuilder) bindGroupingSetDistinctStorage(
 			builder.nameByColRef[[2]int32{ctx.projectTag, rawPos}] = ctx.headings[pos]
 		}
 	}
-	return payloads, nil
+	return nil
 }
 
 // bindGroupingSetStorageOrders materializes the remaining numeric sort keys
 // while the branch's group and aggregate bindings are still in scope.
 func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 	binder *ProjectionBinder, orders tree.OrderBy, resolve *groupingSetOrderResolution,
-	storageOrders []groupingSetStorageOrder, visible int,
-) (map[int32]int32, error) {
+	storageOrders []groupingSetStorageOrder, visible int, rawGroups, payloads map[int32]int32,
+) error {
 	ctx := binder.ctx
 	if len(storageOrders) == 0 {
-		return nil, nil
+		return nil
 	}
-	var payloads map[int32]int32
-	rawGroups := make(map[int32]int32)
 	originalGroupByAst := ctx.groupByAst
 	defer func() { ctx.groupByAst = originalGroupByAst }()
+	ctx.groupByAst = maps.Clone(ctx.groupByAst)
 	for _, order := range storageOrders {
+		if order.materialized {
+			if order.existing {
+				// The earlier AST rewrite reserved a hidden branch column.
+				// Keep its position stable but discard the duplicated key.
+				pos := int32(visible + resolve.hiddenIdx[order.index])
+				oldKey, err := projectExprKey(ctx.projects[pos])
+				if err != nil {
+					return err
+				}
+				if ctx.projectByExpr[oldKey] == pos {
+					delete(ctx.projectByExpr, oldKey)
+				}
+				ctx.projects[pos] = makePlan2Int64ConstExprWithType(0)
+			}
+			continue
+		}
 		// Grouping may retain a display value. Keep its original storage
 		// representative for numeric sort operands, including ambiguous SET
 		// labels, without changing the original group's equality key.
@@ -8812,10 +8885,6 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 			col := ctx.projects[pos].GetCol()
 			if col == nil || col.RelPos != ctx.groupTag {
 				continue
-			}
-			if payloads == nil {
-				payloads = make(map[int32]int32)
-				ctx.groupByAst = maps.Clone(ctx.groupByAst)
 			}
 			if _, ok := retainGroupingSetRawGroup(ctx, col.ColPos, rawGroups, payloads); ok {
 				needsPayload = true
@@ -8831,17 +8900,17 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 		}
 		qualified, err := ctx.qualifyColumnNames(cloneTreeExpr(orders[order.index].Expr), AliasBeforeColumn)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		key, err := binder.BindExpr(qualified, 0, true)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		pos := int32(visible + resolve.hiddenIdx[order.index])
 		if order.existing {
 			oldKey, err := projectExprKey(ctx.projects[pos])
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if ctx.projectByExpr[oldKey] == pos {
 				delete(ctx.projectByExpr, oldKey)
@@ -8849,7 +8918,7 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 			ctx.projects[pos] = key
 		} else {
 			if int(pos) != len(ctx.projects) {
-				return nil, moerr.NewInternalError(builder.GetContext(), "grouping-set storage order projection is out of sequence")
+				return moerr.NewInternalError(builder.GetContext(), "grouping-set storage order projection is out of sequence")
 			}
 			ctx.projects = append(ctx.projects, key)
 			heading := tree.String(qualified, dialect.MYSQL)
@@ -8858,13 +8927,13 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 		}
 		exprKey, err := projectExprKey(key)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if _, exists := ctx.projectByExpr[exprKey]; !exists {
 			ctx.projectByExpr[exprKey] = pos
 		}
 	}
-	return payloads, nil
+	return nil
 }
 
 // qualifyGroupingOrderExpr clones astExpr and canonicalizes it the same way a
@@ -9493,7 +9562,7 @@ func (builder *QueryBuilder) appendAggNode(
 		}
 	}
 	if physical != nil {
-		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical, groupingFlags)
 		if err != nil {
 			return
 		}
