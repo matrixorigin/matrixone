@@ -171,6 +171,10 @@ func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
 	proc := NewMockCompilerContext(true).GetProcess()
 	def := &TableDef{Cols: []*ColDef{{Name: "data_type"}, {Name: "column_type"}}}
 	projection, _, _ := strings.Cut(queryPublicationMetadataSQL("columns", def), " from ")
+	_, ordinary, ok := strings.Cut(sysview.InformationSchemaColumnsDataTypeDDL(), " as IS_NULLABLE,")
+	require.True(t, ok)
+	ordinary, _, ok = strings.Cut(ordinary, " as DATA_TYPE,")
+	require.True(t, ok)
 	for _, tc := range []struct {
 		name, members, dataType, columnType string
 		typ                                 types.Type
@@ -178,10 +182,14 @@ func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
 	}{
 		{name: "empty SET member", typ: types.T_uint64.ToType(), collation: types.EnumCollationUTF8Bin,
 			dataType: "set", columnType: "SET('')"},
+		{name: "SET with empty member", typ: types.T_uint64.ToType(), members: ",a", collation: types.EnumCollationUTF8Bin,
+			dataType: "set", columnType: "SET('','a')"},
 		{name: "legacy SET", typ: types.T_uint64.ToType(), members: "red,green",
 			dataType: "set", columnType: "SET('red','green')"},
 		{name: "unsigned integer", typ: types.New(types.T_uint64, 64, 0),
-			dataType: "bigint unsigned", columnType: "BIGINT UNSIGNED(64)"},
+			dataType: "bigint", columnType: "BIGINT UNSIGNED(64)"},
+		{name: "boolean", typ: types.T_bool.ToType(), dataType: "tinyint", columnType: "BOOL(0)"},
+		{name: "signed integer", typ: types.New(types.T_int64, 64, 0), dataType: "bigint", columnType: "BIGINT(64)"},
 		{name: "empty ENUM member", typ: types.T_enum.ToType(),
 			dataType: "enum", columnType: "ENUM('')"},
 		{name: "geometry", typ: types.T_geometry.ToType(), members: "POINT;SRID=4326",
@@ -195,13 +203,14 @@ func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
 			require.NoError(t, err)
 			typeLiteral := "unhex('" + hex.EncodeToString(encoded) + "')"
 			sql := strings.NewReplacer("type_bin", typeLiteral, "members", sqlquote.String(tc.members)).Replace(projection)
+			sql += ", " + strings.NewReplacer("mc.atttyp", typeLiteral, "mc.attr_enum", sqlquote.String(tc.members)).Replace(ordinary)
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
 			exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
-			require.Len(t, exprs, 2)
+			require.Len(t, exprs, 3)
 			binder := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil)
-			for i, want := range []string{tc.dataType, tc.columnType} {
+			for i, want := range []string{tc.dataType, tc.columnType, tc.dataType} {
 				expr, err := binder.BindExpr(exprs[i].Expr, 0, true)
 				require.NoError(t, err)
 				executor, err := colexec.NewExpressionExecutor(proc, expr)

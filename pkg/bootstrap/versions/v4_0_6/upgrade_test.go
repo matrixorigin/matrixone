@@ -100,7 +100,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, sysview.InformationDBConst, columnsDataType.Schema)
 	require.Equal(t, "COLUMNS", columnsDataType.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
-	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), columnsDataType.UpgSql)
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
 
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
@@ -167,8 +167,8 @@ func TestUpgradeColumnsDeclaredMetadataViewIsIdempotent(t *testing.T) {
 	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
 }
 
-func TestUpgradeInformationSchemaColumnsIsIdempotent(t *testing.T) {
-	entry := upgradeInformationSchemaColumns()
+func TestUpgradeColumnsDataTypeViewIsIdempotent(t *testing.T) {
+	entry := upgradeColumnsDataTypeView()
 	definition := sysview.InformationSchemaColumnsDDL
 	var ddl []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
@@ -191,7 +191,7 @@ func TestUpgradeInformationSchemaColumnsIsIdempotent(t *testing.T) {
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
-	require.Contains(t, definition, "lower(case when length(mc.attr_enum) > 0 then")
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), definition)
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
@@ -381,7 +381,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	for _, entry := range entries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
-	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), views["columns"])
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), views["columns"])
 	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, views["statistics"])
 	require.Equal(t, []string{
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
@@ -400,6 +400,8 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
 		"DROP VIEW IF EXISTS information_schema.COLUMN_STATISTICS;",
 		sysview.InformationSchemaColumnStatisticsDDL,
+		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		sysview.InformationSchemaColumnsDataTypeDDL(),
 	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).

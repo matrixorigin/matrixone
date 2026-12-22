@@ -160,6 +160,30 @@ const (
 	columnUTF8MB4CollationCases    = "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL"
 )
 
+// historicalColumnsDataTypeSQL is the DATA_TYPE expression shipped in v4.2.9.
+const historicalColumnsDataTypeSQL = "(case when length(mc.attr_enum) > 0 then " +
+	"  (case when mo_show_visible_bin(mc.atttyp,2) = 'GEOMETRY' then " +
+	"    upper(case when upper(split_part(mc.attr_enum, ';', 1)) like 'SRID=%' then 'GEOMETRY' else split_part(mc.attr_enum, ';', 1) end) " +
+	"  else upper(split_part(mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum), '(', 1)) end) " +
+	" else mo_show_visible_bin(mc.atttyp,2) end)"
+
+// InformationSchemaColumnDataTypeSQL reports the connector-visible base type
+// for both ordinary and query publication columns. The enum/set formatter
+// also consults the encoded type, distinguishing a SET with a single empty
+// member from uint64 even when its stored member string is empty.
+func InformationSchemaColumnDataTypeSQL(encodedType, members string) string {
+	normal := "mo_show_visible_bin(" + encodedType + ",2)"
+	declared := "coalesce(mo_show_visible_bin_enum(" + encodedType + "," + members + ")," + normal + ")"
+	return "case when " + normal + " = 'BOOL' then 'tinyint' else lower(split_part(split_part(" + declared + ", '(', 1), ' ', 1)) end"
+}
+
+// InformationSchemaColumnsDataTypeDDL is the offset 13 COLUMNS definition.
+// Preserve the earlier migration definitions when refreshing DATA_TYPE.
+func InformationSchemaColumnsDataTypeDDL() string {
+	return strings.Replace(InformationSchemaColumnsDeclaredMetadataDDL(),
+		historicalColumnsDataTypeSQL, InformationSchemaColumnDataTypeSQL("mc.atttyp", "mc.attr_enum"), 1)
+}
+
 // InformationSchemaColumnsUTF8MB4DDL projects the explicit selector while keeping
 // the original view definition available to released catalog migrations.
 func InformationSchemaColumnsUTF8MB4DDL() string {
@@ -226,12 +250,11 @@ var (
 		"mc.attnum AS ORDINAL_POSITION,"+
 		"mo_show_visible_bin(mc.att_default,1) as COLUMN_DEFAULT,"+
 		"(case when mc.attnotnull != 0 then 'NO' else 'YES' end) as IS_NULLABLE,"+
-		"lower(case when length(mc.attr_enum) > 0 then "+
+		"(case when length(mc.attr_enum) > 0 then "+
 		"  (case when mo_show_visible_bin(mc.atttyp,2) = 'GEOMETRY' then "+
 		"    upper(case when upper(split_part(mc.attr_enum, ';', 1)) like 'SRID=%%' then 'GEOMETRY' else split_part(mc.attr_enum, ';', 1) end) "+
 		"  else upper(split_part(mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum), '(', 1)) end) "+
-		" else (case when upper(mo_show_visible_bin(mc.atttyp,2)) = 'BOOL' then 'TINYINT' "+
-		"  else split_part(mo_show_visible_bin(mc.atttyp,2), ' ', 1) end) end) as DATA_TYPE,"+
+		" else mo_show_visible_bin(mc.atttyp,2) end) as DATA_TYPE,"+
 		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,"+
 		"internal_char_size(mc.atttyp) AS CHARACTER_OCTET_LENGTH,"+
 		"internal_numeric_precision(mc.atttyp) AS NUMERIC_PRECISION,"+

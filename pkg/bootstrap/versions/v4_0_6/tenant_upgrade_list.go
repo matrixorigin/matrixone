@@ -40,12 +40,12 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
-	upgradeInformationSchemaColumns(),
+	upgradeColumnsDataTypeView(),
 }
 
 // Refresh COLUMNS for tenants that already completed the previous v4.0.6 offset.
-func upgradeInformationSchemaColumns() versions.UpgradeEntry {
-	ddl := sysview.InformationSchemaColumnsDeclaredMetadataDDL()
+func upgradeColumnsDataTypeView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaColumnsDataTypeDDL()
 	return versions.UpgradeEntry{
 		Schema:    sysview.InformationDBConst,
 		TableName: "COLUMNS",
@@ -84,7 +84,7 @@ func upgradeColumnsDeclaredMetadataView() versions.UpgradeEntry {
 		UpgSql:    ddl,
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
-			return exists && definition == ddl, err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDataTypeDDL()), err
 		},
 	}
 }
@@ -130,7 +130,7 @@ func upgradeColumnCharsetView() versions.UpgradeEntry {
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			// The catalog stores the lowercase name of the system view.
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
-			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL()), err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL() || definition == sysview.InformationSchemaColumnsDataTypeDDL()), err
 		},
 	}
 }

@@ -32,6 +32,7 @@ from information_schema.COLUMNS
 where TABLE_SCHEMA = DATABASE() and TABLE_NAME = 'doctrine_status' and COLUMN_NAME = 'status';
 drop database doctrine_dbal_4_3_4;
 
+drop publication if exists information_schema_type_pub;
 drop database if exists information_schema_data_type_case;
 create database information_schema_data_type_case;
 create table information_schema_data_type_case.type_probe (
@@ -59,7 +60,9 @@ c_varbinary varbinary(32),
 c_blob blob,
 c_json json,
 c_enum enum('a', 'b'),
-c_set set('a', 'b')
+c_set set('a', 'b'),
+c_empty_set set(''),
+c_set_empty_first set('', 'a')
 );
 select column_name, data_type
 from information_schema.columns
@@ -71,6 +74,28 @@ select column_name, data_type, column_type
 from information_schema.columns
 where table_schema = 'information_schema_data_type_case'
 and table_name = 'type_probe'
-and column_name in ('c_bool', 'c_tiny_unsigned', 'c_small_unsigned', 'c_int_unsigned', 'c_big_unsigned')
+and column_name in ('c_bool', 'c_tiny_unsigned', 'c_small_unsigned', 'c_int_unsigned', 'c_big_unsigned', 'c_set', 'c_set_empty_first')
 order by ordinal_position;
+drop account if exists information_schema_type_reader;
+create account information_schema_type_reader admin_name 'admin' identified by '111';
+create publication information_schema_type_pub database information_schema_data_type_case query
+(select c_big_unsigned, c_bool, c_empty_set, c_set_empty_first from type_probe) account information_schema_type_reader;
+-- @session:id=1&user=information_schema_type_reader:admin&password=111
+create database information_schema_type_sub from sys publication information_schema_type_pub;
+create database information_schema_type_local;
+create table information_schema_type_local.type_probe (c_big_unsigned bigint unsigned, c_bool bool, c_empty_set set(''), c_set_empty_first set('', 'a'));
+select table_schema, column_name, data_type
+from information_schema.columns
+where (table_schema = 'information_schema_type_local' and table_name = 'type_probe')
+or (table_schema = 'information_schema_type_sub' and table_name = 'information_schema_type_pub')
+order by table_schema, ordinal_position;
+select column_name, data_type, column_type
+from information_schema.columns
+where table_schema = 'information_schema_type_sub' and table_name = 'information_schema_type_pub'
+order by ordinal_position;
+drop database information_schema_type_local;
+drop database information_schema_type_sub;
+-- @session
+drop publication information_schema_type_pub;
+drop account information_schema_type_reader;
 drop database information_schema_data_type_case;
