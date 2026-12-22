@@ -558,6 +558,8 @@ func TestProxyUnlockRetryIgnoresNewOwnerAfterLostLastHolderResponse(t *testing.T
 
 			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
 			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
+			// Join the keeper before replacing the published proxy's remote.
+			require.NoError(t, s2.remote.keeper.Close())
 			remote := proxy.remote
 			proxy.remote = &unlockAfterApplyErrorTable{
 				lockTable: remote,
@@ -620,6 +622,8 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 
 			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
 			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
+			// Join the keeper before replacing the published proxy's remote.
+			require.NoError(t, s2.remote.keeper.Close())
 			remote := proxy.remote
 			proxy.remote = &unlockAfterApplyErrorTable{
 				lockTable: remote,
@@ -726,6 +730,8 @@ func TestProxySurvivorUnlockReleasesLostHandoffHolder(t *testing.T) {
 
 			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
 			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
+			// Join the keeper before replacing the published proxy's remote.
+			require.NoError(t, s2.remote.keeper.Close())
 			remote := proxy.remote
 			proxy.remote = &unlockAfterApplyErrorTable{
 				lockTable: remote,
@@ -799,6 +805,8 @@ func TestProxySurvivorUnlockHandlesUnappliedHandoff(t *testing.T) {
 
 			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
 			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
+			// Join the keeper before replacing the published proxy's remote.
+			require.NoError(t, s2.remote.keeper.Close())
 			remote := proxy.remote
 			proxy.remote = &unlockBeforeApplyErrorTable{
 				lockTable: remote,
@@ -858,6 +866,8 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 
 			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
 			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
+			// Join the keeper before replacing the published proxy's remote.
+			require.NoError(t, s2.remote.keeper.Close())
 			remote := proxy.remote
 			proxy.remote = &unlockAfterApplyErrorTable{
 				lockTable: remote,
@@ -3163,6 +3173,9 @@ func TestProxyUnlockBindingRefresh(t *testing.T) {
 				var thirdErr error
 				var finishThird func()
 				if tc.pendingTarget {
+					// Join the keeper before replacing the published proxy's remote.
+					require.NoError(t, client.remote.keeper.Close())
+
 					// The first handoff was applied, but its acknowledgement was
 					// lost. Exercise the pending representative's own release.
 					lost := errors.New("handoff response lost")
