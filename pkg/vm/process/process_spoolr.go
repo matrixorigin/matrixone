@@ -761,6 +761,9 @@ func (receiver *PipelineSignalReceiver) WaitingEndWithTimeout(timeout time.Durat
 // from the start again, as in WaitingEndWithTimeout.
 func (receiver *PipelineSignalReceiver) WaitingEndWhileReceiving(
 	timeout, interval time.Duration, fallBack func() bool) bool {
+	if timeout <= 0 {
+		return receiver.WaitingEndWithTimeout(timeout)
+	}
 	start := time.Now()
 	last := start
 	for {

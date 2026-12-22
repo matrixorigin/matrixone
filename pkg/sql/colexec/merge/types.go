@@ -149,7 +149,8 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 }
 
 // sinkEndCheckInterval is how often waitEnd checks whether the query failed.
-var sinkEndCheckInterval = time.Second
+// Short, so a failure is reported as soon as on main.
+var sinkEndCheckInterval = 50 * time.Millisecond
 
 // waitEnd receives until the inputs end, for at most the cleanup timeout. A
 // CTE reader that stopped normally, such as below a LIMIT, gets that timeout

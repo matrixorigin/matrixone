@@ -396,6 +396,14 @@ func (qbCtx *QueryBaseContext) Failed() bool {
 	return qbCtx.failed.Load()
 }
 
+// MarkFailed records err for the running query if it is a failure and not
+// cancellation fallout.
+func (proc *Process) MarkFailed(err error) {
+	if proc != nil && proc.Base != nil && err != nil && !IsPipelineCancellationError(err) {
+		proc.Base.GetContextBase().MarkFailed()
+	}
+}
+
 // SaveToQueryContext saves the key-value pair to the query context.
 // Every pipeline context can access the key-value pair by calling its own context.Value() method.
 // But should be careful to avoid adding key-value pairs after the pipeline context has been created.

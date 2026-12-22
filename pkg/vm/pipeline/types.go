@@ -162,8 +162,8 @@ func (p *Pipeline) Cleanup(proc *process.Process, pipelineFailed bool, isPrepare
 	// Cancel controls liveness; it is not the execution result. Successful
 	// consumers retire inputs with explicit provenance, while failures survive.
 	err = process.NormalizePipelineCleanupError(pipelineFailed, err)
-	if pipelineFailed && err != nil && !process.IsPipelineCancellationError(err) && proc.Base != nil {
-		proc.Base.GetContextBase().MarkFailed()
+	if pipelineFailed {
+		proc.MarkFailed(err)
 	}
 	cause := err
 	if cause == nil {
