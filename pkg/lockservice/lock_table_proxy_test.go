@@ -128,6 +128,23 @@ func (t *unlockBeforeApplyErrorTable) unlockWithContext(
 	return t.err
 }
 
+// withProxyTestTxnIter replaces the frontend transaction iterator for a synthetic
+// client. The holder snapshots live transaction IDs under its shard locks, so
+// RPCs can enumerate them while test goroutines acquire and release locks.
+func withProxyTestTxnIter(serviceID string) Option {
+	return func(s *service) {
+		if s.cfg.ServiceID == serviceID {
+			s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
+				for _, id := range s.activeTxnHolder.getAllTxnID() {
+					if !visit(id) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestSharedLockLeaderExit(t *testing.T) {
 	reuse.RunReuseTests(func() {
 		for _, tc := range []struct {
@@ -698,6 +715,7 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, s1.Unlock(ctx, exclusiveTxn, timestamp.Timestamp{}))
 		},
+		withProxyTestTxnIter("s2"),
 	)
 }
 
@@ -1497,7 +1515,7 @@ func TestProxyCachedSharedThenOwner(t *testing.T) {
 				_, cached := proxy.mu.currentHolder[string(keys[0])]
 				proxy.mu.RUnlock()
 				require.False(t, cached)
-			})
+			}, withProxyTestTxnIter("client"))
 		})
 	}
 }
@@ -1512,12 +1530,6 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 			observeUnlock := func(s *service) {
 				if s.cfg.ServiceID == "client" {
 					s.cfg.EnableRemoteLocalProxy = true
-					// The test has no frontend to report the live proxy transactions.
-					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
-						if visit(leader) && visit(follower) {
-							visit(peer2)
-						}
-					}
 					return
 				}
 				s.option.serverOpts = append(s.option.serverOpts, WithServerMessageFilter(func(req *pb.Request) bool {
@@ -1658,7 +1670,7 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 					require.True(t, lock.holders.contains(other))
 				}))
 				checkLock(t, local, rows[0], [][]byte{other}, nil, nil)
-			}, observeUnlock)
+			}, withProxyTestTxnIter("client"), observeUnlock)
 		})
 	}
 }
@@ -1679,11 +1691,6 @@ func TestProxyPromotionAfterHandoffWithCachedPeer(t *testing.T) {
 			observe := func(s *service) {
 				if s.cfg.ServiceID == "client" {
 					s.cfg.EnableRemoteLocalProxy = true
-					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
-						if visit(leader) && visit(peer) && visit(follower) {
-							visit(reader)
-						}
-					}
 					return
 				}
 				s.option.serverOpts = append(s.option.serverOpts, WithServerMessageFilter(func(req *pb.Request) bool {
@@ -1833,7 +1840,7 @@ func TestProxyPromotionAfterHandoffWithCachedPeer(t *testing.T) {
 					require.Empty(t, proxy.mu.holders)
 					require.Empty(t, proxy.mu.currentHolder)
 				}()
-			}, observe)
+			}, withProxyTestTxnIter("client"), observe)
 		})
 	}
 }
@@ -2140,18 +2147,9 @@ func TestProxyLateReadersAfterCompletedHandoff(t *testing.T) {
 					require.False(t, proxy.mu.releaseBusy)
 					require.Nil(t, proxy.mu.releaseDone)
 				}()
-			}, func(s *service) {
+			}, withProxyTestTxnIter("client"), func(s *service) {
 				if s.cfg.ServiceID == "client" {
 					s.cfg.EnableRemoteLocalProxy = true
-					// The two-service fixture has no frontend transaction iterator.
-					// Report its live transactions to the owner's orphan checker.
-					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
-						for _, id := range s.activeTxnHolder.getAllTxnID() {
-							if !visit(id) {
-								return
-							}
-						}
-					}
 				}
 			})
 		})
@@ -2255,7 +2253,7 @@ func TestProxyConcurrentDirectConfirmationAndPromotion(t *testing.T) {
 		for _, row := range rows {
 			checkLock(t, local, row, nil, nil, nil)
 		}
-	})
+	}, withProxyTestTxnIter("client"))
 }
 
 func TestProxyPromotionPreservesCacheOnlySurvivors(t *testing.T) {
@@ -3166,7 +3164,7 @@ func TestProxyOwnerWakesQueuedOrdinarySharedReadersTogether(t *testing.T) {
 		}
 		require.NoError(t, client.Unlock(ctx, first, timestamp.Timestamp{}))
 		require.NoError(t, client.Unlock(ctx, second, timestamp.Timestamp{}))
-	})
+	}, withProxyTestTxnIter("client"))
 }
 
 type retryProxyLockTable struct {
@@ -3382,7 +3380,7 @@ func TestProxyRetryAtOwnerMarksMixedAndReleasesOwnerGrant(t *testing.T) {
 		_, err = owner.Lock(ctx, table, rows, writer, fastX)
 		require.NoError(t, err)
 		unlock(owner, writer)
-	}, enableProxy)
+	}, withProxyTestTxnIter("client"), enableProxy)
 }
 
 func TestProxyCachedGrantMembershipPromotion(t *testing.T) {
@@ -3954,7 +3952,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 						require.Zero(t, cohort.detachWaiters)
 					}
 				}()
-			})
+			}, withProxyTestTxnIter("client"))
 		})
 	}
 }
@@ -4221,7 +4219,7 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 					require.Empty(t, proxy.mu.cachedTxnEntries)
 					require.Zero(t, proxy.mu.cachedEntries)
 				}()
-			})
+			}, withProxyTestTxnIter("client"))
 		})
 	}
 }
