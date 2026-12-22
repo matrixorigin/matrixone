@@ -30,7 +30,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Each plan case owns its schema on the same single-CN cluster.
+// These SQL cases use the default single-CN configuration. Each subtest
+// owns its schema and connections. Keep lifecycle and fault tests separate.
 func TestSingleCNQueryPlans(t *testing.T) {
 	cluster, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(1))
 	if cluster != nil {
@@ -39,10 +40,22 @@ func TestSingleCNQueryPlans(t *testing.T) {
 	require.NoError(t, err)
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
+	t.Run("CatalogMetadataFunctions", func(t *testing.T) { testCatalogMetadataFunctions(t, cn) })
+	t.Run("Issue34141TimestampAddPrecision", func(t *testing.T) { testIssue34141TimestampAddPrecision(t, cn) })
 	t.Run("MarkScanGuardSQL", func(t *testing.T) { testMarkScanGuardSQL(t, cn) })
 	t.Run("PointIndexSelectionAfterAnalyze", func(t *testing.T) { testPointIndexSelectionAfterAnalyze(t, cn) })
 	t.Run("AnalyzedIndexCorrelation", func(t *testing.T) { testAnalyzedIndexCorrelation(t, cn) })
 	t.Run("ReplaceCompositeKeyPrunesFlushedObjects", func(t *testing.T) { testReplaceCompositeKeyPrunesFlushedObjects(t, cn) })
+}
+
+func cleanupSingleCNDatabase(t *testing.T, db *sql.DB, name string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(ctx, "drop database if exists "+name)
+		require.NoError(t, err)
+	})
 }
 
 func testMarkScanGuardSQL(t *testing.T, cn embed.ServiceOperator) {
