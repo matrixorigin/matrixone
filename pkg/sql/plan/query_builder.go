@@ -4763,6 +4763,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
