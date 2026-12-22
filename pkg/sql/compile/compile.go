@@ -2142,13 +2142,14 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 			c.canCompileParallelUnionAllAggregate(node) {
 			ss, err = c.compileParallelUnionAllInput(step, childNodeID, nodes)
 		} else if isLocalPreAggregationGroup(node, childNode) {
-			ss, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
+			ss, node, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
 		} else {
 			ss, err = c.compilePlanScope(step, childNodeID, nodes)
 		}
 		if err != nil {
 			return nil, err
 		}
+		childNode = nodes[node.Children[0]]
 		groupInfo := constructGroup(c.proc.Ctx, node, childNode, false, 0, c.proc)
 		defer groupInfo.Release()
 		distinctRequiresSingleStage := plan2.RequiresSingleStageDistinctAgg(node)
@@ -8679,21 +8680,27 @@ func isIdentityGroupByProjection(node *plan.Node) bool {
 	return true
 }
 
+// compileLocalPreAggregationScope compiles the input of the parent Group nodeID.
+// It returns the parent to compile on it, which is a merged node when a separate
+// local Group would only repeat the parent's work.
 func (c *Compile) compileLocalPreAggregationScope(
 	step int32,
 	nodeID int32,
 	nodes []*plan.Node,
-) ([]*Scope, error) {
+) ([]*Scope, *plan.Node, error) {
 	parent := nodes[nodeID]
 	nodeID = parent.Children[0]
 	node := nodes[nodeID]
 	ss, err := c.compilePlanScope(step, node.Children[0], nodes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.setAnalyzeCurrent(ss, int(nodeID))
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-	return c.compileLocalGroupBy(node, parent, ss, nodes), nil
+	if merged := c.mergeSingleOwnerPreAggregation(parent, node, nodes[node.Children[0]], ss); merged != nil {
+		return ss, merged, nil
+	}
+	return c.compileLocalGroupBy(node, parent, ss, nodes), parent, nil
 }
 
 // compileLocalGroupBy performs only the duplicate-reduction half of a logical
@@ -8721,6 +8728,50 @@ func (c *Compile) compileLocalGroupBy(
 	}
 	c.anal.isFirst = false
 	return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+}
+
+// shuffleGroupHasOneOwner reports whether a normal shuffle would create only one
+// physical aggregate owner. In particular, max_dop=1 on one CN would hash every
+// row into one bucket and add a dispatch/receiver pipeline with no reduction in
+// retained aggregate state.
+func shuffleGroupHasOneOwner(node *plan.Node, stageNodes engine.Nodes) bool {
+	return node.Stats.Dop <= 1 && len(stageNodes) <= 1
+}
+
+// mergeSingleOwnerPreAggregation returns parent reading the input of local
+// directly, or nil when both Groups are needed. Without an exchange both would
+// hash the same rows on the same worker, whatever the key shape or the estimated
+// reduction. The merged Group evaluates the keys of local itself, so computed
+// keys stay in the statement memory budget, and it keeps their physical hash key
+// (PAD SPACE strings compare through a separate column).
+func (c *Compile) mergeSingleOwnerPreAggregation(
+	parent, local, input *plan.Node,
+	ss []*Scope,
+) *plan.Node {
+	if !isLocalPreAggregationGroup(parent, local) ||
+		len(local.PhysicalEqualityKeyList) != 0 || len(parent.PhysicalEqualityKeyList) != 0 ||
+		local.ExtraOptions != "" || parent.ExtraOptions != "" ||
+		len(local.OrderBy) != 0 ||
+		// Moving the input to the coordinator is an exchange: reduce before it.
+		(c.requiresCoordinator(parent) && !c.scopesRunOnCoordinator(ss)) {
+		return nil
+	}
+	if _, expands := plan2.DecodeGroupingSetExpandOption(input.ExtraOptions); expands {
+		return nil
+	}
+	for _, s := range ss {
+		if s.HasPartialResults {
+			return nil
+		}
+	}
+	if parent.Stats.Dop > 1 || !shuffleGroupHasOneOwner(parent, c.shuffleStageNodes(ss)) {
+		return nil
+	}
+	merged := *parent // the plan can be reused: do not change it
+	merged.Children = local.Children
+	merged.GroupBy = local.GroupBy
+	merged.GroupByHashKey = local.GroupByHashKey
+	return &merged
 }
 
 // canOmitLocalPreAggregation chooses only between two physical implementations
@@ -8955,11 +9006,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 		c.anal.isFirst = false
 		return inputSS
 	}
-	// A normal shuffle is useful only when it creates more than one physical
-	// aggregate owner. In particular, max_dop=1 on one CN would otherwise hash
-	// every row into one bucket and add a dispatch/receiver pipeline with no
-	// reduction in retained aggregate state.
-	if node.Stats.Dop <= 1 && len(stageNodes) <= 1 {
+	if shuffleGroupHasOneOwner(node, stageNodes) {
 		return c.compileGroupWithoutShuffle(
 			node,
 			inputSS,
