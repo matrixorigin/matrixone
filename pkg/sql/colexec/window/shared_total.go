@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -154,22 +155,111 @@ func (window *Window) abortTotal(err error) {
 	}
 }
 
-// shareTotals publishes this worker's partial aggregates and turns the states
-// of all workers into the results that every local row receives.
-func (ctr *container) shareTotals(window *Window, proc *process.Process) error {
-	empty := ctr.bat == nil || ctr.bat.IsEmpty()
-	if !empty {
-		if err := ctr.evalAggVector(ctr.bat, proc); err != nil {
+// sharedInput is a worker's input to a shared total. Every child batch is
+// copied once, at its own size, and added to the worker's partial aggregates as
+// it arrives. Once the totals are known the copies are emitted in input order,
+// each with the totals, and released after the consumer is done with them. A
+// single growing batch would copy its rows again at every growth.
+type sharedInput struct {
+	// chunks is charged to the allocation as metadata, by its capacity.
+	chunks []*batch.Batch
+	// next is the chunk to emit; chunks before freed are released.
+	next, freed int
+	// chunkHeaders is the metadata charged for the headers of each kept chunk,
+	// zero without an allocation account.
+	chunkHeaders uint64
+	// aggs[i] is the partial aggregate of Aggs[i] over the chunks.
+	aggs []aggexec.AggFuncExec
+	// args is the argument of the aggregate being filled.
+	args [1]*vector.Vector
+	// results[i] is the one value of the total of Aggs[i].
+	results []*vector.Vector
+}
+
+// totalChunkHeaders is the Go memory a kept copy of bat holds outside its
+// vectors' data, which the pool charges: the batch and its vector headers.
+func totalChunkHeaders(bat *batch.Batch) uint64 {
+	return batchHeaderSize + uint64(len(bat.Vecs))*vectorHeaderSize
+}
+
+// appendTotalInput adds a child batch to this worker's partial aggregates and
+// keeps a copy of it.
+func (ctr *container) appendTotalInput(window *Window, proc *process.Process, input *batch.Batch) error {
+	if err, canceled := vm.CancelCheck(proc); canceled {
+		return err
+	}
+	if ctr.total.aggs == nil {
+		aggs := make([]aggexec.AggFuncExec, len(window.Aggs))
+		for i := range aggs {
+			var err error
+			if aggs[i], err = ctr.newAggregateExecutor(i, window, proc, 1); err != nil {
+				freeAggs(aggs)
+				return err
+			}
+		}
+		ctr.total.aggs = aggs
+	}
+	// Each batch's argument is filled as evaluated, CONSTANT or FLAT: a vector
+	// kept across batches would keep the first one's representation.
+	inputs := []*batch.Batch{input}
+	for i, exec := range ctr.total.aggs {
+		vec, err := ctr.aggVecs[i].Executor[0].Eval(proc, inputs, nil)
+		if err != nil {
+			return err
+		}
+		ctr.total.args[0] = vec
+		err = aggexec.BulkFillRange(exec, 0, 0, input.RowCount(), ctr.total.args[:])
+		ctr.total.args[0] = nil
+		if err != nil {
 			return err
 		}
 	}
-	partials := make([][]byte, len(window.WinSpecList))
+	return ctr.keepTotalChunk(proc, input)
+}
+
+// keepTotalChunk keeps a copy of input, charging its headers and its slot in
+// the chunk directory as metadata. A failed chunk is neither kept nor charged;
+// a directory grown for it stays, charged by its capacity.
+func (ctr *container) keepTotalChunk(proc *process.Process, input *batch.Batch) error {
+	mp, err := ctr.allocation.MP(proc)
+	if err != nil {
+		return err
+	}
+	headers := uint64(0)
+	if ctr.allocation.Account != nil {
+		headers = totalChunkHeaders(input)
+	}
+	if err = ctr.allocation.ReserveMetadata(proc, headers); err != nil {
+		return err
+	}
+	chunks, err := colexec.GrowAnalyticSlice(ctr.total.chunks, len(ctr.total.chunks)+1, proc, &ctr.allocation)
+	if err != nil {
+		ctr.allocation.ReleaseMetadata(headers)
+		return err
+	}
+	ctr.total.chunks = chunks[:len(chunks)-1]
+	chunk, err := input.Dup(mp)
+	if err != nil {
+		ctr.allocation.ReleaseMetadata(headers)
+		return err
+	}
+	ctr.total.chunks, ctr.total.chunkHeaders = chunks, headers
+	ctr.total.chunks[len(chunks)-1] = chunk
+	return nil
+}
+
+// shareTotals publishes this worker's partial aggregates and turns the states
+// of all workers into the totals that every local row receives.
+func (ctr *container) shareTotals(window *Window, proc *process.Process) error {
+	partials := make([][]byte, len(window.Aggs))
 	for i := range partials {
 		var err error
-		if partials[i], err = ctr.partialTotal(i, window, proc, empty); err != nil {
+		if partials[i], err = ctr.partialTotal(i, window, proc); err != nil {
 			return err
 		}
 	}
+	freeAggs(ctr.total.aggs)
+	ctr.total.aggs = nil
 	all, err := window.Total.publish(partials)
 	if err != nil {
 		return err
@@ -185,42 +275,106 @@ func (ctr *container) shareTotals(window *Window, proc *process.Process) error {
 		window.Total.finish(totals)
 	}
 	totals, err := window.Total.wait(proc)
-	if err != nil || empty {
+	if err != nil || len(ctr.total.chunks) == 0 {
 		return err
 	}
-	if len(totals) == 1 {
-		ctr.fullPartitionResults, err = ctr.totalResult(0, window, proc, totals[0])
-		return err
-	}
-	ctr.aggregateStates = make([]windowAggregateState, len(totals))
+	ctr.total.results = make([]*vector.Vector, len(totals))
 	for i := range totals {
-		if ctr.aggregateStates[i].fullPartitionResults, err = ctr.totalResult(i, window, proc, totals[i]); err != nil {
+		if ctr.total.results[i], err = ctr.totalResult(i, window, proc, totals[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// partialTotal aggregates this worker's rows and returns the state. It does so
-// in chunks, to notice a cancellation between them and to bound the scratch.
-func (ctr *container) partialTotal(idx int, window *Window, proc *process.Process, empty bool) ([]byte, error) {
-	if err := ctr.makeAggregateExecutor(idx, window, proc, 1); err != nil {
+// partialTotal returns the state of this worker's partial aggregate idx: an
+// empty one when the worker had no rows.
+func (ctr *container) partialTotal(idx int, window *Window, proc *process.Process) ([]byte, error) {
+	if ctr.total.aggs != nil {
+		return totalState(ctr.total.aggs[idx])
+	}
+	exec, err := ctr.newAggregateExecutor(idx, window, proc, 1)
+	if err != nil {
 		return nil, err
 	}
-	defer ctr.freeAggFun()
-	if !empty {
-		rows := ctr.bat.RowCount()
-		for start := 0; start < rows; start += colexec.DefaultBatchSize {
-			if err := checkCanceled(proc, 0); err != nil {
-				return nil, err
+	defer exec.Free()
+	return totalState(exec)
+}
+
+// emitTotal returns the next kept chunk with the totals, or nil after the last.
+// The chunk's columns are read-only windows, released by cleanOutput together
+// with the chunk.
+func (ctr *container) emitTotal(proc *process.Process, analyzer process.Analyzer) (*batch.Batch, error) {
+	if ctr.total.next == len(ctr.total.chunks) {
+		return nil, nil
+	}
+	mp, err := ctr.allocation.MP(proc)
+	if err != nil {
+		return nil, err
+	}
+	chunk := ctr.total.chunks[ctr.total.next]
+	rows := chunk.RowCount()
+	out, err := chunk.Window(0, rows)
+	if err != nil {
+		return nil, err
+	}
+	windowCols := len(out.Vecs)
+	for _, total := range ctr.total.results {
+		vec, err := ctr.allocation.NewVector(proc, *total.GetType())
+		if err == nil {
+			out.Vecs = append(out.Vecs, vec)
+			err = vec.UnionMulti(total, 0, rows, mp)
+		}
+		if err != nil {
+			for i, v := range out.Vecs {
+				if i < windowCols {
+					v.Free(nil)
+				} else {
+					ctr.allocation.FreeVector(proc, v)
+				}
 			}
-			n := min(rows-start, colexec.DefaultBatchSize)
-			if err := aggexec.BulkFillRange(ctr.batAggs[idx], 0, start, n, ctr.aggVecs[idx].Vec); err != nil {
-				return nil, err
-			}
+			return nil, err
+		}
+		analyzer.Alloc(int64(vec.Size()))
+	}
+	out.SetRowCount(rows)
+	ctr.total.next++
+	ctr.rBat, ctr.rBatWindowCols = out, windowCols
+	return out, nil
+}
+
+// releaseEmittedTotals frees the chunks whose output the consumer is done with.
+func (ctr *container) releaseEmittedTotals(proc *process.Process) {
+	for ; ctr.total.freed < ctr.total.next; ctr.total.freed++ {
+		ctr.allocation.CleanBatch(proc, ctr.total.chunks[ctr.total.freed])
+		ctr.total.chunks[ctr.total.freed] = nil
+		ctr.allocation.ReleaseMetadata(ctr.total.chunkHeaders)
+	}
+}
+
+func (ctr *container) freeTotal(proc *process.Process) {
+	for _, chunk := range ctr.total.chunks {
+		if chunk != nil {
+			ctr.allocation.CleanBatch(proc, chunk)
+			ctr.allocation.ReleaseMetadata(ctr.total.chunkHeaders)
 		}
 	}
-	return ctr.totalState(idx)
+	ctr.allocation.ReleaseMetadata(colexec.AnalyticSliceBytes(ctr.total.chunks))
+	freeAggs(ctr.total.aggs)
+	for _, vec := range ctr.total.results {
+		if vec != nil {
+			ctr.allocation.FreeVector(proc, vec)
+		}
+	}
+	ctr.total = sharedInput{}
+}
+
+func freeAggs(aggs []aggexec.AggFuncExec) {
+	for _, exec := range aggs {
+		if exec != nil {
+			exec.Free()
+		}
+	}
 }
 
 func (ctr *container) mergePartialTotals(
@@ -235,12 +389,12 @@ func (ctr *container) mergePartialTotals(
 			return nil, err
 		}
 	}
-	return ctr.totalState(idx)
+	return totalState(ctr.batAggs[idx])
 }
 
-func (ctr *container) totalState(idx int) ([]byte, error) {
+func totalState(exec aggexec.AggFuncExec) ([]byte, error) {
 	var state bytes.Buffer
-	if err := ctr.batAggs[idx].SaveIntermediateResult(1, [][]uint8{{1}}, &state); err != nil {
+	if err := exec.SaveIntermediateResult(1, [][]uint8{{1}}, &state); err != nil {
 		return nil, err
 	}
 	return state.Bytes(), nil
