@@ -32,8 +32,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -4558,4 +4562,562 @@ func testDenseIntegerBlockPKSearch[T types.Ints | types.UInts](t *testing.T, oid
 			require.Equal(t, want(ordered), sortedSearch(sortedInput))
 		})
 	}
+}
+
+func TestCompileFilterExpr_OrObjectAndFastPruning(t *testing.T) {
+	makeObjectStats := func(id byte, blkCnt uint32) objectio.ObjectStats {
+		objID := types.Objectid{id}
+		stats := objectio.NewObjectStatsWithObjectID(&objID, false, true, true)
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, blkCnt))
+		require.NoError(t, objectio.SetObjectStatsRowCnt(stats, blkCnt*objectio.BlockMaxRows))
+		return *stats
+	}
+
+	foldExpr := func(t *testing.T, proc *process.Process, expr *plan.Expr) {
+		t.Helper()
+		var exes []colexec.ExpressionExecutor
+		t.Cleanup(func() {
+			for _, exe := range exes {
+				exe.Free()
+			}
+		})
+		_, err := plan2.ReplaceFoldExpr(proc, expr, &exes)
+		require.NoError(t, err)
+		require.NoError(t, plan2.EvalFoldExpr(proc, expr, &exes))
+	}
+
+	t.Run("sorted_prefix_in_range_or_tree_prunes_objects_before_metadata_load", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+
+		encodePair := func(first, second int64) []byte {
+			packer := types.NewPacker()
+			defer packer.Close()
+			packer.EncodeInt64(first)
+			packer.EncodeInt64(second)
+			return append([]byte(nil), packer.GetBuf()...)
+		}
+		bound := func(value int64) *plan.Expr {
+			packer := types.NewPacker()
+			defer packer.Close()
+			packer.EncodeInt64(value)
+			return plan2.MakePlan2StringConstExprWithType(string(packer.GetBuf()), true)
+		}
+		table := &plan.TableDef{
+			Name2ColIndex: map[string]int32{"__mo_index_idx_col": 0},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "__mo_index_idx_col", Names: []string{"__mo_index_idx_col"}},
+			Cols: []*plan.ColDef{
+				{Name: "__mo_index_idx_col", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_varchar)}},
+			},
+		}
+		// Nested OR tree mirroring Q6 #16's 3+ narrow open intervals on secondary index.
+		arm1 := MakeFunctionExprForTest("prefix_in_range", []*plan.Expr{
+			MakeColExprForTest(0, types.T_varchar, "__mo_index_idx_col"),
+			bound(10), bound(20), plan2.MakePlan2Uint8ConstExprWithType(3), // (10, 20)
+		})
+		arm2 := MakeFunctionExprForTest("prefix_in_range", []*plan.Expr{
+			MakeColExprForTest(0, types.T_varchar, "__mo_index_idx_col"),
+			bound(50), bound(60), plan2.MakePlan2Uint8ConstExprWithType(3), // (50, 60)
+		})
+		arm3 := MakeFunctionExprForTest("prefix_in_range", []*plan.Expr{
+			MakeColExprForTest(0, types.T_varchar, "__mo_index_idx_col"),
+			bound(90), bound(100), plan2.MakePlan2Uint8ConstExprWithType(3), // (90, 100)
+		})
+		expr := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("or", []*plan.Expr{arm1, arm2}),
+			arm3,
+		})
+		foldExpr(t, proc, expr)
+
+		fast, load, object, block, seek, canCompile, _ := CompileFilterExpr(expr, table, nil)
+		require.True(t, canCompile)
+		require.NotNil(t, fast)
+		require.NotNil(t, load)
+		require.NotNil(t, object)
+		require.NotNil(t, block)
+		require.NotNil(t, seek)
+
+		makeRangeObj := func(id byte, lo, hi int64) objectio.ObjectStats {
+			stats := makeObjectStats(id, 2)
+			zm := index.NewZM(types.T_varchar, 0)
+			index.UpdateZM(zm, encodePair(lo, 1))
+			index.UpdateZM(zm, encodePair(hi, 2))
+			require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&stats, zm))
+			return stats
+		}
+		nullObj := makeObjectStats(8, 2)
+		packer := types.NewPacker()
+		packer.EncodeNull()
+		packer.EncodeInt64(1)
+		nullZM := index.NewZM(types.T_varchar, 0)
+		index.UpdateZM(nullZM, packer.GetBuf())
+		packer.Close()
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&nullObj, nullZM))
+
+		emptyZMObj := makeObjectStats(9, 2)
+		uninitedZMObj := makeObjectStats(10, 2)
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&uninitedZMObj, index.NewZM(types.T_varchar, 0)))
+
+		objects := []objectio.ObjectStats{
+			makeRangeObj(1, 0, 10),    // excluded: max == open lower bound 10
+			makeRangeObj(2, 12, 18),   // matches arm1
+			makeRangeObj(3, 20, 50),   // excluded: sits strictly in gap [20, 50]
+			makeRangeObj(4, 55, 58),   // matches arm2
+			makeRangeObj(5, 60, 90),   // excluded: sits strictly in gap [60, 90]
+			makeRangeObj(6, 95, 99),   // matches arm3
+			makeRangeObj(7, 100, 120), // excluded: min == open upper bound 100
+			nullObj,                   // excluded: NULL leading key
+			emptyZMObj,                // fail-open: empty ZM
+			uninitedZMObj,             // fail-open: typed but uninitialized ZM
+		}
+
+		var loads atomic.Int32
+		countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter, _ bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			loads.Add(1)
+			return meta, bf, nil
+		}
+		var blocks objectio.BlockInfoSlice
+		_, loadHit, _, _, _, _, fastTotal, fastHit, err := FilterObjects(
+			context.Background(), engine.RangesParam{}, fast, countLoad, nil, nil, nil,
+			nil, objects, nil, &blocks, false, nil, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, len(objects), fastTotal)
+		require.Equal(t, 5, fastHit, "all 5 disjoint objects must be pruned before metadata load")
+		require.Equal(t, 5, loadHit, "3 matching + 2 unknown-summary objects must survive fast filter")
+		require.Equal(t, int32(5), loads.Load())
+	})
+
+	t.Run("sorted_in_range_or_prunes_objects_before_metadata_load", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+
+		table := &plan.TableDef{
+			Name2ColIndex: map[string]int32{"k": 0},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}},
+			Cols: []*plan.ColDef{
+				{Name: "k", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+			},
+		}
+		expr := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("in_range", []*plan.Expr{
+				MakeColExprForTest(0, types.T_int64, "k"),
+				plan2.MakePlan2Int64ConstExprWithType(100),
+				plan2.MakePlan2Int64ConstExprWithType(200),
+				plan2.MakePlan2Uint8ConstExprWithType(3),
+			}),
+			MakeFunctionExprForTest("in_range", []*plan.Expr{
+				MakeColExprForTest(0, types.T_int64, "k"),
+				plan2.MakePlan2Int64ConstExprWithType(500),
+				plan2.MakePlan2Int64ConstExprWithType(600),
+				plan2.MakePlan2Uint8ConstExprWithType(3),
+			}),
+		})
+		foldExpr(t, proc, expr)
+
+		fast, _, _, _, seek, canCompile, _ := CompileFilterExpr(expr, table, nil)
+		require.True(t, canCompile)
+		require.NotNil(t, fast)
+		require.NotNil(t, seek)
+
+		makeIntObj := func(id byte, lo, hi int64) objectio.ObjectStats {
+			stats := makeObjectStats(id, 1)
+			zm := index.NewZM(types.T_int64, 0)
+			index.UpdateZM(zm, types.EncodeInt64(&lo))
+			index.UpdateZM(zm, types.EncodeInt64(&hi))
+			require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&stats, zm))
+			return stats
+		}
+		objects := []objectio.ObjectStats{
+			makeIntObj(1, 0, 100),
+			makeIntObj(2, 150, 180),
+			makeIntObj(3, 200, 500),
+			makeIntObj(4, 520, 550),
+			makeIntObj(5, 600, 900),
+		}
+		var loads atomic.Int32
+		countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter, _ bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+			loads.Add(1)
+			return meta, bf, nil
+		}
+		var blocks objectio.BlockInfoSlice
+		_, loadHit, _, _, _, _, fastTotal, fastHit, err := FilterObjects(
+			context.Background(), engine.RangesParam{}, fast, countLoad, nil, nil, nil,
+			nil, objects, nil, &blocks, false, nil, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 5, fastTotal)
+		require.Equal(t, 3, fastHit)
+		require.Equal(t, 2, loadHit)
+		require.Equal(t, int32(2), loads.Load())
+	})
+
+	t.Run("unsorted_or_prunes_at_object_filter_and_keeps_unknown_zm", func(t *testing.T) {
+		ctx := context.Background()
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { fs.Close(ctx) })
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+
+		table := &plan.TableDef{
+			Name2ColIndex: map[string]int32{"pk": 0, "v": 1},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "pk", Names: []string{"pk"}},
+			Cols: []*plan.ColDef{
+				{Name: "pk", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "v", Seqnum: 1, Typ: plan.Type{Id: int32(types.T_int64)}},
+			},
+		}
+		expr := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("between", []*plan.Expr{
+				MakeColExprForTest(1, types.T_int64, "v"),
+				plan2.MakePlan2Int64ConstExprWithType(10),
+				plan2.MakePlan2Int64ConstExprWithType(20),
+			}),
+			MakeFunctionExprForTest("between", []*plan.Expr{
+				MakeColExprForTest(1, types.T_int64, "v"),
+				plan2.MakePlan2Int64ConstExprWithType(50),
+				plan2.MakePlan2Int64ConstExprWithType(60),
+			}),
+		})
+		foldExpr(t, proc, expr)
+
+		fast, load, object, block, seek, canCompile, _ := CompileFilterExpr(expr, table, fs)
+		require.True(t, canCompile)
+		require.Nil(t, fast, "unsorted OR must not attach sort-key fast filter")
+		require.Nil(t, seek, "unsorted OR must not assume block ordering")
+		require.NotNil(t, load)
+		require.NotNil(t, object)
+		require.NotNil(t, block)
+
+		writeObj := func(blkRanges [][2]int64) (objectio.ObjectStats, objectio.ObjectMeta) {
+			writer := ioutil.ConstructWriter(0, []uint16{0, 1}, 0, true, false, fs)
+			for bIdx, r := range blkRanges {
+				func() {
+					input := batch.NewWithSize(2)
+					defer input.Clean(mp)
+					input.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+					input.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+					for row := 0; row < objectio.BlockMaxRows; row++ {
+						require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(bIdx*objectio.BlockMaxRows+row+1), false, mp))
+						require.NoError(t, vector.AppendFixed(input.Vecs[1], r[row%2], false, mp))
+					}
+					input.SetRowCount(objectio.BlockMaxRows)
+					_, writeErr := writer.WriteBatch(input)
+					require.NoError(t, writeErr)
+				}()
+			}
+			_, _, syncErr := writer.Sync(ctx)
+			require.NoError(t, syncErr)
+			stats := writer.GetObjectStats()
+			loc := stats.ObjectLocation()
+			meta, loadErr := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+			require.NoError(t, loadErr)
+			return stats, meta
+		}
+
+		disjointStats, _ := writeObj([][2]int64{{25, 35}, {36, 45}})
+		matchingStats, matchingMeta := writeObj([][2]int64{{0, 5}, {12, 18}, {30, 40}})
+
+		// Disjoint object must be pruned at objectFilterOp with zero block checks.
+		var selected objectio.BlockInfoSlice
+		_, _, objTotal, objHit, blkTotal, _, _, _, err := FilterObjects(
+			ctx, engine.RangesParam{}, fast, load, object, block, seek,
+			nil, nil, []objectio.ObjectStats{disjointStats}, &selected, false, nil, fs,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 1, objTotal)
+		require.Equal(t, 1, objHit)
+		require.Zero(t, blkTotal, "object pruning must skip per-block checks")
+		require.Zero(t, selected.Len())
+
+		// Matching object survives objectFilterOp and keeps only matching block 1.
+		selected = nil
+		_, _, objTotal, objHit, blkTotal, blkHit, _, _, err := FilterObjects(
+			ctx, engine.RangesParam{}, fast, load, object, block, seek,
+			nil, nil, []objectio.ObjectStats{matchingStats}, &selected, false, nil, fs,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 1, objTotal)
+		require.Zero(t, objHit)
+		require.Equal(t, 3, blkTotal)
+		require.Equal(t, 2, blkHit)
+		require.Equal(t, 1, selected.Len())
+		require.Equal(t, matchingStats.ConstructBlockId(1), selected.Get(0).BlockID)
+
+		// Unknown object-level zonemap must fail open.
+		unknownMeta := append(objectio.ObjectMeta(nil), matchingMeta...)
+		unknownMeta.MustDataMeta().MustGetColumn(1).SetZoneMap(index.NewZM(types.T_int64, 0))
+		keep, err := object(unknownMeta, nil)
+		require.NoError(t, err)
+		require.True(t, keep)
+	})
+
+	t.Run("mixed_sorted_and_unsorted_or_never_false_prunes", func(t *testing.T) {
+		ctx := context.Background()
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { fs.Close(ctx) })
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+
+		table := &plan.TableDef{
+			Name2ColIndex: map[string]int32{"pk": 0, "a": 1, "b": 2},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "pk", Names: []string{"pk"}},
+			Cols: []*plan.ColDef{
+				{Name: "pk", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "a", Seqnum: 1, Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "b", Seqnum: 2, Typ: plan.Type{Id: int32(types.T_int64)}},
+			},
+		}
+
+		// pk = 10 OR a = 20: fastFilterOp and seekOp MUST be nil.
+		mixed := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(0, types.T_int64, "pk"), plan2.MakePlan2Int64ConstExprWithType(10)}),
+			MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(1, types.T_int64, "a"), plan2.MakePlan2Int64ConstExprWithType(20)}),
+		})
+		foldExpr(t, proc, mixed)
+		fast, _, object, block, seek, canCompile, _ := CompileFilterExpr(mixed, table, nil)
+		require.True(t, canCompile)
+		require.Nil(t, fast, "mixed sorted/unsorted OR must not prune on sort key alone")
+		require.Nil(t, seek)
+		require.NotNil(t, object)
+		require.NotNil(t, block)
+
+		// pk = 10 OR (a = 20 AND b = 30): nested unsorted AND has nil fastFilterOp,
+		// so outer OR must also have nil fastFilterOp.
+		nestedUnsortedAnd := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(0, types.T_int64, "pk"), plan2.MakePlan2Int64ConstExprWithType(10)}),
+			MakeFunctionExprForTest("and", []*plan.Expr{
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(1, types.T_int64, "a"), plan2.MakePlan2Int64ConstExprWithType(20)}),
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(2, types.T_int64, "b"), plan2.MakePlan2Int64ConstExprWithType(30)}),
+			}),
+		})
+		foldExpr(t, proc, nestedUnsortedAnd)
+		fast2, _, _, _, seek2, canCompile2, _ := CompileFilterExpr(nestedUnsortedAnd, table, nil)
+		require.True(t, canCompile2)
+		require.Nil(t, fast2, "OR with unsorted AND branch must not prune on sort key alone")
+		require.Nil(t, seek2)
+
+		// (pk = 10 AND a = 20) OR (pk = 30 AND a = 40):
+		// Every OR arm constrains BOTH pk (sorted) and a (unsorted).
+		orOfAnds := MakeFunctionExprForTest("or", []*plan.Expr{
+			MakeFunctionExprForTest("and", []*plan.Expr{
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(0, types.T_int64, "pk"), plan2.MakePlan2Int64ConstExprWithType(10)}),
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(1, types.T_int64, "a"), plan2.MakePlan2Int64ConstExprWithType(20)}),
+			}),
+			MakeFunctionExprForTest("and", []*plan.Expr{
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(0, types.T_int64, "pk"), plan2.MakePlan2Int64ConstExprWithType(30)}),
+				MakeFunctionExprForTest("=", []*plan.Expr{MakeColExprForTest(1, types.T_int64, "a"), plan2.MakePlan2Int64ConstExprWithType(40)}),
+			}),
+		})
+		foldExpr(t, proc, orOfAnds)
+		fast3, _, object3, _, _, canCompile3, _ := CompileFilterExpr(orOfAnds, table, nil)
+		require.True(t, canCompile3)
+		require.NotNil(t, fast3)
+		require.NotNil(t, object3)
+
+		// Object with pk in [50, 60] is pruned immediately by fast3.
+		objOut := makeObjectStats(1, 1)
+		pkLo, pkHi := int64(50), int64(60)
+		zmOut := index.NewZM(types.T_int64, 0)
+		index.UpdateZM(zmOut, types.EncodeInt64(&pkLo))
+		index.UpdateZM(zmOut, types.EncodeInt64(&pkHi))
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&objOut, zmOut))
+		keep, err := fast3(&objOut)
+		require.NoError(t, err)
+		require.False(t, keep)
+
+		// Object with pk in [1, 20] survives fast3, but if a is in [100, 200] (neither 20 nor 40),
+		// object3 prunes the entire object.
+		objIn := makeObjectStats(2, 1)
+		pkLo2, pkHi2 := int64(1), int64(20)
+		zmIn := index.NewZM(types.T_int64, 0)
+		index.UpdateZM(zmIn, types.EncodeInt64(&pkLo2))
+		index.UpdateZM(zmIn, types.EncodeInt64(&pkHi2))
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&objIn, zmIn))
+		keep, err = fast3(&objIn)
+		require.NoError(t, err)
+		require.True(t, keep)
+
+		writer := ioutil.ConstructWriter(0, []uint16{0, 1, 2}, 0, true, false, fs)
+		func() {
+			input := batch.NewWithSize(3)
+			defer input.Clean(mp)
+			for c := range 3 {
+				input.Vecs[c] = vector.NewVec(types.T_int64.ToType())
+			}
+			require.NoError(t, vector.AppendFixedList(input.Vecs[0], []int64{1, 20}, nil, mp))
+			require.NoError(t, vector.AppendFixedList(input.Vecs[1], []int64{100, 200}, nil, mp))
+			require.NoError(t, vector.AppendFixedList(input.Vecs[2], []int64{1, 2}, nil, mp))
+			input.SetRowCount(2)
+			_, writeErr := writer.WriteBatch(input)
+			require.NoError(t, writeErr)
+		}()
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		stats := writer.GetObjectStats()
+		loc := stats.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		require.NoError(t, err)
+
+		keep, err = object3(meta, nil)
+		require.NoError(t, err)
+		require.False(t, keep, "neither AND arm can match col a in [100, 200]")
+
+		// If a contains 40 (matches arm 2's a=40), object3 keeps the object (blockFilterOp decides).
+		metaMatch := append(objectio.ObjectMeta(nil), meta...)
+		aLo2, aHi2 := int64(35), int64(45)
+		aZM2 := index.NewZM(types.T_int64, 0)
+		index.UpdateZM(aZM2, types.EncodeInt64(&aLo2))
+		index.UpdateZM(aZM2, types.EncodeInt64(&aHi2))
+		metaMatch.MustDataMeta().MustGetColumn(1).SetZoneMap(aZM2)
+		keep, err = object3(metaMatch, nil)
+		require.NoError(t, err)
+		require.True(t, keep)
+	})
+
+	t.Run("empty_or_fails_closed_as_uncompilable", func(t *testing.T) {
+		table := &plan.TableDef{
+			Name2ColIndex: map[string]int32{"pk": 0},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "pk", Names: []string{"pk"}},
+			Cols: []*plan.ColDef{
+				{Name: "pk", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+			},
+		}
+		emptyOr := MakeFunctionExprForTest("or", nil)
+		fast, load, object, block, seek, canCompile, hsh := CompileFilterExpr(emptyOr, table, nil)
+		require.False(t, canCompile)
+		require.False(t, hsh)
+		require.Nil(t, fast)
+		require.Nil(t, load)
+		require.Nil(t, object)
+		require.Nil(t, block)
+		require.Nil(t, seek)
+	})
+
+	t.Run("prefix_in_range_max_truncated_fails_open_across_all_stages", func(t *testing.T) {
+		ctx := context.Background()
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { fs.Close(ctx) })
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+
+		ff30 := bytes.Repeat([]byte{0xff}, 30)
+		ff31 := append(append([]byte(nil), ff30...), 0x80)
+		ff32 := append(append([]byte(nil), ff30...), 0xff, 0x01)
+		truncZM := index.BuildZM(types.T_varchar, ff31)
+		require.True(t, truncZM.MaxTruncated())
+
+		for _, sorted := range []bool{true, false} {
+			for _, hint := range []uint8{0, 1, 2, 3} {
+				t.Run(fmt.Sprintf("sorted=%v/hint=%d", sorted, hint), func(t *testing.T) {
+					table := &plan.TableDef{
+						Name2ColIndex: map[string]int32{"k": 0},
+						Cols: []*plan.ColDef{
+							{Name: "k", Seqnum: 0, Primary: sorted, Typ: plan.Type{Id: int32(types.T_varchar)}},
+						},
+					}
+					if sorted {
+						table.Pkey = &plan.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}}
+					}
+					// OR of two prefix_in_range arms whose lower bounds match/exceed the 30-byte 0xFF prefix.
+					arm1 := MakeFunctionExprForTest("prefix_in_range", []*plan.Expr{
+						MakeColExprForTest(0, types.T_varchar, "k"),
+						plan2.MakePlan2StringConstExprWithType(string(ff30), true),
+						plan2.MakePlan2StringConstExprWithType(string(ff32), true),
+						plan2.MakePlan2Uint8ConstExprWithType(hint),
+					})
+					arm2 := MakeFunctionExprForTest("prefix_in_range", []*plan.Expr{
+						MakeColExprForTest(0, types.T_varchar, "k"),
+						plan2.MakePlan2StringConstExprWithType(string(ff31), true),
+						plan2.MakePlan2StringConstExprWithType(string(ff32), true),
+						plan2.MakePlan2Uint8ConstExprWithType(hint),
+					})
+					expr := MakeFunctionExprForTest("or", []*plan.Expr{arm1, arm2})
+					foldExpr(t, proc, expr)
+
+					fast, _, object, block, seek, canCompile, _ := CompileFilterExpr(expr, table, nil)
+					require.True(t, canCompile)
+					require.NotNil(t, object)
+					require.NotNil(t, block)
+
+					if sorted {
+						require.NotNil(t, fast)
+						require.NotNil(t, seek)
+
+						// 1. fastFilterOp + FilterObjects must retain MaxTruncated object.
+						truncObj := makeObjectStats(1, 1)
+						require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&truncObj, truncZM))
+						lowObj := makeObjectStats(2, 1)
+						lowZM := index.BuildZM(types.T_varchar, []byte("aaa"))
+						require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&lowObj, lowZM))
+
+						var loads atomic.Int32
+						countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter, _ bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+							loads.Add(1)
+							return meta, bf, nil
+						}
+						var blocks objectio.BlockInfoSlice
+						_, loadHit, _, _, _, _, fastTotal, fastHit, err := FilterObjects(
+							ctx, engine.RangesParam{}, fast, countLoad, nil, nil, nil,
+							nil, []objectio.ObjectStats{truncObj, lowObj}, nil, &blocks, false, nil, nil,
+						)
+						require.NoError(t, err)
+						require.Equal(t, 2, fastTotal)
+						require.Equal(t, 1, fastHit, "only provably lower object may be pruned")
+						require.Equal(t, 1, loadHit, "MaxTruncated object must survive fastFilterOp")
+						require.Equal(t, int32(1), loads.Load())
+
+						// 2. seekOp must not skip a leading MaxTruncated or uninitialized block
+						// even when a following block has a known lower max.
+						for _, firstZM := range []index.ZM{truncZM, index.NewZM(types.T_varchar, 0)} {
+							dataMeta := objectio.BuildMetaData(3, 1)
+							dataMeta.GetBlockMeta(0).MustGetColumn(0).SetZoneMap(firstZM)
+							dataMeta.GetBlockMeta(1).MustGetColumn(0).SetZoneMap(lowZM)
+							dataMeta.GetBlockMeta(2).MustGetColumn(0).SetZoneMap(lowZM)
+							require.Zero(t, seek(dataMeta), "seekOp must stop at leading unknown/MaxTruncated block")
+						}
+					} else {
+						// Unsorted objectFilterOp must fail open on MaxTruncated object zonemap.
+						writer := ioutil.ConstructWriter(0, []uint16{0}, 0, false, false, fs)
+						func() {
+							input := batch.NewWithSize(1)
+							defer input.Clean(mp)
+							input.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+							require.NoError(t, vector.AppendBytes(input.Vecs[0], ff31, false, mp))
+							input.SetRowCount(1)
+							_, writeErr := writer.WriteBatch(input)
+							require.NoError(t, writeErr)
+						}()
+						_, _, err := writer.Sync(ctx)
+						require.NoError(t, err)
+						stats := writer.GetObjectStats()
+						loc := stats.ObjectLocation()
+						meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+						require.NoError(t, err)
+						require.True(t, meta.MustDataMeta().MustGetColumn(0).ZoneMap().MaxTruncated())
+						keep, err := object(meta, nil)
+						require.NoError(t, err)
+						require.True(t, keep, "MaxTruncated object zonemap must fail open")
+					}
+
+					// 3. blockFilterOp must fail open (stop=false, keep=true) on MaxTruncated block.
+					blkData := objectio.BuildMetaData(1, 1)
+					blkData.GetBlockMeta(0).MustGetColumn(0).SetZoneMap(truncZM)
+					stop, keep, err := block(0, blkData.GetBlockMeta(0), nil)
+					require.NoError(t, err)
+					require.False(t, stop, "MaxTruncated block must not trigger early stop")
+					require.True(t, keep, "MaxTruncated block must fail open")
+				})
+			}
+		}
+	})
 }

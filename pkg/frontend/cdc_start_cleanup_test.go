@@ -382,10 +382,17 @@ func TestRestartFailureDrainsHoldChAndMovesToFailed(t *testing.T) {
 		switch call {
 		case 1:
 			defer func() { firstCallDone <- struct{}{} }()
+			assert.Empty(t, exec.holdCh)
+			// A stop can race startup failure before Start reaches its wait.
+			select {
+			case exec.holdCh <- 1:
+			default:
+			}
 			require.NoError(t, exec.stateMachine.SetFailed("boom"))
 			return moerr.NewInternalErrorNoCtx("boom")
 		case 2:
 			defer func() { secondCallDone <- struct{}{} }()
+			assert.Empty(t, exec.holdCh, "a stale stop would immediately end the replacement")
 			require.NoError(t, exec.stateMachine.Transition(TransitionStartSuccess))
 			return nil
 		default:
@@ -405,7 +412,7 @@ func TestRestartFailureDrainsHoldChAndMovesToFailed(t *testing.T) {
 	assert.Equal(t, int32(1), callCount.Load())
 	assert.Equal(t, StateFailed, exec.stateMachine.State())
 
-	// Channel should still contain the original signal (simulating a Start that failed early).
+	// The failed attempt left its own stop signal pending.
 	select {
 	case exec.holdCh <- 1:
 		t.Fatal("holdCh should remain full after failed restart")
