@@ -17,6 +17,7 @@ package bootstrap
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,6 +77,72 @@ func (s *service) BootstrapUpgrade(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// A completed catalog ahead of this binary cannot become compatible by retrying.
+type newerCatalogError struct{ error }
+
+func checkReadyCatalog(current, target versions.Version) error {
+	if current.IsReady() && (versions.Compare(current.Version, target.Version) > 0 ||
+		(current.Version == target.Version && current.VersionOffset > target.VersionOffset)) {
+		return &newerCatalogError{fmt.Errorf("cannot start CN for catalog %s offset %d on newer catalog %s offset %d",
+			target.Version, target.VersionOffset, current.Version, current.VersionOffset)}
+	}
+	return nil
+}
+
+// BootstrapUpgrade runs asynchronously and can be disabled. Validate the
+// catalog on the synchronous path before exposing the SQL listener. Only a
+// completed, matching offset is eligible for repair. Normal upgrade tasks
+// still own all transitions between versions.
+func (s *service) checkStartupCatalog(ctx context.Context) error {
+	target := s.getFinalVersionHandle().Metadata()
+	for after := int32(-1); ; {
+		next := after
+		err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			exists, err := versions.IsFrameworkTablesCreated(txn)
+			if err != nil || !exists {
+				return err
+			}
+			// Serialize with other starting CNs and the normal upgrade check.
+			if s.upgrade.repairReadyTenants {
+				if err := txn.LockTable(catalog.MOVersionTable); err != nil {
+					return err
+				}
+			}
+			current, err := versions.GetLatestVersion(txn)
+			if err != nil {
+				return err
+			}
+			if err := checkReadyCatalog(current, target); err != nil {
+				return err
+			}
+			if !current.IsReady() || current.Version != target.Version || current.VersionOffset != target.VersionOffset ||
+				target.Version != v4_0_6.Handler.Metadata().Version {
+				return nil
+			}
+			ids, more, err := v4_0_6.IncompleteTenantSchemas(txn, after)
+			if err != nil || len(ids) == 0 {
+				return err
+			}
+			s.logger.Warn("found tenants missing information_schema upgrades", zap.Int32s("tenants", ids), zap.Bool("automatic-repair", s.upgrade.repairReadyTenants))
+			if s.upgrade.repairReadyTenants {
+				for _, id := range ids {
+					if err := v4_0_6.RepairTenantInformationSchema(txn, uint32(id)); err != nil {
+						return err
+					}
+				}
+			}
+			if more {
+				next = ids[len(ids)-1]
+			}
+			return nil
+		}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithMinCommittedTS(s.now()).WithWaitCommittedLogApplied().WithTimeZone(time.Local))
+		if err != nil || next <= after {
+			return err
+		}
+		after = next
+	}
 }
 
 // doCheckUpgrade get the current version of the cluster running, and determine the upgrade
@@ -182,11 +249,8 @@ func (s *service) doCheckUpgrade(ctx context.Context) error {
 				}
 			}
 
-			// cluster is running at v1, cannot startup a old version to join cluster.
-			if v.IsReady() && versions.Compare(final.Version, v.Version) < 0 {
-				s.logger.Fatal(fmt.Sprintf("cannot startup a old version %s to join cluster, current version is %s",
-					final.Version,
-					v.Version))
+			if err := checkReadyCatalog(v, final); err != nil {
+				return err
 			}
 
 			if v.IsReady() && final.Version == v4_0_6.Handler.Metadata().Version &&
@@ -511,6 +575,10 @@ func retryRun(
 		err := fn(ctx)
 		if err == nil {
 			return nil
+		}
+		var newer *newerCatalogError
+		if errors.As(err, &newer) {
+			return err
 		}
 		logger.Error("execute task failed, retry later",
 			zap.String("task", name),
