@@ -951,3 +951,64 @@ func TestReplacementMergePanicOwnershipAndReset(t *testing.T) {
 		})
 	}
 }
+
+func TestSortedSpillFitsOnePayload(t *testing.T) {
+	// The staged TEXT fits, but a second copy for merge output would not.
+	mp, err := mpool.NewMPool("single-sorted-spill", 3*mpool.MB, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	attrs := []string{"id", "body"}
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType()}
+	input := batch.NewWithSchema(false, attrs, typs)
+	src := testutil.NewProc(t).Mp()
+	defer input.Clean(src)
+	payload := make([]byte, 2*mpool.MB)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	bodies := map[int32][]byte{1: []byte("first"), 2: payload}
+	for _, id := range []int32{2, 1} {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], id, false, src))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], bodies[id], false, src))
+	}
+	input.SetRowCount(2)
+
+	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	seq := []uint16{0, 1}
+	for _, tc := range []struct {
+		name   string
+		window int64
+		want   [][]int32
+	}{
+		{"sorted block", 3 * mpool.MB, [][]int32{{1, 2}}},
+		{"oversized row", mpool.MB, [][]int32{{2}, {1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSinker(0, attrs, typs, NewFSinkerImplFactory(seq, 0, true, false, 0),
+				mp, fs, WithOffHeap(), WithBufferBytes(tc.window), WithMemorySizeThreshold(3*mpool.MB),
+				WithByteBoundedRuns(), WithUnpublishedRunCleanup(), WithTailSizeCap(0))
+			defer func() {
+				require.NoError(t, s.Close())
+				require.Zero(t, mp.CurrNB())
+			}()
+			ctx := context.Background()
+			require.NoError(t, s.Write(ctx, input))
+			require.NoError(t, s.Sync(ctx))
+			stats, tail := s.GetResult()
+			require.Empty(t, tail)
+			require.Len(t, stats, len(tc.want))
+			for i, ids := range tc.want {
+				reader, err := NewObjectReader(fs, stats[i].ObjectLocation())
+				require.NoError(t, err)
+				got, release, err := reader.LoadColumns(ctx, seq, typs, 0, src)
+				require.NoError(t, err)
+				defer release()
+				require.Equal(t, ids, vector.MustFixedColNoTypeCheck[int32](got.Vecs[0]))
+				for row, id := range ids {
+					require.Equal(t, bodies[id], got.Vecs[1].GetBytesAt(row))
+				}
+			}
+		})
+	}
+}
