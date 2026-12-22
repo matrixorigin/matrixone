@@ -911,6 +911,35 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 	})
 }
 
+func TestDefaultFunctionExternalTable(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, `CREATE EXTERNAL TABLE ext_defaults (
+		id INT NOT NULL, label VARCHAR(255) DEFAULT 'style', n INT
+	) INFILE {'filepath'='ignored.csv'}`)
+
+	t.Run("declared and implicit defaults", func(t *testing.T) {
+		p, err := buildSingleStmt(mock, t, "SELECT DEFAULT(label), DEFAULT(e.n) FROM ext_defaults e LIMIT 1")
+		require.NoError(t, err)
+		q := resolveQueryPlan(p).GetQuery()
+		require.True(t, slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool {
+			return n.NodeType == planpb.Node_EXTERNAL_SCAN
+		}))
+		fields := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
+		require.Len(t, fields, 2)
+		require.Equal(t, int32(types.T_varchar), fields[0].Typ.Id)
+		require.Equal(t, "style", fields[0].GetLit().GetSval())
+		require.Equal(t, int32(types.T_int32), fields[1].Typ.Id)
+		require.True(t, fields[1].GetLit().GetIsnull())
+	})
+
+	for _, col := range []string{"id", catalog.ExternalFilePath} {
+		_, err := buildSingleStmt(mock, t, "SELECT DEFAULT("+col+") FROM ext_defaults")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%s: %v", col, err)
+	}
+	_, err := buildSingleStmt(mock, t, "SELECT DEFAULT(__mo_file_line) FROM ext_defaults")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError), "%v", err)
+}
+
 func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	for _, tc := range []struct {

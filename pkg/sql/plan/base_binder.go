@@ -24,6 +24,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -15782,10 +15783,20 @@ func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) 
 	if resolvedBinding.nodeId >= 0 && b.builder != nil && int(resolvedBinding.nodeId) < len(b.builder.qry.Nodes) {
 		node := b.builder.qry.Nodes[resolvedBinding.nodeId]
 		if node.TableDef != nil {
-			if node.NodeType != plan.Node_TABLE_SCAN || int(colPos) >= len(node.TableDef.Cols) {
+			if int(colPos) >= len(node.TableDef.Cols) {
 				return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
 			}
 			colDef := node.TableDef.Cols[colPos]
+			catalogColumn := node.NodeType == plan.Node_TABLE_SCAN
+			if node.NodeType == plan.Node_EXTERNAL_SCAN && node.TableDef.TableType == catalog.SystemExternalRel {
+				// The builder indexes declared columns before appending scan-only
+				// fields such as __mo_filepath. Those fields have no default.
+				pos, declared := node.TableDef.Name2ColIndex[colDef.GetName()]
+				catalogColumn = declared && pos == colPos
+			}
+			if !catalogColumn {
+				return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+			}
 			if colDef != nil && colDef.Hidden {
 				return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
 			}
