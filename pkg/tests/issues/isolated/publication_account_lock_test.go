@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -576,4 +577,19 @@ func TestCopyAlterQueuesRemoteMetadataReaders(t *testing.T) {
 	require.NoError(t, owner.QueryRowContext(ctx, "select sum(v),sum(extra) from mdl.t").Scan(&sum, &defaults))
 	require.Equal(t, 2, sum)
 	require.Equal(t, 14, defaults)
+}
+
+// DROP DATABASE takes a publisher account lock under SI. Its metadata
+// prelocks must not be validated as if they were the account row itself.
+func TestSnapshotDropDatabaseWithExactMetadataPrelocks(t *testing.T) {
+	cluster := startAccountLockClusterWithCNConfig(t, 1, func(cfg *cnservice.Config) {
+		cfg.Txn.Isolation = txn.TxnIsolation_SI.String()
+	}, lockservice.Config{})
+	db, _ := openAccountLockSQL(t, cluster, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, query := range []string{"create database si_mdl", "create table si_mdl.t(id int primary key)", "drop database si_mdl"} {
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
 }
