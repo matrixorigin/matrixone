@@ -98,6 +98,63 @@ func TestIndependentDeepNotExists(t *testing.T) {
 	}
 }
 
+func TestIndependentDeepNotExistsQuotedIntegers(t *testing.T) {
+	const sql = "select a.n_nationkey from tpch.nation a where a.n_regionkey = 1 or " +
+		"(a.n_regionkey = 0 and exists (" + independentDeepNotExistsBody + "))"
+	for _, tc := range []struct {
+		name, middle, inner string
+		typ                 types.T
+		reject              bool
+	}{
+		{"both", "b.r_regionkey = '60003'", "c.n_regionkey = '60003'", types.T_int64, false},
+		{"middle_only", "'60003' = b.r_regionkey", "c.n_regionkey = 1", types.T_int64, false},
+		{"inner_only", "b.r_regionkey = 1", "c.n_regionkey = '-9223372036854775808'", types.T_int64, false},
+		{"unsigned_limit", "b.r_regionkey = '255'", "c.n_regionkey = '0'", types.T_uint8, false},
+		{"overflow", "b.r_regionkey = '256'", "c.n_regionkey = 1", types.T_uint8, true},
+		{"negative_unsigned", "b.r_regionkey = 1", "c.n_regionkey = '-1'", types.T_uint64, true},
+		{"trailing_text", "b.r_regionkey = 1", "c.n_regionkey = '1x'", types.T_int64, true},
+		{"explicit_cast", "b.r_regionkey = 1", "c.n_regionkey = cast('1' as signed)", types.T_int64, true},
+		{"mixed_correlation", "b.r_regionkey = '1'", "c.n_regionkey = '1' and c.n_nationkey = b.n_nationkey", types.T_int64, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			setDeepExistenceTestColumnType(t, ctx, "nation2", "r_regionkey", tc.typ)
+			setDeepExistenceTestColumnType(t, ctx, "nation", "n_regionkey", tc.typ)
+			query := strings.NewReplacer("b.r_regionkey = 1", tc.middle, "c.n_regionkey = 1", tc.inner).Replace(sql)
+			result, err := buildDeepExistsSelect(t, ctx, query, false)
+			if tc.reject {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, result.GetQuery())
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsLiteralProvenance(t *testing.T) {
+	local := &Binding{tag: 1, cols: []string{"k"}}
+	col := GetColExpr(Type{Id: int32(types.T_int64), Width: 64}, local.tag, 0)
+	value := makePlan2StringConstExprWithType("60003")
+	expr, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{col, value})
+	require.NoError(t, err)
+	require.True(t, deepExistenceBoundComparison(expr, local))
+
+	// The same bytes are not proof of a literal if they came from a
+	// different expression, or if the binder marked them as binary.
+	lit := value.GetLit()
+	require.NotNil(t, lit)
+	lit.Src = GetColExpr(value.Typ, local.tag+1, 0)
+	require.False(t, deepExistenceBoundComparison(expr, local))
+	lit.Src = nil
+	lit.IsBin = true
+	require.False(t, deepExistenceBoundComparison(expr, local))
+	lit.IsBin = false
+	expr.GetF().Args[1].GetF().Args[1].Typ.Id = int32(types.T_uint64)
+	require.False(t, deepExistenceBoundComparison(expr, local))
+}
+
 func TestIndependentDeepNotExistsPrepare(t *testing.T) {
 	const sql = `select a.n_nationkey from tpch.nation a
 		where a.n_regionkey = ? or (a.n_regionkey = ? and exists (
