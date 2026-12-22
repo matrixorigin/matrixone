@@ -14,6 +14,14 @@ and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = 1)
 2
 select a.id from acct a
 where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
+select 1 from assignment b where b.acct_id = a.id and b.tenant_id = '1'
+and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = '1')
+)) order by a.id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+3
+select a.id from acct a
+where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
 select 1 from assignment b where b.acct_id = a.id and b.tenant_id = null
 and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = 1)
 )) order by a.id;

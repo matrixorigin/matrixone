@@ -363,9 +363,8 @@ func deepExistenceLocalRefs(expr *Expr, local *Binding) bool {
 	}
 }
 
-// The comparison binder coerces a TEXT parameter or untyped NULL to the
-// local column type. Keep this conversion on its original input. Explicit
-// casts have already disqualified the subquery during binding.
+// Keep binder-inserted conversions on their original input. Explicit casts
+// have already disqualified the subquery during binding.
 func deepExistenceBoundComparison(expr *Expr, local *Binding) bool {
 	fn := expr.GetF()
 	switch fn.GetFunc().GetObjName() {
@@ -389,9 +388,28 @@ func deepExistenceBoundComparison(expr *Expr, local *Binding) bool {
 	}
 	fid, overload := function.DecodeOverloadID(cast.Func.Obj)
 	arg, target := cast.Args[0], cast.Args[1]
+	if fid != function.CAST || overload != 0 || target.GetT() == nil ||
+		makeTypeByPlan2Expr(target) != makeTypeByPlan2Expr(value) {
+		return false
+	}
 	columnType := makeTypeByPlan2Expr(column)
 	parameter := arg.GetP() != nil && types.T(arg.Typ.Id) == types.T_text
 	null := arg.GetLit().GetIsnull() && arg.GetLit().Src == nil && types.T(arg.Typ.Id) == types.T_any
-	return fid == function.CAST && overload == 0 && (parameter || null) &&
-		target.GetT() != nil && makeTypeByPlan2Expr(target) == columnType && makeTypeByPlan2Expr(value) == columnType
+	if parameter || null {
+		return makeTypeByPlan2Expr(value) == columnType
+	}
+
+	// A quoted integer is still a cast here, before constant folding. Prove
+	// it fits the column's integer domain without changing the comparison.
+	lit := arg.GetLit()
+	if lit == nil || lit.Isnull || lit.Src != nil || !isSupportedIntegralType(columnType.Oid) ||
+		!columnType.Eq(makeTypeByPlan2Expr(value)) {
+		return false
+	}
+	s, ok := literalStringValue(lit, arg.Typ)
+	if !ok {
+		return false
+	}
+	_, ok = normalizeStringIntegralLiteral(s, columnType.Oid)
+	return ok
 }
