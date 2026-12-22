@@ -1,0 +1,223 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileservice
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/stretchr/testify/require"
+)
+
+type progressStorage struct {
+	ObjectStorage
+	open          func(context.Context, int64) io.Reader
+	opens, closes atomic.Int32
+}
+
+func (s *progressStorage) Read(ctx context.Context, _ string, start, end *int64) (io.ReadCloser, error) {
+	s.opens.Add(1)
+	return &readCloser{r: s.open(ctx, *start), closeFunc: func() error {
+		s.closes.Add(1)
+		return nil
+	}}, nil
+}
+
+func progressFS(s *progressStorage) (*S3FS, *objectStorageSemaphore) {
+	sem := newObjectStorageSemaphore(s, 2)
+	return &S3FS{name: "s3", rawStorage: &QCloudSDK{}, storage: sem, ioMerger: NewIOMerger()}, sem
+}
+
+func stalledBody(ctx context.Context) io.Reader {
+	return io.MultiReader(strings.NewReader("x"), readerFunc(func([]byte) (int, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}))
+}
+
+func TestS3FSBufferedReadStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One window finishes, the other stops part way through its response.
+		// Both must come from the new attempt, including the sparse window.
+		const far = 9 << 20
+		var near, distant atomic.Int32
+		s := &progressStorage{open: func(ctx context.Context, start int64) io.Reader {
+			if start == 0 {
+				if near.Add(1) == 1 {
+					return strings.NewReader("old")
+				}
+				return strings.NewReader("new")
+			}
+			if distant.Add(1) == 1 {
+				return stalledBody(ctx)
+			}
+			return strings.NewReader("ok")
+		}}
+		fs, sem := progressFS(s)
+		v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads,
+			Entries: []IOEntry{{Size: 1}, {Offset: 2, Size: 1}, {Offset: far, Size: 2}}}
+		defer v.Release()
+		key := fs.readMergeKey(v)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- fs.Read(ctx, v) }()
+		synctest.Wait()
+		finish, generation := fs.ioMerger.merge(key)
+		require.Nil(t, finish)
+		require.Len(t, sem.semaphore, 1)
+		require.NoError(t, <-done)
+		require.NoError(t, ctx.Err())
+		select {
+		case <-generation:
+		default:
+			t.Fatal("merge waiter still blocked")
+		}
+		require.Empty(t, sem.semaphore)
+		require.EqualValues(t, 4, s.opens.Load())
+		require.Equal(t, s.opens.Load(), s.closes.Load())
+		require.Equal(t, "n", string(v.Entries[0].Data))
+		require.Equal(t, "w", string(v.Entries[1].Data))
+		require.Equal(t, "ok", string(v.Entries[2].Data))
+	})
+}
+
+func TestS3FSBufferedReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration
+		attempts int32
+		want     error
+	}{
+		{"repeated stall", time.Minute, 2, errBufferedReadStalled},
+		{"caller deadline", time.Second, 1, context.DeadlineExceeded},
+		{"deadline during retry", readWriteTimeout + time.Second, 2, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &progressStorage{open: func(ctx context.Context, _ int64) io.Reader { return stalledBody(ctx) }}
+				fs, sem := progressFS(s)
+				cache := new(publicationVectorCache)
+				v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads,
+					Entries: []IOEntry{{Size: 2}}, Caches: []IOVectorCache{cache}}
+				defer v.Release()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				err := fs.Read(ctx, v)
+				require.ErrorIs(t, err, tc.want)
+				if tc.want == errBufferedReadStalled {
+					require.NoError(t, ctx.Err())
+				}
+				require.Equal(t, tc.attempts, s.opens.Load())
+				require.Equal(t, s.opens.Load(), s.closes.Load())
+				require.Empty(t, sem.semaphore)
+				require.False(t, fs.ioMerger.IsMerging(fs.readMergeKey(v)))
+				require.Empty(t, v.Entries[0].Data)
+				require.False(t, v.Entries[0].done)
+				require.Zero(t, cache.updates.Load())
+			})
+		})
+	}
+}
+
+func TestS3FSBufferedReadProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chunk := bytes.Repeat([]byte{'a'}, 64<<10)
+		s := &progressStorage{open: func(ctx context.Context, _ int64) io.Reader {
+			time.Sleep(readWriteTimeout + time.Second) // admission and headers
+			next := func() io.Reader {
+				return io.MultiReader(readerFunc(func([]byte) (int, error) {
+					select {
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					case <-time.After(readWriteTimeout * 3 / 4):
+						return 0, io.EOF
+					}
+				}), bytes.NewReader(chunk))
+			}
+			return io.MultiReader(next(), next(), next())
+		}}
+		fs, sem := progressFS(s)
+		v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: int64(len(chunk) * 3)}}}
+		defer v.Release()
+		require.NoError(t, fs.Read(t.Context(), v))
+		require.Equal(t, bytes.Repeat(chunk, 3), v.Entries[0].Data)
+		require.EqualValues(t, 1, s.opens.Load())
+		require.Equal(t, s.opens.Load(), s.closes.Load())
+		require.Empty(t, sem.semaphore)
+	})
+}
+
+func TestS3FSBufferedReadTrickle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &progressStorage{open: func(ctx context.Context, _ int64) io.Reader {
+			return readerFunc(func(p []byte) (int, error) {
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-time.After(3 * time.Second):
+					return copy(p, "x"), nil
+				}
+			})
+		}}
+		fs, sem := progressFS(s)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 1024}}}
+		defer v.Release()
+		start := time.Now()
+		require.ErrorIs(t, fs.Read(ctx, v), errBufferedReadStalled)
+		require.Equal(t, 2*readWriteTimeout, time.Since(start))
+		require.Empty(t, v.Entries[0].Data)
+		require.EqualValues(t, 2, s.closes.Load())
+		require.Empty(t, sem.semaphore)
+	})
+}
+
+// A failed read can leave the caller's scratch in Data. A later reader must
+// go back to storage instead of finding those bytes in the range cache.
+func TestS3FSBufferedReadFailureSkipsCache(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+	}, CacheConfig{
+		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](32 << 20),
+		MemoryCapacity: ptrTo[toml.ByteSize](0),
+	}, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	fs.asyncUpdate = false
+	s := &progressStorage{open: func(context.Context, int64) io.Reader { return iotest.ErrReader(io.ErrUnexpectedEOF) }}
+	fs.storage = s
+	v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 2, Data: []byte("xx")}}}
+	defer v.Release()
+	require.ErrorIs(t, fs.Read(ctx, v), io.ErrUnexpectedEOF)
+	s.open = func(context.Context, int64) io.Reader { return strings.NewReader("ok") }
+	for i := 0; i < 2; i++ {
+		next := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 2}}}
+		defer next.Release()
+		require.NoError(t, fs.Read(ctx, next))
+		require.Equal(t, "ok", string(next.Entries[0].Data))
+	}
+	require.EqualValues(t, 2, s.opens.Load())
+}

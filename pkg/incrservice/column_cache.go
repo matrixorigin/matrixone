@@ -50,6 +50,11 @@ type columnCache struct {
 	terminal      bool
 	terminalValue uint64
 	terminalTS    timestamp.Timestamp
+	// hasIssued and lastIssued prove the highest value actually handed to an
+	// insert by this cache. Allocation and manual high-water updates do not
+	// advance this marker.
+	hasIssued  bool
+	lastIssued uint64
 	// For the load scenario, if the machine is good enough, there will be very many goroutines to
 	// concurrently fetch the value of the self-increasing column, which will immediately trigger
 	// the cache of the self-increasing column to be insufficient and thus go to the store to allocate
@@ -343,9 +348,11 @@ func (col *columnCache) applyAutoValues(
 		}
 		if skipped != nil &&
 			skipped.left() > 0 {
-			if err := apply(i, skipped.next()); err != nil {
+			value := skipped.next()
+			if err := apply(i, value); err != nil {
 				return err
 			}
+			col.recordIssuedLocked(value)
 			continue
 		}
 		overflow, err := wait()
@@ -366,8 +373,19 @@ func (col *columnCache) applyAutoValues(
 		if err := apply(i, value); err != nil {
 			return err
 		}
+		col.recordIssuedLocked(value)
 	}
 	return nil
+}
+
+func (col *columnCache) recordIssuedLocked(value uint64) {
+	if value == 0 {
+		return
+	}
+	col.hasIssued = true
+	if value > col.lastIssued {
+		col.lastIssued = value
+	}
 }
 
 func (col *columnCache) preAllocate(
