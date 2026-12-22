@@ -17,7 +17,7 @@ Where
 ```
 
 Use the CSV format for ESQL query result.  Parse csv according to the column spec in schema, and error if the format
-errors.   Reuse as much CSV parsing as possible, preferrably totally reuse as in csv external table, treating response
+errors.   Reuse as much CSV parsing as possible, preferably totally reuse as in csv external table, treating response
 from ESQL as IO stream.
 
 Connection Management: two functions.
