@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // DecodePartitionExpressions restores a stored predicate once when loading
@@ -53,7 +54,7 @@ func DecodePartitionExpressions(ctx context.Context, data []byte) (*plan.Expr, *
 
 func NewPartitionBinder(builder *QueryBuilder, ctx *BindContext) *PartitionBinder {
 	p := &PartitionBinder{}
-	p.sysCtx = builder.GetContext()
+	p.sysCtx = function.WithStoredUnaryOperandBinding(builder.GetContext())
 	p.builder = builder
 	p.ctx = ctx
 	p.impl = p
