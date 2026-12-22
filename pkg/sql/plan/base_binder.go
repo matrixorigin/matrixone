@@ -548,10 +548,9 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 
 	if b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
 		colPos := int32(len(b.ctx.times))
-		typ := plan.Type{Id: int32(types.T_timestamp), NotNullable: true}
+		typ := plan.Type{Id: int32(types.T_timestamp)}
 		if b.ctx.timeBoundaryType != nil {
-			typ = *DeepCopyType(b.ctx.timeBoundaryType)
-			typ.NotNullable = true
+			typ = timeWindowColumnType(*b.ctx.timeBoundaryType, col)
 		}
 		expr = &plan.Expr{
 			Typ: typ,

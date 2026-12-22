@@ -87,8 +87,17 @@ func TimeWindowBoundaryType(tsType plan.Type) plan.Type {
 	if types.T(typ.Id) == types.T_date {
 		typ.Id = int32(types.T_datetime)
 	}
-	typ.NotNullable = true
+	// TIMESTAMP boundaries outside the storage domain are emitted as NULL.
+	typ.NotNullable = types.T(typ.Id) != types.T_timestamp
 	return typ
+}
+
+// Upper bounds can overflow even when all input keys are valid.
+func timeWindowColumnType(boundary plan.Type, name string) plan.Type {
+	if name == TimeWindowEnd {
+		boundary.NotNullable = false
+	}
+	return boundary
 }
 
 // buildTimeWindowAggLayout lays out the aggregate and boundary slots, which

@@ -1878,83 +1878,68 @@ func NormalizeTimestampWindowStart(value types.Timestamp, interval int64, loc *t
 	}
 }
 
-// AdvanceTimestampWindowBoundary returns the next boundary in instant order.
+// AdvanceTimestampWindowBoundary returns the next point on the interval grid.
 func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
-	return AdvanceTimestampWindowBoundaryBy(value, 1, interval, loc)
+	return NextTimestampWindow(value, interval, 0, 0, loc)
 }
 
-// AdvanceTimestampWindowBoundaryBy jumps over whole spans, not individual windows.
-func AdvanceTimestampWindowBoundaryBy(value types.Timestamp, count, interval int64, loc *time.Location) types.Timestamp {
-	if count <= 0 || interval <= 0 || value == types.ZeroTimestamp || count > (math.MaxInt64-int64(value))/interval {
+// TimestampWindowEnd keeps both edges on the pre-aggregation grid. When
+// several starts collapse onto a spring transition, preserve the full
+// interval boundary if it is one of those starts.
+func TimestampWindowEnd(start, next types.Timestamp, width, slide, phase int64, loc *time.Location) types.Timestamp {
+	t := timestampWindowInstant(start, loc)
+	_, offset := t.Zone()
+	civil := int64(start) + int64(offset)*types.MicroSecsPerSec
+	nominal := civil - (civil-phase)%slide
+	if begin, _ := t.ZoneBounds(); t.Equal(begin) {
+		_, before := begin.Add(-time.Microsecond).Zone()
+		aligned := civil - civil%width
+		if aligned >= civil-int64(offset-before)*types.MicroSecsPerSec && aligned%slide == phase {
+			nominal = aligned
+		}
+	}
+	// Width is at least the slide. During a fold an earlier occurrence
+	// of the end label can precede the next start. Choose the first aligned
+	// end at or after that start so no row falls between windows.
+	return NextTimestampWindow(next-1, width, nominal%width, 0, loc)
+}
+
+// NextTimestampWindow returns the next instant on the civil grid phase+k*step.
+// For sparse input, skip labels at or before cutoff. Their windows have
+// already ended when the input's civil time reaches cutoff+width. Scan zone
+// spans in instant order because labels can repeat when the clock goes back.
+func NextTimestampWindow(value types.Timestamp, step, phase, cutoff int64, loc *time.Location) types.Timestamp {
+	if step <= 0 || value == types.ZeroTimestamp {
 		return value
 	}
-	boundary, _ := walkTimestampWindows(value, types.TimestampMaxValue, count, interval, loc)
-	return boundary
-}
-
-// TimestampWindowBoundarySteps counts grid points in (start, end].
-func TimestampWindowBoundarySteps(start, end types.Timestamp, interval int64, loc *time.Location) int64 {
-	if end <= start || interval <= 0 || start == types.ZeroTimestamp {
-		return 0
-	}
-	_, steps := walkTimestampWindows(start, end, math.MaxInt64, interval, loc)
-	return steps
-}
-
-// walkTimestampWindows stops at the requested count or the end of the range.
-// Within a zone span the grid is arithmetic. At a jump, count the transition
-// once if it is aligned or if the clock skipped a grid point.
-func walkTimestampWindows(start, end types.Timestamp, count, interval int64, loc *time.Location) (types.Timestamp, int64) {
-	t := timestampWindowInstant(start, loc)
-	begin, next := t.ZoneBounds()
-	_, offset := t.Zone()
-	phase := (int64(start) + int64(offset)*types.MicroSecsPerSec) % interval
-	// Sliding windows can start off the interval grid. Preserve their phase
-	// unless start is a collapsed gap boundary.
-	if phase != 0 && t.Equal(begin) {
-		_, before := begin.Add(-time.Microsecond).Zone()
-		if phase <= int64(offset-before)*types.MicroSecsPerSec {
-			phase = 0
-		}
-	}
-	cursor := start
-	var steps int64
+	t := timestampWindowInstant(value, loc)
 	for {
-		last := end
-		if !next.IsZero() {
-			change := types.UnixToTimestamp(next.Unix())
-			// Recurring zone rules can report the start of Dec 31 as
-			// the year end in a leap year. Re-query at Jan 1 instead
-			// of treating the current offset as permanent.
-			if change <= cursor {
-				next = time.Date(next.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC).In(loc)
-				change = types.UnixToTimestamp(next.Unix())
-			}
-			if change <= end {
-				last = change - 1
-			}
+		_, offset := t.Zone()
+		_, next := t.ZoneBounds()
+		// Recurring zone rules can report Dec 31 as the end of a leap year.
+		if !next.IsZero() && !next.After(t) {
+			next = time.Date(t.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC).In(loc)
 		}
-		remainder := (int64(cursor) + int64(offset)*types.MicroSecsPerSec - phase) % interval
-		base := cursor - types.Timestamp(remainder)
-		n := int64(last-base) / interval
-		if count-steps <= n {
-			return base + types.Timestamp((count-steps)*interval), count
+		off := int64(offset) * types.MicroSecsPerSec
+		civil := max(int64(value)+off, cutoff)
+		delta := step - (civil-phase)%step
+		if delta > int64(types.TimestampMaxValue)+off-civil {
+			return types.TimestampMaxValue + 1
 		}
-		steps += n
-		if last == end {
-			return end + 1, steps
+		candidate := types.Timestamp(civil + delta - off)
+		if next.IsZero() || candidate < types.UnixToTimestamp(next.Unix()) {
+			return candidate
 		}
-		cursor = last + 1
-		before := offset
-		_, offset = next.Zone()
-		r := (int64(cursor) + int64(offset)*types.MicroSecsPerSec - phase) % interval
-		if r == 0 || r <= int64(offset-before)*types.MicroSecsPerSec {
-			steps++
-			if steps == count {
-				return cursor, steps
-			}
+		value = types.UnixToTimestamp(next.Unix())
+		_, after := next.Zone()
+		label := int64(value) + int64(after)*types.MicroSecsPerSec
+		remainder := (label - phase) % step
+		// All skipped labels collapse onto the transition. Use the latest
+		// nominal label to keep the next start and end aligned with the grid.
+		if (remainder == 0 || remainder <= int64(after-offset)*types.MicroSecsPerSec) && label-remainder > cutoff {
+			return value
 		}
-		_, next = next.ZoneBounds()
+		t = next
 	}
 }
 

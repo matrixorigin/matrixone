@@ -160,5 +160,42 @@ from tw_lord_howe_fold_gap
 group by k interval(event_ts, 5, minute) gapfill(partition)
 order by ws, we;
 
+-- Sparse skipping must retain the first matching slide after a clock jump.
+set time_zone = 'America/New_York';
+create table tw_sparse(ts timestamp(6), n int);
+insert into tw_sparse values ('2026-03-08 00:22:00', 82), ('2026-03-08 07:27:00', 447);
+select _wstart, _wend, sum(n) as total from tw_sparse
+interval(ts, 45, minute) sliding(30, minute) order by _wstart;
+
+-- The second 01:05 during a fold must still belong to a slide.
+set time_zone = '+00:00';
+insert into tw_sparse values ('2026-11-01 03:00:00', 1), ('2026-11-01 06:05:00', 2);
+set time_zone = 'America/New_York';
+select unix_timestamp(_wstart) as ws, unix_timestamp(_wend) as we, sum(n) as total
+from tw_sparse where ts >= '2026-10-31 22:00:00'
+interval(ts, 40, minute) sliding(30, minute) order by ws;
+
+-- A half-hour jump must not split a pre-aggregated group across a boundary.
+set time_zone = '+00:00';
+create table tw_slide(ts timestamp(6), n int);
+insert into tw_slide select date_add('2026-10-03 12:00:00', interval result minute), result
+from generate_series(0, 479) g;
+set time_zone = 'Australia/Lord_Howe';
+select _wstart, _wend, min(ts) as first_ts, max(ts) as last_ts, count(*) as n
+from tw_slide interval(ts, 90, minute) sliding(45, minute) order by _wstart;
+
+-- Both bounds may be outside the TIMESTAMP domain, even for non-NULL keys.
+set time_zone = '+00:00';
+create table tw_limits(ts timestamp(6) not null);
+insert into tw_limits values ('1970-01-01 00:00:01'), ('9999-12-31 23:59:59');
+create table tw_boundaries as select _wstart as ws, _wend as we, count(*) as n
+from tw_limits interval(ts, 1, minute);
+select ws, we, n from tw_boundaries order by ws;
+
+create table tw_dt_limit(ts datetime(6) not null);
+insert into tw_dt_limit values ('9999-12-31 23:59:59');
+select _wstart, _wend, count(*) as n from tw_dt_limit interval(ts, 1, minute);
+select _wstart, _wend, count(*) as n from tw_dt_limit interval(ts, 1, minute) sliding(30, second) order by _wstart;
+
 set time_zone = @old_time_zone_time_window_timestamp_dst;
 drop database time_window_timestamp_dst;

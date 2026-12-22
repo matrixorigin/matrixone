@@ -453,7 +453,6 @@ func TestFirstWindowKeepsZeroDatetimeDistinctFromEpoch(t *testing.T) {
 	require.Equal(t, types.ZeroDatetime, ctr.left)
 	require.Equal(t, types.ZeroDatetime, ctr.right)
 	require.Equal(t, types.ZeroDatetime, ctr.nextLeft)
-	require.Equal(t, types.ZeroDatetime, ctr.nextRight)
 }
 
 // singleAggInfo is the basic information of single column agg.

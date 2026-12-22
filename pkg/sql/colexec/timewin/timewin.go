@@ -455,40 +455,35 @@ func (ctr *container) windowStart(value, interval types.Datetime, proc *process.
 	return value - value%interval
 }
 
-func (ctr *container) advanceWindowBoundary(value, delta types.Datetime, proc *process.Process) types.Datetime {
-	if ctr.tsOid == types.T_timestamp {
-		return types.Datetime(function.AdvanceTimestampWindowBoundary(
-			types.Timestamp(value), int64(delta), proc.GetSessionInfo().TimeZone))
-	}
-	return value + delta
-}
-
-func (ctr *container) advanceWindowBoundaryBy(value types.Datetime, count int64, delta types.Datetime, proc *process.Process) types.Datetime {
-	if count == 0 {
-		return value
-	}
+// setWindow derives both edges from the partition's original slide grid.
+// A clock jump may move a missing start to an instant off that grid. Its
+// nominal label still determines the end and the pre-aggregate boundaries.
+func (ctr *container) setWindow(left types.Datetime, t *TimeWin, proc *process.Process) {
+	ctr.left = left
 	if ctr.tsOid != types.T_timestamp {
-		return value + types.Datetime(count)*delta
+		ctr.right = left + t.Interval
+		ctr.nextLeft = left + t.Sliding
+		return
 	}
-	return types.Datetime(function.AdvanceTimestampWindowBoundaryBy(
-		types.Timestamp(value), count, int64(delta), proc.GetSessionInfo().TimeZone))
+	loc := proc.GetSessionInfo().TimeZone
+	start := types.Timestamp(left)
+	ctr.nextLeft = types.Datetime(function.NextTimestampWindow(start, int64(t.Sliding), int64(ctr.slidePhase), 0, loc))
+	if t.Sliding == t.Interval {
+		ctr.right = ctr.nextLeft
+	} else {
+		ctr.right = types.Datetime(function.TimestampWindowEnd(start, types.Timestamp(ctr.nextLeft), int64(t.Interval), int64(t.Sliding), int64(ctr.slidePhase), loc))
+	}
 }
 
-// windowBoundarySteps returns the number of sliding boundaries strictly before
-// end when advancing from start.  TIMESTAMP boundaries are a civil-time grid,
-// so subtracting their wall-clock values is insufficient at DST gaps/folds:
-// a fold contains two distinct instants with the same civil value, while a gap
-// removes a civil value.  The function package counts the actual boundary
-// sequence and uses a constant-time jump on fixed-offset spans.
-func (ctr *container) windowBoundarySteps(start, end types.Datetime, delta types.Datetime, proc *process.Process) int64 {
-	if end <= start || delta <= 0 {
-		return 0
+func (ctr *container) skipEmptyWindows(val types.Datetime, t *TimeWin, proc *process.Process) {
+	if ctr.tsOid != types.T_timestamp {
+		ctr.setWindow(ctr.left+((val-ctr.right)/t.Sliding+1)*t.Sliding, t, proc)
+		return
 	}
-	if ctr.tsOid == types.T_timestamp {
-		return function.TimestampWindowBoundarySteps(
-			types.Timestamp(start), types.Timestamp(end), int64(delta), proc.GetSessionInfo().TimeZone)
-	}
-	return int64((end - start) / delta)
+	loc := proc.GetSessionInfo().TimeZone
+	cutoff := types.Timestamp(val).ToDatetime(loc) - t.Interval
+	left := function.NextTimestampWindow(types.Timestamp(ctr.left), int64(t.Sliding), int64(ctr.slidePhase), int64(cutoff), loc)
+	ctr.setWindow(types.Datetime(left), t, proc)
 }
 
 func (ctr *container) nextWindow(t *TimeWin, proc *process.Process) error {
@@ -498,12 +493,7 @@ func (ctr *container) nextWindow(t *TimeWin, proc *process.Process) error {
 		ctr.wEnd = append(ctr.wEnd, ctr.right)
 	}
 
-	ctr.left = ctr.nextLeft
-	ctr.right = ctr.nextRight
-
-	ctr.nextLeft = ctr.advanceWindowBoundary(ctr.left, t.Sliding, proc)
-	ctr.nextRight = ctr.advanceWindowBoundary(ctr.nextLeft, t.Interval, proc)
-
+	ctr.setWindow(ctr.nextLeft, t, proc)
 	ctr.curVecIdx = ctr.preVecIdx
 	ctr.curRowIdx = ctr.preRowIdx
 
@@ -540,12 +530,14 @@ func (ctr *container) firstWindow(t *TimeWin, proc *process.Process) error {
 	val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
 	ctr.zeroWindow = val == ctr.zeroWindowValue()
 	if ctr.zeroWindow {
-		ctr.left, ctr.right, ctr.nextLeft, ctr.nextRight = val, val, val, val
+		ctr.left, ctr.right, ctr.nextLeft = val, val, val
 	} else {
-		ctr.left = ctr.windowStart(val, t.Interval, proc)
-		ctr.right = ctr.advanceWindowBoundary(ctr.left, t.Interval, proc)
-		ctr.nextLeft = ctr.advanceWindowBoundary(ctr.left, t.Sliding, proc)
-		ctr.nextRight = ctr.advanceWindowBoundary(ctr.nextLeft, t.Interval, proc)
+		left := ctr.windowStart(val, t.Interval, proc)
+		if ctr.tsOid == types.T_timestamp {
+			civil := types.Timestamp(left).ToDatetime(proc.GetSessionInfo().TimeZone)
+			ctr.slidePhase = (civil - civil%t.Interval) % t.Sliding
+		}
+		ctr.setWindow(left, t, proc)
 	}
 	// This row opens the partition every window until the next boundary
 	// belongs to; fillRows compares against it to spot the change.
@@ -659,19 +651,12 @@ func (ctr *container) fillRows(t *TimeWin, proc *process.Process) error {
 		}
 	case outRange:
 		val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
-		if ctr.withoutFill && !t.GapFill && t.Sliding > 0 {
-			if val >= ctr.right {
-				steps := ctr.windowBoundarySteps(ctr.right, val, t.Sliding, proc)
-				skip := steps + 1
-				ctr.left = ctr.advanceWindowBoundaryBy(ctr.left, skip, t.Sliding, proc)
-				ctr.right = ctr.advanceWindowBoundary(ctr.left, t.Interval, proc)
-				ctr.nextLeft = ctr.advanceWindowBoundary(ctr.left, t.Sliding, proc)
-				ctr.nextRight = ctr.advanceWindowBoundary(ctr.nextLeft, t.Interval, proc)
-				ctr.curVecIdx = ctr.preVecIdx
-				ctr.curRowIdx = ctr.preRowIdx
-				ctr.status = fill
-				return nil
-			}
+		if ctr.withoutFill && !t.GapFill && t.Sliding > 0 && val >= ctr.right {
+			ctr.skipEmptyWindows(val, t, proc)
+			ctr.curVecIdx = ctr.preVecIdx
+			ctr.curRowIdx = ctr.preRowIdx
+			ctr.status = fill
+			return nil
 		}
 		if ctr.group > maxTimeWindowRows {
 			ctr.wStart = append(ctr.wStart, ctr.left)
@@ -883,6 +868,12 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 				return err
 			}
 
+			// Match DATE_ADD on the interval path. Ordered DATETIME
+			// ends can overflow only in a suffix of the batch.
+			maxEnd := types.DatetimeFromClock(types.MaxDatetimeYear, 12, 31, 23, 59, 59, 999999)
+			for j := len(ctr.wEnd) - 1; j >= 0 && ctr.wEnd[j] > maxEnd; j-- {
+				ctr.endVec.GetNulls().Add(uint64(j))
+			}
 			bat.SetVector(0, ctr.endVec)
 			batch.SetLength(bat, ctr.endVec.Length())
 			ctr.bat.Vecs[int32(i)], err = ctr.endExe.Eval(proc, []*batch.Batch{bat}, nil)
