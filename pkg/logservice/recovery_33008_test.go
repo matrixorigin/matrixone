@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,18 +334,29 @@ func TestNonVotingStartReopensDisk(t *testing.T) {
 	cfg.FS = vfs.Default
 	cfg.LogDBDisablePrealloc = true
 	var service *Service
-	open := func() {
+	// Another process can claim the probed gossip port before the initial
+	// bind. Reopen the successful address exactly once to catch leaked listeners.
+	open := func(maxAttempts int) {
 		t.Helper()
-		var err error
-		service, err = NewService(cfg, newFS(), nil)
-		require.NoError(t, err)
+		for attempt := 1; ; attempt++ {
+			var err error
+			service, err = NewService(cfg, newFS(), nil)
+			// Memberlist formats the bind error without wrapping the errno.
+			if err == nil || attempt >= maxAttempts ||
+				!strings.Contains(err.Error(), cfg.GossipListenAddr()+": bind: address already in use") {
+				require.NoError(t, err)
+				return
+			}
+			cfg.GossipPort = getTestGossipPort()
+			cfg.GossipSeedAddresses[0] = getTestGossipAddress(cfg.GossipPort)
+		}
 	}
 	t.Cleanup(func() {
 		if service != nil {
 			require.NoError(t, service.Close())
 		}
 	})
-	open()
+	open(3)
 	start := pb.ScheduleCommand{UUID: service.ID(), ServiceType: pb.LogService,
 		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartNonVotingReplica,
 			Replica: pb.Replica{UUID: service.ID(), ShardID: 1, ReplicaID: 2}}}
@@ -352,10 +364,12 @@ func TestNonVotingStartReopensDisk(t *testing.T) {
 	require.True(t, service.store.nh.HasNodeInfo(1, 2))
 	require.NoError(t, service.store.stopReplica(1, 2))
 	service.store.removeMetadata(1, 2)
+	serviceID := service.ID()
 	require.NoError(t, service.Close())
 	service = nil
 
-	open()
+	open(1)
+	require.Equal(t, serviceID, service.ID(), "restart must retain the original service identity")
 	require.True(t, service.store.nh.HasNodeInfo(1, 2), "the original Raft bootstrap must remain on disk")
 	service.handleCommands([]pb.ScheduleCommand{start})
 	_, err := service.store.nh.GetNodeUser(1)
