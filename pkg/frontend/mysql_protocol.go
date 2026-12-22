@@ -391,24 +391,10 @@ func (mp *MysqlProtocolImpl) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet
 	ses := execCtx.ses.(*Session)
 	isShowTableStatus := ses.GetShowStmtType() == ShowTableStatus
 
-	//group row - allocate space for rows in the batch
-	//Note: mrs.Data is primarily used for show table status (which only uses mrs.Data[0]),
-	//but we need to allocate enough space to avoid index out of bounds errors if
-	//appendResultSetTextRow is called (which accesses mrs.Data via ColumnIsNull).
-	//For normal queries using WriteResultSetRow2, mrs.Data is not accessed, but we
-	//allocate it defensively to prevent crashes if code paths change.
-	//Optimization: Only allocate what's needed - 1 row for show table status, n rows otherwise
+	// Only SHOW TABLE STATUS goes through a row of values, reused for each row.
+	// Every other statement encodes the cells of the batch directly.
 	if isShowTableStatus {
-		// For show table status, only need 1 row (reused in loop)
-		mrs.Data = make([][]interface{}, 1)
-		mrs.Data[0] = make([]interface{}, len(bat.Vecs))
-	} else {
-		// For other queries, allocate n rows to prevent index out of bounds
-		// if any code path accesses mrs.Data (e.g., via sendResultSet)
-		mrs.Data = make([][]interface{}, n)
-		for i := 0; i < n; i++ {
-			mrs.Data[i] = make([]interface{}, len(bat.Vecs))
-		}
+		mrs.Data = [][]interface{}{make([]interface{}, len(bat.Vecs))}
 	}
 
 	colSlices := &ColumnSlices{
@@ -1617,6 +1603,21 @@ func (mp *MysqlProtocolImpl) appendCountOfBytesLenEnc(value []byte) error {
 		return err
 	}
 	return nil
+}
+
+// appendDecimalLenEnc appends the text of a decimal cell, with zerofillDigits
+// digits before the point if the column has ZEROFILL, with length encoded to
+// the buffer.
+func (mp *MysqlProtocolImpl) appendDecimalLenEnc(colSlices *ColumnSlices, r, i uint64, zerofillDigits int) error {
+	text, err := AppendDecimal(mp.strconvBuffer[:0], colSlices, r, i)
+	if err != nil {
+		return err
+	}
+	mp.strconvBuffer = text
+	if zerofillDigits > 0 {
+		return AppendStringLenEnc(mp, padZerofillDecimalText(string(text), zerofillDigits))
+	}
+	return AppendCountOfBytesLenEnc(mp, text)
 }
 
 // append an int64 value converted to string with length encoded to the buffer
@@ -3387,11 +3388,7 @@ func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colS
 			}
 		// TODO: some type, we use string now. someday need fix it
 		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, padZerofillDecimalText(value, mysqlColumn.zerofillPadDigitsForRender()))
+			err = mp.appendDecimalLenEnc(colSlices, rowIdx, i, mysqlColumn.zerofillPadDigitsForRender())
 			if err != nil {
 				return err
 			}
@@ -3553,11 +3550,7 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSli
 				return err
 			}
 		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, r, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, padZerofillDecimalText(value, mysqlColumn.zerofillPadDigitsForRender()))
+			err = mp.appendDecimalLenEnc(colSlices, r, i, mysqlColumn.zerofillPadDigitsForRender())
 			if err != nil {
 				return err
 			}

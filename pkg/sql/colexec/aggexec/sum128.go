@@ -53,6 +53,12 @@ func groupSum128(aggID int64, isDistinct bool, param []types.Type) bool {
 
 // groupSum128Def returns the definition for param, which groupSum128
 // accepts.
+// SumReadsDict reports whether a SUM, or an AVG filled as one, over arg
+// runs on sum128Exec, which reads a DICT argument through its dictionary.
+func SumReadsDict(arg types.Type) bool {
+	return groupSum128(AggIdOfSum, false, []types.Type{arg})
+}
+
 func groupSum128Def(param types.Type) *AggregateDef {
 	// typeswitch:partial the arguments groupSum128 accepts
 	switch param.Oid {
@@ -127,6 +133,12 @@ func (exec *sum128Exec[A]) bulkFillRange(groupIndex, offset, n int, vectors []*v
 	if n == 0 || vec.IsConstNull() {
 		return nil
 	}
+	if vec.IsDict() && !vec.HasNull() {
+		if entries, ok := dictSumEntries[A](vec); ok {
+			exec.add(uint64(groupIndex), sumDictRange(entries, vec.DictCodes()[offset:offset+n]))
+			return nil
+		}
+	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
 	var sum types.Decimal128
 	switch {
@@ -175,6 +187,11 @@ func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vec
 	if len(groups) == 0 || vec.IsConstNull() {
 		return nil
 	}
+	if len(exec.state) == 1 && vec.IsDict() && !vec.HasNull() &&
+		sumDictAny[A](chunkArr[types.Decimal128](exec.state[0].vecs[0]), groups, vec, offset) {
+		exec.markFilled(offset, groups, &noRowNulls)
+		return nil
+	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
 	nulls := rowNulls(vec)
 	if len(exec.state) > 1 {
@@ -188,6 +205,14 @@ func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vec
 	} else {
 		sumRunsAny(sums, groups, vals[offset:offset+len(groups)])
 	}
+	exec.markFilled(offset, groups, nulls)
+	return nil
+}
+
+// markFilled marks the groups of one chunk's state that got a value from
+// rows offset.. of a batch whose NULLs are nulls.
+func (exec *sum128Exec[A]) markFilled(offset int, groups []uint64, nulls *bitmap.Bitmap) {
+	state := exec.state[0].vecs[0]
 	// The loops above write nothing but sums. While some group still has no
 	// value, the groups of this batch that got one are marked here; once
 	// every group has one, a batch costs only the look at the state's NULLs,
@@ -200,7 +225,6 @@ func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vec
 			}
 		}
 	}
-	return nil
 }
 
 // Adding to a group's sum in the state waits for the add before it to the
@@ -286,15 +310,17 @@ func sumRunsAny[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint
 
 // sumLocal64 is sumRuns for at most sumLocalGroups groups and sumRuns64Rows
 // rows, in int64: a run in a register, as in sumRuns, and the other rows in
-// an array of the call's sums per group, where slot 0 takes GroupNotMatched
-// rows and is dropped, so the row loop needs no test for them. The sums go to
+// arrays of the call's sums per group, where slot 0 takes GroupNotMatched
+// rows and is dropped, so the row loop needs no test for them. Each of the
+// four rows of a step adds to its own array: rows of a few interleaved
+// groups then do not wait on each other's add to the same slot. The sums go to
 // the state, widened, once at the end. It writes nothing and returns false
 // when some value is outside [-2^sumRuns64Bits, 2^sumRuns64Bits); adding
 // 2^sumRuns64Bits moves that range onto [0, 2^(sumRuns64Bits+1)), so a value
 // outside it sets a higher bit of out.
 func sumLocal64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals []A) bool {
 	const off = 1 << sumRuns64Bits
-	var part [sumLocalMask + 1]int64
+	var part [4][sumLocalMask + 1]int64
 	var out uint64
 	var runGroup uint64
 	var run int64
@@ -307,30 +333,125 @@ func sumLocal64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals 
 		out |= (uint64(v0) + off) | (uint64(v1) + off) | (uint64(v2) + off) | (uint64(v3) + off)
 		if (a^b)|(a^c)|(a^d) == 0 {
 			if a != runGroup {
-				part[runGroup&sumLocalMask] += run
+				part[0][runGroup&sumLocalMask] += run
 				runGroup, run = a, 0
 			}
 			run += (v0 + v1) + (v2 + v3)
 			continue
 		}
-		part[a&sumLocalMask] += v0
-		part[b&sumLocalMask] += v1
-		part[c&sumLocalMask] += v2
-		part[d&sumLocalMask] += v3
+		part[0][a&sumLocalMask] += v0
+		part[1][b&sumLocalMask] += v1
+		part[2][c&sumLocalMask] += v2
+		part[3][d&sumLocalMask] += v3
 	}
-	part[runGroup&sumLocalMask] += run
+	part[0][runGroup&sumLocalMask] += run
 	for ; i < len(groups); i++ {
 		v := int64(vals[i])
 		out |= uint64(v) + off
-		part[groups[i]&sumLocalMask] += v
+		part[0][groups[i]&sumLocalMask] += v
 	}
 	if out>>(sumRuns64Bits+1) != 0 {
 		return false
 	}
-	for g, sum := range part[1 : len(sums)+1] {
+	for g := range sums {
+		sum := part[0][g+1] + part[1][g+1] + part[2][g+1] + part[3][g+1]
 		sums[g] = sums[g].Add128Unchecked(widen128(sum))
 	}
 	return true
+}
+
+// sumDictAny is sumRunsAny for rows offset.. of vec, a NULL-free DICT
+// vector, read through its dictionary: no row is expanded. It handles a few
+// groups whose dictionary values are all within sumLocal64's bound, and
+// returns false, writing nothing, otherwise.
+func sumDictAny[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64, vec *vector.Vector, offset int) bool {
+	if len(sums) > sumLocalGroups || len(groups) > sumRuns64Rows {
+		return false
+	}
+	entries, ok := dictSumEntries[A](vec)
+	if !ok {
+		return false
+	}
+	sumLocalDict(sums, groups, vec.DictCodes()[offset:offset+len(groups)], entries)
+	return true
+}
+
+// dictSumEntries returns the dictionary of vec, a DICT vector, when every
+// entry is within sumLocal64's bound, so up to sumRuns64Rows of them add
+// in int64.
+func dictSumEntries[A int32 | int64 | uint64](vec *vector.Vector) ([]A, bool) {
+	entries := vector.DictFixedEntries[A](vec)
+	for _, e := range entries {
+		// A uint64 is checked before it is converted, so a large one
+		// cannot turn negative.
+		if u, ok := any(e).(uint64); ok && u >= 1<<sumRuns64Bits {
+			return nil, false
+		}
+		if v := int64(e); v < -(1<<sumRuns64Bits) || v >= 1<<sumRuns64Bits {
+			return nil, false
+		}
+	}
+	return entries, true
+}
+
+// sumDictRange sums entries[c] over codes, in int64 for each sumRuns64Rows
+// of them: dictSumEntries bounds every entry.
+func sumDictRange[A int32 | int64 | uint64](entries []A, codes []uint8) types.Decimal128 {
+	var sum types.Decimal128
+	for len(codes) > 0 {
+		chunk := codes[:min(len(codes), sumRuns64Rows)]
+		codes = codes[len(chunk):]
+		var a, b, c, d int64
+		i := 0
+		for ; i+4 <= len(chunk); i += 4 {
+			x := chunk[i : i+4 : i+4]
+			a += int64(entries[x[0]])
+			b += int64(entries[x[1]])
+			c += int64(entries[x[2]])
+			d += int64(entries[x[3]])
+		}
+		for ; i < len(chunk); i++ {
+			a += int64(entries[chunk[i]])
+		}
+		sum = sum.Add128Unchecked(widen128((a + b) + (c + d)))
+	}
+	return sum
+}
+
+// sumLocalDict is sumLocal64 for values entries[codes[i]]: every entry is
+// within sumLocal64's bound, so no row needs the check.
+func sumLocalDict[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64, codes []uint8, entries []A) {
+	var part [4][sumLocalMask + 1]int64
+	var runGroup uint64
+	var run int64
+	codes = codes[:len(groups)]
+	i := 0
+	for ; i+4 <= len(groups); i += 4 {
+		g := groups[i : i+4 : i+4]
+		c := codes[i : i+4 : i+4]
+		a, b, cc, d := g[0], g[1], g[2], g[3]
+		v0, v1, v2, v3 := int64(entries[c[0]]), int64(entries[c[1]]), int64(entries[c[2]]), int64(entries[c[3]])
+		if (a^b)|(a^cc)|(a^d) == 0 {
+			if a != runGroup {
+				part[0][runGroup&sumLocalMask] += run
+				runGroup, run = a, 0
+			}
+			run += (v0 + v1) + (v2 + v3)
+			continue
+		}
+		part[0][a&sumLocalMask] += v0
+		part[1][b&sumLocalMask] += v1
+		part[2][cc&sumLocalMask] += v2
+		part[3][d&sumLocalMask] += v3
+	}
+	part[0][runGroup&sumLocalMask] += run
+	for ; i < len(groups); i++ {
+		part[0][groups[i]&sumLocalMask] += int64(entries[codes[i]])
+	}
+	for g := range sums {
+		sum := part[0][g+1] + part[1][g+1] + part[2][g+1] + part[3][g+1]
+		sums[g] = sums[g].Add128Unchecked(widen128(sum))
+	}
 }
 
 // sumEach is sumRuns for a column with NULLs or a constant, whose one value
