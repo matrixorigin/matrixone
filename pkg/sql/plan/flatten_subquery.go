@@ -1322,6 +1322,7 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 		// CAST9 is a pure, execution-stable conversion even though SQL-mode
 		// sensitivity forbids folding. Only this nullable, match-guarded lift
 		// may use that proof; diagnostic/unstable inputs remain inadmissible.
+		// The same holds for the label display of an outer ENUM/SET column.
 		if containsVolatileFunctionImpl(ctx.projects[i], true) ||
 			(hasCorrCol(ctx.projects[i]) && !builder.casePreservesType(ctx.projects[i])) {
 			return unsafe()

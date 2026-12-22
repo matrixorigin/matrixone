@@ -74,8 +74,17 @@ type graphExprRewriter struct {
 	inColumns bool              // MATCHNUM is available only in COLUMNS
 	inTableFn bool              // inside the arguments of a table function
 	shadow    []map[string]bool // table names of the enclosing subquery blocks
-	aliases   map[string]bool   // every table name any subquery block declares
-	reserved  map[string]bool   // column names the probe keeps free for SQL references
+	// shadowed counts, for each graph variable, the blocks in shadow that
+	// declare a table of its name, so that a name is looked up once and not
+	// in every enclosing block.
+	shadowed map[string]int
+	// aliases collects every table name any subquery block declares, when
+	// the caller allocates it.
+	aliases  map[string]bool
+	reserved map[string]bool // column names the probe keeps free for SQL references
+	// inspect walks an expression in place to see what it reads: every node
+	// is put back as it was, also after an error.
+	inspect bool
 
 	// Constructs outside any subquery, which need the union of branches.
 	sawAggregate, sawWindow, sawMatchNumber bool
@@ -83,15 +92,50 @@ type graphExprRewriter struct {
 	sawVolatile                             bool // a function that can change between calls
 }
 
+// enter opens a subquery block, and leave closes the innermost one.
+func (r *graphExprRewriter) enter(scope map[string]bool) {
+	r.shadow = append(r.shadow, scope)
+}
+
+func (r *graphExprRewriter) leave() {
+	last := len(r.shadow) - 1
+	for name := range r.shadow[last] {
+		if r.shadowed[name]--; r.shadowed[name] == 0 {
+			delete(r.shadowed, name)
+		}
+	}
+	r.shadow = r.shadow[:last]
+}
+
 // hide declares a table name in a subquery block. It shadows a graph variable
-// of the same name inside that block.
+// of the same name inside that block. Only the names of graph variables are
+// kept in the block's scope: no other name changes how a reference is read.
 func (r *graphExprRewriter) hide(scope map[string]bool, name string) {
 	name = strings.ToLower(name)
-	scope[name] = true
-	if r.aliases == nil {
-		r.aliases = make(map[string]bool)
+	if r.aliases != nil {
+		r.aliases[name] = true
 	}
-	r.aliases[name] = true
+	if _, variable := r.variables[name]; !variable || scope[name] {
+		return
+	}
+	scope[name] = true
+	if r.shadowed == nil {
+		r.shadowed = make(map[string]int)
+	}
+	r.shadowed[name]++
+}
+
+// errGraphInspect ends an inspection that cannot succeed. An inspection only
+// needs to know that the walk failed, so it skips building the message, which
+// can format a large expression.
+var errGraphInspect = moerr.NewInternalErrorNoCtx("GRAPH_TABLE inspection failed")
+
+// fail returns the error build makes, or errGraphInspect when inspecting.
+func (r *graphExprRewriter) fail(build func() error) error {
+	if r.inspect {
+		return errGraphInspect
+	}
+	return build()
 }
 
 // rewriteGraphExpr rewrites a copy of e and leaves e unchanged.
@@ -118,6 +162,14 @@ func (r *graphExprRewriter) rewriteGraphExpr(e tree.Expr) (tree.Expr, error) {
 	return rewritten, err
 }
 
+// inspectGraphExpr walks e in place, without the copy a rewrite takes, for
+// what the values and the rewriter's flags record. It leaves e unchanged.
+func (r *graphExprRewriter) inspectGraphExpr(e tree.Expr) error {
+	r.inspect = true
+	_, err := r.expr(e)
+	return err
+}
+
 // graphFunctions are the SQL/PGQ and vendor functions over graph elements,
 // matches and paths outside the subset. MATCHNUM, PROPERTY_EXISTS and
 // PATH_LENGTH are supported and handled before this check.
@@ -127,7 +179,9 @@ var graphFunctions = map[string]bool{
 }
 
 func (r *graphExprRewriter) unsupported(e tree.NodeFormatter) error {
-	return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE expression %s", tree.String(e, dialect.MYSQL))
+	return r.fail(func() error {
+		return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE expression %s", tree.String(e, dialect.MYSQL))
+	})
 }
 
 func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
@@ -139,10 +193,8 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 		return n, nil
 	}
 	qualifier := graphVariableName(n)
-	for _, scope := range r.shadow {
-		if scope[qualifier] {
-			return n, nil
-		}
+	if r.shadowed[qualifier] > 0 {
+		return n, nil
 	}
 	if _, ok := r.variables[qualifier]; !ok {
 		return n, nil
@@ -160,7 +212,9 @@ func (r *graphExprRewriter) checkTableFunctionArgument(e tree.NodeFormatter) err
 	if !r.inTableFn {
 		return nil
 	}
-	return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE value %s in the arguments of a table function", tree.String(e, dialect.MYSQL))
+	return r.fail(func() error {
+		return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE value %s in the arguments of a table function", tree.String(e, dialect.MYSQL))
+	})
 }
 
 func (r *graphExprRewriter) each(exprs []tree.Expr) error {
@@ -174,7 +228,17 @@ func (r *graphExprRewriter) each(exprs []tree.Expr) error {
 	return nil
 }
 
+// expr rewrites e. When inspecting, it returns e itself, so that its parent
+// keeps it.
 func (r *graphExprRewriter) expr(e tree.Expr) (tree.Expr, error) {
+	rewritten, err := r.rewrite(e)
+	if r.inspect {
+		return e, err
+	}
+	return rewritten, err
+}
+
+func (r *graphExprRewriter) rewrite(e tree.Expr) (tree.Expr, error) {
 	var err error
 	switch v := e.(type) {
 	case nil:
@@ -287,7 +351,9 @@ func (r *graphExprRewriter) funcExpr(f *tree.FuncExpr) (tree.Expr, error) {
 		}
 		return r.propertyExists(f)
 	case graphFunctions[name]:
-		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE graph function %s", tree.String(f, dialect.MYSQL))
+		return nil, r.fail(func() error {
+			return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE graph function %s", tree.String(f, dialect.MYSQL))
+		})
 	}
 	r.sawVolatile = r.sawVolatile || name == "" || function.GetFunctionIsVolatileOrRealTimeRelatedByName(name)
 	// The binder treats an aggregate with OVER as a window function.
@@ -344,12 +410,15 @@ func plainGraphCall(f *tree.FuncExpr, args int) bool {
 // matchNumber evaluates MATCHNUM(), a number unique to each match. Matches
 // are numbered after every predicate, so it is available only in COLUMNS.
 func (r *graphExprRewriter) matchNumber(f *tree.FuncExpr) (tree.Expr, error) {
-	text := tree.String(f, dialect.MYSQL)
 	if !plainGraphCall(f, 0) {
-		return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: MATCHNUM takes no arguments", text)
+		return nil, r.fail(func() error {
+			return moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: MATCHNUM takes no arguments", tree.String(f, dialect.MYSQL))
+		})
 	}
 	if !r.inColumns {
-		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE %s outside COLUMNS", text)
+		return nil, r.fail(func() error {
+			return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE %s outside COLUMNS", tree.String(f, dialect.MYSQL))
+		})
 	}
 	r.sawMatchNumber = true
 	return r.values.matchNumber()
@@ -362,20 +431,34 @@ func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) 
 		element, ok1 := f.Exprs[0].(*tree.UnresolvedName)
 		property, ok2 := f.Exprs[1].(*tree.UnresolvedName)
 		if ok1 && ok2 && element.NumParts == 1 && property.NumParts == 1 && !element.Star && !property.Star {
-			return r.values.propertyExists(strings.ToLower(element.ColName()), strings.ToLower(property.ColName()))
+			// An inspection reads only the variable.
+			name := ""
+			if !r.inspect {
+				name = strings.ToLower(property.ColName())
+			}
+			return r.values.propertyExists(strings.ToLower(element.ColName()), name)
 		}
 	}
-	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PROPERTY_EXISTS takes a graph variable and a property name", tree.String(f, dialect.MYSQL))
+	return nil, r.fail(func() error {
+		return moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PROPERTY_EXISTS takes a graph variable and a property name", tree.String(f, dialect.MYSQL))
+	})
 }
 
 // pathLength evaluates PATH_LENGTH(path): the number of edges of the path.
 func (r *graphExprRewriter) pathLength(f *tree.FuncExpr) (tree.Expr, error) {
 	if plainGraphCall(f, 1) {
 		if path, ok := f.Exprs[0].(*tree.UnresolvedName); ok && path.NumParts == 1 && !path.Star {
-			return r.values.pathLength(strings.ToLower(path.ColName()))
+			// An inspection ends at a path, whatever its name.
+			name := ""
+			if !r.inspect {
+				name = strings.ToLower(path.ColName())
+			}
+			return r.values.pathLength(name)
 		}
 	}
-	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PATH_LENGTH takes a path variable", tree.String(f, dialect.MYSQL))
+	return nil, r.fail(func() error {
+		return moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PATH_LENGTH takes a path variable", tree.String(f, dialect.MYSQL))
+	})
 }
 
 // graphElementPathError rejects a path in an element predicate, which is

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -57,7 +58,10 @@ import (
 // point to a vertex that does not exist. Such a row is kept, but
 // the join with t lets no path continue from it, and the branches join the ends
 // with their tables. Checking a vertex when it is left, and not when an edge
-// reaches it, checks it once and not for every edge that points to it.
+// reaches it, checks it once and not for every edge that points to it. Such a
+// row can make a round of its own, so the search is not limited by
+// cte_max_recursion_depth (see MergeCTE): it ends by itself, when a round
+// reaches no new key.
 //
 // That holds while the key of the edge keeps its value in the type of the
 // vertex key: the same type, or a narrower integer. Otherwise the conversion
@@ -188,8 +192,16 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 // graphStartFilter holds the predicates on the start vertex of a path search
 // alone, which limit the vertices the search starts from.
 type graphStartFilter struct {
-	conditions []tree.Expr
-	moved      bool // conditions holds the predicate of the element pattern
+	conditions []tree.Expr // the predicate of the element pattern, if taken
+	moved      bool        // conditions holds the predicate of the element pattern
+	// taken and constants hold positions in the graph predicate, in the
+	// order written: those the search takes, and those on no variable that
+	// can be evaluated again, a slice every search shares. The search reads
+	// both in the order written, since a filter evaluates its conditions in
+	// that order when they cost the same, which decides which error it
+	// reports. It rewrites them one by one, which copies less than one tree
+	// of all of them.
+	taken, constants []int
 }
 
 // placeStartFilters finds the predicates on the start of each path search alone:
@@ -205,50 +217,215 @@ type graphStartFilter struct {
 // Moving it changes nothing else, since the branches join every path with its
 // start. It stays in place when the start has several tables, each of which is
 // searched, and evaluates it, on its own.
+//
+// Each condition of the graph predicate is read once for the variables it
+// reads, so that a search only tries those on its start, and the work grows
+// with the product of searches and conditions only for searches that start at
+// the same variable. Those on no variable that can be evaluated again limit
+// every search, from one list they share. A search reads its conditions in the
+// order written. The conditions that stay are joined again as a balanced tree,
+// also without a search, whatever the shape they were written in: the binder splits a balanced tree in O(n log n) time, a list or nested
+// parentheses in O(n^2).
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	var conditions []tree.Expr
 	if p.pattern.Where != nil {
 		conditions = graphConditions(p.pattern.Where.Expr)
 	}
+	p.conditions = conditions
+	byStart := make(map[string][]int)
+	var constants []int
+	var volatile []int // on no variable, and may give another answer each time
+	// once marks the conditions in volatile. A search takes one of them
+	// without rewriting it to see: it reads no variable, path or match, so
+	// its rewrite succeeds for every search.
+	var once []bool
+	// classify reads the conditions once, after the predicate of the first
+	// search has passed, which may reject the query before.
+	classified := false
+	classify := func() {
+		if classified {
+			return
+		}
+		classified = true
+		once = make([]bool, len(conditions))
+		for i, condition := range conditions {
+			switch variable, reads := p.conditionReads(ctx, condition); reads {
+			case graphReadsStart:
+				byStart[variable] = append(byStart[variable], i)
+			case graphReadsNothing:
+				constants = append(constants, i)
+			case graphReadsNothingOnce:
+				volatile = append(volatile, i)
+				once[i] = true
+			}
+		}
+	}
+	moved := make([]bool, len(conditions))
 	for k, path := range p.pattern.Paths {
 		if !path.AnyShortest {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		position := p.offsets[k]
 		single := len(p.positions[position].vertices) == 1
 		var filter graphStartFilter
-		// place reports whether the search takes e, and must be its only place.
-		place := func(e tree.Expr) (moved bool, err error) {
+		// place reports whether the search can take e, and whether it must be
+		// its only place.
+		place := func(e tree.Expr) (taken, moved bool, err error) {
 			_, once, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e)
 			if err != nil || (once && !single) {
-				return false, err
+				return false, false, err
 			}
-			filter.conditions = append(filter.conditions, e)
-			return once, nil
+			return true, once, nil
 		}
 		if path.Source.Where != nil {
-			var err error
-			if filter.moved, err = place(path.Source.Where.Expr); err != nil {
+			taken, moved, err := place(path.Source.Where.Expr)
+			if err != nil {
 				return err
 			}
-		}
-		kept := conditions[:0:0]
-		for _, condition := range conditions {
-			// An error means that the condition reads something else.
-			if moved, err := place(condition); err != nil || !moved {
-				kept = append(kept, condition)
+			if taken {
+				filter.conditions, filter.moved = []tree.Expr{path.Source.Where.Expr}, moved
 			}
 		}
-		conditions = kept
+		classify()
+		filter.constants = constants
+		var start string
+		var candidates []int
+		if variable := path.Source.Variable; variable != nil {
+			start = variable.Compare()
+			candidates = byStart[start]
+		}
+		if single {
+			// The first search that can take them takes them all.
+			candidates = graphMergePositions(candidates, volatile)
+			volatile = nil
+		}
+		took := false
+		for _, i := range candidates {
+			if moved[i] {
+				continue
+			}
+			taken, readOnce := true, true
+			if !once[i] {
+				// An error means that the condition reads something else.
+				var err error
+				if taken, readOnce, err = place(conditions[i]); err != nil {
+					taken = false
+				}
+			}
+			if taken {
+				filter.taken = append(filter.taken, i)
+				moved[i] = readOnce
+				took = took || readOnce
+			}
+		}
+		if took && start != "" {
+			// Every later search skips what this one moved, also one from
+			// other tables, so it need not read it again. This costs no
+			// more than the loop above.
+			byStart[start] = slices.DeleteFunc(byStart[start], func(i int) bool { return moved[i] })
+		}
 		if p.startFilters == nil {
 			p.startFilters = make(map[int]graphStartFilter)
 		}
 		p.startFilters[position] = filter
 	}
-	for _, condition := range conditions {
-		p.where = graphAnd(p.where, condition)
+	kept := make([]tree.Expr, 0, len(conditions))
+	for i, condition := range conditions {
+		if !moved[i] {
+			kept = append(kept, condition)
+		}
 	}
+	p.where = graphAndAll(kept)
 	return nil
+}
+
+// graphAndAll joins conditions by AND as a balanced tree, which the binder
+// splits in O(n log n) time, and a list in O(n^2).
+func graphAndAll(conditions []tree.Expr) tree.Expr {
+	switch len(conditions) {
+	case 0:
+		return nil
+	case 1:
+		return conditions[0]
+	}
+	half := len(conditions) / 2
+	return tree.NewAndExpr(graphAndAll(conditions[:half]), graphAndAll(conditions[half:]))
+}
+
+// graphConditionReads tells which searches can take a condition of the graph
+// predicate.
+type graphConditionReads int
+
+const (
+	graphReadsOther       graphConditionReads = iota // no search
+	graphReadsStart                                  // those that start at the one variable it reads
+	graphReadsNothing                                // every search
+	graphReadsNothingOnce                            // the first that can take it
+)
+
+// conditionReads finds what a condition of the graph predicate reads. Only a
+// search that starts at the variable it reads can take it, if it reads one.
+// Rewriting a condition that reads no variable, path or match fails for every
+// search or for none.
+func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (variable string, reads graphConditionReads) {
+	values := &graphConditionValues{graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
+	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: values}
+	if err := r.inspectGraphExpr(e); err != nil || r.sawAggregate || r.sawWindow || values.other {
+		return "", graphReadsOther
+	}
+	if values.variable != "" {
+		return values.variable, graphReadsStart
+	}
+	if r.sawSubquery || r.sawVolatile {
+		return "", graphReadsNothingOnce
+	}
+	return "", graphReadsNothing
+}
+
+// graphConditionValues records the graph variable an expression reads.
+type graphConditionValues struct {
+	graphProbeValues
+	variable string // the first graph variable it reads
+	// other is a name that is no property reference, a path, the match or a
+	// second graph variable.
+	other bool
+}
+
+func (v *graphConditionValues) read(variable string) {
+	if v.variable == "" {
+		v.variable = variable
+	} else if v.variable != variable {
+		v.other = true
+	}
+}
+
+func (v *graphConditionValues) property(name *tree.UnresolvedName) (tree.Expr, error) {
+	if name.Star || name.NumParts != 2 {
+		v.other = true
+	} else {
+		v.read(graphVariableName(name))
+	}
+	return name, nil
+}
+
+func (v *graphConditionValues) propertyExists(variable, _ string) (tree.Expr, error) {
+	v.read(variable)
+	return graphBool(true), nil
+}
+
+func (v *graphConditionValues) matchNumber() (tree.Expr, error) {
+	v.other = true
+	return graphInt(0), nil
+}
+
+// pathLength ends the inspection: no search can take a condition on a path,
+// and the rewrite that places the condition checks the path.
+func (v *graphConditionValues) pathLength(string) (tree.Expr, error) {
+	v.other = true
+	return nil, errGraphInspect
 }
 
 // rewriteStart rewrites a predicate over the scan alias of the start vertex of
@@ -269,26 +446,64 @@ func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start 
 
 // startFilter builds the filter of the start vertices over their scan alias.
 func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string) (tree.Expr, error) {
-	var filter tree.Expr
-	for _, condition := range p.startFilters[p.offsets[path]].conditions {
+	placed := p.startFilters[p.offsets[path]]
+	positions := graphMergePositions(placed.taken, placed.constants)
+	filter := make([]tree.Expr, 0, len(placed.conditions)+len(positions))
+	rewrite := func(condition tree.Expr) error {
 		expr, _, err := p.rewriteStart(ctx, path, start, alias, condition)
-		if err != nil {
+		filter = append(filter, expr)
+		return err
+	}
+	for _, condition := range placed.conditions {
+		if err := rewrite(condition); err != nil {
 			return nil, err
 		}
-		filter = graphAnd(filter, expr)
 	}
-	return filter, nil
+	for _, i := range positions {
+		if err := rewrite(p.conditions[i]); err != nil {
+			return nil, err
+		}
+	}
+	return graphAndAll(filter), nil
+}
+
+// graphMergePositions merges two ascending lists of positions, which it only
+// reads. It returns one of them as is when the other is empty.
+func graphMergePositions(a, b []int) []int {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	merged := make([]int, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		if a[0] < b[0] {
+			merged, a = append(merged, a[0]), a[1:]
+		} else {
+			merged, b = append(merged, b[0]), b[1:]
+		}
+	}
+	return append(append(merged, a...), b...)
 }
 
 // graphConditions splits a predicate at its top-level ANDs.
 func graphConditions(e tree.Expr) []tree.Expr {
-	switch v := e.(type) {
-	case *tree.AndExpr:
-		return append(graphConditions(v.Left), graphConditions(v.Right)...)
-	case *tree.ParenExpr:
-		return graphConditions(v.Expr)
+	var conditions []tree.Expr
+	var split func(e tree.Expr)
+	split = func(e tree.Expr) {
+		switch v := e.(type) {
+		case *tree.AndExpr:
+			split(v.Left)
+			split(v.Right)
+		case *tree.ParenExpr:
+			split(v.Expr)
+		default:
+			conditions = append(conditions, e)
+		}
 	}
-	return []tree.Expr{e}
+	split(e)
+	return conditions
 }
 
 // newGraphSearch collects the edge and vertex tables reachable from start over

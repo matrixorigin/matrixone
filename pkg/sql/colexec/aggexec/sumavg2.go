@@ -1436,8 +1436,10 @@ func decimal256FitsPrecision(value types.Decimal256, width int32) bool {
 
 // validateDecimal256SumResult checks the SQL precision at the final SUM
 // publication boundary. Intermediate aggregate states use the full physical
-// Decimal256 range so partial sums can cancel during a later merge.
-func validateDecimal256SumResult(value any, resultType types.Type) error {
+// Decimal256 range so partial sums can cancel during a later merge. It takes
+// the value typed: a Final calls it once per group, and boxing a Decimal256
+// into an interface allocates.
+func validateDecimal256SumResult(value types.Decimal256, resultType types.Type) error {
 	if resultType.Oid != types.T_decimal256 {
 		return nil
 	}
@@ -1445,14 +1447,10 @@ func validateDecimal256SumResult(value any, resultType types.Type) error {
 		resultType.Scale < 0 || resultType.Scale > resultType.Width {
 		return moerr.NewInternalErrorNoCtxf("invalid decimal sum result type %s", resultType.String())
 	}
-	decimal, ok := value.(types.Decimal256)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("invalid decimal sum state type %T", value)
-	}
-	if !decimal256FitsPrecision(decimal, resultType.Width) {
+	if !decimal256FitsPrecision(value, resultType.Width) {
 		return moerr.NewInvalidInputNoCtxf(
 			"%s beyond the range, can't be converted to Decimal256(%d,%d).",
-			decimal.Format(resultType.Scale), resultType.Width, resultType.Scale)
+			value.Format(resultType.Scale), resultType.Width, resultType.Scale)
 	}
 	return nil
 }
@@ -1838,8 +1836,9 @@ func sumAvgDecDef[A sumAvgDecimalArg, S sumAvgDecimalState](isSum bool, param ty
 		def.Final = func(s *States, chunk int, out *vector.Vector) error {
 			st := &s.ae.state[chunk]
 			sumVec := st.vecs[0]
-			sums := vector.MustFixedColNoTypeCheck[S](sumVec)
-			return appendFinal(out, int(st.length), func(j int) (S, bool, error) {
+			// A DECIMAL256 result has a Decimal256 state (S), read as such.
+			sums := vector.MustFixedColNoTypeCheck[types.Decimal256](sumVec)
+			return appendFinal(out, int(st.length), func(j int) (types.Decimal256, bool, error) {
 				if sumVec.IsNull(uint64(j)) {
 					return sums[j], false, nil
 				}
