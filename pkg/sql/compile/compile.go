@@ -8850,6 +8850,10 @@ func (c *Compile) compileMergeGroup(
 		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
 			return []*Scope{final}
 		}
+		if final := c.tryPartitionFinalMerge(
+			node, ns[node.Children[0]], ss, aggs, groupingAware, hashMode, keyNullable); final != nil {
+			return []*Scope{final}
+		}
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 
