@@ -849,21 +849,26 @@ func waitForWorkerPort(port int, exited <-chan struct{}, limit time.Duration) er
 	}
 }
 
-// workerOutput copies the output of a worker to the test's output and keeps it
-// for the failure message. The pipe ends when the worker does, so closed tells
+// workerOutput copies the output of a worker to the test's output and keeps the
+// first maxWorkerOutput bytes for the failure message. The pipe ends when the worker does, so closed tells
 // that it exited without reaping it: until Wait, its process group ID cannot be
 // reused, and stopRealWorker can signal the group safely.
+const maxWorkerOutput = 64 << 10
+
 type workerOutput struct {
 	mu     sync.Mutex
 	text   bytes.Buffer
 	closed chan struct{}
 }
 
+// Write never fails: an error would end the copy and make a running worker look
+// like one that exited.
 func (o *workerOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.text.Write(p)
-	return os.Stdout.Write(p)
+	o.text.Write(p[:min(len(p), maxWorkerOutput-o.text.Len())])
+	_, _ = os.Stdout.Write(p)
+	return len(p), nil
 }
 
 func (o *workerOutput) String() string {
@@ -906,7 +911,9 @@ func startRealWorker(t testing.TB, python, workerPath string, port int) *exec.Cm
 	t.Cleanup(func() { stopRealWorker(cmd) })
 	if err := waitForWorkerPort(port, output.closed, workerStartupLimit); err != nil {
 		if errors.Is(err, errWorkerExited) {
-			_ = cmd.Wait()
+			// Not a bare Wait: a worker that only closed its output still runs.
+			// The status of one that exited stays its own.
+			stopRealWorker(cmd)
 			err = fmt.Errorf("%w: %s", err, cmd.ProcessState)
 		}
 		t.Fatalf("%v\nworker output:\n%s", err, output)
@@ -1074,13 +1081,37 @@ func TestWaitForWorkerPort(t *testing.T) {
 	// The end of the worker, not the limit, ends the wait.
 	dead, output := start("import sys; print('no such module', file=sys.stderr); sys.exit(3)")
 	require.ErrorIs(t, waitForWorkerPort(port, output.closed, time.Hour), errWorkerExited)
-	require.Error(t, dead.Wait())
+	stopRealWorker(dead)
 	require.Equal(t, 3, dead.ProcessState.ExitCode())
-	require.Equal(t, "no such module", strings.TrimSpace(output.String()))
+	require.Contains(t, output.String(), "no such module")
+
+	// A worker that closes its output and hangs cannot hang the test.
+	silent, output := start("import os, time; os.close(1); os.close(2); time.sleep(3600)")
+	require.ErrorIs(t, waitForWorkerPort(port, output.closed, time.Hour), errWorkerExited)
+	stopRealWorker(silent)
+	require.NotNil(t, silent.ProcessState)
 
 	_, output = start("import time; time.sleep(3600)")
 	err = waitForWorkerPort(port, output.closed, 50*time.Millisecond)
 	require.ErrorContains(t, err, "is running but did not listen within 50ms")
+}
+
+func TestWorkerOutputOutlivesStdout(t *testing.T) {
+	stdout := os.Stdout
+	closed, err := os.CreateTemp(t.TempDir(), "stdout")
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	os.Stdout = closed
+	defer func() { os.Stdout = stdout }()
+
+	var output workerOutput
+	text := bytes.Repeat([]byte("x"), maxWorkerOutput-1)
+	for range 3 {
+		n, err := output.Write(text)
+		require.NoError(t, err)
+		require.Equal(t, len(text), n)
+	}
+	require.Len(t, output.String(), maxWorkerOutput)
 }
 
 // multiValueInvocation makes invocation a call of value valueIndex (1-based)
