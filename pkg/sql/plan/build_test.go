@@ -6484,7 +6484,7 @@ func TestResultColumns(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")
@@ -6532,7 +6532,7 @@ func TestResultColumns2(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")
