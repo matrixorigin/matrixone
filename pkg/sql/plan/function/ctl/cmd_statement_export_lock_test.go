@@ -59,12 +59,19 @@ func TestStatementExportVisibilityBarrier(t *testing.T) {
 	got, err := statementExportSnapshot(t.Context(), storage, target)
 	require.NoError(t, err)
 	require.Equal(t, frontier, got)
+	got, err = statementExportSnapshot(t.Context(), &engine.EntireEngine{Engine: &engine.EntireEngine{Engine: storage}}, target)
+	require.NoError(t, err)
+	require.Equal(t, frontier, got)
 	got, err = statementExportSnapshot(t.Context(), storage, frontier.Next())
 	require.NoError(t, err)
 	require.Equal(t, frontier.Next(), got)
 	storage.err = errors.New("barrier unavailable")
 	_, err = statementExportSnapshot(t.Context(), storage, target)
 	require.ErrorIs(t, err, storage.err)
+	storage.err = nil
+	storage.frontier = timestamp.Timestamp{}
+	_, err = statementExportSnapshot(t.Context(), storage, target)
+	require.ErrorContains(t, err, "empty statement export logtail barrier")
 	_, err = statementExportSnapshot(t.Context(), nil, target)
 	require.Error(t, err)
 }
@@ -78,6 +85,11 @@ func TestStatementExportAppliedWatermark(t *testing.T) {
 	require.NoError(t, waitStatementExportApplied(t.Context(), current, target))
 	current.wait = func(_ context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) { return ts, nil }
 	require.Error(t, waitStatementExportApplied(t.Context(), current, target))
+	waitErr := errors.New("applied watermark unavailable")
+	current.wait = func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error) {
+		return timestamp.Timestamp{}, waitErr
+	}
+	require.ErrorIs(t, waitStatementExportApplied(t.Context(), current, target), waitErr)
 	calls := 0
 	admission := &statementExportAdmissionEngine{read: func(context.Context) (timestamp.Timestamp, error) {
 		calls++
@@ -95,5 +107,8 @@ func TestStatementExportAppliedWatermark(t *testing.T) {
 		return timestamp.Timestamp{}, nil
 	}
 	require.ErrorIs(t, waitStatementExportApplied(ctx, admission, target), context.Canceled)
+	admissionErr := errors.New("admission watermark unavailable")
+	admission.read = func(context.Context) (timestamp.Timestamp, error) { return timestamp.Timestamp{}, admissionErr }
+	require.ErrorIs(t, waitStatementExportApplied(t.Context(), admission, target), admissionErr)
 	require.Error(t, waitStatementExportApplied(t.Context(), nil, target))
 }

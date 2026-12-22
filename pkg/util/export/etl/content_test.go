@@ -263,3 +263,15 @@ func TestSQLFlusherStatementFence(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSQLFlusherStatementFenceRejectsMalformedCSV(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	stubs := gostub.Stub(&db_holder.GetOrInitDBConn, func(bool, bool) (*sql.DB, error) { return db, nil })
+	defer stubs.Reset()
+	f := NewSQLFlusher(&table.Table{Database: "system", Table: "statement_info"})
+	_, err = f.FlushBuffer(bytes.NewBufferString("\"unterminated"))
+	require.Error(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
