@@ -20,6 +20,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -82,11 +83,34 @@ func TestStatementFenceIntegration(t *testing.T) {
 		require.NoError(t, err)
 		return tx
 	}
-	awaitBlocked := func(t *testing.T, ch <-chan error) {
-		select {
-		case err := <-ch:
-			t.Fatalf("competing writer completed before fence release: %v", err)
-		case <-time.After(300 * time.Millisecond):
+	awaitBlocked := func(t *testing.T, row []string, ch <-chan error) {
+		// Observe the waiter on this shard, rather than inferring it from a
+		// timeout that could expire before the competing goroutine runs.
+		tableID := strconv.FormatUint((1<<62)+256+uint64(statementFenceShard(row[0])), 10)
+		waitCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case err := <-ch:
+				t.Fatalf("competing writer completed before fence release: %v", err)
+			default:
+			}
+			var waiters int
+			err := db.QueryRowContext(waitCtx,
+				"SELECT count(*) FROM mo_locks() WHERE table_id = ? AND lock_wait <> ''", tableID).Scan(&waiters)
+			require.NoError(t, err)
+			if waiters > 0 {
+				return
+			}
+			select {
+			case err := <-ch:
+				t.Fatalf("competing writer completed before fence release: %v", err)
+			case <-waitCtx.Done():
+				t.Fatalf("competing writer did not wait on statement fence shard %s: %v", tableID, waitCtx.Err())
+			case <-ticker.C:
+			}
 		}
 	}
 	t.Run("live commit then recovery", func(t *testing.T) {
@@ -94,7 +118,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 		tx := hold(t, row)
 		done := make(chan error, 1)
 		go func() { done <- merge(ctx, row, eof) }()
-		awaitBlocked(t, done)
+		awaitBlocked(t, row, done)
 		require.NoError(t, tx.Commit())
 		require.NoError(t, <-done)
 		count(t, row, 1)
@@ -139,7 +163,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 		}
 		live := make(chan error, 1)
 		go func() { live <- merge(ctx, row, eof) }()
-		awaitBlocked(t, live)
+		awaitBlocked(t, row, live)
 		close(release)
 		require.NoError(t, <-done)
 		require.NoError(t, <-live)
@@ -170,7 +194,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 		tx := hold(t, first)
 		done := make(chan error, 1)
 		go func() { done <- merge(ctx, second, eof) }()
-		awaitBlocked(t, done)
+		awaitBlocked(t, second, done)
 		require.NoError(t, tx.Commit())
 		require.NoError(t, <-done)
 		count(t, first, 1)
