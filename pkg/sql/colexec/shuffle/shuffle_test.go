@@ -1506,6 +1506,11 @@ func TestFixedBucketShuffleDirectHandoffPreservesBatchOwnership(t *testing.T) {
 }
 
 func TestFixedBucketShuffleEarlyConsumerCloseDoesNotBlockOtherBuckets(t *testing.T) {
+	t.Run("late prepare", func(t *testing.T) { checkLateShuffleConsumer(t, false) })
+	t.Run("reset before prepare", func(t *testing.T) { checkLateShuffleConsumer(t, true) })
+}
+
+func checkLateShuffleConsumer(t *testing.T, skip bool) {
 	const (
 		bucketNum = int32(2)
 		rows      = objectio.BlockMaxRows * 4
@@ -1539,35 +1544,56 @@ func TestFixedBucketShuffleEarlyConsumerCloseDoesNotBlockOtherBuckets(t *testing
 		arg.SetShufflePool(pool)
 		arg.AppendChild(sources[i])
 		args[i] = arg
-		require.NoError(t, vm.Prepare(arg, procs[i]))
 	}
 
+	require.NoError(t, vm.Prepare(args[0], procs[0]))
 	args[0].startLocalProducer(procs[0])
+	require.Eventually(t, func() bool {
+		pool.readyLock.Lock()
+		defer pool.readyLock.Unlock()
+		return pool.bucketReadyCounts[1] == shuffleFixedBucketReadyLimit
+	}, 5*time.Second, time.Millisecond)
+	consumerDone := args[0].ctr.consumerDone
 	resetDone := make(chan struct{})
 	go func() {
 		args[0].Reset(procs[0], false, nil)
 		close(resetDone)
 	}()
 
-	received := 0
-	for {
-		result, err := vm.Exec(args[1], procs[1])
-		require.NoError(t, err)
-		if result.Batch == nil || result.Status == vm.ExecStop {
-			break
-		}
-		if !result.Batch.IsEmpty() {
-			received += result.Batch.RowCount()
-		}
+	select {
+	case <-consumerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first consumer did not close")
 	}
-	require.Equal(t, rows*2, received)
+
+	if skip {
+		args[1].Reset(procs[1], false, nil)
+	} else {
+		require.NoError(t, vm.Prepare(args[1], procs[1]))
+		received := 0
+		for {
+			result, err := vm.Exec(args[1], procs[1])
+			require.NoError(t, err)
+			if result.Batch == nil || result.Status == vm.ExecStop {
+				break
+			}
+			if !result.Batch.IsEmpty() {
+				received += result.Batch.RowCount()
+			}
+		}
+		require.Equal(t, rows*2, received)
+		args[1].Reset(procs[1], false, nil)
+	}
 	select {
 	case <-resetDone:
 	case <-time.After(5 * time.Second):
+		pool.abort(mp)
 		t.Fatal("closing one bucket left its producer blocked")
 	}
 
-	args[1].Reset(procs[1], false, nil)
+	require.False(t, pool.aborted)
+	require.True(t, pool.allStop())
+	require.True(t, pool.cleaned)
 	for i := range args {
 		sources[i].Reset(procs[i], false, nil)
 		args[i].Free(procs[i], false, nil)
