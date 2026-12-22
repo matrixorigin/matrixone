@@ -331,14 +331,12 @@ func TestShowCollationTextAndPreparedFilters(t *testing.T) {
 		defer cancel()
 		read := func(t *testing.T, rows *sql.Rows) [][7]string {
 			t.Helper()
-			defer rows.Close()
 			var result [][7]string
 			for rows.Next() {
 				var row [7]string
 				require.NoError(t, rows.Scan(&row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6]))
 				result = append(result, row)
 			}
-			require.NoError(t, rows.Err())
 			return result
 		}
 		for _, tc := range []struct {
@@ -357,6 +355,7 @@ func TestShowCollationTextAndPreparedFilters(t *testing.T) {
 			t.Run(tc.query, func(t *testing.T) {
 				rows, err := db.QueryContext(ctx, tc.query)
 				require.NoError(t, err)
+				defer rows.Close()
 				require.ElementsMatch(t, tc.want, read(t, rows))
 				require.NoError(t, rows.Err())
 				stmt, err := db.PrepareContext(ctx, tc.query)
@@ -364,6 +363,7 @@ func TestShowCollationTextAndPreparedFilters(t *testing.T) {
 				defer stmt.Close()
 				preparedRows, err := stmt.QueryContext(ctx)
 				require.NoError(t, err)
+				defer preparedRows.Close()
 				require.ElementsMatch(t, tc.want, read(t, preparedRows))
 				require.NoError(t, preparedRows.Err())
 			})
