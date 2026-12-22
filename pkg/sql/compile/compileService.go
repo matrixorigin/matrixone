@@ -24,11 +24,10 @@ func allocateNewCompile(proc *process.Process) *Compile {
 	runningCompile := reuse.Alloc[Compile](nil)
 	runningCompile.proc = proc
 	runningCompile.queryNCPU = 0
-	runningCompile.adaptiveTracker = nil
 	runningCompile.adaptiveMarker = nil
 	runningCompile.adaptiveWrappedCtx = nil
 	runningCompile.adaptivePreviousTop = nil
-	runningCompile.dopSlotHeld.Store(false)
+	runningCompile.dopReleased.Store(false)
 	return runningCompile
 }
 

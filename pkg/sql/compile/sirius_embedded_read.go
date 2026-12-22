@@ -37,14 +37,20 @@ func (c *Compile) compileEmbeddedSiriusRead(ctx context.Context, queryPlan *plan
 	if queryPlan == nil || queryPlan.GetQuery() == nil || !siriusPlanEligible(queryPlan) {
 		return false, moerr.NewNotSupported(ctx, "statement is not eligible for embedded Sirius")
 	}
-	wasHeld := c.dopSlotHeld.Load()
-	c.admitAdaptiveDOP(ctx, queryPlan.GetQuery(), c.adaptiveExecType(queryPlan.GetQuery()))
-	admittedHere := !wasHeld && c.dopSlotHeld.Load()
-	defer func() {
-		if admittedHere && c.siriusRead == nil {
-			c.releaseAdaptiveDOPSlot()
+	// Compile already admitted ordinary queries and decorated ctx. Direct
+	// callers own cleanup here if preparation fails before transfer.
+	if c.adaptiveMarker == nil {
+		qry := queryPlan.GetQuery()
+		c.admitAdaptiveDOP(ctx, qry, c.classifyQueryExecType(qry))
+		if c.adaptiveWrappedCtx != nil {
+			ctx = c.adaptiveWrappedCtx
 		}
-	}()
+		defer func() {
+			if c.siriusRead == nil {
+				c.releaseAdaptiveDOPSlot()
+			}
+		}()
+	}
 	capabilities := runtime.Engine.Capabilities()
 	query := queryPlan.GetQuery()
 	profile := substrait.NewEmbeddedExportProfile(capabilities)

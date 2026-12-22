@@ -25,13 +25,17 @@ func adaptiveDOP(execType plan2.ExecType, qry *planpb.Query) bool {
 	return execType == plan2.ExecTypeAP_ONECN && qry != nil && qry.MaxDop <= 0
 }
 
-func (c *Compile) adaptiveExecType(qry *planpb.Query) plan2.ExecType {
+// classifyQueryExecType is shared by early admission, offload and native placement.
+func (c *Compile) classifyQueryExecType(qry *planpb.Query) plan2.ExecType {
 	if c == nil || qry == nil {
 		return plan2.ExecTypeTP
 	}
 	execType := vectorQueryExecType(
 		sequenceExecType(plan2.GetExecType(qry, c.getHaveDDL(), c.isPrepare), qry),
 		qry)
+	if plan2.HasCapturedExecutionIndexScans(qry) && execType != plan2.ExecTypeTP {
+		return plan2.ExecTypeAP_ONECN
+	}
 	if c.proc != nil && executor.RequiresLocalExecution(c.proc.Ctx) && execType == plan2.ExecTypeAP_MULTICN {
 		execType = plan2.ExecTypeAP_ONECN
 	}
@@ -52,22 +56,23 @@ func adaptiveBudget(ncpu int, active int64) int32 {
 	return int32(budget)
 }
 
-// admitAdaptiveDOP admits only implicit, local AP queries. A marker in the
-// incoming context means this is nested internal SQL or a retry generation,
-// so it reuses the parent slot and observes the current active count.
+// Nested SQL and retries can borrow only a live slot in this generation
+// of the local service. The parent remains responsible for releasing it.
 func (c *Compile) admitAdaptiveDOP(ctx context.Context, qry *planpb.Query, execType plan2.ExecType) {
-	if c == nil {
+	if c == nil || !adaptiveDOP(execType, qry) || c.proc == nil {
 		return
 	}
-	c.queryNCPU = 0
-	if !adaptiveDOP(execType, qry) || c.proc == nil {
+	tracker := moruntime.QueryConcurrencyTrackerForService(c.proc.GetService())
+	if tracker == nil {
 		return
 	}
-	if c.dopSlotHeld.Load() {
-		if c.adaptiveTracker != nil {
-			c.queryNCPU = adaptiveBudget(c.ncpu, c.adaptiveTracker.Active())
+	if c.adaptiveMarker != nil {
+		// Native compilation follows early admission on the same Compile.
+		if c.adaptiveMarker.Tracker == tracker && c.adaptiveMarker.Active.Load() {
+			c.queryNCPU = adaptiveBudget(c.ncpu, tracker.Active())
+			return
 		}
-		return
+		c.releaseAdaptiveDOPSlot()
 	}
 	if ctx == nil {
 		ctx = c.proc.GetTopContext()
@@ -75,56 +80,34 @@ func (c *Compile) admitAdaptiveDOP(ctx context.Context, qry *planpb.Query, execT
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if marker := moruntime.QueryConcurrencyMarkerFromContext(ctx); marker != nil {
-		c.adaptiveTracker = marker.Tracker
+	c.dopReleased.Store(false)
+	if marker := moruntime.QueryConcurrencyMarkerFromContext(ctx); marker != nil && marker.Tracker == tracker {
 		c.adaptiveMarker = marker
-		c.queryNCPU = adaptiveBudget(c.ncpu, marker.Tracker.Active())
-		return
-	}
-	tracker := moruntime.QueryConcurrencyTrackerForService(c.proc.GetService())
-	if tracker == nil {
+		c.queryNCPU = adaptiveBudget(c.ncpu, tracker.Active())
 		return
 	}
 	active := tracker.Acquire()
-	wrapped, marker := moruntime.WithQueryConcurrencyMarker(ctx, tracker)
-	if marker == nil {
-		tracker.Release()
-		return
-	}
-	c.adaptiveTracker = tracker
-	c.adaptiveMarker = marker
-	c.adaptiveWrappedCtx = wrapped
+	c.adaptiveWrappedCtx, c.adaptiveMarker = moruntime.WithQueryConcurrencyMarker(ctx, tracker)
 	c.adaptivePreviousTop = c.proc.GetTopContext()
-	c.dopSlotHeld.Store(true)
-	c.proc.ReplaceTopCtx(wrapped)
+	c.proc.ReplaceTopCtx(c.adaptiveWrappedCtx)
 	c.queryNCPU = adaptiveBudget(c.ncpu, active)
 }
 
-// releaseAdaptiveDOPSlot is safe on every terminal path and on pooled Compile
-// reuse. The marker is deactivated before the count is decremented so a child
-// that still holds the old context cannot observe a released slot as active.
+// A Compile has one owner. Admission, Run, Release and pool reuse must be
+// serialized. Only the winning cleanup may touch the generation's fields.
+// A borrowed marker has no wrapper here and is deactivated by its owner.
 func (c *Compile) releaseAdaptiveDOPSlot() {
-	if c == nil {
+	if c == nil || c.dopReleased.Swap(true) {
 		return
+	}
+	if c.adaptiveWrappedCtx != nil {
+		c.adaptiveMarker.Active.Store(false)
+		c.adaptiveMarker.Tracker.Release()
+		if c.proc.GetTopContext() == c.adaptiveWrappedCtx {
+			c.proc.ReplaceTopCtx(c.adaptivePreviousTop)
+		}
 	}
 	c.queryNCPU = 0
-	if !c.dopSlotHeld.CompareAndSwap(true, false) {
-		c.adaptiveTracker = nil
-		c.adaptiveMarker = nil
-		c.adaptiveWrappedCtx = nil
-		c.adaptivePreviousTop = nil
-		return
-	}
-	if c.adaptiveMarker != nil {
-		c.adaptiveMarker.Active.Store(false)
-	}
-	if c.adaptiveTracker != nil {
-		c.adaptiveTracker.Release()
-	}
-	if c.proc != nil && c.adaptiveWrappedCtx != nil && c.proc.GetTopContext() == c.adaptiveWrappedCtx {
-		c.proc.ReplaceTopCtx(c.adaptivePreviousTop)
-	}
-	c.adaptiveTracker = nil
 	c.adaptiveMarker = nil
 	c.adaptiveWrappedCtx = nil
 	c.adaptivePreviousTop = nil

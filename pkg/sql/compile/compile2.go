@@ -269,9 +269,7 @@ func (c *Compile) Compile(
 	topContext = perfcounter.WithCounterSet(topContext, c.counterSet)
 	c.proc.ReplaceTopCtx(topContext)
 	if qryPlan := queryPlan.GetQuery(); qryPlan != nil {
-		c.admitAdaptiveDOP(c.proc.GetTopContext(), qryPlan, c.adaptiveExecType(qryPlan))
-	} else if ddlQuery := queryPlan.GetDdl().GetQuery(); ddlQuery != nil {
-		c.admitAdaptiveDOP(c.proc.GetTopContext(), ddlQuery, c.adaptiveExecType(ddlQuery))
+		c.admitAdaptiveDOP(topContext, qryPlan, c.classifyQueryExecType(qryPlan))
 	}
 	// Resolve an ordinary statement's session row cap only after optimization,
 	// but before Sirius can export the logical plan. This preserves optimizer

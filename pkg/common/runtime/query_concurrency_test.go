@@ -25,13 +25,17 @@ func TestQueryConcurrencyTrackerRegistrationAndLifecycle(t *testing.T) {
 	ctx, marker := WithQueryConcurrencyMarker(context.Background(), tracker)
 	require.NotNil(t, marker)
 	require.Same(t, marker, QueryConcurrencyMarkerFromContext(ctx))
-	require.EqualValues(t, 1, tracker.Acquire())
-	require.EqualValues(t, 1, tracker.Active())
-	marker.Active.Store(false)
-	require.Nil(t, QueryConcurrencyMarkerFromContext(ctx))
-	tracker.Release()
-	tracker.Release()
+	func() {
+		active := tracker.Acquire()
+		defer tracker.Release()
+		require.EqualValues(t, 1, active)
+		require.EqualValues(t, 1, tracker.Active())
+		marker.Active.Store(false)
+		require.Nil(t, QueryConcurrencyMarkerFromContext(ctx))
+	}()
 	require.Zero(t, tracker.Active())
+	tracker.Release()
+	require.Zero(t, tracker.Active(), "an unmatched release must saturate at zero")
 }
 
 func TestQueryConcurrencyTrackerConcurrentAcquireRelease(t *testing.T) {
@@ -51,4 +55,30 @@ func TestQueryConcurrencyTrackerConcurrentAcquireRelease(t *testing.T) {
 	}
 	wg.Wait()
 	require.Zero(t, tracker.Active())
+}
+
+func TestQueryConcurrencyMarkerGeneration(t *testing.T) {
+	service := t.Name()
+	rt := NewRuntime(metadata.ServiceType_CN, service, nil)
+	SetupServiceBasedRuntime(service, rt)
+	t.Cleanup(func() { CompareAndDeleteServiceBasedRuntime(service, rt) })
+	old := RegisterQueryConcurrencyTracker(service)
+	require.NotNil(t, old)
+	old.Acquire()
+	defer old.Release()
+	ctx, parent := WithQueryConcurrencyMarker(t.Context(), old)
+	require.NotNil(t, parent)
+	defer parent.Active.Store(false)
+	fresh := NewQueryConcurrencyTracker()
+	rt.SetGlobalVariables(CNQueryConcurrencyTracker, fresh)
+	require.Same(t, fresh, QueryConcurrencyTrackerForService(service))
+	require.Same(t, old, QueryConcurrencyMarkerFromContext(ctx).Tracker)
+	fresh.Acquire()
+	defer fresh.Release()
+	wrapped, child := WithQueryConcurrencyMarker(ctx, fresh)
+	require.NotNil(t, child)
+	require.Same(t, child, QueryConcurrencyMarkerFromContext(wrapped))
+	child.Active.Store(false)
+	require.Nil(t, QueryConcurrencyMarkerFromContext(wrapped), "inactive local marker must not reveal the old generation")
+	require.Same(t, parent, QueryConcurrencyMarkerFromContext(ctx))
 }

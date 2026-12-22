@@ -498,9 +498,8 @@ type Compile struct {
 	// queryNCPU is an execution-local budget. ncpu remains the immutable
 	// physical CN capacity used for placement and identity metadata.
 	queryNCPU           int32
-	adaptiveTracker     *moruntime.QueryConcurrencyTracker
 	adaptiveMarker      *moruntime.QueryConcurrencyMarker
-	dopSlotHeld         atomic.Bool
+	dopReleased         atomic.Bool
 	adaptiveWrappedCtx  context.Context
 	adaptivePreviousTop context.Context
 

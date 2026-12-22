@@ -3,14 +3,22 @@ package compile
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
@@ -18,10 +26,18 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -41,7 +57,8 @@ func TestAdaptiveBudgetFormula(t *testing.T) {
 }
 
 func TestEffectiveNCPUKeepsPhysicalCapacityImmutable(t *testing.T) {
-	c := &Compile{ncpu: 14}
+	c, _ := newAdaptiveCompile(t, "")
+	c.ncpu = 14
 	require.EqualValues(t, 14, c.effectiveNCPU())
 	c.queryNCPU = 3
 	require.EqualValues(t, 3, c.effectiveNCPU())
@@ -51,29 +68,38 @@ func TestEffectiveNCPUKeepsPhysicalCapacityImmutable(t *testing.T) {
 	require.Equal(t, 14, c.ncpu)
 }
 
-func newAdaptiveCompile(t *testing.T, service string) (*Compile, *moruntime.QueryConcurrencyTracker) {
+func adaptiveService(t *testing.T) (string, *moruntime.QueryConcurrencyTracker) {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	lockSvc := mock_lock.NewMockLockService(ctrl)
+	service := "adaptive-" + uuid.NewString()
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, zap.NewNop())
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(service, rt) })
+	tracker := moruntime.RegisterQueryConcurrencyTracker(service)
+	require.NotNil(t, tracker)
+	t.Cleanup(func() { require.Zero(t, tracker.Active()) })
+	return service, tracker
+}
+
+// The returned cleanup also allows assertions after the pooled object is gone.
+func newAdaptiveCompile(t *testing.T, service string) (*Compile, func()) {
+	t.Helper()
+	lockSvc := mock_lock.NewMockLockService(gomock.NewController(t))
 	lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: service}).AnyTimes()
 	proc := testutil.NewProcess(t)
 	proc.Base.LockService = lockSvc
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		rt = moruntime.NewRuntime(metadata.ServiceType_CN, service, zap.NewNop())
-		moruntime.SetupServiceBasedRuntime(service, rt)
-		t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(service, rt) })
-	}
-	tracker := moruntime.RegisterQueryConcurrencyTracker(service)
-	require.NotNil(t, tracker)
 	e := &schedulerTestEngine{nodes: engine.Nodes{{Id: service, Addr: "local:6001", Mcpu: 4}}}
 	c := NewCompile("local:6001", "db", "select 1", "", "", e, proc, nil, false, nil, time.Now())
 	c.ncpu = 4
-	return c, tracker
+	release := sync.OnceFunc(func() {
+		c.SetIsPrepare(false) // no prepared statement cache owns test compiles
+		c.Release()
+	})
+	t.Cleanup(release)
+	return c, release
 }
 
 func adaptivePlan(maxDop int32, heavy bool) *planpb.Plan {
-	stats := &planpb.Stats{Outcnt: 100, Rowsize: 128, BlockNum: 33}
+	stats := &planpb.Stats{Outcnt: 100, Rowsize: 128, BlockNum: 64}
 	if heavy {
 		stats.BlockNum = 513
 		stats.Cost = 240001
@@ -85,27 +111,24 @@ func adaptivePlan(maxDop int32, heavy bool) *planpb.Plan {
 	return &planpb.Plan{Plan: &planpb.Plan_Query{Query: q}}
 }
 
-func compileAdaptivePlan(t *testing.T, c *Compile, p *planpb.Plan, top context.Context) error {
-	t.Helper()
-	c.pn = p
-	return c.Compile(top, p, nil)
-}
-
 func TestAdaptiveCompileAdmissionKeepsMarkerAndPhysicalNCPU(t *testing.T) {
-	c, tracker := newAdaptiveCompile(t, "adaptive-"+uuid.NewString())
+	service, tracker := adaptiveService(t)
+	c, release := newAdaptiveCompile(t, service)
 	proc := c.proc
-	previous := context.WithValue(context.Background(), struct{}{}, "previous")
+	previous := context.WithValue(t.Context(), struct{}{}, "previous")
 	proc.ReplaceTopCtx(previous)
 	p := adaptivePlan(0, false)
-	require.NoError(t, compileAdaptivePlan(t, c, p, previous))
+	require.NoError(t, c.Compile(previous, p, nil))
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.execType)
 	require.Equal(t, 4, c.ncpu)
-	require.Equal(t, int32(4), c.effectiveNCPU())
-	require.Equal(t, int32(4), p.GetQuery().Nodes[0].Stats.Dop)
+	require.Zero(t, c.queryNCPU)
+	require.EqualValues(t, 4, c.effectiveNCPU())
+	require.EqualValues(t, 4, p.GetQuery().Nodes[0].Stats.Dop)
 	marker := moruntime.QueryConcurrencyMarkerFromContext(proc.GetTopContext())
-	require.NotNil(t, marker, "Compile must preserve the marker after top-context decoration")
+	require.NotNil(t, marker)
 	decorated := c.adaptivePreviousTop
 	require.EqualValues(t, 1, tracker.Active())
-	c.Release()
+	release()
 	require.Zero(t, tracker.Active())
 	require.False(t, marker.Active.Load())
 	require.Nil(t, moruntime.QueryConcurrencyMarkerFromContext(proc.GetTopContext()))
@@ -115,229 +138,687 @@ func TestAdaptiveCompileAdmissionKeepsMarkerAndPhysicalNCPU(t *testing.T) {
 func TestAdaptiveCompileReducesDOPAndLocalFanouts(t *testing.T) {
 	for _, slots := range []int64{2, 5, 10} {
 		t.Run(fmt.Sprintf("active-%d", slots), func(t *testing.T) {
-			c, tracker := newAdaptiveCompile(t, "adaptive-"+uuid.NewString())
+			service, tracker := adaptiveService(t)
+			c, release := newAdaptiveCompile(t, service)
 			for i := int64(1); i < slots; i++ {
 				tracker.Acquire()
+				defer tracker.Release()
 			}
 			p := adaptivePlan(0, false)
-			require.NoError(t, compileAdaptivePlan(t, c, p, context.Background()))
+			require.NoError(t, c.Compile(t.Context(), p, nil))
 			want := adaptiveBudget(4, slots)
 			require.Equal(t, want, c.queryNCPU)
 			require.Equal(t, want, c.effectiveNCPU())
 			require.Equal(t, want, p.GetQuery().Nodes[0].Stats.Dop)
 			require.Equal(t, 4, c.ncpu)
-			fanout := c.getHiveFileFanoutNodes(&planpb.Node{}, &tree.ExternParam{}, 10)
-			require.Equal(t, int(want), len(fanout))
-			c.anal = &AnalyzeModule{qry: c.pn.GetQuery()}
-			materialized := &planpb.Node{Stats: &planpb.Stats{Outcnt: 2 * 8192, Dop: want}}
+			require.Len(t, c.getHiveFileFanoutNodes(&planpb.Node{}, &tree.ExternParam{}, 10), int(want))
+			materialized := &planpb.Node{Stats: &planpb.Stats{Outcnt: 8 * 8192, Dop: 8}}
 			require.Equal(t, int(want), c.materializedScanWorkers(materialized, 0))
-			spec := siriusReaderSpec{physicalNCPU: int32(c.ncpu), queryNCPU: c.queryNCPU, ncpu: int(c.effectiveNCPU())}
-			require.Equal(t, want, spec.queryNCPU)
-			c.Release()
-			require.EqualValues(t, slots-1, tracker.Active())
+			release()
+			require.Equal(t, slots-1, tracker.Active())
 		})
 	}
 }
 
-func TestAdaptiveExplicitMaxDopDoesNotAcquire(t *testing.T) {
-	service := "adaptive-" + uuid.NewString()
-	parent, tracker := newAdaptiveCompile(t, service)
-	require.NoError(t, compileAdaptivePlan(t, parent, adaptivePlan(0, false), context.Background()))
-	require.EqualValues(t, 1, tracker.Active())
-	for _, maxDop := range []int32{1, 2} {
-		t.Run(fmt.Sprintf("max-dop-%d", maxDop), func(t *testing.T) {
-			c, _ := newAdaptiveCompile(t, service)
-			p := adaptivePlan(maxDop, false)
-			require.NoError(t, compileAdaptivePlan(t, c, p, context.Background()))
-			require.Zero(t, c.queryNCPU)
-			require.EqualValues(t, 1, tracker.Active())
-			require.Equal(t, maxDop, p.GetQuery().Nodes[0].Stats.Dop)
-			c.Release()
-		})
-	}
-	parent.Release()
-	require.Zero(t, tracker.Active())
-}
-
-func TestAdaptiveCompileExecTypeAndNilRuntimeAreUnperturbed(t *testing.T) {
+func TestAdaptiveScheduledWorkers(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
-		heavy, runtime bool
+		exec           plan2.ExecType
+		maxDop         int32
+		workers, files int
 	}{
-		{name: "tp", runtime: true}, {name: "ap-multicn", heavy: true, runtime: true}, {name: "nil-runtime"},
+		{"idle", plan2.ExecTypeAP_ONECN, 0, 4, 4},
+		{"busy", plan2.ExecTypeAP_ONECN, 0, 2, 2},
+		{"explicit-one", plan2.ExecTypeAP_ONECN, 1, 4, 1},
+		{"explicit-two", plan2.ExecTypeAP_ONECN, 2, 4, 2},
+		{"multi", plan2.ExecTypeAP_MULTICN, 0, 4, 4},
+		{"tp", plan2.ExecTypeTP, 0, 1, 1},
+		{"unregistered", plan2.ExecTypeAP_ONECN, 0, 4, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := "adaptive-" + uuid.NewString()
-			var c *Compile
-			var tracker *moruntime.QueryConcurrencyTracker
-			if tc.runtime {
-				c, tracker = newAdaptiveCompile(t, service)
-			} else {
-				ctrl := gomock.NewController(t)
-				ls := mock_lock.NewMockLockService(ctrl)
-				ls.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: service}).AnyTimes()
-				proc := testutil.NewProcess(t)
-				proc.Base.LockService = ls
-				c = NewCompile("local:6001", "db", "select 1", "", "", &schedulerTestEngine{nodes: engine.Nodes{{Addr: "local:6001", Mcpu: 4}}}, proc, nil, false, nil, time.Now())
-				c.ncpu = 4
+			service, tracker := adaptiveService(t)
+			if tc.name == "unregistered" {
+				service = uuid.NewString()
 			}
-			p := adaptivePlan(0, tc.heavy)
-			if !tc.heavy {
+			if tc.name != "idle" {
+				tracker.Acquire()
+				defer tracker.Release()
+			}
+			c, release := newAdaptiveCompile(t, service)
+			p := adaptivePlan(tc.maxDop, tc.exec == plan2.ExecTypeAP_MULTICN)
+			if tc.exec == plan2.ExecTypeTP {
 				p.GetQuery().Nodes[0].Stats.BlockNum = 0
 			}
-			require.NoError(t, compileAdaptivePlan(t, c, p, context.Background()))
-			if tc.heavy {
-				require.Equal(t, plan2.ExecTypeAP_MULTICN, c.execType)
+			require.NoError(t, c.Compile(t.Context(), p, nil))
+			require.Equal(t, tc.exec, c.execType)
+			if tc.maxDop > 0 {
+				require.Equal(t, tc.maxDop, p.GetQuery().Nodes[0].Stats.Dop)
+			}
+			if tc.name == "busy" {
+				require.EqualValues(t, 2, tracker.Active())
+				require.EqualValues(t, 2, c.queryNCPU)
 			} else {
-				require.Equal(t, plan2.ExecTypeTP, c.execType)
+				require.EqualValues(t, 1, tracker.Active())
+				require.Zero(t, c.queryNCPU)
+				require.EqualValues(t, 4, c.effectiveNCPU())
 			}
-			require.Zero(t, c.queryNCPU)
-			require.Equal(t, int32(4), c.effectiveNCPU())
-			if tracker != nil {
+			physical := 4
+			if tc.exec == plan2.ExecTypeTP {
+				physical = 1
+			}
+			require.Equal(t, physical, getEngineNode(c).Mcpu)
+			require.Equal(t, 4, c.ncpu)
+			require.Len(t, c.queryPlacement.Workers, 1)
+			require.Equal(t, physical, c.queryPlacement.Workers[0].Mcpu)
+			n := &planpb.Node{TableDef: &planpb.TableDef{}, ExternScan: &planpb.ExternScan{Type: int32(planpb.ExternType_LOAD)}}
+			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{ScanType: tree.S3}}
+			for _, nodes := range []engine.Nodes{c.cnList, c.queryWorkerStageNodes(), c.externalScanStageNodes(n, param)} {
+				require.Len(t, nodes, 1)
+				require.Equal(t, c.addr, nodes[0].Addr)
+				require.Equal(t, tc.workers, nodes[0].Mcpu)
+			}
+			hive := c.getHiveFileFanoutNodes(n, param, 10)
+			require.Len(t, hive, tc.files)
+			require.Equal(t, c.cnList[0].Id, hive[0].Id)
+			require.Equal(t, tc.files, c.parquetLoadFileFanoutDOP(n, param))
+			checkAdaptiveByteRanges(t, c, n, tc.workers)
+			checkAdaptiveSeries(t, c, tc.workers)
+			if tc.name == "busy" {
+				// Re-materialize from uncapped input to catch a missing stage cap.
+				c.cnList[0].Mcpu = 4
+				require.Equal(t, 2, c.externalScanStageNodes(n, param)[0].Mcpu)
+				require.Equal(t, 4, c.cnList[0].Mcpu)
+				c.cnList[0].Mcpu = 1
+				require.Equal(t, 1, c.queryWorkerStageNodes()[0].Mcpu)
+			}
+			require.Equal(t, physical, c.queryPlacement.Workers[0].Mcpu)
+			release()
+			if tc.name == "idle" {
 				require.Zero(t, tracker.Active())
+			} else {
+				require.EqualValues(t, 1, tracker.Active())
 			}
-			c.Release()
 		})
 	}
 }
 
-func TestAdaptiveCompileErrorAndPanicRelease(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		panic bool
-	}{{name: "error"}, {name: "recovered-panic", panic: true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, tracker := newAdaptiveCompile(t, "adaptive-"+uuid.NewString())
+func checkAdaptiveByteRanges(t *testing.T, c *Compile, node *planpb.Node, workers int) {
+	t.Helper()
+	// Only the last 64 bytes are input. The sparse prefix qualifies the
+	// file for four workers without a threshold override or a large fixture.
+	const size = int64(colexec.WriteS3Threshold) * 4
+	const start = size - 64
+	path := filepath.Join(t.TempDir(), "ranges.csv")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	_, writeErr := f.WriteAt([]byte(strings.Repeat("1\n", 32)), start)
+	require.NoError(t, f.Close())
+	require.NoError(t, writeErr)
+	param := &tree.ExternParam{
+		ExParamConst: tree.ExParamConst{Filepath: path, FileStartOff: start, Format: tree.CSV, ScanType: tree.INFILE, CompressType: tree.NOCOMPRESS, Tail: &tree.TailParameter{}},
+		ExParam:      tree.ExParam{Ctx: fileservice.WithSQLFileAccess(c.proc.Ctx, "sys", "moadmin"), Parallel: true, ExternType: int32(planpb.ExternType_LOAD)},
+	}
+	ss, err := c.compileExternScanParallelReadWrite(node, param, []string{path}, []int64{size}, false, -1)
+	require.NoError(t, err)
+	defer ReleaseScopes(ss)
+	require.Len(t, ss, 1)
+	require.Equal(t, workers, ss[0].NodeInfo.Mcpu)
+	offsets := ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset
+	require.Len(t, offsets, 2*workers)
+	require.Equal(t, start, offsets[0])
+	require.EqualValues(t, -1, offsets[len(offsets)-1])
+	for i := 2; i < len(offsets); i += 2 {
+		require.Equal(t, offsets[i-1], offsets[i])
+		require.Greater(t, offsets[i], offsets[i-2])
+	}
+}
+
+func checkAdaptiveSeries(t *testing.T, c *Compile, workers int) {
+	t.Helper()
+	n := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{Cost: 800000},
+		TableDef: &planpb.TableDef{TblFunc: &planpb.TableFunction{Name: "generate_series"},
+			Cols: []*planpb.ColDef{{Name: "result", Typ: types.T_int64.ToType().PlanType()}}},
+		TblFuncExprList: []*planpb.Expr{plan2.MakePlan2Int64ConstExprWithType(800000)}}
+	require.Equal(t, workers, c.getTableFunctionParallelSize(n, c.cnList[0].Mcpu))
+	ss, err := c.compileTableFunction(n, nil)
+	require.NoError(t, err)
+	defer ReleaseScopes(ss)
+	require.Len(t, ss, 1)
+	require.Equal(t, workers, ss[0].NodeInfo.Mcpu)
+	if workers > 1 {
+		require.Len(t, ss[0].RootOp.(*table_function.TableFunction).OffsetTotal, workers)
+	}
+}
+
+func TestAdaptiveTrackerIsolation(t *testing.T) {
+	service, tracker := adaptiveService(t)
+	tracker.Acquire()
+	defer tracker.Release()
+	parent, closeParent := newAdaptiveCompile(t, service)
+	require.NoError(t, parent.Compile(t.Context(), adaptivePlan(0, false), nil))
+	ctx := parent.proc.GetTopContext()
+	marker := moruntime.QueryConcurrencyMarkerFromContext(ctx)
+	require.NotNil(t, marker)
+	require.EqualValues(t, 2, tracker.Active())
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("no-runtime-marked-%t", marked), func(t *testing.T) {
+			c, release := newAdaptiveCompile(t, uuid.NewString())
+			top := t.Context()
+			if marked {
+				top = ctx
+			}
+			require.Nil(t, moruntime.ServiceRuntime(c.proc.GetService()))
 			p := adaptivePlan(0, false)
-			if tc.panic {
-				p.GetQuery().Nodes[0] = &planpb.Node{NodeId: 0, NodeType: planpb.Node_PROJECT, Stats: &planpb.Stats{BlockNum: 33, Rowsize: 128}}
-			} else {
-				c.SetIsPrepare(true)
-				p.GetQuery().Nodes[0].Stats.BlockNum = 129
-			}
-			err := compileAdaptivePlan(t, c, p, context.Background())
-			require.Error(t, err)
-			require.Zero(t, tracker.Active())
+			require.NoError(t, c.Compile(top, p, nil))
+			require.Equal(t, plan2.ExecTypeAP_ONECN, c.execType)
+			require.Nil(t, c.adaptiveMarker)
 			require.Zero(t, c.queryNCPU)
-			require.Nil(t, moruntime.QueryConcurrencyMarkerFromContext(c.proc.GetTopContext()))
-			if c.isPrepare {
-				c.clear()
-			}
+			require.EqualValues(t, 4, c.effectiveNCPU())
+			require.EqualValues(t, 4, p.GetQuery().Nodes[0].Stats.Dop)
+			release()
+			require.True(t, marker.Active.Load())
+			require.EqualValues(t, 2, tracker.Active())
 		})
 	}
+
+	checkLocal := func(t *testing.T, local string, other *moruntime.QueryConcurrencyTracker) {
+		t.Helper()
+		c, release := newAdaptiveCompile(t, local)
+		require.Zero(t, other.Active())
+		require.NoError(t, c.Compile(ctx, adaptivePlan(0, false), nil))
+		require.EqualValues(t, 1, other.Active())
+		require.EqualValues(t, 2, tracker.Active())
+		require.EqualValues(t, 4, c.effectiveNCPU())
+		require.Zero(t, c.queryNCPU)
+		own := moruntime.QueryConcurrencyMarkerFromContext(c.proc.GetTopContext())
+		require.NotNil(t, own)
+		require.Same(t, other, own.Tracker)
+		release()
+		require.False(t, own.Active.Load())
+		require.Zero(t, other.Active())
+		require.True(t, marker.Active.Load())
+		require.EqualValues(t, 2, tracker.Active())
+	}
+	t.Run("cross-CN", func(t *testing.T) {
+		local, other := adaptiveService(t)
+		checkLocal(t, local, other)
+	})
+	t.Run("replacement", func(t *testing.T) {
+		rt := moruntime.ServiceRuntime(service)
+		other := moruntime.NewQueryConcurrencyTracker()
+		rt.SetGlobalVariables(moruntime.CNQueryConcurrencyTracker, other)
+		defer rt.SetGlobalVariables(moruntime.CNQueryConcurrencyTracker, tracker)
+		checkLocal(t, service, other)
+	})
+	closeParent()
+	require.False(t, marker.Active.Load())
+	require.EqualValues(t, 1, tracker.Active())
+	child, release := newAdaptiveCompile(t, service)
+	require.NoError(t, child.Compile(ctx, adaptivePlan(0, false), nil))
+	require.EqualValues(t, 2, tracker.Active(), "an inactive marker must not suppress admission")
+	release()
+	require.EqualValues(t, 1, tracker.Active())
+}
+
+type adaptiveDDLWorkspace struct{ Ws }
+
+func (*adaptiveDDLWorkspace) GetHaveDDL() bool { return true }
+
+func TestAdaptiveClassification(t *testing.T) {
+	service, _ := adaptiveService(t)
+	c, _ := newAdaptiveCompile(t, service)
+	q := adaptivePlan(0, true).GetQuery()
+	require.Equal(t, plan2.ExecTypeAP_MULTICN, c.classifyQueryExecType(q))
+	n := q.Nodes[0]
+	n.NodeType = planpb.Node_TABLE_SCAN
+	n.IndexScanInfo.IsIndexScan, n.IndexScanInfo.RequiresCapturedExecution = true, true
+	require.True(t, plan2.HasCapturedExecutionIndexScans(q))
+	require.Equal(t, plan2.ExecTypeAP_MULTICN, plan2.GetExecType(q, false, false))
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+	n.Stats = &planpb.Stats{}
+	require.Equal(t, plan2.ExecTypeTP, c.classifyQueryExecType(q))
+
+	q = adaptivePlan(0, true).GetQuery()
+	q.Nodes[0].NodeType = planpb.Node_VECTOR_QUERY_TOP
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+	q = adaptivePlan(0, true).GetQuery()
+	q.Nodes[0].ProjectList = []*planpb.Expr{sequenceExprForCompileTest(function.NEXTVAL)}
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+	q = adaptivePlan(0, false).GetQuery()
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+	c.SetIsPrepare(true)
+	require.Equal(t, plan2.ExecTypeTP, c.classifyQueryExecType(q))
+	c.SetIsPrepare(false)
+
+	q = adaptivePlan(0, true).GetQuery()
+	original := c.proc.Ctx
+	c.proc.Ctx = executor.WithLocalExecution(original)
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+	c.proc.Ctx = original
+	tx := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	tx.EXPECT().GetWorkspace().Return(&adaptiveDDLWorkspace{}).AnyTimes()
+	c.proc.Base.TxnOperator = tx
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.classifyQueryExecType(q))
+}
+
+func TestAdaptiveDDLDispatch(t *testing.T) {
+	for _, show := range []bool{false, true} {
+		t.Run(fmt.Sprintf("show-%t", show), func(t *testing.T) {
+			service, tracker := adaptiveService(t)
+			c, release := newAdaptiveCompile(t, service)
+			ddl := &planpb.DataDefinition{DdlType: planpb.DataDefinition_CREATE_DATABASE, Query: adaptivePlan(0, false).GetQuery()}
+			if show {
+				ddl.DdlType = planpb.DataDefinition_SHOW_DATABASES
+			}
+			p := &planpb.Plan{Plan: &planpb.Plan_Ddl{Ddl: ddl}}
+			require.NoError(t, c.Compile(t.Context(), p, nil))
+			if show {
+				require.Equal(t, plan2.ExecTypeAP_ONECN, c.execType)
+				require.EqualValues(t, 4, ddl.Query.Nodes[0].Stats.Dop)
+				require.EqualValues(t, 1, tracker.Active())
+			} else {
+				require.Nil(t, c.adaptiveMarker)
+				require.Zero(t, tracker.Active())
+			}
+			release()
+			require.Zero(t, tracker.Active())
+		})
+	}
+}
+
+func TestAdaptiveCompilePrepareErrorReleases(t *testing.T) {
+	service, tracker := adaptiveService(t)
+	c, _ := newAdaptiveCompile(t, service)
+	c.SetIsPrepare(true)
+	p := adaptivePlan(0, false)
+	p.GetQuery().Nodes[0].Stats.BlockNum = 129
+	require.ErrorIs(t, c.Compile(t.Context(), p, nil), cantCompileForPrepareErr)
+	require.Equal(t, plan2.ExecTypeAP_ONECN, c.execType)
+	require.Zero(t, tracker.Active())
+	require.Zero(t, c.queryNCPU)
+	require.Nil(t, moruntime.QueryConcurrencyMarkerFromContext(c.proc.GetTopContext()))
 }
 
 func TestAdaptiveNestedAndInternalCompileDeduplicate(t *testing.T) {
-	service := "adaptive-" + uuid.NewString()
-	parent, tracker := newAdaptiveCompile(t, service)
-	parentProc := parent.proc
-	previous := context.WithValue(context.Background(), struct{}{}, "parent")
-	parent.proc.ReplaceTopCtx(previous)
-	require.NoError(t, compileAdaptivePlan(t, parent, adaptivePlan(0, false), previous))
+	for _, tp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tp-parent-%t", tp), func(t *testing.T) {
+			service, tracker := adaptiveService(t)
+			parent, release := newAdaptiveCompile(t, service)
+			p := adaptivePlan(0, false)
+			if tp {
+				p.GetQuery().Nodes[0].Stats.BlockNum = 0
+			}
+			require.NoError(t, parent.Compile(t.Context(), p, nil))
+			parent.InitPipelineContextToExecuteQuery()
+			child, releaseChild := newAdaptiveCompile(t, service)
+			child.isInternal = true
+			exec := &databaseDefaultsExecutor{exec: func(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
+				return executor.Result{}, child.Compile(ctx, adaptivePlan(0, false), nil)
+			}}
+			rt := moruntime.ServiceRuntime(service)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+			defer rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+			_, err := parent.runSqlWithResult("select 1", NoAccountId)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, tracker.Active())
+			require.NotNil(t, child.adaptiveMarker)
+			if !tp {
+				require.Same(t, parent.adaptiveMarker, child.adaptiveMarker)
+				require.Nil(t, child.adaptiveWrappedCtx)
+			}
+			releaseChild()
+			if tp {
+				require.Zero(t, tracker.Active())
+			} else {
+				require.EqualValues(t, 1, tracker.Active())
+				require.True(t, parent.adaptiveMarker.Active.Load())
+			}
+			release()
+			require.Zero(t, tracker.Active())
+		})
+	}
+}
+
+func TestAdaptiveRetryCompile(t *testing.T) {
+	service, tracker := adaptiveService(t)
+	parent, release := newAdaptiveCompile(t, service)
+	require.NoError(t, parent.Compile(t.Context(), adaptivePlan(0, false), nil))
+	marker := parent.adaptiveMarker
+	child, err := parent.buildRetryCompile(false, false, nil)
+	require.NoError(t, err)
+	closeChild := sync.OnceFunc(child.Release)
+	defer closeChild()
+	require.Same(t, marker, child.adaptiveMarker)
+	require.Nil(t, child.adaptiveWrappedCtx)
 	require.EqualValues(t, 1, tracker.Active())
-	parentDecorated := parent.adaptivePreviousTop
-	child, childTracker := newAdaptiveCompile(t, service)
-	child.proc.ReplaceTopCtx(parent.proc.GetTopContext())
-	require.Same(t, tracker, childTracker)
-	require.NoError(t, compileAdaptivePlan(t, child, adaptivePlan(0, false), parent.proc.GetTopContext()))
+	closeChild()
+	require.True(t, marker.Active.Load())
 	require.EqualValues(t, 1, tracker.Active())
-	require.Zero(t, child.queryNCPU)
-	require.Equal(t, int32(4), child.effectiveNCPU())
-	child.Release()
-	require.EqualValues(t, 1, tracker.Active())
-	parent.Release()
+	release()
+	require.False(t, marker.Active.Load())
 	require.Zero(t, tracker.Active())
-	require.Nil(t, moruntime.QueryConcurrencyMarkerFromContext(parentProc.GetTopContext()))
-	require.Same(t, parentDecorated, parentProc.GetTopContext())
-	tp, tpTracker := newAdaptiveCompile(t, service)
-	tpPlan := adaptivePlan(0, false)
-	tpPlan.GetQuery().Nodes[0].Stats.BlockNum = 0
-	require.NoError(t, compileAdaptivePlan(t, tp, tpPlan, context.Background()))
-	require.Zero(t, tpTracker.Active())
-	internal, _ := newAdaptiveCompile(t, service)
-	internal.proc.ReplaceTopCtx(tp.proc.GetTopContext())
-	require.NoError(t, compileAdaptivePlan(t, internal, adaptivePlan(0, false), tp.proc.GetTopContext()))
-	require.EqualValues(t, 1, tpTracker.Active())
-	internal.Release()
-	require.Zero(t, tpTracker.Active())
-	tp.Release()
+}
+
+func TestAdaptiveReplacementContext(t *testing.T) {
+	service, tracker := adaptiveService(t)
+	c, release := newAdaptiveCompile(t, service)
+	require.NoError(t, c.Compile(t.Context(), adaptivePlan(0, false), nil))
+	proc, marker := c.proc, c.adaptiveMarker
+	require.True(t, marker.Active.Load())
+	replacement := context.WithValue(t.Context(), struct{}{}, "new owner")
+	proc.ReplaceTopCtx(replacement)
+	release()
+	require.Same(t, replacement, proc.GetTopContext())
+	require.False(t, marker.Active.Load())
+	require.Zero(t, tracker.Active())
 }
 
 func TestAdaptiveLifecycleResetAndDoCompileRelease(t *testing.T) {
-	service := "adaptive-" + uuid.NewString()
-	c, tracker := newAdaptiveCompile(t, service)
-	c.execType = plan2.ExecTypeAP_ONECN
-	c.pn = adaptivePlan(0, false)
-	c.admitAdaptiveDOP(c.proc.GetTopContext(), adaptivePlan(0, false).GetQuery(), plan2.ExecTypeAP_ONECN)
+	service, tracker := adaptiveService(t)
+	c, _ := newAdaptiveCompile(t, service)
+	require.NoError(t, c.Compile(t.Context(), adaptivePlan(0, false), nil))
 	marker := c.adaptiveMarker
 	require.EqualValues(t, 1, tracker.Active())
-	require.Error(t, c.Reset(c.proc, time.Now(), nil, "retry"))
+	require.ErrorIs(t, c.Reset(c.proc, time.Now(), nil, "retry"), cantCompileForPrepareErr)
 	require.Zero(t, tracker.Active())
 	require.False(t, marker.Active.Load())
 	require.Zero(t, c.queryNCPU)
-	c2, tracker2 := newAdaptiveCompile(t, service+"-release")
-	c2.admitAdaptiveDOP(c2.proc.GetTopContext(), adaptivePlan(0, false).GetQuery(), plan2.ExecTypeAP_ONECN)
-	marker2 := c2.adaptiveMarker
-	doCompileRelease(c2)
-	require.Zero(t, tracker2.Active())
-	require.False(t, marker2.Active.Load())
+
+	// Prepared objects remain cached after doCompileRelease. The fixture
+	// returns this one to the pool after the assertions.
+	c.SetIsPrepare(true)
+	c.admitAdaptiveDOP(c.proc.GetTopContext(), adaptivePlan(0, false).GetQuery(), plan2.ExecTypeAP_ONECN)
+	marker = c.adaptiveMarker
+	require.EqualValues(t, 1, tracker.Active())
+	doCompileRelease(c)
+	require.Zero(t, tracker.Active())
+	require.False(t, marker.Active.Load())
+}
+
+func TestAdaptiveConcurrentSlotCleanup(t *testing.T) {
+	service, tracker := adaptiveService(t)
+	c, _ := newAdaptiveCompile(t, service)
+	tracker.Acquire()
+	defer tracker.Release()
+	require.NoError(t, c.Compile(t.Context(), adaptivePlan(0, false), nil))
+	marker := c.adaptiveMarker
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(c.releaseAdaptiveDOPSlot)
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, tracker.Active())
+	require.False(t, marker.Active.Load())
+	require.Zero(t, c.queryNCPU)
+	require.Nil(t, moruntime.QueryConcurrencyMarkerFromContext(c.proc.GetTopContext()))
 }
 
 func TestAdaptiveCompileConcurrentBalance(t *testing.T) {
-	service := "adaptive-" + uuid.NewString()
-	_, tracker := newAdaptiveCompile(t, service)
+	service, tracker := adaptiveService(t)
 	const workers = 8
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c, _ := newAdaptiveCompile(t, service)
-			p := adaptivePlan(0, false)
-			require.NoError(t, compileAdaptivePlan(t, c, p, context.Background()))
-			require.LessOrEqual(t, p.GetQuery().Nodes[0].Stats.Dop, int32(4))
-			c.Release()
-		}()
+	type observation struct {
+		err         error
+		budget, dop int32
 	}
-	wg.Wait()
+	ready := make(chan observation, workers)
+	finish := make(chan struct{})
+	var wg sync.WaitGroup
+	join := sync.OnceFunc(func() { close(finish); wg.Wait() })
+	defer join()
+	for range workers {
+		c, release := newAdaptiveCompile(t, service)
+		wg.Go(func() {
+			defer release()
+			p := adaptivePlan(0, false)
+			err := c.Compile(t.Context(), p, nil)
+			ready <- observation{err, c.effectiveNCPU(), p.GetQuery().Nodes[0].Stats.Dop}
+			<-finish
+		})
+	}
+	minimum := int32(4)
+	for range workers {
+		got := <-ready
+		require.NoError(t, got.err)
+		require.Equal(t, got.budget, got.dop)
+		require.Positive(t, got.budget)
+		minimum = min(minimum, got.budget)
+	}
+	require.EqualValues(t, workers, tracker.Active())
+	// Earlier compiles may have finished planning before later admissions.
+	// The last admission necessarily saw all eight live slots.
+	require.EqualValues(t, 1, minimum)
+	join()
 	require.Zero(t, tracker.Active())
-}
-
-func TestAdaptiveSiriusDeclineReleasesAdmission(t *testing.T) {
-	service := "adaptive-" + uuid.NewString()
-	c, tracker := newAdaptiveCompile(t, service)
-	proc := c.proc
-	ctrl := gomock.NewController(t)
-	tx := mock_frontend.NewMockTxnOperator(ctrl)
-	tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
-	tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-	proc.Base.TxnOperator = tx
-	backend := &siriusAdmissionBackend{accepting: true}
-	rt := moruntime.ServiceRuntime(service)
-	runtime := &SiriusRuntime{Engine: backend, CleanupTimeout: time.Second}
-	rt.SetGlobalVariables(SiriusRuntimeKey, runtime)
-	t.Cleanup(func() { rt.CompareAndDeleteGlobalVariables(SiriusRuntimeKey, runtime) })
-	c.stmt = &tree.Select{}
-	query := adaptivePlan(0, false)
-	query.GetQuery().Headings = []string{"n"}
-	query.GetQuery().Nodes[0].NodeType = planpb.Node_TABLE_SCAN
-	query.GetQuery().Nodes[0].ObjRef = &planpb.ObjectRef{Obj: 42, ObjName: "t", SchemaName: "db"}
-	query.GetQuery().Nodes[0].TableDef = &planpb.TableDef{DbId: 7, TblId: 42, Name: "t", Cols: []*planpb.ColDef{{Name: "n", ColId: 11, Typ: planpb.Type{Id: 11}}}}
-	offloaded, err := c.tryCompileSiriusRead(WithSiriusOffload(context.Background()), query)
-	require.False(t, offloaded)
-	require.Error(t, err)
-	require.Zero(t, tracker.Active())
-	require.Zero(t, c.queryNCPU)
 }
 
 func TestAdaptiveRunReleasesAdmission(t *testing.T) {
-	c, tracker := newAdaptiveCompile(t, "adaptive-"+uuid.NewString())
-	p := adaptivePlan(0, false)
-	c.pn = p
-	require.NoError(t, c.Compile(context.Background(), p, func(*batch.Batch, *perfcounter.CounterSet) error { return nil }))
+	service, tracker := adaptiveService(t)
+	c, release := newAdaptiveCompile(t, service)
+	require.NoError(t, c.Compile(t.Context(), adaptivePlan(0, false), func(*batch.Batch, *perfcounter.CounterSet) error { return nil }))
 	require.EqualValues(t, 1, tracker.Active())
 	_, err := c.Run(0)
 	require.NoError(t, err)
 	require.Zero(t, tracker.Active())
 	require.Zero(t, c.queryNCPU)
+	release()
+	require.Zero(t, tracker.Active())
+}
+
+// Leave input capacity, spill space, NDV and plan DOP high enough for four
+// owners. Only the execution budget should distinguish these cases.
+func TestAdaptiveLocalOperators(t *testing.T) {
+	for _, budget := range []int32{0, 2, 1} {
+		t.Run(fmt.Sprintf("budget-%d", budget), func(t *testing.T) {
+			c, _ := newAdaptiveCompile(t, "")
+			c.execType, c.queryNCPU = plan2.ExecTypeAP_ONECN, budget
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}}
+			c.pn = adaptivePlan(0, false)
+			c.initAnalyzeModule(c.pn.GetQuery())
+			setOwnedSetMembershipTestBudget(t, c, 4<<30)
+			want := int(budget)
+			if budget == 0 {
+				want = 4
+			}
+			typ := types.T_int64.ToType().PlanType()
+			key := plan2.GetColExpr(typ, 0, 0)
+			key.Ndv = 1000
+			cols := []*planpb.Expr{key}
+			union := &planpb.Node{NodeType: planpb.Node_UNION, Stats: &planpb.Stats{Dop: 8}, ProjectList: cols, SpillMem: 512 << 20}
+			_, dop := c.parallelUnionDistinct(union)
+			require.Equal(t, want, dop)
+
+			nodes := parallelUnionProjectionTestNodes(t, c)
+			order := &planpb.OrderBySpec{Expr: nodes[2].ProjectList[0]}
+			rank := &planpb.Node{Children: []int32{3}, PartitionTopNWithTies: true, PartitionByCount: 1,
+				Limit: plan2.MakePlan2Uint64ConstExprWithType(2), OrderBy: []*planpb.OrderBySpec{order, order}}
+			require.Equal(t, want > 1, c.unionBatchRank(0, rank, nodes, false) != nil)
+
+			fn, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "sum", cols)
+			require.NoError(t, err)
+			window := &planpb.Node{NodeType: planpb.Node_WINDOW, SpillMem: 512 << 20,
+				WinSpecList: []*planpb.Expr{{Expr: &planpb.Expr_W{W: &planpb.WindowSpec{
+					Name: "sum", WindowFunc: fn, PartitionBy: cols, OrderBy: []*planpb.OrderBySpec{{Expr: key}},
+				}}}}}
+			source := newDistinctSetTestScope(c)
+			defer source.release()
+			source.NodeInfo.Addr = c.addr
+			part := partition.NewArgument()
+			part.OrderBySpecs = []*planpb.OrderBySpec{{Expr: key}}
+			source.setRootOperator(part)
+			require.Equal(t, want, c.parallelPartitionWindow(window, []*Scope{source}))
+
+			scan := func() *planpb.Node {
+				return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, TableDef: &planpb.TableDef{Cols: []*planpb.ColDef{{Typ: typ}}},
+					ProjectList: cols, Stats: &planpb.Stats{Rowsize: 8}}
+			}
+			set := &planpb.Node{NodeType: planpb.Node_INTERSECT_ALL, Children: []int32{0, 1}, Stats: &planpb.Stats{Cost: 400000}, ProjectList: cols}
+			q := c.pn.GetQuery()
+			q.Nodes, q.Steps = []*planpb.Node{scan(), scan(), set}, []int32{2}
+			inputs := newDistinctSetTestScopes(c, 2)
+			for _, s := range inputs {
+				s.NodeInfo.Addr = c.addr
+			}
+			result, err := c.tryCompileOwnedSetMembership(2, set, inputs[:1], inputs[1:])
+			if result == nil {
+				defer ReleaseScopes(inputs)
+			} else {
+				defer ReleaseScopes(result)
+				defer result[0].FreeOperator(c)
+			}
+			require.NoError(t, err)
+			if want == 1 {
+				require.Nil(t, result)
+			} else {
+				require.Len(t, result, 1)
+				require.Len(t, result[0].PreScopes, want)
+			}
+
+			agg := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, GroupBy: cols,
+				Stats: &planpb.Stats{Outcnt: 24_000_000, HashmapStats: &planpb.HashMapStats{}}, SpillMem: 512 << 20}
+			q.Nodes, q.Steps = []*planpb.Node{scan(), agg}, []int32{1}
+			partials := newDistinctSetTestScopes(c, 4)
+			for _, s := range partials {
+				s.NodeInfo.Addr = c.addr
+				g := group.NewArgument()
+				g.GroupBy = cols
+				s.setRootOperator(g)
+			}
+			final := c.tryPartitionFinalDistinct(agg, q.Nodes[0], partials)
+			if final == nil {
+				defer ReleaseScopes(partials)
+				require.Equal(t, 1, want)
+			} else {
+				defer final.release()
+				defer final.FreeOperator(c)
+				require.Greater(t, want, 1)
+				require.Len(t, final.PreScopes, want)
+			}
+		})
+	}
+}
+
+type adaptiveSiriusBackend struct {
+	embeddedAdmissionRecorder
+	prepare func(context.Context)
+}
+
+func (b *adaptiveSiriusBackend) Prepare(ctx context.Context, request SiriusPrepareRequest) (SiriusExecution, error) {
+	b.prepare(ctx)
+	return b.embeddedAdmissionRecorder.Prepare(ctx, request)
+}
+
+func TestAdaptiveSiriusAdmission(t *testing.T) {
+	for _, path := range []string{"idle", "busy", "release", "error", "panic", "direct-error"} {
+		t.Run(path, func(t *testing.T) {
+			service, tracker := adaptiveService(t)
+			c, release := newAdaptiveCompile(t, service)
+			want := 4
+			if path == "busy" {
+				tracker.Acquire()
+				defer tracker.Release()
+				want = 2
+			}
+			tx := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+			tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+			tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+			tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+			tx.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+			tx.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+			c.proc.Base.TxnOperator = tx
+			c.stmt, c.TxnOffset = &tree.Select{}, 3
+			typ := types.T_int64.ToType().PlanType()
+			def := &planpb.TableDef{DbId: 7, TblId: 42, Name: "t", Version: 3,
+				Cols: []*planpb.ColDef{{Name: "n", ColId: 11, Seqnum: 5, Typ: typ}}}
+			p := adaptivePlan(0, false)
+			q := p.GetQuery()
+			q.Headings = []string{"n"}
+			n := q.Nodes[0]
+			n.NodeType, n.TableDef = planpb.Node_TABLE_SCAN, def
+			n.ObjRef = &planpb.ObjectRef{Obj: 42, ObjName: "t", SchemaName: "db"}
+			n.ProjectList = []*planpb.Expr{plan2.GetColExpr(typ, 0, 0)}
+			// BuildReaders rejects any other count or statement offset.
+			relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()},
+				definition: def, readers: make([]engine.Reader, want)}
+			for i := range relation.readers {
+				relation.readers[i] = &siriusCountingReader{}
+			}
+			c.e = &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+			rejection := moerr.NewInternalErrorNoCtx("adaptive Sirius prepare rejected")
+			var marker *moruntime.QueryConcurrencyMarker
+			var live int64
+			backend := &adaptiveSiriusBackend{prepare: func(ctx context.Context) {
+				live = tracker.Active()
+				marker = moruntime.QueryConcurrencyMarkerFromContext(ctx)
+				require.Same(t, c.proc.GetTopContext(), ctx)
+				require.Same(t, c.e, ctx.Value(defines.EngineKey{}))
+				if path == "panic" {
+					panic(rejection)
+				}
+			}}
+			if path == "error" || path == "direct-error" {
+				backend.err = rejection
+			}
+			cleaned := false
+			backend.execution = &siriusExecutionStub{
+				run: func(ctx context.Context, _ *mpool.MPool, _ *perfcounter.CounterSet, _ func(*batch.Batch, *perfcounter.CounterSet) error) error {
+					return backend.request.Reads[0].Producer(ctx, &siriusBatchRecorder{})
+				},
+				cleanup: func(context.Context, bool) error { cleaned = true; return nil },
+			}
+			rt := moruntime.ServiceRuntime(service)
+			runtime := &SiriusRuntime{Engine: backend, CleanupTimeout: time.Second}
+			rt.SetGlobalVariables(SiriusRuntimeKey, runtime)
+			defer rt.CompareAndDeleteGlobalVariables(SiriusRuntimeKey, runtime)
+			before := tracker.Active()
+			ctx := WithSiriusOffload(defines.AttachAccountId(t.Context(), 7))
+			var err error
+			if path == "direct-error" {
+				// No outer Compile defer can mask a direct admission leak.
+				var offloaded bool
+				offloaded, err = c.tryCompileSiriusRead(context.WithValue(ctx, defines.EngineKey{}, c.e), p)
+				require.False(t, offloaded)
+			} else {
+				err = c.Compile(ctx, p, nil)
+			}
+			require.Equal(t, before+1, live)
+			require.NotNil(t, marker)
+			require.Same(t, tracker, marker.Tracker)
+			if backend.err != nil || path == "panic" {
+				if path == "panic" {
+					// Recovery copies the original error and appends a stack to its detail.
+					var recovered *moerr.Error
+					require.ErrorAs(t, err, &recovered)
+					require.NotEmpty(t, recovered.Detail())
+					require.EqualError(t, err, rejection.Error()+": "+recovered.Detail())
+					require.Equal(t, rejection.ErrorCode(), recovered.ErrorCode())
+				} else {
+					require.ErrorIs(t, err, rejection)
+				}
+				require.Nil(t, c.siriusRead)
+				require.Zero(t, tracker.Active())
+				require.False(t, marker.Active.Load())
+				require.Zero(t, c.queryNCPU)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, marker, c.adaptiveMarker)
+			require.True(t, marker.Active.Load())
+			require.Len(t, backend.request.Reads, 1)
+			require.EqualValues(t, want, c.effectiveNCPU())
+			require.Equal(t, 4, c.ncpu)
+			require.Equal(t, before+1, tracker.Active())
+			if path != "release" {
+				_, err = c.Run(0)
+				require.NoError(t, err)
+				require.Equal(t, 1, relation.buildReadersCalls)
+				require.True(t, cleaned)
+				require.Equal(t, before, tracker.Active())
+				require.False(t, marker.Active.Load())
+			}
+			release()
+			require.True(t, cleaned)
+			require.Equal(t, before, tracker.Active())
+			require.False(t, marker.Active.Load())
+		})
+	}
 }
