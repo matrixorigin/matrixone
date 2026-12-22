@@ -988,7 +988,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		retiredMongoDBAccountIDs []uint32
 	)
 	// resolve timestamp
-	ts, err = doResolveTimeStamp(stmt.TimeStamp)
+	ts, err = doResolveTimeStampInLocation(stmt.TimeStamp, ses.GetTimeZone())
 	if err != nil {
 		return stats, err
 	}
@@ -2315,9 +2315,21 @@ func getPitrByName(ctx context.Context, bh BackgroundExec, pitrName string, acco
 
 // change string timeStamp which is local time to utc timeStamp
 func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	loc, err := time.LoadLocation("Local")
-	if err != nil {
-		return
+	return doResolveTimeStampInLocation(timeStamp, time.Local)
+}
+
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+			return
+		}
+		return utc.UnixNano(), nil
+	}
+	if loc == nil {
+		loc = time.Local
 	}
 	t, err := time.ParseInLocation("2006-01-02 15:04:05", timeStamp, loc)
 	if err != nil {
