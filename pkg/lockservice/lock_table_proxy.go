@@ -472,6 +472,9 @@ func proxyKeyInRows(key string, requested [][]byte, granularity pb.Granularity) 
 func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, granularity pb.Granularity) bool {
 	lp.mu.RLock()
 	defer lp.mu.RUnlock()
+	if lp.mu.cachedTxnEntries[string(txn.txnID)] == 0 {
+		return false
+	}
 	if granularity == pb.Granularity_Range {
 		for key, v := range lp.mu.holders {
 			if _, held := v.lastExcept(txn); held {
@@ -497,8 +500,7 @@ func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, gra
 func (lp *localLockTableProxy) hasAnyCachedGrant(txn *activeTxn) bool {
 	lp.mu.RLock()
 	defer lp.mu.RUnlock()
-	own := lp.mu.cachedTxnEntries[string(txn.txnID)]
-	return lp.mu.cachedEntries > own
+	return lp.mu.cachedTxnEntries[string(txn.txnID)] > 0
 }
 
 func (lp *localLockTableProxy) unlock(

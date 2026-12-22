@@ -3022,6 +3022,107 @@ func TestProxyRetryAtOwnerMarksMixedAndReleasesOwnerGrant(t *testing.T) {
 	}, enableProxy)
 }
 
+func TestProxyCachedGrantMembershipPromotion(t *testing.T) {
+	const table = uint64(34)
+	for _, tc := range []struct {
+		name string
+		peer bool
+	}{
+		{name: "sole-cached-holder"},
+		{name: "disjoint-cached-holder", peer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				client.cfg.EnableRemoteLocalProxy = true
+				rows := newTestRows(1, 2, 3, 4)
+				upgrader, peer, probe := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+				shared := newTestRowSharedOptions()
+				shared.Policy = pb.WaitPolicy_FastFail
+				exclusive := newTestRowExclusiveOptions()
+				exclusive.Policy = pb.WaitPolicy_FastFail
+				unlock := func(s *service, id []byte) {
+					t.Helper()
+					require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+				}
+				_, err := owner.Lock(ctx, table, rows[:1], probe, shared)
+				require.NoError(t, err)
+				unlock(owner, probe)
+
+				_, err = client.Lock(ctx, table, rows[:1], upgrader, shared)
+				require.NoError(t, err)
+				defer unlock(client, upgrader)
+				if tc.peer {
+					_, err = client.Lock(ctx, table, rows[1:2], peer, shared)
+					require.NoError(t, err)
+					defer unlock(client, peer)
+				}
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				route := func(id []byte) proxyRoute {
+					txn := client.activeTxnHolder.getActiveTxn(id, false, "")
+					require.NotNil(t, txn)
+					txn.Lock()
+					defer txn.Unlock()
+					return txn.getHoldLocksLocked(0).proxyRoutes[table]
+				}
+
+				// An unrelated exclusive request must retain the caller's mixed
+				// route until its existing shared registration can be detached.
+				_, err = client.Lock(ctx, table, rows[2:3], upgrader, exclusive)
+				require.NoError(t, err)
+				mixedRoute := route(upgrader)
+				_, err = client.Lock(ctx, table, rows[:1], upgrader, exclusive)
+				require.NoError(t, err)
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Zero(t, proxy.mu.cachedTxnEntries[string(upgrader)])
+					require.NotContains(t, proxy.mu.holders, string(rows[0]))
+					require.NotContains(t, proxy.mu.currentHolder, string(rows[0]))
+					if tc.peer {
+						require.Equal(t, 1, proxy.mu.cachedEntries)
+						require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(peer)])
+						require.Equal(t, peer, proxy.mu.currentHolder[string(rows[1])])
+					} else {
+						require.Zero(t, proxy.mu.cachedEntries)
+					}
+				}()
+				require.Equal(t, proxyRouteMixed, mixedRoute)
+				require.Equal(t, proxyRouteOwner, route(upgrader))
+				require.NoError(t, local.getLock(ctx, rows[0], pb.WaitTxn{}, func(lock Lock) {
+					require.False(t, lock.isShared())
+				}))
+
+				// A failed shared request leaves a cached route with no registration.
+				// Its disjoint exclusive request must use the owner-only route,
+				// even while another transaction still has a cached grant.
+				_, err = client.Lock(ctx, table, rows[:1], probe, shared)
+				defer unlock(client, probe)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+				require.Equal(t, proxyRouteCached, route(probe))
+				_, err = client.Lock(ctx, table, rows[3:], probe, exclusive)
+				require.NoError(t, err)
+				require.Equal(t, proxyRouteOwner, route(probe))
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Zero(t, proxy.mu.cachedTxnEntries[string(probe)])
+					require.NotContains(t, proxy.mu.holders, string(rows[3]))
+					if tc.peer {
+						require.Equal(t, 1, proxy.mu.cachedEntries)
+						require.Equal(t, peer, proxy.mu.currentHolder[string(rows[1])])
+					} else {
+						require.Zero(t, proxy.mu.cachedEntries)
+					}
+				}()
+			})
+		})
+	}
+}
+
 func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -3073,7 +3174,8 @@ func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	require.Equal(t, 1, proxy.mu.cachedEntries, "in-flight registration must be indexed")
 	require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(inFlight.txnID)])
 	proxy.mu.RUnlock()
-	require.False(t, proxy.hasAnyCachedGrant(inFlight), "a transaction's own registration is not another survivor")
+	require.True(t, proxy.hasAnyCachedGrant(inFlight), "the caller's in-flight registration is indexed")
+	require.False(t, proxy.hasAnyCachedGrant(peer))
 	close(remote.release)
 	require.NoError(t, <-locked)
 
@@ -3087,13 +3189,16 @@ func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	require.Len(t, proxy.mu.directOwnerConfirmed[string(rows[0])], 1)
 	proxy.mu.RUnlock()
 	require.True(t, proxy.hasAnyCachedGrant(inFlight))
+	require.True(t, proxy.hasAnyCachedGrant(peer))
 	unlock(proxy, peer)
 	proxy.mu.RLock()
 	require.Equal(t, 1, proxy.mu.cachedEntries)
 	require.Empty(t, proxy.mu.directOwnerConfirmed[string(ops.key)])
 	proxy.mu.RUnlock()
-	require.False(t, proxy.hasAnyCachedGrant(inFlight))
+	require.True(t, proxy.hasAnyCachedGrant(inFlight))
+	require.False(t, proxy.hasAnyCachedGrant(peer))
 	unlock(proxy, inFlight)
+	require.False(t, proxy.hasAnyCachedGrant(inFlight))
 	proxy.mu.RLock()
 	require.Zero(t, proxy.mu.cachedEntries)
 	require.Empty(t, proxy.mu.cachedTxnEntries)
