@@ -176,7 +176,7 @@ col1    col2    col3    col4
 drop table index_table_01;
 create table index_table_02 (col1 bigint primary key,col2 varchar(25) not null,col3 float default 87.01,col4 int,unique key num_phone(col2),key num_id(col4));
 insert into index_table_02 values (34,NULL,4090,1);
-constraint violation: Column 'col2' cannot be null
+Column 'col2' cannot be null
 drop table index_table_02;
 create table index_table_02 (col1 bigint primary key,col2 int default 0,unique key col2(col2));
 insert into index_table_02(col1) values (1);

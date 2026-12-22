@@ -84,6 +84,7 @@ func (c *Compile) Compile(
 	execTopContext context.Context,
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
+	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 	var requirements []plan2.PublishedViewBindingRequirement
 	if g := c.publishedView; g != nil {
 		if g.compiled || g.plan != queryPlan {
@@ -97,7 +98,11 @@ func (c *Compile) Compile(
 		}
 		requirements = g.requirements
 	}
-	streams, err := plan2.ValidatePublishedViewStreams(execTopContext, queryPlan.GetQuery(), requirements)
+	var countOwner *plan.Node
+	if len(requirements) != 0 {
+		countOwner = c.selectFoundRowsOwnerNode(queryPlan.GetQuery())
+	}
+	streams, err := plan2.ValidatePublishedViewStreamsWithFoundRows(execTopContext, queryPlan.GetQuery(), requirements, countOwner)
 	if err != nil {
 		return err
 	}
@@ -218,6 +223,16 @@ func triggerStatementPlanCompiledFault(ctx context.Context, queryPlan *plan.Plan
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var txnOperator = c.proc.GetTxnOperator()
+	// Ordinary INSERT never discards a generated ID. Avoid tracking its
+	// input vectors and scanning its final batches for conflict outcomes.
+	switch stmt := c.stmt.(type) {
+	case *tree.Insert:
+		c.proc.SetTrackConflictIDs(len(stmt.OnDuplicateUpdate) != 0)
+	case *tree.Replace, *tree.Execute, nil:
+		c.proc.SetTrackConflictIDs(true)
+	default:
+		c.proc.SetTrackConflictIDs(false)
+	}
 	if g := c.publishedView; g != nil {
 		if !g.ready || g.started {
 			return nil, moerr.NewInternalError(c.proc.Ctx, "published view execution is single use")
@@ -944,9 +959,10 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration, sequenceBase
 	// value from the rolled-back attempt win the new attempt's result, and
 	// restore the LAST_INSERT_ID this statement started with until the retry
 	// generates a replacement value.
-	c.proc.SetStatementLastInsertID(0)
+	c.proc.ResetStatementInsertIDs()
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
 	c.proc.Sequence().Restore(sequenceBaseline)
+	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 
 	// clear PostDmlSqlList
 	c.proc.GetPostDmlSqlList().Clear()
@@ -1008,6 +1024,7 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
 	runC.resultSink = c.resultSink
 	runC.clientFoundRows = c.clientFoundRows
+	runC.preparedGroupConcatMaxLen = c.preparedGroupConcatMaxLen
 	runC.lowerCaseTableNames = c.lowerCaseTableNames
 	runC.generatedDecimalReconcile = c.generatedDecimalReconcile
 	runC.generatedDecimalRepairGuard = c.generatedDecimalRepairGuard

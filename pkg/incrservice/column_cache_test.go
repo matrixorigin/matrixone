@@ -99,7 +99,7 @@ func TestInsertInt8(t *testing.T) {
 	testColumnCacheInsert[int8](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[int8](8, types.New(types.T_int8, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_int8, 0, 0), fillValues, fillRows),
 	)
@@ -114,7 +114,7 @@ func TestInsertInt8WithManual(t *testing.T) {
 	testColumnCacheInsert[int8](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_int8, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_int8, 0, 0), fillValues, fillRows),
 	)
@@ -126,7 +126,7 @@ func TestInsertInt16(t *testing.T) {
 	testColumnCacheInsert[int16](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[int16](8, types.New(types.T_int16, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_int16, 0, 0), fillValues, fillRows),
 	)
@@ -141,7 +141,7 @@ func TestInsertInt16WithManual(t *testing.T) {
 	testColumnCacheInsert[int16](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_int16, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_int16, 0, 0), fillValues, fillRows),
 	)
@@ -153,7 +153,7 @@ func TestInsertInt32(t *testing.T) {
 	testColumnCacheInsert[int32](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[int32](8, types.New(types.T_int32, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_int32, 0, 0), fillValues, fillRows),
 	)
@@ -168,7 +168,7 @@ func TestInsertInt32WithManual(t *testing.T) {
 	testColumnCacheInsert[int32](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_int32, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_int32, 0, 0), fillValues, fillRows),
 	)
@@ -180,7 +180,7 @@ func TestInsertInt64(t *testing.T) {
 	testColumnCacheInsert[int64](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[int64](8, types.New(types.T_int64, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_int64, 0, 0), fillValues, fillRows),
 	)
@@ -195,7 +195,7 @@ func TestInsertInt64WithManual(t *testing.T) {
 	testColumnCacheInsert[int64](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_int64, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_int64, 0, 0), fillValues, fillRows),
 	)
@@ -207,7 +207,7 @@ func TestInsertUint8(t *testing.T) {
 	testColumnCacheInsert[uint8](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[uint8](8, types.New(types.T_uint8, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_uint8, 0, 0), fillValues, fillRows),
 	)
@@ -222,7 +222,7 @@ func TestInsertUint8WithManual(t *testing.T) {
 	testColumnCacheInsert[uint8](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_uint8, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint8, 0, 0), fillValues, fillRows),
 	)
@@ -234,7 +234,7 @@ func TestInsertUint16(t *testing.T) {
 	testColumnCacheInsert[uint16](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[uint16](8, types.New(types.T_uint16, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_uint16, 0, 0), fillValues, fillRows),
 	)
@@ -249,7 +249,7 @@ func TestInsertUint16WithManual(t *testing.T) {
 	testColumnCacheInsert[uint16](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_uint16, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint16, 0, 0), fillValues, fillRows),
 	)
@@ -261,7 +261,7 @@ func TestInsertUint32(t *testing.T) {
 	testColumnCacheInsert[uint32](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[uint32](8, types.New(types.T_uint32, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_uint32, 0, 0), fillValues, fillRows),
 	)
@@ -276,7 +276,7 @@ func TestInsertUint32WithManual(t *testing.T) {
 	testColumnCacheInsert[uint32](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_uint32, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint32, 0, 0), fillValues, fillRows),
 	)
@@ -288,7 +288,7 @@ func TestInsertUint64(t *testing.T) {
 	testColumnCacheInsert[uint64](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 1, Last: 8},
 		newTestVector[uint64](8, types.New(types.T_uint64, 0, 0), nil, nil),
 		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
 	)
@@ -303,7 +303,7 @@ func TestInsertUint64WithManual(t *testing.T) {
 	testColumnCacheInsert[uint64](
 		t,
 		8,
-		15,
+		GeneratedIDs{First: 10, Last: 15},
 		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
 	)
@@ -318,7 +318,7 @@ func TestInsertWithManualMixed(t *testing.T) {
 	testColumnCacheInsert[uint64](
 		t,
 		8,
-		10,
+		GeneratedIDs{First: 1, Last: 10},
 		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
 	)
@@ -330,7 +330,7 @@ func TestLastInsertValueWithNoAutoInserted(t *testing.T) {
 	testColumnCacheInsert[uint64](
 		t,
 		8,
-		0,
+		GeneratedIDs{},
 		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
 		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
 	)
@@ -444,7 +444,7 @@ func TestIssue9840(t *testing.T) {
 	testColumnCacheInsert[uint64](
 		t,
 		8,
-		8,
+		GeneratedIDs{First: 2, Last: 8},
 		input,
 		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
 	)
@@ -453,7 +453,7 @@ func TestIssue9840(t *testing.T) {
 func testColumnCacheInsert[T constraints.Integer](
 	t *testing.T,
 	rows int,
-	expectLastInsertValue uint64,
+	expectGenerated GeneratedIDs,
 	input *vector.Vector,
 	expect *vector.Vector) {
 	runColumnCacheTests(
@@ -463,9 +463,9 @@ func testColumnCacheInsert[T constraints.Integer](
 		func(
 			ctx context.Context,
 			c *columnCache) {
-			lastInsertValue, err := c.insertAutoValues(ctx, 0, input, rows, nil)
+			generated, err := c.insertAutoValues(ctx, 0, input, rows, nil)
 			require.NoError(t, err)
-			assert.Equal(t, expectLastInsertValue, lastInsertValue)
+			assert.Equal(t, expectGenerated, generated)
 			assert.Equal(t,
 				vector.MustFixedColWithTypeCheck[T](expect),
 				vector.MustFixedColWithTypeCheck[T](input))

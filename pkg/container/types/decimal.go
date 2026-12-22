@@ -1042,18 +1042,62 @@ func (x Decimal128) div128Trunc(y Decimal128) (Decimal128, error) {
 		x.B64_127, y.B64_127 = bits.Div64(0, x.B64_127, y.B0_63)
 		x.B0_63, _ = bits.Div64(y.B64_127, x.B0_63, y.B0_63)
 	} else {
-		if x.Less(y) {
-			x.B64_127 = 0
-			x.B0_63 = 0
-		} else {
-			n := bits.LeadingZeros64(y.B64_127)
-			v, _ := bits.Div64(x.B64_127, x.B0_63, y.Right(64-n).B0_63)
-			v >>= 63 - n
-			x.B0_63 = v >> 1
-			x.B64_127 = 0
-		}
+		x, _, err := x.div128TruncQuoRem(y)
+		return x, err
 	}
 	return x, nil
+}
+
+// div128TruncQuoRem divides unsigned Decimal128 magnitudes without dropping
+// low divisor bits during quotient estimation.
+func (x Decimal128) div128TruncQuoRem(y Decimal128) (Decimal128, Decimal128, error) {
+	if y.B0_63 == 0 && y.B64_127 == 0 {
+		return x, Decimal128{}, moerr.NewInvalidInputNoCtxf("Decimal128 Div by Zero: %s/%s", x.Format(0), y.Format(0))
+	}
+	if y.B64_127 == 0 {
+		qHi, remainderHi := bits.Div64(0, x.B64_127, y.B0_63)
+		qLo, remainder := bits.Div64(remainderHi, x.B0_63, y.B0_63)
+		return Decimal128{B0_63: qLo, B64_127: qHi}, Decimal128{B0_63: remainder}, nil
+	}
+	if x.B64_127 < y.B64_127 || x.B64_127 == y.B64_127 && x.B0_63 < y.B0_63 {
+		return Decimal128{}, x, nil
+	}
+
+	n := bits.LeadingZeros64(y.B64_127)
+	denominator := y.B64_127<<n | y.B0_63>>(64-n)
+	v, _ := bits.Div64(x.B64_127>>1, x.B0_63>>1|x.B64_127<<63, denominator)
+	q := Decimal128{B0_63: v >> (63 - n)}
+
+	productHi, productLo := bits.Mul64(y.B0_63, q.B0_63)
+	overflow, cross := bits.Mul64(y.B64_127, q.B0_63)
+	var carry uint64
+	productHi, carry = bits.Add64(productHi, cross, 0)
+	overflow += carry
+	if overflow != 0 || productHi > x.B64_127 || productHi == x.B64_127 && productLo > x.B0_63 {
+		q.B0_63--
+		productHi, productLo = bits.Mul64(y.B0_63, q.B0_63)
+		overflow, cross = bits.Mul64(y.B64_127, q.B0_63)
+		productHi, carry = bits.Add64(productHi, cross, 0)
+		overflow += carry
+		if overflow != 0 || productHi > x.B64_127 || productHi == x.B64_127 && productLo > x.B0_63 {
+			return Decimal128{}, Decimal128{}, moerr.NewInternalErrorNoCtx("Decimal128 division quotient correction failed")
+		}
+	}
+
+	var remainder Decimal128
+	var borrow uint64
+	remainder.B0_63, borrow = bits.Sub64(x.B0_63, productLo, 0)
+	remainder.B64_127, borrow = bits.Sub64(x.B64_127, productHi, borrow)
+	if borrow != 0 {
+		return Decimal128{}, Decimal128{}, moerr.NewInternalErrorNoCtx("Decimal128 division remainder correction failed")
+	}
+	if remainder.B64_127 > y.B64_127 || remainder.B64_127 == y.B64_127 && remainder.B0_63 >= y.B0_63 {
+		q.B0_63++
+		var carry uint64
+		remainder.B0_63, carry = bits.Sub64(remainder.B0_63, y.B0_63, 0)
+		remainder.B64_127, _ = bits.Sub64(remainder.B64_127, y.B64_127, carry)
+	}
+	return q, remainder, nil
 }
 
 // Div128Trunc is the exported version of div128Trunc for integer division (DIV)
@@ -1105,35 +1149,67 @@ func (x Decimal256) Div256(y Decimal256) (Decimal256, error) {
 }
 
 func (x Decimal256) div256Trunc(y Decimal256) (Decimal256, error) {
+	q, _, err := x.div256TruncQuoRem(y)
+	return q, err
+}
+
+// div256ByUint64 divides an unsigned Decimal256 by a non-zero uint64 divisor.
+func div256ByUint64(x Decimal256, d uint64) (Decimal256, uint64) {
+	var remainder uint64
+	x.B192_255, remainder = bits.Div64(0, x.B192_255, d)
+	x.B128_191, remainder = bits.Div64(remainder, x.B128_191, d)
+	x.B64_127, remainder = bits.Div64(remainder, x.B64_127, d)
+	x.B0_63, remainder = bits.Div64(remainder, x.B0_63, d)
+	return x, remainder
+}
+
+func (x Decimal256) div256TruncQuoRem(y Decimal256) (Decimal256, Decimal256, error) {
 	if y.B128_191 == 0 && y.B192_255 == 0 && y.B64_127 == 0 {
 		if y.B0_63 == 0 {
-			return x, moerr.NewInvalidInputNoCtx("Decimal256 Div by Zero")
+			return x, Decimal256{}, moerr.NewInvalidInputNoCtx("Decimal256 Div by Zero")
 		}
-		x = x.Left(1)
-		z := Decimal256{0, 0, 0, 0}
-		z.B192_255, z.B128_191 = bits.Div64(0, x.B192_255, y.B0_63)
-		z.B128_191, z.B64_127 = bits.Div64(z.B128_191, x.B128_191, y.B0_63)
-		z.B64_127, z.B0_63 = bits.Div64(z.B64_127, x.B64_127, y.B0_63)
-		z.B0_63, _ = bits.Div64(z.B0_63, x.B0_63, y.B0_63)
-		return z.Right(1), nil
+		q, remainder := div256ByUint64(x, y.B0_63)
+		return q, Decimal256{B0_63: remainder}, nil
 	}
 
-	x = x.Left(1)
-	w := Decimal256{1, 0, 0, 0}
-	z := Decimal256{0, 0, 0, 0}
-	for y.Compare(x) <= 0 {
-		y = y.Left(1)
-		w = w.Left(1)
-	}
-	for y.B0_63 != 0 || y.B64_127 != 0 || y.B128_191 != 0 || y.B192_255 != 0 {
-		y = y.Right(1)
-		w = w.Right(1)
-		if y.Compare(x) <= 0 {
-			z, _ = z.Add256(w)
-			x, _ = x.Sub256(y)
+	bitLen := func(v Decimal256) int {
+		switch {
+		case v.B192_255 != 0:
+			return 192 + bits.Len64(v.B192_255)
+		case v.B128_191 != 0:
+			return 128 + bits.Len64(v.B128_191)
+		case v.B64_127 != 0:
+			return 64 + bits.Len64(v.B64_127)
+		default:
+			return bits.Len64(v.B0_63)
 		}
 	}
-	return z.Right(1), nil
+	shift := bitLen(x) - bitLen(y)
+	if shift < 0 {
+		return Decimal256{}, x, nil
+	}
+	d := y.Left(shift)
+	q := Decimal256{}
+	for i := shift; i >= 0; i-- {
+		q = q.Left(1)
+		var candidate Decimal256
+		var borrow uint64
+		candidate.B0_63, borrow = bits.Sub64(x.B0_63, d.B0_63, 0)
+		candidate.B64_127, borrow = bits.Sub64(x.B64_127, d.B64_127, borrow)
+		candidate.B128_191, borrow = bits.Sub64(x.B128_191, d.B128_191, borrow)
+		candidate.B192_255, borrow = bits.Sub64(x.B192_255, d.B192_255, borrow)
+		if borrow == 0 {
+			x = candidate
+			q.B0_63 |= 1
+		}
+		d = Decimal256{
+			B0_63:    d.B0_63>>1 | d.B64_127<<63,
+			B64_127:  d.B64_127>>1 | d.B128_191<<63,
+			B128_191: d.B128_191>>1 | d.B192_255<<63,
+			B192_255: d.B192_255 >> 1,
+		}
+	}
+	return q, x, nil
 }
 
 // Div256Trunc is the exported version of div256Trunc for integer division (DIV)
@@ -1174,15 +1250,10 @@ func (x Decimal128) Mod128(y Decimal128) (Decimal128, error) {
 }
 
 func (x Decimal256) Mod256(y Decimal256) (Decimal256, error) {
-	z, err := x.div256Trunc(y)
+	_, z, err := x.div256TruncQuoRem(y)
 	if err != nil {
 		return x, err
 	}
-	z, err = z.Mul256(y)
-	if err != nil {
-		return x, err
-	}
-	z, err = x.Sub256(z)
 	return z, err
 }
 

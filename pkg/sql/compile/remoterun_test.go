@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -969,6 +970,32 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 		require.True(t, restoredOp.IsRemote)
 		require.False(t, restoredOp.CountDeleteAffectRows,
 			"CountDeleteAffectRows must stay false when the source op did not set it")
+	})
+
+	t.Run("PartitionMultiUpdate_ProjectedImages", func(t *testing.T) {
+		main := &multi_update.MultiUpdateCtx{
+			TableDef:   &plan.TableDef{TblId: 42},
+			InsertCols: []int{2, 0, 1, 4, 3}, DeleteCols: []int{5, 6}, PartitionCols: []int{2, 7},
+		}
+		op := multi_update.NewPartitionMultiUpdate(&multi_update.MultiUpdate{
+			Action: multi_update.UpdateWriteS3, MultiUpdateCtx: []*multi_update.MultiUpdateCtx{main},
+		}, 42)
+		_, instr, err := convertToPipelineInstruction(op, proc, ctx, 1)
+		require.NoError(t, err)
+		data, err := instr.Marshal()
+		require.NoError(t, err)
+		var wire pipeline.Instruction
+		require.NoError(t, wire.Unmarshal(data))
+		restored, err := convertToVmOperator(&wire, ctx, nil)
+		require.NoError(t, err)
+		defer restored.Release()
+		remote := restored.(*multi_update.PartitionMultiUpdate).GetMultiUpdate()
+		require.True(t, remote.IsRemote)
+		require.Equal(t, multi_update.UpdateWriteS3, remote.Action)
+		require.Equal(t, uint64(42), remote.MultiUpdateCtx[0].TableDef.TblId)
+		require.Equal(t, main.PartitionCols, remote.MultiUpdateCtx[0].PartitionCols)
+		require.Equal(t, main.InsertCols, remote.MultiUpdateCtx[0].InsertCols)
+		require.Equal(t, main.DeleteCols, remote.MultiUpdateCtx[0].DeleteCols)
 	})
 
 	t.Run("MultiUpdate_CountDeleteAffectRows", func(t *testing.T) {
@@ -3848,6 +3875,54 @@ func TestReceiveMsgAndForward_AcknowledgesBatchOnReceiverTerminal(t *testing.T) 
 		require.Equal(t, uint64(5), ack.GetBatchAckSequence())
 	case <-time.After(time.Second):
 		require.Fail(t, "receiveMsgAndForward did not unblock after receiver terminal")
+	}
+}
+
+func TestRemoteTerminalPublishesFirstGeneratedInsertID(t *testing.T) {
+	ctx := t.Context()
+	proc := testutil.NewProcess(t)
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 40, Last: 50})
+
+	for _, tc := range []struct {
+		name string
+		id   uint64
+		fail bool
+		want uint64
+	}{
+		{name: "absent", want: 40},
+		{name: "failed", id: 10, fail: true, want: 40},
+		{name: "successful", id: 30, want: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver := messageReceiverOnServer{firstGeneratedInsertID: tc.id, writtenInsertIDs: process.WrittenInsertIDs{Inserted: tc.id}, maxMessageSize: 4096}
+			terminal := &pipeline.Message{Sid: pipeline.Status_MessageEnd}
+			if tc.fail {
+				terminal.SetMoError(ctx, moerr.NewInternalErrorNoCtx("remote insert failed"))
+			}
+			require.NoError(t, receiver.setTerminalAnalysis(terminal))
+			if tc.id == 0 || tc.fail {
+				require.NotContains(t, string(terminal.GetAnalyse()), "first_generated_insert_id")
+			}
+			sender := &messageSenderOnClient{
+				ctx: ctx, statementProc: proc, receiveCh: make(chan morpc.Message, 1),
+			}
+			sender.receiveCh <- terminal
+			_, end, err := sender.receiveBatch()
+			if tc.fail {
+				require.ErrorContains(t, err, "remote insert failed")
+			} else {
+				require.NoError(t, err)
+				require.True(t, end)
+			}
+			if tc.fail || tc.id == 0 {
+				require.Zero(t, proc.GetWrittenInsertIDs())
+			} else {
+				require.Equal(t, tc.id, proc.GetWrittenInsertIDs().Inserted)
+			}
+			require.Equal(t, tc.want, proc.GetStatementFirstGeneratedID())
+			require.Equal(t, uint64(50), proc.GetStatementLastInsertID())
+			require.Equal(t, uint64(50), proc.GetLastInsertID())
+		})
 	}
 }
 

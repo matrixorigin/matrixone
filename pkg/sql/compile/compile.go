@@ -237,6 +237,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
+	proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 	c.warningMu.Lock()
 	c.proc = proc
 	c.warningClosed = false
@@ -252,7 +253,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	if c.lockMeta != nil {
 		c.lockMeta.reset(c.proc)
 	}
-	if err := refreshGroupConcatMaxLen(c.scopes, proc); err != nil {
+	if err := refreshGroupConcatMaxLen(c.scopes, proc, c.isPrepare, c.preparedGroupConcatMaxLen); err != nil {
 		return err
 	}
 	rejectZeroTemporal, err := util.RejectZeroTemporalWritePolicy(proc)
@@ -375,6 +376,7 @@ func (c *Compile) clear() {
 	c.remoteFragmentCounts = nil
 	c.remoteExecutionID = uuid.Nil
 	c.isPrepare = false
+	c.preparedGroupConcatMaxLen = 0
 	c.importMemoryPrepared = false
 	c.hasMergeOp = false
 	c.needBlock = false
@@ -634,6 +636,11 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 // SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
+}
+
+// SetPreparedGroupConcatMaxLen carries the statement high-water mark into a new physical compile.
+func (c *Compile) SetPreparedGroupConcatMaxLen(maxLen uint64) {
+	c.preparedGroupConcatMaxLen = maxLen
 }
 
 func (c *Compile) SetIsPrepare(isPrepare bool) {
@@ -1147,6 +1154,11 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 // }
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
+	c.foundRowsOwnerNode = c.selectFoundRowsOwnerNode(qry)
+	if page := resultPagination(c.stmt); c.foundRowsOwnerNode == nil && page != nil && page.Offset != nil && len(qry.Steps) > 0 {
+		c.plainOffsetNode = findFoundRowsOwnerNode(qry, qry.Steps[len(qry.Steps)-1])
+	}
+	defer func() { c.foundRowsOwnerNode, c.plainOffsetNode = nil, nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
 	var streams plan2.PublishedViewStreams
@@ -1345,7 +1357,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 	}()
 	node := nodes[curNodeIdx]
 
-	if plan2.HasLiteralZeroLimit(node) {
+	if c.canUseLiteralLimitZeroFastPath(node) {
 		rs := c.newEmptyMergeScope()
 		rs.Proc = c.proc.NewNoContextChildProc(0)
 		return c.compileLimit(node, []*Scope{rs}), nil
@@ -1408,6 +1420,11 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.NodeType == plan.Node_PROJECT && node.ExtraOptions == plan2.SequencePublication {
+			source := materialized.NewSource(1)
+			source.RequireCompletionOf([]*materialized.Source{source})
+			ss = c.materializeInput(ss, source)
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -4332,11 +4349,11 @@ func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 }
 
 func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
-	return nodeHasFunction(node, func(id int32) bool {
+	return NodeHasFunction(node, func(id int32) bool {
 		// Sequence writes need the frontend SQL helper for privilege checks.
 		// Readers must observe the same session's allocations.
 		switch id {
-		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL, function.MO_LOGTAIL_APPLIED_TIME:
+		case function.FOUND_ROWS, function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL, function.MO_LOGTAIL_APPLIED_TIME:
 			return true
 		}
 		return function.IsUserLevelLockFunctionID(id)
@@ -4399,10 +4416,11 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	return nodeHasFunction(node, matches)
+	return NodeHasFunction(node, matches)
 }
 
-func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
+// NodeHasFunction checks the expressions evaluated by a bound plan node.
+func NodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 	if node == nil {
 		return false
 	}
@@ -4413,31 +4431,38 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprsHaveFunction(node.AggList, matches) ||
 		exprsHaveFunction(node.WinSpecList, matches) ||
 		orderBySpecsHaveFunction(node.OrderBy, matches) ||
-		exprHasFunction(node.Limit, matches) ||
-		exprHasFunction(node.Offset, matches) ||
+		ExprHasFunction(node.Limit, matches) ||
+		ExprHasFunction(node.Offset, matches) ||
 		exprsHaveFunction(node.TblFuncExprList, matches) ||
 		exprsHaveFunction(node.BlockFilterList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
-		exprHasFunction(node.Interval, matches) ||
-		exprHasFunction(node.Sliding, matches) ||
-		exprHasFunction(node.Timestamp, matches) ||
-		exprHasFunction(node.WEnd, matches) ||
+		ExprHasFunction(node.Interval, matches) ||
+		ExprHasFunction(node.Sliding, matches) ||
+		ExprHasFunction(node.Timestamp, matches) ||
+		ExprHasFunction(node.WEnd, matches) ||
 		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
 		exprsHaveFunction(node.FillVal, matches) ||
-		exprHasFunction(node.SingleJoinDistinctKey, matches) {
+		ExprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
-			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
-			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || ExprHasFunction(param.Limit, matches) ||
+			ExprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			ExprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
 			return true
 		}
 	}
 	for _, col := range node.GetRowsetData().GetCols() {
 		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
+			if ExprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
+	}
+	if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+		for _, list := range [][]*plan.Expr{actions.SourceColumns, actions.OldColumns, actions.UpdateExprs, actions.InsertChecks, actions.UpdateChecks} {
+			if exprsHaveFunction(list, matches) {
 				return true
 			}
 		}
@@ -4447,14 +4472,15 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 
 func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasFunction(expr, matches) {
+		if ExprHasFunction(expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
+// ExprHasFunction matches resolved function IDs in a bound expression.
+func ExprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4478,7 +4504,7 @@ func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	case *plan.Expr_W:
 		return windowSpecHasFunction(e.W, matches)
 	case *plan.Expr_Sub:
-		return e.Sub != nil && exprHasFunction(e.Sub.Child, matches)
+		return e.Sub != nil && ExprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
@@ -4487,7 +4513,7 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 	if spec == nil {
 		return false
 	}
-	if exprHasFunction(spec.WindowFunc, matches) ||
+	if ExprHasFunction(spec.WindowFunc, matches) ||
 		exprsHaveFunction(spec.PartitionBy, matches) ||
 		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
@@ -4499,12 +4525,12 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 }
 
 func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
-	return bound != nil && exprHasFunction(bound.Val, matches)
+	return bound != nil && ExprHasFunction(bound.Val, matches)
 }
 
 func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasFunction(spec.Expr, matches) {
+		if spec != nil && ExprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
@@ -4514,8 +4540,8 @@ func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) boo
 func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasFunction(spec.Expr, matches) ||
-				exprHasFunction(spec.BuildExpr, matches)) {
+			(ExprHasFunction(spec.Expr, matches) ||
+				ExprHasFunction(spec.BuildExpr, matches)) {
 			return true
 		}
 	}
@@ -4545,7 +4571,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	left = append(left, right...)
 	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(gn, true, c.proc)
+	op := constructGroup(gn, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	if len(gn.GroupBy) != len(node.ProjectList) {
@@ -5307,6 +5333,21 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
+	if c.ownsFoundRows(node) {
+		// SQL_CALC_FOUND_ROWS must not use the Top-N shortcut: Top-N is
+		// intentionally allowed to stop upstream work. Build the complete
+		// ordered stream first, then apply OFFSET and LIMIT on the final scope.
+		if len(node.OrderBy) > 0 {
+			ss = c.compileOrder(node, ss)
+		}
+		if node.Offset != nil {
+			ss = c.compileOffset(node, ss)
+		}
+		if node.Limit != nil {
+			ss = c.compileLimit(node, ss)
+		}
+		return ss
+	}
 	switch {
 	case node.Limit != nil && node.Offset == nil && len(node.OrderBy) > 0: // top
 		return c.compileTop(node, node.Limit, ss)
@@ -5434,7 +5475,7 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	// Keep the window on one coordinator pipeline. An already serial local
 	// input needs neither a connector nor another merge receiver.
 	ss = c.singleCoordinatorInput(ss)
-	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	arg := constructWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5445,48 +5486,60 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructTimeWindow(c.proc.Ctx, node, c.proc)
+	arg := constructTimeWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
 
 	return []*Scope{rs}
+}
+
+func (c *Compile) singleLocalMerge(ss []*Scope) bool {
+	return len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
+		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
 }
 
 func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// TimeWin already produces one ordered stream on the coordinator.
+	// Keep Fill on that stream instead of copying each batch through another merge.
+	if !c.singleLocalMerge(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	arg := constructFill(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
-	if c.IsSingleScope(ss) {
-		currentFirstFlag := c.anal.isFirst
-		op := constructOffset(node)
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		ss[0].setRootOperator(op)
-		c.anal.isFirst = false
-		return ss
+	// Keep the final offset on the coordinator for both forms. Ordinary
+	// pagination retains its Top-N plan and stops as soon as LIMIT is met.
+	owner := c.ownsFoundRows(node) || node == c.plainOffsetNode
+	if c.ownsFoundRows(node) || !c.IsSingleScope(ss) || (owner && !ss[0].ipAddrMatch(c.addr)) {
+		ss = []*Scope{c.newMergeScope(ss)}
 	}
-
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
-	arg := constructOffset(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg := constructOffset(node).WithFoundRows(owner)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {
+	if c.ownsFoundRows(node) {
+		// Merge before counting. Per-worker limits could discard rows.
+		// With OFFSET, drain until it has published the pre-offset count.
+		ss = c.mergeShuffleScopesIfNeeded(ss, false)
+		rs := c.newMergeScope(ss)
+		arg := constructLimit(node)
+		arg.WithFoundRows(node.Offset == nil).WithFoundRowsDrain(true)
+		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		rs.setRootOperator(arg)
+		c.anal.isFirst = false
+		return []*Scope{rs}
+	}
+
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
 		op := constructLimit(node)
@@ -5593,14 +5646,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(node, true, c.proc)
+		op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5633,7 +5686,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5652,7 +5705,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(node, false, c.proc)
+			op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5683,7 +5736,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(node, true, c.proc)
+	op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5734,7 +5787,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(node, true, c.proc)
+	groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5746,7 +5799,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(node, true, c.proc)
+			op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5801,7 +5854,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(node, true, c.proc)
+		groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}
@@ -6197,9 +6250,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	if err != nil {
 		return nil, err
 	}
-	localInput := len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
-		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
-	if len(keys) > 0 || !localInput {
+	if len(keys) > 0 || !c.singleLocalMerge(ss) {
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		ss = []*Scope{c.newMergeScope(ss)}
 	}
@@ -8093,4 +8144,29 @@ func (c *Compile) isCCPRTaskTransaction() bool {
 		}
 	}
 	return false
+}
+
+// materializeInput merges producers into one local, spillable source. The
+// caller defines which producers must finish before its reader may start.
+func (c *Compile) materializeInput(ss []*Scope, source *materialized.Source) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	// CTE step IDs are below this range. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	dispatch := constructDispatchLocal(true, true, false, false, nil)
+	dispatch.MaterializedSource = source
+	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(dispatch)
+	consumer := c.newEmptyMergeScope()
+	consumer.Proc = c.proc.NewNoContextChildProc(0)
+	consumer.PreScopes = []*Scope{producer}
+	reader := merge.NewArgument().WithSinkScan(true)
+	reader.MaterializedSource = source
+	reader.MaterializedReaderID = 0
+	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	consumer.setRootOperator(reader)
+	return []*Scope{consumer}
 }

@@ -16,10 +16,12 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -619,4 +621,291 @@ func TestConvertTzFractionalTextComparisons(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, function.EncodeOverloadID(function.EQUAL, 0), legacy.GetF().Func.Obj)
 	assertValue(t, legacy, true)
+}
+
+func TestUnixTimestampIntegralDecimalRoundTrip(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	for _, typ := range []types.Type{
+		types.New(types.T_decimal64, 12, 0), types.New(types.T_decimal128, 20, 0), types.New(types.T_decimal256, 45, 0),
+	} {
+		t.Run(typ.Oid.String(), func(t *testing.T) {
+			row := batch.NewWithSize(1)
+			defer row.Clean(proc.Mp())
+			row.SetRowCount(1)
+			var err error
+			switch typ.Oid {
+			case types.T_decimal64:
+				row.Vecs[0], err = vector.NewConstFixed(typ, types.Decimal64(1), 1, proc.Mp())
+			case types.T_decimal128:
+				row.Vecs[0], err = vector.NewConstFixed(typ, types.Decimal128{B0_63: 1}, 1, proc.Mp())
+			case types.T_decimal256:
+				row.Vecs[0], err = vector.NewConstFixed(typ, types.Decimal256{B0_63: 1}, 1, proc.Mp())
+			}
+			require.NoError(t, err)
+			dt, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", []*Expr{GetColExpr(makePlan2Type(&typ), 0, 0)})
+			require.NoError(t, err)
+			require.Zero(t, dt.Typ.Width)
+			require.Equal(t, "cast", dt.GetF().GetFunc().GetObjName())
+			call := dt.GetF().Args[0]
+			require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), call.GetF().Func.Obj)
+			require.EqualValues(t, types.T_decimal256, call.GetF().Args[0].Typ.Id)
+			require.Zero(t, call.GetF().Args[0].Typ.Scale)
+			require.Nil(t, schemaExprRebindContext(t.Context(), dt).Value(legacyEpochBindingKey{}))
+			nested, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{dt})
+			require.NoError(t, err)
+			require.EqualValues(t, types.T_int64, nested.Typ.Id)
+			for _, expr := range []*Expr{dt, nested} {
+				require.Zero(t, expr.Typ.Scale)
+				exec, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				defer exec.Free()
+				for range 2 {
+					out, err := exec.Eval(proc, []*batch.Batch{row}, nil)
+					require.NoError(t, err)
+					require.Zero(t, out.GetType().Scale)
+					require.False(t, out.IsNull(0))
+					if expr == dt {
+						require.Zero(t, out.GetType().Width)
+						require.Equal(t, "1970-01-01 00:00:01", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(0))
+					} else {
+						require.EqualValues(t, 1, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestUnixTimestampFormatRemap(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockOptimizer(false).CurrentContext(), true, false)
+	for _, typ := range []types.Type{
+		types.T_float64.ToType(), types.New(types.T_decimal128, 20, 6), types.T_int32.ToType(), types.T_varchar.ToType(),
+	} {
+		t.Run(typ.Oid.String(), func(t *testing.T) {
+			param, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{Offset: 0}, 0, false)
+			require.NoError(t, err)
+			col := GetColExpr(Type{Id: int32(types.T_varchar), Width: 20}, 7, 1)
+			for _, mask := range []*Expr{param, col} {
+				epoch := GetColExpr(makePlan2Type(&typ), 7, 0)
+				expr, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", []*Expr{epoch, mask})
+				require.NoError(t, err)
+				// The outgoing map of a scan contains only its original tag.
+				require.NoError(t, builder.remapColRefForExpr(expr, map[[2]int32][2]int32{
+					{7, 0}: {0, 0}, {7, 1}: {0, 1},
+				}, nil))
+			}
+		})
+	}
+}
+
+func TestUnixTimestampFormattedEndpoint(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	const want = "3001-01-18 23:59:59.500000"
+	last, err := types.ParseDatetime(want, 6)
+	require.NoError(t, err)
+	dt := makePlan2DateTimeConstExprWithType(int64(last))
+	dt.Typ.Width, dt.Typ.Scale = 6, 6
+	seconds, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{dt})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		seconds *Expr
+		null    bool
+	}{
+		{"typed", seconds, false},
+		{"double", makePlan2Float64ConstExprWithType(32536771199.5), false},
+		{"invalid_double", makePlan2Float64ConstExprWithType(32536771200), true},
+		{"invalid_decimal", makePlan2StringConstExprWithType("32536771200.000000"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mask := range []string{"unformatted", "%Y-%m-%d %H:%i:%s.%f", ""} {
+				args := []*Expr{DeepCopyExpr(tc.seconds)}
+				if mask != "unformatted" {
+					args = append(args, makePlan2StringConstExprWithType(mask))
+				}
+				expr, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", args)
+				require.NoError(t, err)
+				out, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
+				require.NoError(t, err)
+				defer free()
+				require.Equal(t, tc.null, out.IsNull(0), mask)
+				if tc.null {
+					continue
+				}
+				switch mask {
+				case "unformatted":
+					require.Equal(t, last, vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0))
+				case "":
+					require.Empty(t, out.GetStringAt(0))
+				default:
+					require.Equal(t, want, out.GetStringAt(0))
+				}
+			}
+		})
+	}
+}
+
+type epochViewContext struct {
+	*MockCompilerContext
+	ddl    string
+	legacy bool
+}
+
+func (c *epochViewContext) GetRestoreViewLegacyEpoch() bool { return c.legacy }
+func (c *epochViewContext) GetRootSql() string              { return c.ddl }
+
+func TestUnixTimestampViewBinding(t *testing.T) {
+	const ddl = "create view epoch_v as select unix_timestamp(ts) as u, unix_timestamp('2024-02-29') as i," +
+		" unix_timestamp(s) as d, from_unixtime(x) as dt from epoch_t"
+	for _, legacy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy_%t", legacy), func(t *testing.T) {
+			ctx := &epochViewContext{NewMockCompilerContext(true), ddl, legacy}
+			db := ctx.DefaultDatabase()
+			ctx.objects["epoch_t"] = &ObjectRef{SchemaName: db, ObjName: "epoch_t"}
+			ctx.tables["epoch_t"] = &TableDef{Name: "epoch_t", DbName: db, TableType: catalog.SystemOrdinaryRel,
+				Cols: []*ColDef{
+					{Name: "ts", Typ: Type{Id: int32(types.T_timestamp), Width: 3, Scale: 3}},
+					{Name: "s", Typ: Type{Id: int32(types.T_varchar), Width: 30}},
+					{Name: "x", Typ: Type{Id: int32(types.T_float64)}},
+				}}
+			build := func(sql string) *Plan {
+				t.Helper()
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				p, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+				return p
+			}
+			view := build(ddl).GetDdl().GetCreateView().TableDef
+			var data ViewData
+			require.NoError(t, json.Unmarshal([]byte(view.ViewSql.View), &data))
+			require.Equal(t, !legacy, data.FreshEpochSemantics)
+			require.True(t, data.RightJoinUsingStarOrder)
+			if legacy {
+				require.NotContains(t, view.ViewSql.View, "fresh_epoch_semantics")
+				require.EqualValues(t, types.T_int64, view.Cols[0].Typ.Id)
+				require.Zero(t, view.Cols[3].Typ.Scale)
+			} else {
+				require.EqualValues(t, types.T_decimal128, view.Cols[0].Typ.Id)
+				require.EqualValues(t, 3, view.Cols[0].Typ.Scale)
+				require.EqualValues(t, 6, view.Cols[3].Typ.Scale)
+			}
+			ctx.legacy = false
+			view.DbName, view.TableType = db, catalog.SystemViewRel
+			ctx.objects["epoch_v"] = &ObjectRef{SchemaName: db, ObjName: "epoch_v"}
+			ctx.tables["epoch_v"] = view
+			p := build("select * from epoch_v")
+			for i, col := range GetResultColumnsFromPlan(p) {
+				require.Equal(t, view.Cols[i].Typ.Id, col.Typ.Id)
+				require.Equal(t, view.Cols[i].Typ.Scale, col.Typ.Scale)
+			}
+			slots := make(map[int32]bool)
+			for _, node := range p.GetQuery().Nodes {
+				for _, expr := range node.ProjectList {
+					require.NoError(t, visitPlanExprTree(expr, func(e *Expr) error {
+						if id, slot := function.DecodeOverloadID(e.GetF().GetFunc().GetObj()); id == function.UNIX_TIMESTAMP {
+							slots[slot] = true
+						}
+						return nil
+					}))
+				}
+			}
+			if legacy {
+				require.Equal(t, map[int32]bool{1: true, 2: true, 3: true}, slots)
+			} else {
+				require.Equal(t, map[int32]bool{5: true, 6: true, 7: true}, slots)
+			}
+		})
+	}
+}
+
+func TestUnixTimestampTextConversion(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	for _, text := range []string{"+1.25e+0", "125E-2", "-1", "1+2", "1-2", "1e2+3", "1e-", "1.2foo"} {
+		t.Run(text, func(t *testing.T) {
+			params := vector.NewVec(types.T_text.ToType())
+			defer params.Free(proc.Mp())
+			for _, value := range []string{text, "%s.%f"} {
+				require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
+			}
+			proc.SetPrepareParams(params)
+			defer proc.SetPrepareParams(nil)
+			makeParam := func(n int) *Expr {
+				expr, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{Offset: n}, 0, false)
+				require.NoError(t, err)
+				return expr
+			}
+			for _, args := range [][]*Expr{{makePlan2StringConstExprWithType(text)}, {makeParam(0), makeParam(1)}} {
+				expr, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", args)
+				require.NoError(t, err)
+				out, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
+				if free != nil {
+					defer free()
+				}
+				switch text {
+				case "+1.25e+0", "125E-2":
+					require.NoError(t, err)
+					require.False(t, out.IsNull(0))
+					if len(args) == 1 {
+						require.Equal(t, "1970-01-01 00:00:01.250000", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(6))
+					} else {
+						require.Equal(t, "01.250000", out.GetStringAt(0))
+					}
+				case "-1":
+					require.NoError(t, err)
+					require.True(t, out.IsNull(0))
+				default:
+					require.ErrorContains(t, err, "invalid numeric string")
+				}
+			}
+		})
+	}
+}
+
+func TestFromUnixTimeAndDateFormatPreserveNullableWithNotNullInputs(t *testing.T) {
+	notNullCol := func(typ types.Type, pos int32) *Expr {
+		pt := makePlan2Type(&typ)
+		pt.NotNullable = true
+		return GetColExpr(pt, 0, pos)
+	}
+	intCol := notNullCol(types.T_int64.ToType(), 0)
+	dblCol := notNullCol(types.T_float64.ToType(), 1)
+	decCol := notNullCol(types.New(types.T_decimal128, 10, 0), 2)
+	dtCol := notNullCol(types.New(types.T_datetime, 0, 0), 3)
+	fmtCol := notNullCol(types.New(types.T_varchar, 32, 0), 4)
+	paramFmt, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{Offset: 0}, 0, false)
+	require.NoError(t, err)
+	paramFmt.Typ.NotNullable = true
+
+	cases := []struct {
+		name string
+		fn   string
+		args []*Expr
+	}{
+		{"from_unixtime(int)", "from_unixtime", []*Expr{intCol}},
+		{"from_unixtime(double)", "from_unixtime", []*Expr{dblCol}},
+		{"from_unixtime(decimal0)", "from_unixtime", []*Expr{decCol}},
+		{"from_unixtime(int, const)", "from_unixtime", []*Expr{intCol, makePlan2StringConstExprWithType("%Y-%m-%d")}},
+		{"from_unixtime(double, const)", "from_unixtime", []*Expr{dblCol, makePlan2StringConstExprWithType("%Y-%m-%d")}},
+		{"from_unixtime(double, empty const)", "from_unixtime", []*Expr{dblCol, makePlan2StringConstExprWithType("")}},
+		{"from_unixtime(int, col)", "from_unixtime", []*Expr{intCol, fmtCol}},
+		{"from_unixtime(double, col)", "from_unixtime", []*Expr{dblCol, fmtCol}},
+		{"from_unixtime(double, param)", "from_unixtime", []*Expr{dblCol, paramFmt}},
+		{"date_format(dt, col)", "date_format", []*Expr{dtCol, fmtCol}},
+		{"date_format(dt, empty const)", "date_format", []*Expr{dtCol, makePlan2StringConstExprWithType("")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := BindFuncExprImplByPlanExpr(t.Context(), tc.fn, tc.args)
+			require.NoError(t, err)
+			require.False(t, expr.Typ.NotNullable, "%s must remain nullable for NOT NULL inputs", tc.name)
+		})
+	}
 }

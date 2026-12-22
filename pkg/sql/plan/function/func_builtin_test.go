@@ -3219,3 +3219,53 @@ func TestBuiltInInternalCharacterSet(t *testing.T) {
 		})
 	}
 }
+
+func TestCharUsingUTF8Warnings(t *testing.T) {
+	for _, arity := range []int{2, 3} {
+		t.Run(fmt.Sprintf("args%d", arity), func(t *testing.T) {
+			for _, mode := range []string{"", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
+				t.Run(mode, func(t *testing.T) {
+					proc := testutil.NewProcess(t)
+					proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+						require.Equal(t, "sql_mode", name)
+						return mode, nil
+					})
+					budget := process.NewWarningDiagnosticBudget(4096)
+					warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+					proc.SetWarningDiagnosticBatch(warnings)
+
+					bad := "界\xffBCDE"
+					incomplete := "A\xe2\x82"
+					fourByte := "A🍵"
+					replacement := "\uFFFD"
+					strict := mode != ""
+					want := []string{"界", "A", fourByte, "A", bad, "", replacement}
+					nulls := []bool{strict, strict, false, strict, false, true, false}
+					if strict {
+						want[0], want[1], want[3] = "", "", ""
+					}
+					inputs := []FunctionTestInput{
+						NewFunctionTestInput(types.T_varchar.ToType(), []string{bad, incomplete, fourByte, fourByte, bad, "", replacement}, []bool{false, false, false, false, false, true, false}),
+						NewFunctionTestInput(types.T_varchar.ToType(), []string{"utf8mb4", "UTF8MB4", "utf8mb4", "utf8", "binary", "utf8mb4", "utf8mb4"}, nil),
+						NewFunctionTestInput(types.T_bool.ToType(), []bool{true, true, true, true, true, true, true}, nil),
+					}
+					tc := NewFunctionTestCase(proc, inputs[:arity], NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls), builtInConvertUsingCharset)
+					defer tc.result.Free()
+					for _, v := range tc.parameters {
+						defer v.Free(proc.Mp())
+					}
+					ok, info := tc.Run()
+					require.True(t, ok, info)
+					total, records, owner, charge, _ := warnings.Take()
+					defer owner.Release(charge)
+					require.EqualValues(t, 3, total)
+					require.Equal(t, []process.WarningDiagnostic{
+						{Level: "Warning", Code: 1300, Message: "Invalid utf8mb4 character string: 'FF4243'"},
+						{Level: "Warning", Code: 1300, Message: "Invalid utf8mb4 character string: 'E282'"},
+						{Level: "Warning", Code: 1300, Message: "Invalid utf8mb3 character string: 'F09F8D'"},
+					}, records)
+				})
+			}
+		})
+	}
+}

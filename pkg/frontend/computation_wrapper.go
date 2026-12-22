@@ -245,7 +245,9 @@ func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
 		return cols
 	}
 	names := []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}
-	if len(cols) != len(names) {
+	if len(cols) == 6 {
+		names = names[:6]
+	} else if len(cols) != len(names) {
 		names = []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}
 	}
 	cols = make([]*plan2.ColDef, len(names))
@@ -343,6 +345,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
 	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
 	if !isPreparedExecution {
+		if err = checkTransactionPlan(execCtx.reqCtx, cwft.ses, execCtx, cwft.stmt, cwft.plan); err != nil {
+			return nil, err
+		}
 		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
@@ -474,6 +479,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.plan,
 				fill,
 				false,
+				execCtx.prepareStmt.groupConcatMaxLen,
 				&cwft.schedulingTrace,
 				cwft.publishedView,
 			)
@@ -488,6 +494,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			// the outer EXECUTE fragment, which cannot contain the inner hint.
 			retComp.SetQuerySchedulingIntent(cwft.querySchedulingIntentForPreparedStatement(originSQL))
 			retComp.SetSchedulingTraceRecorder(&cwft.schedulingTrace)
+			retComp.SetPreparedGroupConcatMaxLen(execCtx.prepareStmt.groupConcatMaxLen)
 			if err = retComp.Reset(cwft.proc, getStatementStartAt(execCtx.reqCtx), compileOutputCallback(cwft.stmt, fill), cwft.ses.GetSql()); err != nil {
 				return nil, err
 			}
@@ -506,6 +513,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			cwft.plan,
 			fill,
 			false,
+			0,
 			&cwft.schedulingTrace,
 			cwft.publishedView,
 		)
@@ -937,7 +945,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if preparedDDLNeedsCatalogRefresh(prepareStmt.PrepareStmt) {
 		change = true
 	}
-	// SHOW rewrites embed subscription publication metadata into their SQL,
+	// SHOW STATUS embeds session counters. Other SHOW rewrites embed subscription publication metadata into their SQL,
 	// without recording it as a schema dependency. Rebuild at execution so
 	// allowlist and published-table changes are checked in the current txn.
 	if preparedShowNeedsCatalogRefresh(prepareStmt.PrepareStmt) {
@@ -960,6 +968,7 @@ func initExecuteStmtParamWithResolverInSession(
 	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
+	var rebuiltColDefData [][]byte
 	// QUERY publications already rebind on every execute. Bound arguments
 	// allow the planner to prove a parameter conversion independently of rows.
 	publicationParamCount := len(preparePlan.ParamTypes)
@@ -1027,10 +1036,7 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
 		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || manifestChanged
 		prepareStmt.authorization = nil
-		prepareStmt.ColDefData = newColDefData
-		if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
-			execCtx.prepareColDef = newColDefData
-		}
+		rebuiltColDefData = newColDefData
 		prepareStmt.NativeMode = currentNativeMode
 		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
 		prepareStmt.timeZone = currentTimeZone
@@ -1042,7 +1048,9 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.optimizerHints = currentOptimizerHints
-		prepareStmt.needsRebuild = false
+		// The plan has changed, but its metadata is not published until binding
+		// succeeds. A rejected EXECUTE must rebuild this generation again.
+		prepareStmt.needsRebuild = true
 	}
 
 	// A rebuilt plan and its old cached compile must never be paired, even
@@ -1055,6 +1063,14 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.compile = nil
 	}
 
+	if _, describing := execCtx.stmt.(*tree.ExplainStmt); !describing {
+		if err := guardReadOnlyCommand(reqCtx, executionSes, prepareStmt.PrepareStmt); err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		if err := checkTransactionPlan(reqCtx, executionSes, execCtx, prepareStmt.PrepareStmt, preparePlan.Plan); err != nil {
+			return nil, nil, nil, "", false, err
+		}
+	}
 	if finishBinding != nil {
 		finishBinding(nil)
 		finishBinding = nil
@@ -1068,6 +1084,8 @@ func initExecuteStmtParamWithResolverInSession(
 	if err := revalidatePreparedLegacyResults(reqCtx, cwft.proc.Base.FileService, owner.GetTenantInfo(), preparePlan.Plan); err != nil {
 		return nil, nil, nil, "", false, err
 	}
+
+	groupConcatMaxLen := max(prepareStmt.groupConcatMaxLen, sessionGroupConcatMaxLen(owner))
 
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears
@@ -1086,7 +1104,7 @@ func initExecuteStmtParamWithResolverInSession(
 				shouldCachePrepareCompile(preparePlan.Plan) && !executionIntent.Explicit {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.
 				// The execution path attaches the current wrapper trace after cache retrieval.
-				comp, err := createCompile(execCtx, executionSes, cwft.proc, originSQL, originSQL, &prepareStmt.schedulingSQLMode, prepareStmt.PrepareStmt, preparePlan.Plan, owner.GetOutputCallback(execCtx), true, nil, nil)
+				comp, err := createCompile(execCtx, executionSes, cwft.proc, originSQL, originSQL, &prepareStmt.schedulingSQLMode, prepareStmt.PrepareStmt, preparePlan.Plan, owner.GetOutputCallback(execCtx), true, groupConcatMaxLen, nil, nil)
 				if err != nil {
 					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 						return nil, nil, nil, "", false, err
@@ -1132,6 +1150,15 @@ func initExecuteStmtParamWithResolverInSession(
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
+	if needRebuild {
+		prepareStmt.ColDefData = rebuiltColDefData
+		if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
+			execCtx.prepareColDef = rebuiltColDefData
+		}
+		prepareStmt.needsRebuild = false
+	}
+	// A rejected EXECUTE must not publish an expanded limit to its handle.
+	prepareStmt.groupConcatMaxLen = groupConcatMaxLen
 	return retComp, preparePlan.Plan, executionStmt, originSQL, owned, nil
 }
 
@@ -1245,7 +1272,7 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 func preparedShowNeedsCatalogRefresh(stmt tree.Statement) bool {
 	switch authorizationStatement(stmt).(type) {
 	case *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowCreateView,
-		*tree.ShowTables, *tree.ShowColumns, *tree.ShowTableStatus, *tree.ShowIndex,
+		*tree.ShowStatus, *tree.ShowTables, *tree.ShowColumns, *tree.ShowTableStatus, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber, *tree.ShowTableValues:
 		return true
 	default:
@@ -1367,6 +1394,17 @@ func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
 	return query != nil && query.GetHasForeignKeyAction()
 }
 
+// The session setter normalizes this value to int64. A zero floor leaves
+// aggregate construction to the ordinary resolver (including its error checks).
+func sessionGroupConcatMaxLen(ses *Session) uint64 {
+	value, err := ses.GetSessionSysVar("group_concat_max_len")
+	n, ok := value.(int64)
+	if err != nil || !ok || n <= 0 {
+		return 0
+	}
+	return uint64(n)
+}
+
 func createCompile(
 	execCtx *ExecCtx,
 	ses FeSession,
@@ -1378,6 +1416,7 @@ func createCompile(
 	plan *plan2.Plan,
 	fill func(*batch.Batch, *perfcounter.CounterSet) error,
 	isPrepare bool,
+	groupConcatMaxLen uint64,
 	schedulingTrace *schedule.TraceRecorder,
 	published *publishedViewAttempt,
 ) (retCompile *compile.Compile, err error) {
@@ -1442,6 +1481,7 @@ func createCompile(
 		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
 	}
 	retCompile.SetIsPrepare(isPrepare)
+	retCompile.SetPreparedGroupConcatMaxLen(groupConcatMaxLen)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL
 	}
@@ -1540,6 +1580,9 @@ func buildPlanForCompileRetry(
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkTransactionPlan(ctx, ses, nil, stmt, retryPlan); err != nil {
 		return nil, err
 	}
 	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {

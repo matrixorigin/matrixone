@@ -32,8 +32,9 @@ import (
 // while A still exists. A stale ALTER must not re-grant A after DROP commits.
 func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-		defer cancel()
+		// Bound each independent SQL operation. Only the transaction and the
+		// concurrent DDL must share a deadline while the row lock is held.
+		const timeout = 90 * time.Second
 		open := func(n int, user string) *sql.DB {
 			t.Helper()
 			cn, err := c.GetCNService(n)
@@ -46,19 +47,27 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 		left, right := open(0, "dump"), open(1, "dump")
 		exec := func(db *sql.DB, q string) {
 			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
 			_, err := db.ExecContext(ctx, q)
 			require.NoError(t, err, q)
+		}
+		scan := func(db *sql.DB, q string, dest any) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			require.NoError(t, db.QueryRowContext(ctx, q).Scan(dest), q)
 		}
 		syncCommit := func() {
 			t.Helper()
 			var result string
-			require.NoError(t, left.QueryRowContext(ctx, "select mo_ctl('cn','syncCommit','')").Scan(&result))
+			scan(left, "select mo_ctl('cn','syncCommit','')", &result)
 			require.Contains(t, result, "sync 3 cn services")
 		}
 		number := func(db *sql.DB, q string) int {
 			t.Helper()
 			var n int
-			require.NoError(t, db.QueryRowContext(ctx, q).Scan(&n), q)
+			scan(db, q, &n)
 			return n
 		}
 		defer func() {
@@ -84,6 +93,8 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 		exec(open(0, "race32900a#admin#accountadmin"), "create database race32900sub from sys publication race32900p")
 		const findA = "select account_id from mo_catalog.mo_account where account_name='race32900a'"
 		id := number(left, findA)
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
 		gate, err := left.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		var ddl sync.WaitGroup
@@ -142,7 +153,7 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 		require.NotEqual(t, id, newID)
 		require.Zero(t, number(left, fmt.Sprintf("select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_id in (%d,%d)", id, newID)))
 		var auth string
-		require.NoError(t, left.QueryRowContext(ctx, "select account_list from mo_catalog.mo_pubs where account_id=0 and pub_name='race32900p'").Scan(&auth))
+		scan(left, "select account_list from mo_catalog.mo_pubs where account_id=0 and pub_name='race32900p'", &auth)
 		require.Equal(t, "race32900b,race32900keep", auth)
 	})
 }

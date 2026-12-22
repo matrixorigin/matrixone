@@ -47,12 +47,7 @@ func TestODKUWithoutConflict(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, conn.Close()) })
 		exec := func(t *testing.T, q string) { t.Helper(); _, e := conn.ExecContext(ctx, q); require.NoError(t, e, q) }
-		constraintError := func(t *testing.T, err error, code uint16) {
-			t.Helper()
-			var mysqlError *mysqlDriver.MySQLError
-			require.ErrorAs(t, err, &mysqlError)
-			require.Equal(t, code, mysqlError.Number)
-		}
+
 		exec(t, "create database odku_no_conflict")
 		t.Cleanup(func() { cleanupODKUSQL(t, conn, "drop database if exists odku_no_conflict") })
 		exec(t, "use odku_no_conflict")
@@ -93,7 +88,8 @@ func TestODKUWithoutConflict(t *testing.T) {
 			exec(t, "create table parent(id int primary key)")
 			exec(t, "insert into parent values(1)")
 			exec(t, "create table nullable_uk(u int unique,v int not null,pid int, constraint positive check(v>0), foreign key(pid) references parent(id))")
-			stmt, e = conn.PrepareContext(ctx, "insert into nullable_uk(v,pid) values(?,?) on duplicate key update v=?")
+			const preparedInsert = "insert into nullable_uk(v,pid) values(?,?) on duplicate key update v=?"
+			stmt, e = conn.PrepareContext(ctx, preparedInsert)
 			require.NoError(t, e)
 			defer stmt.Close()
 			_, e = stmt.ExecContext(ctx, 5, 1, "unused")
@@ -101,14 +97,15 @@ func TestODKUWithoutConflict(t *testing.T) {
 			_, e = stmt.ExecContext(ctx, 6, 1, "unused")
 			require.NoError(t, e)
 			_, e = stmt.ExecContext(ctx, -1, 1, "unused")
-			constraintError(t, e, moerr.ER_CHECK_CONSTRAINT_VIOLATED)
+			var checkErr *mysqlDriver.MySQLError
+			require.ErrorAs(t, e, &checkErr)
+			require.Equal(t, moerr.ER_CHECK_CONSTRAINT_VIOLATED, checkErr.Number)
 			_, e = stmt.ExecContext(ctx, 7, 999, "unused")
-			constraintError(t, e, moerr.ErrInternal)
-			require.ErrorContains(t, e, "Cannot add or update a child row: a foreign key constraint fails")
+			requireChildForeignKeyError(t, e, preparedInsert)
 			require.NoError(t, stmt.Close())
-			_, e = conn.ExecContext(ctx, "insert into nullable_uk(v,pid) values(7,999)")
-			constraintError(t, e, moerr.ErrInternal)
-			require.ErrorContains(t, e, "Cannot add or update a child row: a foreign key constraint fails")
+			const plainInsert = "insert into nullable_uk(v,pid) values(7,999)"
+			_, e = conn.ExecContext(ctx, plainInsert)
+			requireChildForeignKeyError(t, e, plainInsert)
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(v) from nullable_uk").Scan(&count, &sum))
 			require.Equal(t, 2, count)
 			require.Equal(t, 11, sum)

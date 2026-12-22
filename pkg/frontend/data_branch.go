@@ -1137,11 +1137,24 @@ func diffMergeAgency(
 	}
 	defer tblStuff.worker.Release()
 
+	// Resolve BETWEEN SNAPSHOT timestamps for PICK.
+	// These are passed to constructChangeHandle which intersects them with the
+	// target collect range computed by decideCollectRange.
+	var betweenFrom, betweenTo *types.TS
+	if pickStmt != nil && pickStmt.BetweenFrom != "" && pickStmt.BetweenTo != "" {
+		betweenFrom, betweenTo, err = resolveBetweenSnapshots(ses, pickStmt.BetweenFrom, pickStmt.BetweenTo)
+		if err != nil {
+			return
+		}
+	}
 	dag, err := constructBranchDAG(ctx, ses, bh)
 	if err != nil {
 		return err
 	}
-	if dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, tblStuff, dag); err != nil {
+	protectRestoredPick := pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT)
+	if dagInfo, err = decideLCABranchTSFromBranchDAG(
+		ctx, ses, bh, tblStuff, dag, betweenFrom, protectRestoredPick,
+	); err != nil {
 		return
 	}
 	catalogHistory.setLineageTables(dag, dagInfo)
@@ -1226,17 +1239,6 @@ func diffMergeAgency(
 			pickKeyHashmap.Close()
 		}
 	}()
-
-	// Resolve BETWEEN SNAPSHOT timestamps for PICK.
-	// These are passed to constructChangeHandle which intersects them with the
-	// target collect range computed by decideCollectRange.
-	var betweenFrom, betweenTo *types.TS
-	if pickStmt != nil && pickStmt.BetweenFrom != "" && pickStmt.BetweenTo != "" {
-		betweenFrom, betweenTo, err = resolveBetweenSnapshots(ses, pickStmt.BetweenFrom, pickStmt.BetweenTo)
-		if err != nil {
-			return
-		}
-	}
 
 	wg.Add(2)
 	outputCh := retBatCh
@@ -1669,7 +1671,7 @@ func diffOnBase(
 		closeDataBranchChangeHandles(tarHandle)
 	}()
 
-	if dagInfo.hasLCA() {
+	if dagInfo.hasSharedCollectionHistory() {
 		tarSp, baseSp := tblStuff.resolvedSnapshots(ses)
 		lcaProbe := dagInfo.lcaProbeSnapshot(tarSp, baseSp)
 		switch dagInfo.lcaTableId {
@@ -1747,7 +1749,7 @@ func diffOnBase(
 
 	var openBase dataBranchChangeOpener
 	if tarHandle, openBase, err = constructChangeHandle(
-		ctx, ses, bh, tblStuff, &dagInfo, pkFilter, betweenFrom, betweenTo,
+		ctx, ses, bh, &tblStuff, &dagInfo, pkFilter, betweenFrom, betweenTo,
 	); err != nil {
 		return
 	}
@@ -2180,7 +2182,7 @@ func constructChangeHandle(
 	ctx context.Context,
 	ses *Session,
 	bh BackgroundExec,
-	tables tableStuff,
+	tables *tableStuff,
 	branchInfo *branchMetaInfo,
 	pkFilter *engine.PKFilter,
 	betweenFrom, betweenTo *types.TS,
@@ -2211,7 +2213,7 @@ func constructChangeHandle(
 	}()
 
 	if tarRange, baseRange, err = decideCollectRange(
-		ctx, ses, bh, tables, branchInfo,
+		ctx, ses, bh, *tables, branchInfo,
 	); err != nil {
 		return
 	}
@@ -2251,6 +2253,14 @@ func constructChangeHandle(
 		tarRange.end = tarRange.end[:j]
 		tarRange.rel = tarRange.rel[:j]
 		tarRange.startBoundaryRel = boundaries
+	}
+	if branchInfo.restoredPick != nil && branchInfo.restoredPick.applySourceDelta && len(tarRange.rel) > 0 {
+		tables.pickSourceBefore = pickSourceBefore{
+			relation: tarRange.rel[0],
+			at:       tarRange.from[0].Prev(),
+			end:      tarRange.end[0],
+			path:     branchInfo.restoredPick.source,
+		}
 	}
 	tarHydrationRel := tables.tarRel
 	tarHydrationSnapshot := tarSnapshot
@@ -2326,7 +2336,7 @@ func constructChangeHandle(
 				handle = &historicalDataBranchChangesHandle{
 					inner:            handle,
 					sourceMapping:    sourceMapping,
-					tblStuff:         tables,
+					tblStuff:         *tables,
 					ses:              ses,
 					endpointRel:      tarHydrationRel,
 					endpointSnapshot: tarHydrationSnapshot,
@@ -2384,7 +2394,7 @@ func constructChangeHandle(
 				handle = &historicalDataBranchChangesHandle{
 					inner:            handle,
 					sourceMapping:    sourceMapping,
-					tblStuff:         tables,
+					tblStuff:         *tables,
 					ses:              ses,
 					endpointRel:      tables.baseRel,
 					endpointSnapshot: baseSnapshot,
@@ -2773,12 +2783,22 @@ func decideCollectRange(
 		return
 	}
 
+	sharedHistory := dagInfo.hasSharedCollectionHistory()
+	source := branchCollectPath{dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
+		dagInfo.pathFromLCAToTarLineageOnly, dagInfo.tarPathStartsAtFork}
+	destination := branchCollectPath{dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
+		dagInfo.pathFromLCAToBaseLineageOnly, false}
+	if restored := dagInfo.restoredPick; restored != nil {
+		source, destination = restored.source, restored.destination
+		tables.lcaStart = types.TS{}
+	}
+
 	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
-	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
+	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64, startsAtFork bool) (types.TS, error) {
 		// An explicit transaction can see uncommitted catalog writes. Check its
 		// endpoints before CollectChanges reads their committed history.
-		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
-			// This side reads from the beginning of its physical history.
+		if !explicitTxn && !sharedHistory && len(path) == 1 && !startsAtFork {
+			// An unpruned root reads from the beginning of its physical history.
 			return types.TS{}, nil
 		}
 		// The resolved LCA boundary also bounds changes for the endpoint
@@ -2793,32 +2813,27 @@ func decideCollectRange(
 		return timestamps[0], nil
 	}
 
-	tarCTS, err := resolveEndpoint(tables.tarRel, tarTableID, tarSp, dagInfo.pathFromLCAToTar)
+	tarCTS, err := resolveEndpoint(tables.tarRel, tarTableID, tarSp, source.ids, source.startAtFork)
 	if err != nil {
 		return
 	}
-	baseCTS, err := resolveEndpoint(tables.baseRel, baseTableID, baseSp, dagInfo.pathFromLCAToBase)
+	baseCTS, err := resolveEndpoint(tables.baseRel, baseTableID, baseSp, destination.ids, destination.startAtFork)
 	if err != nil {
 		return
 	}
 
-	// case 1: tar and base have no LCA (two unrelated tables).
-	// Whole-history diff: each side reads everything it has from
-	// the start of time up to its snapshot. There is no shared
-	// ancestor to anchor the comparison, so the DAG model does
-	// not apply either.
-	if dagInfo.lcaTableId == 0 {
+	// Start at each side's retained history when their LCA cannot anchor
+	// data collection. Whole-history roots include their initial rows.
+	if !sharedHistory {
 		if tarCollectRange, _, err = buildSideCollectRange(
 			ctx, ses, bh, tables, tarSp, tarCTS,
-			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
-			nil, nil, types.TS{}, true,
+			source.ids, source.times, nil, nil, types.TS{}, true, source.startAtFork,
 		); err != nil {
 			return
 		}
 		if baseCollectRange, _, err = buildSideCollectRange(
 			ctx, ses, bh, tables, baseSp, baseCTS,
-			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
-			nil, nil, types.TS{}, true,
+			destination.ids, destination.times, nil, nil, types.TS{}, true, destination.startAtFork,
 		); err != nil {
 			return
 		}
@@ -2933,13 +2948,13 @@ func decideCollectRange(
 	var tarHasZeroHistory, baseHasZeroHistory bool
 	if tarCollectRange, tarHasZeroHistory, err = buildSideCollectRange(
 		ctx, ses, bh, tables, tarSp, tarCTS,
-		tarPath, tarPathTS, basePathTS, dagInfo.pathFromLCAToBaseLineageOnly, baseSp, false,
+		tarPath, tarPathTS, basePathTS, dagInfo.pathFromLCAToBaseLineageOnly, baseSp, false, false,
 	); err != nil {
 		return
 	}
 	if baseCollectRange, baseHasZeroHistory, err = buildSideCollectRange(
 		ctx, ses, bh, tables, baseSp, baseCTS,
-		basePath, basePathTS, tarPathTS, dagInfo.pathFromLCAToTarLineageOnly, tarSp, false,
+		basePath, basePathTS, tarPathTS, dagInfo.pathFromLCAToTarLineageOnly, tarSp, false, false,
 	); err != nil {
 		return
 	}
@@ -3027,6 +3042,7 @@ func buildSideCollectRange(
 	otherPathLineageOnly []bool,
 	otherSP types.TS,
 	wholeHistory bool,
+	firstIsFork bool,
 ) (cr collectRange, hasZeroHistory bool, err error) {
 
 	endpointID := selfPath[len(selfPath)-1]
@@ -3082,7 +3098,7 @@ func buildSideCollectRange(
 		// Start at creation only when the prefix materialized by a clone
 		// must be excluded. A whole-history root has no such prefix.
 		switch {
-		case wholeHistory && i == 0:
+		case wholeHistory && i == 0 && !firstIsFork:
 			windowFrom = types.MinTs()
 		case i == 0 && !tables.lcaStart.IsEmpty():
 			windowFrom = tables.lcaStart.Next()
@@ -3237,7 +3253,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			ctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil,
+			ctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -3340,7 +3356,11 @@ type branchCatalogHistory struct {
 
 func (h *branchCatalogHistory) setLineageTables(dag *databranchutils.DataBranchDAG, branch branchMetaInfo) {
 	h.lineageTables = make(map[uint64]struct{})
-	for _, path := range [][]uint64{branch.pathFromLCAToTar, branch.pathFromLCAToBase} {
+	paths := [][]uint64{branch.pathFromLCAToTar, branch.pathFromLCAToBase}
+	if restored := branch.restoredPick; restored != nil {
+		paths = append(paths, restored.source.ids, restored.destination.ids)
+	}
+	for _, path := range paths {
 		for _, id := range path {
 			if dag.HasParent(id) {
 				h.lineageTables[id] = struct{}{}
@@ -3678,13 +3698,8 @@ func readTableCatalogCommitTS(
 		filterExpr = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
 	}
 
-	attrs := []string{catalog.SystemRelAttr_ID, objectio.DefaultCommitTS_Attr}
-	colTypes := []types.Type{types.T_uint64.ToType(), types.T_TS.ToType()}
-	checkVersion := len(catalogKey) != 0
-	if checkVersion {
-		attrs = append(attrs, catalog.SystemRelAttr_Version)
-		colTypes = append(colTypes, types.T_uint32.ToType())
-	}
+	attrs := []string{catalog.SystemRelAttr_ID, objectio.DefaultCommitTS_Attr, catalog.SystemRelAttr_Version}
+	colTypes := []types.Type{types.T_uint64.ToType(), types.T_TS.ToType(), types.T_uint32.ToType()}
 
 	found := false
 	err = scanSnapshotRelationByID(
@@ -3694,17 +3709,15 @@ func readTableCatalogCommitTS(
 		func(bat *batch.Batch) error {
 			ids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])
 			cts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1])
-			var versions []uint32
-			if checkVersion {
-				versions = vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
-			}
+			versions := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
+
 			for i, id := range ids {
 				if id != tableID || bat.Vecs[1].IsNull(uint64(i)) {
 					continue
 				}
 				if !found || cts[i].LT(&ts) {
 					ts = cts[i]
-					original = checkVersion && !bat.Vecs[2].IsNull(uint64(i)) && versions[i] == 0
+					original = !bat.Vecs[2].IsNull(uint64(i)) && versions[i] == 0
 				}
 				found = true
 			}
@@ -3731,6 +3744,7 @@ func getTableCreationCommitTSByCollectChanges(
 	lowerBound types.TS,
 	databaseKey []byte,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
@@ -3820,6 +3834,13 @@ func getTableCreationCommitTSByCollectChanges(
 			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
 				continue
 			}
+			if requireOriginal {
+				const versionIndex = catalog.MO_TABLES_VERSION_IDX
+				if versionIndex >= len(data.Vecs) || data.Vecs[versionIndex].IsNull(uint64(i)) ||
+					vector.GetFixedAtWithTypeCheck[uint32](data.Vecs[versionIndex], i) != 0 {
+					continue
+				}
+			}
 			if !found || cts[i].LT(&result) {
 				result = cts[i]
 			}
@@ -3898,8 +3919,12 @@ func locateColumnsInChangeBatch(data *batch.Batch) (relIDIdx, commitTSIdx int) {
 // case-0 semantics.
 func decideLCABranchTSFromBranchDAG(
 	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
 	tblStuff tableStuff,
 	dag *databranchutils.DataBranchDAG,
+	betweenFrom *types.TS,
+	protectRestoredPick bool,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -3907,6 +3932,17 @@ func decideLCABranchTSFromBranchDAG(
 
 	tarTableID := tblStuff.tarRel.GetTableID(ctx)
 	baseTableID := tblStuff.baseRel.GetTableID(ctx)
+
+	lcaTableID, _, _, hasLCA := dag.FindLCA(tarTableID, baseTableID)
+	var sourceBoundary, targetBoundary uint64
+	if betweenFrom != nil && tarTableID != baseTableID {
+		sourceBoundary, targetBoundary, err = checkRestoredPickHistory(
+			ctx, ses, bh, dag, tblStuff.tarRel, tblStuff.baseRel, lcaTableID, *betweenFrom, protectRestoredPick,
+		)
+		if err != nil {
+			return
+		}
+	}
 
 	tarLineageID, tarLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.tarRel)
 	baseLineageID, baseLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.baseRel)
@@ -3917,7 +3953,7 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
-	if lcaTableID, _, _, hasLca := dag.FindLCA(tarLineageID, baseLineageID); hasLca {
+	if hasLCA {
 		tarIDs, tarTSs, ok := dag.PathFromAncestor(tarLineageID, lcaTableID)
 		if !ok {
 			err = moerr.NewInternalErrorNoCtxf(
@@ -3939,34 +3975,64 @@ func decideLCABranchTSFromBranchDAG(
 		branchInfo.pathFromLCAToBase = baseIDs
 		branchInfo.pathFromLCAToBaseTS = buildTSs(baseTSs)
 		branchInfo.pathFromLCAToBaseLineageOnly = dataBranchPathLineageOnly(dag, baseIDs)
-		return
+		if sourceBoundary == 0 && targetBoundary == 0 {
+			return
+		}
 	}
 
-	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, error) {
+	wholePath := func(lineageID, endpointID uint64) (branchCollectPath, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {
-			return []uint64{endpointID}, []types.TS{{}}, []bool{false}, nil
+			return branchCollectPath{ids: []uint64{endpointID}, times: []types.TS{{}}, lineageOnly: []bool{false}}, nil
 		}
 		if len(ids) == 0 || ids[len(ids)-1] != endpointID {
-			return nil, nil, nil, moerr.NewInternalErrorNoCtxf(
+			return branchCollectPath{}, moerr.NewInternalErrorNoCtxf(
 				"data branch: lineage endpoint %d does not match table %d", lineageID, endpointID,
 			)
 		}
-		return ids, buildTSs(cloneTSs), dataBranchPathLineageOnly(dag, ids), nil
+		return branchCollectPath{ids: ids, times: buildTSs(cloneTSs), lineageOnly: dataBranchPathLineageOnly(dag, ids)}, nil
 	}
 	if tarTableID != baseTableID {
-		if branchInfo.pathFromLCAToTar,
-			branchInfo.pathFromLCAToTarTS,
-			branchInfo.pathFromLCAToTarLineageOnly,
-			err = wholePath(tarLineageID, tarTableID); err != nil {
-			return
+		source, err := wholePath(tarLineageID, tarTableID)
+		if err != nil {
+			return branchInfo, err
 		}
-		if branchInfo.pathFromLCAToBase,
-			branchInfo.pathFromLCAToBaseTS,
-			branchInfo.pathFromLCAToBaseLineageOnly,
-			err = wholePath(baseLineageID, baseTableID); err != nil {
-			return
+		destination, err := wholePath(baseLineageID, baseTableID)
+		if err != nil {
+			return branchInfo, err
 		}
+		restored := sourceBoundary != 0 || targetBoundary != 0
+		if restored {
+			source = trimPickRestoreBoundary(source, sourceBoundary)
+			destination = trimPickRestoreBoundary(destination, targetBoundary)
+			// Only source DML contributes to the bounded delta. Destination
+			// collection needs the rows materialized at its restore boundary.
+			source.startAtFork = sourceBoundary != 0
+		}
+		if betweenFrom != nil && len(source.ids) > 1 {
+			// Find the last actual fork, leaving any later COPY generations
+			// in the range. Its materialized rows predate the bounded delta.
+			start := len(source.ids) - 1
+			for start > 0 && source.lineageOnly[start] {
+				start--
+			}
+			if start > 0 && source.times[start].LE(betweenFrom) {
+				source = source.from(start)
+				source.startAtFork = true
+			}
+		}
+		if restored {
+			branchInfo.restoredPick = &restoredPickCollection{source, destination, !protectRestoredPick}
+		}
+		if hasLCA {
+			// These collection paths have no bearing on schema identity.
+			return branchInfo, nil
+		}
+		branchInfo.tarPathStartsAtFork = source.startAtFork
+		branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS, branchInfo.pathFromLCAToTarLineageOnly =
+			source.ids, source.times, source.lineageOnly
+		branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS, branchInfo.pathFromLCAToBaseLineageOnly =
+			destination.ids, destination.times, destination.lineageOnly
 	}
 
 	// No DAG-derived LCA, but if tar and base resolve to the same

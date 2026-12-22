@@ -768,7 +768,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		if err != nil {
 			return err
 		}
-		if enabled && len(delCtx.tableDef.RefChildTbls) > 0 ||
+		// Disabling FK checks skips row validation, but children still reference this table ID.
+		if len(delCtx.tableDef.RefChildTbls) > 0 ||
 			delCtx.tableDef.ViewSql != nil ||
 			(util.TableIsClusterTable(delCtx.tableDef.GetTableType()) && accountId != catalog.System_Account) ||
 			delCtx.objRef.PubInfo != nil || !deleteOptToTruncate ||
@@ -1478,7 +1479,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						if err != nil {
 							return err
 						}
-						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{isEmptyExpr, errExpr})
+						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+							isEmptyExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyRowIsReferencedAssert),
+						})
 						if err != nil {
 							return err
 						}
@@ -2139,7 +2142,7 @@ func makeOneInsertPlan(
 	// if table have fk. then append join node & filter node
 	// sink_scan -> join -> filter
 	if err = appendForeignConstrantPlan(
-		builder, bindCtx, tableDef, objRef, sourceStep, isFkRecursionCall, updateColLength > 0,
+		builder, bindCtx, tableDef, objRef, sourceStep, isFkRecursionCall,
 	); err != nil {
 		return err
 	}
@@ -4862,7 +4865,7 @@ func convertIntoReferAction(s string) plan.ForeignKeyDef_RefAction {
 	switch strings.ToLower(s) {
 	case "cascade":
 		return plan.ForeignKeyDef_CASCADE
-	case "restrict":
+	case "", "restrict":
 		return plan.ForeignKeyDef_RESTRICT
 	case "set null":
 		fallthrough
@@ -4906,6 +4909,14 @@ func getSqlForAddFk(db, table string, data *FkData) string {
 		row[13] = "0"
 		row[14] = data.Def.OnDelete.String()
 		row[15] = data.Def.OnUpdate.String()
+		// Keep an omitted rule distinct from explicit NO ACTION. Rebinding
+		// a missing parent must restore the same engine default as CREATE.
+		if data.omitDeleteRule {
+			row[14] = ""
+		}
+		if data.omitUpdateRule {
+			row[15] = ""
+		}
 		{
 			if rows > 0 {
 				sb.WriteByte(',')

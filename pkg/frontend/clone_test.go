@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -25,7 +26,9 @@ import (
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
@@ -373,7 +376,7 @@ func TestTimestampDataBranchDatabaseRevalidatesEveryTableAfterAllLocks(t *testin
 			{dbName: "db", tblName: "v", typ: view},
 			{dbName: "db", tblName: "t2"},
 		}}
-		done <- forEachCloneDatabaseSourceTable(source, func(table *tableInfo) error {
+		done <- forEachCloneDatabaseSourceTable(source.srcTblInfos, func(table *tableInfo) error {
 			err := validateTimestampDataBranchSourceAfterLock(
 				timestampSource,
 				func(at *plan.Snapshot) (uint64, error) {
@@ -600,60 +603,67 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 	const sourceDB, targetDB, viewName = "pub_db", "clone_db", "v"
 	for _, tt := range []struct {
 		name, createSQL, viewDef, wantSQL, wantSourceDatabase, wantCloneDatabase, wantMode, wantSecurity string
+		wantLegacyRightJoinUsingStar                                                                     bool
 	}{
 		{
-			name:               "unqualified view uses cloned source",
-			createSQL:          "create view v as select id from t",
-			viewDef:            `{"Stmt":"create view v as select id from t","DefaultDatabase":"pub_db","sql_mode":"","future_field":{"version":2}}`,
-			wantSQL:            "create view v as select id from t",
-			wantSourceDatabase: sourceDB,
-			wantCloneDatabase:  targetDB,
-			wantMode:           "",
+			name:                         "unqualified view uses cloned source",
+			createSQL:                    "create view v as select id from t",
+			viewDef:                      `{"Stmt":"create view v as select id from t","DefaultDatabase":"pub_db","sql_mode":"","future_field":{"version":2}}`,
+			wantSQL:                      "create view v as select id from t",
+			wantSourceDatabase:           sourceDB,
+			wantCloneDatabase:            targetDB,
+			wantMode:                     "",
+			wantLegacyRightJoinUsingStar: true,
 		},
 		{
-			name:               "ANSI_QUOTES and external default survive qualified rewrite",
-			createSQL:          `create view pub_db.v as select "id" from t`,
-			viewDef:            `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER"}`,
-			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
-			wantSourceDatabase: "external_db",
-			wantCloneDatabase:  "external_db",
-			wantMode:           "ANSI_QUOTES",
-			wantSecurity:       viewSecurityInvoker,
+			name:                         "ANSI_QUOTES and external default survive qualified rewrite",
+			createSQL:                    `create view pub_db.v as select "id" from t`,
+			viewDef:                      `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER","right_join_using_star_order":true}`,
+			wantSQL:                      "create view `clone_db`.`v` as select `id` from `t`;",
+			wantSourceDatabase:           "external_db",
+			wantCloneDatabase:            "external_db",
+			wantMode:                     "ANSI_QUOTES",
+			wantSecurity:                 viewSecurityInvoker,
+			wantLegacyRightJoinUsingStar: false,
 		},
 		{
-			name:               "PIPES_AS_CONCAT survives qualified rewrite",
-			createSQL:          "create view pub_db.v as select 'a'||'b' as c",
-			viewDef:            `{"Stmt":"create view pub_db.v as select 'a'||'b' as c","DefaultDatabase":"pub_db","sql_mode":"PIPES_AS_CONCAT"}`,
-			wantSQL:            "create view `clone_db`.`v` as select concat('a', 'b') as `c`;",
-			wantSourceDatabase: sourceDB,
-			wantCloneDatabase:  targetDB,
-			wantMode:           "PIPES_AS_CONCAT",
+			name:                         "PIPES_AS_CONCAT survives qualified rewrite",
+			createSQL:                    "create view pub_db.v as select 'a'||'b' as c",
+			viewDef:                      `{"Stmt":"create view pub_db.v as select 'a'||'b' as c","DefaultDatabase":"pub_db","sql_mode":"PIPES_AS_CONCAT"}`,
+			wantSQL:                      "create view `clone_db`.`v` as select concat('a', 'b') as `c`;",
+			wantSourceDatabase:           sourceDB,
+			wantCloneDatabase:            targetDB,
+			wantMode:                     "PIPES_AS_CONCAT",
+			wantLegacyRightJoinUsingStar: true,
 		},
 		{
-			name:               "case-distinct default remains external",
-			createSQL:          "create view pub_db.v as select id from t",
-			viewDef:            `{"Stmt":"create view pub_db.v as select id from t","DefaultDatabase":"PUB_DB"}`,
-			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
-			wantSourceDatabase: "PUB_DB",
-			wantCloneDatabase:  "PUB_DB",
-			wantMode:           "PIPES_AS_CONCAT",
+			name:                         "case-distinct default remains external",
+			createSQL:                    "create view pub_db.v as select id from t",
+			viewDef:                      `{"Stmt":"create view pub_db.v as select id from t","DefaultDatabase":"PUB_DB"}`,
+			wantSQL:                      "create view `clone_db`.`v` as select `id` from `t`;",
+			wantSourceDatabase:           "PUB_DB",
+			wantCloneDatabase:            "PUB_DB",
+			wantMode:                     "PIPES_AS_CONCAT",
+			wantLegacyRightJoinUsingStar: true,
 		},
 		{
-			name:               "legacy metadata omits default",
-			createSQL:          "create view v as select id from t",
-			viewDef:            `{"Stmt":"create view v as select id from t"}`,
-			wantSQL:            "create view v as select id from t",
-			wantSourceDatabase: sourceDB,
-			wantCloneDatabase:  targetDB,
-			wantMode:           "PIPES_AS_CONCAT",
+			name:                         "legacy metadata omits default",
+			createSQL:                    "create view v as select id from t",
+			viewDef:                      `{"Stmt":"create view v as select id from t"}`,
+			wantSQL:                      "create view v as select id from t",
+			wantSourceDatabase:           sourceDB,
+			wantCloneDatabase:            targetDB,
+			wantMode:                     "PIPES_AS_CONCAT",
+			wantLegacyRightJoinUsingStar: true,
 		},
 		{
-			name:               "no metadata",
-			createSQL:          "create view v as select id from t",
-			wantSQL:            "create view v as select id from t",
-			wantSourceDatabase: sourceDB,
-			wantCloneDatabase:  targetDB,
-			wantMode:           "PIPES_AS_CONCAT",
+			name:                         "no metadata",
+			createSQL:                    "create view v as select id from t",
+			wantSQL:                      "create view v as select id from t",
+			wantSourceDatabase:           sourceDB,
+			wantCloneDatabase:            targetDB,
+			wantMode:                     "PIPES_AS_CONCAT",
+			wantLegacyRightJoinUsingStar: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -684,6 +694,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 				wantSecurity = viewSecurityDefiner
 			}
 			require.Equal(t, wantSecurity, bh.security)
+			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
 			require.Equal(t, []string{tt.wantSQL}, bh.executedSQLs)
 			require.Equal(t, targetDB, bh.compiler.GetDatabase())
 		})
@@ -850,6 +861,60 @@ func TestTryToIncreaseTxnPhysicalTSUsesWorkspace(t *testing.T) {
 			physical, err := tryToIncreaseTxnPhysicalTS(ctx, op)
 			require.NoError(t, err)
 			require.Equal(t, test.want, physical)
+		})
+	}
+}
+
+func TestTimestampDataBranchOriginsLoadedBeforeDAGLock(t *testing.T) {
+	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}}
+	at := types.TimestampToTS(*snapshot.TS)
+	for _, test := range []struct {
+		name   string
+		tables []*tableInfo
+		ids    string
+	}{
+		{"table", []*tableInfo{{tblName: "t1"}}, "1"},
+		{"database", []*tableInfo{{tblName: "t1"}, {tblName: "v", typ: view}, {tblName: "t2"}}, "1,2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			query := fmt.Sprintf("select logical_id,root_logical_id,boundary_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (%s)", catalog.MO_BRANCH_ORIGIN, at.ToString(), test.ids)
+			bh.sql2result[query] = newMrsForRestoreStringRows(
+				[]string{"logical_id", "root_logical_id", "boundary_logical_id"}, [][]interface{}{{"1", "3", "4"}},
+			)
+			dag := databranchutils.NewDAG([]databranchutils.DataBranchMetadata{
+				{TableID: 11, PTableID: 1, LineageOnly: true},
+				{TableID: 12, PTableID: 2, LineageOnly: true},
+			})
+			var locked int
+			prepared, err := prepareTimestampDataBranchCloneSources(context.Background(), bh, snapshot, test.tables,
+				func(table *tableInfo, at *plan.Snapshot) (*plan.TableDef, error) {
+					id := uint64(1)
+					switch table.tblName {
+					case "t2":
+						id = 2
+					case "v":
+						t.Fatal("view was sent for branch metadata validation")
+					}
+					physical := id
+					if at == nil {
+						physical += 10
+					}
+					return &plan.TableDef{TblId: physical, LogicalId: id}, nil
+				},
+				func() (*databranchutils.DataBranchDAG, error) {
+					require.Equal(t, []string{query}, bh.executedSQLs)
+					locked++
+					return dag, nil
+				})
+			require.NoError(t, err)
+			require.Equal(t, len(prepared), locked)
+			require.Equal(t, pickRestoreOrigin{root: 3, boundary: 4, present: true}, prepared[restoreTableIdentity{1, 1}])
+			if test.name == "database" {
+				require.Contains(t, prepared, restoreTableIdentity{2, 2})
+			}
+			require.Equal(t, []string{query}, bh.executedSQLs)
 		})
 	}
 }

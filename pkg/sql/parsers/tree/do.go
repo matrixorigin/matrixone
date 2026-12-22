@@ -19,6 +19,7 @@ type Do struct {
 	statementImpl
 	Exprs               []DoExpr
 	HasParameterMarkers bool
+	HasForUpdate        bool
 }
 
 type DoExpr struct {

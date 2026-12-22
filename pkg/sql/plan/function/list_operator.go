@@ -3031,6 +3031,14 @@ var supportedOperators = []FuncNew{
 			// cast_strict is internal assignment conversion. Character targets
 			// reject over-width values; temporal targets preserve zero sentinels
 			// so the write boundary can apply the statement's SQL-mode policy.
+			// FROM_UNIXTIME requests full numeric-token validation only for
+			// its text conversion. Ordinary CAST and assignment stay unchanged.
+			if len(inputs) == 2 && inputs[1].Oid == types.T_decimal256 {
+				switch inputs[0].Oid {
+				case types.T_char, types.T_varchar, types.T_text:
+					return newCheckResultWithSuccess(0)
+				}
+			}
 			if len(inputs) == 2 && isStrictAssignmentCastTarget(inputs[1].Oid) {
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)

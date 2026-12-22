@@ -571,7 +571,7 @@ insert into fk_null_chain_parent values (1), (2);
 insert into fk_null_chain_child(id, pid) values (10, 1), (20, 2);
 insert into fk_null_chain_leaf values (100, 1);
 delete from fk_null_chain_parent where id in (1, 2);
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 select id from fk_null_chain_parent order by id;
 id
 1

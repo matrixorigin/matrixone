@@ -907,3 +907,40 @@ func TestFloatPrecisionCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestFloatColumnComparedWithDecimalExpression(t *testing.T) {
+	ctx := context.Background()
+	col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	for _, tc := range []struct {
+		value string
+		want  types.T
+	}{
+		{"9.0", types.T_float32},
+		{"9.5", types.T_float32},
+		{"0.1", types.T_float64},
+		{"16777217.0", types.T_float64},
+		{"0.50000000000000001", types.T_float32}, // rounds to 0.5 in DOUBLE
+		{"0.5000000000000001", types.T_float64},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			decimal, err := makePlan2DecimalExprWithType(ctx, tc.value)
+			require.NoError(t, err)
+			for _, args := range [][]*plan.Expr{{col, decimal}, {decimal, col}} {
+				expr, err := BindFuncExprImplByPlanExpr(ctx, "=", args)
+				require.NoError(t, err)
+				for _, arg := range expr.GetF().Args {
+					require.Equal(t, int32(tc.want), arg.Typ.Id)
+				}
+			}
+		})
+	}
+	t.Run("fixed scale float must not round the bound again", func(t *testing.T) {
+		fixed := DeepCopyExpr(col)
+		fixed.Typ.Width, fixed.Typ.Scale = 4, 1
+		decimal, err := makePlan2DecimalExprWithType(ctx, "1.25")
+		require.NoError(t, err)
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "<", []*plan.Expr{fixed, decimal})
+		require.NoError(t, err)
+		require.Equal(t, int32(types.T_float64), expr.GetF().Args[0].Typ.Id)
+	})
+}

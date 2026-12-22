@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/prashantv/gostub"
@@ -155,13 +156,30 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 		}
 	})
 
+	eng := &protectedPolicyTargetEngine{}
+	eng.frontier.PhysicalTime = 120
+	pu := getPu(oldSession.GetService())
+	previousEngine := pu.StorageEngine
+	pu.StorageEngine = eng
+	t.Cleanup(func() { pu.StorageEngine = previousEngine })
+
 	bh := &backgroundExecTest{}
 	bh.init()
 	bgStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(bgStub.Reset)
+	variableReads := 0
 	exeStub := gostub.Stub(&ExeSqlInBgSes, func(context.Context, BackgroundExec, string) ([]ExecResult, error) {
+		// A second read would observe different committed defaults.
+		variableReads++
+		autocommit, zone := "0", "+08:00"
+		if variableReads > 1 {
+			autocommit, zone = "1", "+00:00"
+		}
 		return []ExecResult{newMrsForGlobalSystemVariables([][]interface{}{
 			{ValidnodeChecking, "0"},
+			{"autocommit", autocommit},
+			{"time_zone", zone},
+			{"max_allowed_packet", "8192"},
 			{DefaultPasswordLifetime, "0"},
 		})}, nil
 	})
@@ -221,9 +239,18 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 	resp, err := refresh(alice, oldPassword)
 	require.NoError(t, err)
 	require.True(t, resp.Success)
+	require.Equal(t, eng.frontier, eng.waited, "cached login must wait for committed defaults")
 	aliceSession := routine.getSession()
 	require.NotSame(t, oldSession, aliceSession)
 	assertSession(aliceSession, alice, "analyst")
+	require.Equal(t, 1, variableReads)
+	require.Equal(t, int64(8192), protocol.tcpConn.allowedPacketSize.Load())
+	require.Equal(t, int8(0), aliceSession.GetSessionSysVars().Get("autocommit"))
+	require.Equal(t, "+08:00", aliceSession.GetSessionSysVars().Get("time_zone"))
+	require.True(t, aliceSession.GetTxnHandler().InMultiStmtTransactionMode())
+	require.Zero(t, aliceSession.GetTxnHandler().GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+	_, offset := time.Unix(0, 0).In(aliceSession.GetTimeZone()).Zone()
+	require.Equal(t, 8*60*60, offset)
 
 	// Same password, different user: CN reauthentication resolves the new
 	// principal from the catalog rather than trusting the old session.

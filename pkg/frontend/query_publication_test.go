@@ -500,7 +500,7 @@ func TestQueryPublicationResultWireMetadata(t *testing.T) {
 		{"set", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: set, Charset: 3}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 24},
 		{"empty set member", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: emptySet, Charset: 2}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 0},
 		{"varchar", plan.Type{Id: int32(types.T_varchar), Width: 12}, &plan.QueryPublicationColumnMetadata{Width: 12}, defines.MYSQL_TYPE_VAR_STRING, 0, 36},
-		{"year", plan.Type{Id: int32(types.T_year), NotNullable: true}, &plan.QueryPublicationColumnMetadata{}, defines.MYSQL_TYPE_YEAR, defines.NOT_NULL_FLAG, uint32(types.MaxVarcharLen)},
+		{"year", plan.Type{Id: int32(types.T_year), NotNullable: true}, &plan.QueryPublicationColumnMetadata{}, defines.MYSQL_TYPE_YEAR, defines.NOT_NULL_FLAG | defines.UNSIGNED_FLAG | defines.ZEROFILL_FLAG, 4},
 		{"ordinary", plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}, nil, defines.MYSQL_TYPE_VAR_STRING, defines.NOT_NULL_FLAG | defines.MULTIPLE_KEY_FLAG, ^uint32(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

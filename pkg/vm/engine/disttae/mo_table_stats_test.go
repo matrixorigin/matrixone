@@ -31,6 +31,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestGetChangedTableListWithNoTN(t *testing.T) {
@@ -334,4 +336,27 @@ func TestAlphaTask(t *testing.T) {
 		require.False(t, tps[1].valid)
 	})
 
+}
+
+func TestNewTableStatsLogging(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	logger := zap.New(core)
+	logNewTableStats(logger, 0, nil)
+	require.Zero(t, logs.Len())
+
+	logNewTableStats(logger, 3, nil)
+	entries := logs.TakeAll()
+	require.Len(t, entries, 1)
+	require.Equal(t, zap.DebugLevel, entries[0].Level)
+	require.EqualValues(t, 3, entries[0].ContextMap()["cnt"])
+
+	for _, count := range []int{0, 2} {
+		logNewTableStats(logger, count, context.Canceled)
+		entries = logs.TakeAll()
+		require.Len(t, entries, 1)
+		require.Equal(t, zap.ErrorLevel, entries[0].Level)
+		fields := entries[0].ContextMap()
+		require.EqualValues(t, count, fields["cnt"])
+		require.Equal(t, context.Canceled.Error(), fields["error"])
+	}
 }

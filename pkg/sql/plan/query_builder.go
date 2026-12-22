@@ -1281,6 +1281,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
+			allowAutoIncrement := inInformationSchemaTables(leftOutput)
 			neededProj = make([]int, 0, len(node.ProjectList))
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{thisTag, int32(i)}
@@ -1288,7 +1289,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement) {
 					canPrune = false
 				}
 				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
@@ -2016,6 +2017,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_TIME_WINDOW:
 		timeTag := node.BindingTags[0]
+		groupTag := node.BindingTags[1]
+
+		for _, expr := range node.FilterList {
+			increaseRefCnt(expr, 1, colRefCnt)
+		}
 
 		// Decide what survives before touching colRefCnt: a `_wstart`/`_wend`
 		// entry of AggList is a column reference to its own {timeTag, k}, so
@@ -2147,11 +2153,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(globalRef)
 
 				typ := expr.Typ
-				if isBoundary, _ := isTimeWindowBoundary(expr); isBoundary {
-					typ = node.Timestamp.Typ
-					// NULL timestamps do not form a window, so every emitted
-					// boundary is a concrete timestamp.
-					typ.NotNullable = true
+				if isBoundary, name := isTimeWindowBoundary(expr); isBoundary {
+					typ = timeWindowColumnType(TimeWindowBoundaryType(node.Timestamp.Typ), name)
 				} else {
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
@@ -2173,7 +2176,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// selectable next to the window's aggregates. The operator always
 		// evaluates them to find its boundaries, so only their output is
 		// optional.
-		groupTag := node.BindingTags[1]
 		for p, slot := range layout.PartitionSlot {
 			if partitionSrc[p] < 0 {
 				continue
@@ -2199,6 +2201,33 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 					},
 				},
 			})
+		}
+
+		if len(node.FilterList) > 0 {
+			outputMap := make(map[[2]int32][2]int32, len(newToOld)+len(layout.PartitionSlot))
+			for k, oldIdx := range newToOld {
+				slot := layout.Slot[k]
+				if slot == TimeWindowSlotNone {
+					continue
+				}
+				outputMap[[2]int32{timeTag, oldIdx}] = [2]int32{0, slot}
+			}
+			for p, slot := range layout.PartitionSlot {
+				if partitionSrc[p] < 0 {
+					continue
+				}
+				outputMap[[2]int32{groupTag, partitionSrc[p]}] = [2]int32{0, slot}
+			}
+
+			remapInfo.tip = "FilterList"
+			for idx, expr := range node.FilterList {
+				increaseRefCnt(expr, -1, colRefCnt)
+				remapInfo.srcExprIdx = idx
+				err = builder.remapColRefForExpr(expr, outputMap, &remapInfo)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 
 	case plan.Node_WINDOW:
@@ -2738,7 +2767,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if !keepKeys && colRefCnt[globalRef] == 0 {
+			// A publication projection has just one required expression
+			// (NEXTVAL or its cast). Plain key columns have already proved
+			// uniqueness and need not be copied to the spillable source.
+			if colRefCnt[globalRef] == 0 && (!keepKeys || (node.ExtraOptions == SequencePublication && expr.GetCol() != nil)) {
 				continue
 			}
 
@@ -3358,6 +3390,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
+	if builder.sqlCalcFoundRows {
+		if builder.optimizerHints == nil {
+			builder.optimizerHints = &OptimizerHints{}
+		}
+		// Preserve the complete input stream for FOUND_ROWS(); this hint is
+		// internal and overrides global limit-pushdown settings for this query.
+		builder.optimizerHints.pushDownLimitToScan = 1
+		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
@@ -4995,6 +5036,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		); err != nil {
 			return
 		}
+		if boundTimeWindowGroupBy != nil {
+			setTimeWindowBoundaryType(ctx, TimeWindowBoundaryType(boundTimeWindowGroupBy.Typ))
+		}
 		if selectClause.Having != nil {
 			rollupFilter = selectClause.Having.RollupHaving
 		}
@@ -5035,7 +5079,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
-	// bind TIME WINDOW
+	// bind ORDER BY clause
+	var boundOrderBys []*plan.OrderBySpec
+	if astOrderBy != nil {
+		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
+			return
+		}
+	}
+
+	// ORDER BY can introduce additional aggregates. Bind FILL once, after
+	// all time-window result columns are known.
 	var fillType plan.Node_FillType
 	var fillVals, fillCols []*Expr
 	var interval, sliding, ts, wEnd *Expr
@@ -5048,14 +5101,6 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			boundTimeWindowGroupBy,
 			helpFunc,
 		); err != nil {
-			return
-		}
-	}
-
-	// bind ORDER BY clause
-	var boundOrderBys []*plan.OrderBySpec
-	if astOrderBy != nil {
-		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
 	}
@@ -5084,7 +5129,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		// sample can ignore these check because it supports the sql like 'select a, b, sample(c) from t group by a' whose b is not in group by clause.
 		if (len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0) && len(projectionBinder.boundCols) > 0 {
 			if !builder.mysqlCompatible {
-				return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "column %q must appear in the GROUP BY clause or be used in an aggregate function", projectionBinder.boundCols[0])
+				return 0, moerr.NewUngroupedColumn(builder.GetContext(), projectionBinder.boundCols[0], len(ctx.groups) != 0)
 			}
 
 			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
@@ -5112,6 +5157,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	// A predicate on a time-window result must see the final filled rows.
+	var windowHaving []*plan.Expr
+	if astTimeWindow != nil {
+		boundHavingList, windowHaving = splitWindowDependentHavingFilters(boundHavingList, ctx.timeTag)
+	}
 	// append AGG node or SAMPLE node
 	if ctx.sampleFunc.hasSampleFunc {
 		if nodeID, err = builder.appendSampleNode(ctx, nodeID, boundHavingList); err != nil {
@@ -5139,6 +5189,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	if len(windowHaving) > 0 {
+		for i, cond := range windowHaving {
+			if nodeID, windowHaving[i], err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+				return
+			}
+		}
+		nodeID = builder.appendRowBoundFilter(ctx, nodeID, windowHaving, nil)
+	}
 	// append WINDOW node
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
@@ -6982,7 +7040,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		return
 	}
 
-	if len(clause.Exprs) == 1 {
+	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
+	// A columns-only descriptor lacks the relation identity used by the reader.
+	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
@@ -7127,7 +7187,7 @@ func (builder *QueryBuilder) bindWhere(
 	nodeID int32,
 	allowDeepNotExists bool,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
-	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
+	convertedExpr := normalizeSqlAutoIsNullPredicate(builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr))
 	previous := ctx.deepNotExistsCandidates
 	if allowDeepNotExists {
 		ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
@@ -7135,6 +7195,10 @@ func (builder *QueryBuilder) bindWhere(
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	candidates := ctx.deepNotExistsCandidates
 	ctx.deepNotExistsCandidates = previous
+	if err != nil {
+		return
+	}
+	whereList, notCacheable, err = builder.rewriteSqlAutoIsNull(convertedExpr, whereList, nodeID)
 	if err != nil {
 		return
 	}
@@ -7177,6 +7241,297 @@ func (builder *QueryBuilder) bindWhere(
 
 	newNodeID = nodeID
 	return
+}
+
+// sqlAutoIsNullVariableName is the MySQL session system variable that enables
+// the rewrite implemented by rewriteSqlAutoIsNull.
+const sqlAutoIsNullVariableName = "sql_auto_is_null"
+
+// rewriteSqlAutoIsNull implements the MySQL sql_auto_is_null contract as
+// evidenced by MySQL's own regression suite (mysql-test suite
+// engines/funcs/r/ai_sql_auto_is_null.result and r/odbc.result):
+//
+//   - With sql_auto_is_null = 1, a query whose whole WHERE clause is exactly
+//     `<AUTO_INCREMENT column> IS NULL` is rewritten to
+//     `<AUTO_INCREMENT column> = last_insert_id()`, returning the row
+//     generated by this session's most recent successful INSERT. For a
+//     multi-row INSERT that is the row holding the first generated value,
+//     following LAST_INSERT_ID() semantics.
+//   - Composite predicates (`id IS NULL AND b = 2`), HAVING, the SELECT list
+//     and LEFT-JOIN null-extended references are never rewritten; they keep
+//     plain IS NULL semantics, exactly as MySQL's tests show.
+//   - With sql_auto_is_null = 0 nothing is rewritten.
+//
+// matchedSqlAutoIsNull reports that the WHERE clause matched the whole-clause
+// shape on an AUTO_INCREMENT column regardless of the variable value. Such
+// statements are always plan-cache-rejected: the rewrite decision depends on
+// a session variable, so a cached plan would freeze whichever flag value
+// built the plan first and SET toggling the flag would silently reuse the
+// stale decision. The rewritten comparison keeps last_insert_id() a volatile
+// runtime function, so prepared plans still evaluate the session value
+// fresh on every execution.
+func (builder *QueryBuilder) rewriteSqlAutoIsNull(
+	whereAst tree.Expr,
+	boundFilters []*plan.Expr,
+	fromNodeID int32,
+) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	// Parentheses are surface syntax: MySQL resolves
+	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
+	// rewrites it, so the shape gate unwraps them before matching.
+	for {
+		paren, ok := whereAst.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		whereAst = paren.Expr
+	}
+	if !sqlAutoIsNullWholeClauseExpr(whereAst) || len(boundFilters) != 1 {
+		return boundFilters, false, nil
+	}
+	isNullFn := boundFilters[0].GetF()
+	if isNullFn == nil || isNullFn.Func == nil || isNullFn.Func.ObjName != "isnull" ||
+		len(isNullFn.Args) != 1 || isNullFn.Args[0].GetCol() == nil {
+		return boundFilters, false, nil
+	}
+	colExpr := isNullFn.Args[0]
+	// Typ.AutoIncr marks the table's AUTO_INCREMENT column. The bound type
+	// keeps the declared column nullability, so the null-extended side of an
+	// outer join must be excluded structurally below.
+	if !colExpr.Typ.AutoIncr || !colExpr.Typ.NotNullable {
+		return boundFilters, false, nil
+	}
+	// MySQL gates the sql_auto_is_null rewrite on the IS NULL argument being
+	// a FIELD_ITEM (Item_func_isnull::fix_fields, item_cmpfunc.cc): a column
+	// reference that resolves through a mergeable derived table or view
+	// binding is an Item_view_ref (REF_ITEM) there, never a FIELD_ITEM, so
+	// every outer derived/view reference keeps plain IS NULL semantics
+	// (review 5693247633). Only a raw base-table binding stays eligible.
+	if !builder.sqlAutoIsNullBaseFieldRef(fromNodeID, colExpr.GetCol()) {
+		return boundFilters, false, nil
+	}
+	if builder.colRefOnOuterJoinNullSide(fromNodeID, colExpr.GetCol()) {
+		// References reached through the null-extended side of an outer join
+		// never participate in the rewrite: per MySQL's odbc.result they keep
+		// plain IS NULL semantics and select the null-extended join rows.
+		return boundFilters, false, nil
+	}
+	// The statement matched the MySQL `WHERE <auto_incr> IS NULL` shape.
+	// Unless the session enables the rewrite, plain IS NULL semantics keep
+	// applying, but the statement still must not enter the plan cache.
+	// Optimization can remove the filter and projection under ORDER BY.
+	// Preserve the dependency on the final query step as well.
+	builder.hasUntrackedSessionDependency = true
+	value, resolveErr := builder.compCtx.ResolveVariable(sqlAutoIsNullVariableName, true, false)
+	if resolveErr != nil || !sqlAutoIsNullEnabled(value) {
+		return boundFilters, true, nil
+	}
+	lastInsertID, bindErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "last_insert_id", nil)
+	if bindErr != nil {
+		return nil, false, bindErr
+	}
+	eqExpr, bindErr := BindFuncExprImplByPlanExpr(
+		builder.GetContext(), "=", []*plan.Expr{DeepCopyExpr(colExpr), lastInsertID})
+	if bindErr != nil {
+		return nil, false, bindErr
+	}
+	return []*plan.Expr{eqExpr}, true, nil
+}
+
+// MySQL folds NOT around a null test before applying sql_auto_is_null.
+func normalizeSqlAutoIsNullPredicate(where tree.Expr) tree.Expr {
+	expr := where
+	negated := false
+	for {
+		switch test := expr.(type) {
+		case *tree.ParenExpr:
+			expr = test.Expr
+		case *tree.NotExpr:
+			negated = !negated
+			expr = test.Expr
+		case *tree.IsNotNullExpr:
+			if negated {
+				return tree.NewIsNullExpr(test.Expr)
+			}
+			return where
+		case *tree.IsNullExpr:
+			if !negated {
+				return test
+			}
+			return where
+		default:
+			return where
+		}
+	}
+}
+
+// sqlAutoIsNullWholeClauseExpr reports whether the already paren-unwrapped
+// whole-WHERE expression can carry the sql_auto_is_null rewrite. MySQL
+// resolves the one-argument builtin ISNULL(x) to the same comparison
+// predicate as x IS NULL (Item_func_isnull, item_create.cc, with the
+// compatibility rewrite in item_cmpfunc.cc), so the whole-clause shape is
+// exactly the IS NULL expression or the builtin function call with a single
+// argument. Every other shape - qualified or user-defined functions, zero-
+// or multi-argument calls, composite predicates - stays out. The argument
+// itself keeps being judged by the bound-filter checks below, which retain
+// every existing eligibility guard (raw base-table AUTO_INCREMENT field,
+// outer-join null-side exclusion, session variable).
+func sqlAutoIsNullWholeClauseExpr(whereAst tree.Expr) bool {
+	switch expr := whereAst.(type) {
+	case *tree.IsNullExpr:
+		return true
+	case *tree.FuncExpr:
+		return len(expr.Exprs) == 1 &&
+			expr.FuncName != nil && expr.FuncName.Compare() == "isnull"
+	default:
+		return false
+	}
+}
+
+// sqlAutoIsNullEnabled interprets a resolved sql_auto_is_null value. Boolean
+// system variables surface through more than one Go type depending on the
+// resolving path (session store, compatibility cast, protocol text), so the
+// accepted set stays explicit: any unknown representation disables the
+// rewrite rather than guessing. A nil value comes from contexts that do not
+// carry the variable (for example background sessions); the registered
+// default of sql_auto_is_null is 0.
+func sqlAutoIsNullEnabled(value interface{}) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int:
+		return v != 0
+	case int8:
+		return v != 0
+	case int16:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint:
+		return v != 0
+	case uint8:
+		return v != 0
+	case uint16:
+		return v != 0
+	case uint32:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float32:
+		return v != 0
+	case float64:
+		return v != 0
+	case string:
+		switch strings.ToLower(v) {
+		case "1", "on", "true":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// colOnOuterJoinNullSide reports whether the bound column's tag belongs to a
+// relation that an outer join in the FROM tree rooted at fromNodeID
+// null-extends. RIGHT joins are already rewritten to LEFT before WHERE
+// binding, so the right children of LEFT joins are the
+// ordinary null-extended sides; a FULL OUTER join null-extends both sides.
+func (builder *QueryBuilder) colOnOuterJoinNullSide(fromNodeID int32, tag int32) bool {
+	tags := make(map[int32]struct{})
+	builder.collectOuterJoinNullSideTags(fromNodeID, tags)
+	_, ok := tags[tag]
+	return ok
+}
+
+func (builder *QueryBuilder) collectOuterJoinNullSideTags(nodeID int32, into map[int32]struct{}) {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+		return
+	}
+	node := builder.qry.Nodes[nodeID]
+	switch node.JoinType {
+	case plan.Node_LEFT:
+		if len(node.Children) == 2 {
+			builder.collectSqlAutoIsNullScopeTags(node.Children[1], into)
+		}
+	case plan.Node_OUTER:
+		for _, child := range node.Children {
+			builder.collectSqlAutoIsNullScopeTags(child, into)
+		}
+	}
+	for _, child := range node.Children {
+		builder.collectOuterJoinNullSideTags(child, into)
+	}
+}
+
+// collectSqlAutoIsNullScopeTags adds every binding tag registered under the
+// nodeID subtree; the sql_auto_is_null gate uses it to detect references that
+// reach a relation an outer join null-extends.
+func (builder *QueryBuilder) collectSqlAutoIsNullScopeTags(nodeID int32, into map[int32]struct{}) {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+		return
+	}
+	node := builder.qry.Nodes[nodeID]
+	for _, tag := range node.BindingTags {
+		into[tag] = struct{}{}
+	}
+	for _, child := range node.Children {
+		builder.collectSqlAutoIsNullScopeTags(child, into)
+	}
+}
+
+// colRefOnOuterJoinNullSide reports whether a bound reference reaches a
+// relation an outer join null-extends. Only bare raw bindings can reach this
+// check: sqlAutoIsNullBaseFieldRef already rejected every projected or
+// materialized binding as a REF_ITEM, so a direct tag match decides. A
+// null-extended reference keeps plain IS NULL semantics and selects the
+// join's null-extended rows, exactly the MySQL odbc.result contract.
+func (builder *QueryBuilder) colRefOnOuterJoinNullSide(fromNodeID int32, col *plan.ColRef) bool {
+	if col == nil {
+		return false
+	}
+	nullSideTags := make(map[int32]struct{})
+	builder.collectOuterJoinNullSideTags(fromNodeID, nullSideTags)
+	_, ok := nullSideTags[col.RelPos]
+	return ok
+}
+
+// sqlAutoIsNullRawScanNode mirrors the relation node types addBinding treats
+// as raw bindings; a reference landing on one is a plain column reference,
+// not a materialized block output.
+func sqlAutoIsNullRawScanNode(t plan.Node_NodeType) bool {
+	switch t {
+	case plan.Node_TABLE_SCAN, plan.Node_MATERIAL_SCAN, plan.Node_EXTERNAL_SCAN,
+		plan.Node_FUNCTION_SCAN, plan.Node_VALUE_SCAN, plan.Node_SINK_SCAN,
+		plan.Node_RECURSIVE_SCAN:
+		return true
+	}
+	return false
+}
+
+// sqlAutoIsNullBaseFieldRef reports whether the bound column reference lands
+// on a raw base-table binding: the MySQL FIELD_ITEM case. MySQL's
+// Item_func_isnull::fix_fields enters the sql_auto_is_null rewrite only when
+// args[0]->type() == FIELD_ITEM; a reference to a derived-table or view
+// column resolves to an Item_view_ref (REF_ITEM) even when the derived table
+// is mergeable, so every outer reference to a projected binding keeps plain
+// IS NULL semantics (review 5693247633).
+func (builder *QueryBuilder) sqlAutoIsNullBaseFieldRef(fromNodeID int32, col *plan.ColRef) bool {
+	if col == nil || fromNodeID < 0 || int(fromNodeID) >= len(builder.qry.Nodes) {
+		return false
+	}
+	node := builder.qry.Nodes[fromNodeID]
+	if slices.Contains(node.BindingTags, col.RelPos) {
+		return len(node.ProjectList) == 0 && sqlAutoIsNullRawScanNode(node.NodeType)
+	}
+	for _, child := range node.Children {
+		if builder.sqlAutoIsNullBaseFieldRef(child, col) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAccountConvertibleTable checks if a binding refers to statement_info or metric table.
@@ -7486,6 +7841,8 @@ func (builder *QueryBuilder) bindTimeWindow(
 			return
 		}
 	}
+	boundaryType := TimeWindowBoundaryType(ts.Typ)
+	setTimeWindowBoundaryType(ctx, boundaryType)
 
 	// Copy rather than alias the group expression: remapping walks OrderBy and
 	// GroupBy separately, and rewriting one shared pointer twice would resolve
@@ -7508,69 +7865,128 @@ func (builder *QueryBuilder) bindTimeWindow(
 		if tmp, err = projectionBinder.BindExpr(helpFunc.dateAdd, 0, true); err != nil {
 			return
 		}
-		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, ts.Typ); err != nil {
+		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, boundaryType); err != nil {
 			return
 		}
 	}
 
-	if astTimeWindow.Fill != nil && astTimeWindow.Fill.Mode != tree.FillNone && astTimeWindow.Fill.Mode != tree.FillNull {
-		switch astTimeWindow.Fill.Mode {
-		case tree.FillPrev:
-			fillType = plan.Node_PREV
-		case tree.FillNext:
-			fillType = plan.Node_NEXT
-		case tree.FillValue:
-			fillType = plan.Node_VALUE
-		case tree.FillLinear:
-			fillType = plan.Node_LINEAR
-		}
+	if fillType, fillVals, fillCols, err = builder.bindTimeWindowFill(ctx, projectionBinder, astTimeWindow); err != nil {
+		return
+	}
+	return
+}
 
-		var v, castedExpr *Expr
+func (builder *QueryBuilder) bindTimeWindowFill(
+	ctx *BindContext,
+	projectionBinder *ProjectionBinder,
+	astTimeWindow *tree.TimeWindow,
+) (
+	fillType plan.Node_FillType,
+	fillVals, fillCols []*Expr,
+	err error,
+) {
+	if astTimeWindow == nil || astTimeWindow.Fill == nil ||
+		astTimeWindow.Fill.Mode == tree.FillNone || astTimeWindow.Fill.Mode == tree.FillNull {
+		return
+	}
+
+	switch astTimeWindow.Fill.Mode {
+	case tree.FillPrev:
+		fillType = plan.Node_PREV
+	case tree.FillNext:
+		fillType = plan.Node_NEXT
+	case tree.FillValue:
+		fillType = plan.Node_VALUE
+	case tree.FillLinear:
+		fillType = plan.Node_LINEAR
+	}
+
+	var v, castedExpr *Expr
+	if astTimeWindow.Fill.Val != nil {
+		if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			return
+		}
+	}
+
+	for _, t := range ctx.times {
+		if isTimeWindowFillBoundary(t) {
+			continue
+		}
 		if astTimeWindow.Fill.Val != nil {
-			if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
 				return
 			}
+			fillVals = append(fillVals, castedExpr)
+		}
+		fillCols = append(fillCols, t)
+	}
+
+	if astTimeWindow.Fill.Mode == tree.FillLinear {
+		if err = builder.validateLinearFillTypes(fillCols); err != nil {
+			return
 		}
 
-		for _, t := range ctx.times {
-			if e, ok := t.Expr.(*plan.Expr_Col); ok {
-				if e.Col.Name == TimeWindowStart || e.Col.Name == TimeWindowEnd {
-					continue
-				}
-			}
-			if astTimeWindow.Fill.Val != nil {
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
-			}
-			fillCols = append(fillCols, t)
-		}
-
-		if astTimeWindow.Fill.Mode == tree.FillLinear {
-			for i, timeAst := range ctx.timeAsts {
-				b := &tree.BinaryExpr{
-					Op: tree.DIV,
-					Left: &tree.ParenExpr{
-						Expr: &tree.BinaryExpr{
-							Op:    tree.PLUS,
-							Left:  timeAst,
-							Right: timeAst,
-						},
+		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
+		for i, timeAst := range ctx.timeAsts {
+			b := &tree.BinaryExpr{
+				Op: tree.DIV,
+				Left: &tree.ParenExpr{
+					Expr: &tree.BinaryExpr{
+						Op:    tree.PLUS,
+						Left:  timeAst,
+						Right: timeAst,
 					},
-					Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-				}
-				if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-					return
-				}
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
+				},
+				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
 			}
+			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
+				return
+			}
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
+				return
+			}
+			fillVals = append(fillVals, castedExpr)
 		}
 	}
 	return
+}
+
+func isTimeWindowFillBoundary(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	col := expr.GetCol()
+	return col != nil && (col.Name == TimeWindowStart || col.Name == TimeWindowEnd)
+}
+
+func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
+	for _, fillCol := range fillCols {
+		fillColType := makeTypeByPlan2Type(fillCol.Typ)
+		if !fillColType.IsNumeric() {
+			return moerr.NewNotSupportedf(
+				builder.GetContext(),
+				"FILL(LINEAR) does not support aggregate result type %s",
+				fillColType.String(),
+			)
+		}
+	}
+	return nil
+}
+
+func setTimeWindowBoundaryType(ctx *BindContext, typ plan.Type) {
+	ctx.timeBoundaryType = DeepCopyType(&typ)
+	// A repeated projection may carry only a slot, without the boundary name.
+	for _, list := range [][]*Expr{ctx.times, ctx.projects, ctx.results} {
+		for _, expr := range list {
+			col := expr.GetCol()
+			if col == nil || col.RelPos != ctx.timeTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.times) {
+				continue
+			}
+			if carrier := ctx.times[col.ColPos].GetCol(); carrier != nil && (carrier.Name == TimeWindowStart || carrier.Name == TimeWindowEnd) {
+				expr.Typ = timeWindowColumnType(typ, carrier.Name)
+			}
+		}
+	}
 }
 
 // groupingSetOrderResolution carries, per ORDER BY entry of a grouping-set
@@ -9020,6 +9436,7 @@ func appendSelectList(
 
 		case *tree.UnresolvedName:
 			if expr.Star {
+				// Star names omit the '*' part, so db.table.* occupies slots 1 and 0.
 				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
@@ -9547,8 +9964,16 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
+	savedMode := builder.viewBindingMode
+	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
+	// flag and expect the released left-then-right non-common expansion order.
+	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
+	// filters and joins whose results cannot be recovered by a projection cast.
+	builder.legacyEpoch = !viewData.FreshEpochSemantics
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
+		builder.viewBindingMode = savedMode
 	}()
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
@@ -10597,7 +11022,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	var colIsHidden []bool
 	var types []*plan.Type
 	var mysqlSpecialOrderTypes []*plan.Type
-	var defaultVals []string
+	var defaultVals []*plan.Default
 	var binding *Binding
 	var bindingToReplace *Binding
 	var table string
@@ -10651,7 +11076,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 
 		tag := node.BindingTags[0]
 
@@ -10670,9 +11095,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				catalog.IsKafkaHiddenCol(col.Name, col.ColId) ||
 				catalog.IsExternalErrorCol(col.Name, col.ColId)
 			types[i] = &col.Typ
-			if col.Default != nil {
-				defaultVals[i] = col.Default.OriginString
-			}
+			defaultVals[i] = col.Default
 			name := table + "." + cols[i]
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
@@ -10720,7 +11143,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -10731,7 +11154,6 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			cols[i] = sqlcompat.ToLower(cols[i])
 			types[i] = &projects[i].Typ
 			colIsHidden[i] = false
-			defaultVals[i] = ""
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
 					mysqlSpecialOrderTypes = make([]*plan.Type, colLength)
@@ -10829,6 +11251,12 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx)
 	if err != nil {
 		return 0, err
+	}
+	if ctx.bindingTree != nil {
+		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
+			joinType == plan.Node_RIGHT &&
+			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
 	}
 
 	node := &plan.Node{
@@ -10945,6 +11373,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	ctx.bindingTree.orderJoinUsingColumns()
 	return nodeID, nil
 }
 
@@ -11062,6 +11491,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildMoTransactions(tbl, ctx, exprs, nil)
 		case "mo_cache":
 			nodeId, err = builder.buildMoCache(tbl, ctx, exprs, nil)
+		case "mo_check_constraints":
+			nodeId, err = builder.buildCheckConstraints(tbl, ctx, exprs, nil)
 		case "fulltext_index_scan":
 			nodeId, err = builder.buildFullTextIndexScan(tbl, ctx, exprs, nil)
 		case "fulltext_index_tokenize":
@@ -11449,25 +11880,6 @@ func IsSnapshotValid(snapshot *Snapshot) bool {
 	return true
 }
 
-// getPartitionColNameFromExpr tries to extract the first column name from a partition expression
-// like "hash(col)". It recursively searches function arguments until it finds a column reference.
-func getPartitionColNameFromExpr(expr *plan.Expr) string {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				return col.Col.Name
-			case *plan.Expr_F:
-				if name := getPartitionColNameFromExpr(e.F.Args[i]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // collectLockTargets traverses the plan tree rooted at nodeID and collects
 // LockTarget entries for all TABLE_SCAN nodes found. This supports SELECT ... FOR UPDATE
 // with JOIN tables by locking rows from every table involved in the query.
@@ -11511,13 +11923,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 					RefreshTsIdxInBat:  -1,
 				}
 
-				if tableDef.Partition != nil && len(tableDef.Partition.PartitionDefs) > 0 {
-					if colName := getPartitionColNameFromExpr(tableDef.Partition.PartitionDefs[0].Def); colName != "" {
-						if pos, ok := tableDef.Name2ColIndex[colName]; ok {
-							lockTarget.HasPartitionCol = true
-							lockTarget.PartitionColIdxInBat = pos
-						}
-					}
+				// Lock refresh can prune only when one projected input is sufficient.
+				if cols := partitionColumns(tableDef); len(cols) == 1 && cols[0] >= 0 && int(cols[0]) < len(tableDef.Cols) {
+					lockTarget.HasPartitionCol = true
+					lockTarget.PartitionColIdxInBat = cols[0]
 				}
 
 				targets = append(targets, lockTarget)

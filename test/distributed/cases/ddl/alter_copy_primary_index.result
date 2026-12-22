@@ -196,7 +196,7 @@ select c.id,c.pid,p.id from generated_child_changed c left join generated_parent
 alter table generated_parent_changed algorithm=copy, modify id decimal(6,2) not null;
 insert into generated_child_changed values (2,2.42);
 insert into generated_child_changed values (3,2.40);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 select c.id,p.id from generated_child_changed c join generated_parent_changed p on c.pid=p.id order by c.id;
 ➤ id[4,32,0]  ¦  id[3,6,2]  𝄀
 1  ¦  2.42  𝄀
@@ -214,7 +214,7 @@ insert into generated_ref_parent_bad values (2.42);
 create table generated_ref_child_bad (a decimal(5,2), g decimal(6,2) generated always as (a*2) stored, constraint fk_generated_ref_bad foreign key(g) references generated_ref_parent_bad(id));
 insert into generated_ref_child_bad(a) values (1.21);
 alter table generated_ref_child_bad algorithm=copy, change a a decimal(5,1);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 select a,g from generated_ref_child_bad;
 ➤ a[3,5,2]  ¦  g[3,6,2]  𝄀
 1.21  ¦  2.42
@@ -225,7 +225,7 @@ alter table multiple_fk_child drop foreign key mfk1;
 alter table multiple_fk_parent algorithm=copy, add column extra int;
 insert into multiple_fk_child values (1,null,1);
 insert into multiple_fk_child values (2,null,9);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 select * from multiple_fk_child;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
 1  ¦  null  ¦  1

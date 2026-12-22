@@ -17,15 +17,16 @@ package function
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// XXX confused function.
 func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
@@ -53,17 +54,13 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		if err != nil {
 			return moerr.NewInvalidInputf(proc.Ctx, "Table '%s' does not exist in database '%s'", tableName, dbName)
 		}
-		tableId := relation.GetTableID(proc.Ctx)
-		engineDefs, err := relation.TableDefs(proc.Ctx)
-		if err != nil {
-			return err
-		}
-		autoIncrCol := getTableAutoIncrCol(engineDefs)
+		autoIncrCol := getTableAutoIncrCol(relation.GetTableDef(proc.Ctx))
 		if autoIncrCol != "" {
+			tableID := relation.GetTableID(proc.Ctx)
 			autoIncrement, err := getCurrentValue(
 				proc.Ctx,
 				proc.GetService(),
-				tableId,
+				tableID,
 				autoIncrCol,
 			)
 			if err != nil {
@@ -81,20 +78,22 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func getTableAutoIncrCol(engineDefs []engine.TableDef) string {
-	autoIncrCol := ""
-	for _, def := range engineDefs {
-		if _, ok := def.(*engine.ViewDef); ok {
-			return ""
-		}
-
-		// Select the first column with the auto increment property; otherwise, a synthetic primary key(fake pk) may be selected, which can be confusing.
-		if attr, ok := def.(*engine.AttributeDef); ok && attr.Attr.AutoIncrement {
-			autoIncrCol = attr.Attr.Name
-			break
-		}
+func getTableAutoIncrCol(tableDef *plan.TableDef) string {
+	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
+		return ""
 	}
-	return autoIncrCol
+	for _, col := range tableDef.Cols {
+		if col == nil || !col.Typ.AutoIncr {
+			continue
+		}
+		name := col.GetOriginCaseName()
+		if name == catalog.Row_ID {
+			continue
+		}
+		// Preserve 4.2 TableDefs ordering and names, including the implicit key.
+		return name
+	}
+	return ""
 }
 
 func getCurrentValue(

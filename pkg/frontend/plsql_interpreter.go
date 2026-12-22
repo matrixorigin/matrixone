@@ -42,6 +42,7 @@ const (
 type procedureExecutionScope struct {
 	sqlMode     string
 	diagnostics *Session
+	foundRows   uint64
 }
 
 type procedureSQLModeKey struct{}
@@ -116,21 +117,43 @@ func (interpreter *Interpreter) storedProcedureContext() context.Context {
 }
 
 func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetType *plan.Type) (interface{}, error) {
+	return interpreter.evaluateStoredProcedureExprMode(e, targetType, true)
+}
+
+func (interpreter *Interpreter) evaluateStoredProcedureDoExpr(e tree.Expr) (interface{}, error) {
+	return interpreter.evaluateStoredProcedureExprMode(e, nil, false)
+}
+
+func (interpreter *Interpreter) evaluateStoredProcedureExprMode(e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	ctx := interpreter.storedProcedureContext()
 	interpreter.ctx = ctx
 	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
 		ctx = context.WithValue(ctx, procedureSQLModeKey{}, back.backSes.procedure)
 	}
-	return interpreter.evaluateExprInContext(ctx, e, targetType)
+	return interpreter.evaluateExprInContextMode(ctx, e, targetType, allowUnresolvedString)
 }
 
 func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tree.Expr, targetType *plan.Type) (interface{}, error) {
+	return interpreter.evaluateExprInContextMode(ctx, e, targetType, true)
+}
+
+func (interpreter *Interpreter) evaluateExprInContextMode(ctx context.Context, e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	txnCompileCtx := interpreter.ses.GetTxnCompileCtx()
+	if scope := interpreter.procedure; scope != nil {
+		// SET, DECLARE, DO and argument expressions use the caller's process
+		// synchronously. Restore its seed even if evaluation fails.
+		proc := txnCompileCtx.GetProcess()
+		defer proc.SetFoundRows(proc.GetFoundRows())
+		proc.SetFoundRows(scope.foundRows)
+	}
 	previousCtx := txnCompileCtx.GetContext()
 	txnCompileCtx.SetContext(ctx)
 	defer txnCompileCtx.SetContext(previousCtx)
 	if targetType != nil {
 		return GetSimpleExprValueWithType(ctx, e, interpreter.ses, *targetType)
+	}
+	if !allowUnresolvedString {
+		return GetSimpleExprValueStrict(ctx, e, interpreter.ses)
 	}
 	return GetSimpleExprValue(ctx, e, interpreter.ses)
 }
@@ -331,6 +354,11 @@ func (interpreter *Interpreter) MatchExpr(expr tree.Expr) (tree.Expr, error) {
 // Evaluate condition by sending it to bh with a select
 func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 	interpreter.resetProcedureDiagnostics()
+	// The generated SELECT observes the preceding result, but evaluating
+	// a condition must not replace that result for the branch body.
+	if scope := interpreter.procedure; scope != nil {
+		defer func(saved uint64) { scope.foundRows = saved }(scope.foundRows)
+	}
 	savedAffectedRows := interpreter.lastAffectedRows
 	defer interpreter.setAffectedRows(savedAffectedRows)
 
@@ -676,39 +704,27 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			(*interpreter.varTypeScope)[len(*interpreter.varTypeScope)-1][name] = declaredType
 		}
 		return SpOk, nil
-	case *tree.SetVar:
+	case *tree.Do:
+		// Evaluate scalar expressions against the body scope without SET's
+		// bare-identifier string fallback. Discarding a value must not create
+		// a visible SELECT result.
 		interpreter.resetProcedureDiagnostics()
-		for _, assign := range st.Assignments {
-			name := assign.Name
-
-			if !assign.System {
-				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
-				if err != nil {
-					return SpNotOk, err
-				}
-				setSQL := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
-				if err = interpreter.ses.SetUserDefinedVar(name, value, setSQL); err != nil {
-					return SpNotOk, err
-				}
-				interpreter.setAffectedRows(0)
-			} else {
-				// custom defined variable
-				declaredType, ok := interpreter.GetSpVarType(name)
-				if !ok {
-					return SpNotOk, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
-				}
-				// get updated value
-				value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
-				if err != nil {
-					return SpNotOk, err
-				}
-
-				// update local value
-				err = interpreter.SetSpVar(name, value)
-				if err != nil {
+		for _, item := range st.Exprs {
+			value, err := interpreter.evaluateStoredProcedureDoExpr(item.Expr)
+			if err != nil {
+				return SpNotOk, err
+			}
+			if item.Target != nil {
+				if err := interpreter.ses.SetUserDefinedVar(item.Target.Name, value, interpreter.GetStatementString(st)); err != nil {
 					return SpNotOk, err
 				}
 			}
+		}
+		interpreter.setAffectedRows(0)
+	case *tree.SetVar:
+		interpreter.resetProcedureDiagnostics()
+		if err := interpreter.setVariables(st.Assignments); err != nil {
+			return SpNotOk, err
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
 		if !isDiagnosticsStatement(stmt) {
@@ -717,4 +733,73 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		return interpreter.executeSQL(st)
 	}
 	return SpOk, nil
+}
+
+func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentExpr) error {
+	interpreter.ensureVariableScopes()
+	owner := upstreamUserSession(interpreter.ses)
+	staged := &setVariableOverlay{user: make(map[string]*UserDefinedVar)}
+	execCtx := interpreter.ses.GetTxnCompileCtx().execCtx
+	previous := execCtx.setVariables
+	execCtx.setVariables = staged
+	defer func() { execCtx.setVariables = previous }()
+
+	// A temporary innermost scope exposes validated assignments to later
+	// expressions without changing the values that a handler sees on error.
+	locals := make(map[string]interface{})
+	localTypes := make(map[string]plan.Type)
+	evaluate := func() error {
+		scopes, typeScopes := *interpreter.varScope, *interpreter.varTypeScope
+		*interpreter.varScope = append(scopes, locals)
+		*interpreter.varTypeScope = append(typeScopes, localTypes)
+		defer func() {
+			*interpreter.varScope = scopes
+			*interpreter.varTypeScope = typeScopes
+		}()
+		for _, assign := range assignments {
+			name := sqlcompat.ToLower(assign.Name)
+			if !assign.System {
+				if owner == nil {
+					return moerr.NewInternalError(interpreter.ctx, "do not support set user defined var in background exec")
+				}
+				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
+				if err != nil {
+					return err
+				}
+				sql := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
+				if err := staged.stageUser(owner, name, value, sql, owner.userDefinedVarType(value, false)); err != nil {
+					return err
+				}
+				continue
+			}
+
+			declaredType, ok := interpreter.GetSpVarType(name)
+			if !ok {
+				return moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
+			}
+			value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
+			if err != nil {
+				return err
+			}
+			locals[name], localTypes[name] = value, declaredType
+		}
+		return nil
+	}
+	if err := evaluate(); err != nil {
+		return err
+	}
+	for name, value := range locals {
+		if err := interpreter.SetSpVar(name, value); err != nil {
+			return err
+		}
+	}
+	for name, variable := range staged.user {
+		if err := owner.setUserDefinedVarWithType(name, variable.Value, variable.Sql, variable.Type); err != nil {
+			return err
+		}
+	}
+	if len(staged.user) != 0 {
+		interpreter.setAffectedRows(0)
+	}
+	return nil
 }

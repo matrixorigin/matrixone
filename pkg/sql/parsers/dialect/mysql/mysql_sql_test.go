@@ -4202,11 +4202,11 @@ var (
 		},
 		{
 			input:  "set session transaction isolation level read committed , read write , isolation level read committed , read only;",
-			output: "set transaction isolation level read committed , read write , isolation level read committed , read only",
+			output: "set session transaction isolation level read committed , read write , isolation level read committed , read only",
 		},
 		{
 			input:  "set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable;",
-			output: "set transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
+			output: "set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
 		},
 		{
 			input:  "create table t1(a int) STORAGE DISK;",
@@ -5638,6 +5638,44 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
 
+func TestShowGrantsCurrentUserUsingRoundTrip(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "show grants for current_user() using 'r1', r2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Equal(t, "show grants for current_user using r1, r2", formatted)
+	reparsed, err := ParseOne(t.Context(), formatted, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	grants := reparsed.(*tree.ShowGrants)
+	require.True(t, grants.CurrentUser)
+	require.Len(t, grants.Roles, 2)
+	require.Equal(t, "r1", grants.Roles[0].UserName)
+	require.Equal(t, "r2", grants.Roles[1].UserName)
+}
+
+func TestShowGrantsForCurrentUser(t *testing.T) {
+	tests := []struct {
+		sql string
+	}{
+		{sql: "show grants for current_user"},
+		{sql: "show grants for current_user()"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), test.sql, 1)
+			require.NoError(t, err)
+
+			grants, ok := stmt.(*tree.ShowGrants)
+			require.True(t, ok)
+			require.True(t, grants.CurrentUser)
+			require.Empty(t, grants.Username)
+			require.Empty(t, grants.Hostname)
+			require.Equal(t, "show grants for current_user", tree.String(stmt, dialect.MYSQL))
+		})
+	}
+}
 func TestSetNamesCollateDefault(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string
@@ -5675,5 +5713,74 @@ func TestDoExpressions(t *testing.T) {
 	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
 		_, err := ParseOne(t.Context(), invalid, 1)
 		require.Error(t, err, invalid)
+	}
+}
+
+func TestDescribeColumnFilter(t *testing.T) {
+	for sql, pattern := range map[string]string{
+		"describe m id": "id",
+		"desc m 'am%'":  "am%",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		filter := stmt.(*tree.ShowColumns).Like
+		require.NotNil(t, filter)
+		require.Equal(t, tree.ILIKE, filter.Op)
+		require.Equal(t, pattern, filter.Right.(*tree.NumVal).String())
+	}
+}
+
+func TestCharUsingBuildsConvertExpr(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select char(65, 66 using utf8mb4)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	convert, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "convert", convert.FuncName.Origin())
+	require.Len(t, convert.Exprs, 3)
+	char, ok := convert.Exprs[0].(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "char", char.FuncName.Origin())
+	require.Len(t, char.Exprs, 2)
+	require.Equal(t, "utf8mb4", convert.Exprs[1].(*tree.NumVal).String())
+
+	for _, rendered := range []string{
+		tree.String(stmt, dialect.MYSQL),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString()),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true)),
+	} {
+		require.Contains(t, rendered, "char(65, 66 using utf8mb4)")
+		reparsed, err := ParseOne(t.Context(), rendered, 1)
+		require.NoError(t, err, rendered)
+		require.Len(t, firstSelectExpr(t, reparsed).(*tree.FuncExpr).Exprs, 3)
+		reparsed.Free()
+	}
+}
+
+func TestSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select id, total into @i, @t from bills where id = 1 order by id limit 1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	vars := stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 2)
+	require.Equal(t, "i", vars[0].Name)
+	require.Equal(t, "t", vars[1].Name)
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
+	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
+	require.Error(t, err)
+}
+
+func TestPreparedDescribeColumns(t *testing.T) {
+	for _, sql := range []string{"desc m", "describe m amount", "desc m 'am%'"} {
+		stmt, err := ParseOne(t.Context(), "prepare st from "+sql, 1)
+		require.NoError(t, err)
+		require.IsType(t, &tree.ShowColumns{}, stmt.(*tree.PrepareStmt).Stmt)
+		stmt.Free()
 	}
 }

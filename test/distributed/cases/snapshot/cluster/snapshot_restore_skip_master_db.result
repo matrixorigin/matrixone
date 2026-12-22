@@ -39,9 +39,9 @@ select empno, deptno from test02.aff01 order by empno;
 ➤ empno[4,32,0]  ¦  deptno[4,32,0]  𝄀
 7369  ¦  10
 delete from test03.pri01 where deptno = 10;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 insert into test02.aff01 (empno, deptno) values (7370, 99);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 drop snapshot sp01;
 create table test03.audit_w (v varchar(20));
 insert into test03.audit_w values ('before');

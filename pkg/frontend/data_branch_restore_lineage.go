@@ -21,9 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 type restoredBranchLineage struct {
@@ -33,107 +31,10 @@ type restoredBranchLineage struct {
 	level         string
 }
 
-// restoreBranchLineage restitches logical branch identity after table or
-// database restore recreates a table with a new physical ID. Account and
-// cluster restore already restore the identity-bearing catalog rows directly.
-func restoreBranchLineage(
-	ctx context.Context,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
-) error {
-	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
-	switch level {
-	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase:
-	default:
-		return nil
-	}
-
-	if err := resolveRestoredBranchTableIDs(ctx, bh, receipt); err != nil {
-		return err
-	}
-	return restitchRestoredBranchLineage(ctx, bh, receipt)
-}
-
-func restoredBranchTableIDSQL(receipt *cloneReceipt, historical bool) string {
-	accountID := receipt.toAccount
-	databaseName := receipt.dstDb
-	tableName := receipt.dstTbl
-	timestamp := ""
-	if historical {
-		accountID = receipt.srcAccount
-		databaseName = receipt.srcDb
-		tableName = receipt.srcTbl
-		timestamp = fmt.Sprintf(" {MO_TS = %d}", receipt.snapshotTS)
-	}
-	return fmt.Sprintf(
-		"select rel_id from %s.%s%s where account_id = %d and reldatabase = %s and relname = %s",
-		catalog.MO_CATALOG,
-		catalog.MO_TABLES,
-		timestamp,
-		accountID,
-		quoteSQLStringLiteral(databaseName),
-		quoteSQLStringLiteral(tableName),
-	)
-}
-
-func loadRestoredBranchTableID(
-	ctx context.Context,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
-	historical bool,
-) (uint64, error) {
-	results, err := historicalLineageQuery(ctx, bh, restoredBranchTableIDSQL(receipt, historical))
-	if err != nil {
-		return 0, err
-	}
-
-	databaseName := receipt.dstDb
-	tableName := receipt.dstTbl
-	if historical {
-		databaseName = receipt.srcDb
-		tableName = receipt.srcTbl
-	}
-	var tableID uint64
-	found := false
-	for _, result := range results {
-		for row := uint64(0); row < result.GetRowCount(); row++ {
-			if found {
-				return 0, moerr.NewInternalErrorf(ctx,
-					"restore branch lineage: multiple physical rows for table %s.%s",
-					databaseName, tableName)
-			}
-			if tableID, err = result.GetUint64(ctx, row, 0); err != nil {
-				return 0, err
-			}
-			found = true
-		}
-	}
-	if !found {
-		return 0, moerr.NewInternalErrorf(ctx,
-			"restore branch lineage: cannot resolve physical ID for table %s.%s",
-			databaseName, tableName)
-	}
-	return tableID, nil
-}
-
-func resolveRestoredBranchTableIDs(
-	ctx context.Context,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
-) error {
-	sourceCtx := defines.AttachAccountId(ctx, receipt.srcAccount)
-	sourceID, err := loadRestoredBranchTableID(sourceCtx, bh, receipt, true)
-	if err != nil {
-		return err
-	}
-	destinationCtx := defines.AttachAccountId(ctx, receipt.toAccount)
-	destinationID, err := loadRestoredBranchTableID(destinationCtx, bh, receipt, false)
-	if err != nil {
-		return err
-	}
-	receipt.srcTableID = sourceID
-	receipt.dstTableID = destinationID
-	return nil
+type preparedRestitch struct {
+	lineage    *restoredBranchLineage
+	protection *snapshotRecord
+	ancestors  []restoredBranchAncestor
 }
 
 func restoredBranchLineageMetadataSQL(receipt *cloneReceipt) string {
@@ -587,26 +488,31 @@ func restoredBranchLineageInsertSQL(
 	)
 }
 
-func restitchRestoredBranchLineage(
-	ctx context.Context,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
-) error {
-	sysCtx := defines.AttachAccountId(ctx, sysAccountID)
+// prepareRestoredBranchLineage loads the historical inputs to the table/database
+// restitch. The caller completes this before any restore DDL starts.
+func prepareRestoredBranchLineage(
+	sysCtx context.Context, bh BackgroundExec, receipt *cloneReceipt,
+) (preparedRestitch, error) {
 	lineage, err := loadRestoredBranchLineage(sysCtx, bh, receipt)
 	if err != nil {
-		return err
+		return preparedRestitch{}, err
 	}
-	// Ordinary tables have no lineage. A plain ALTER edge is physical history,
-	// while alter:<level> retains the logical branch level and must survive.
+	// Plain ALTER edges are physical history. An alter:<level> entry also
+	// carries logical branching and must keep its ancestor protections.
 	if lineage == nil || lineage.level == databranchutils.AlterLineageLevel {
-		return nil
+		return preparedRestitch{}, nil
 	}
-
-	directProtection, ancestors, err := collectRestoredBranchHistory(sysCtx, bh, receipt, lineage)
+	protection, ancestors, err := collectRestoredBranchHistory(sysCtx, bh, receipt, lineage)
 	if err != nil {
-		return err
+		return preparedRestitch{}, err
 	}
+	return preparedRestitch{lineage, protection, ancestors}, nil
+}
+
+func publishRestoredBranchLineage(
+	sysCtx context.Context, bh BackgroundExec, receipt *cloneReceipt, history preparedRestitch,
+) error {
+	lineage, directProtection, ancestors := history.lineage, history.protection, history.ancestors
 	current, err := lockRestoredBranchLineageDAG(sysCtx, bh)
 	if err != nil {
 		return err

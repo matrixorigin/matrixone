@@ -739,6 +739,9 @@ func (zm ZM) PrefixBetween(lb, ub []byte) bool {
 }
 
 func (zm ZM) PrefixInRange(lb, ub []byte, hint uint8) bool {
+	if !zm.Valid() || !zm.GetType().IsMySQLString() || zm.MaxTruncated() {
+		return true
+	}
 	zmin := zm.GetMinBuf()
 	zmax := zm.GetMaxBuf()
 

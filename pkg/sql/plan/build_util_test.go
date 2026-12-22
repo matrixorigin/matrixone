@@ -854,3 +854,33 @@ func TestColumnStorageScalesEqual(t *testing.T) {
 	require.False(t, ColumnStorageScalesEqual(&decimal, &scaledDecimal))
 	require.False(t, ColumnStorageScalesEqual(&decimal, &plan.Type{Id: int32(types.T_varchar)}))
 }
+
+func TestBuildDefaultExprJSON(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		expr   string
+		accept bool
+	}{
+		{"(json_object('k', 1))", true},
+		{"(json_array(3, 4))", true},
+		{"('[5]')", true},
+		{"'[5]'", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(context.Background(), "create table t (j json default "+tc.expr+")", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			col := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
+			typ, err := getTypeFromAst(context.Background(), col.Type)
+			require.NoError(t, err)
+			def, err := buildDefaultExpr(col, typ, proc)
+			if !tc.accept {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrBlobCantHaveDefault))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, typ.Id, def.Expr.Typ.Id)
+			require.Regexp(t, `^\(.*\)$`, def.OriginString)
+		})
+	}
+}

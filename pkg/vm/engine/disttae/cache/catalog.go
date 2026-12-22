@@ -19,10 +19,10 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -186,7 +186,12 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		r.TStaleItem = len(deletedItems)
 		r.TStaleCpk = len(deletedCpkey)
 		deleteCatalogVersions(deletedItems, func(item *TableItem) {
-			cc.tables.data.Delete(item)
+			cc.tableChange.Lock()
+			old, ok := cc.tables.data.Delete(item)
+			if ok && old.ref != nil {
+				cc.residency.retire(old.ref)
+			}
+			cc.tableChange.Unlock()
 			if cc.gcDeleteObserverForTesting != nil {
 				cc.gcDeleteObserverForTesting(catalogGCDeleteTable)
 			}
@@ -194,7 +199,6 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		for _, item := range deletedCpkey {
 			cc.tables.cpkeyIndex.Delete(item)
 		}
-
 	}
 	{ // database cache gc
 		var prevAccountId uint32
@@ -238,6 +242,9 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		for _, item := range deletedCpkey {
 			cc.databases.cpkeyIndex.Delete(item)
 		}
+	}
+	if cc.residency != nil {
+		logutil.Infof("catalog schema cache at GC: %+v", cc.SchemaCacheStats())
 	}
 	return r
 }
@@ -630,7 +637,9 @@ func (cc *CatalogCache) setTableItem(item *TableItem, updateCPKey bool) {
 }
 
 func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
-	cc.tables.data.Set(item)
+	if old, replaced := cc.tables.data.Set(item); replaced && old.ref != nil && old.ref != item.ref {
+		cc.residency.retire(old.ref)
+	}
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
 	}
@@ -703,6 +712,10 @@ func ParseColumnsBatchAnd(bat *batch.Batch, f func(map[TableItemKey]Columns)) {
 }
 
 func InitTableItemWithColumns(item *TableItem, cols Columns) {
+	if (item.schema != nil || item.ref != nil) && item.Constraint == nil {
+		item.Constraint = item.ConstraintBytes()
+	}
+	item.ref = nil
 	slices.SortFunc(cols, func(a, b catalog.Column) int { return cmp.Compare(a.Num, b.Num) })
 	coldefs := make([]engine.TableDef, 0, len(cols))
 	for i, col := range cols {
@@ -715,7 +728,12 @@ func InitTableItemWithColumns(item *TableItem, cols Columns) {
 		}
 		coldefs = append(coldefs, genTableDefOfColumn(col))
 	}
-	item.TableDef, item.Defs = getTableDef(item, coldefs)
+	item.Defs = buildCanonicalDefs(item, coldefs)
+	item.schema = newCandidateSchema(item)
+	if item.schema != nil {
+		item.Defs = nil
+		item.Constraint = nil
+	}
 }
 
 func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
@@ -735,7 +753,18 @@ func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 				)
 				continue
 			}
-			InitTableItemWithColumns(item, cols)
+			// Build the immutable projection outside the lock. Do not republish
+			// a version removed or superseded while decoding its columns.
+			next := *item
+			InitTableItemWithColumns(&next, cols)
+			cc.tableChange.Lock()
+			if current, ok := cc.tables.data.Get(queryKey); ok && current == item {
+				if cc.residency != nil {
+					cc.residency.publish(&next, cols)
+				}
+				cc.setTableItemLocked(&next, true)
+			}
+			cc.tableChange.Unlock()
 		}
 	})
 }
@@ -813,9 +842,150 @@ func genTableDefOfColumn(col catalog.Column) engine.TableDef {
 	return &engine.AttributeDef{Attr: attr}
 }
 
-func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef, []engine.TableDef) {
+// projectColumns builds a planner-owned column projection from engine attributes.
+func projectColumns(tableName string, coldefs []engine.TableDef) ([]*plan.ColDef, map[string]int32, *plan.ClusterByDef) {
+	count := 0
+	for _, def := range coldefs {
+		if _, ok := def.(*engine.AttributeDef); ok {
+			count++
+		}
+	}
+	cols := make([]*plan.ColDef, 0, count)
+	colValues := make([]plan.ColDef, count)
+	defaults := make([]plan.Default, count)
 	var clusterByDef *plan.ClusterByDef
-	var cols []*plan.ColDef
+	i := int32(0)
+	name2index := make(map[string]int32, count)
+	for _, def := range coldefs {
+		if attr, ok := def.(*engine.AttributeDef); ok {
+			name := sqlcompat.ToLower(attr.Attr.Name)
+			name2index[name] = i
+			col := &colValues[i]
+			*col = plan.ColDef{
+				ColId:      attr.Attr.ID,
+				Name:       name,
+				OriginName: attr.Attr.Name,
+				Typ: plan.Type{
+					Id:            int32(attr.Attr.Type.Oid),
+					Width:         attr.Attr.Type.Width,
+					Scale:         attr.Attr.Type.Scale,
+					AutoIncr:      attr.Attr.AutoIncrement,
+					Table:         tableName,
+					NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
+					Enumvalues:    attr.Attr.EnumVlaues,
+					EnumEncoding:  vector.TypeToProtoType(attr.Attr.Type).EnumEncoding,
+					EnumCollation: attr.Attr.Type.GetEnumCollation(),
+				},
+				Primary:      attr.Attr.Primary,
+				Default:      plan.CopyDefaultInto(&defaults[i], attr.Attr.Default),
+				OnUpdate:     cloneOnUpdate(attr.Attr.OnUpdate),
+				GeneratedCol: cloneGeneratedCol(attr.Attr.GeneratedCol),
+				Comment:      attr.Attr.Comment,
+				ClusterBy:    attr.Attr.ClusterBy,
+				Hidden:       attr.Attr.IsHidden,
+				Seqnum:       uint32(attr.Attr.Seqnum),
+			}
+			cols = append(cols, col)
+			if attr.Attr.ClusterBy {
+				clusterByDef = &plan.ClusterByDef{
+					Name: name,
+				}
+			}
+			i++
+		}
+	}
+
+	return cols, name2index, clusterByDef
+}
+
+func cloneOnUpdate(v *plan.OnUpdate) *plan.OnUpdate {
+	if v == nil {
+		return nil
+	}
+	return proto.Clone(v).(*plan.OnUpdate)
+}
+
+func cloneGeneratedCol(v *plan.GeneratedCol) *plan.GeneratedCol {
+	if v == nil {
+		return nil
+	}
+	return proto.Clone(v).(*plan.GeneratedCol)
+}
+
+func cloneCompoundKeyColumn(cols []*plan.ColDef, name string) *plan.ColDef {
+	for _, col := range cols {
+		if col.Name == name {
+			// The projection constructs fresh scalar metadata. Copy its
+			// expression-bearing fields so the key and column own them separately.
+			key := *col
+			if col.Default != nil {
+				key.Default = plan.CopyDefaultInto(new(plan.Default), col.Default)
+			}
+			key.OnUpdate = cloneOnUpdate(col.OnUpdate)
+			key.GeneratedCol = cloneGeneratedCol(col.GeneratedCol)
+			return &key
+		}
+	}
+	panic("Unable to find target column from predefined table columns")
+}
+
+// buildCanonicalDefs validates persisted metadata before publishing an engine schema.
+// It does not construct planner columns or retain planner-owned objects.
+func buildCanonicalDefs(item *TableItem, columns []engine.TableDef) []engine.TableDef {
+	var constraint *engine.ConstraintDef
+	if len(item.Constraint) > 0 {
+		constraint = &engine.ConstraintDef{}
+		if err := constraint.UnmarshalBinary(item.Constraint); err != nil {
+			logutil.Errorf("catalog-cache error: unmarshal table constraint information: %v-%v-%v, err: %v", item.AccountId, item.Id, item.Name, err)
+			return nil
+		}
+	}
+	if item.Partitioned > 0 {
+		partition := &plan.Partition{}
+		if err := partition.Unmarshal([]byte(item.Partition)); err != nil {
+			logutil.Errorf("catalog-cache error: unmarshal table partition information: %v-%v-%v, err: %v", item.AccountId, item.Id, item.Name, err)
+			return nil
+		}
+	}
+	return append(engineDefsHeader(item, constraint, len(columns)), columns...)
+}
+
+func engineDefsHeader(item *TableItem, constraint *engine.ConstraintDef, columnCount int) []engine.TableDef {
+	defs := make([]engine.TableDef, 0, columnCount+5)
+	if item.Comment != "" {
+		defs = append(defs, &engine.CommentDef{Comment: item.Comment})
+	}
+	if item.ViewDef != "" {
+		defs = append(defs, &engine.ViewDef{View: item.ViewDef})
+	}
+	if constraint != nil {
+		defs = append(defs, constraint)
+	}
+	if item.Partitioned > 0 {
+		defs = append(defs, &engine.PartitionDef{Partitioned: item.Partitioned, Partition: item.Partition})
+	}
+	props := &engine.PropertiesDef{Properties: []engine.Property{
+		{Key: catalog.SystemRelAttr_Kind, Value: item.Kind},
+		{Key: catalog.PropSchemaExtra, Value: string(api.MustMarshalTblExtra(item.ExtraInfo))},
+	}}
+	if item.CreateSql != "" {
+		props.Properties = append(props.Properties, engine.Property{Key: catalog.SystemRelAttr_CreateSQL, Value: item.CreateSql})
+	}
+	return append(defs, props)
+}
+
+func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef, []engine.TableDef) {
+	cols, names, cluster := projectColumns(tblItem.Name, coldefs)
+	def := assembleTableDef(tblItem, coldefs, cols, names, cluster)
+	if def == nil {
+		return nil, nil
+	}
+	return def, coldefs
+}
+
+// Replay and cold reads must derive identical table properties and keys.
+func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*plan.ColDef,
+	name2index map[string]int32, clusterByDef *plan.ClusterByDef) *plan.TableDef {
 	var defs []*plan.TableDef_DefType
 	var properties []*plan.Property
 	var TableType string
@@ -827,86 +997,54 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	var refChildTbls []uint64
 	var partition *plan.Partition
 
-	tableDef := make([]engine.TableDef, 0)
-
-	i := int32(0)
-	name2index := make(map[string]int32)
-	for _, def := range coldefs {
-		if attr, ok := def.(*engine.AttributeDef); ok {
-			name := sqlcompat.ToLower(attr.Attr.Name)
-			name2index[name] = i
-			cols = append(cols, &plan.ColDef{
-				ColId:      attr.Attr.ID,
-				Name:       name,
-				OriginName: attr.Attr.Name,
-				Typ: plan.Type{
-					Id:            int32(attr.Attr.Type.Oid),
-					Width:         attr.Attr.Type.Width,
-					Scale:         attr.Attr.Type.Scale,
-					AutoIncr:      attr.Attr.AutoIncrement,
-					Table:         tblItem.Name,
-					NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-					Enumvalues:    attr.Attr.EnumVlaues,
-					EnumEncoding:  attr.Attr.Type.GetEnumEncoding(),
-					EnumCollation: attr.Attr.Type.GetEnumCollation(),
-				},
-				Primary:      attr.Attr.Primary,
-				Default:      attr.Attr.Default,
-				OnUpdate:     attr.Attr.OnUpdate,
-				GeneratedCol: attr.Attr.GeneratedCol,
-				Comment:      attr.Attr.Comment,
-				ClusterBy:    attr.Attr.ClusterBy,
-				Hidden:       attr.Attr.IsHidden,
-				Seqnum:       uint32(attr.Attr.Seqnum),
-			})
-			if attr.Attr.ClusterBy {
-				clusterByDef = &plan.ClusterByDef{
-					Name: name,
-				}
-			}
-			i++
-		}
-	}
-
 	if tblItem.Comment != "" {
 		properties = append(properties, &plan.Property{
 			Key:   catalog.SystemRelAttr_Comment,
 			Value: tblItem.Comment,
 		})
-
-		tableDef = append(tableDef, &engine.CommentDef{Comment: tblItem.Comment})
 	}
 
 	if tblItem.ViewDef != "" {
 		viewSql = &plan.ViewDef{
 			View: tblItem.ViewDef,
 		}
-
-		tableDef = append(tableDef, &engine.ViewDef{View: tblItem.ViewDef})
 	}
 
-	if len(tblItem.Constraint) > 0 {
-		c := &engine.ConstraintDef{}
-		err := c.UnmarshalBinary(tblItem.Constraint)
-		if err != nil {
-			logutil.Errorf("catalog-cache error: unmarshal table constraint information: %v-%v-%v, err: %v",
-				tblItem.AccountId, tblItem.Id, tblItem.Name, err)
-			return nil, nil
+	for _, def := range coldefs {
+		c, ok := def.(*engine.ConstraintDef)
+		if !ok {
+			continue
 		}
-
-		tableDef = append(tableDef, c)
 		for _, ct := range c.Cts {
 			switch k := ct.(type) {
 			case *engine.IndexDef:
-				indexes = k.Indexes
+				indexes = make([]*plan.IndexDef, len(k.Indexes))
+				for i, v := range k.Indexes {
+					if v != nil {
+						indexes[i] = proto.Clone(v).(*plan.IndexDef)
+					}
+				}
 			case *engine.ForeignKeyDef:
-				foreignKeys = k.Fkeys
+				foreignKeys = make([]*plan.ForeignKeyDef, len(k.Fkeys))
+				for i, v := range k.Fkeys {
+					if v != nil {
+						foreignKeys[i] = proto.Clone(v).(*plan.ForeignKeyDef)
+					}
+				}
 			case *engine.RefChildTableDef:
-				refChildTbls = k.Tables
+				refChildTbls = append([]uint64(nil), k.Tables...)
 			case *engine.PrimaryKeyDef:
-				primarykey = k.Pkey
+				if k.Pkey != nil {
+					primarykey = proto.Clone(k.Pkey).(*plan.PrimaryKeyDef)
+				}
 			case *engine.StreamConfigsDef:
-				properties = catalog.AppendStreamConfigProperties(properties, k.Configs)
+				for _, v := range k.Configs {
+					if v == nil {
+						properties = append(properties, nil)
+					} else {
+						properties = catalog.AppendStreamConfigProperties(properties, []*plan.Property{proto.Clone(v).(*plan.Property)})
+					}
+				}
 			}
 		}
 	}
@@ -917,13 +1055,8 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 		if err != nil {
 			logutil.Errorf("catalog-cache error: unmarshal table partition information: %v-%v-%v, err: %v",
 				tblItem.AccountId, tblItem.Id, tblItem.Name, err)
-			return nil, nil
+			return nil
 		}
-
-		tableDef = append(tableDef, &engine.PartitionDef{
-			Partitioned: tblItem.Partitioned,
-			Partition:   tblItem.Partition,
-		})
 	}
 
 	properties = append(properties, &plan.Property{
@@ -932,31 +1065,14 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	})
 	TableType = tblItem.Kind
 
-	props := &engine.PropertiesDef{}
-	props.Properties = append(props.Properties, engine.Property{
-		Key:   catalog.SystemRelAttr_Kind,
-		Value: TableType,
-	})
-	props.Properties = append(props.Properties, engine.Property{
-		Key:   catalog.PropSchemaExtra,
-		Value: string(api.MustMarshalTblExtra(tblItem.ExtraInfo)),
-	})
-
 	if tblItem.CreateSql != "" {
 		properties = append(properties, &plan.Property{
 			Key:   catalog.SystemRelAttr_CreateSQL,
 			Value: tblItem.CreateSql,
 		})
 		Createsql = tblItem.CreateSql
-
-		props.Properties = append(props.Properties, engine.Property{
-			Key:   catalog.SystemRelAttr_CreateSQL,
-			Value: Createsql,
-		})
 	}
 
-	tableDef = append(tableDef, props)
-	tableDef = append(tableDef, coldefs...)
 	if len(properties) > 0 {
 		defs = append(defs, &plan.TableDef_DefType{
 			Def: &plan.TableDef_DefType_Properties{
@@ -968,10 +1084,17 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	}
 
 	if primarykey != nil && primarykey.PkeyColName == catalog.CPrimaryKeyColName {
-		primarykey.CompPkeyCol = plan2.GetColDefFromTable(cols, catalog.CPrimaryKeyColName)
+		primarykey.CompPkeyCol = cloneCompoundKeyColumn(cols, catalog.CPrimaryKeyColName)
 	}
 	if clusterByDef != nil && util.JudgeIsCompositeClusterByColumn(clusterByDef.Name) {
-		clusterByDef.CompCbkeyCol = plan2.GetColDefFromTable(cols, clusterByDef.Name)
+		clusterByDef.CompCbkeyCol = cloneCompoundKeyColumn(cols, clusterByDef.Name)
+	}
+
+	checks := make([]*plan.CheckDef, len(tblItem.ExtraInfo.GetChecks()))
+	for i, v := range tblItem.ExtraInfo.GetChecks() {
+		if v != nil {
+			checks[i] = proto.Clone(v).(*plan.CheckDef)
+		}
 	}
 
 	// IsTemporary is session state, not a projection of the durable marker.
@@ -998,8 +1121,24 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 		AutoIncrOffset:         tblItem.ExtraInfo.GetAutoIncrOffset(),
 		AutoIncrEpoch:          tblItem.ExtraInfo.GetAutoIncrEpoch(),
 		DefaultCharset:         tblItem.ExtraInfo.GetDefaultCharset(),
-		EnumUnsupportedDefault: tblItem.ExtraInfo.GetEnumUnsupportedDefault(),
-		Checks:                 tblItem.ExtraInfo.GetChecks(),
+		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(tblItem.ExtraInfo.GetEnumUnsupportedDefault()),
+		Checks:                 checks,
 		LogicalId:              tblItem.LogicalId,
-	}, tableDef
+	}
+}
+
+// ReadPlanTableDef returns a read-only planner definition. Published items
+// share their immutable graph; legacy items reconstruct it from their definitions.
+func (item *TableItem) ReadPlanTableDef() *plan.TableDef {
+	if item == nil || item.deleted {
+		return nil
+	}
+	if item.schema != nil {
+		return item.schema.planner
+	}
+	if item.Defs == nil {
+		return nil
+	}
+	def, _ := getTableDef(item, item.Defs)
+	return def
 }

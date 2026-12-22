@@ -20,8 +20,8 @@ import (
 	"math"
 	goruntime "runtime"
 	"runtime/debug"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -133,38 +133,17 @@ func Test_service_handleISCPDrainConsumerRenewFenceOnly(t *testing.T) {
 	require.False(t, exec.IsJobFenced(key))
 }
 
-func Test_service_handleISCPDrainConsumerWaitsForExecutorRuntime(t *testing.T) {
-	oldTimeout := iscpExecutorReadyTimeout
-	iscpExecutorReadyTimeout = time.Second
-	oldLookup := iscpGetExecutorRuntimeFn
-	defer func() {
-		iscpExecutorReadyTimeout = oldTimeout
-		iscpGetExecutorRuntimeFn = oldLookup
-	}()
-
+func Test_service_handleISCPDrainConsumerFencesBeforeExecutorRuntime(t *testing.T) {
 	const runnerCN = "late-runner-cn"
 	key := iscp.NewJobRuntimeKey(1, 42, "index_idx1", 7)
 	defer iscp.RemoveCNJobFence(runnerCN, key)
-	exec := &iscp.ISCPTaskExecutor{}
-	defer iscp.UnregisterExecutorRuntime(runnerCN, exec)
-	firstLookup := make(chan struct{})
-	var once sync.Once
+	oldLookup := iscpGetExecutorRuntimeFn
+	defer func() { iscpGetExecutorRuntimeFn = oldLookup }()
+	lookups := 0
 	iscpGetExecutorRuntimeFn = func(cnUUID string) (*iscp.ISCPTaskExecutor, bool) {
-		missing := false
-		once.Do(func() {
-			missing = true
-			close(firstLookup)
-		})
-		if missing {
-			return nil, false
-		}
+		lookups++
 		return iscp.GetExecutorRuntime(cnUUID)
 	}
-	go func() {
-		<-firstLookup
-		iscp.RegisterExecutorRuntime(runnerCN, exec)
-	}()
-
 	s := &service{cfg: &Config{UUID: runnerCN}}
 	resp := &query.Response{}
 	require.NoError(t, s.handleISCPDrainConsumer(context.Background(), &query.Request{
@@ -176,26 +155,30 @@ func Test_service_handleISCPDrainConsumerWaitsForExecutorRuntime(t *testing.T) {
 		},
 	}, resp, nil))
 	require.True(t, resp.ISCPDrainConsumerResponse.Success)
+	require.Equal(t, 1, lookups, "a registry miss must not enter the executor readiness wait")
+	exec := &iscp.ISCPTaskExecutor{}
+	iscp.RegisterExecutorRuntime(runnerCN, exec)
+	defer iscp.UnregisterExecutorRuntime(runnerCN, exec)
+	require.True(t, exec.IsJobFenced(key), "a later executor must inherit the CN fence")
+	_, admitted := exec.RegisterRunningConsumer(key, key.JobID, 1, nil, nil)
+	require.False(t, admitted, "the later executor must not start the dropped consumer")
 }
 
-func Test_service_handleISCPDrainConsumerReturnsRetryableNotReady(t *testing.T) {
-	oldTimeout := iscpExecutorReadyTimeout
-	iscpExecutorReadyTimeout = time.Millisecond
-	defer func() { iscpExecutorReadyTimeout = oldTimeout }()
-
+func Test_service_handleISCPDrainConsumerMissingRuntimeFenceRollback(t *testing.T) {
 	const runnerCN = "not-ready-runner-cn"
 	key := iscp.NewJobRuntimeKey(0, 42, "index_idx1", 7)
 	defer iscp.RemoveCNJobFence(runnerCN, key)
 	s := &service{cfg: &Config{UUID: runnerCN}}
-	err := s.handleISCPDrainConsumer(context.Background(), &query.Request{
+	resp := &query.Response{}
+	require.NoError(t, s.handleISCPDrainConsumer(context.Background(), &query.Request{
 		ISCPDrainConsumerRequest: &query.ISCPDrainConsumerRequest{
 			TableID: 42,
 			JobName: "index_idx1",
 			JobID:   7,
 		},
-	}, &query.Response{}, nil)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart))
-	resp := &query.Response{}
+	}, resp, nil))
+	require.True(t, resp.ISCPDrainConsumerResponse.Success)
+	resp = &query.Response{}
 	require.NoError(t, s.handleISCPDrainConsumer(context.Background(), &query.Request{
 		ISCPDrainConsumerRequest: &query.ISCPDrainConsumerRequest{
 			TableID:        key.TableID,
@@ -205,7 +188,7 @@ func Test_service_handleISCPDrainConsumerReturnsRetryableNotReady(t *testing.T) 
 		},
 	}, resp, nil))
 	require.True(t, resp.ISCPDrainConsumerResponse.Success,
-		"the pending CN fence must remain renewable before executor publication")
+		"the CN fence must remain renewable before executor publication")
 	require.True(t, iscp.RenewCNJobFence(runnerCN, key, time.Second))
 
 	resp = &query.Response{}
@@ -218,6 +201,79 @@ func Test_service_handleISCPDrainConsumerReturnsRetryableNotReady(t *testing.T) 
 		},
 	}, resp, nil))
 	require.False(t, iscp.RenewCNJobFence(runnerCN, key, time.Second))
+	exec := &iscp.ISCPTaskExecutor{}
+	iscp.RegisterExecutorRuntime(runnerCN, exec)
+	defer iscp.UnregisterExecutorRuntime(runnerCN, exec)
+	require.False(t, exec.IsJobFenced(key), "rollback must remove the fence before publication")
+}
+
+func Test_service_handleISCPDrainConsumerRuntimeStopsDuringWait(t *testing.T) {
+	oldTimeout, oldLookup := iscpExecutorReadyTimeout, iscpGetExecutorRuntimeFn
+	iscpExecutorReadyTimeout = 20 * time.Millisecond
+	defer func() {
+		iscpExecutorReadyTimeout, iscpGetExecutorRuntimeFn = oldTimeout, oldLookup
+	}()
+	const runnerCN = "stopping-runner-cn"
+	key := iscp.NewJobRuntimeKey(1, 42, "index_idx1", 7)
+	defer iscp.RemoveCNJobFence(runnerCN, key)
+	exec := &iscp.ISCPTaskExecutor{}
+	iscp.RegisterExecutorRuntime(runnerCN, exec)
+	defer iscp.UnregisterExecutorRuntime(runnerCN, exec)
+	lookups := 0
+	iscpGetExecutorRuntimeFn = func(string) (*iscp.ISCPTaskExecutor, bool) {
+		lookups++
+		if lookups == 2 {
+			iscp.UnregisterExecutorRuntime(runnerCN, exec)
+		}
+		return nil, false
+	}
+	s := &service{cfg: &Config{UUID: runnerCN}}
+	resp := &query.Response{}
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, s.handleISCPDrainConsumer(t.Context(), &query.Request{
+			ISCPDrainConsumerRequest: &query.ISCPDrainConsumerRequest{
+				AccountID: 1, TableID: 42, JobName: "index_idx1", JobID: 7,
+			},
+		}, resp, nil))
+	})
+	require.True(t, resp.ISCPDrainConsumerResponse.Success)
+	require.GreaterOrEqual(t, lookups, 2)
+}
+
+func Test_service_handleISCPDrainConsumerWaitsForActiveConsumer(t *testing.T) {
+	const runnerCN = "active-runner-cn"
+	key := iscp.NewJobRuntimeKey(1, 42, "index_idx1", 7)
+	defer iscp.RemoveCNJobFence(runnerCN, key)
+	exec := &iscp.ISCPTaskExecutor{}
+	iscp.RegisterExecutorRuntime(runnerCN, exec)
+	defer iscp.UnregisterExecutorRuntime(runnerCN, exec)
+
+	synctest.Test(t, func(t *testing.T) {
+		consumerCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		consumer, admitted := exec.RegisterRunningConsumer(key, key.JobID, 1, cancel, nil)
+		require.True(t, admitted)
+
+		s := &service{cfg: &Config{UUID: runnerCN}}
+		req := &query.Request{ISCPDrainConsumerRequest: &query.ISCPDrainConsumerRequest{
+			AccountID: key.AccountID, TableID: key.TableID, JobName: key.JobName, JobID: key.JobID,
+		}}
+		resp := &query.Response{}
+		result := make(chan error, 1)
+		go func() {
+			result <- s.handleISCPDrainConsumer(t.Context(), req, resp, nil)
+		}()
+		synctest.Wait()
+		canceled := consumerCtx.Err()
+		acknowledged := len(result) != 0
+		exec.UnregisterRunningConsumer(consumer)
+
+		require.ErrorIs(t, canceled, context.Canceled)
+		require.False(t, acknowledged, "drain must wait for the running consumer to exit")
+		require.NoError(t, <-result)
+		require.True(t, resp.ISCPDrainConsumerResponse.Success)
+		require.True(t, exec.IsJobFenced(key))
+	})
 }
 
 func Test_service_handleISCPDrainConsumerRetriesInjectedStartupGap(t *testing.T) {

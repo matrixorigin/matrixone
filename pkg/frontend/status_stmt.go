@@ -16,6 +16,8 @@ package frontend
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -59,6 +61,37 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	ep := ses.GetExportConfig()
 	switch st := execCtx.stmt.(type) {
 	case *tree.Select:
+		if vars := st.IntoVariables(); len(vars) > 0 {
+			if len(plan2.GetResultColumnsFromPlan(execCtx.cw.Plan())) != len(vars) {
+				return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+			}
+			result := execCtx.intoResult
+			if result == nil {
+				return moerr.NewInternalError(execCtx.reqCtx, "missing SELECT INTO collector")
+			}
+			if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
+				return err
+			}
+			if execCtx.runResult == nil {
+				execCtx.runResult = &util.RunResult{}
+			}
+			result.mu.Lock()
+			defer result.mu.Unlock()
+			if result.row == nil {
+				execCtx.runResult.AffectRows = 0
+				warnings := ses.NewWarningDiagnosticBatch()
+				warnings.AddWarning(moerr.ER_SP_FETCH_NO_DATA, func() string { return "No data - zero rows fetched, selected, or processed" })
+				ses.PublishWarningDiagnosticBatch(warnings)
+				return nil
+			}
+			for i, v := range vars {
+				if err = ses.setUserDefinedVarWithType(v.Name, result.row[i], execCtx.sqlOfStmt, result.types[i]); err != nil {
+					return err
+				}
+			}
+			execCtx.runResult.AffectRows = 1
+			return nil
+		}
 		if st.IsPerform {
 			queryResultFinalized := false
 			defer func() {
@@ -179,6 +212,10 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		runBegin := time.Now()
 		if st, ok := execCtx.stmt.(*tree.Load); ok {
 			if st.Local {
+				if err = checkLocalInfilePolicy(execCtx.reqCtx, ses); err != nil {
+					return err
+				}
+				execCtx.proc.Base.LoadLocalReader, execCtx.loadLocalWriter = io.Pipe()
 				loadLocalErrGroup = new(errgroup.Group)
 				loadLocalErrGroup.Go(func() error {
 					return processLoadLocal(ses, execCtx, st.Param, execCtx.loadLocalWriter, execCtx.proc.GetLoadLocalReader())
@@ -325,11 +362,27 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		isIssue3482 := false
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
-		case *tree.Insert:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+		case *tree.Insert, *tree.Replace:
+			// Only a generated value that survived arbitration advances the
+			// session register. Explicit replacements and changed duplicates
+			// can still report a nonzero ID in their OK packet.
+			var generated uint64
+			insert, isInsert := st.(*tree.Insert)
+			switch {
+			case isInsert && insert.IsIgnore():
+				res.lastInsertId, generated = execCtx.proc.IgnoreInsertIDs(rspLen)
+			case !isInsert || len(insert.OnDuplicateUpdate) != 0:
+				res.lastInsertId, generated = execCtx.proc.ConflictInsertIDs(!isInsert)
+			case insert.ReportsFirstGeneratedID():
+				res.lastInsertId, generated = execCtx.proc.PlainInsertIDs()
+			default:
+				generated = execCtx.proc.GetStatementLastInsertID()
+				res.lastInsertId = generated
 			}
+			if generated != 0 {
+				ses.SetLastInsertID(generated)
+			}
+			execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 		case *tree.CreateDatabase:
 			if databaseWasCreated(execCtx.runResult) {
 				_ = insertRecordToMoMysqlCompatibilityMode(execCtx.reqCtx, ses, execCtx.stmt)
@@ -345,6 +398,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
+			res.data = loadDataInfo(st, res.affectedRows, res.warnings)
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
 				localFileName = st.Param.Filepath
@@ -367,4 +421,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	}
 	return
+}
+
+// Only ordinary server-side LOAD has one affected row per input record.
+// IGNORE and REPLACE need separate skipped and deleted counts.
+func loadDataInfo(stmt *tree.Load, records uint64, warnings uint16) string {
+	if _, plain := stmt.DuplicateHandling.(*tree.DuplicateKeyError); stmt.Local || !plain {
+		return ""
+	}
+	return fmt.Sprintf("Records: %d  Deleted: 0  Skipped: 0  Warnings: %d", records, warnings)
 }

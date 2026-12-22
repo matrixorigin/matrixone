@@ -313,7 +313,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			require.NoError(t, err)
 			clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, clone.Checks, 1)
-			require.Equal(t, tc.checkName, clone.Checks[0].Name)
+			require.Equal(t, "clone_t_chk_1", clone.Checks[0].Name)
 			require.Equal(t, tc.checkOrigin, clone.Checks[0].OriginSql)
 			var createSQL string
 			for _, def := range clone.Defs {
@@ -323,7 +323,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 					}
 				}
 			}
-			require.Contains(t, createSQL, tc.persistedText)
+			require.Contains(t, createSQL, strings.Replace(tc.persistedText, "constraint `"+tc.checkName+"` ", "constraint `clone_t_chk_1` ", 1))
 		})
 	}
 }
@@ -540,6 +540,7 @@ func TestAlterInplaceModifyRecoversOriginalDeclarations(t *testing.T) {
 			require.Contains(t, target.Createsql, "CHECK (`a` > 0)")
 			require.Contains(t, target.Createsql, "AS ((`1` + 1))")
 			require.EqualValues(t, 12, FindColumn(target.Cols, "c").Typ.Width)
+			require.EqualValues(t, types.CharsetUTF8, FindColumn(target.Cols, "c").Typ.EnumEncoding)
 			require.Empty(t, source.Checks)
 			require.Equal(t, sql, source.Createsql)
 			require.Equal(t, unquoted, gen.OriginString)
@@ -1029,5 +1030,63 @@ func TestAlterInplaceRefreshUsesFinalIndexDefinitions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPartitionProvesReleasedUnixTime(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		for _, input := range []string{"double", "decimal(20,6)", "decimal(12,0)", "decimal(20,0)", "decimal(45,0)", "varchar(20)"} {
+			t.Run(method+"_"+input, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				kind := partition.PartitionMethod_Hash
+				if method == "key" {
+					kind = partition.PartitionMethod_Key
+				}
+				mock.CurrentContext().GetProcess().Base.PartitionService = &partitionMetadataTestService{
+					meta: partition.PartitionMetadata{Method: kind, Description: method + "(id)", Partitions: make([]partition.Partition, 2)},
+				}
+				const generated = "g datetime(6) as (from_unixtime(s)) stored"
+				sql := "create table source_t (id int primary key, s " + input + ", " + generated +
+					", f varchar(30) as (from_unixtime(s, '%s.%f')) stored) partition by " + method + "(id) partitions 2"
+				source, err := buildTestCreateTableStmt(mock, sql)
+				require.NoError(t, err)
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), source, create))
+				fresh := DeepCopyExpr(source.Cols[2].GeneratedCol.Expr)
+				legacy := context.WithValue(t.Context(), legacyEpochBindingKey{}, true)
+				for _, pos := range []int{2, 3} {
+					col := source.Cols[pos]
+					attr := create.Defs[pos].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeGeneratedAlways)
+					col.GeneratedCol.Expr, err = bindGeneratedColumnExpression(legacy, attr.Expr, col.Typ, col.Name, source.Cols)
+					require.NoError(t, err)
+				}
+				saved := source.Cols[2].GeneratedCol.Expr
+				require.Equal(t, "cast_strict", saved.GetF().Func.ObjName)
+				call := saved.GetF().Args[0]
+				require.Zero(t, call.Typ.Scale)
+				require.Zero(t, call.Typ.Width)
+				if input == "decimal(45,0)" {
+					require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), call.GetF().Func.Obj)
+					require.EqualValues(t, types.T_decimal256, call.GetF().Args[0].Typ.Id)
+				} else if input != "varchar(20)" {
+					require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 2), call.GetF().Func.Obj)
+					require.EqualValues(t, types.T_float64, call.GetF().Args[0].Typ.Id)
+				}
+				require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), source, create))
+				require.True(t, proto.Equal(saved, source.Cols[2].GeneratedCol.Expr))
+				changed := DeepCopyTableDef(source, true)
+				changed.Cols[2].GeneratedCol.Expr.GetF().Args[0].Typ.Scale = 3
+				require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), changed, create), "cannot prove the saved declaration")
+				registerCopyTestTable(mock, source)
+				alter, err := buildSingleStmt(mock, t, "alter table source_t algorithm=copy, modify "+generated)
+				require.NoError(t, err)
+				redefined := FindColumn(alter.GetDdl().GetAlterTable().CopyTableDef.Cols, "g").GeneratedCol.Expr
+				require.True(t, proto.Equal(fresh, redefined), "%s", redefined)
+				require.False(t, proto.Equal(saved, redefined))
+			})
+		}
 	}
 }

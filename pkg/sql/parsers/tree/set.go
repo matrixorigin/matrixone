@@ -14,11 +14,15 @@
 
 package tree
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type SetVar struct {
 	statementImpl
-	Assignments []*VarAssignmentExpr
+	Assignments  []*VarAssignmentExpr
+	HasForUpdate bool
 }
 
 func (node *SetVar) Format(ctx *FmtCtx) {
@@ -54,14 +58,20 @@ type VarAssignmentExpr struct {
 	System   bool
 	Global   bool
 	SetNames bool
-	Name     string
-	Value    Expr
-	Reserved Expr
+	// Unqualified records an @@ assignment without a scope qualifier.
+	Unqualified bool
+	Name        string
+	Value       Expr
+	Reserved    Expr
 }
 
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	if node.Global {
 		ctx.WriteString("global ")
+	} else if node.SetsNextTransactionReadOnly() {
+		ctx.WriteString("@@")
+	} else if node.IsTransactionReadOnly() {
+		ctx.WriteString("@@session.")
 	}
 	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")
@@ -83,6 +93,15 @@ func NewVarAssignmentExpr(s bool, g bool, n string, v Expr, r Expr) *VarAssignme
 		Value:    v,
 		Reserved: r,
 	}
+}
+
+func (node *VarAssignmentExpr) IsTransactionReadOnly() bool {
+	return node.System &&
+		(strings.EqualFold(node.Name, "transaction_read_only") || strings.EqualFold(node.Name, "tx_read_only"))
+}
+
+func (node *VarAssignmentExpr) SetsNextTransactionReadOnly() bool {
+	return node.Unqualified && !node.Global && node.IsTransactionReadOnly()
 }
 
 type SetDefaultRoleType int
@@ -264,6 +283,7 @@ func (tc *TransactionCharacteristic) Format(ctx *FmtCtx) {
 type SetTransaction struct {
 	statementImpl
 	Global        bool
+	Session       bool
 	CharacterList []*TransactionCharacteristic
 }
 
@@ -271,6 +291,8 @@ func (node *SetTransaction) Format(ctx *FmtCtx) {
 	ctx.WriteString("set")
 	if node.Global {
 		ctx.WriteString(" global")
+	} else if node.Session {
+		ctx.WriteString(" session")
 	}
 	ctx.WriteString(" transaction ")
 

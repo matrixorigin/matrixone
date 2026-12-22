@@ -187,6 +187,15 @@ type tableInfo struct {
 	pk        string
 }
 
+var (
+	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
+	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
+)
+
+func (table *tableInfo) isBranchHistoryCatalog() bool {
+	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+}
+
 // SnapshotInfo represents snapshot information at different levels
 // Shared structure for both PITR and Snapshot functionality
 type SnapshotInfo struct {
@@ -1957,6 +1966,11 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	}
 
 	for tid, info := range sm.tableIDIndex {
+		if info.isBranchHistoryCatalog() {
+			tableSnapshots[tid] = flattenSnapshots
+			tablePitrs[tid] = &sysPitr
+			continue
+		}
 		if catalog2.IsSystemTable(tid) {
 			continue
 		}
@@ -2063,6 +2077,9 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		)
 	}
 
+	var branchSnapshots []types.TS
+	var branchPITR types.TS
+	branchHistoryLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
 			// Get a list of snapshots available for the table
@@ -2106,20 +2123,17 @@ func (sm *SnapshotMeta) MergeTableInfo(
 				)
 			}
 
-			// If there is no snapshot and PITR is empty, delete the deleted table
-			if len(applicableSnapshots) == 0 && pitr.IsEmpty() {
-				if !table.deleteAt.IsEmpty() {
-					delete(sm.tables[accID], table.tid)
-					delete(sm.tableIDIndex, table.tid)
-					if sm.objects[table.tid] != nil {
-						delete(sm.objects, table.tid)
-					}
+			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
+			if table.isBranchHistoryCatalog() {
+				// A replaced generation remains readable at tenant snapshot timestamps.
+				if !branchHistoryLoaded {
+					branchSnapshots = compute.SortAndDedup(snapshots.ToTsList(), (*types.TS).LT, (*types.TS).EQ)
+					branchPITR = pitr.MinTS()
+					branchHistoryLoaded = true
 				}
-				continue
+				applicableSnapshots, ts = branchSnapshots, &branchPITR
 			}
 
-			// Check if the table is referenced by the snapshot
-			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
 			if !table.deleteAt.IsEmpty() &&
 				!isSnapshotRefers(table, applicableSnapshots, ts) {
 				delete(sm.tables[accID], table.tid)

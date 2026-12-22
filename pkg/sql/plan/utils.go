@@ -464,7 +464,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if function.EvaluationCountMatters(e.F.Func.Obj) && !(discarding && discardableGenerator(e.F)) {
+		if function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args
@@ -2565,6 +2565,9 @@ func GetForETLWithType(param *tree.ExternParam, prefix string) (res fileservice.
 	if param.ScanType == tree.S3 {
 		fs = nil
 	}
+	if param.LoadFileRoot != "" && !param.Local && param.ScanType != tree.S3 {
+		return fileservice.GetForLoad(param.Ctx, fs, target, param.LoadFileRoot)
+	}
 	return fileservice.GetForETL(param.Ctx, fs, target)
 }
 
@@ -2616,7 +2619,13 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 			if err != nil {
 				return nil, nil, err
 			}
-			for entry, err := range fs.List(param.Ctx, readPath) {
+			entries := fs.List(param.Ctx, readPath)
+			// Dot-prefixed components explicitly select hidden local entries.
+			// Keep ordinary glob discovery (and other List consumers) unchanged.
+			if local, ok := fs.(*fileservice.LocalETLFS); ok && strings.HasPrefix(pathDir[i], ".") {
+				entries = local.ListWithHidden(param.Ctx, readPath)
+			}
+			for entry, err := range entries {
 				if err != nil {
 					return nil, nil, err
 				}

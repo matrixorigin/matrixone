@@ -17,6 +17,7 @@ package types
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand"
 	"testing"
 
@@ -524,6 +525,119 @@ func TestDecimal128OverDiv(t *testing.T) {
 	z, _, err := x.Div(y, 0, 0)
 	if err != nil || z.Format(0) != "10000000000000000000000000000000000" {
 		panic("wrong")
+	}
+}
+
+func TestDecimal128Div128TruncLargeCoefficients(t *testing.T) {
+	fromBig := func(value *big.Int) Decimal128 {
+		t.Helper()
+		if value.Sign() < 0 || value.BitLen() > 128 {
+			t.Fatalf("value does not fit Decimal128: %s", value)
+		}
+		return Decimal128{
+			B0_63:   new(big.Int).Set(value).Uint64(),
+			B64_127: new(big.Int).Rsh(new(big.Int).Set(value), 64).Uint64(),
+		}
+	}
+	toBig := func(value Decimal128) *big.Int {
+		return new(big.Int).Or(
+			new(big.Int).Lsh(new(big.Int).SetUint64(value.B64_127), 64),
+			new(big.Int).SetUint64(value.B0_63),
+		)
+	}
+	check := func(x, y *big.Int) {
+		t.Helper()
+		got, err := fromBig(x).Div128Trunc(fromBig(y))
+		require.NoError(t, err)
+		want := new(big.Int).Quo(new(big.Int).Set(x), y)
+		require.Equal(t, want.String(), toBig(got).String())
+	}
+
+	divisor := new(big.Int).SetUint64(10000000000000000001)
+	for _, quotient := range []int64{0, 1, 2, 123456789} {
+		for _, delta := range []int64{-1, 0, 1} {
+			x := new(big.Int).Mul(big.NewInt(quotient), divisor)
+			x.Add(x, big.NewInt(delta))
+			if x.Sign() >= 0 {
+				check(x, divisor)
+			}
+		}
+	}
+	for _, tc := range [][2]*big.Int{
+		{new(big.Int).Lsh(big.NewInt(1), 127), new(big.Int).Lsh(big.NewInt(1), 127)},
+		{new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1)), new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(3))},
+		{new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), new(big.Int).Lsh(big.NewInt(1), 64)},
+	} {
+		check(tc[0], tc[1])
+	}
+}
+
+func TestDecimal256Div256TruncLargeCoefficients(t *testing.T) {
+	fromBig := func(value *big.Int) Decimal256 {
+		t.Helper()
+		if value.Sign() < 0 || value.BitLen() > 256 {
+			t.Fatalf("value does not fit Decimal256: %s", value)
+		}
+		words := new(big.Int).Set(value)
+		var result Decimal256
+		result.B0_63 = words.Uint64()
+		result.B64_127 = words.Rsh(words, 64).Uint64()
+		result.B128_191 = words.Rsh(words, 64).Uint64()
+		result.B192_255 = words.Rsh(words, 64).Uint64()
+		return result
+	}
+	toBig := func(value Decimal256) *big.Int {
+		result := new(big.Int).SetUint64(value.B192_255)
+		for _, limb := range []uint64{value.B128_191, value.B64_127, value.B0_63} {
+			result.Lsh(result, 64).Or(result, new(big.Int).SetUint64(limb))
+		}
+		return result
+	}
+	check := func(x, y *big.Int) {
+		t.Helper()
+		dx, dy := fromBig(x), fromBig(y)
+		got, err := dx.Div256Trunc(dy)
+		require.NoError(t, err)
+		remainder, err := dx.Mod256(dy)
+		require.NoError(t, err)
+		want, wantRemainder := new(big.Int), new(big.Int)
+		want.QuoRem(x, y, wantRemainder)
+		require.Equal(t, want.String(), toBig(got).String())
+		require.Equal(t, wantRemainder.String(), toBig(remainder).String())
+		require.Equal(t, x.String(), new(big.Int).Add(new(big.Int).Mul(toBig(got), y), toBig(remainder)).String())
+	}
+
+	productInput := new(big.Int).SetUint64(2000000000000000000)
+	productInput.Mul(productInput, new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
+	productInput.Add(productInput, big.NewInt(1))
+	product, err := fromBig(productInput).Mul256(fromBig(productInput))
+	require.NoError(t, err)
+	got, err := product.Div256Trunc(product)
+	require.NoError(t, err)
+	require.Equal(t, "1", toBig(got).String())
+
+	values := []*big.Int{
+		big.NewInt(1),
+		big.NewInt(2),
+		new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(3)),
+		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)),
+		new(big.Int).Lsh(big.NewInt(1), 255),
+		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1)),
+	}
+	for _, x := range values {
+		for _, y := range values {
+			check(x, y)
+		}
+	}
+
+	rng := rand.New(rand.NewSource(34942))
+	limit := new(big.Int).Lsh(big.NewInt(1), 256)
+	for i := 0; i < 64; i++ {
+		x := new(big.Int).Rand(rng, limit)
+		y := new(big.Int).Rand(rng, limit)
+		if y.Sign() != 0 {
+			check(x, y)
+		}
 	}
 }
 

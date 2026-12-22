@@ -1779,7 +1779,10 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := ivec.GetValue(i)
 		if null {
-			return moerr.NewNotSupported(proc.Ctx, "now args of MO_WIN_TRUNCATE can not be NULL")
+			if err = rs.Append(types.Datetime(0), true); err != nil {
+				return err
+			}
+			continue
 		}
 		// ZeroDatetime is a distinct MySQL zero-date sentinel, not the
 		// 0001-01-01 epoch. It is a valid time-window grouping key but cannot
@@ -1796,6 +1799,153 @@ func Truncate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 	}
 
 	return nil
+}
+
+func TruncateTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+	diff, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1]).GetValue(0)
+	unit, _ := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2]).GetValue(0)
+	num, err := getIntervalNum(diff, unit, proc)
+	if err != nil {
+		return err
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	offset, fixed := FixedTimestampWindowOffset(loc)
+
+	ivec := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[0])
+	rs := vector.MustFunctionResult[types.Timestamp](result)
+
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := ivec.GetValue(i)
+		if null {
+			if err = rs.Append(types.Timestamp(0), true); err != nil {
+				return err
+			}
+			continue
+		}
+		truncated := v
+		if fixed && v != types.ZeroTimestamp {
+			truncated -= types.Timestamp((int64(v) + offset) % num)
+		} else if !fixed {
+			truncated = NormalizeTimestampWindowStart(v, num, loc)
+		}
+		if err = rs.Append(truncated, false); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// FixedTimestampWindowOffset reports the offset in microseconds only when
+// there are no transitions on either side of the reference instant.
+func FixedTimestampWindowOffset(loc *time.Location) (int64, bool) {
+	t := time.Unix(0, 0).In(loc)
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	return int64(offset) * types.MicroSecsPerSec, start.IsZero() && end.IsZero()
+}
+
+// A civil grid consists of aligned instants in each constant-offset span.
+// A forward clock change collapses all skipped grid points onto the transition.
+// A backward change naturally yields both occurrences of a repeated label.
+func timestampWindowInstant(value types.Timestamp, loc *time.Location) time.Time {
+	return time.UnixMicro(int64(value - types.UnixToTimestamp(0))).In(loc)
+}
+
+// NormalizeTimestampWindowStart finds the last grid point at or before value.
+// Work backwards in instant order so an ambiguous civil label never has to be
+// converted back to a timestamp.
+func NormalizeTimestampWindowStart(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
+	if value == types.ZeroTimestamp || interval <= 0 {
+		return value
+	}
+	for {
+		t := timestampWindowInstant(value, loc)
+		start, _ := t.ZoneBounds()
+		_, offset := t.Zone()
+		floor := value - types.Timestamp((int64(value)+int64(offset)*types.MicroSecsPerSec)%interval)
+		if start.IsZero() || floor >= types.UnixToTimestamp(start.Unix()) {
+			return floor
+		}
+		transition := types.UnixToTimestamp(start.Unix())
+		// A grid point in the missing civil interval belongs to the
+		// transition itself, regardless of its distance from the gap start.
+		_, before := start.Add(-time.Microsecond).Zone()
+		if transition-floor <= types.Timestamp(offset-before)*types.MicroSecsPerSec {
+			return transition
+		}
+		value = transition - 1
+	}
+}
+
+// AdvanceTimestampWindowBoundary returns the next point on the interval grid.
+func AdvanceTimestampWindowBoundary(value types.Timestamp, interval int64, loc *time.Location) types.Timestamp {
+	return NextTimestampWindow(value, interval, 0, 0, loc)
+}
+
+// TimestampWindowEnd keeps both edges on the pre-aggregation grid. When
+// several starts collapse onto a spring transition, preserve the full
+// interval boundary if it is one of those starts.
+func TimestampWindowEnd(start, next types.Timestamp, width, slide, phase int64, loc *time.Location) types.Timestamp {
+	t := timestampWindowInstant(start, loc)
+	_, offset := t.Zone()
+	civil := int64(start) + int64(offset)*types.MicroSecsPerSec
+	nominal := civil - (civil-phase)%slide
+	if begin, _ := t.ZoneBounds(); t.Equal(begin) {
+		_, before := begin.Add(-time.Microsecond).Zone()
+		aligned := civil - civil%width
+		if aligned >= civil-int64(offset-before)*types.MicroSecsPerSec && aligned%slide == phase {
+			nominal = aligned
+		}
+	}
+	// Width is at least the slide. During a fold an earlier occurrence
+	// of the end label can precede the next start. Choose the first aligned
+	// end at or after that start so no row falls between windows.
+	return NextTimestampWindow(next-1, width, nominal%width, 0, loc)
+}
+
+// NextTimestampWindow returns the next instant on the civil grid phase+k*step.
+// For sparse input, cutoff is the row's civil time minus the window width.
+// Scan spans in instant order because labels can repeat at a backward jump.
+func NextTimestampWindow(value types.Timestamp, step, phase, cutoff int64, loc *time.Location) types.Timestamp {
+	if step <= 0 || value == types.ZeroTimestamp {
+		return value
+	}
+	t := timestampWindowInstant(value, loc)
+	for {
+		_, offset := t.Zone()
+		_, next := t.ZoneBounds()
+		// Recurring zone rules can report Dec 31 as the end of a leap year.
+		if !next.IsZero() && !next.After(t) {
+			next = time.Date(t.UTC().Year()+1, time.January, 1, 0, 0, 0, 0, time.UTC).In(loc)
+		}
+		off := int64(offset) * types.MicroSecsPerSec
+		civil := max(int64(value)+off, cutoff)
+		delta := step - (civil-phase)%step
+		if delta > int64(types.TimestampMaxValue)+off-civil {
+			return types.TimestampMaxValue + 1
+		}
+		candidate := types.Timestamp(civil + delta - off)
+		if next.IsZero() || candidate < types.UnixToTimestamp(next.Unix()) {
+			return candidate
+		}
+		value = types.UnixToTimestamp(next.Unix())
+		_, after := next.Zone()
+		label := int64(value) + int64(after)*types.MicroSecsPerSec
+		remainder := (label - phase) % step
+		if remainder == 0 && label > cutoff {
+			return value
+		}
+		// A collapsed start can end later than its nominal label + width:
+		// TimestampWindowEnd aligns the end at or after the next start.
+		// Keep it for exact evaluation if the next grid point could be
+		// beyond cutoff. Compare distances to avoid overflowing label+step.
+		if after > offset && remainder <= int64(after-offset)*types.MicroSecsPerSec &&
+			(label > cutoff || cutoff-label < step-remainder) {
+			return value
+		}
+		t = next
+	}
 }
 
 func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
@@ -1816,6 +1966,9 @@ func getIntervalNum(diff, unit int64, proc *process.Process) (int64, error) {
 		num = diff * types.SecsPerDay * types.MicroSecsPerSec
 	default:
 		return num, moerr.NewNotSupported(proc.Ctx, "now support SECOND, MINUTE, HOUR, DAY as the time unit")
+	}
+	if num <= 0 {
+		return 0, moerr.NewInvalidInput(proc.Ctx, "time window interval must be positive")
 	}
 	return num, nil
 }
@@ -3658,14 +3811,30 @@ func subTimeFromString(ivecs []*vector.Vector, result vector.FunctionResultWrapp
 }
 
 func DateFormat(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	if !ivecs[1].IsConst() {
-		return moerr.NewInvalidArg(proc.Ctx, "date format format", "not constant")
-	}
-
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	dates := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[0])
 	formats := vector.GenerateFunctionStrParameter(ivecs[1])
+	if !ivecs[1].IsConst() {
+		// A format column can select a different pattern on each row.
+		var buf bytes.Buffer
+		for i := uint64(0); i < uint64(length); i++ {
+			d, null := dates.GetValue(i)
+			mask, maskNull := formats.GetStrValue(i)
+			buf.Reset()
+			null = null || maskNull || len(mask) == 0
+			if !null {
+				null, err = datetimeFormat(proc.Ctx, d, string(mask), &buf)
+				if err != nil {
+					return err
+				}
+			}
+			if err = rs.AppendBytes(buf.Bytes(), null); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	fmt, null2 := formats.GetStrValue(0)
 	null2 = null2 || len(fmt) == 0
 
@@ -5784,7 +5953,7 @@ func decimal256ToInt64ForUnix(v types.Decimal256) (int64, error) {
 	return int64(v.B0_63), nil
 }
 
-func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec int64, ok bool, err error) {
+func decimal256UnixTimeParts(v types.Decimal256, scale int32, lastSecondNsec int64) (sec int64, nsec int64, ok bool, err error) {
 	if v.Sign() {
 		return 0, 0, false, nil
 	}
@@ -5829,7 +5998,7 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if sec == maxUnixTimestampInt && nsec > 0 {
+	if sec == maxUnixTimestampInt && nsec > lastSecondNsec {
 		return 0, 0, false, nil
 	}
 	return sec, nsec, true, nil
@@ -5838,12 +6007,19 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	// Released plans have width zero, even after TempSetType exposes
+	// six digits on their output vector. New FLOAT plans declare DATETIME(6).
+	outOfRange := func(v float64) bool { return v < 0 || v > maxUnixTimestampInt }
+	if rs.GetType().Width == 0 {
+		rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	} else if ivecs[0].GetType().Scale <= 6 {
+		outOfRange = func(v float64) bool { return !(v >= 0 && v < maxUnixTimestampInt+1) }
+	}
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) {
+		if null || outOfRange(v) {
 			if err = rs.Append(d, true); err != nil {
 				return err
 			}
@@ -5861,11 +6037,18 @@ func FromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResult
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](ivecs[0])
 	scale := ivecs[0].GetType().Scale
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	// 4.2.9 saved a zero-width DATETIME. Preserve its upper bound and
+	// output scale on every batch, including when the vector is reused.
+	lastSecondNsec := int64(0)
+	if rs.GetType().Width == 0 {
+		rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	} else if scale <= 6 {
+		lastSecondNsec = 999_999_000
+	}
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, lastSecondNsec)
 		if convErr != nil {
 			return convErr
 		}
@@ -5994,7 +6177,7 @@ func FromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.Function
 	var buf bytes.Buffer
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, 0)
 		if convErr != nil {
 			return convErr
 		}
@@ -7071,8 +7254,7 @@ func TimeDiffString(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	expr2Param := vector.GenerateFunctionStrParameter(ivecs[1])
 	rs := vector.MustFunctionResult[types.Time](result)
 
-	scale := int32(6) // Use max scale for string inputs
-	rs.TempSetType(types.New(types.T_time, 0, scale))
+	const scale = int32(6) // Parse at full precision. Keep the result scale chosen by the binder.
 
 	for i := uint64(0); i < uint64(length); i++ {
 		if selectList != nil && selectList.Contains(i) {
@@ -7991,286 +8173,142 @@ func MakeTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *pr
 	return nil
 }
 
-// PeriodAdd: PERIOD_ADD(P, N) - Adds N months to period P (in the format YYMM or YYYYMM). Returns a value in the format YYYYMM.
+// A numeric YYMM loses its leading zeroes. Split off the month before
+// applying the MySQL two-digit year pivot, including year 00.
+func periodYear(year uint64) uint64 {
+	if year < 70 {
+		return year + 2000
+	}
+	if year < 100 {
+		return year + 1900
+	}
+	return year
+}
+
+func periodMonths(period int64) (int64, bool) {
+	month := period % 100
+	if period <= 0 || month < 1 || month > 12 {
+		return 0, false
+	}
+	return int64(periodYear(uint64(period/100)))*12 + month - 1, true
+}
+
+func addPeriodMonths(period, delta int64) (int64, bool) {
+	start, valid := periodMonths(period)
+	if !valid {
+		return 0, false
+	}
+	// MySQL does the inverse conversion on an unsigned month index.
+	// Periods are not DATETIMEs and can cross the year 9999 boundary.
+	months := uint64(start) + uint64(delta)
+	if months == 0 {
+		return 0, true
+	}
+	return int64(periodYear(months/12)*100 + months%12 + 1), true
+}
+
+func diffPeriodMonths(a, b int64) (int64, bool) {
+	first, ok1 := periodMonths(a)
+	second, ok2 := periodMonths(b)
+	return first - second, ok1 && ok2
+}
+
+// Released bindings accepted exactly three, four or six decimal digits.
+func legacyPeriodParts(period int64) (int32, uint8, bool) {
+	month := period % 100
+	if month < 1 || month > 12 {
+		return 0, 0, false
+	}
+	switch {
+	case period >= 100 && period <= 9999:
+		return int32(periodYear(uint64(period / 100))), uint8(month), true
+	case period >= 100000 && period <= 999999:
+		return int32(period / 100), uint8(month), true
+	default:
+		return 0, 0, false
+	}
+}
+
+func legacyPeriodAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, func(period, months int64) (int64, bool) {
+		year, month, ok := legacyPeriodParts(period)
+		if !ok {
+			return 0, false
+		}
+		date := types.DateFromCalendar(year, month, 1).ToDatetime()
+		adjusted, ok := date.AddInterval(months, types.Month, types.DateTimeType)
+		if !ok {
+			return 0, false
+		}
+		d := adjusted.ToDate()
+		return int64(d.Year())*100 + int64(d.Month()), true
+	})
+}
+
+func legacyPeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, func(a, b int64) (int64, bool) {
+		year1, month1, ok1 := legacyPeriodParts(a)
+		year2, month2, ok2 := legacyPeriodParts(b)
+		return int64(year1-year2)*12 + int64(month1) - int64(month2), ok1 && ok2
+	})
+}
+
+// The existing PERIOD overloads bind each operand to one of these three
+// physical types. Resolve the conversion once for the entire input vector.
+func periodOperand(v *vector.Vector) (func(uint64) (int64, bool), error) {
+	switch v.GetType().Oid {
+	case types.T_int64:
+		return vector.GenerateFunctionFixedTypeParameter[int64](v).GetValue, nil
+	case types.T_uint64:
+		p := vector.GenerateFunctionFixedTypeParameter[uint64](v)
+		return func(i uint64) (int64, bool) {
+			x, null := p.GetValue(i)
+			return int64(x), null
+		}, nil
+	case types.T_float64:
+		p := vector.GenerateFunctionFixedTypeParameter[float64](v)
+		return func(i uint64) (int64, bool) {
+			x, null := p.GetValue(i)
+			return int64(x), null
+		}, nil
+	default:
+		return nil, moerr.NewInvalidArgNoCtx("period operand", v.GetType().Oid)
+	}
+}
+
+func evalPeriod(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, eval func(int64, int64) (int64, bool)) error {
+	left, err := periodOperand(ivecs[0])
+	if err != nil {
+		return err
+	}
+	right, err := periodOperand(ivecs[1])
+	if err != nil {
+		return err
+	}
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		a, nullA := left(i)
+		b, nullB := right(i)
+		if nullA || nullB || selectList.IgnoreAllRow() || selectList.Contains(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		value, ok := eval(a, b)
+		if err := rs.Append(value, !ok); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func PeriodAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[int64](result)
-
-	// P can be int64, uint64, or float64 (period in YYMM or YYYYMM format)
-	// N can be int64, uint64, or float64 (number of months to add)
-	periodType := ivecs[0].GetType().Oid
-	monthsType := ivecs[1].GetType().Oid
-
-	// Create parameter extractors based on types
-	var getPeriodValue func(uint64) (int64, bool)
-	var getMonthsValue func(uint64) (int64, bool)
-
-	// Setup period parameter extractor
-	switch periodType {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		periodParam := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[0])
-		getPeriodValue = func(i uint64) (int64, bool) {
-			val, null := periodParam.GetValue(i)
-			return val, null
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		periodParam := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[0])
-		getPeriodValue = func(i uint64) (int64, bool) {
-			val, null := periodParam.GetValue(i)
-			return int64(val), null
-		}
-	case types.T_float32, types.T_float64:
-		periodParam := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
-		getPeriodValue = func(i uint64) (int64, bool) {
-			val, null := periodParam.GetValue(i)
-			return int64(val), null // Truncate decimal part
-		}
-	default:
-		return moerr.NewInvalidArgNoCtx("PERIOD_ADD period parameter", periodType)
-	}
-
-	// Setup months parameter extractor
-	switch monthsType {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		monthsParam := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
-		getMonthsValue = func(i uint64) (int64, bool) {
-			val, null := monthsParam.GetValue(i)
-			return val, null
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		monthsParam := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
-		getMonthsValue = func(i uint64) (int64, bool) {
-			val, null := monthsParam.GetValue(i)
-			return int64(val), null
-		}
-	case types.T_float32, types.T_float64:
-		monthsParam := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[1])
-		getMonthsValue = func(i uint64) (int64, bool) {
-			val, null := monthsParam.GetValue(i)
-			return int64(val), null // Truncate decimal part
-		}
-	default:
-		return moerr.NewInvalidArgNoCtx("PERIOD_ADD months parameter", monthsType)
-	}
-
-	for i := uint64(0); i < uint64(length); i++ {
-		period, null1 := getPeriodValue(i)
-		months, null2 := getMonthsValue(i)
-
-		if null1 || null2 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Parse period P (YYMM or YYYYMM format) using helper function
-		year, month, err := parsePeriod(period)
-		if err != nil {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Validate year and month
-		if year < 0 || year > 9999 || month < 1 || month > 12 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Add months to the date
-		// Create a date from year and month (use day 1)
-		date := types.DateFromCalendar(year, month, 1)
-		dt := date.ToDatetime()
-
-		// Add months using AddInterval
-		resultDt, success := dt.AddInterval(months, types.Month, types.DateTimeType)
-		if !success {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Extract year and month from result
-		resultDate := resultDt.ToDate()
-		resultYear := resultDate.Year()
-		resultMonth := resultDate.Month()
-
-		// Format as YYYYMM
-		resultPeriod := int64(resultYear)*100 + int64(resultMonth)
-
-		if err := rs.Append(resultPeriod, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return evalPeriod(ivecs, result, length, selectList, addPeriodMonths)
 }
 
-// parsePeriod parses a period value (YYMM or YYYYMM format) and returns year and month.
-// Returns (year, month, error). If period is invalid, returns (0, 0, error).
-func parsePeriod(period int64) (int32, uint8, error) {
-	// Handle negative periods (MySQL returns NULL for negative periods)
-	if period < 0 {
-		return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "negative period")
-	}
-
-	periodStr := fmt.Sprintf("%d", period)
-	periodLen := len(periodStr)
-
-	// Pad 3-digit periods to 4 digits (e.g., 802 -> 0802)
-	if periodLen == 3 {
-		periodStr = "0" + periodStr
-		periodLen = 4
-	}
-
-	var year int32
-	var month uint8
-
-	if periodLen == 4 {
-		// YYMM format (e.g., 0802)
-		yy, err := strconv.ParseInt(periodStr[:2], 10, 32)
-		if err != nil {
-			return 0, 0, err
-		}
-		mm, err := strconv.ParseInt(periodStr[2:], 10, 32)
-		if err != nil || mm < 1 || mm > 12 {
-			return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "invalid month")
-		}
-		// Convert YY to YYYY: 00-69 -> 2000-2069, 70-99 -> 1970-1999
-		if yy >= 0 && yy <= 69 {
-			year = int32(2000 + yy)
-		} else if yy >= 70 && yy <= 99 {
-			year = int32(1900 + yy)
-		} else {
-			return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "invalid year")
-		}
-		month = uint8(mm)
-	} else if periodLen == 6 {
-		// YYYYMM format (e.g., 200802)
-		yyyy, err := strconv.ParseInt(periodStr[:4], 10, 32)
-		if err != nil {
-			return 0, 0, err
-		}
-		mm, err := strconv.ParseInt(periodStr[4:], 10, 32)
-		if err != nil || mm < 1 || mm > 12 {
-			return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "invalid month")
-		}
-		year = int32(yyyy)
-		month = uint8(mm)
-	} else {
-		// Invalid period format (not 3, 4, or 6 digits)
-		return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "invalid format")
-	}
-
-	// Validate year range
-	if year < 0 || year > 9999 {
-		return 0, 0, moerr.NewInvalidArgNoCtx("PERIOD", "year out of range")
-	}
-
-	return year, month, nil
-}
-
-// PeriodDiff: PERIOD_DIFF(P1, P2) - Returns the number of months between periods P1 and P2.
-// P1 and P2 should be in the format YYMM or YYYYMM.
 func PeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[int64](result)
-
-	// P1 and P2 can be int64, uint64, or float64 (period in YYMM or YYYYMM format)
-	period1Type := ivecs[0].GetType().Oid
-	period2Type := ivecs[1].GetType().Oid
-
-	// Create parameter extractors based on types
-	var getPeriod1Value func(uint64) (int64, bool)
-	var getPeriod2Value func(uint64) (int64, bool)
-
-	// Setup period1 parameter extractor
-	switch period1Type {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		period1Param := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[0])
-		getPeriod1Value = func(i uint64) (int64, bool) {
-			val, null := period1Param.GetValue(i)
-			return val, null
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		period1Param := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[0])
-		getPeriod1Value = func(i uint64) (int64, bool) {
-			val, null := period1Param.GetValue(i)
-			return int64(val), null
-		}
-	case types.T_float32, types.T_float64:
-		period1Param := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
-		getPeriod1Value = func(i uint64) (int64, bool) {
-			val, null := period1Param.GetValue(i)
-			return int64(val), null // Truncate decimal part
-		}
-	default:
-		return moerr.NewInvalidArgNoCtx("PERIOD_DIFF period1 parameter", period1Type)
-	}
-
-	// Setup period2 parameter extractor
-	switch period2Type {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		period2Param := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
-		getPeriod2Value = func(i uint64) (int64, bool) {
-			val, null := period2Param.GetValue(i)
-			return val, null
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		period2Param := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
-		getPeriod2Value = func(i uint64) (int64, bool) {
-			val, null := period2Param.GetValue(i)
-			return int64(val), null
-		}
-	case types.T_float32, types.T_float64:
-		period2Param := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[1])
-		getPeriod2Value = func(i uint64) (int64, bool) {
-			val, null := period2Param.GetValue(i)
-			return int64(val), null // Truncate decimal part
-		}
-	default:
-		return moerr.NewInvalidArgNoCtx("PERIOD_DIFF period2 parameter", period2Type)
-	}
-
-	for i := uint64(0); i < uint64(length); i++ {
-		period1, null1 := getPeriod1Value(i)
-		period2, null2 := getPeriod2Value(i)
-
-		if null1 || null2 {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Parse period1
-		year1, month1, err1 := parsePeriod(period1)
-		if err1 != nil {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Parse period2
-		year2, month2, err2 := parsePeriod(period2)
-		if err2 != nil {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Calculate difference in months: (year1 - year2) * 12 + (month1 - month2)
-		diffMonths := (year1-year2)*12 + int32(month1) - int32(month2)
-
-		if err := rs.Append(int64(diffMonths), false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return evalPeriod(ivecs, result, length, selectList, diffPeriodMonths)
 }
 
 // SecToTime: SEC_TO_TIME(seconds) - Returns the seconds argument, converted to hours, minutes, and seconds, as a TIME value.

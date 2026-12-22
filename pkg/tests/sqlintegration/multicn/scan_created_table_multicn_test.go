@@ -98,8 +98,18 @@ func TestTxnCreatedScanTwoCN(t *testing.T) {
 		require.NoError(t, err, statement)
 		return got
 	}
+	// A commit only advances the writer CN's local minimum snapshot. Before
+	// reading on its peer, wait for that CN to apply the committed logtail.
+	waitForPeer := func(t *testing.T, writer int) {
+		t.Helper()
+		frontier := cns[writer].RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, frontier.IsEmpty())
+		testutils.WaitLogtailApplied(t, frontier, cns[1-writer])
+	}
+
 	const schema = "txn_created_scan"
 	exec(t, conns[0], "create database "+schema)
+	waitForPeer(t, 0)
 	for _, conn := range conns {
 		exec(t, conn, "use "+schema)
 		exec(t, conn, "set session enable_explain_scheduling=1")
@@ -115,6 +125,7 @@ func TestTxnCreatedScanTwoCN(t *testing.T) {
 			if flush {
 				exec(t, conns[0], "select mo_ctl('dn','flush','"+schema+"."+original+"')")
 			}
+			waitForPeer(t, 0)
 			plan.SetForceScanOnMultiCN(true)
 			// Both coordinators scan the same original object. In the flushed
 			// case at least one starts with an object assigned to its peer.
@@ -144,6 +155,7 @@ func TestTxnCreatedScanTwoCN(t *testing.T) {
 					require.Equal(t, "1\n2\n3", query(t, tx, scan))
 					if commit {
 						require.NoError(t, tx.Commit())
+						waitForPeer(t, i)
 						require.Equal(t, "1\n2\n3", query(t, peer, scan))
 					} else {
 						require.NoError(t, tx.Rollback())
@@ -185,6 +197,7 @@ func TestTxnCreatedScanTwoCN(t *testing.T) {
 					require.Equal(t, "1\n2\n3", query(t, tx, search))
 					if commit {
 						require.NoError(t, tx.Commit())
+						waitForPeer(t, i)
 						require.Equal(t, "1:17\n2:17\n3:17", query(t, peer, scan))
 						require.Contains(t, query(t, peer, "explain analyze "+search), "Table Function on hnsw_search")
 						require.Equal(t, "1\n2\n3", query(t, peer, search))

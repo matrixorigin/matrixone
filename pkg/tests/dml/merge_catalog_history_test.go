@@ -313,8 +313,8 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	sys.SetMaxOpenConns(1)
 	execSQLDB(t, ctx, sys, "set role moadmin")
 
-	// RESTORE ACCOUNT sys recreates the shared lineage catalog. Using a
-	// different account keeps the original physical branch tables in place.
+	// RESTORE ACCOUNT sys preserves the shared lineage catalog. A separate
+	// account lets us check that its existing branch tables and edges survive.
 	const tenantName = "restore_merge_tenant"
 	tenantID := uint32(testutils.CreateAccount(t, c, tenantName, "111"))
 	defer execSQLDB(t, ctx, sys, "drop account "+tenantName)
@@ -336,9 +336,9 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	execSQLDB(t, ctx, tenant, "rename table preview_src to preview_renamed")
 	execSQLDB(t, ctx, tenant, "alter table preview_renamed comment 'replace the original catalog row'")
 
-	const catalogSQL = "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_branch_metadata' and account_id=0"
-	var oldCatalogID, newCatalogID uint64
-	require.NoError(t, sys.QueryRowContext(ctx, catalogSQL).Scan(&oldCatalogID))
+	const catalogSQL = "select relname,rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname in ('mo_branch_metadata','mo_branch_restore_origin') and account_id=0 order by relname"
+	catalogTables := queryStringRows(t, ctx, sys, catalogSQL)
+	require.Len(t, catalogTables, 2)
 	const tablesSQL = "select relname,rel_id from mo_catalog.mo_tables where reldatabase=database() order by relname"
 	tables := queryStringRows(t, ctx, tenant, tablesSQL)
 	edgesSQL := fmt.Sprintf(
@@ -349,8 +349,7 @@ func TestDataBranchMergeAfterSystemAccountRestore(t *testing.T) {
 	execSQLDB(t, ctx, sys, "create snapshot sys_before_branch_catalog_restore for account sys")
 	execSQLDB(t, ctx, sys, "restore account sys {snapshot='sys_before_branch_catalog_restore'}")
 	execSQLDB(t, ctx, sys, "drop snapshot sys_before_branch_catalog_restore")
-	require.NoError(t, sys.QueryRowContext(ctx, catalogSQL).Scan(&newCatalogID))
-	require.NotEqual(t, oldCatalogID, newCatalogID)
+	require.Equal(t, catalogTables, queryStringRows(t, ctx, sys, catalogSQL))
 	require.Equal(t, tables, queryStringRows(t, ctx, tenant, tablesSQL))
 	require.Equal(t, edges, queryStringRows(t, ctx, sys, edgesSQL))
 

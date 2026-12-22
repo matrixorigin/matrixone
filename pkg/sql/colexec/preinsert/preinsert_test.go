@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -232,7 +233,7 @@ func TestPreInsertHasAutoCol(t *testing.T) {
 	}).AnyTimes()
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
-	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(111111), nil).AnyTimes()
+	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil).AnyTimes()
 
 	proc := testutil.NewProc(t)
 	proc.Base.TxnClient = txnClient
@@ -369,7 +370,7 @@ func TestPreInsertCallRejectsZeroTemporalExpressionsInStrictNoZeroDateMode(t *te
 
 			_, err := pre.Call(proc)
 			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValueForField))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue))
 
 			pre.Free(proc, false, err)
 			child.Free(proc, false, nil)
@@ -495,7 +496,7 @@ func TestPreInsertIsUpdate(t *testing.T) {
 	}).AnyTimes()
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
-	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(111111), nil).AnyTimes()
+	incrService.EXPECT().InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil).AnyTimes()
 
 	proc := testutil.NewProc(t)
 	proc.Base.TxnClient = txnClient
@@ -670,9 +671,9 @@ func TestGenAutoIncrColRefreshesStaleTableID(t *testing.T) {
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	gomock.InOrder(
 		incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), uint32(5), txnOperator, gomock.Any(), 1, int64(1)).
-			Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100")),
+			Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100")),
 		incrService.EXPECT().InsertValues(gomock.Any(), uint64(200), uint32(5), txnOperator, gomock.Any(), 1, int64(1)).
-			Return(uint64(111111), nil),
+			Return(incrservice.GeneratedIDs{First: 111111, Last: 111111}, nil),
 	)
 
 	proc := testutil.NewProc(t)
@@ -733,7 +734,7 @@ func TestGenAutoIncrColReturnsRetryWhenDefinitionStillChanged(t *testing.T) {
 
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), gomock.Any(), txnOperator, gomock.Any(), 1, int64(1)).
-		Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100"))
+		Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100"))
 
 	proc := testutil.NewProc(t)
 	proc.Ctx = ctx
@@ -781,7 +782,7 @@ func TestGenAutoIncrColKeepsTemporaryTableBehavior(t *testing.T) {
 	eng := mock_frontend.NewMockEngine(ctrl)
 	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
 	incrService.EXPECT().InsertValues(gomock.Any(), uint64(100), gomock.Any(), txnOperator, gomock.Any(), 1, int64(1)).
-		Return(uint64(0), moerr.NewNoSuchTableNoCtx("", "100"))
+		Return(incrservice.GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", "100"))
 
 	proc := testutil.NewProc(t)
 	proc.Ctx = ctx
@@ -860,13 +861,13 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			gomock.InOrder(
 				incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(0), op, "id").Return(oldest, nil),
 				incr.EXPECT().InsertValues(gomock.Any(), uint64(42), uint32(0), op, gomock.Any(), 2, int64(2)).
-					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (uint64, error) {
+					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
 						// The batch uses the last ID of the old range and the first
 						// of the new one; allocation has advanced before the probe.
 						cols[0].CleanOnlyData()
 						require.NoError(t, vector.AppendFixed(cols[0], int64(99), false, proc.Mp()))
 						require.NoError(t, vector.AppendFixed(cols[0], int64(100), false, proc.Mp()))
-						return uint64(99), nil
+						return incrservice.GeneratedIDs{First: 99, Last: 100}, nil
 					}),
 				rel.EXPECT().PrimaryKeysMayBeUpserted(gomock.Any(), types.TimestampToTS(oldest), types.TimestampToTS(snapshot), bat, int32(0)).
 					DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, _ int32) (bool, error) {
@@ -886,9 +887,136 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			err := genAutoIncrCol(bat, proc, pre)
 			if conflict {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), err)
+				require.Zero(t, proc.GetStatementFirstGeneratedID())
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, uint64(99), proc.GetStatementFirstGeneratedID())
+				require.Equal(t, uint64(100), proc.GetStatementLastInsertID())
 			}
+		})
+	}
+}
+
+// Count history probes in PreInsert. The SQL retry counter measures full
+// statement replays, which occur outside this operator.
+func TestGenAutoIncrColHistoryProbes(t *testing.T) {
+	probeErr := moerr.NewFileNotFoundNoCtx("history")
+	for _, tc := range []struct {
+		name           string
+		positiveProbes int
+		wantProbes     int
+		compositePK    bool
+		otherAutoCol   bool
+		cancel         bool
+		probeErr       error
+		wantRetry      bool
+	}{
+		{name: "clear", wantProbes: 1},
+		{name: "gap", positiveProbes: 2, wantProbes: 3},
+		{name: "255_positive", positiveProbes: 255, wantProbes: 256},
+		{name: "256_positive", positiveProbes: 256, wantProbes: 256, wantRetry: true},
+		{name: "257_positive", positiveProbes: 257, wantProbes: 256, wantRetry: true},
+		{name: "composite_pk", positiveProbes: 2, wantProbes: 1, compositePK: true, wantRetry: true},
+		{name: "other_auto_column", positiveProbes: 2, wantProbes: 1, otherAutoCol: true, wantRetry: true},
+		{name: "canceled_after_positive", positiveProbes: 1, wantProbes: 1, cancel: true},
+		{name: "canceled_at_limit", positiveProbes: 256, wantProbes: 256, cancel: true},
+		{name: "history_error_after_positive", positiveProbes: 1, wantProbes: 2, probeErr: probeErr},
+		{name: "history_retry_signal", positiveProbes: 1, wantProbes: 2, probeErr: moerr.NewTxnNeedRetry(context.Background())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			incr := mock_frontend.NewMockAutoIncrementService(ctrl)
+			proc := testutil.NewProc(t)
+			ctx, cancel := context.WithCancel(proc.Ctx)
+			defer cancel()
+			proc.Ctx = ctx
+			proc.Base.TxnOperator = op
+			proc.Base.IncrService = incr
+			proc.Base.SessionInfo.StorageEngine = eng
+			proc.SetLastInsertID(5)
+			proc.ResetStatementInsertIDs()
+
+			pre := &PreInsert{
+				ColOffset: 1, SchemaName: "db", Attrs: []string{"id", "other"}, EstimatedRowCount: 1,
+				TableDef: &plan.TableDef{
+					Name: "t", TblId: 42, AutoIncrEpoch: 3,
+					Cols: []*plan.ColDef{
+						{Name: "id", Typ: i32typ},
+						{Name: "other", Typ: plan.Type{AutoIncr: tc.otherAutoCol}},
+					},
+					Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+				},
+			}
+			if tc.compositePK {
+				pre.TableDef.Pkey.PkeyColName = catalog.CPrimaryKeyColName
+				pre.TableDef.Pkey.Names = append(pre.TableDef.Pkey.Names, "other")
+			}
+			pre.ctr.tblId = 42
+			bat := batch.NewWithSize(3)
+			bat.Vecs[0] = testutil.MakeInt64Vector([]int64{77}, nil, proc.Mp())
+			bat.Vecs[1] = testutil.MakeInt64Vector([]int64{0}, []uint64{0}, proc.Mp())
+			bat.Vecs[2] = testutil.MakeInt64Vector([]int64{88}, nil, proc.Mp())
+			defer bat.Clean(proc.Mp())
+			bat.SetRowCount(1)
+
+			const firstID = int64(100)
+			snapshot := timestamp.Timestamp{PhysicalTime: 50}
+			workspace := mock_frontend.NewMockWorkspace(ctrl)
+			op.EXPECT().GetWorkspace().Return(workspace).Times(tc.wantProbes)
+			op.EXPECT().SnapshotTS().Return(snapshot).Times(tc.wantProbes)
+			eng.EXPECT().Database(ctx, "db", op).Return(db, nil).Times(tc.wantProbes)
+			db.EXPECT().Relation(ctx, "t", nil).Return(rel, nil).Times(tc.wantProbes)
+			for i := 0; i < tc.wantProbes; i++ {
+				candidate := firstID + int64(i)
+				// After the first candidate the cache exposes a newer range.
+				allocated := timestamp.Timestamp{PhysicalTime: int64(10 + min(i, 1))}
+				gomock.InOrder(
+					incr.EXPECT().GetLastAllocateTS(ctx, uint64(42), uint32(3), op, "id").Return(allocated, nil),
+					incr.EXPECT().InsertValues(ctx, uint64(42), uint32(3), op, bat.Vecs[1:], 1, int64(1)).
+						DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
+							require.True(t, cols[0].AllNull())
+							vector.MustFixedColWithTypeCheck[int64](cols[0])[0] = candidate
+							cols[0].SetNulls(nil)
+							return incrservice.GeneratedIDs{First: uint64(candidate), Last: uint64(candidate)}, nil
+						}),
+					rel.EXPECT().PrimaryKeysMayBeUpserted(ctx, types.TimestampToTS(allocated), types.TimestampToTS(snapshot), bat, int32(1)).
+						DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, idx int32) (bool, error) {
+							require.Equal(t, candidate, vector.MustFixedColWithTypeCheck[int64](got.GetVector(idx))[0])
+							require.False(t, got.GetVector(idx).AllNull())
+							if tc.cancel && i == tc.wantProbes-1 {
+								cancel()
+							}
+							if i < tc.positiveProbes {
+								return true, nil
+							}
+							return false, tc.probeErr
+						}),
+				)
+			}
+			err := genAutoIncrCol(bat, proc, pre)
+			require.Equal(t, []int64{77}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+			require.Equal(t, []int64{88}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[2]))
+			wantLastID := uint64(5)
+			wantStatementID := uint64(0)
+			switch {
+			case tc.wantRetry:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+			case tc.cancel:
+				require.ErrorIs(t, err, context.Canceled)
+			case tc.probeErr != nil:
+				require.ErrorIs(t, err, tc.probeErr)
+			default:
+				require.NoError(t, err)
+				wantLastID = uint64(firstID + int64(tc.wantProbes-1))
+				wantStatementID = wantLastID
+			}
+			require.Equal(t, wantLastID, proc.GetLastInsertID())
+			require.Equal(t, wantStatementID, proc.GetStatementFirstGeneratedID())
+			require.Equal(t, wantStatementID, proc.GetStatementLastInsertID())
 		})
 	}
 }

@@ -3613,11 +3613,15 @@ func d256IntDivViaD128(v1, v2 []types.Decimal256, rs []int64, scale, scaleAdj in
 
 	// Branchless prescan: check if all D256 divisors (narrowed to D128) fit in 64 bits.
 	d256DivFit64 := func(vs []types.Decimal256, n int) bool {
-		var acc uint64
 		for i := 0; i < n; i++ {
-			acc |= vs[i].B64_127 + 1
+			if vs[i].B64_127 != 0 && vs[i].B64_127 != ^uint64(0) {
+				return false
+			}
+			if vs[i].B64_127 == ^uint64(0) && vs[i].B0_63 == 0 {
+				return false
+			}
 		}
-		return acc <= 1
+		return true
 	}
 
 	divOneFallback := func(x, y types.Decimal128, dst *int64, idx uint64) error {

@@ -91,6 +91,7 @@ const (
 	// Group 2: numeric and functions
 	ErrDivByZero                   uint16 = 20200
 	ErrOutOfRange                  uint16 = 20201
+	ErrTruncatedWrongValue         uint16 = 20208
 	ErrDataTruncated               uint16 = 20202
 	ErrInvalidArg                  uint16 = 20203
 	ErrTruncatedWrongValueForField uint16 = 20204
@@ -126,11 +127,19 @@ const (
 	ErrViewSelectTmpTable   uint16 = 20324
 	ErrCannotConvertString  uint16 = 20337
 	// Keep the serialized code distinct from errors already allocated on main.
-	ErrDupValueInType uint16 = 20353
+	ErrDupValueInType          uint16 = 20353
+	ErrInvalidJSONPathWildcard uint16 = 20340
+	ErrInvalidJSONPath         uint16 = 20359
 
 	ErrInvalidJSONTextInParam uint16 = 20366
 
-	ErrDropNonExistsTable uint16 = 20345
+	ErrDropNonExistsTable    uint16 = 20345
+	ErrBadNullError          uint16 = 20364
+	ErrGeneratedColumnValue  uint16 = 20361
+	ErrUngroupedColumn       uint16 = 20362
+	ErrUnsupportedPS         uint16 = 20367
+	ErrLocalInfileDisabled   uint16 = 20360
+	ErrAggregateWithoutGroup uint16 = 20363
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -210,6 +219,7 @@ const (
 	ErrTableMustHaveAVisibleColumn              uint16 = 20474
 	ErrKeyDoesNotExist                          uint16 = 20475
 	ErrMaxPreparedStmtCountReached              uint16 = 20476
+	ErrTruncateIllegalFK                        uint16 = 20477
 
 	// Group 5: rpc errors
 	//
@@ -305,6 +315,9 @@ const (
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
 
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20650
+	ErrCantChangeTxn                    uint16 = 20651
+
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
 	ErrDeadLockDetected uint16 = 20701
@@ -360,6 +373,12 @@ const (
 	ErrTooManyParameter                    uint16 = 20824
 	ErrCteMemoryQuotaExceeded              uint16 = 20825
 
+	ErrOnlyOnRangeListPartition     uint16 = 20833
+	ErrAddPartitionNoNewPartition   uint16 = 20834
+	ErrCoalesceOnlyOnHashPartition  uint16 = 20835
+	ErrCoalescePartitionNoPartition uint16 = 20836
+	ErrDropLastPartition            uint16 = 20837
+
 	// Group 9: streaming
 	ErrUnsupportedOption   uint16 = 20901
 	ErrInvalidValue        uint16 = 20902
@@ -375,6 +394,9 @@ const (
 	// mo-tester wraps it as java.sql.DataTruncation (prepending "Data
 	// truncation: " to the message), which the BVT result files reflect.
 	ErrCastWidthExceeded uint16 = 20907
+	ErrSelectIntoRows    uint16 = 20908
+	ErrSelectIntoColumns uint16 = 20909
+	ErrSecureFilePriv    uint16 = 20910
 
 	// Group 10: skip list
 	ErrKeyAlreadyExists uint16 = 21001
@@ -437,13 +459,24 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
+	ErrSelectIntoRows:              {ER_TOO_MANY_ROWS, []string{"42000"}, "Result consisted of more than one row"},
+	ErrSecureFilePriv:              {ER_OPTION_PREVENTS_STATEMENT, []string{MySQLDefaultSqlState}, "The server is running with the --secure-file-priv option so it cannot execute this statement"},
+	ErrSelectIntoColumns:           {ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, []string{"21000"}, "The used SELECT statements have a different number of columns"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
+	ErrTruncatedWrongValue:         {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Truncated incorrect %-.64s value: '%-.128s'"},
 	ErrTruncatedWrongValueForField: {ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, []string{MySQLDefaultSqlState}, "truncated type %s value %s for column %s, %d"},
 	ErrTooBigPrecision:             {ER_TOO_BIG_PRECISION, []string{"42000", "S1009"}, "Too-big precision %d specified for '%-.192s'. Maximum is %d."},
 	ErrRegexpIllegalArgument:       {ER_REGEXP_ILLEGAL_ARGUMENT, []string{MySQLDefaultSqlState}, "Illegal argument to a regular expression."},
 
 	// Group 3: invalid input
+	ErrLocalInfileDisabled:   {ER_CLIENT_LOCAL_FILES_DISABLED, []string{"42000"}, "Loading local data is disabled; this must be enabled on both the client and server sides"},
+	ErrUnsupportedPS:         {ER_UNSUPPORTED_PS, []string{MySQLDefaultSqlState}, "This command is not supported in the prepared statement protocol yet"},
+	ErrBadNullError:          {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
+	ErrGeneratedColumnValue:  {ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, []string{"HY000"}, "The value specified for generated column '%s' in table '%s' is not allowed."},
+	ErrUngroupedColumn:       {ER_WRONG_FIELD_WITH_GROUP, []string{"42000"}, "SQL syntax error: column %q must appear in the GROUP BY clause or be used in an aggregate function"},
+	ErrAggregateWithoutGroup: {ER_MIX_OF_GROUP_FUNC_AND_FIELDS, []string{"42000"}, "SQL syntax error: column %q must appear in the GROUP BY clause or be used in an aggregate function"},
+
 	ErrBadConfig:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid configuration: %s"},
 	ErrInvalidInput:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid input: %s"},
 	ErrDupValueInType:       {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
@@ -479,7 +512,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
-	ErrInvalidJSONTextInParam: {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
+	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -547,13 +582,14 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCantDropFieldOrKey:                       {ER_CANT_DROP_FIELD_OR_KEY, []string{"42000"}, "Can't DROP '%-.192s'; check that column/key exists"},
 	ErrTableMustHaveColumns:                     {ER_TABLE_MUST_HAVE_COLUMNS, []string{"42000"}, "A table must have at least 1 column"},
 	ErrCantRemoveAllFields:                      {ER_CANT_REMOVE_ALL_FIELDS, []string{"42000"}, "You can't delete all columns with ALTER TABLE; use DROP TABLE instead"},
+	ErrTruncateIllegalFK:                        {ER_TRUNCATE_ILLEGAL_FK, []string{"42000"}, "Cannot truncate a table referenced in a foreign key constraint ('%s')"},
 	ErrFkColumnCannotDrop:                       {ER_FK_COLUMN_CANNOT_DROP, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s'"},
 	ErrFkColumnCannotDropChild:                  {ER_FK_COLUMN_CANNOT_DROP_CHILD, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrDependentByPartitionFunction:             {ER_DEPENDENT_BY_PARTITION_FUNC, []string{MySQLDefaultSqlState}, "Column '%s' has a partitioning function dependency and cannot be dropped or renamed"},
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
-	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
+	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED_2, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
 	ErrDuplicateKeyName:                         {ER_DUP_KEYNAME, []string{"42000"}, "Duplicate foreign key constraint name '%-.192s'"},
 	ErrFKNoReferencedRow2:                       {ER_NO_REFERENCED_ROW_2, []string{"23000"}, "Cannot add or update a child row: a foreign key constraint fails"},
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
@@ -624,6 +660,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionInvalid:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid sync protection request"},
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
 
+	ErrCantExecuteInReadOnlyTransaction: {ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, []string{"25006"}, "Cannot execute statement in a READ ONLY transaction."},
+	ErrCantChangeTxn:                    {ER_CANT_CHANGE_TX_CHARACTERISTICS, []string{"25001"}, "Transaction characteristics can't be changed while a transaction is in progress"},
+
 	// Group 7: lock service
 	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
 	ErrLockTableBindChanged:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table bind changed"},
@@ -658,13 +697,19 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUniqueKeyNeedAllFieldsInPf:          {ER_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF, []string{MySQLDefaultSqlState}, "A %-.192s must include all columns in the table's partitioning function"},
 	ErrPartitionMaxvalue:                   {ER_PARTITION_MAXVALUE_ERROR, []string{MySQLDefaultSqlState}, "MAXVALUE can only be used in last partition definition"},
 	ErrRangeNotIncreasing:                  {ER_RANGE_NOT_INCREASING_ERROR, []string{MySQLDefaultSqlState}, "VALUES LESS THAN value must be strictly increasing for each partition"},
-	ErrCheckRecursiveLevel:                 {ErrCheckRecursiveLevel, []string{MySQLDefaultSqlState}, "recursive level out of range"},
+	ErrCheckRecursiveLevel:                 {ER_CTE_MAX_RECURSION_DEPTH, []string{MySQLDefaultSqlState}, "recursive level out of range"},
 	ErrSameNamePartitionField:              {ER_SAME_NAME_PARTITION_FIELD, []string{MySQLDefaultSqlState}, "Duplicate partition field name '%-.192s'"},
 	ErrMaxvalueInValuesIn:                  {ER_MAXVALUE_IN_VALUES_IN, []string{MySQLDefaultSqlState}, "Cannot use MAXVALUE as value in VALUES IN"},
 	ErrRowSinglePartitionField:             {ER_ROW_SINGLE_PARTITION_FIELD_ERROR, []string{MySQLDefaultSqlState}, "Row expressions in VALUES IN only allowed for multi-field column partitioning"},
 	ErrTooManyPartitionFuncFields:          {ER_TOO_MANY_PARTITION_FUNC_FIELDS_ERROR, []string{MySQLDefaultSqlState}, "Too many fields in '%-.192s'"},
 	ErrTooManyParameter:                    {ER_PS_MANY_PARAM, []string{MySQLDefaultSqlState}, "Prepared statement contains too many placeholders"},
 	ErrCteMemoryQuotaExceeded:              {ErrCteMemoryQuotaExceeded, []string{MySQLDefaultSqlState}, "recursive CTE memory quota exceeded on this CN: projected %d bytes, query limit %d bytes; increase @@cte_max_memory_bytes or rewrite the query to converge"},
+
+	ErrOnlyOnRangeListPartition:     {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
+	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
+	ErrCoalesceOnlyOnHashPartition:  {ER_COALESCE_ONLY_ON_HASH_PARTITION, []string{MySQLDefaultSqlState}, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
+	ErrCoalescePartitionNoPartition: {ER_COALESCE_PARTITION_NO_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be coalesced"},
+	ErrDropLastPartition:            {ER_DROP_LAST_PARTITION, []string{MySQLDefaultSqlState}, "Cannot remove all partitions, use DROP TABLE instead"},
 
 	// Group 9: streaming
 	ErrUnsupportedOption:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported option %s"},
@@ -1150,6 +1195,10 @@ func NewInvalidArg(ctx context.Context, arg string, val any) *Error {
 	return newError(ctx, ErrInvalidArg, arg, msg)
 }
 
+func NewTruncatedWrongValue(ctx context.Context, typ, value string) *Error {
+	return newError(ctx, ErrTruncatedWrongValue, typ, value)
+}
+
 func NewTruncatedValueForField(ctx context.Context, t, v, c string, idx int) *Error {
 	return newError(ctx, ErrTruncatedWrongValueForField, t, v, c, idx)
 }
@@ -1201,6 +1250,14 @@ func NewInvalidJSONTextInParam(ctx context.Context, argument int, function strin
 	return newError(ctx, ErrInvalidJSONTextInParam, argument, function)
 }
 
+func NewInvalidJSONPath(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPath)
+}
+
+func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPathWildcard)
+}
+
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
 }
@@ -1233,6 +1290,29 @@ func NewParseError(ctx context.Context, msg string) *Error {
 func NewConstraintViolationf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrConstraintViolation, msg)
+}
+
+func NewLocalInfileDisabled(ctx context.Context) *Error {
+	return newError(ctx, ErrLocalInfileDisabled)
+}
+
+func NewUnsupportedPS(ctx context.Context) *Error {
+	return newError(ctx, ErrUnsupportedPS)
+}
+
+func NewBadNullError(ctx context.Context, column string) *Error {
+	return newError(ctx, ErrBadNullError, column)
+}
+
+func NewGeneratedColumnValue(ctx context.Context, column, table string) *Error {
+	return newError(ctx, ErrGeneratedColumnValue, column, table)
+}
+
+func NewUngroupedColumn(ctx context.Context, column string, hasGroupBy bool) *Error {
+	if hasGroupBy {
+		return newError(ctx, ErrUngroupedColumn, column)
+	}
+	return newError(ctx, ErrAggregateWithoutGroup, column)
 }
 
 func NewConstraintViolation(ctx context.Context, msg string) *Error {
@@ -1704,6 +1784,13 @@ func NewBadFieldError(ctx context.Context, column, table string) *Error {
 	return newError(ctx, ErrBadFieldError, column, table)
 }
 
+// NewBadFieldErrorf keeps the planner diagnostic while reporting MySQL 1054.
+func NewBadFieldErrorf(ctx context.Context, format string, args ...any) *Error {
+	err := NewBadFieldError(ctx, "", "")
+	err.message = fmt.Sprintf(format, args...)
+	return err
+}
+
 func NewWrongDatetimeSpec(ctx context.Context, val string) *Error {
 	return newError(ctx, ErrWrongDatetimeSpec, val)
 }
@@ -1847,6 +1934,26 @@ func NewErrTooManyPartitionFuncFields(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrTooManyPartitionFuncFields, k)
 }
 
+func NewErrOnlyOnRangeListPartition(ctx context.Context, operation string) *Error {
+	return newError(ctx, ErrOnlyOnRangeListPartition, operation)
+}
+
+func NewErrAddPartitionNoNewPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrAddPartitionNoNewPartition)
+}
+
+func NewErrCoalesceOnlyOnHashPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrCoalesceOnlyOnHashPartition)
+}
+
+func NewErrCoalescePartitionNoPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrCoalescePartitionNoPartition)
+}
+
+func NewErrDropLastPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrDropLastPartition)
+}
+
 func NewErrTooManyPartitions(ctx context.Context) *Error {
 	return newError(ctx, ErrTooManyPartitions)
 }
@@ -1934,6 +2041,10 @@ func NewErrInvalidDefault(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrInvalidDefault, k)
 }
 
+func NewSelectIntoRows(ctx context.Context) *Error    { return newError(ctx, ErrSelectIntoRows) }
+func NewSecureFilePriv(ctx context.Context) *Error    { return newError(ctx, ErrSecureFilePriv) }
+func NewSelectIntoColumns(ctx context.Context) *Error { return newError(ctx, ErrSelectIntoColumns) }
+
 func NewErrCastWidthExceeded(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrCastWidthExceeded, msg)
 }
@@ -1960,6 +2071,10 @@ func NewErrTableMustHaveColumns(ctx context.Context) *Error {
 
 func NewErrCantRemoveAllFields(ctx context.Context) *Error {
 	return newError(ctx, ErrCantRemoveAllFields)
+}
+
+func NewErrTruncateIllegalFK(ctx context.Context, table string) *Error {
+	return newError(ctx, ErrTruncateIllegalFK, table)
 }
 
 func NewErrFkColumnCannotDropChild(ctx context.Context, oriColName any, childFKName any, childTableName any) *Error {
@@ -2085,4 +2200,12 @@ func init() {
 	SetContextFunc(func() context.Context { return context.Background() })
 	// Initialize the no-report context for high-frequency errors
 	noReportCtx = errutil.ContextWithNoReport(context.Background(), true)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
+	return newError(ctx, ErrCantChangeTxn)
 }

@@ -237,6 +237,60 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 	require.Zero(t, interpreter.lastAffectedRows)
 }
 
+func TestInterpreterMultiAssignmentSet(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql  string
+		a, b, c, n int64
+		wantError  bool
+	}{
+		{name: "earlier assignment is visible", sql: "set @a = 1, @b = @a", a: 1, b: 1},
+		{name: "local and user assignments are ordered", sql: "set @a = 2, n = @a, @b = n, n = n + 1, @c = n", a: 2, b: 2, c: 3, n: 3},
+		{name: "a failed RHS publishes no variables", sql: "set @a = 99, n = 12, @b = cast('invalid_json' as json)", a: 5, b: 7, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ses := newTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			proc := testutil.NewProcess(t)
+			compiler := ses.GetTxnCompileCtx()
+			compiler.execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
+			proc.SetResolveVariableFunc(compiler.ResolveVariable)
+			proc.SetResolveVariableIsBinFunc(compiler.ResolveVariableIsBin)
+			require.NoError(t, ses.SetUserDefinedVar("a", int64(5), ""))
+			require.NoError(t, ses.SetUserDefinedVar("b", int64(7), ""))
+			require.NoError(t, ses.SetUserDefinedVar("c", int64(0), ""))
+
+			back := &backgroundExecTest{}
+			back.init()
+			scopes := []map[string]interface{}{{"n": int64(0)}}
+			typeScopes := []map[string]plan.Type{{"n": {Id: int32(types.T_int64)}}}
+			interpreter := &Interpreter{
+				ctx: ctx, ses: ses, bh: back,
+				varScope: &scopes, varTypeScope: &typeScopes,
+				fmtctx: tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+			}
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			status, err := interpreter.interpret(stmt)
+			if tc.wantError {
+				require.Error(t, err)
+				require.Equal(t, SpNotOk, status)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, SpOk, status)
+			}
+			for name, want := range map[string]int64{"a": tc.a, "b": tc.b, "c": tc.c} {
+				variable, err := ses.GetUserDefinedVar(name)
+				require.NoError(t, err)
+				require.Equal(t, want, variable.Value, name)
+			}
+			require.Equal(t, tc.n, scopes[0]["n"])
+			require.Nil(t, compiler.execCtx.setVariables)
+		})
+	}
+}
+
 func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -299,4 +353,77 @@ func TestProcedurePreparedTransactionAdmissionUsesSavedMode(t *testing.T) {
 	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, back, blocked)
 	require.NoError(t, err)
 	require.False(t, allowed)
+}
+
+func TestInterpreterProcedureDoStrictResolution(t *testing.T) {
+	newInterpreter := func(t *testing.T, callerFoundRows, procFoundRows uint64) (*Session, *Interpreter) {
+		t.Helper()
+		ctx := t.Context()
+		ses := newTestSession(t, gomock.NewController(t))
+		t.Cleanup(func() { ses.Close() })
+		proc := testutil.NewProcess(t)
+		proc.SetFoundRows(callerFoundRows)
+		compiler := ses.GetTxnCompileCtx()
+		compiler.execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
+		proc.SetResolveVariableFunc(compiler.ResolveVariable)
+		proc.SetResolveVariableIsBinFunc(compiler.ResolveVariableIsBin)
+		require.NoError(t, ses.SetUserDefinedVar("seen", "untouched", ""))
+
+		back := &backgroundExecTest{}
+		back.init()
+		scopes := []map[string]interface{}{{"local_v": int64(40)}}
+		typeScopes := []map[string]plan.Type{{"local_v": {Id: int32(types.T_int64)}}}
+		interpreter := &Interpreter{
+			ctx:          ctx,
+			ses:          ses,
+			bh:           back,
+			varScope:     &scopes,
+			varTypeScope: &typeScopes,
+			procedure:    &procedureExecutionScope{foundRows: procFoundRows},
+			fmtctx:       tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+		}
+		return ses, interpreter
+	}
+
+	t.Run("undeclared bare name fails without mutating user var or caller count", func(t *testing.T) {
+		for _, sql := range []string{
+			"do @seen := missing_local",
+			"do missing_local",
+		} {
+			ses, interpreter := newInterpreter(t, 6, 3)
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			status, err := interpreter.interpret(stmt)
+			require.Error(t, err, sql)
+			require.Equal(t, SpNotOk, status, sql)
+
+			seen, err := ses.GetUserDefinedVar("seen")
+			require.NoError(t, err)
+			require.Equal(t, "untouched", seen.Value)
+			require.Equal(t, uint64(6), ses.GetTxnCompileCtx().GetProcess().GetFoundRows())
+		}
+	})
+
+	t.Run("declared local and found_rows succeed", func(t *testing.T) {
+		ses, interpreter := newInterpreter(t, 6, 3)
+		interpreter.setAffectedRows(9)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "do @seen := local_v, @fr := found_rows()", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		status, err := interpreter.interpret(stmt)
+		require.NoError(t, err)
+		require.Equal(t, SpOk, status)
+
+		seen, err := ses.GetUserDefinedVar("seen")
+		require.NoError(t, err)
+		require.Equal(t, int64(40), seen.Value)
+		fr, err := ses.GetUserDefinedVar("fr")
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), fr.Value)
+		require.Equal(t, uint64(6), ses.GetTxnCompileCtx().GetProcess().GetFoundRows())
+		require.Zero(t, interpreter.lastAffectedRows)
+	})
 }

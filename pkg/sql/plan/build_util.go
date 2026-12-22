@@ -389,6 +389,12 @@ func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
 	scale, ok := textColumnCollationScale(collation)
 	if ok {
 		typ.Scale = scale
+		// CREATE and ALTER must agree on the matcher when checking whether
+		// a character column can be widened in place.
+		switch collation {
+		case "utf8mb4_general_ci", "utf8mb4_unicode_ci":
+			typ.EnumEncoding = uint32(types.CharsetUTF8)
+		}
 	}
 	return ok
 }
@@ -418,9 +424,12 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 	semanticExpr := unwrapParenExpr(expr)
 
 	colNameOrigin := col.Name.ColNameOrigin()
-	if typ.Id == int32(types.T_json) {
+	// MySQL accepts JSON defaults as parenthesized expressions. Keep bare
+	// literals on the existing rejection path and bind expressions normally.
+	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
+	if typ.Id == int32(types.T_json) && !isExpressionDefault {
 		if semanticExpr != nil && !isNullAstExpr(semanticExpr) {
-			return nil, moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("JSON column '%s' cannot have default value", colNameOrigin))
+			return nil, moerr.NewErrBlobCantHaveDefault(proc.Ctx, colNameOrigin)
 		}
 	}
 	if isGeometryPlanType(&typ) {
@@ -442,7 +451,6 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 			OriginString: "",
 		}, nil
 	}
-	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
 	var enumLiteralDefault, setLiteralDefault, ordinalLiteral bool
 	if typ.Id == int32(types.T_enum) && validateLiteralDefault && !isExpressionDefault {
 		enumLiteralDefault, ordinalLiteral = mysqlSpecialDefaultLiteral(semanticExpr)
@@ -970,7 +978,7 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	if gen.GetExpr() == nil {
 		return false
 	}
-	ctx = schemaExprRebindContext(ctx, gen.Expr)
+	bindCtx := schemaExprRebindContext(ctx, gen.Expr)
 	normalize := func(expr *Expr) *Expr {
 		out := DeepCopyExpr(expr)
 		_ = visitPlanExprTree(out, func(node *Expr) error {
@@ -1007,9 +1015,10 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		normalized, changed, err := normalizeCatalogColumnExpr(ctx, bound)
 		return err == nil && changed && proto.Equal(saved, normalize(normalized))
 	}
-	// A declaration can have been bound before or after the precision fix.
-	// Prove an exact binding in either mode, including the overload and casts.
-	if matches(ctx, cols) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true), cols) {
+	// Reproduce saved epoch conversions before comparing the full binding.
+	// Mixed temporal comparisons changed independently, so try both modes
+	// without changing the overload, input casts or assignment cast proof.
+	if matches(bindCtx, cols) || matches(context.WithValue(bindCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 		return true
 	}
 
@@ -1029,7 +1038,7 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	input.Typ.Scale = gen.Expr.Typ.Scale
 	inputs := slices.Clone(cols)
 	inputs[ref.ColPos] = &input
-	return matches(ctx, inputs)
+	return matches(bindCtx, inputs)
 }
 
 func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {

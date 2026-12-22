@@ -49,20 +49,45 @@ func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
 }
 
 type legacyStrToDateBindingKey struct{}
+type legacyPeriodBindingKey struct{}
+type legacyEpochBindingKey struct{}
 
-// Rebinding the original schema SQL must keep the calendar mode of its
-// persisted STR_TO_DATE calls. The released binder used the same mode for
-// every call in an expression.
+// Restore the saved calendar, period and epoch rules when rebinding schema SQL.
+// The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
-	var legacy bool
+	var legacyStrToDate, legacyPeriod, legacyEpoch bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
-		id, _ := function.DecodeOverloadID(call.GetFunc().GetObj())
-		legacy = legacy || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		obj := call.GetFunc().GetObj()
+		id, slot := function.DecodeOverloadID(obj)
+		if id == function.FROM_UNIXTIME {
+			switch slot {
+			case 0, 4:
+				// Only the released matcher coerced text to integer seconds.
+				if len(call.Args) > 0 {
+					if cast := catalogImplicitCast(call.Args[0]); cast != nil && types.T(cast.Args[0].Typ.Id).IsMySQLString() {
+						legacyEpoch = true
+					}
+				}
+			case 2, 3:
+				legacyEpoch = legacyEpoch || node.Typ.Width == 0
+			case 6, 7:
+				// Fresh fractional formatters wrap the one-argument call.
+				legacyEpoch = true
+			}
+		}
+		legacyStrToDate = legacyStrToDate || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		legacyPeriod = legacyPeriod || function.IsLegacyPeriodOverload(obj)
 		return nil
 	})
-	if legacy {
-		return context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	if legacyEpoch {
+		ctx = context.WithValue(ctx, legacyEpochBindingKey{}, true)
+	}
+	if legacyStrToDate {
+		ctx = context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	}
+	if legacyPeriod {
+		ctx = context.WithValue(ctx, legacyPeriodBindingKey{}, true)
 	}
 	return ctx
 }

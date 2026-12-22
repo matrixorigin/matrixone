@@ -379,10 +379,29 @@ func checkIfNeedReGenAutoIncrCol(bat *batch.Batch, preInsert *PreInsert) map[str
 	return needCheck
 }
 
+// Limit positive history probes per attempt so a conservative result can
+// periodically fall back to the statement retry path and refresh the snapshot.
+const maxAutoPKProbes = 256
+
+func canRegenerateAutoPK(bat *batch.Batch, preInsert *PreInsert, idx int) bool {
+	if bat.RowCount() != 1 || len(preInsert.TableDef.Pkey.Names) != 1 {
+		return false
+	}
+	// InsertValues touches every auto column. Regenerate only when the
+	// rejected key is the sole auto column in the input.
+	for i, col := range preInsert.TableDef.Cols {
+		if i != idx && col.Typ.AutoIncr {
+			return false
+		}
+	}
+	return true
+}
+
 func genAutoIncrCol(bat *batch.Batch, proc *proc, preInsert *PreInsert) error {
 	eng := proc.Base.SessionInfo.StorageEngine
 	currentTxn := proc.Base.TxnOperator
 	retriedWithFreshTableID := false
+	conflicts := 0
 
 retryInsertValues:
 	tableID := preInsert.ctr.tblId
@@ -400,7 +419,22 @@ retryInsertValues:
 		lastAllocateTSMap[col] = ts
 	}
 
-	lastInsertValue, err := proc.GetIncrService().InsertValues(
+	// InsertValues clears nulls in place. Preserve the generated positions
+	// only for mixed input on conflict-aware statements.
+	var candidates *vector.Vector
+	var positions *nulls.Nulls
+	if !preInsert.IsOldUpdate && !preInsert.IsNewUpdate {
+		for i, col := range preInsert.TableDef.Cols {
+			if col.Typ.AutoIncr && !col.Hidden && i < len(preInsert.Attrs) {
+				candidates = bat.Vecs[int(preInsert.ColOffset)+i]
+				if n := candidates.GetNulls().Count(); proc.TracksConflictIDs() && n > 0 && n < bat.RowCount() {
+					positions = candidates.GetNulls().Clone()
+				}
+				break
+			}
+		}
+	}
+	generated, err := proc.GetIncrService().InsertValues(
 		proc.Ctx,
 		tableID,
 		preInsert.TableDef.AutoIncrEpoch,
@@ -454,26 +488,34 @@ retryInsertValues:
 		for col, idx := range needReCheck {
 			fromTs := types.TimestampToTS(lastAllocateTSMap[col])
 			toTs := types.TimestampToTS(proc.Base.TxnOperator.SnapshotTS())
-			if mayChanged, err := rel.PrimaryKeysMayBeUpserted(proc.Ctx, fromTs, toTs, bat, preInsert.ColOffset+int32(idx)); err == nil {
-				if mayChanged {
-					return moerr.NewTxnNeedRetry(proc.Ctx)
-				}
-			} else {
+			keyIndex := preInsert.ColOffset + int32(idx)
+			mayChanged, err := rel.PrimaryKeysMayBeUpserted(proc.Ctx, fromTs, toTs, bat, keyIndex)
+			if err != nil {
 				return err
 			}
+			if !mayChanged {
+				continue
+			}
+			if !canRegenerateAutoPK(bat, preInsert, idx) {
+				return moerr.NewTxnNeedRetry(proc.Ctx)
+			}
+			if err := proc.Ctx.Err(); err != nil {
+				return err
+			}
+			conflicts++
+			if conflicts >= maxAutoPKProbes {
+				return moerr.NewTxnNeedRetry(proc.Ctx)
+			}
+			// Restore the generated input and capture the allocation timestamp
+			// again. The next candidate may come from a newer reservation.
+			bat.GetVector(keyIndex).GetNulls().Add(0)
+			goto retryInsertValues
 		}
 	}
 
-	// A zero return means this table generated no user-visible auto-increment
-	// value: nothing was generated, or only the hidden fake primary key of a
-	// PK-less table (the hidden fulltext/vector index tables among them) was
-	// (#29903). It publishes nothing, so it neither clobbers the base table's
-	// value nor reports a value the statement did not generate. A generated
-	// value becomes this statement's OK-packet insert id and the
-	// session-visible LAST_INSERT_ID. Parallel scopes of one statement share
-	// the process state; the largest generated value is published to both.
-	if lastInsertValue != 0 {
-		proc.SetStatementLastInsertIDIfLater(lastInsertValue)
+	if candidates != nil && (proc.TracksConflictIDs() || generated.First == 0) {
+		proc.RecordInsertCandidates(candidates, positions, generated)
 	}
+	proc.PublishStatementGeneratedIDs(generated)
 	return nil
 }

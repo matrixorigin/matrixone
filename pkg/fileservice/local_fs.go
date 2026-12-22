@@ -818,7 +818,7 @@ func (l *LocalFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry,
 			if strings.HasPrefix(name, ".") {
 				continue
 			}
-			info, ok, err := localDirEntryInfo(entry)
+			info, ok, err := localDirEntryInfo(nativePath, entry)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -826,18 +826,10 @@ func (l *LocalFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry,
 			if !ok {
 				continue
 			}
-			fileSize := info.Size()
-			contentSize := l.contentSize(fileSize)
-
-			isDir, err := entryIsDir(nativePath, name, info)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
 			if !yield(&DirEntry{
 				Name:  name,
-				IsDir: isDir,
-				Size:  contentSize,
+				IsDir: info.IsDir(),
+				Size:  l.contentSize(info.Size()),
 			}, nil) {
 				return
 			}
@@ -1145,7 +1137,7 @@ func (l *LocalFS) Cost() *CostAttr {
 	}
 }
 
-func localDirEntryInfo(entry os.DirEntry) (fs.FileInfo, bool, error) {
+func localDirEntryInfo(dir string, entry os.DirEntry) (fs.FileInfo, bool, error) {
 	info, err := entry.Info()
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1153,26 +1145,14 @@ func localDirEntryInfo(entry os.DirEntry) (fs.FileInfo, bool, error) {
 		}
 		return nil, false, err
 	}
-	return info, true, nil
-}
-
-func entryIsDir(path string, name string, entry fs.FileInfo) (bool, error) {
-	if entry.IsDir() {
-		return true, nil
-	}
-	if entry.Mode().Type()&fs.ModeSymlink > 0 {
-		// Follow the symlink to check if the target is a directory
-		targetPath := filepath.Join(path, name)
-		stat, err := os.Stat(targetPath)
-		if err != nil {
-			// Treat broken or problematic symlinks as non-directories
-			// This includes non-existent targets and permission errors
-			return false, nil
+	if info.Mode()&fs.ModeSymlink != 0 {
+		// List and StatFile must describe the same target. Keep unresolved
+		// links visible as non-directories, as before.
+		if target, err := os.Stat(filepath.Join(dir, entry.Name())); err == nil {
+			return target, true, nil
 		}
-		// os.Stat follows symlinks, so stat.IsDir() tells us if the final target is a directory
-		return stat.IsDir(), nil
 	}
-	return false, nil
+	return info, true, nil
 }
 
 // open for read and write, raw os.File API.

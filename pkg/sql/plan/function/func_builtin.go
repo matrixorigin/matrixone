@@ -1701,9 +1701,11 @@ func builtInPurgeLog(parameters []*vector.Vector, result vector.FunctionResultWr
 func builtInDatabase(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
+	// MySQL: DATABASE() / SCHEMA() return NULL when there is no default database.
+	db := proc.GetSessionInfo().GetDatabase()
+	isNull := len(db) == 0
 	for i := uint64(0); i < uint64(length); i++ {
-		db := proc.GetSessionInfo().GetDatabase()
-		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(db), false); err != nil {
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(db), isNull); err != nil {
 			return err
 		}
 	}
@@ -2221,31 +2223,101 @@ func unswapUUIDTimeParts(u types.Uuid) types.Uuid {
 	}
 }
 
-func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[int64](result)
+// Check the signed offset before converting to seconds or unsigned decimal
+// storage. New bindings share main's range [1, 32536771199.999999].
+func unixTimestampMicros(value types.Timestamp) int64 {
+	micros := int64(value) - int64(types.UnixToTimestamp(0))
+	if micros < types.MicroSecsPerSec || micros >= (maxUnixTimestampInt+1)*types.MicroSecsPerSec {
+		return 0
+	}
+	return micros
+}
+
+func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
 	if len(parameters) == 0 {
-		val := types.CurrentTimestamp().Unix()
+		rs := vector.MustFunctionResult[int64](result)
+		val := proc.GetUnixTime() / int64(time.Second)
 		for i := uint64(0); i < uint64(length); i++ {
 			if err := rs.Append(val, false); err != nil {
-				return nil
+				return err
 			}
 		}
 		return nil
 	}
 
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
+		rs := vector.MustFunctionResult[types.Decimal128](result)
+		for i := uint64(0); i < uint64(length); i++ {
+			ts, null := p1.GetValue(i)
+			micros := unixTimestampMicros(ts)
+			val := types.Decimal128{B0_63: uint64(micros)}
+			if err := rs.Append(val, null || ts == types.ZeroTimestamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetValue(i)
-		val := v1.Unix()
-		if v1 == types.ZeroTimestamp || val < 0 || null1 {
-			// XXX v1 < 0 need to raise error here.
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(val, false); err != nil {
-				return err
-			}
+		if err := rs.Append(unixTimestampMicros(v1)/types.MicroSecsPerSec, null1 || v1 == types.ZeroTimestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unixTimestampStringMicros(zone *time.Location, value []byte, null bool) (int64, bool) {
+	if null {
+		return 0, true
+	}
+	timestamp, err := types.ParseTimestamp(zone, string(value), 6)
+	if err != nil {
+		return 0, false
+	}
+	return unixTimestampMicros(timestamp), timestamp == types.ZeroTimestamp
+}
+
+func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	input := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	zone := proc.GetSessionInfo().TimeZone
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := input.GetStrValue(i)
+		micros, isNull := unixTimestampStringMicros(zone, value, null)
+		if err := rs.Append(micros/types.MicroSecsPerSec, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	input := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[types.Decimal128](result)
+	zone := proc.GetSessionInfo().TimeZone
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := input.GetStrValue(i)
+		micros, isNull := unixTimestampStringMicros(zone, value, null)
+		if err := rs.Append(types.Decimal128{B0_63: uint64(micros)}, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Overloads 1..3 are saved in v4.2 expressions. Keep integer truncation,
+// negative/epoch NULLs and the original UnixToDecimal128 low word.
+func builtInUnixTimestampLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		ts, null := p1.GetValue(i)
+		seconds := ts.Unix()
+		if err := rs.Append(seconds, null || ts == types.ZeroTimestamp || seconds < 0); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2259,7 +2331,7 @@ func mustTimestamp(loc *time.Location, s string) types.Timestamp {
 	return ts
 }
 
-func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 
@@ -2315,7 +2387,7 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 	return nil
 }
 
-func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
@@ -4052,8 +4124,8 @@ func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.
 	return nil
 }
 
-func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
+func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	result.UseOptFunctionParamFrame(len(parameters))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
@@ -4089,13 +4161,23 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 			continue
 		}
 
-		if isUTF8Charset(charset) && !utf8.Valid(value) {
-			if err := rs.AppendMustNullForBytesResult(); err != nil {
-				return err
+		if name, prefix := charUTF8Prefix(value, charset); prefix < len(value) {
+			if proc != nil {
+				if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+					invalid := value[prefix:min(len(value), prefix+3)]
+					warnings.AddWarning(moerr.ER_INVALID_CHARACTER_STRING, func() string {
+						return fmt.Sprintf("Invalid %s character string: '%X'", name, invalid)
+					})
+				}
 			}
-			continue
+			if isStrictSqlMode(proc) {
+				if err := rs.AppendMustNullForBytesResult(); err != nil {
+					return err
+				}
+				continue
+			}
+			value = value[:prefix]
 		}
-
 		if err := rs.AppendMustBytesValue(value); err != nil {
 			return err
 		}
@@ -4103,8 +4185,28 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 	return nil
 }
 
-func isUTF8Charset(charset []byte) bool {
-	return strings.EqualFold(string(charset), "utf8") || strings.EqualFold(string(charset), "utf8mb4")
+// charUTF8Prefix returns the number of bytes before the first character not
+// representable in the requested UTF-8 charset.
+func charUTF8Prefix(value, charset []byte) (name string, prefix int) {
+	switch {
+	case strings.EqualFold(string(charset), "utf8mb4"):
+		name = "utf8mb4"
+		if utf8.Valid(value) {
+			return name, len(value)
+		}
+	case strings.EqualFold(string(charset), "utf8"), strings.EqualFold(string(charset), "utf8mb3"):
+		name = "utf8mb3"
+	default:
+		return "", len(value)
+	}
+	for prefix < len(value) {
+		r, size := utf8.DecodeRune(value[prefix:])
+		if (r == utf8.RuneError && size == 1) || (name == "utf8mb3" && size == 4) {
+			break
+		}
+		prefix += size
+	}
+	return name, prefix
 }
 
 func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

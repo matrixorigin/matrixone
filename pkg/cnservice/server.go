@@ -480,6 +480,12 @@ func (s *service) closeService() error {
 			// Drain workspace deletions before closing RPC and I/O dependencies.
 			s.closeEngineGCPool,
 			s.stopRPCs,
+			func() error {
+				if storage, ok := s.storeEngine.(*disttae.Engine); ok {
+					storage.GetLatestCatalogCache().CloseSchemaCache()
+				}
+				return nil
+			},
 			s.closeTxnTraceService,
 			func() error {
 				// stop I/O pipeline

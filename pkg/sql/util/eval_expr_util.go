@@ -53,7 +53,7 @@ func rejectZeroTemporalInStrictMode(proc *process.Process, value, typ string) er
 		return err
 	}
 	if reject {
-		return moerr.NewTruncatedValueForField(proc.Ctx, typ, value, "value", 1)
+		return moerr.NewTruncatedWrongValue(proc.Ctx, typ, value)
 	}
 	return nil
 }

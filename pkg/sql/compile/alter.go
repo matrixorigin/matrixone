@@ -641,6 +641,20 @@ func (c *Compile) inspectAlterDataBranchLineage(
 		if ownershipDAG.ComponentHasLiveLogicalBranch(oldTableID) {
 			op := c.proc.GetTxnOperator()
 			opts := op.TxnOptions()
+			// TRUNCATE commits the transaction that preceded the statement and
+			// plans against a fresh operator. Preserve the client's explicit-
+			// transaction origin across that boundary so a live data branch cannot
+			// bypass the same safety check as ALTER.
+			if !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) {
+				if topContext := c.proc.GetTopContext(); topContext != nil {
+					fromExplicitTxn, _ := topContext.Value(
+						defines.ImplicitCommitFromExplicitTxn{},
+					).(bool)
+					if fromExplicitTxn {
+						opts.ByBegin = true
+					}
+				}
+			}
 			if err = validateAlterDataBranchLineageTxn(
 				opts.GetByBegin(), opts.GetAutocommit(), op.Txn().IsPessimistic(),
 			); err != nil {
@@ -1499,10 +1513,10 @@ func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.Alt
 		if _, nulls, ok := firstAlterCopyResultRow(nullCheckRes, len(pkCols)); ok {
 			for i, isNull := range nulls {
 				if isNull {
-					return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[i]))
+					return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[i])
 				}
 			}
-			return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[0]))
+			return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[0])
 		}
 	}
 
@@ -2171,7 +2185,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
 	// COPY's private drop retains table-level publications. A replacement
 	// with an already published successor only retires the old lineage row.
-	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().
+		WithReplacementTable(originRel.GetTableIdentity())
 	if lineagePlan.scopedReplacement {
 		dropOpts = dropOpts.WithAlterCopyLineageReplacement()
 	}
@@ -2652,22 +2667,52 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
-		stmt, _ := parsers.ParseOne(
+		txn := c.proc.GetTxnOperator()
+		if !c.disableLock && txn.Txn().IsPessimistic() {
+			if err := c.lockPartitionRedefinition(qry); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					// A concurrent redefine can change both the source ID and
+					// the partition count used to build RawSQL.
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
 		return ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
 			newOptions,
-			c.proc.GetTxnOperator(),
+			txn,
 		)
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
+}
+
+func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
+	// Match ALTER COPY's database, catalog table, then source table order.
+	if err := lockMoDatabase(c, qry.Database, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, qry.Database, qry.TableDef.Name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	_, _, source, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+	if err != nil {
+		return err
+	}
+	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
 }
 
 func (s *Scope) doAlterTable(c *Compile) error {

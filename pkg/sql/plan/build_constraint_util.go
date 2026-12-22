@@ -276,9 +276,7 @@ func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, 
 			if _, ok := expr.(*tree.DefaultVal); ok {
 				return true, nil
 			}
-			return false, moerr.NewInvalidInputf(ctx.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed",
-				column, tableDef.Name)
+			return false, moerr.NewGeneratedColumnValue(ctx.GetContext(), column, tableDef.Name)
 		}
 		return false, nil
 	}
@@ -299,7 +297,10 @@ func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, 
 		if parts.NumParts > 1 {
 			colName := parts.ColName()
 			tblName := parts.TblName()
-			if _, tblExists := tblInfo.alias[tblName]; tblExists {
+			if idx, tblExists := tblInfo.alias[tblName]; tblExists {
+				if err := checkUpdateTargetDatabase(ctx, parts, tblInfo.objRef[idx]); err != nil {
+					return nil, err
+				}
 				if _, colExists := allColumns[tblName][colName]; colExists {
 					skip, err := checkSetGeneratedCol(tblName, colName, expr)
 					if err != nil {
@@ -938,23 +939,23 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 		return nil
 	}
 	if col.Default != nil && !col.Default.NullAbility {
-		return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+		return moerr.NewBadNullError(ctx, col.Name)
 	}
 
 	// if col.NotNull {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+	// 	return moerr.NewBadNullError(ctx, col.Name)
 	// }
 
 	// if (col.Primary && !col.Typ.AutoIncr) ||
 	// 	(col.Default != nil && !col.Default.NullAbility) {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+	// 	return moerr.NewBadNullError(ctx, col.Name)
 	// }
 
 	// if tableDef.Pkey != nil && len(tableDef.Pkey.Names) > 1 {
 	// 	names := tableDef.Pkey.Names
 	// 	for _, name := range names {
 	// 		if name == col.Name {
-	// 			return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", name))
+	// 			return moerr.NewBadNullError(ctx, name)
 	// 		}
 	// 	}
 	// }
@@ -990,7 +991,8 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		}
 		return "cast_assign"
 	}
-	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) {
+	binaryTarget := targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary)
+	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
 		}
@@ -1000,7 +1002,8 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		version, ok := moruntime.ServiceRuntime(proc.GetService()).GetGlobalVariables(moruntime.MOProtocolVersion)
 		protocolVersion, valid := version.(int64)
 		if !ok || !valid || protocolVersion < defines.MORPCVersion5 {
-			if isIgnore {
+			// cast_strict has no BINARY or VARBINARY target overload.
+			if isIgnore || binaryTarget {
 				return "cast"
 			}
 			return "cast_strict"
@@ -1764,17 +1767,40 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		planType := MakePlan2TypeValue(colType)
 		return MakePlan2Decimal128ExprWithType(num, &planType), err
-	case types.T_char, types.T_varchar:
-		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		literalType := *colType
+		binaryTarget := literalType.Oid == types.T_binary || literalType.Oid == types.T_varbinary
+		if binaryTarget && assignmentCastFunctionName(makePlan2Type(colType), isIgnore, proc) == "cast" {
+			// Preserve the pre-v5 conversion, including fixed-width hex padding
+			// and the legacy plan-time checks. The caller applies the ordinary cast.
+			canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
+			if err != nil || !canInsert {
+				return nil, err
+			}
+			return MakePlan2StringConstExprWithType(string(num)), nil
+		}
+		decodedHex := binaryTarget && numVal.ValType == tree.P_hexnum
+		// Keep decoding and fixed-width padding for fitting hex literals. The
+		// decoder rounds an odd digit count up to a byte. Oversized literals
+		// must reach the runtime assignment cast so SQL mode can govern them.
+		hexFits := decodedHex && (literalType.Width == 0 ||
+			len(numVal.String())-2 <= 2*int(literalType.Width))
+		if binaryTarget && !hexFits {
+			literalType.Width = 0
+		}
+		canInsert, num, err := util.SetInsertValueString(proc, numVal, &literalType)
 		if err != nil || !canInsert {
 			return nil, err
 		}
+		if hexFits {
+			return MakePlan2StringConstExprWithType(string(num)), nil
+		}
 		expr := MakePlan2StringConstExprWithType(string(num))
-		// The plan-time width check in SetInsertValueString no longer rejects
-		// over-length CHAR/VARCHAR (relaxed to defer to sql_mode). Enforce width
-		// at runtime via the assignment cast (cast_assign / lenient for IGNORE).
+		if decodedHex {
+			expr = makePlan2VarBinaryConstExprWithType(string(num))
+		}
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
-	case types.T_blob, types.T_binary, types.T_varbinary, types.T_text, types.T_datalink, types.T_geometry,
+	case types.T_blob, types.T_text, types.T_datalink, types.T_geometry,
 		types.T_array_float32, types.T_array_float64:
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
 		if err != nil || !canInsert {
@@ -1995,7 +2021,6 @@ func appendForeignConstrantPlan(
 	objRef *ObjectRef,
 	sourceStep int32,
 	isFkRecursionCall bool,
-	isUpdate bool,
 ) error {
 	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
@@ -2034,11 +2059,9 @@ func appendForeignConstrantPlan(
 				if err != nil {
 					return err
 				}
-				assertArgs := []*Expr{nullCheckExpr, errExpr}
-				if isUpdate {
-					assertArgs = append(assertArgs, makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert))
-				}
-				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", assertArgs)
+				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+					nullCheckExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+				})
 				if err != nil {
 					return err
 				}

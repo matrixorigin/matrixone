@@ -397,7 +397,7 @@ func Test_GetFunctionByName(t *testing.T) {
 			shouldErr:  false,
 			requireFid: FROM_UNIXTIME, requireOid: 3,
 			shouldCast: false,
-			requireRet: types.T_datetime.ToType(),
+			requireRet: types.New(types.T_datetime, 0, 0),
 		},
 
 		{
@@ -555,6 +555,73 @@ func TestMakeTimeReturnScale(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, types.T_time.ToTypeWithScale(6), defaultFloatResult.retType)
+}
+
+func TestUnixTimestampTemporalReturnScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	integerResult, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{
+		types.T_timestamp.ToType(),
+	})
+	require.NoError(t, err)
+	require.False(t, integerResult.needCast)
+	require.Equal(t, types.T_int64.ToType(), integerResult.retType)
+
+	for scale := int32(1); scale <= 6; scale++ {
+		ts := types.T_timestamp.ToTypeWithScale(scale)
+		catalogDecimal := types.New(types.T_decimal128, 38, 6)
+		decimal := types.New(types.T_decimal128, 38, scale)
+		typed, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{ts})
+		require.NoError(t, err)
+		require.False(t, typed.needCast)
+		require.Equal(t, catalogDecimal, typed.retType)
+
+		dt := types.T_datetime.ToTypeWithScale(scale)
+		converted, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{dt})
+		require.NoError(t, err)
+		require.True(t, converted.needCast)
+		require.Equal(t, []types.Type{ts}, converted.targetTypes)
+		require.Equal(t, catalogDecimal, converted.retType)
+
+		roundTrip, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{decimal})
+		require.NoError(t, err)
+		require.Equal(t, EncodeOverloadID(FROM_UNIXTIME, 3), roundTrip.GetEncodedOverloadID())
+		require.True(t, roundTrip.needCast)
+		require.Len(t, roundTrip.targetTypes, 1)
+		require.Equal(t, types.T_decimal256, roundTrip.targetTypes[0].Oid)
+		require.Equal(t, scale, roundTrip.targetTypes[0].Scale)
+		require.Equal(t, types.T_datetime, roundTrip.retType.Oid)
+		require.Equal(t, scale, roundTrip.retType.Scale)
+
+		formatted, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{decimal, types.T_varchar.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, EncodeOverloadID(FROM_UNIXTIME, 7), formatted.GetEncodedOverloadID())
+		require.True(t, formatted.needCast)
+		require.Equal(t, types.T_decimal256, formatted.targetTypes[0].Oid)
+		require.Equal(t, scale, formatted.targetTypes[0].Scale)
+
+		fraction := "123456"[:scale]
+		stamp, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59."+fraction, scale)
+		require.NoError(t, err)
+		expect := mustDecimal128(t, "1709251199."+fraction, 38, 6)
+		check := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ts, []types.Timestamp{stamp}, nil),
+		}, NewFunctionTestResult(catalogDecimal, false, []types.Decimal128{expect}, nil), builtInUnixTimestamp)
+		ok, info := check.RunAndFree()
+		require.True(t, ok, info)
+	}
+
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
+		quoted, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{oid.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, []types.Type{types.T_decimal256.ToTypeWithScale(6)}, quoted.targetTypes)
+		require.EqualValues(t, 6, quoted.retType.Scale)
+	}
+
+	integral, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{integerResult.retType})
+	require.NoError(t, err)
+	require.EqualValues(t, 0, integral.retType.Scale)
 }
 
 func TestMakeTimeDecimalHourMinuteUseExactOverloads(t *testing.T) {
@@ -881,6 +948,22 @@ func TestDeduceNotNullableForZeroDivisorFunctions(t *testing.T) {
 	}
 	require.True(t, DeduceNotNullable(EncodeOverloadID(PLUS, 0), []*plan.Expr{notNull, notNull}))
 	require.True(t, DeduceNotNullable(EncodeOverloadID(ISNULL, 0), []*plan.Expr{{}}))
+}
+
+func TestDeduceNotNullableForUnixTimeAndDateFormat(t *testing.T) {
+	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
+	for _, fid := range []int32{DATABASE, FROM_UNIXTIME, DATE_FORMAT} {
+		fn := allSupportedFunctions[fid]
+		require.NotEmpty(t, fn.Overloads)
+		for _, overload := range fn.Overloads {
+			args := make([]*plan.Expr, len(overload.args))
+			for i := range args {
+				args[i] = notNull
+			}
+			require.False(t, DeduceNotNullable(EncodeOverloadID(fid, int32(overload.overloadId)), args),
+				"function %d overload %d may return NULL for NOT NULL inputs", fid, overload.overloadId)
+		}
+	}
 }
 
 func TestDeduceNotNullableForAggregates(t *testing.T) {

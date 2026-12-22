@@ -81,7 +81,7 @@ description varchar(200)
 insert into temp_not_null values (1, 'item1', 'description');
 insert into temp_not_null values (2, 'item2', null);
 insert into temp_not_null values (null, 'item3', 'description');  -- 应该失败
-constraint violation: Column 'id' cannot be null
+Column 'id' cannot be null
 select * from temp_not_null;
 ➤ id[4,32,0]  ¦  name[12,-1,0]  ¦  description[12,-1,0]  𝄀
 1  ¦  item1  ¦  description  𝄀

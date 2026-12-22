@@ -271,15 +271,24 @@ type BaseOptimizer struct {
 }
 
 type ViewData struct {
-	Stmt            string
-	DefaultDatabase string
-	SQLMode         *string `json:"sql_mode,omitempty"`
-	SecurityType    string  `json:"security_type,omitempty"`
+	Stmt                    string
+	DefaultDatabase         string
+	SQLMode                 *string `json:"sql_mode,omitempty"`
+	SecurityType            string  `json:"security_type,omitempty"`
+	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
+	FreshEpochSemantics     bool    `json:"fresh_epoch_semantics,omitempty"`
+}
+
+// These switches belong to a single view body. A nested view supplies its own.
+type viewBindingMode struct {
+	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 type QueryBuilder struct {
-	viewDependencySnapshot           *Snapshot
-	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
+	viewDependencySnapshot         *Snapshot
+	resolveRestoreViewSubscription func(string) (*SubscriptionMeta, error)
+	viewBindingMode
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
@@ -292,6 +301,8 @@ type QueryBuilder struct {
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
+	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
+	singleRowODKUProbes map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
@@ -571,14 +582,15 @@ type BindContext struct {
 	boundCtes map[string]*CTERef
 	headings  []string
 
-	groupTag     int32
-	aggregateTag int32
-	projectTag   int32
-	resultTag    int32
-	sinkTag      int32
-	windowTag    int32
-	timeTag      int32
-	sampleTag    int32
+	groupTag         int32
+	aggregateTag     int32
+	projectTag       int32
+	resultTag        int32
+	sinkTag          int32
+	windowTag        int32
+	timeTag          int32
+	timeBoundaryType *plan.Type
+	sampleTag        int32
 
 	groups     []*plan.Expr
 	aggregates []*plan.Expr
@@ -697,6 +709,12 @@ type BindingTreeNode struct {
 
 	left  *BindingTreeNode
 	right *BindingTreeNode
+
+	// rightJoinUsingStar records the SQL surface order for an explicit
+	// RIGHT JOIN ... USING or NATURAL RIGHT JOIN. The merged columns are
+	// emitted before this node's children; the preserved right child then
+	// precedes the left child for an unqualified star.
+	rightJoinUsingStar bool
 }
 
 type Binder interface {
@@ -843,7 +861,7 @@ type Binding struct {
 	// lower case
 	colIdByName    map[string]int32
 	isClusterTable bool
-	defaults       []string
+	defaults       []*plan.Default
 }
 
 const (

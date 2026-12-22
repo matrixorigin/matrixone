@@ -63,3 +63,30 @@ INSERT INTO t2 VALUES (65, 66), (NULL, 67), (68, NULL), (NULL, NULL);
 SELECT a, b, CHAR(a, b) AS char_nullable FROM t2;
 DROP TABLE t2;
 
+# Explicit charset conversion and MySQL's default binary charset.
+SELECT HEX(CHAR(65, 66 USING utf8mb4)) AS using_utf8mb4, HEX(CHAR(0xF09F8DB5 USING utf8mb4)) AS multibyte, HEX(CHAR(255 USING utf8mb4)) AS invalid_utf8, HEX(CHAR(ORD('') USING utf8mb4)) AS nul_byte, CHARSET(CHAR(65)) AS default_charset, CHARSET(CHAR(65 USING utf8mb4)) AS explicit_charset;
+SELECT CHARSET(CHAR(65 USING binary)) AS binary_charset, HEX(CHAR(255 USING binary)) AS binary_bytes;
+
+# An invalid character warns in both modes. Only non-strict mode keeps the valid prefix.
+set @char_saved_sql_mode = @@sql_mode;
+set sql_mode = '';
+select hex(char(65, 255, 66 using utf8mb4)) as invalid_char;
+show warnings;
+
+# A right-side conversion in a join predicate warns once per matching pair.
+create table char_convert_l (k int);
+create table char_convert_r (k int, s varchar(12));
+insert into char_convert_l values (1), (1), (2);
+insert into char_convert_r values (1, 'A🍵'), (2, 'A');
+select count(*) as matches from char_convert_l l join char_convert_r r
+on l.k = r.k and convert(r.s using utf8mb3) = 'A';
+show warnings;
+select count(*) as matches from char_convert_l l join char_convert_r r
+on l.k = r.k and convert(r.s using utf8mb4) in ('A', 'A🍵');
+show warnings;
+drop table char_convert_l, char_convert_r;
+
+set sql_mode = 'STRICT_TRANS_TABLES';
+select hex(char(65, 255, 66 using utf8mb4)) as invalid_char;
+show warnings;
+set sql_mode = @char_saved_sql_mode;

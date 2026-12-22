@@ -905,7 +905,7 @@ select * from `%!%p3%!%p_table_20`;
 col1    col2    col3
 create table p_hash_table_01(col1 int not null,col2 varchar(30),col3 date not null default '1970-01-01',col4 int)partition by hash(col4) partitions 4;
 insert into p_hash_table_01 values (-120,'78',NULL,90);
-constraint violation: Column 'col3' cannot be null
+Column 'col3' cannot be null
 insert into p_hash_table_01 values (-120,'78','2020-12-15',90),(84,'334','2021-01-01',34),(20,'55','2021-01-01',72),(-120,'45','2023-10-09',99),(84,'3','2022-11-01',34),(200,'55','2021-08-11',72);
 select * from `%!%p0%!%p_hash_table_01`;
 col1    col2    col3    col4

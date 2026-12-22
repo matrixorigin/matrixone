@@ -117,7 +117,7 @@ func protectedPolicyFrontier(ctx context.Context, ses *Session) (timestamp.Times
 	return engine.CommittedReadFrontier(ctx, service, pu.StorageEngine)
 }
 
-func protectedPolicyReadSnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
+func accountPolicyReadSnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
 	frontier, err := protectedPolicyFrontier(ctx, ses)
 	if err != nil {
 		return timestamp.Timestamp{}, err
@@ -244,7 +244,7 @@ func protectedPolicyValueForStatement(ctx context.Context, ses *Session) (string
 			return cached.value, nil
 		}
 	}
-	snapshot, err := protectedPolicyReadSnapshot(ctx, ses, min)
+	snapshot, err := accountPolicyReadSnapshot(ctx, ses, min)
 	if err != nil {
 		return "", err
 	}
@@ -400,68 +400,57 @@ func checkProcedureProtectedWrites(ctx context.Context, back *backSession, stmt 
 // Every setter locks the stable account row, including before the first policy
 // row exists. The policy is then read at a frontier newer than the preceding
 // setter while retaining that lock through commit.
-func lockAndValidateProtectedPolicy(ctx context.Context, ses *Session, bh BackgroundExec, value interface{}) error {
-	raw, ok := value.(string)
-	if !ok {
-		return moerr.NewInternalError(ctx, "invalid protected database policy value")
-	}
+func lockProtectedPolicyForUpdate(ctx context.Context, ses *Session, bh BackgroundExec) (string, error) {
 	account := ses.GetTenantInfo().GetTenantID()
 	txnSource, ok := bh.(interface{ GetTxnOperator() TxnOperator })
 	if !ok {
-		return moerr.NewInternalError(ctx, "missing protected database policy transaction")
+		return "", moerr.NewInternalError(ctx, "missing protected database policy transaction")
 	}
 	txn := txnSource.GetTxnOperator()
 	if txn == nil || !txn.Txn().IsPessimistic() || !txn.Txn().IsRCIsolation() || txn.GetWorkspace() == nil {
-		return moerr.NewInternalError(ctx, "protected database policy requires a pessimistic RC transaction")
+		return "", moerr.NewInternalError(ctx, "protected database policy requires a pessimistic RC transaction")
 	}
 	frontier, err := protectedPolicyFrontier(ctx, ses)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err = txn.GetWorkspace().AdvanceSnapshot(ctx, frontier); err != nil {
-		return err
+		return "", err
 	}
 	if !txn.SnapshotTS().Greater(frontier) {
-		return moerr.NewInternalError(ctx, "protected database policy setter snapshot did not advance")
+		return "", moerr.NewInternalError(ctx, "protected database policy setter snapshot did not advance")
 	}
 	if _, err = waitProtectedPolicySnapshot(ctx, ses, txn.SnapshotTS().Prev()); err != nil {
-		return err
+		return "", err
 	}
 	sysCtx := defines.AttachAccountId(ctx, sysAccountID)
 	bh.ClearExecResultSet()
 	if err := bh.Exec(sysCtx, fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id = %d for update", account)); err != nil {
-		return err
+		return "", err
 	}
 	rows, err := getResultSet(sysCtx, bh)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var count uint64
 	for _, row := range rows {
 		count += row.GetRowCount()
 	}
 	if count != 1 {
-		return moerr.NewInternalError(ctx, "cannot lock account for protected database policy")
+		return "", moerr.NewInternalError(ctx, "cannot lock account for protected database policy")
 	}
 	frontier, err = protectedPolicyFrontier(ctx, ses)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err = txn.GetWorkspace().AdvanceSnapshot(ctx, frontier); err != nil {
-		return err
+		return "", err
 	}
 	if !txn.SnapshotTS().Greater(frontier) {
-		return moerr.NewInternalError(ctx, "protected database policy setter snapshot did not advance")
+		return "", moerr.NewInternalError(ctx, "protected database policy setter snapshot did not advance")
 	}
 	if _, err = waitProtectedPolicySnapshot(ctx, ses, txn.SnapshotTS().Prev()); err != nil {
-		return err
+		return "", err
 	}
-	previous, err := readProtectedPolicy(ctx, ses, bh)
-	if err != nil {
-		return err
-	}
-	if len(protectedDatabaseSetFromString(ses, raw)) == 0 && len(protectedDatabaseSetFromString(ses, previous)) != 0 {
-		return moerr.NewInternalError(ctx, "protected_databases cannot be cleared directly")
-	}
-	return nil
+	return readProtectedPolicy(ctx, ses, bh)
 }

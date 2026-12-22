@@ -112,6 +112,31 @@ func TestDeleteAndSelect(t *testing.T) {
 	)
 }
 
+func TestDeleteToTruncateAffectedRows(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		db, name := openBranchTestDatabase(t, c)
+		execSQLDB(t, ctx, db, "create table t (id int primary key)")
+		execSQLDB(t, ctx, db, "insert into t values (1), (2), (3)")
+
+		// Make the optimizer estimate stale without depending on refresh timing.
+		var estimate int
+		err := db.QueryRowContext(ctx, "select table_cnt from table_stats('"+name+`.t', 'patch', '{"table_cnt": 99}') g`).Scan(&estimate)
+		require.NoError(t, err)
+		require.Equal(t, 99, estimate)
+
+		res, err := db.ExecContext(ctx, "delete from t")
+		require.NoError(t, err)
+		affected, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 3, affected)
+		var left int
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from t").Scan(&left))
+		require.Zero(t, left)
+	})
+}
+
 func TestInsertIgnoreSpecialTypeOnRemoteCN(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

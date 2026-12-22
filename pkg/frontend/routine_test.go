@@ -528,9 +528,53 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 	require.Equal(t, int64(7), resp.LastAffectedRows)
 }
 
+func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	old := newTestSession(t, ctrl)
+	protocol := old.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	rm, err := NewRoutineManager(t.Context(), "")
+	require.NoError(t, err)
+	rm.sessionManager = queryservice.NewSessionManager()
+	rt := NewRoutine(t.Context(), protocol, &config.FrontendParameters{})
+	old.setRoutineManager(rm)
+	old.setRoutine(rt)
+	rt.setSession(old)
+	protocol.SetSession(old)
+	rm.sessionManager.AddSession(old)
+	t.Cleanup(func() {
+		ses := rt.getSession()
+		rm.sessionManager.RemoveSession(ses)
+		ses.Close()
+		rm.cancelCtx()
+	})
+
+	const oldLimit = 4096
+	protocol.tcpConn.allowedPacketSize.Store(oldLimit)
+	require.NoError(t, old.SetSessionSysVar(t.Context(), "max_allowed_packet", int64(oldLimit)))
+	// The empty catalog result supplies the current server defaults on reset.
+	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
+	t.Cleanup(stubs.Reset)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, rt.resetClientSession(cancelled, old), context.Canceled)
+	require.Same(t, old, protocol.GetSession())
+	require.Equal(t, int64(oldLimit), protocol.tcpConn.allowedPacketSize.Load())
+
+	require.NoError(t, rt.resetClientSession(t.Context(), old))
+	current := rt.getSession()
+	require.NotSame(t, old, current)
+	require.Same(t, current, protocol.GetSession())
+	packetSize, err := current.GetSessionSysVar("max_allowed_packet")
+	require.NoError(t, err)
+	require.Greater(t, packetSize.(int64), int64(oldLimit))
+	require.Equal(t, packetSize.(int64), protocol.tcpConn.allowedPacketSize.Load())
+}
+
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)
+	oldSession.SetLastFoundRows(7)
 	require.NoError(t, oldSession.SetSessionSysVar(t.Context(), "time_zone", "+05:30"))
 	timeZone := oldSession.GetTimeZone()
 	require.NotSame(t, time.Local, timeZone)
@@ -561,6 +605,8 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	})
 
 	require.NotSame(t, oldSession, newSession)
+	require.Zero(t, newSession.GetLastFoundRows())
+	require.Zero(t, newSession.GetProc().GetFoundRows())
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
 	zone, err := newSession.GetSessionSysVar("time_zone")
 	require.NoError(t, err)
@@ -1300,5 +1346,86 @@ func TestMySQLWireSessionInitializationStatus(t *testing.T) {
 				require.Equal(t, newID, routine.getSession().GetConnectionID())
 			})
 		}
+	}
+}
+
+func TestSessionResetExcludesActiveRequest(t *testing.T) {
+	rt := NewRoutine(t.Context(), &testMysqlWriter{}, &config.FrontendParameters{})
+	t.Cleanup(rt.cancelRoutineFunc)
+	require.True(t, rt.setInProcessRequest(true))
+	err := rt.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
+	require.ErrorIs(t, err, moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.mc.tryBeginOperation(), "rejected reset must release lifecycle admission")
+	rt.mc.endOperation()
+	require.True(t, rt.setInProcessRequest(false))
+}
+
+func TestSessionResetWaitsForRequestCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := &Session{}
+		rt := &Routine{mc: newMigrateController(), ses: old}
+		require.True(t, rt.setInProcessRequest(true))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		op, ok := rt.mc.tryBeginOperationWithContext(ctx)
+		require.True(t, ok)
+
+		ready := make(chan *Session, 1)
+		go func() {
+			ses, err := rt.sessionForReset(op)
+			assert.NoError(t, err)
+			ready <- ses
+		}()
+		synctest.Wait()
+		require.Empty(t, ready, "the previous request still owns the session")
+		require.True(t, rt.setInProcessRequest(false))
+		require.Same(t, old, <-ready)
+
+		// Reset still owns the lifecycle until the replacement is published.
+		next := make(chan *Session, 1)
+		go func() {
+			rt.setInProcessRequest(true)
+			next <- rt.getSession()
+		}()
+		synctest.Wait()
+		require.Empty(t, next)
+		replacement := &Session{}
+		rt.setSession(replacement)
+		rt.mc.endOperation()
+		require.Same(t, replacement, <-next)
+		require.True(t, rt.setInProcessRequest(false))
+	})
+}
+
+func TestSessionResetWaitCancellation(t *testing.T) {
+	for _, closeRoutine := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close=%t", closeRoutine), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := NewRoutine(t.Context(), &testMysqlWriter{}, &config.FrontendParameters{})
+				defer rt.cancelRoutineFunc()
+				old := &Session{}
+				rt.setSession(old)
+				require.True(t, rt.setInProcessRequest(true))
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					done <- rt.resetSessionWithContext(ctx, "", &query.ResetSessionResponse{})
+				}()
+				synctest.Wait()
+				require.Empty(t, done)
+				if closeRoutine {
+					rt.beginClose()
+					require.ErrorIs(t, <-done, context.Canceled)
+				} else {
+					// The synctest clock advances directly to the deadline.
+					require.ErrorIs(t, <-done, context.DeadlineExceeded)
+				}
+				require.False(t, rt.mc.inProgress.Load())
+				require.Nil(t, rt.resetWaiter)
+				require.Same(t, old, rt.getSession())
+				require.True(t, rt.setInProcessRequest(false))
+			})
+		})
 	}
 }

@@ -23,7 +23,68 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestLocalETLFSListHidesUnpublishedWrites(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fs, err := NewLocalETLFS("etl", dir)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	local, err := NewLocalFS(ctx, "local", dir, DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer local.Close(ctx)
+
+	const userFile = ".tmp.mo-1.mofstemp"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, userFile), []byte("old"), 0600))
+	w, err := fs.NewWriter(ctx, ".next")
+	require.NoError(t, err)
+	defer w.Close()
+	_, err = io.WriteString(w, "next")
+	require.NoError(t, err)
+
+	// Both writers have staged files when Replace reads its input.
+	src := readerFunc(func(buf []byte) (int, error) {
+		entries, err := SortedList(fs.ListWithHidden(ctx, ""))
+		require.NoError(t, err)
+		require.Equal(t, []DirEntry{{Name: userFile, Size: 3}}, entries)
+		return copy(buf, "x"), io.EOF
+	})
+	require.NoError(t, local.Replace(ctx, IOVector{
+		FilePath: "data", Entries: []IOEntry{{Size: 1, ReaderForWrite: src}},
+	}))
+	require.NoError(t, w.Close())
+	entries, err := SortedList(fs.ListWithHidden(ctx, ""))
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	require.Equal(t, DirEntry{Name: ".next", Size: 4}, entries[0])
+}
+
+func TestLocalETLFSListExplicitHiddenEntries(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "visible"), []byte("v"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".file"), []byte("hidden"), 0600))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".dir"), 0700))
+	fs, err := NewLocalETLFS("etl", dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	entries, err := SortedList(fs.List(ctx, ""))
+	require.NoError(t, err)
+	require.Equal(t, []DirEntry{{Name: "visible", Size: 1}}, entries)
+	entries, err = SortedList(fs.ListWithHidden(ctx, ""))
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	require.Equal(t, ".dir", entries[0].Name)
+	require.True(t, entries[0].IsDir)
+	require.Equal(t, DirEntry{Name: ".file", Size: 6}, entries[1])
+	require.Equal(t, DirEntry{Name: "visible", Size: 1}, entries[2])
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = SortedList(fs.ListWithHidden(cancelled, ""))
+	require.ErrorIs(t, err, context.Canceled)
+}
 
 func TestLocalETLFS(t *testing.T) {
 
@@ -162,17 +223,17 @@ func TestLocalETLFSEmptyRootPath(t *testing.T) {
 }
 
 func TestLocalETLFSWithBadSymlink(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
-	err := os.Symlink(
-		"file-not-exists-fdsafdsafdsa",
-		filepath.Join(dir, "foo"),
-	)
-	assert.Nil(t, err)
+	require.NoError(t, os.Symlink("missing", filepath.Join(dir, "foo")))
 	fs, err := NewLocalETLFS("test", dir)
-	assert.Nil(t, err)
-	_, err = SortedList(fs.List(ctx, ""))
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	entries, err := SortedList(fs.List(ctx, ""))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "foo", entries[0].Name)
+	require.False(t, entries[0].IsDir)
 }
 
 func TestLocalETLFSSymlinkRootPath(t *testing.T) {
@@ -222,4 +283,37 @@ func TestLocalETLFSSymlinkRootPath(t *testing.T) {
 	err = fs.Read(ctx, &vec)
 	assert.Nil(t, err)
 	assert.Equal(t, []byte("test content"), vec.Entries[0].Data)
+}
+
+func TestLoadFileRoot(t *testing.T) {
+	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
+	root := t.TempDir()
+	inside := filepath.Join(root, "data.csv")
+	outside := filepath.Join(t.TempDir(), "other.csv")
+	for _, p := range []string{inside, outside} {
+		require.NoError(t, os.WriteFile(p, []byte("1"), 0600))
+	}
+	_, _, err := GetForLoad(ctx, nil, outside, root)
+	require.Error(t, err)
+	_, _, err = GetForLoad(t.Context(), nil, inside, root)
+	require.Error(t, err)
+	fs, name, err := GetForLoad(ctx, nil, inside, root)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	_, err = fs.StatFile(ctx, name)
+	require.NoError(t, err)
+	r, err := fs.(*LocalETLFS).NewReader(ctx, name)
+	require.NoError(t, err)
+	data, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "1", string(data))
+	require.NoError(t, r.Close())
+	// Check containment again on the execution path after preflight.
+	require.NoError(t, os.Remove(inside))
+	require.NoError(t, os.Symlink(outside, inside))
+	_, err = fs.(*LocalETLFS).NewReader(ctx, name)
+	require.Error(t, err)
+	_, err = fs.StatFile(ctx, name)
+	require.Error(t, err)
+	require.Error(t, fs.Read(ctx, &IOVector{FilePath: name, Entries: []IOEntry{{Size: 1}}}))
 }

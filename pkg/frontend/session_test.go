@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -516,7 +517,7 @@ func TestSession_ResolveTempIndexTable(t *testing.T) {
 	})
 }
 
-func TestSession_updateTimeZone(t *testing.T) {
+func TestSessionSetTimeZone(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -525,19 +526,19 @@ func TestSession_updateTimeZone(t *testing.T) {
 
 	// Test offset timezones
 	t.Run("offset timezones", func(t *testing.T) {
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "+00:00")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "+00:00")
 		assert.NoError(t, err)
 		assert.Equal(t, ses.GetTimeZone().String(), "FixedZone")
 		val := ses.GetSessionSysVars().Get("time_zone")
 		assert.Equal(t, "+00:00", val)
 
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "+08:00")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "+08:00")
 		assert.NoError(t, err)
 		assert.Equal(t, ses.GetTimeZone().String(), "FixedZone")
 		val = ses.GetSessionSysVars().Get("time_zone")
 		assert.Equal(t, "+08:00", val)
 
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "-08:00")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "-08:00")
 		assert.NoError(t, err)
 		assert.Equal(t, ses.GetTimeZone().String(), "FixedZone")
 		val = ses.GetSessionSysVars().Get("time_zone")
@@ -547,21 +548,21 @@ func TestSession_updateTimeZone(t *testing.T) {
 	// Test UTC special handling (case-insensitive, no timezone database dependency)
 	t.Run("UTC special handling", func(t *testing.T) {
 		// Test "UTC" (uppercase)
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "UTC")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "UTC")
 		assert.NoError(t, err)
 		assert.Equal(t, time.UTC, ses.GetTimeZone())
 		val := ses.GetSessionSysVars().Get("time_zone")
 		assert.Equal(t, "UTC", val)
 
 		// Test "utc" (lowercase) - should also work and use time.UTC directly
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "utc")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "utc")
 		assert.NoError(t, err)
 		assert.Equal(t, time.UTC, ses.GetTimeZone())
 		val = ses.GetSessionSysVars().Get("time_zone")
 		assert.Equal(t, "UTC", val)
 
 		// Test "Utc" (mixed case)
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "Utc")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "Utc")
 		assert.NoError(t, err)
 		assert.Equal(t, time.UTC, ses.GetTimeZone())
 		val = ses.GetSessionSysVars().Get("time_zone")
@@ -571,7 +572,7 @@ func TestSession_updateTimeZone(t *testing.T) {
 	// Test IANA timezone names (case-sensitive)
 	t.Run("IANA timezone names case-sensitive", func(t *testing.T) {
 		// Test correct case: "Asia/Shanghai"
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "Asia/Shanghai")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "Asia/Shanghai")
 		if err == nil {
 			// Only test if timezone database is available
 			assert.NotNil(t, ses.GetTimeZone())
@@ -581,7 +582,7 @@ func TestSession_updateTimeZone(t *testing.T) {
 		}
 
 		// Test correct case: "America/New_York"
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "America/New_York")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "America/New_York")
 		if err == nil {
 			assert.NotNil(t, ses.GetTimeZone())
 			val := ses.GetSessionSysVars().Get("time_zone")
@@ -592,7 +593,7 @@ func TestSession_updateTimeZone(t *testing.T) {
 
 	// Test empty string handling
 	t.Run("empty string handling", func(t *testing.T) {
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "")
 		// Empty string gets converted to lowercase, then tries to load as location
 		// This may fail if timezone database is not available, which is expected
 		if err == nil {
@@ -602,16 +603,16 @@ func TestSession_updateTimeZone(t *testing.T) {
 
 	// Test invalid timezone
 	t.Run("invalid timezone", func(t *testing.T) {
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "Invalid/Timezone")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "Invalid/Timezone")
 		assert.Error(t, err)
 	})
 
 	// Test invalid offset format
 	t.Run("invalid offset format", func(t *testing.T) {
-		err := updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "+25:00")
+		err := ses.SetSessionSysVar(ctx, "time_zone", "+25:00")
 		assert.Error(t, err)
 
-		err = updateTimeZone(ctx, ses, ses.GetSessionSysVars(), "time_zone", "+08:60")
+		err = ses.SetSessionSysVar(ctx, "time_zone", "+08:60")
 		assert.Error(t, err)
 	})
 }
@@ -1490,4 +1491,50 @@ func TestTempTableCleanupPreservesReplacement(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "replacement", got)
 	require.Equal(t, uint64(2), ses.GetTempTableVersion())
+}
+
+func TestSelectIntoCaptureAcrossBatches(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{IntoVars: []*tree.VarExpr{{Name: "x"}}}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(1)
+	defer b.Clean(mp)
+	var err error
+	b.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(8), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(nil, nil))
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{int64(8)}, exec.intoResult.row)
+	require.True(t, moerr.IsMoErrCode(capture(b, nil), moerr.ErrSelectIntoRows))
+	next := ses.GetOutputCallback(exec)
+	require.Nil(t, exec.intoResult.row)
+	require.NoError(t, next(b, nil))
+}
+
+func TestSelectIntoCaptureRetainsExpressionTypes(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{
+		IntoVars: []*tree.VarExpr{{Name: "str"}, {Name: "dec"}},
+	}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(2)
+	defer b.Clean(mp)
+	textType := types.T_varchar.ToType()
+	textType.Charset = types.CharsetBinary
+	decType := types.New(types.T_decimal64, 8, 2)
+	var err error
+	b.Vecs[0], err = vector.NewConstBytes(textType, []byte("A"), 1, mp)
+	require.NoError(t, err)
+	b.Vecs[1], err = vector.NewConstFixed(decType, types.Decimal64(125), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{[]byte("A"), "1.25"}, exec.intoResult.row)
+	require.Equal(t, textType, exec.intoResult.types[0])
+	require.Equal(t, decType, exec.intoResult.types[1])
 }

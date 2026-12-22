@@ -689,7 +689,9 @@ func TestDataBranchOutputBuildOutputSchema(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "y", col.Name())
 		require.Equal(t, defines.MYSQL_TYPE_YEAR, col.ColumnType())
-		require.Equal(t, uint32(types.MaxVarcharLen), col.Length())
+		require.Equal(t, uint32(4), col.Length())
+		flags := uint16(defines.UNSIGNED_FLAG | defines.ZEROFILL_FLAG)
+		require.Equal(t, flags, col.(*MysqlColumn).Flag()&flags)
 	})
 
 	t.Run("default output preserves binary charset metadata", func(t *testing.T) {

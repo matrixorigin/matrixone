@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -181,6 +182,68 @@ func TestOffsetResetReleasesCopiedAllocationAccountData(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestSQLCalcFoundRowsRecordsInputAtEnd(t *testing.T) {
+	for _, terminal := range []string{"nil", "last"} {
+		t.Run(terminal, func(t *testing.T) {
+			proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+			proc.BeginFoundRowsStatement(true)
+
+			first := colexec.MakeMockBatchs(proc.Mp())
+			second := colexec.MakeMockBatchs(proc.Mp())
+			batches := []*batch.Batch{first, batch.EmptyBatch, second}
+			if terminal == "last" {
+				last := batch.NewWithSize(0)
+				last.SetLast()
+				batches = append(batches, last)
+			}
+			child := colexec.NewMockOperator().WithBatchs(batches)
+			defer child.Free(proc, false, nil)
+			arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
+			defer arg.Release()
+			defer arg.Free(proc, false, nil)
+			arg.AppendChild(child)
+			require.NoError(t, arg.Prepare(proc))
+
+			for _, rows := range []int{first.RowCount() - 1, second.RowCount()} {
+				result, err := arg.Call(proc)
+				require.NoError(t, err)
+				require.NotNil(t, result.Batch)
+				require.Equal(t, rows, result.Batch.RowCount())
+				require.False(t, proc.FoundRowsRecorded())
+			}
+			_, err := arg.Call(proc)
+			require.NoError(t, err)
+			require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.FoundRowsForResult(0))
+			require.True(t, proc.FoundRowsRecorded())
+		})
+	}
+}
+
+func TestNestedOffsetDoesNotPublishFoundRows(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.BeginFoundRowsStatement(true)
+
+	input := colexec.MakeMockBatchs(proc.Mp())
+	arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(0))
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	arg.AppendChild(child)
+	require.NoError(t, arg.Prepare(proc))
+
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	result, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
+	require.False(t, proc.FoundRowsRecorded())
+
+	arg.Free(proc, false, nil)
+	child.Free(proc, false, nil)
+	arg.Release()
+}
+
 func BenchmarkOffset(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		tcs := []offsetTestCase{
@@ -230,4 +293,117 @@ func resetChildren(arg *Offset, bats []*batch.Batch) {
 	op := colexec.NewMockOperator().WithBatchs(bats)
 	arg.Children = nil
 	arg.AppendChild(op)
+}
+
+func TestFoundRowsConcurrentProjection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetFoundRows(7)
+	proc.BeginFoundRowsStatement(true)
+	producer := proc.NewNoContextChildProc(0)
+	producer.Ctx = proc.Ctx
+	input := batch.New([]string{"id"})
+	input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, proc.Mp())
+	input.SetRowCount(3)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	defer child.Free(proc, false, nil)
+	off := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
+	defer off.Release()
+	defer off.Free(proc, false, nil)
+	off.AppendChild(child)
+	require.NoError(t, off.Prepare(producer))
+	page, err := off.Call(producer)
+	require.NoError(t, err)
+	require.Equal(t, 2, page.Batch.RowCount())
+	// Model the downstream LIMIT 1 and hold projection until OFFSET
+	// finishes on a different pipeline sharing the same base process.
+	batch.SetLength(page.Batch, 1)
+	expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "found_rows", nil)
+	require.NoError(t, err)
+	project := projection.NewArgument()
+	defer project.Release()
+	defer project.Free(proc, false, nil)
+	project.ProjectList = []*plan2.Expr{expr}
+	project.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{page.Batch}))
+	require.NoError(t, project.Prepare(proc))
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := off.Call(producer)
+		done <- err
+	}()
+	close(start)
+	concurrent := proc.GetFoundRows()
+	require.NoError(t, <-done)
+	require.Equal(t, uint64(7), concurrent)
+	result, err := project.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), vector.GetFixedAtNoTypeCheck[uint64](result.Batch.Vecs[0], 0))
+	require.Equal(t, uint64(3), proc.FoundRowsForResult(1))
+}
+
+func TestPlainOffsetFoundRows(t *testing.T) {
+	for _, skip := range []uint64{0, 1, 2, 3, 4, 50} {
+		func() {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.BeginFoundRowsStatement(false)
+			first, second := colexec.MakeMockBatchs(proc.Mp()), colexec.MakeMockBatchs(proc.Mp())
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+			defer child.Free(proc, false, nil)
+			arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(skip)).WithFoundRows(true)
+			defer arg.Release()
+			defer arg.Free(proc, false, nil)
+			arg.AppendChild(child)
+			require.NoError(t, arg.Prepare(proc))
+			out, err := arg.Call(proc)
+			require.NoError(t, err)
+			var sent uint64
+			if out.Batch != nil {
+				sent = 1
+			}
+			require.Equal(t, min(skip+1, uint64(first.RowCount()+second.RowCount())), proc.FoundRowsForResult(sent))
+		}()
+	}
+}
+
+func TestFoundRowsCancelAndReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetFoundRows(7)
+	proc.BeginFoundRowsStatement(true)
+	worker := proc.NewContextChildProc(0)
+	defer func() { worker.Cancel(nil) }()
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{colexec.MakeMockBatchs(proc.Mp())})
+	defer child.Free(proc, false, nil)
+	off := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
+	defer off.Release()
+	defer off.Free(proc, false, nil)
+	off.AppendChild(child)
+	require.NoError(t, off.Prepare(worker))
+	out, err := off.Call(worker)
+	require.NoError(t, err)
+	require.Equal(t, 1, out.Batch.RowCount())
+	proc.AddResultRows(1)
+	// Cancellation after producing a page discards its complete attempt,
+	// even if the asynchronous producer has already staged its EOF.
+	done := make(chan error, 1)
+	go func() {
+		_, err := off.Call(worker)
+		done <- err
+	}()
+	worker.Cancel(nil)
+	<-done
+	off.Reset(worker, true, worker.Ctx.Err())
+	worker.BuildPipelineContext(proc.Ctx)
+	proc.BeginFoundRowsStatement(false)
+	require.False(t, proc.FoundRowsRecorded())
+	require.Zero(t, proc.GetResultRows())
+	require.Equal(t, uint64(7), proc.GetFoundRows())
+	require.NoError(t, off.Prepare(worker))
+	empty, err := off.Call(worker)
+	require.NoError(t, err)
+	require.Nil(t, empty.Batch)
+	require.Zero(t, proc.FoundRowsForResult(0))
 }

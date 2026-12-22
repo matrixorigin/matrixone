@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -231,8 +232,16 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), nil
 	}
 
-	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, valueType, isBin...)
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, scalarValue, valueType, isBin...)
 }
+
+type scalarExpressionMode uint8
+
+const (
+	scalarValue scalarExpressionMode = iota
+	scalarDiscard
+	scalarCheckReadOnly
+)
 
 // evalScalarExpression uses SELECT semantics for scalar expressions, including
 // subquery privileges. The SET-only bare name handling stays with its caller.
@@ -241,7 +250,7 @@ func evalScalarExpression(
 	ses *Session,
 	execCtx *ExecCtx,
 	preparedExpression bool,
-	discard bool,
+	mode scalarExpressionMode,
 	valueType *types.Type,
 	isBin ...*bool,
 ) (interface{}, error) {
@@ -277,17 +286,12 @@ func evalScalarExpression(
 		return nil, err
 	}
 
-	output := discardExpressionResult
-	if !discard {
-		ses.ClearResultBatches()
-		defer ses.ClearResultBatches()
-		output = batchFetcher
-	}
-
+	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
-		reqCtx:  execCtx.reqCtx,
-		ses:     ses,
-		remapDb: execCtx.remapDb,
+		reqCtx:       execCtx.reqCtx,
+		ses:          ses,
+		remapDb:      execCtx.remapDb,
+		setVariables: execCtx.setVariables,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
@@ -306,9 +310,30 @@ func evalScalarExpression(
 		tempExecCtx.Close()
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
+	if mode == scalarCheckReadOnly {
+		// Resolve lock targets in the same database and parameter context as
+		// execution. Planning alone must not consume a pending access mode.
+		tempExecCtx.proc = ses.GetProc()
+		tempExecCtx.input = &UserInput{isSetExpression: true, isPreparedExpression: preparedExpression}
+		compiler := ses.GetTxnCompileCtx()
+		compiler.SetExecCtx(&tempExecCtx)
+		p, err := buildPlanWithPrepareMode(execCtx.reqCtx, ses, compiler, compositedSelect, preparedExpression)
+		if err != nil {
+			return nil, err
+		}
+		return nil, checkTransactionPlan(execCtx.reqCtx, ses, nil, compositedSelect, p)
+	}
+
+	output := discardExpressionResult
+	if mode == scalarValue {
+		ses.ClearResultBatches()
+		defer ses.ClearResultBatches()
+		output = batchFetcher
+	}
+
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
-	if err != nil || discard {
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, isDo, output)
+	if err != nil || mode == scalarDiscard {
 		return nil, err
 	}
 
@@ -355,45 +380,67 @@ func evalScalarExpression(
 	if len(isBin) > 0 {
 		*isBin[0] = resultVec.GetIsBin()
 	}
-	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
+	value, err := getValueFromVector(execCtx.reqCtx, resultVec, effectiveSetTimeZone(execCtx, ses))
 
 	if err == nil && valueType != nil {
-		kind := resultVec.GetPrepareParamKind()
-		if kind == vector.PrepareParamNone {
-			kind = prepareParamKindFromType(resultVec.GetType().Oid)
-		}
-		*valueType = userVariableValueType(value, kind, resultVec.GetIsBin(), *resultVec.GetType())
+		var logicalType *types.Type
 		if value == nil && planExpr != nil {
-			logicalType := vector.ProtoTypeToType(planExpr.Typ)
-			if !preparedExpression || oid == types.T_any || (oid == types.T_text && logicalType.Oid != types.T_text) {
-				*valueType = logicalType
+			typ := vector.ProtoTypeToType(planExpr.Typ)
+			if !preparedExpression || oid == types.T_any || (oid == types.T_text && typ.Oid != types.T_text) {
+				logicalType = &typ
 			}
 		}
-		if kind.IsString() && valueType.Oid != types.T_any {
-			valueType.Charset = resultVec.GetType().Charset
-			if resultVec.GetIsBin() || kind == vector.PrepareParamBinaryString {
-				valueType.Charset = types.CharsetBinary
-			}
-		}
+		*valueType = userVariableResultType(value, resultVec, logicalType)
 	}
 	return value, err
 }
 
+// Use the result vector's SQL metadata, not the display value's Go type.
+func userVariableResultType(value any, vec *vector.Vector, logicalNullType *types.Type) types.Type {
+	kind := vec.GetPrepareParamKind()
+	if kind == vector.PrepareParamNone {
+		kind = prepareParamKindFromType(vec.GetType().Oid)
+	}
+	resultType := *vec.GetType()
+	typ := userVariableValueType(value, kind, vec.GetIsBin(), resultType)
+	if typ.Oid.IsMySQLString() && resultType.Oid == types.T_varchar && resultType.Charset == types.CharsetBinary {
+		// CHAR is VARCHAR with a binary charset. Rebinding it as TEXT would
+		// insert an implicit VARCHAR cast that can lose the charset.
+		typ = resultType
+	}
+	if logicalNullType != nil {
+		typ = *logicalNullType
+	}
+	if kind.IsString() && typ.Oid != types.T_any {
+		typ.Charset = vec.GetType().Charset
+		if vec.GetIsBin() || kind == vector.PrepareParamBinaryString {
+			typ.Charset = types.CharsetBinary
+		}
+	}
+	return typ
+}
+
 // only support single value and unary minus
 func GetSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession) (interface{}, error) {
-	return getSimpleExprValue(ctx, e, feSes, nil)
+	return getSimpleExprValue(ctx, e, feSes, nil, true)
+}
+
+// GetSimpleExprValueStrict evaluates a scalar expression without SET's
+// bare-identifier-to-string fallback (used by procedure DO statements).
+func GetSimpleExprValueStrict(ctx context.Context, e tree.Expr, feSes FeSession) (interface{}, error) {
+	return getSimpleExprValue(ctx, e, feSes, nil, false)
 }
 
 // GetSimpleExprValueWithType evaluates an expression after coercing it to the
 // supplied assignment target. This preserves declared stored-procedure types
 // even when their runtime representation is a Go string (for example DECIMAL).
 func GetSimpleExprValueWithType(ctx context.Context, e tree.Expr, feSes FeSession, targetType plan.Type) (interface{}, error) {
-	return getSimpleExprValue(ctx, e, feSes, &targetType)
+	return getSimpleExprValue(ctx, e, feSes, &targetType, true)
 }
 
-func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targetType *plan.Type) (interface{}, error) {
+func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	var planExpr *plan.Expr
-	if v, ok := e.(*tree.UnresolvedName); ok && !storedProcedureVariableExists(ctx, v.ColName()) {
+	if v, ok := e.(*tree.UnresolvedName); ok && allowUnresolvedString && !storedProcedureVariableExists(ctx, v.ColName()) {
 		// Preserve SET @a = on behavior. A stored-procedure variable with the
 		// same syntax is instead bound through its declared type below.
 		if targetType == nil {
@@ -419,6 +466,9 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
+	if compile.ExprHasFunction(planExpr, sequenceMutator) && readOnlyTxn(feSes) {
+		return nil, moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	txnCompileCtx := feSes.GetTxnCompileCtx()
 	// set @a = 'on', type of a is bool. And mo cast rule does not fit set variable rule so delay to convert type.
 	// Here the evalExpr may execute some function that needs engine.Engine.
@@ -432,7 +482,7 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		return nil, err
 	}
 
-	value, err := getValueFromVector(ctx, vec, feSes)
+	value, err := getValueFromVector(ctx, vec, effectiveSetTimeZone(txnCompileCtx.execCtx, feSes))
 	free()
 	return value, err
 }
@@ -455,7 +505,14 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 	return false
 }
 
-func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession) (interface{}, error) {
+func effectiveSetTimeZone(execCtx *ExecCtx, feSes FeSession) *time.Location {
+	if execCtx != nil && execCtx.setVariables != nil && execCtx.setVariables.timeZone != nil {
+		return execCtx.setVariables.timeZone
+	}
+	return feSes.GetTimeZone()
+}
+
+func getValueFromVector(ctx context.Context, vec *vector.Vector, tz *time.Location) (interface{}, error) {
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return nil, nil
 	}
@@ -525,7 +582,7 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return val.String(), nil
 	case types.T_timestamp:
 		val := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)[0]
-		return val.String2(feSes.GetTimeZone(), vec.GetType().Scale), nil
+		return val.String2(tz, vec.GetType().Scale), nil
 	case types.T_year:
 		val := vector.MustFixedColNoTypeCheck[types.MoYear](vec)[0]
 		return val.String(), nil
@@ -1709,7 +1766,7 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 	}
 	setMysqlColumnTypeMetadata(col, typ)
 	setCharacter(col)
-	if typ.Oid == types.T_binary || typ.Oid == types.T_varbinary {
+	if typ.Oid.IsMySQLString() && typ.Charset == types.CharsetBinary {
 		col.SetCharset(charsetBinary)
 	}
 	return nil
@@ -1721,9 +1778,7 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	if typ.IsDecimal() {
 		// DECIMAL display length depends on scale and signedness, not just precision.
 		col.SetLength(mysqlDecimalDisplayLength(typ.Width, typ.Scale, col.IsSigned()))
-	} else if typ.Oid == types.T_year {
-		// Keep YEAR metadata consistent with regular query result columns.
-		col.SetLength(uint32(types.MaxVarcharLen))
+
 	} else {
 		setColLength(col, typ.Width)
 	}
@@ -1878,6 +1933,7 @@ type UserInput struct {
 	// isSetExpression marks an AST-only SELECT synthesized to evaluate a SET
 	// assignment. Such statements have no stable SQL cache key.
 	isSetExpression bool
+	isDoExpression  bool
 	// isPreparedExpression marks a nested SET-derived expression that is being
 	// evaluated as part of prepared-statement execution.
 	isPreparedExpression bool
@@ -2367,7 +2423,7 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	c.SetOrgTable(col.TblName)
 	c.SetAutoIncr(col.Typ.AutoIncr)
 	c.SetSchema(col.DbName)
-	typ := types.New(types.T(col.Typ.Id), col.Typ.Width, col.Typ.Scale)
+	typ := vector.ProtoTypeToType(col.Typ)
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
 	}

@@ -42,7 +42,7 @@ var (
 	}
 	InitInformationSchemaSysTables = []string{
 		InformationSchemaKeyColumnUsageDDL,
-		InformationSchemaColumnsDeclaredMetadataDDL(),
+		InformationSchemaColumnsDataTypeDDL(),
 		InformationSchemaProfilingDDL,
 		InformationSchemaProcesslistWithIDDDL,
 		InformationSchemaUserPrivilegesDDL,
@@ -54,6 +54,7 @@ var (
 		InformationSchemaPartitionsDDL,
 		InformationSchemaViewsDDL,
 		InformationSchemaStatisticsPrefixSubPartDDL,
+		InformationSchemaCheckConstraintsDDL,
 		InformationSchemaReferentialConstraintsDDL,
 		InformationSchemaEnginesDDL,
 		InformationSchemaRoutinesDDL,
@@ -63,6 +64,9 @@ var (
 		InformationSchemaTablePrivilegesDDL,
 		InformationSchemaColumnPrivilegesDDL,
 		InformationSchemaCollationsDDL,
+		InformationSchemaCollationsData,
+		InformationSchemaCollationCharacterSetApplicabilityDDL,
+		InformationSchemaColumnStatisticsDDL,
 		InformationSchemaTableConstraintsDDL,
 		InformationSchemaEventsDDL,
 		InformationSchemaFilesDDL,

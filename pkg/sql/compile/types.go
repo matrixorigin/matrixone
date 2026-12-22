@@ -311,9 +311,10 @@ type Compile struct {
 	resultSink          ResultSink
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
-	affectRows      *atomic.Uint64
-	odkuResult      *odkuAttemptResult
-	clientFoundRows bool
+	affectRows                *atomic.Uint64
+	odkuResult                *odkuAttemptResult
+	clientFoundRows           bool
+	preparedGroupConcatMaxLen uint64
 	// cn address
 	addr string
 	// db current database name.
@@ -352,6 +353,9 @@ type Compile struct {
 	schedulingAttempt     schedule.TraceAttemptID
 	// ast
 	stmt tree.Statement
+	// Only the outer LIMIT/OFFSET may publish the count.
+	foundRowsOwnerNode *plan.Node
+	plainOffsetNode    *plan.Node
 
 	counterSet *perfcounter.CounterSet
 

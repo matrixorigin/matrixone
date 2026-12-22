@@ -249,7 +249,7 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 	case StatisticsResponse:
 		return mp.writePackets([]byte(resp.data.(string)))
 	case EoFResponse:
-		return mp.sendEOFPacket(0, status)
+		return mp.sendEOFOrOkPacket(resp.warnings, status)
 	case ErrorResponse:
 		err := resp.data.(error)
 		if err == nil {
@@ -268,6 +268,19 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 				errMsg = fmt.Sprintf("%s\n%s", myerr.Error(), attachAbort)
 			}
 			return mp.sendErrPacket(code, myerr.SqlState(), errMsg)
+		}
+		if (resp.cmd == int(COM_QUERY) || resp.cmd == int(COM_STMT_EXECUTE)) && onlyQueryCancellation(err) {
+			interrupted := moerr.NewQueryInterrupted(ctx)
+			// Preserve the original cancellation message (matching main's
+			// ErrContextCanceled wire text) while reporting 1317/70100.
+			errMsg := err.Error()
+			if errMsg == "" {
+				errMsg = interrupted.Error()
+			}
+			if attachAbort != "" {
+				errMsg = fmt.Sprintf("%s\n%s", errMsg, attachAbort)
+			}
+			return mp.sendErrPacket(interrupted.MySQLCode(), interrupted.SqlState(), errMsg)
 		}
 		if driverErr, ok := err.(*mysql.MySQLError); ok && driverErr != nil {
 			state := string(driverErr.SQLState[:])

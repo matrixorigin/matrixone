@@ -235,7 +235,6 @@ SELECT * FROM t1 WHERE a=0.9;
 ➤ a[7,4,0]
 SELECT * FROM t1 WHERE a IN (0.8,0.9);
 ➤ a[7,4,0]  𝄀
-0.8
 drop table t1;
 create table t1 (id float, b int);
 insert into t1 values(4.574,1);
@@ -244,7 +243,7 @@ insert into t1 values(177.171,3);
 select count(*) from t1
 where id>=5.3111 and id <=177.171;
 ➤ count(*)[-5,64,0]  𝄀
-2
+1
 select count(*) from t1
 where id between 5.3111 and 177.171;
 ➤ count(*)[-5,64,0]  𝄀

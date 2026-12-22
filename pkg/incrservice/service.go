@@ -273,14 +273,14 @@ func (s *service) InsertValues(
 	vecs []*vector.Vector,
 	rows int,
 	estimate int64,
-) (uint64, error) {
+) (GeneratedIDs, error) {
 	ts, err := s.acquireTableCacheForEpoch(
 		ctx,
 		tableID,
 		autoIncrEpoch,
 		txnOp)
 	if err != nil {
-		return 0, err
+		return GeneratedIDs{}, err
 	}
 	defer ts.release()
 	return ts.insertAutoValues(

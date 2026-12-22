@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
@@ -330,35 +331,43 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		var quoted bool
 		var key string
 		if pg.front() == '"' {
+			start := pg.pos
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
-					pg.next()
-					return true
+			for pg.hasNext() && pg.front() != '"' {
+				if pg.next() == '\\' {
+					if !pg.hasNext() {
+						return nil, false
+					}
+					pg.next() // escaped byte, including an escaped quote
 				}
-				return b != '"'
-			})
-			if isEnd {
+			}
+			if !pg.hasNext() {
 				return nil, false
 			}
 			pg.next()
-			key = str
+			key = pg.pathStr[start:pg.pos]
 			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {
 				return !(unicode.IsSpace(rune(b)) || b == '.' || b == '[' || b == '*')
 			})
 		}
-		key = "\"" + key + "\""
-		if !json.Valid(util.UnsafeStringToBytes(key)) {
-			return nil, false
-		}
-		key, err := strconv.Unquote(key)
-		if err != nil {
-			return nil, false
-		}
-		if !quoted && !isIdentifier(key) {
-			return nil, false
+		if quoted {
+			var ok bool
+			key, ok = unquoteQuotedPathKey(key)
+			if !ok {
+				return nil, false
+			}
+		} else {
+			key = "\"" + key + "\""
+			if !json.Valid(util.UnsafeStringToBytes(key)) {
+				return nil, false
+			}
+			var err error
+			key, err = strconv.Unquote(key)
+			if err != nil || !isIdentifier(key) {
+				return nil, false
+			}
 		}
 		legs = append(legs, subPath{
 			tp:  subPathKey,
@@ -401,4 +410,76 @@ func (pe subPathRangeExpr) matchesIndex(index, cnt int) bool {
 	start, _, _ := pe.start.genIndex(cnt)
 	end, _, _ := pe.end.genIndex(cnt)
 	return start <= end && start <= index && index <= end
+}
+
+func parseHex4(s string) (uint16, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		v <<= 4
+		switch {
+		case '0' <= c && c <= '9':
+			v |= uint16(c - '0')
+		case 'a' <= c && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func unquoteQuotedPathKey(quoted string) (string, bool) {
+	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
+		return "", false
+	}
+	if !utf8.ValidString(quoted) {
+		return "", false
+	}
+	// Go's encoding/json replaces unpaired UTF-16 surrogates with U+FFFD.
+	// Reject them here so malformed paths fail with ER_INVALID_JSON_PATH
+	// instead of silently targeting an intentional U+FFFD member key.
+	inner := quoted[1 : len(quoted)-1]
+	for i := 0; i < len(inner); {
+		if inner[i] != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		if inner[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		r1, ok := parseHex4(inner[i+2:])
+		if !ok {
+			return "", false
+		}
+		switch {
+		case 0xD800 <= r1 && r1 <= 0xDBFF:
+			if i+12 > len(inner) || inner[i+6] != '\\' || inner[i+7] != 'u' {
+				return "", false
+			}
+			r2, ok := parseHex4(inner[i+8:])
+			if !ok || r2 < 0xDC00 || r2 > 0xDFFF {
+				return "", false
+			}
+			i += 12
+		case 0xDC00 <= r1 && r1 <= 0xDFFF:
+			return "", false
+		default:
+			i += 6
+		}
+	}
+	var out string
+	if err := json.Unmarshal(util.UnsafeStringToBytes(quoted), &out); err != nil {
+		return "", false
+	}
+	return out, true
 }

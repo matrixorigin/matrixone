@@ -481,6 +481,9 @@ func doComQueryInBack(
 	proc.Base.SessionInfo.CNLabels = maps.Clone(backSes.label)
 	proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntent(backSes)
 	proc.SetAffectedRows(backSes.lastAffectedRows)
+	if scope := backSes.procedure; scope != nil {
+		proc.SetFoundRows(scope.foundRows)
+	}
 	bindBackExecSession(proc, backSes)
 	proc.SetStmtProfile(&backSes.stmtProfile)
 	proc.SetResolveVariableFunc(backSes.txnCompileCtx.ResolveVariable)
@@ -632,6 +635,11 @@ func doComQueryInBack(
 				return err
 			}
 		}
+		if scope := backSes.procedure; scope != nil {
+			if rows, ok := statementFoundRows(execCtx, backSes.mrs); ok {
+				scope.foundRows = rows
+			}
+		}
 		backSes.lastAffectedRows = affectedRowsForStatement(execCtx)
 	} // end of for
 
@@ -724,10 +732,6 @@ func executeStmtInBack(backSes *backSession,
 		if err != nil {
 			return
 		}
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == backSes.GetDatabaseName() {
-			backSes.SetDatabaseName("")
-		}
 	}
 
 	cmpBegin = time.Now()
@@ -765,6 +769,9 @@ func executeStmtInBack(backSes *backSession,
 		if err = checkProcedureProtectedWrites(execCtx.reqCtx, backSes, execCtx.stmt, cw.Plan()); err != nil {
 			return err
 		}
+	}
+	if st, ok := execCtx.stmt.(*tree.DropDatabase); ok && string(st.Name) == backSes.GetDatabaseName() {
+		backSes.SetDatabaseName("")
 	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
@@ -963,7 +970,7 @@ func executeStmtInSameSession(
 	ses *Session,
 	execCtx *ExecCtx,
 	stmt tree.Statement,
-	preparedExpression bool,
+	preparedExpression, isDoExpression bool,
 	output outputCallBackFunc,
 ) error {
 	ses.EnterFPrint(FPExecStmtInSameSession)
@@ -985,6 +992,10 @@ func executeStmtInSameSession(
 	proc := ses.GetProc()
 	defer proc.BorrowPrepareParams()()
 	defer proc.Free()
+	defer func(zone *time.Location, nativeMode bool) {
+		proc.Base.SessionInfo.TimeZone = zone
+		proc.Base.SessionInfo.MatrixOneNativeMode = nativeMode
+	}(proc.Base.SessionInfo.TimeZone, proc.Base.SessionInfo.MatrixOneNativeMode)
 
 	prevOutput := ses.outputCallback
 	ses.SetOutputCallback(output)
@@ -1006,6 +1017,7 @@ func executeStmtInSameSession(
 		remapDb:              execCtx.remapDb,
 		isInternalInput:      true,
 		isSetExpression:      true,
+		isDoExpression:       isDoExpression,
 		isPreparedExpression: preparedExpression,
 	})
 }
@@ -1112,6 +1124,7 @@ type backSession struct {
 	currentRoleContext process.CurrentRoleContext
 	feSessionImpl
 	parentBackSession *backSession
+	procedureReadOnly bool
 	protectedPolicy   *derivedProtectedPolicy
 	// Internal background work does not share a client's procedure scope.
 	procedure *procedureExecutionScope
@@ -1653,6 +1666,9 @@ type SqlHelper struct {
 }
 
 func (sh *SqlHelper) CheckDatabaseWrite(ctx context.Context, db string) error {
+	if readOnlyTxn(sh.ses) {
+		return moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	allowed, err := checkProtectedDatabaseWrite(ctx, sh.ses, db)
 	if err != nil {
 		return err

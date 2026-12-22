@@ -326,9 +326,12 @@ func TestEnumPhysicalKeysAndParametersOnRemoteCN(t *testing.T) {
 		t.Run("binary text collation padding", func(t *testing.T) {
 			execSQLDB(t, ctx, db, "create table bin_padding(id int, e enum('a') collate utf8mb4_bin)")
 			execSQLDB(t, ctx, db, "insert into bin_padding values (1,1),(2,1),(3,null)")
+			// CHAR defaults to binary; keep the control byte textual so these
+			// expressions test utf8mb4_bin padding rather than bytewise ordering.
+			const textControl = "'\x01'"
 			var eq, less, controlOrder int
 			require.NoError(t, db.QueryRowContext(ctx, `select concat(e,repeat(' ',id))='a',
-				concat(e,'')<'a ',concat(e,'')>concat('a',char(1)) from bin_padding where id=1`).
+				concat(e,'')<'a ',concat(e,'')>concat('a',`+textControl+`) from bin_padding where id=1`).
 				Scan(&eq, &less, &controlOrder))
 			assert.Equal(t, []int{1, 0, 1}, []int{eq, less, controlOrder})
 			for _, query := range []string{
@@ -344,7 +347,7 @@ func TestEnumPhysicalKeysAndParametersOnRemoteCN(t *testing.T) {
 			assert.Equal(t, 2, count)
 			var ordered string
 			require.NoError(t, db.QueryRowContext(ctx, `select group_concat(id order by
-				concat(e,case when id=1 then '' when id=2 then char(1) else '' end),id) from bin_padding`).Scan(&ordered))
+				concat(e,case when id=1 then '' when id=2 then `+textControl+` else '' end),id) from bin_padding`).Scan(&ordered))
 			assert.Equal(t, "3,2,1", ordered)
 		})
 		execSQLDB(t, ctx, db, "create table t(g bigint, e enum('a','A') collate utf8mb4_general_ci)")

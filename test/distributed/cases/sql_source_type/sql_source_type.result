@@ -8,5 +8,8 @@ use ssb;
 /* cloud_user */select * from __mo_t1;
 a
 1
-/* cloud_nonuser */ use system;/* cloud_user */show tables;
+/* cloud_nonuser */ use system;
+/* cloud_user */show tables;
+Tables_in_system
+statement_info
 drop account if exists bvt_sql_source_type;

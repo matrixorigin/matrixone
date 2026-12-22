@@ -68,7 +68,7 @@ func TestShowResultMetadata(t *testing.T) {
 		sql   string
 		names []string
 	}{
-		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}},
+		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra"}},
 		{"show full columns from nation", []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}},
 	} {
 		cw := build(tc.sql)
@@ -626,7 +626,7 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 func TestPreparedShowNeedsCatalogRefresh(t *testing.T) {
 	for _, stmt := range []tree.Statement{
 		&tree.ShowCreateDatabase{}, &tree.ShowCreateTable{}, &tree.ShowCreateView{},
-		&tree.ShowTables{}, &tree.ShowColumns{}, &tree.ShowTableStatus{}, &tree.ShowIndex{},
+		&tree.ShowStatus{}, &tree.ShowTables{}, &tree.ShowColumns{}, &tree.ShowTableStatus{}, &tree.ShowIndex{},
 		&tree.ShowTableNumber{}, &tree.ShowColumnNumber{}, &tree.ShowTableValues{},
 	} {
 		require.True(t, preparedShowNeedsCatalogRefresh(stmt), "%T", stmt)
@@ -1101,6 +1101,62 @@ func TestInitExecuteStmtParamRebuildsWhenTempTableMappingChanges(t *testing.T) {
 	require.Equal(t, newColDefData, execCtx.prepareColDef)
 }
 
+func TestPreparedGroupConcatRejectedExecuteDoesNotPublishFloor(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 28677, "select group_concat(?) as gc")
+	defer prepared.Close()
+
+	prepared.groupConcatMaxLen = 64
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "group_concat_max_len", int64(1024)))
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.ErrorContains(t, err, "Incorrect arguments to EXECUTE")
+	require.Equal(t, uint64(64), prepared.groupConcatMaxLen)
+}
+
+func TestPreparedGroupConcatRebuildRejectedExecuteRefreshesWireMetadata(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 28680, "select group_concat(?) as gc")
+	defer func() {
+		cw.proc.SetPrepareParams(nil)
+		prepared.Close()
+	}()
+
+	prepared.groupConcatMaxLen = 64
+	oldMetadata := [][]byte{[]byte("old")}
+	newMetadata := [][]byte{[]byte("new")}
+	prepared.ColDefData = oldMetadata
+	execCtx.prepareColDef = oldMetadata
+	metadataCalls := 0
+	writer := execCtx.resper.MysqlRrWr().(*testMysqlWriter)
+	writer.makeColumnDefDataFunc = func(context.Context, []*plan.ColDef) ([][]byte, error) {
+		metadataCalls++
+		return newMetadata, nil
+	}
+
+	ses.AddTempTable("db1", "unrelated", "temp-unrelated")
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "group_concat_max_len", int64(1024)))
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.ErrorContains(t, err, "Incorrect arguments to EXECUTE")
+	require.True(t, prepared.needsRebuild)
+	require.Equal(t, 1, metadataCalls)
+	require.Equal(t, uint64(64), prepared.groupConcatMaxLen)
+	require.Equal(t, oldMetadata, prepared.ColDefData)
+	require.Equal(t, oldMetadata, execCtx.prepareColDef)
+
+	proto := &MysqlProtocolImpl{io: NewIOPackage(true)}
+	require.NoError(t, proto.ParseExecuteData(execCtx.reqCtx, cw.proc, prepared,
+		buildStringExecutePacket(proto, defines.MYSQL_TYPE_VAR_STRING, "abcdef"), 0))
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "group_concat_max_len", int64(64)))
+	_, _, stmt, _, owned, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.NoError(t, err)
+	if owned && stmt != nil {
+		stmt.Free()
+	}
+	require.False(t, prepared.needsRebuild)
+	require.Equal(t, 2, metadataCalls)
+	require.Equal(t, uint64(64), prepared.groupConcatMaxLen)
+	require.Equal(t, newMetadata, prepared.ColDefData)
+	require.Equal(t, newMetadata, execCtx.prepareColDef)
+}
+
 func TestInitExecuteStmtParamRebuildsWhenProtocolVersionChanges(t *testing.T) {
 	rt := moruntime.ServiceRuntime("")
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
@@ -1535,4 +1591,14 @@ func TestRebuildPreparedShowRefreshesAdmission(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
+}
+
+func TestSessionShowFieldsIndependent(t *testing.T) {
+	first, second := &Session{}, &Session{}
+	compiler := &TxnCompilerContext{execCtx: &ExecCtx{ses: first}}
+	require.Zero(t, compiler.SessionShowFields())
+	first.showFields.Add(3)
+	require.Equal(t, uint64(3), compiler.SessionShowFields())
+	compiler.execCtx.ses = second
+	require.Zero(t, compiler.SessionShowFields())
 }

@@ -316,3 +316,100 @@ func TestNestedCallResultsRemainOrdered(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []ExecResult{first, second}, interpreter.result)
 }
+
+func TestSessionLastFoundRows(t *testing.T) {
+	ses := &Session{}
+	require.Equal(t, uint64(0), ses.GetLastFoundRows())
+
+	ses.SetLastFoundRows(3)
+	require.Equal(t, uint64(3), ses.GetLastFoundRows())
+}
+
+func TestRecordLastFoundRows(t *testing.T) {
+	newProc := func(previous, returned uint64) *process.Process {
+		proc := &process.Process{Base: &process.BaseProcess{}}
+		proc.Base.SessionInfo.FoundRows = previous
+		proc.AddResultRows(returned)
+		return proc
+	}
+
+	t.Run("plain result set records returned rows", func(t *testing.T) {
+		ses := &Session{lastFoundRows: 9}
+		proc := newProc(9, 2)
+		recordLastFoundRows(ses, &ExecCtx{stmt: &tree.Select{}, proc: proc})
+		require.Equal(t, uint64(2), proc.GetFoundRows())
+		require.Equal(t, uint64(2), ses.GetLastFoundRows())
+	})
+
+	t.Run("sql calc count is not overwritten by limited output", func(t *testing.T) {
+		ses := &Session{lastFoundRows: 9}
+		proc := newProc(9, 1)
+		proc.StageFoundRows(100)
+		recordLastFoundRows(ses, &ExecCtx{stmt: &tree.Select{}, proc: proc})
+		require.Equal(t, uint64(100), proc.GetFoundRows())
+		require.Equal(t, uint64(100), ses.GetLastFoundRows())
+	})
+
+	t.Run("status statement preserves preceding count", func(t *testing.T) {
+		ses := &Session{lastFoundRows: 7}
+		proc := newProc(7, 0)
+		recordLastFoundRows(ses, &ExecCtx{stmt: &tree.CreateTable{}, proc: proc})
+		require.Equal(t, uint64(7), proc.GetFoundRows())
+		require.Equal(t, uint64(7), ses.GetLastFoundRows())
+	})
+
+	t.Run("diagnostics preserve preceding count", func(t *testing.T) {
+		ses := &Session{lastFoundRows: 7}
+		proc := newProc(7, 1)
+		for _, stmt := range []tree.Statement{&tree.ShowWarnings{}, &tree.ShowErrors{}} {
+			recordLastFoundRows(ses, &ExecCtx{stmt: stmt, proc: proc})
+			require.Equal(t, uint64(7), proc.GetFoundRows())
+			require.Equal(t, uint64(7), ses.GetLastFoundRows())
+		}
+	})
+
+	t.Run("derived result set preserves preceding count", func(t *testing.T) {
+		ses := &Session{lastFoundRows: 7}
+		ses.ReplaceDerivedStmt(true)
+		proc := newProc(7, 0)
+		recordLastFoundRows(ses, &ExecCtx{stmt: &tree.Select{}, proc: proc})
+		require.Equal(t, uint64(7), proc.GetFoundRows())
+		require.Equal(t, uint64(7), ses.GetLastFoundRows())
+	})
+}
+
+func TestFoundRowsResponseOwner(t *testing.T) {
+	for _, tc := range []struct {
+		stmt tree.Statement
+		want uint64
+	}{
+		{&tree.ShowVariables{}, 1},
+		{&tree.ShowTableStatus{}, 1},
+		{&tree.ExplainStmt{}, 1},
+		{&tree.ExplainAnalyze{}, 4},
+		{&tree.ExplainPhyPlan{}, 4},
+		{&tree.Insert{Returning: tree.SelectExprs{{}}}, 2},
+		{&tree.Select{IsPerform: true}, 7},
+		{&tree.ShowErrors{}, 7},
+		{&tree.CallStmt{}, 9},
+	} {
+		for _, split := range []bool{false, true} {
+			ses := &Session{}
+			proc := &process.Process{Base: &process.BaseProcess{}}
+			setFoundRows(ses, proc, 7)
+			proc.StageFoundRows(33)
+			if split {
+				proc = &process.Process{Base: &process.BaseProcess{}}
+				proc.SetFoundRows(ses.GetLastFoundRows())
+			}
+			proc.BeginFoundRowsStatement(false)
+			proc.AddResultRows(4)
+			proc.StageFoundRows(9)
+			ses.SetMysqlResultSet(&MysqlResultSet{Data: [][]interface{}{{1}}})
+			ec := &ExecCtx{stmt: tc.stmt, proc: proc, ses: ses, returning: &returningState{spool: &returningSpool{state: returningSpoolSealed, rows: 2}}}
+			recordLastFoundRows(ses, ec)
+			require.Equal(t, tc.want, ses.GetLastFoundRows(), "%T split=%v", tc.stmt, split)
+			require.Equal(t, tc.want, proc.GetFoundRows())
+		}
+	}
+}

@@ -259,11 +259,11 @@ func TestBackendCreateResetDoesNotExposeLateFactoryError(t *testing.T) {
 	client.mu.Unlock()
 
 	var creationStart time.Time
-	err = client.waitBackendCreateCompletion(
+	err = client.waitBackendChange(
 		context.Background(),
 		remote,
 		&creationStart,
-		state,
+		backendCreateWait{state: state}, 0,
 	)
 	require.NoError(t, err)
 	require.Nil(t, state.factoryErr,
@@ -444,11 +444,11 @@ func TestAutoCreateWaitBudgetStartsAtFactoryAdmission(t *testing.T) {
 		close(state.done)
 		var creationStart time.Time
 
-		err := client.waitBackendCreateCompletion(
+		err := client.waitBackendChange(
 			context.Background(),
 			"test-backend",
 			&creationStart,
-			state,
+			backendCreateWait{state: state}, 0,
 		)
 		require.NoError(t, err)
 		require.Equal(t, startedAt, creationStart)
@@ -467,11 +467,11 @@ func TestAutoCreateWaitBudgetStartsAtFactoryAdmission(t *testing.T) {
 		close(state.done)
 		var creationStart time.Time
 
-		err := client.waitBackendCreateCompletion(
+		err := client.waitBackendChange(
 			context.Background(),
 			"test-backend",
 			&creationStart,
-			state,
+			backendCreateWait{state: state}, 0,
 		)
 		require.ErrorIs(t, err, factoryErr)
 		require.NotErrorIs(t, err, ErrBackendCreateTimeout)
@@ -491,11 +491,11 @@ func TestAutoCreateWaitBudgetStartsAtFactoryAdmission(t *testing.T) {
 		close(state.done)
 		var creationStart time.Time
 
-		err := client.waitBackendCreateCompletion(
+		err := client.waitBackendChange(
 			context.Background(),
 			"test-backend",
 			&creationStart,
-			state,
+			backendCreateWait{state: state}, 0,
 		)
 		require.ErrorIs(t, err, ErrBackendCreateTimeout)
 		require.NotErrorIs(t, err, factoryErr)
@@ -525,11 +525,11 @@ func TestBackendCreateQueueTimeoutInvalidatesExactState(t *testing.T) {
 	client.mu.Unlock()
 
 	var creationStart time.Time
-	err = client.waitBackendCreateCompletion(
+	err = client.waitBackendChange(
 		context.Background(),
 		"queued",
 		&creationStart,
-		expired,
+		backendCreateWait{state: expired}, 0,
 	)
 	require.ErrorIs(t, err, ErrBackendCreateQueueTimeout)
 	require.True(t, backendCreateDone(expired))
@@ -581,11 +581,11 @@ func TestRetryQueueSharesOriginalFactoryBudget(t *testing.T) {
 	client.mu.Unlock()
 
 	creationStart := time.Now().Add(-2 * factoryTimeout)
-	err = client.waitBackendCreateCompletion(
+	err = client.waitBackendChange(
 		context.Background(),
 		"retry",
 		&creationStart,
-		queuedRetry,
+		backendCreateWait{state: queuedRetry}, 0,
 	)
 	require.ErrorIs(t, err, ErrBackendCreateTimeout)
 	require.True(t, backendCreateDone(queuedRetry))

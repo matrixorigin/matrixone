@@ -5029,8 +5029,11 @@ func Binary(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *p
 	return opUnaryBytesToBytes(ivecs, result, proc, length, doBinary, selectList)
 }
 
-func Charset(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func Charset(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	r := proc.GetSessionInfo().GetCharset()
+	if ivecs[0].GetType().Charset == types.CharsetBinary {
+		r = "binary"
+	}
 	return opNoneParamToBytes(result, proc, length, func() []byte {
 		return functionUtil.QuickStrToBytes(r)
 	})
@@ -6344,17 +6347,14 @@ func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResul
 			continue
 		}
 
-		// Check minimum length (at least 4 bytes for the length field)
-		if len(data) < 4 {
-			// Not a valid compressed string, return NULL
-			if err := rs.Append(0, true); err != nil {
+		if len(data) <= 4 {
+			if err := rs.Append(0, false); err != nil {
 				return err
 			}
 			continue
 		}
 
-		// Read 4-byte length (little-endian)
-		originalLen := binary.LittleEndian.Uint32(data[0:4])
+		originalLen := binary.LittleEndian.Uint32(data[0:4]) & mysqlCompressedLengthMask
 		if err := rs.Append(int64(originalLen), false); err != nil {
 			return err
 		}
@@ -6980,7 +6980,7 @@ func DateStringToMonthName(ivecs []*vector.Vector, result vector.FunctionResultW
 
 func FoundRows(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opNoneParamToFixed[uint64](result, proc, length, func() uint64 {
-		return 0
+		return proc.GetFoundRows()
 	})
 }
 
@@ -7215,14 +7215,46 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	if sec < 0 {
 		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input contains negative")
 	}
-
-	sleepNano := time.Nanosecond * time.Duration(sec*1e9)
-	select {
-	case <-time.After(sleepNano):
-		return 0, nil
-	case <-proc.Ctx.Done(): //query aborted
-		return 1, nil
+	if math.IsNaN(sec) {
+		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input is NaN")
 	}
+	const maxSleepChunk = time.Hour
+	chunkSeconds := maxSleepChunk.Seconds()
+	timer := time.NewTimer(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+	defer timer.Stop()
+	var wake <-chan struct{}
+	var end func()
+	if begin := proc.GetSessionInfo().BeginSleep; begin != nil {
+		wake, end = begin()
+	}
+	// Let integration tests synchronize with the point at which KILL QUERY
+	// can wake SLEEP. Cancellation also releases the fault point.
+	_, _, _ = fault.TriggerFaultWithContext(proc.Ctx, "sleepSeconds_wait")
+	var interrupted uint8
+wait:
+	for {
+		select {
+		case <-timer.C:
+			if sec <= chunkSeconds {
+				break wait
+			}
+			sec -= chunkSeconds
+			timer.Reset(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+		case <-wake:
+			interrupted = 1
+			break wait
+		case <-proc.Ctx.Done():
+			break wait
+		}
+	}
+	if end != nil {
+		end()
+		// A kill serialized just before unregistering wins a timer tie.
+		if len(wake) != 0 {
+			interrupted = 1
+		}
+	}
+	return interrupted, proc.Ctx.Err()
 }
 
 func Sleep[T uint64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

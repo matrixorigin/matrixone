@@ -507,11 +507,339 @@ func TestUniqueIndexWideBigIntDomainRangeSelectivity(t *testing.T) {
 			require.NotNil(t, idxScan, "narrow BIGINT range must select unique index uk_val without float64 cancellation")
 			require.Equal(t, "uk_val", idxScan.IndexScanInfo.IndexName)
 			require.True(t, idxScan.IndexScanInfo.IsUnique)
+			require.Equal(t, tc.tableCnt, idxScan.Stats.TableCnt)
 			require.Less(t, idxScan.Stats.Selectivity, 1e-4)
 			require.Equal(t, ExecTypeTP, GetExecType(p.GetQuery(), false, false),
 				"narrow unique-index range lookup must stay on the TP execution path")
 		})
 	}
+}
+
+func TestNonUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
+	buildFixture := func(tableCnt float64, blockNum int64, minVal, maxVal float64, unique bool) *perTableStatsCompilerContext {
+		statsMock := NewMockCompilerContext(false)
+		tbl := statsMock.tables["single_idx_t"]
+		tbl.Cols[1].Typ = planpb.Type{Id: int32(types.T_int32), Width: 32}
+		payloadCol := &planpb.ColDef{
+			Name:  "payload",
+			ColId: 3,
+			Typ:   planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		}
+		tbl.Cols = append(tbl.Cols, payloadCol)
+		if tbl.Name2ColIndex == nil {
+			tbl.Name2ColIndex = make(map[string]int32, len(tbl.Cols))
+			for i, c := range tbl.Cols {
+				tbl.Name2ColIndex[c.Name] = int32(i)
+			}
+		} else {
+			tbl.Name2ColIndex["payload"] = int32(len(tbl.Cols) - 1)
+		}
+
+		idx := tbl.Indexes[0]
+		idx.Unique = unique
+		idxTbl := statsMock.tables[idx.IndexTableName]
+		require.NotNil(t, idxTbl)
+		if unique {
+			idx.IndexName = "uk_val"
+			idx.Parts = []string{"val"}
+			idxTbl.Cols[0].Typ = planpb.Type{Id: int32(types.T_int32), Width: 32}
+		} else {
+			idx.IndexName = "idx_val"
+			idx.Parts = []string{"val", catalog.CreateAlias("id")}
+			idxTbl.Cols[0].Typ = planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+		}
+		idxKeyCol := idxTbl.Cols[0].Name
+
+		baseStats := NewStatsInfo()
+		baseStats.TableName = tbl.Name
+		baseStats.TableCnt = tableCnt
+		baseStats.BlockNumber = blockNum
+		baseStats.DataTypeMap["val"] = uint64(types.T_int32)
+		baseStats.MinValMap["val"] = minVal
+		baseStats.MaxValMap["val"] = maxVal
+		baseStats.NdvMap["val"] = tableCnt
+		baseStats.ShuffleRangeMap["val"] = &statsinfo.ShuffleRange{Overlap: 0.99}
+
+		idxStats := NewStatsInfo()
+		idxStats.TableName = idxTbl.Name
+		idxStats.TableCnt = tableCnt
+		idxStats.BlockNumber = blockNum
+		idxStats.DataTypeMap[idxKeyCol] = uint64(idxTbl.Cols[0].Typ.Id)
+		idxStats.MinValMap[idxKeyCol] = minVal
+		idxStats.MaxValMap[idxKeyCol] = maxVal
+		idxStats.NdvMap[idxKeyCol] = tableCnt
+		idxStats.ShuffleRangeMap[idxKeyCol] = &statsinfo.ShuffleRange{Overlap: 0}
+
+		cache := NewStatsCache()
+		cache.Set(tbl.TblId, baseStats)
+		cache.Set(idxTbl.TblId, idxStats)
+		return &perTableStatsCompilerContext{
+			MockCompilerContext: statsMock,
+			statsCache:          cache,
+		}
+	}
+
+	var countPrefixInRange func(*planpb.Expr) int
+	countPrefixInRange = func(expr *planpb.Expr) int {
+		fn := expr.GetF()
+		require.NotNil(t, fn)
+		if fn.Func.ObjName == "prefix_in_range" {
+			return 1
+		}
+		require.Equal(t, "or", fn.Func.ObjName)
+		count := 0
+		for _, arm := range fn.Args {
+			count += countPrefixInRange(arm)
+		}
+		return count
+	}
+
+	var containsSynthesizedRange func(*planpb.Expr) bool
+	containsSynthesizedRange = func(expr *planpb.Expr) bool {
+		if expr == nil || expr.GetF() == nil {
+			return false
+		}
+		fn := expr.GetF()
+		if fn.Func != nil && (fn.Func.ObjName == "in_range" || fn.Func.ObjName == "prefix_in_range") {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if containsSynthesizedRange(arg) {
+				return true
+			}
+		}
+		return false
+	}
+
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+
+	t.Run("1B_ten_narrow_open_ranges_OR_Q6_16", func(t *testing.T) {
+		compCtx := buildFixture(1_000_000_000, 124_371, -2e9, 2e9, false)
+		stmt, err := mysql.ParseOne(compCtx.GetContext(),
+			"select id, val, payload from single_idx_t where "+strings.Join(arms, " or "), 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(compCtx, stmt, false)
+		require.NoError(t, err)
+
+		idxScan := findFirstIndexScanNode(p)
+		require.NotNil(t, idxScan, "ten narrow integer OR-ranges must drive non-unique secondary index idx_val")
+		require.Equal(t, "idx_val", idxScan.IndexScanInfo.IndexName)
+		require.False(t, idxScan.IndexScanInfo.IsUnique)
+		require.Len(t, idxScan.FilterList, 1)
+		require.Equal(t, 10, countPrefixInRange(idxScan.FilterList[0]))
+		require.Len(t, idxScan.BlockFilterList, 1, "index scan must retain or(prefix_in_range, ...) block filter for zonemap pruning")
+		require.Equal(t, 10, countPrefixInRange(idxScan.BlockFilterList[0]))
+		require.Less(t, idxScan.Stats.Selectivity, 1e-4)
+		require.Equal(t, ExecTypeTP, GetExecType(p.GetQuery(), false, false),
+			"narrow non-unique index OR-range lookup must stay on the TP execution path")
+
+		var foundBase bool
+		for _, node := range p.GetQuery().Nodes {
+			if node.NodeType != planpb.Node_TABLE_SCAN || node.IndexScanInfo.IsIndexScan || node.TableDef == nil || node.TableDef.Name != "single_idx_t" {
+				continue
+			}
+			foundBase = true
+			require.Len(t, node.FilterList, 1)
+			require.False(t, containsSynthesizedRange(node.FilterList[0]),
+				"synthesized in_range must not leak into base-table residual filter")
+		}
+		require.True(t, foundBase)
+	})
+
+	t.Run("large_range_rejected_by_stats_guard", func(t *testing.T) {
+		// Outcnt ~= 40,000 passes allowedByScanStats() on a 10M PK table,
+		// but exceeds InFilterCardLimitNonPK (10,000) so the non-unique range
+		// index must be skipped by shouldSkipLargeRangeIndexByStats.
+		compCtx := buildFixture(10_000_000, 1_228, 0, 10_000_000, false)
+		stmt, err := mysql.ParseOne(compCtx.GetContext(),
+			"select id, val, payload from single_idx_t where (val > 100000 and val < 120000) or (val > 200000 and val < 220000)", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(compCtx, stmt, false)
+		require.NoError(t, err)
+
+		require.Nil(t, findFirstIndexScanNode(p),
+			"non-unique OR-range with Outcnt >= InFilterCardLimitNonPK must fall back to table scan")
+		for _, node := range p.GetQuery().Nodes {
+			if node.NodeType == planpb.Node_TABLE_SCAN {
+				for _, f := range node.FilterList {
+					require.False(t, containsSynthesizedRange(f))
+				}
+			}
+		}
+	})
+
+	t.Run("skewed_narrow_integers_do_not_bypass_via_bounded_unique_guard", func(t *testing.T) {
+		// Only 16 distinct integers exist in (10,20) U (30,40), but on a [0,100]
+		// domain with 1B rows a non-unique index can match ~160M duplicate rows.
+		// applyBoundedOrRange must remain unique-only.
+		sql := "select id, val, payload from single_idx_t where (val > 10 and val < 20) or (val > 30 and val < 40)"
+
+		nonUniqueCtx := buildFixture(1_000_000_000, 124_371, 0, 100, false)
+		stmt, err := mysql.ParseOne(nonUniqueCtx.GetContext(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		nonUniquePlan, err := BuildPlan(nonUniqueCtx, stmt, false)
+		require.NoError(t, err)
+		require.Nil(t, findFirstIndexScanNode(nonUniquePlan),
+			"skewed non-unique index must not bypass broad-scan guard via boundedUniqueOrRange")
+
+		// Control: on a unique index, 16 distinct integers prove <= 16 rows.
+		uniqueCtx := buildFixture(1_000_000_000, 124_371, 0, 100, true)
+		stmt2, err := mysql.ParseOne(uniqueCtx.GetContext(), sql, 1)
+		require.NoError(t, err)
+		defer stmt2.Free()
+		uniquePlan, err := BuildPlan(uniqueCtx, stmt2, false)
+		require.NoError(t, err)
+		ukScan := findFirstIndexScanNode(uniquePlan)
+		require.NotNil(t, ukScan, "unique index with 16 proven integer keys must still use applyBoundedOrRange")
+		require.Equal(t, "uk_val", ukScan.IndexScanInfo.IndexName)
+	})
+
+	t.Run("dual_index_hint_fallback_to_non_unique", func(t *testing.T) {
+		dualMock := NewMockOptimizer(true)
+		dualTable := dualMock.ctxt.tables["single_idx_t"]
+		uk := dualTable.Indexes[0]
+		uk.Unique = true
+		uk.IndexName = "uk_val"
+		skIdxTblName := uk.IndexTableName + "_sk"
+		skIdxTbl := DeepCopyTableDef(dualMock.ctxt.tables[uk.IndexTableName], true)
+		skIdxTbl.Name = skIdxTblName
+		skIdxTbl.TblId = skIdxTbl.TblId + 100
+		skIdxTbl.Cols[0].Typ = planpb.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+		dualMock.ctxt.tables[skIdxTblName] = skIdxTbl
+		skObjRef := DeepCopyObjectRef(dualMock.ctxt.objects[uk.IndexTableName])
+		skObjRef.ObjName = skIdxTblName
+		skObjRef.Obj = int64(skIdxTbl.TblId)
+		dualMock.ctxt.objects[skIdxTblName] = skObjRef
+		sk := &planpb.IndexDef{
+			IdxId:          uk.IdxId + "_sk",
+			IndexName:      "sk_val_id",
+			Parts:          []string{"val", catalog.CreateAlias("id")},
+			Unique:         false,
+			IndexTableName: skIdxTblName,
+			TableExist:     true,
+			IndexAlgo:      uk.IndexAlgo,
+		}
+		dualTable.Indexes = []*planpb.IndexDef{uk, sk}
+		for _, q := range []string{
+			"select id, val from single_idx_t force index(sk_val_id) where (val > 10 and val < 20) or (val > 30 and val < 40)",
+			"select id, val from single_idx_t ignore index(uk_val) where (val > 10 and val < 20) or (val > 30 and val < 40)",
+		} {
+			p, err := runOneStmt(dualMock, t, q)
+			require.NoError(t, err)
+			idxScan := findFirstIndexScanNode(p)
+			require.NotNil(t, idxScan)
+			require.Equal(t, "sk_val_id", idxScan.IndexScanInfo.IndexName)
+			require.False(t, idxScan.IndexScanInfo.IsUnique)
+			require.Equal(t, 2, countPrefixInRange(idxScan.FilterList[0]))
+		}
+	})
+
+	t.Run("narrower_non_unique_index_preferred_regardless_of_order", func(t *testing.T) {
+		for _, wideFirst := range []bool{true, false} {
+			name := "wide_first"
+			if !wideFirst {
+				name = "narrow_first"
+			}
+			t.Run(name, func(t *testing.T) {
+				compCtx := buildFixture(1_000_000, 128, -1e9, 1e9, false)
+				tbl := compCtx.tables["single_idx_t"]
+				narrow := tbl.Indexes[0]
+				narrow.IndexName = "sk_narrow"
+				wide := &planpb.IndexDef{
+					IdxId:          narrow.IdxId + "_wide",
+					IndexName:      "sk_wide",
+					Parts:          []string{"val", "payload", catalog.CreateAlias("id")},
+					Unique:         false,
+					IndexTableName: narrow.IndexTableName,
+					TableExist:     true,
+					IndexAlgo:      narrow.IndexAlgo,
+				}
+				if wideFirst {
+					tbl.Indexes = []*planpb.IndexDef{wide, narrow}
+				} else {
+					tbl.Indexes = []*planpb.IndexDef{narrow, wide}
+				}
+				// Add a fourth unindexed column so neither index covers the query.
+				extraCol := &planpb.ColDef{
+					Name:  "extra",
+					ColId: 4,
+					Typ:   planpb.Type{Id: int32(types.T_int32), Width: 32},
+				}
+				tbl.Cols = append(tbl.Cols, extraCol)
+				tbl.Name2ColIndex["extra"] = int32(len(tbl.Cols) - 1)
+
+				stmt, err := mysql.ParseOne(compCtx.GetContext(),
+					"select id, val, payload, extra from single_idx_t where (val > 10 and val < 20) or (val > 30 and val < 40)", 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				p, err := BuildPlan(compCtx, stmt, false)
+				require.NoError(t, err)
+				idxScan := findFirstIndexScanNode(p)
+				require.NotNil(t, idxScan)
+				require.Equal(t, "sk_narrow", idxScan.IndexScanInfo.IndexName)
+			})
+		}
+	})
+
+	t.Run("multi_column_unique_index_excluded", func(t *testing.T) {
+		compCtx := buildFixture(1_000_000, 128, -1e9, 1e9, true)
+		tbl := compCtx.tables["single_idx_t"]
+		uk := tbl.Indexes[0]
+		uk.IndexName = "uk_val_payload"
+		uk.Unique = true
+		uk.Parts = []string{"val", "payload"}
+
+		stmt, err := mysql.ParseOne(compCtx.GetContext(),
+			"select id, val, payload from single_idx_t where (val > 10 and val < 20) or (val > 30 and val < 40)", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(compCtx, stmt, false)
+		require.NoError(t, err)
+		require.Nil(t, findFirstIndexScanNode(p),
+			"multi-column unique index must not serve leading-only OR-range because NULL trailing parts are omitted from unique index tables")
+	})
+
+	t.Run("covering_non_unique_scan_preserves_residual_without_double_counting", func(t *testing.T) {
+		compCtx := buildFixture(1_000_000, 1_000, 0, 1_000_000, false)
+		stmt, err := mysql.ParseOne(compCtx.GetContext(),
+			"select val from single_idx_t where (val > 100 and val < 150) or (val > 300 and val < 350)", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(compCtx, stmt, false)
+		require.NoError(t, err)
+
+		coverScan := findFirstIndexScanNode(p)
+		require.NotNil(t, coverScan)
+		require.Equal(t, "idx_val", coverScan.IndexScanInfo.IndexName)
+		require.False(t, coverScan.IndexScanInfo.IsUnique)
+		require.Len(t, coverScan.FilterList, 2)
+		require.Equal(t, 2, countPrefixInRange(coverScan.FilterList[0]))
+		require.False(t, containsSynthesizedRange(coverScan.FilterList[1]))
+		require.Equal(t, 1.0, coverScan.FilterList[1].Selectivity,
+			"covering residual must not double-count selectivity")
+
+		baselineBuilder := NewQueryBuilder(planpb.Query_SELECT, compCtx, false, false)
+		baselineNode := &planpb.Node{
+			NodeType:      planpb.Node_TABLE_SCAN,
+			ObjRef:        coverScan.ObjRef,
+			TableDef:      coverScan.TableDef,
+			IndexScanInfo: coverScan.IndexScanInfo,
+			BindingTags:   coverScan.BindingTags,
+			FilterList:    []*planpb.Expr{DeepCopyExpr(coverScan.FilterList[0])},
+		}
+		baselineStats := calcScanStats(baselineNode, baselineBuilder)
+		require.Equal(t, baselineStats.BlockNum, coverScan.Stats.BlockNum)
+		require.InDelta(t, baselineStats.Cost, coverScan.Stats.Cost, 1e-6)
+		require.InDelta(t, baselineStats.Outcnt, coverScan.Stats.Outcnt, 1e-6)
+	})
 }
 
 func TestIndexOnlyScanGuard_RandomRangesScenario(t *testing.T) {
@@ -5635,4 +5963,76 @@ func TestIndependentIndexPrefilterRetainsItsPhysicalScan(t *testing.T) {
 	}, ctx)
 	builder.inheritIndexHints(indexID, copyID)
 	require.Same(t, copyScan, builder.baseScanForIndexAccess(indexID))
+}
+
+func TestFullTextCandidateLimitSQLCalcFoundRowsKeepsCompleteStream(t *testing.T) {
+	builder, joinID, leftScanID, _ := buildFullTextJoinRewriteTestPlan(t, true, false, false)
+	builder.sqlCalcFoundRows = true
+	scan := builder.qry.Nodes[leftScanID]
+	scan.Limit = makePlan2Uint64ConstExprWithType(10)
+	scan.Offset = makePlan2Uint64ConstExprWithType(5)
+
+	newID, changed, err := builder.applyFullTextFiltersForScanInJoin(
+		joinID,
+		scan,
+		map[[2]int32]int{},
+		map[[2]int32]*planpb.Expr{},
+	)
+	require.NoError(t, err)
+	require.True(t, changed)
+	functions := collectFullTextFunctionScans(builder, newID)
+	require.Len(t, functions, 1)
+	require.Nil(t, functions[0].Limit,
+		"the full-text TVF must not truncate candidates before FOUND_ROWS counting")
+	require.Equal(t, uint64(10), builder.qry.Nodes[newID].Limit.GetLit().GetU64Val())
+	require.Equal(t, uint64(5), builder.qry.Nodes[newID].Offset.GetLit().GetU64Val())
+	require.Nil(t, scan.Limit)
+	require.Nil(t, scan.Offset)
+}
+
+func TestApplyIndicesForProjectSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
+	builder, rootNodeID := makeTestRegularIndexProjectBuilder(
+		t,
+		2,
+		GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 100, 1),
+		planpb.OrderBySpec_DESC,
+	)
+	builder.sqlCalcFoundRows = true
+
+	_, err := builder.applyIndicesForProject(rootNodeID, builder.qry.Nodes[rootNodeID], map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
+	require.NoError(t, err)
+
+	scanNode := builder.qry.Nodes[0]
+	sortNode := builder.qry.Nodes[2]
+	require.Len(t, scanNode.OrderBy, 1)
+	require.Len(t, sortNode.SendMsgList, 1)
+	require.Nil(t, scanNode.IndexReaderParam)
+}
+
+func TestHandleMessageFromTopToScanSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
+	builder, rootNodeID := makeTestRegularIndexMessageBuilder(t, 2, 1, planpb.OrderBySpec_DESC)
+	builder.sqlCalcFoundRows = true
+
+	builder.handleMessageFromTopToScan(rootNodeID)
+
+	scanNode := builder.qry.Nodes[0]
+	sortNode := builder.qry.Nodes[1]
+	require.Len(t, sortNode.SendMsgList, 1)
+	require.Len(t, scanNode.RecvMsgList, 1)
+	require.Len(t, scanNode.OrderBy, 1)
+	require.Nil(t, scanNode.IndexReaderParam)
+}
+
+func TestForceIndexForOrderSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	addIndexHintChoiceTableForTest(mock)
+
+	queryPlan, err := runOneStmt(mock, t,
+		"select sql_calc_found_rows a from index_hint_t force index for order by(idx_a) where a = 1 order by a limit 1")
+	require.NoError(t, err)
+	indexScan := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, indexScan)
+	require.Equal(t, "idx_a", indexScan.IndexScanInfo.IndexName)
+	require.NotEmpty(t, indexScan.OrderBy)
+	require.Nil(t, indexScan.IndexReaderParam)
 }

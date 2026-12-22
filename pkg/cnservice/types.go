@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"go.uber.org/zap"
 )
 
@@ -128,6 +129,10 @@ type Config struct {
 	// FileService file service configuration
 
 	Engine struct {
+		SchemaCache struct {
+			// nil uses the default; explicit zero disables schema compaction.
+			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
+		} `toml:"catalog-schema-cache"`
 		Type EngineType `toml:"type"`
 
 		// only prefetch the matched dbname.tablename
@@ -360,6 +365,10 @@ func (c *Config) Validate() error {
 	if c.Engine.Type != EngineDistributedTAE {
 		return moerr.NewBadConfigNoCtx("unsupported CN engine: " + string(c.Engine.Type))
 	}
+	c.setSchemaCacheDefaults()
+	if err := c.schemaCacheConfig().Validate(); err != nil {
+		return err
+	}
 	if c.Cluster.RefreshInterval.Duration == 0 {
 		c.Cluster.RefreshInterval.Duration = time.Second * 10
 	}
@@ -466,11 +475,22 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func (c *Config) schemaCacheConfig() cache.SchemaCacheConfig {
+	return cache.SchemaCacheConfig{MemoryBudget: *c.Engine.SchemaCache.MemoryBudget}
+}
+
+func (c *Config) setSchemaCacheDefaults() {
+	if c.Engine.SchemaCache.MemoryBudget == nil {
+		c.Engine.SchemaCache.MemoryBudget = new(toml.ByteSize(640 << 20))
+	}
+}
+
 // SetDefaultValue setups the default of the config.
 // most of the code are copied from the Validate.
 // But, the Validate may change some global variables that the SetDefaultValue does not need.
 // So, need a different function.
 func (c *Config) SetDefaultValue() {
+	c.setSchemaCacheDefaults()
 	foundMachineHost := ""
 	if c.ListenAddress == "" {
 		c.ListenAddress = defaultListenAddress

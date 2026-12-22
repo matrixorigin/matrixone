@@ -234,7 +234,8 @@ type MysqlProtocolImpl struct {
 	ctx context.Context
 
 	//joint capability shared by the server and the client
-	capability uint32
+	capability           uint32
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -314,6 +315,8 @@ func (mp *MysqlProtocolImpl) SetU32(id PropertyID, v uint32) {
 	switch id {
 	case CONNID:
 		mp.connectionID = v
+	case CAPABILITY:
+		mp.SetCapability(v)
 	default:
 	}
 }
@@ -537,6 +540,12 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	return mp.capability
 }
 
+func (mp *MysqlProtocolImpl) GetCollationID() int {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	return mp.collationID
+}
+
 func (mp *MysqlProtocolImpl) SetCapability(cap uint32) {
 	mp.m.Lock()
 	defer mp.m.Unlock()
@@ -606,9 +615,37 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 	mp.resetStats()
 }
 
+func resolveSessionPacketSize(ctx context.Context, ses *Session) (int64, error) {
+	value, err := ses.GetSessionSysVar("max_allowed_packet")
+	if err != nil {
+		return 0, err
+	}
+	size, ok := value.(int64)
+	if !ok {
+		return 0, moerr.NewInternalErrorf(ctx, "invalid max_allowed_packet value %T", value)
+	}
+	return size, nil
+}
+
+func (mp *MysqlProtocolImpl) applySessionPacketSize(size int64) {
+	if mp.tcpConn != nil && size > 0 {
+		mp.tcpConn.allowedPacketSize.Store(size)
+	}
+}
+
 // Reset implements the MysqlWriter interface.
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
+	var limit int64
+	if ses != nil {
+		value, _ := ses.GetSessionSysVar("max_allowed_packet")
+		limit, _ = value.(int64)
+	}
+	mp.resetWithPacketLimit(ses, limit)
+}
+
+func (mp *MysqlProtocolImpl) resetWithPacketLimit(ses *Session, limit int64) {
 	mp.ResetStatistics()
+	mp.applySessionPacketSize(limit)
 	mp.SetSession(ses)
 }
 
@@ -1550,16 +1587,16 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, ses *Session)
 
 		ses.Debugf(ctx, "authenticate user 2")
 
-		//TO Check password
-		if CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
-			ses.Debugf(ctx, "check password succeeded")
+		if !CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
+			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+		}
+		ses.Debugf(ctx, "check password succeeded")
+		// AuthenticateUser already installed the account snapshot used for
+		// login policy checks. Only the bootstrap user skips that step.
+		if ses.GetSessionSysVars() == nil {
 			bh := ses.GetBackgroundExec(ctx)
 			defer bh.Close()
-			if err = ses.InitSystemVariables(ctx, bh); err != nil {
-				return err
-			}
-		} else {
-			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+			return ses.InitSystemVariables(ctx, bh)
 		}
 	} else {
 		ses.Debugf(ctx, "skip authenticate user")
@@ -1636,6 +1673,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 
@@ -1679,11 +1717,11 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	allowedPacketSize, err := ses.GetSessionSysVar("max_allowed_packet")
+	packetSize, err := resolveSessionPacketSize(ctx, ses)
 	if err != nil {
 		return err
 	}
-	mp.tcpConn.allowedPacketSize = int(allowedPacketSize.(int64))
+	mp.applySessionPacketSize(packetSize)
 	return nil
 }
 
@@ -2105,12 +2143,9 @@ func (mp *MysqlProtocolImpl) makeOKPayloadWithEof(affectedRows, lastInsertId uin
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
-		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
+	if mp.capability&CLIENT_SESSION_TRACK == 0 {
+		// An EOF-framed OK uses string<EOF> for info. Empty info has no bytes.
+		return append(data[:pos], message...)
 	}
 	return data[:pos]
 }
@@ -2302,7 +2337,15 @@ func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, 
 		//int<4>              column length
 		pos = mp.io.WriteUint32(data, pos, column.Length())
 		//int<1>              type
-		pos = mp.io.WriteUint8(data, pos, uint8(column.ColumnType()))
+		wireType := column.ColumnType()
+		if wireType == defines.MYSQL_TYPE_DECIMAL {
+			// MySQL clients expect the modern NEWDECIMAL identifier for decimal
+			// results. The legacy DECIMAL identifier stays on the internal
+			// column (row encoders, export and materialization dispatch on it);
+			// translation happens only at this wire boundary.
+			wireType = defines.MYSQL_TYPE_NEWDECIMAL
+		}
+		pos = mp.io.WriteUint8(data, pos, uint8(wireType))
 	}
 
 	//int<2>              flags

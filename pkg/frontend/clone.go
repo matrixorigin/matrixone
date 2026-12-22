@@ -79,6 +79,9 @@ type cloneReceipt struct {
 	srcTableID     uint64
 	dstTableID     uint64
 	srcAccountName string
+
+	// Prepared before timestamp revalidation can lock the global DAG.
+	timestampOrigins map[restoreTableIdentity]pickRestoreOrigin
 }
 
 type dataBranchCloneLockCtxKey struct{}
@@ -204,40 +207,102 @@ func validateTimestampDataBranchSourceAfterLock(
 	return validateTimestampDataBranchSourceIDs(selectedTableID, currentTableID, dag)
 }
 
-func revalidateTimestampDataBranchCloneSource(
+// prepareTimestampDataBranchCloneSources reads origins for every selected table
+// before revalidation of the first table can acquire the transaction-held DAG lock.
+func prepareTimestampDataBranchCloneSources(
+	ctx context.Context,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	tables []*tableInfo,
+	resolve func(*tableInfo, *plan.Snapshot) (*plan.TableDef, error),
+	loadDAG func() (*databranchutils.DataBranchDAG, error),
+) (map[restoreTableIdentity]pickRestoreOrigin, error) {
+	selected := make(map[*tableInfo]restoreTableIdentity, len(tables))
+	ids := make([]uint64, 0, len(tables))
+	if err := forEachCloneDatabaseSourceTable(tables, func(table *tableInfo) error {
+		def, err := resolve(table, snapshot)
+		if err != nil {
+			return err
+		}
+		identity := cloneSourceIdentity(def)
+		selected[table] = identity
+		ids = append(ids, identity.logical)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	origins, err := readBranchRestoreOriginsByID(ctx, bh, types.TimestampToTS(*snapshot.TS), ids)
+	if err != nil {
+		return nil, err
+	}
+	prepared := make(map[restoreTableIdentity]pickRestoreOrigin, len(selected))
+	for _, table := range tables {
+		identity, ok := selected[table]
+		if !ok {
+			continue
+		}
+		err := validateTimestampDataBranchSourceAfterLock(snapshot, func(at *plan.Snapshot) (uint64, error) {
+			def, err := resolve(table, at)
+			if err != nil {
+				return 0, err
+			}
+			if at != nil && cloneSourceIdentity(def) != identity {
+				return 0, moerr.NewInternalError(ctx, "data branch: timestamp source identity changed")
+			}
+			return def.TblId, nil
+		}, loadDAG)
+		if err != nil {
+			return nil, err
+		}
+		prepared[identity] = origins[identity.logical]
+	}
+	return prepared, nil
+}
+
+func cloneSourceIdentity(def *plan.TableDef) restoreTableIdentity {
+	logical := def.GetLogicalId()
+	if logical == 0 {
+		logical = def.GetTblId()
+	}
+	return restoreTableIdentity{def.GetTblId(), logical}
+}
+
+func revalidateTimestampDataBranchCloneSources(
 	ctx context.Context,
 	ses *Session,
 	bh BackgroundExec,
 	snapshot *plan.Snapshot,
 	fromAccountID uint32,
-	databaseName, tableName string,
-) error {
-	if !isTimestampDataBranchCloneSource(snapshot) {
-		return nil
+	tables []*tableInfo,
+) (map[restoreTableIdentity]pickRestoreOrigin, error) {
+	if _, err := tryToIncreaseTxnPhysicalTS(ctx, cloneSnapshotTxnOperator(ses, bh)); err != nil {
+		return nil, err
 	}
-
 	sourceCtx := defines.AttachAccountId(ctx, fromAccountID)
 	tcc := ses.GetTxnCompileCtx()
 	originalCtx := tcc.GetContext()
 	tcc.SetContext(sourceCtx)
 	defer tcc.SetContext(originalCtx)
 
-	return validateTimestampDataBranchSourceAfterLock(
-		snapshot,
-		func(at *plan.Snapshot) (uint64, error) {
-			_, tableDef, err := tcc.Resolve(databaseName, tableName, at)
-			if err != nil {
-				return 0, err
+	var dag *databranchutils.DataBranchDAG
+	return prepareTimestampDataBranchCloneSources(ctx, bh, snapshot, tables,
+		func(table *tableInfo, at *plan.Snapshot) (*plan.TableDef, error) {
+			_, def, err := tcc.Resolve(table.dbName, table.tblName, at)
+			if err == nil && def == nil {
+				err = moerr.NewNoSuchTable(sourceCtx, table.dbName, table.tblName)
 			}
-			if tableDef == nil {
-				return 0, moerr.NewNoSuchTable(sourceCtx, databaseName, tableName)
-			}
-			return tableDef.TblId, nil
+			return def, err
 		},
 		func() (*databranchutils.DataBranchDAG, error) {
-			return constructBranchDAGForUpdate(ctx, ses, bh)
-		},
-	)
+			if dag == nil {
+				var err error
+				dag, err = constructBranchDAGForUpdate(ctx, ses, bh)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return dag, nil
+		})
 }
 
 func withDataBranchCloneSourceLock(
@@ -409,35 +474,11 @@ func lockDataBranchCloneDatabaseSources(
 	return nil
 }
 
-func revalidateTimestampDataBranchCloneDatabaseSource(
-	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
-	source cloneDatabaseSource,
-) error {
-	if !shouldRevalidateTimestampDataBranchCloneSource(ctx, source.snapshot) {
-		return nil
-	}
-	if _, err := tryToIncreaseTxnPhysicalTS(ctx, cloneSnapshotTxnOperator(ses, bh)); err != nil {
-		return err
-	}
-	fromAccountID := source.opAccountId
-	if source.snapshot.Tenant != nil {
-		fromAccountID = source.snapshot.Tenant.TenantID
-	}
-	return forEachCloneDatabaseSourceTable(source, func(table *tableInfo) error {
-		return revalidateTimestampDataBranchCloneSource(
-			ctx, ses, bh, source.snapshot, fromAccountID,
-			table.dbName, table.tblName,
-		)
-	})
-}
-
 func forEachCloneDatabaseSourceTable(
-	source cloneDatabaseSource,
+	tables []*tableInfo,
 	fn func(*tableInfo) error,
 ) error {
-	for _, table := range source.srcTblInfos {
+	for _, table := range tables {
 		if table.typ == view {
 			continue
 		}
@@ -796,18 +837,11 @@ func handleCloneTable(
 		// Advance the RC snapshot while the lock is held, then ensure an ALTER
 		// that won the lock either preserved a path to the selected generation
 		// or causes this branch creation to fail before publishing metadata.
-		if _, err = tryToIncreaseTxnPhysicalTS(reqCtx, cloneSnapshotTxnOperator(ses, bh)); err != nil {
-			return
-		}
-		if err = revalidateTimestampDataBranchCloneSource(
-			reqCtx,
-			ses,
-			bh,
-			snapshot,
-			fromAccountId,
-			stmt.SrcTable.SchemaName.String(),
-			stmt.SrcTable.ObjectName.String(),
-		); err != nil {
+		receipt.timestampOrigins, err = revalidateTimestampDataBranchCloneSources(reqCtx, ses, bh, snapshot,
+			fromAccountId, []*tableInfo{{
+				dbName: stmt.SrcTable.SchemaName.String(), tblName: stmt.SrcTable.ObjectName.String(),
+			}})
+		if err != nil {
 			return
 		}
 	}
@@ -973,8 +1007,14 @@ func handleCloneDatabaseWithSource(
 	if err = lockDataBranchCloneDatabaseSources(reqCtx, ses, bh, source); err != nil {
 		return
 	}
-	if err = revalidateTimestampDataBranchCloneDatabaseSource(reqCtx, ses, bh, source); err != nil {
-		return
+	var timestampOrigins map[restoreTableIdentity]pickRestoreOrigin
+	if shouldRevalidateTimestampDataBranchCloneSource(reqCtx, source.snapshot) {
+		timestampOrigins, err = revalidateTimestampDataBranchCloneSources(
+			reqCtx, ses, bh, source.snapshot, fromAccountID, source.srcTblInfos,
+		)
+		if err != nil {
+			return
+		}
 	}
 
 	if source.hasFkCycle {
@@ -1095,7 +1135,9 @@ func handleCloneDatabaseWithSource(
 
 	var fixedTableSnapshot *plan2.Snapshot
 	restoreSnapshotTS := generatedCloneRestoreSnapshotTS(ses, readSnapshot)
-	if stmt.AtTsExpr == nil && !restoreSnapshotTS.IsEmpty() {
+	if timestampOrigins != nil {
+		fixedTableSnapshot = source.snapshot
+	} else if stmt.AtTsExpr == nil && !restoreSnapshotTS.IsEmpty() {
 		fixedTableSnapshot, err = resolveSnapshot(ses, newMoTimestampHint(restoreSnapshotTS))
 		if err != nil {
 			return
@@ -1152,6 +1194,7 @@ func handleCloneDatabaseWithSource(
 			return receipt, cloneErr
 		}
 
+		receipt.timestampOrigins = timestampOrigins
 		return receipt, nil
 	}
 
@@ -1414,7 +1457,10 @@ func updateBranchMetaTable(ctx context.Context, ses *Session, bh BackgroundExec,
 		return nil
 	}
 	prefix := fmt.Sprintf(insertIntoBranchMetadataSql, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
-	return execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
+	type cloneOriginIDs struct{ source, target uint64 }
+	bySnapshot := make(map[types.TS][]cloneOriginIDs)
+	var preparedValues []string
+	if err := execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
 		srcCtx := defines.AttachAccountId(ctx, receipt.srcAccount)
 		tcc := ses.GetTxnCompileCtx()
 		previous := tcc.GetContext()
@@ -1440,8 +1486,50 @@ func updateBranchMetaTable(ctx context.Context, ses *Session, bh BackgroundExec,
 		if receipt.snapshot != nil {
 			receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
 		}
-		receipt.srcTableID, receipt.dstTableID = source.TblId, relation.GetTableDef(dstCtx).TblId
+		var at types.TS
+		if receipt.snapshot != nil && receipt.snapshot.TS != nil {
+			at = types.TimestampToTS(*receipt.snapshot.TS)
+		}
+		identity := cloneSourceIdentity(source)
+		target := relation.GetTableIdentity().LogicalID
+		if receipt.timestampOrigins != nil {
+			origin, ok := receipt.timestampOrigins[identity]
+			if !ok {
+				return "", moerr.NewInternalError(ctx, "data branch: timestamp source identity changed before publication")
+			}
+			if origin.present {
+				preparedValues = append(preparedValues, fmt.Sprintf("(%d,%d,%d)", target, origin.root, origin.boundary))
+			}
+		} else {
+			bySnapshot[at] = append(bySnapshot[at], cloneOriginIDs{identity.logical, target})
+		}
+		receipt.srcTableID, receipt.dstTableID = source.TblId, relation.GetTableID(dstCtx)
 		return fmt.Sprintf("(%d, %d, %d, %d, '%s', false)", receipt.dstTableID,
 			receipt.snapshotTS, receipt.srcTableID, receipt.toAccount, level), nil
-	})
+	}); err != nil {
+		return err
+	}
+	if err := writeBranchRestoreOrigins(ctx, bh, preparedValues); err != nil {
+		return err
+	}
+	for at, clones := range bySnapshot {
+		ids := make([]uint64, len(clones))
+		for i, clone := range clones {
+			ids[i] = clone.source
+		}
+		origins, err := readBranchRestoreOriginsByID(ctx, bh, at, ids)
+		if err != nil {
+			return err
+		}
+		var values []string
+		for _, clone := range clones {
+			if origin := origins[clone.source]; origin.present {
+				values = append(values, fmt.Sprintf("(%d,%d,%d)", clone.target, origin.root, origin.boundary))
+			}
+		}
+		if err = writeBranchRestoreOrigins(ctx, bh, values); err != nil {
+			return err
+		}
+	}
+	return nil
 }

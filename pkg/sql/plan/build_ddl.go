@@ -76,6 +76,16 @@ func getViewSecurityTypeFromContext(ctx CompilerContext) string {
 	return "DEFINER"
 }
 
+func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyEpoch() bool }); ok {
+		mode.legacyEpoch = provider.GetRestoreViewLegacyEpoch()
+	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
+		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
+	}
+	return mode
+}
+
 func parserSQLModeFromContext(ctx CompilerContext) *string {
 	sqlMode := ""
 	val, err := ctx.ResolveVariable("sql_mode", true, false)
@@ -96,29 +106,6 @@ func rootSQLModeFromContext(ctx CompilerContext) *string {
 		}
 	}
 	return parserSQLModeFromContext(ctx)
-}
-
-func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
-	fmtCtx := tree.NewFmtCtx(
-		dialect.MYSQL,
-		tree.WithQuoteIdentifier(),
-		tree.WithSingleQuoteString(),
-		tree.WithReplayableComparisonOps(),
-	)
-	stmt.Format(fmtCtx)
-	// CreateTable.Format does not include ClusterByOption, but rel_createsql is
-	// also consumed when a table is recreated on another node.
-	if stmt.ClusterByOption != nil {
-		fmtCtx.WriteString(" cluster by (")
-		for i, col := range stmt.ClusterByOption.ColumnList {
-			if i > 0 {
-				fmtCtx.WriteString(", ")
-			}
-			col.Format(fmtCtx)
-		}
-		fmtCtx.WriteByte(')')
-	}
-	return fmtCtx.String()
 }
 
 // createTableSQLForCatalog preserves the historical rel_createsql contract for
@@ -145,12 +132,19 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 				invisible = append(invisible, index.IndexName)
 			}
 		}
-		sql, _, err := constructCreateTableSQLWithFormat(ctx, renderDef, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
+		// The SHOW renderer puts clustering last. Append both AST clauses
+		// together so the partition clause precedes CLUSTER BY on replay.
+		base := *renderDef
+		base.ClusterBy = nil
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, &base, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
 		if err != nil {
 			return "", err
 		}
 		if stmt.PartitionOption != nil {
-			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+		}
+		if stmt.ClusterByOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.ClusterByOption, dialect.MYSQL, tree.WithQuoteIdentifier())
 		}
 		return sql, nil
 	}
@@ -159,7 +153,7 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt), nil
+		return stmt.ReplaySQL(), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -177,13 +171,13 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 			if len(statements) == 1 {
 				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
 					// Only the rewritten statement carries the source declarations.
-					return canonicalCreateTableSQL(stmt), nil
+					return stmt.ReplaySQL(), nil
 				}
 				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt), nil
+	return stmt.ReplaySQL(), nil
 }
 
 // CREATE has local FK names before the engine assigns column IDs. Give the
@@ -246,7 +240,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, validate)
+	mode := restoreViewBindingMode(ctx)
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, mode, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -296,10 +291,12 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	}
 
 	viewData, err := json.Marshal(ViewData{
-		Stmt:            viewSql,
-		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         sqlMode,
-		SecurityType:    getViewSecurityTypeFromContext(ctx),
+		Stmt:                    viewSql,
+		DefaultDatabase:         ctx.DefaultDatabase(),
+		SQLMode:                 sqlMode,
+		SecurityType:            getViewSecurityTypeFromContext(ctx),
+		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
 	if err != nil {
 		return nil, err
@@ -355,13 +352,18 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 
 	cols := make([]*plan.ColDef, len(rootNode.ProjectList))
 	for i, expr := range rootNode.ProjectList {
-		defaultVal := ""
+		defaultVal := &plan.Default{}
 		typ := &expr.Typ
 		switch e := expr.Expr.(type) {
 		case *plan.Expr_Col:
-			tblName, colName := getTblAndColName(e.Col.RelPos, e.Col.ColPos)
-			if binding, ok := bindCtx.bindingByTable[tblName]; ok {
-				defaultVal = binding.defaults[binding.colIdByName[colName]]
+			// A direct projection inherits the executable default, not just
+			// its display SQL. Use the original binding before optimization
+			// remaps column positions, including when the output is aliased.
+			if binding := bindCtx.bindingByTag[e.Col.RelPos]; binding != nil {
+				pos := e.Col.ColPos
+				if pos >= 0 && int(pos) < len(binding.defaults) && binding.defaults[pos] != nil {
+					defaultVal = DeepCopyDefault(binding.defaults[pos])
+				}
 			}
 		case *plan.Expr_F:
 			// enum
@@ -380,15 +382,12 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			builder.canProjectEnumOrdinal(expr, domain) {
 			typ = domain
 		}
+		defaultVal.NullAbility = ctasExprCanBeNull(expr)
 		cols[i] = &plan.ColDef{
-			Name: sqlcompat.ToLower(bindCtx.headings[i]),
-			Alg:  plan.CompressType_Lz4,
-			Typ:  *typ,
-			Default: &plan.Default{
-				NullAbility:  ctasExprCanBeNull(expr),
-				Expr:         nil,
-				OriginString: defaultVal,
-			},
+			Name:    sqlcompat.ToLower(bindCtx.headings[i]),
+			Alg:     plan.CompressType_Lz4,
+			Typ:     *typ,
+			Default: defaultVal,
 		}
 	}
 	// PREPARE must see every placeholder, including unused projections that
@@ -443,6 +442,7 @@ func viewSelectSource(stmt *tree.Select) *tree.Select {
 // snapshot to discover dependency edges. Only the edges leave this builder.
 func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+	builder.viewBindingMode = restoreViewBindingMode(ctx)
 	if IsSnapshotValid(restoreSnapshot) {
 		builder.viewDependencySnapshot = restoreSnapshot
 		builder.resolveRestoreViewSubscription = resolveSubscription
@@ -980,6 +980,11 @@ func buildCreateTable(
 		if err != nil {
 			return nil, err
 		}
+		// Schema replay returned a private definition. LIKE copies indexes
+		// without the source relationships. CLONE still needs the keys.
+		if cloneStmt == nil {
+			tableDef.Fkeys = nil
+		}
 		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
 		if len(tableDef.Checks) > 0 {
 			if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
@@ -998,6 +1003,21 @@ func buildCreateTable(
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "%s.%s is not BASE TABLE", dbName, tblName)
 		}
 
+		// MySQL assigns new names to copied CHECKs. Never rename a
+		// shared source constraint when rendering the clone's CREATE SQL.
+		// CLONE also drives snapshot restore and must retain the original names.
+		if cloneStmt == nil && len(tableDef.Checks) > 0 {
+			cloned := *tableDef
+			cloned.Checks = make([]*plan.CheckDef, len(tableDef.Checks))
+			for i, check := range tableDef.Checks {
+				if check != nil {
+					copyCheck := *check
+					copyCheck.Name = fmt.Sprintf("%s_chk_%d", newTable.ObjectName, i+1)
+					cloned.Checks[i] = &copyCheck
+				}
+			}
+			tableDef = &cloned
+		}
 		invisibleIndexes, err := invisibleIndexesForReplay(ctx, ref, tableDef, snapshot)
 		if err != nil {
 			return nil, err
@@ -1078,7 +1098,7 @@ func buildCreateTable(
 	}
 
 	if stmt.PartitionOption != nil {
-		createTable.RawSQL = canonicalCreateTableSQL(stmt)
+		createTable.RawSQL = stmt.ReplaySQL()
 		createTable.TableDef.FeatureFlag |= features.Partitioned
 	}
 
@@ -1360,6 +1380,12 @@ func buildCreateTable(
 		createSQL, err := createTableSQLForCatalog(ctx, stmt, createTable)
 		if err != nil {
 			return nil, err
+		}
+		if stmt.PartitionOption != nil && len(stmt.InheritedGenerated) > 0 {
+			// Physical CREATE reparses RawSQL without inherited options. Give
+			// it the same bound declarations as the catalog, after recovery
+			// of any legacy generated-column placeholders.
+			createTable.RawSQL = createSQL
 		}
 		properties := []*plan.Property{
 			{
@@ -2406,6 +2432,7 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 		}
 		if id != newID {
 			if fid == function.CONVERT_TZ || fid == function.CAST || fid == function.STR_TO_DATE ||
+				function.IsLegacyPeriodOverload(id) != function.IsLegacyPeriodOverload(newID) ||
 				function.IsFullPrecisionTemporalComparison(id) || function.IsFullPrecisionTemporalComparison(newID) ||
 				!schemaExprColumnTypeIDChanged(oldCore, *newCore) {
 				return nil, false
@@ -3683,7 +3710,7 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 		if len(tableDef.RefChildTbls) > 0 {
 			// if all children tables are self reference, we can drop the table
 			if !HasFkSelfReferOnly(tableDef) {
-				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate table '%v' referenced by some foreign key constraint", truncateTable.Table)
+				return nil, moerr.NewErrTruncateIllegalFK(ctx.GetContext(), truncateTable.Table)
 			}
 		}
 
@@ -5142,6 +5169,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		alterTable.AlterPartition = &plan.AlterPartitionOption{}
 
 		switch p := stmt.PartitionOption.(type) {
+		case *tree.AlterPartitionCountClause:
+			sql, err := buildPartitionResizeSQL(ctx, tableDef, stmt.Table, p)
+			if err != nil {
+				return nil, err
+			}
+			// Both directions change routing. Rebuild and copy the existing rows.
+			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+			alterTable.RawSQL = sql
 		case *tree.AlterPartitionAddPartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
 			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
@@ -5264,6 +5299,9 @@ func buildUnLockTables(stmt *tree.UnLockTableStmt, ctx CompilerContext) (*Plan, 
 }
 
 type FkData struct {
+	// Only the catalog distinguishes omitted actions from explicit RESTRICT.
+	// Keep the engine definition and SHOW CREATE serialization stable.
+	omitDeleteRule, omitUpdateRule bool
 	// fk reference to itself
 	IsSelfRefer bool
 	// the database that the fk refers to
@@ -5291,6 +5329,8 @@ type FkData struct {
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
 	refer := def.Refer
 	fkData := FkData{
+		omitDeleteRule: refer.OnDelete == tree.REFERENCE_OPTION_INVALID,
+		omitUpdateRule: refer.OnUpdate == tree.REFERENCE_OPTION_INVALID,
 		Def: &plan.ForeignKeyDef{
 			Name:        def.ConstraintSymbol,
 			Cols:        make([]uint64, len(def.KeyParts)),
@@ -5799,6 +5839,79 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 			},
 		},
 	}, nil
+}
+
+func buildPartitionResizeSQL(
+	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
+) (string, error) {
+	reqCtx := ctx.GetContext()
+	create, err := parsers.ParsePartitionCreate(reqCtx, tableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+	if err != nil {
+		return "", err
+	}
+	defer create.Free()
+	if create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
+		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
+	}
+
+	option := create.PartitionOption
+	coalesce := change.Typ == tree.AlterPartitionCoalescePartition
+	switch option.PartBy.PType.(type) {
+	case *tree.HashType, *tree.KeyType:
+		// HASH and KEY share the count-based partition layout.
+	default:
+		if coalesce {
+			return "", moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
+		}
+		if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
+			return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+		}
+		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	}
+
+	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	if coalesce {
+		if change.Count == 0 {
+			return "", moerr.NewErrCoalescePartitionNoPartition(reqCtx)
+		}
+		if change.Count >= current {
+			return "", moerr.NewErrDropLastPartition(reqCtx)
+		}
+		option.PartBy.Num = current - change.Count
+		// Free the removed definitions along with the rest of the parsed CREATE.
+		if option.PartBy.Num < uint64(len(option.Partitions)) {
+			parts := option.Partitions
+			defer func() { option.Partitions = parts }()
+			option.Partitions = parts[:option.PartBy.Num]
+		}
+	} else {
+		if change.Count == 0 {
+			return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+		}
+		const maxPartitions = 8192
+		if current > maxPartitions || change.Count > maxPartitions-current {
+			return "", moerr.NewErrTooManyPartitions(reqCtx)
+		}
+		option.PartBy.Num = current + change.Count
+		if len(option.Partitions) > 0 {
+			names := make(map[string]struct{}, len(option.Partitions))
+			for _, part := range option.Partitions {
+				names[sqlcompat.ToLower(string(part.Name))] = struct{}{}
+			}
+			for i := current; i < option.PartBy.Num; i++ {
+				name := fmt.Sprintf("p%d", i)
+				if _, exists := names[name]; exists {
+					return "", moerr.NewSameNamePartition(reqCtx, name)
+				}
+				option.Partitions = append(option.Partitions, tree.NewPartition(tree.Identifier(name), nil, nil, nil))
+			}
+		}
+	}
+	redefine := &tree.AlterTable{
+		Table:           table,
+		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
+	}
+	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
 }
 
 func constructAddedPartitionDefs(

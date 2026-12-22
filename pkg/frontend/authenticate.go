@@ -24,6 +24,7 @@ import (
 	"math"
 	"math/bits"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -964,6 +965,7 @@ var (
 		catalog.MO_ISCP_LOG:           0,
 		catalog.MO_INDEX_UPDATE:       0,
 		catalog.MO_BRANCH_METADATA:    0,
+		catalog.MO_BRANCH_ORIGIN:      0,
 		catalog.MO_FEATURE_LIMIT:      0,
 		catalog.MO_FEATURE_REGISTRY:   0,
 	}
@@ -1013,6 +1015,7 @@ var (
 		catalog.MO_ISCP_LOG:             0,
 		catalog.MO_INDEX_UPDATE:         0,
 		catalog.MO_BRANCH_METADATA:      0,
+		catalog.MO_BRANCH_ORIGIN:        0,
 		catalog.MO_FEATURE_LIMIT:        0,
 		catalog.MO_FEATURE_REGISTRY:     0,
 		catalog.MO_ROLE_RULE:            0,
@@ -1069,6 +1072,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
 		MoCatalogMoCcprDbsDDL,
@@ -10785,7 +10789,8 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 		if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 			return true
 		}
-		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) {
+		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+			strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 			return true
 		}
 
@@ -12000,7 +12005,7 @@ func doInterpretCall(
 	bg bool,
 	callerAffectedRows int64,
 	affectedRows *int64,
-	diagnostics *Session,
+	scope *procedureExecutionScope,
 ) ([]ExecResult, error) {
 	if parsed, ok, err := parseIcebergBuiltinCall(ctx, call); ok || err != nil {
 		if err != nil {
@@ -12094,7 +12099,7 @@ func doInterpretCall(
 	}
 
 	formatOptions := []tree.FmtCtxOption{tree.WithQuoteString(true)}
-	if diagnostics != nil {
+	if scope != nil {
 		formatOptions = append(formatOptions, tree.WithQuoteIdentifier())
 	}
 	fmtctx := tree.NewFmtCtx(dialect.MYSQL, formatOptions...)
@@ -12125,6 +12130,7 @@ func doInterpretCall(
 	interpreter.varTypeScope = &varTypeScope
 	interpreter.bh = bh
 	if back, ok := bh.(*backExec); ok {
+		back.backSes.procedureReadOnly = readOnlyTxn(ses)
 		if caller, ok := ses.(*backSession); ok && caller.protectedPolicy != nil {
 			back.backSes.protectedPolicy = caller.protectedPolicy
 		} else if owner := upstreamUserSession(ses); owner != nil && owner.GetFromRealUser() {
@@ -12141,9 +12147,10 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
-	if diagnostics != nil {
-		interpreter.procedure = &procedureExecutionScope{sqlMode: spSQLMode, diagnostics: diagnostics}
-		defer diagnostics.capProcedureWarningCount()
+	if scope != nil {
+		scope.sqlMode = spSQLMode
+		interpreter.procedure = scope
+		defer scope.diagnostics.capProcedureWarningCount()
 	}
 
 	switch spLang {
@@ -12324,12 +12331,70 @@ func doRevokePrivilegeImplicitly(
 	return nil
 }
 
-func doSetGlobalSystemVariable(ctx context.Context, ses *Session, varName string, varValue interface{}) (err error) {
-	accountId := uint64(ses.GetTenantInfo().TenantID)
-	accountName := ses.GetTenantName()
-	varName = strings.ToLower(varName)
+// Check once per LOAD DATA LOCAL, against the committed account policy even if
+// the client is pooled or holds an older transaction on a different CN.
+func checkLocalInfilePolicy(ctx context.Context, ses *Session) error {
+	account := ses.GetTenantInfo().GetTenantID()
+	ctx = defines.AttachAccountId(ctx, account)
+	snapshot, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
+	if err != nil {
+		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: snapshot})
+	defer bh.Close()
+	sql := fmt.Sprintf("select count(*), min(variable_value) from mo_catalog.mo_mysql_compatibility_mode where account_id = %d and system_variables = true and variable_name = 'local_infile'", account)
+	if err = bh.Exec(ctx, sql); err != nil {
+		return err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	return validateLocalInfilePolicy(ctx, rows)
+}
+
+func validateLocalInfilePolicy(ctx context.Context, rows []ExecResult) error {
+	if len(rows) != 1 || rows[0] == nil || rows[0].GetRowCount() != 1 || rows[0].GetColumnCount() != 2 {
+		return moerr.NewInternalError(ctx, "invalid local_infile policy result")
+	}
+	row := rows[0]
+	n, err := row.GetUint64(ctx, 0, 0)
+	if err != nil {
+		return err
+	}
+	def := gSysVarsDefs["local_infile"]
+	value := def.Default
+	switch n {
+	case 0:
+		// Only SET GLOBAL creates a local_infile catalog entry.
+	case 1:
+		raw, err := row.GetString(ctx, 0, 1)
+		if err != nil {
+			return err
+		}
+		value, err = def.Type.ConvertFromString(raw)
+		if err != nil {
+			return err
+		}
+	default:
+		return moerr.NewInternalError(ctx, "duplicate local_infile policies")
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return moerr.NewLocalInfileDisabled(ctx)
+	}
+	return nil
+}
+
+func persistGlobalSysVars(ctx context.Context, ses *Session, assignments []globalSysVarAssignment, commitSession func() error) (err error) {
+	hasProtectedPolicy := slices.ContainsFunc(assignments, func(a globalSysVarAssignment) bool {
+		return a.name == ProtectedDatabases
+	})
 	var bh BackgroundExec
-	if varName == ProtectedDatabases {
+	if hasProtectedPolicy {
 		bh = ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	} else {
 		bh = ses.GetBackgroundExec(ctx)
@@ -12337,17 +12402,51 @@ func doSetGlobalSystemVariable(ctx context.Context, ses *Session, varName string
 	defer bh.Close()
 
 	if err = bh.Exec(ctx, "begin;"); err != nil {
-		return
+		return err
 	}
 	defer func() {
+		if failure := recover(); failure != nil {
+			_ = bh.Exec(ctx, "rollback;")
+			panic(failure)
+		}
 		err = finishTxn(ctx, bh, err)
 	}()
-	if varName == ProtectedDatabases {
-		if err = lockAndValidateProtectedPolicy(ctx, ses, bh, varValue); err != nil {
+
+	if hasProtectedPolicy {
+		previous, err := lockProtectedPolicyForUpdate(ctx, ses, bh)
+		if err != nil {
+			return err
+		}
+		for _, assignment := range assignments {
+			if assignment.name != ProtectedDatabases {
+				continue
+			}
+			raw, ok := assignment.value.(string)
+			if !ok {
+				return moerr.NewInternalError(ctx, "invalid protected database policy value")
+			}
+			if len(protectedDatabaseSetFromString(ses, raw)) == 0 && len(protectedDatabaseSetFromString(ses, previous)) != 0 {
+				return moerr.NewInternalError(ctx, "protected_databases cannot be cleared directly")
+			}
+			previous = raw
+		}
+	}
+	for _, assignment := range assignments {
+		if err := writeGlobalSysVar(ctx, ses, bh, assignment.name, assignment.value); err != nil {
 			return err
 		}
 	}
+	// Both transactions have passed validation. A failed session commit
+	// rolls these catalog writes back before they can become visible.
+	if commitSession != nil {
+		return commitSession()
+	}
+	return nil
+}
 
+func writeGlobalSysVar(ctx context.Context, ses *Session, bh BackgroundExec, varName string, varValue any) (err error) {
+	accountId := uint64(ses.GetTenantInfo().TenantID)
+	accountName := ses.GetTenantName()
 	// check if var exists
 	sql := getSqlForGetSysVarWithAccount(accountId, varName)
 	bh.ClearExecResultSet()

@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -373,7 +374,7 @@ func (bc *BindContext) replaceBinding(oldBinding, newBinding *Binding) {
 func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, right *BindContext) (*plan.Expr, error) {
 	leftBinding, ok := left.bindingByCol[col]
 	if !ok {
-		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left table", col)
+		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left table", col)
 	}
 	if leftBinding == nil {
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in left table", col)
@@ -381,7 +382,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 
 	rightBinding, ok := right.bindingByCol[col]
 	if !ok {
-		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in right table", col)
+		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in right table", col)
 	}
 	if rightBinding == nil {
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in right table", col)
@@ -505,7 +506,12 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 			},
 		}, nil
 	}
-	return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left or right table", col)
+	return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left or right table", col)
+}
+
+func matchesBindingDatabase(db, actual string, lower int64) bool {
+	return db == "" || db == actual || db == tree.NewCStr(actual, lower).Compare() ||
+		(slices.Contains(mysql.CaseInsensitiveDbs, actual) && strings.EqualFold(db, actual))
 }
 
 // Resolve only this scope. A different explicit database is a miss so a
@@ -515,9 +521,7 @@ func (bc *BindContext) resolveTableBinding(db, table string) *Binding {
 	if db == "" {
 		return binding
 	}
-	if binding != nil && binding.db != "" &&
-		(db == binding.db || db == tree.NewCStr(binding.db, bc.lower).Compare() ||
-			(slices.Contains(mysql.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db))) {
+	if binding != nil && binding.db != "" && matchesBindingDatabase(db, binding.db, bc.lower) {
 		return binding
 	}
 	if bc.remapOption != nil {
@@ -568,6 +572,53 @@ func (bc *BindContext) unfoldStar(ctx context.Context, db, table string, isSysAc
 
 		return exprs, names, nil
 	}
+}
+
+func (root *BindingTreeNode) starChildren() (first, second *BindingTreeNode) {
+	if root.rightJoinUsingStar {
+		return root.right, root.left
+	}
+	return root.left, root.right
+}
+
+// rankStarColumns records only the requested columns, in the order they
+// appear in this operand's unqualified star expansion.
+func (root *BindingTreeNode) rankStarColumns(ranks map[string]int, next int) int {
+	if root == nil || next == len(ranks) {
+		return next
+	}
+	rank := func(name string) {
+		if position, match := ranks[name]; match && position == -1 {
+			ranks[name] = next
+			next++
+		}
+	}
+	if root.binding != nil {
+		for _, col := range root.binding.cols {
+			rank(col)
+		}
+		return next
+	}
+	for _, col := range root.using {
+		rank(col.col)
+	}
+	first, second := root.starChildren()
+	return second.rankStarColumns(ranks, first.rankStarColumns(ranks, next))
+}
+
+func (root *BindingTreeNode) orderJoinUsingColumns() {
+	if root == nil || !root.rightJoinUsingStar || len(root.using) < 2 {
+		return
+	}
+	ranks := make(map[string]int, len(root.using))
+	for _, col := range root.using {
+		ranks[col.col] = -1
+	}
+	first, _ := root.starChildren()
+	first.rankStarColumns(ranks, 0)
+	slices.SortStableFunc(root.using, func(a, b NameTuple) int {
+		return cmp.Compare(ranks[a.col], ranks[b.col])
+	})
 }
 
 func (bc *BindContext) doUnfoldStar(ctx context.Context, root *BindingTreeNode, visitedUsingCols map[string]bool, exprs *[]tree.SelectExpr, names *[]string, isSysAccount bool) {
@@ -630,8 +681,9 @@ func (bc *BindContext) doUnfoldStar(ctx context.Context, root *BindingTreeNode, 
 		}
 	}
 
-	bc.doUnfoldStar(ctx, root.left, visitedUsingCols, exprs, names, isSysAccount)
-	bc.doUnfoldStar(ctx, root.right, visitedUsingCols, exprs, names, isSysAccount)
+	first, second := root.starChildren()
+	bc.doUnfoldStar(ctx, first, visitedUsingCols, exprs, names, isSysAccount)
+	bc.doUnfoldStar(ctx, second, visitedUsingCols, exprs, names, isSysAccount)
 
 	for _, col := range handledUsingCols {
 		delete(visitedUsingCols, col)

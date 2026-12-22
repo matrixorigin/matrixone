@@ -677,6 +677,20 @@ func (pm *ProgressMonitor) Unregister(tracker *ProgressTracker) {
 	)
 }
 
+// HasTaskStream reports whether a stream for this task is registered.
+// A stream remains registered through cleanup. This snapshot does not
+// prevent a new stream from starting.
+func (pm *ProgressMonitor) HasTaskStream(accountID uint64, taskID string) bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	for _, tracker := range pm.trackers {
+		if tracker.accountId == accountID && tracker.taskId == taskID {
+			return true
+		}
+	}
+	return false
+}
+
 // Start starts the monitoring goroutine
 func (pm *ProgressMonitor) Start() {
 	pm.wg.Add(1)

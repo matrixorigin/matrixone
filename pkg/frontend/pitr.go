@@ -965,6 +965,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = flushRestoredBranchOrigins(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 
@@ -1016,6 +1019,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), ts); err != nil {
+			return stats, err
+		}
+		ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, uint32(accountRecord.accountId), false, "", "")
+		if err != nil {
 			return stats, err
 		}
 
@@ -1099,6 +1106,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if restoreLevel == tree.RESTORELEVELCLUSTER {
+		ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, sysAccountID, true, "", "")
+		if err != nil {
+			return stats, err
+		}
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
 		if err = restoreToCluster(ctx, ses, bh, pitrName, ts, &retiredMongoDBAccountIDs); err != nil {
 			return stats, err
@@ -1106,6 +1117,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, nil
 	}
 	if err = preflightRestorePitrEntry(ctx, ses.GetService(), bh, pitrName, ts, restoreLevel, dbName, tenantInfo.TenantID); err != nil {
+		// The preflight reads the source database at the restore timestamp.
+		// If it is absent, the requested table is absent at that point too.
+		if restoreLevel == tree.RESTORELEVELTABLE && moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return stats, missingPitrTable(ctx, dbName, tblName, ts)
+		}
 		return stats, err
 	}
 
@@ -1149,6 +1165,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				return stats, err
 			}
 		}
+	}
+
+	ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, tenantInfo.TenantID, false, dbName, tblName)
+	if err != nil {
+		return stats, err
 	}
 
 	//drop foreign key related tables first
@@ -1367,6 +1388,10 @@ func restoreToDatabaseWithPitr(
 		curAccount)
 }
 
+func missingPitrTable(ctx context.Context, dbName, tblName string, ts int64) error {
+	return moerr.NewInternalErrorf(ctx, "database '%s' table '%s' does not exists at timestamp: %v", dbName, tblName, nanoTimeFormat(ts))
+}
+
 func restoreToTableWithPitr(
 	ctx context.Context,
 	sid string,
@@ -1386,7 +1411,7 @@ func restoreToTableWithPitr(
 		return err
 	}
 	if !TableExist {
-		return moerr.NewInternalErrorf(ctx, "database '%s' table '%s' does not exists at timestamp: %v", dbName, tblName, nanoTimeFormat(ts))
+		return missingPitrTable(ctx, dbName, tblName, ts)
 	}
 	return restoreToDatabaseOrTableWithPitr(
 		ctx,
@@ -1594,35 +1619,20 @@ func reCreateTableWithPitr(
 		return
 	}
 
-	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
-	beginTime := time.Now()
-	getLogger(sid).Info(fmt.Sprintf("[%s] start to insert select table: '%v', insert sql: %s", pitrName, tblInfo.tblName, insertIntoSql))
-	cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
-	if err = bh.Exec(cloneCtx, insertIntoSql); err != nil {
-		return
-	}
-	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
-
 	accountID, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
 	}
-	var receipt *cloneReceipt
-	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
-		receipt = &cloneReceipt{
-			srcDb:      tblInfo.dbName,
-			srcTbl:     tblInfo.tblName,
-			dstDb:      tblInfo.dbName,
-			dstTbl:     tblInfo.tblName,
-			srcAccount: accountID,
-			toAccount:  accountID,
-			snapshotTS: ts,
-		}
-		if err = restoreBranchLineage(ctx, bh, receipt); err != nil {
-			return err
-		}
+	cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
+	insertSQL := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
+	beginTime := time.Now()
+	if err = executeRestoreClone(cloneCtx, bh, accountID, tblInfo.dbName, tblInfo.tblName, func(execCtx context.Context) error {
+		return bh.Exec(execCtx, insertSQL)
+	}); err != nil {
+		return err
 	}
-	return recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo, receipt)
+	getLogger(sid).Info(fmt.Sprintf("[%s] restore table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
+	return recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo, nil)
 }
 
 func newRestoreTableForeignKeyError(ctx context.Context, dbName, tblName string) error {

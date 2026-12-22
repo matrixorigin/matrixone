@@ -5,10 +5,7 @@ start transaction ;
 truncate table atomic_table_10;
 use transaction_enhance;
 select * from atomic_table_10;
-➤ c1[4,32,0]  ¦  c2[12,-1,0]  𝄀
-3  ¦  a  𝄀
-4  ¦  b  𝄀
-5  ¦  c
+➤ c1[4,32,0]  ¦  c2[12,-1,0]
 select * from atomic_table_10;
 ➤ c1[4,32,0]  ¦  c2[12,-1,0]
 commit;
@@ -21,18 +18,12 @@ start transaction ;
 truncate table atomic_table_10;
 use transaction_enhance;
 select * from atomic_table_10;
-➤ c1[4,32,0]  ¦  c2[12,-1,0]  𝄀
-3  ¦  a  𝄀
-4  ¦  b  𝄀
-5  ¦  c
+➤ c1[4,32,0]  ¦  c2[12,-1,0]
 select * from atomic_table_10;
 ➤ c1[4,32,0]  ¦  c2[12,-1,0]
 rollback;
 select * from atomic_table_10;
-➤ c1[4,32,0]  ¦  c2[12,-1,0]  𝄀
-3  ¦  a  𝄀
-4  ¦  b  𝄀
-5  ¦  c
+➤ c1[4,32,0]  ¦  c2[12,-1,0]
 drop table if exists atomic_table_10;
 create table atomic_table_10(c1 int,c2 varchar(25));
 insert into atomic_table_10 values (3,"a"),(4,"b"),(5,"c");
@@ -121,7 +112,7 @@ atomic_table_12  ¦  CREATE TABLE `atomic_table_12` (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_12;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
-atomic_table_12  ¦  1  ¦  key1  ¦  1  ¦  c1  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  c1
+atomic_table_12  ¦  1  ¦  key1  ¦  1  ¦  c1  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  null
 use transaction_enhance;
 drop table if exists atomic_table_12_1;
 create table atomic_table_12_1(c1 int,c2 varchar(25));
@@ -162,14 +153,14 @@ atomic_table_12_2  ¦  CREATE TABLE `atomic_table_12_2` (
   PRIMARY KEY (`c1`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into atomic_table_13 values (8,"h");
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 select * from atomic_table_13;
 ➤ c1[4,32,0]  ¦  c2[12,-1,0]  𝄀
 3  ¦  d  𝄀
 4  ¦  e  𝄀
 5  ¦  f
 insert into atomic_table_13 values (6,"h");
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 commit;
 show create table atomic_table_13;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀

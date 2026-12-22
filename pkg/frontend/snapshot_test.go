@@ -641,7 +641,11 @@ func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
 			require.Equal(t, tableSQL, infos[0].createSql)
 			require.Equal(t, viewSQL, infos[1].createSql)
 			require.Equal(t, restoreViewCreationSettings{
-				defaultDatabase: dbName, parserSQLMode: sqlMode, securityType: viewSecurityInvoker,
+				defaultDatabase:          dbName,
+				parserSQLMode:            sqlMode,
+				securityType:             viewSecurityInvoker,
+				legacyRightJoinUsingStar: true,
+				legacyEpoch:              true,
 			}, infos[1].viewCreationSettings())
 		})
 	}
@@ -749,9 +753,11 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 
 type restoreViewDatabaseTestExec struct {
 	*backgroundExecTest
-	compiler *TxnCompilerContext
-	actual   string
-	security string
+	compiler                 *TxnCompilerContext
+	actual                   string
+	security                 string
+	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
@@ -760,39 +766,53 @@ func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, 
 	defer b.compiler.SetExecCtx(nil)
 	b.actual = b.compiler.DefaultDatabase()
 	b.security = b.compiler.GetRestoreViewSecurityType()
+	b.legacyRightJoinUsingStar = b.compiler.GetRestoreViewLegacyRightJoinUsingStar()
+	b.legacyEpoch = b.compiler.GetRestoreViewLegacyEpoch()
 	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
 }
 
 func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 	for _, tt := range []struct {
 		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType string
+		rightJoinUsingStarOrder, freshEpoch                                            bool
+		wantLegacyRightJoinUsingStar                                                   bool
 	}{
 		{
-			name:             "qualified target with another historical default",
-			createSQL:        "create view target.v as select id from source",
-			defaultDatabase:  "alias_r",
-			securityType:     viewSecurityInvoker,
-			wantDatabase:     "alias_r",
-			wantSecurityType: viewSecurityInvoker,
+			name:                         "qualified target with another historical default",
+			createSQL:                    "create view target.v as select id from source",
+			defaultDatabase:              "alias_r",
+			securityType:                 viewSecurityInvoker,
+			rightJoinUsingStarOrder:      true,
+			freshEpoch:                   true,
+			wantDatabase:                 "alias_r",
+			wantSecurityType:             viewSecurityInvoker,
+			wantLegacyRightJoinUsingStar: false,
 		},
 		{
-			name:             "unqualified target",
-			createSQL:        "create view v as select id from source",
-			defaultDatabase:  "target",
-			securityType:     viewSecurityDefiner,
-			wantDatabase:     "target",
-			wantSecurityType: viewSecurityDefiner,
+			name:                         "unqualified target",
+			createSQL:                    "create view v as select id from source",
+			defaultDatabase:              "target",
+			securityType:                 viewSecurityDefiner,
+			rightJoinUsingStarOrder:      true,
+			wantDatabase:                 "target",
+			wantSecurityType:             viewSecurityDefiner,
+			wantLegacyRightJoinUsingStar: false,
 		},
 		{
-			name:             "legacy encoding omits default",
-			createSQL:        "create view v as select id from source",
-			wantDatabase:     "target",
-			wantSecurityType: viewSecurityDefiner,
+			name:                         "legacy encoding omits default",
+			createSQL:                    "create view v as select id from source",
+			wantDatabase:                 "target",
+			wantSecurityType:             viewSecurityDefiner,
+			wantLegacyRightJoinUsingStar: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			definition, err := json.Marshal(plan.ViewData{
-				Stmt: tt.createSQL, DefaultDatabase: tt.defaultDatabase, SecurityType: tt.securityType,
+				Stmt:                    tt.createSQL,
+				DefaultDatabase:         tt.defaultDatabase,
+				SecurityType:            tt.securityType,
+				RightJoinUsingStarOrder: tt.rightJoinUsingStarOrder,
+				FreshEpochSemantics:     tt.freshEpoch,
 			})
 			require.NoError(t, err)
 			view := &tableInfo{dbName: "target", tblName: "v", viewDef: string(definition)}
@@ -807,9 +827,13 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, view))
 			require.Equal(t, tt.wantDatabase, bh.actual)
 			require.Equal(t, tt.wantSecurityType, bh.security)
+			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
+			require.Equal(t, !tt.freshEpoch, bh.legacyEpoch)
+			require.False(t, bh.compiler.GetRestoreViewLegacyEpoch())
 			require.Equal(t, []string{tt.createSQL}, bh.executedSQLs)
 			require.Equal(t, "target", bh.compiler.GetDatabase())
 			require.Empty(t, bh.compiler.GetRestoreViewSecurityType())
+			require.False(t, bh.compiler.GetRestoreViewLegacyRightJoinUsingStar())
 		})
 	}
 }

@@ -76,7 +76,7 @@ type fileServiceCloser interface {
 
 const (
 	defaultHAKeeperRunningTimeout = 2 * time.Minute
-	testingHAKeeperRunningTimeout = 5 * time.Minute
+	testingReadinessTimeout       = 5 * time.Minute
 )
 
 func newService(
@@ -446,7 +446,7 @@ func (op *operator) waitHAKeeperRunningLocked(
 ) error {
 	ctx, cancel := context.WithTimeoutCause(
 		context.TODO(),
-		op.hakeeperRunningTimeout(),
+		op.readinessTimeout(defaultHAKeeperRunningTimeout),
 		moerr.CauseWaitHAKeeperRunningLocked,
 	)
 	defer cancel()
@@ -468,15 +468,17 @@ func (op *operator) waitHAKeeperRunningLocked(
 	}
 }
 
-func (op *operator) hakeeperRunningTimeout() time.Duration {
+// In test clusters TN recovery can outlast HAKeeper startup. Give both
+// readiness checks the same test budget, keeping normal service limits.
+func (op *operator) readinessTimeout(normal time.Duration) time.Duration {
 	if op.testing {
-		return testingHAKeeperRunningTimeout
+		return testingReadinessTimeout
 	}
-	return defaultHAKeeperRunningTimeout
+	return normal
 }
 
 func (op *operator) waitAnyShardReadyLocked(client logservice.CNHAKeeperClient) error {
-	ctx, cancel := context.WithTimeoutCause(context.TODO(), time.Second*30, moerr.CauseWaitAnyShardReadyLocked)
+	ctx, cancel := context.WithTimeoutCause(context.TODO(), op.readinessTimeout(30*time.Second), moerr.CauseWaitAnyShardReadyLocked)
 	defer cancel()
 
 	// wait shard ready

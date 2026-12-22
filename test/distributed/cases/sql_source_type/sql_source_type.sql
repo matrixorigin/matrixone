@@ -10,7 +10,8 @@ use ssb;
 /* cloud_nonuser */ create table __mo_t1(a int);
 /* cloud_user */insert into __mo_t1 values(1);
 /* cloud_user */select * from __mo_t1;
-/* cloud_nonuser */ use system;/* cloud_user */show tables;
+/* cloud_nonuser */ use system;
+/* cloud_user */show tables;
 -- @session
 
 -- result check, issue 14,836 move into ../zz_statement_query_type

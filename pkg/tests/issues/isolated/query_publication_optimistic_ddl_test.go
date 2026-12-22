@@ -106,6 +106,14 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 		return result
 	}
 
+	// These races need the same physical truncate to stay in the caller's
+	// transaction. An unrestricted DELETE on our source tables takes the
+	// truncate optimization without the client TRUNCATE implicit commit.
+	txnTruncate := func(txn *sql.Tx, name string) sql.Result {
+		t.Helper()
+		return txnExec(txn, "delete from src."+name)
+	}
+
 	runtime := moruntime.ServiceRuntime(service)
 	previousMode, _ := runtime.GetGlobalVariables(moruntime.TxnMode)
 	previousIsolation, _ := runtime.GetGlobalVariables(moruntime.TxnIsolation)
@@ -142,7 +150,9 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 	// Keep TRUNCATE on the fixed snapshot until publication commits its two
 	// source writes. The unrelated DML may commit despite touching a JOIN source.
 	truncate, dml := begin(), begin()
-	txnExec(truncate, "truncate table src.b")
+	deleted, err := txnTruncate(truncate, "b").RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted)
 	txnExec(dml, "update src.unchanged set v=11 where id=1")
 	oldJoin, oldUnchanged := getIdentity("b"), getIdentity("unchanged")
 	exec(publisher, "create publication join_pub database src query "+
@@ -284,7 +294,7 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 	require.NotEqual(t, oldLegacyB.physical, getIdentity("legacy_b").physical)
 
 	legacyGuard := begin()
-	txnExec(legacyGuard, "truncate table src.legacy_guard")
+	txnTruncate(legacyGuard, "legacy_guard")
 	exec(publisher, "create publication legacy_pub database src query (select id from legacy_guard) account qp_reader")
 	err = legacyGuard.Commit()
 	require.Error(t, err)
@@ -343,11 +353,11 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 			if fixture.competing {
 				// The subsequent missing-index DROP can update an account row
 				// that is already owned by this transaction's earlier TRUNCATE.
-				txnExec(ddl, "truncate table src.a")
+				txnTruncate(ddl, "a")
 			}
 			txnExec(ddl, "drop table src."+fixture.table)
 		} else {
-			txnExec(ddl, "truncate table src."+fixture.table)
+			txnTruncate(ddl, fixture.table)
 		}
 		if fixture.competing {
 			exec(publisher, "create publication pub_"+fixture.table+" database src query (select id from "+fixture.table+") account qp_reader")
@@ -416,9 +426,9 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 	exec(publisher, "create table src.repeat_ddl (id int primary key, spare int)")
 	oldRepeat := getIdentity("repeat_ddl")
 	repeat := begin()
-	txnExec(repeat, "truncate table src.repeat_ddl")
+	txnTruncate(repeat, "repeat_ddl")
 	txnExec(repeat, "alter table src.repeat_ddl comment='first version'")
-	txnExec(repeat, "truncate table src.repeat_ddl")
+	txnTruncate(repeat, "repeat_ddl")
 	txnExec(repeat, "alter table src.repeat_ddl comment='second version'")
 	txnExec(repeat, "insert into src.repeat_ddl values (9, 20)")
 	require.NoError(t, repeat.Commit())

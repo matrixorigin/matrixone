@@ -631,7 +631,7 @@ func sqlTaskInt64(v any) int64 {
 %type <expr> merge_search_condition_opt
 %type <str> matched_keyword
 %type <statement> transaction_stmt begin_stmt commit_stmt rollback_stmt savepoint_stmt release_savepoint_stmt rollback_to_savepoint_stmt
-%type <statement> explain_stmt explainable_stmt
+%type <statement> explain_stmt explainable_stmt describe_columns_stmt
 %type <statement> set_stmt set_variable_stmt set_password_stmt set_role_stmt set_default_role_stmt set_transaction_stmt set_connection_id_stmt set_logservice_non_voting_replica_num
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
@@ -921,7 +921,8 @@ func sqlTaskInt64(v any) int64 {
 %type <uint64Val> export_splitsize_opt
 %type <int64Val> ignore_lines
 %type <varExpr> user_variable variable system_variable
-%type <varExprs> variable_list
+%token INTO_USER_VARIABLE
+%type <varExprs> variable_list into_user_vars
 %type <loadColumn> columns_or_variable
 %type <loadColumns> columns_or_variable_list columns_or_variable_list_opt
 %type <updateExpr> load_set_item
@@ -978,6 +979,7 @@ func sqlTaskInt64(v any) int64 {
 %token <str> QUERY_RESULT
 %left <str> RETURNING
 %token <str> ARRAY
+%token <str> SERIAL
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -1009,15 +1011,15 @@ stmt_type:
 stmt_list:
     stmt
     {
-        if $1 != nil {
-            yylex.(*Lexer).AppendStmt($1)
+        if $1 != nil && !yylex.(*Lexer).AppendStmt($1) {
+            goto ret1
         }
     }
 |   stmt_list ';' stmt
     {
         yylex.(*Lexer).AppendTopLevelSemicolon($<pos>2)
-        if $3 != nil {
-            yylex.(*Lexer).AppendStmt($3)
+        if $3 != nil && !yylex.(*Lexer).AppendStmt($3) {
+            goto ret1
         }
     }
 
@@ -1047,6 +1049,10 @@ block_type_stmt:
 |   iterate_stmt
 |   leave_stmt
 |   normal_stmt
+    {
+        $$ = $1
+        yylex.(*Lexer).acceptCalcFoundRows($1)
+    }
 |   declare_stmt
     {
         $$ = $1
@@ -1113,6 +1119,22 @@ normal_stmt:
 |   select_stmt
     {
         $$ = $1
+    }
+|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt order_by_opt limit_opt
+    {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).calcFoundRowsCount++
+        }
+        clause := &tree.SelectClause{
+            Distinct: distinct,
+            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Option: $2,
+        }
+        $$ = &tree.Select{Select: clause, OrderBy: $10, Limit: $11}
     }
 |   kill_stmt
 |   backup_stmt
@@ -2114,6 +2136,16 @@ system_variable:
         }
     }
 
+into_user_vars:
+    user_variable
+    {
+        $$ = []*tree.VarExpr{$1}
+    }
+|   into_user_vars ',' user_variable
+    {
+        $$ = append($1, $3)
+    }
+
 user_variable:
     AT_ID
     {
@@ -2751,7 +2783,7 @@ set_transaction_stmt:
 |   SET SESSION TRANSACTION transaction_characteristic_list
     {
         $$ = &tree.SetTransaction{
-            Global: false,
+            Session: true,
             CharacterList: $4,
             }
     }
@@ -2996,17 +3028,17 @@ var_assignment:
 |   AT_AT_ID equal_or_assignment set_expr
     {
         v := strings.ToLower($1)
-		var isGlobal bool
-		if strings.HasPrefix(v, "global.") {
-			isGlobal = true
+		isGlobal := strings.HasPrefix(v, "global.")
+		if isGlobal {
 			v = strings.TrimPrefix(v, "global.")
 		} else if strings.HasPrefix(v, "session.") {
 			v = strings.TrimPrefix(v, "session.")
 		} else if strings.HasPrefix(v, "local.") {
 			v = strings.TrimPrefix(v, "local.")
-		} 
+		}
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            Unqualified: !strings.Contains($1, "."),
             Global: isGlobal,
             Name: v,
             Value: $3,
@@ -3406,6 +3438,13 @@ unlock_table_stmt:
 
 prepareable_stmt:
     create_stmt
+|   describe_columns_stmt
+|   EXPLAIN ANALYZE select_stmt
+    {
+        $$ = tree.MakeExplainStmt($3, []tree.OptionElem{
+            tree.MakeOptionElem(tree.AnalyzeOption, "NULL"),
+        })
+    }
 |   alter_stmt
 |   insert_stmt
 |   replace_stmt
@@ -3473,15 +3512,23 @@ explainable_stmt:
         $$ = $1
     }
 
-explain_stmt:
+describe_columns_stmt:
     explain_sym unresolved_object_name
     {
         $$ = &tree.ShowColumns{Table: $2}
     }
 |   explain_sym unresolved_object_name column_name
     {
-        $$ = &tree.ShowColumns{Table: $2, ColName: $3}
+        name := $3.ColNameOrigin()
+        $$ = &tree.ShowColumns{Table: $2, ColName: $3, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal(name, name, false, tree.P_char))}
     }
+|   explain_sym unresolved_object_name STRING
+    {
+        $$ = &tree.ShowColumns{Table: $2, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal($3, $3, false, tree.P_char))}
+    }
+
+explain_stmt:
+    describe_columns_stmt
 |   explain_sym FOR CONNECTION INTEGRAL
     {
         $$ = tree.NewExplainFor("", uint64($4.(int64)))
@@ -4052,6 +4099,14 @@ partition_option:
 	        partitions,
 	    )
         $$ = tree.AlterPartitionOption(opt)
+    }
+|   ADD PARTITION PARTITIONS INTEGRAL
+    {
+        $$ = tree.NewAlterPartitionCountClause(tree.AlterPartitionAddPartition, integralToUint64($4))
+    }
+|   COALESCE PARTITION INTEGRAL
+    {
+        $$ = tree.NewAlterPartitionCountClause(tree.AlterPartitionCoalescePartition, integralToUint64($3))
     }
 |    DROP PARTITION AllOrPartitionNameList
     {
@@ -5029,6 +5084,10 @@ show_grants_stmt:
 |   SHOW GRANTS FOR user_name using_roles_opt
     {
         $$ = &tree.ShowGrants{Username: $4.Username, Hostname: $4.Hostname, Roles: $5, ShowGrantType: tree.GrantForUser}
+    }
+|   SHOW GRANTS FOR CURRENT_USER braces_opt using_roles_opt
+    {
+        $$ = &tree.ShowGrants{CurrentUser: true, Roles: $6, ShowGrantType: tree.GrantForUser}
     }
 |   SHOW GRANTS FOR ROLE ident
     {
@@ -7010,14 +7069,22 @@ union_op:
 simple_select_clause:
     SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
     {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
         $$ = &tree.SelectClause{
-            Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
+            Distinct: distinct,
             Exprs: $3,
             From: $4,
             Where: $5,
             GroupBy: $6,
             Having: $7,
             Option: $2,
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).calcFoundRowsCount++
         }
     }
 
@@ -11550,6 +11617,32 @@ column_def:
         $$ = tree.NewColumnTableDef($1, $2, $3)
     }
 
+|   column_name SERIAL column_attribute_list_opt
+    {
+        // MySQL SERIAL is the alias for BIGINT UNSIGNED NOT NULL
+        // AUTO_INCREMENT UNIQUE. Expanding at the column-definition owner
+        // keeps the alias out of CAST/CONVERT, sequence AS, JSON_TABLE and
+        // ARRAY, which parse their types through column_type; CREATE and
+        // ALTER ADD both accept column definitions here.
+        locale := ""
+        typ := &tree.T{
+            InternalType: tree.InternalType{
+                Family: tree.IntFamily,
+                FamilyString: "bigint",
+                Width:  64,
+                Locale: &locale,
+                Oid:    uint32(defines.MYSQL_TYPE_LONGLONG),
+                Unsigned: true,
+            },
+        }
+        serialAttrs := []tree.ColumnAttribute{
+            tree.NewAttributeNull(false),
+            tree.NewAttributeAutoIncrement(),
+            tree.NewAttributeUnique(),
+        }
+        $$ = tree.NewColumnTableDef($1, typ, append(serialAttrs, $3...))
+    }
+
 column_name_unresolved:
     ident
     {
@@ -13120,6 +13213,15 @@ function_call_generic:
             Exprs: $3,
         }
     }
+|   SERIAL '(' expression_list_opt ')'
+    {
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
+            Exprs: $3,
+        }
+    }
 |   INTERVAL '(' bit_expr ',' expression_list ')'
     {
         name := tree.NewUnresolvedColName($1)
@@ -13486,14 +13588,14 @@ function_call_keyword:
     }
 |   CHAR '(' expression_list USING charset_name ')'
     {
-        cn := tree.NewNumVal($5, $5, false, tree.P_char)
-        es := $3
-        es = append(es, cn)
-        name := tree.NewUnresolvedColName($1)
-        $$ = &tree.FuncExpr{
-            Func: tree.FuncName2ResolvableFunctionReference(name),
+        charExpr := &tree.FuncExpr{Exprs: $3,
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName($1)),
             FuncName: tree.NewCStr($1, 1),
-            Exprs: es,
+        }
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
+            FuncName: tree.NewCStr("convert", 1),
+            Exprs: tree.Exprs{charExpr, tree.NewNumVal($5, $5, false, tree.P_char), tree.NewNumVal(true, "true", false, tree.P_bool)},
         }
     }
 |   DATE STRING
@@ -15260,6 +15362,7 @@ non_reserved_keyword:
 |   ASYNC
 |   BEGIN
 |   BIGINT
+|   SERIAL
 |   BIT
 |   BLOB
 |   BOOL

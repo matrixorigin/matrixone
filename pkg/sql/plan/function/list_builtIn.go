@@ -15,8 +15,6 @@
 package function
 
 import (
-	"fmt"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -75,6 +73,68 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 		checkFn:    fixedTypeMatch,
 		Overloads:  []overload{mk(types.T_varchar, 0), mk(types.T_blob, 1), mk(types.T_varbinary, 2)},
 	}
+}
+
+func versionedBuiltin(fn FuncNew, latest []overload) FuncNew {
+	firstCurrent := len(fn.Overloads)
+	for i := range latest {
+		latest[i].overloadId += firstCurrent
+	}
+	fn.Overloads = append(fn.Overloads, latest...)
+	fn.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
+		result := fixedTypeMatch(overloads[firstCurrent:], inputs)
+		if result.status == succeedMatched || result.status == succeedWithCast {
+			result.idx += firstCurrent
+		}
+		return result
+	}
+	return fn
+}
+
+// Keep the seven released signatures in catalog order.
+var periodSignatures = [...][2]types.T{
+	{types.T_int64, types.T_int64},
+	{types.T_uint64, types.T_int64},
+	{types.T_int64, types.T_uint64},
+	{types.T_uint64, types.T_uint64},
+	{types.T_float64, types.T_int64},
+	{types.T_int64, types.T_float64},
+	{types.T_float64, types.T_float64},
+}
+
+func IsLegacyPeriodOverload(id int64) bool {
+	fid, slot := DecodeOverloadID(id)
+	return (fid == PERIOD_ADD || fid == PERIOD_DIFF) && slot >= 0 && slot < int32(len(periodSignatures))
+}
+
+func LegacyPeriodOverloadIndex(id int64) (int32, bool) {
+	fid, slot := DecodeOverloadID(id)
+	count := int32(len(periodSignatures))
+	if (fid == PERIOD_ADD || fid == PERIOD_DIFF) && slot >= count && slot < 2*count {
+		return slot - count, true
+	}
+	return 0, false
+}
+
+func versionedPeriodBuiltin(id int, legacy, current executeLogicOfOverload) FuncNew {
+	overloads := func(exec executeLogicOfOverload) []overload {
+		result := make([]overload, len(periodSignatures))
+		for i, signature := range periodSignatures {
+			result[i] = overload{
+				overloadId: i,
+				args:       []types.T{signature[0], signature[1]},
+				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+				newOp:      func() executeLogicOfOverload { return exec },
+			}
+		}
+		return result
+	}
+	return versionedBuiltin(FuncNew{
+		functionId: id,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		Overloads:  overloads(legacy),
+	}, overloads(current))
 }
 
 func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
@@ -387,6 +447,18 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar, types.T_varchar},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInConvertUsingCharset
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_bool},
 				volatile:        true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
@@ -2126,6 +2198,26 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `json_array_append`
+	{
+		functionId: JSON_ARRAY_APPEND,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonSetCheckFn,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_json.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInJsonSet().buildJsonArrayAppend
+				},
+			},
+		},
+	},
+
 	// function `json_remove`
 	{
 		functionId: JSON_REMOVE,
@@ -3474,7 +3566,7 @@ var supportedStringBuiltIns = []FuncNew{
 
 	compressionBuiltin(COMPRESS, Compress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
-	compressionBuiltin(UNCOMPRESS_V2, Uncompress),
+	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
 
 	// uncompress
 	{
@@ -3488,7 +3580,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_blob},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
+					return types.T_blob.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
 					return Uncompress
@@ -3498,7 +3590,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
+					return types.T_blob.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
 					return Uncompress
@@ -3508,7 +3600,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_char},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
+					return types.T_blob.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
 					return Uncompress
@@ -3518,7 +3610,7 @@ var supportedStringBuiltIns = []FuncNew{
 				overloadId: 3,
 				args:       []types.T{types.T_text},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
+					return types.T_blob.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
 					return Uncompress
@@ -9453,15 +9545,13 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: FROM_UNIXTIME,
 		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    fromUnixTimeTypeCheck,
 
 		Overloads: []overload{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
-				},
+				retType:    fromUnixTimeReturnType,
 				newOp: func() executeLogicOfOverload {
 					return FromUnixTimeInt64
 				},
@@ -9469,9 +9559,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
-				},
+				retType:    fromUnixTimeReturnType,
 				newOp: func() executeLogicOfOverload {
 					return FromUnixTimeUint64
 				},
@@ -9479,9 +9567,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
-				},
+				retType:    fromUnixTimeReturnType,
 				newOp: func() executeLogicOfOverload {
 					return FromUnixTimeFloat64
 				},
@@ -9489,9 +9575,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_decimal256},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
-				},
+				retType:    fromUnixTimeReturnType,
 				newOp: func() executeLogicOfOverload {
 					return FromUnixTimeDecimal256
 				},
@@ -10776,7 +10860,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: UNIX_TIMESTAMP,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    unixTimestampTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -10790,6 +10874,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return builtInUnixTimestamp
 				},
 			},
+			// Persisted v4.2 overloads retain their released NULL and result contracts.
 			{
 				overloadId: 1,
 				volatile:   true,
@@ -10798,7 +10883,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestamp
+					return builtInUnixTimestampLegacy
 				},
 			},
 			{
@@ -10809,11 +10894,48 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToInt64
+					return builtInUnixTimestampVarcharToInt64Legacy
 				},
 			},
 			{
 				overloadId: 3,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_decimal128},
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_decimal128, 38, 6)
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToDecimal128Legacy
+				},
+			},
+			{}, // Reserve main's legacy DATETIME ID. It was never released on 4.2.
+			{
+				overloadId: 5,
+				volatile:   true,
+				args:       []types.T{types.T_timestamp},
+				retType: func(parameters []types.Type) types.Type {
+					if len(parameters) > 0 && parameters[0].Scale > 0 {
+						return types.New(types.T_decimal128, 38, 6)
+					}
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestamp
+				},
+			},
+			{
+				overloadId: 6,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToInt64
+				},
+			},
+			{
+				overloadId: 7,
 				volatile:   true,
 				args:       []types.T{types.T_varchar, types.T_decimal128},
 				retType: func(parameters []types.Type) types.Type {
@@ -11252,6 +11374,53 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 		},
 	},
+}
+
+// Keep fractional seconds exact when binding FROM_UNIXTIME, including
+// UNIX_TIMESTAMP's DECIMAL(38,6). A double loses microseconds near the limit.
+func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) != 1 && len(inputs) != 2 {
+		return newCheckResultWithFailure(failedFunctionParametersWrong)
+	}
+	input := inputs[0]
+	text := input.Oid == types.T_char || input.Oid == types.T_varchar || input.Oid == types.T_text
+	if text {
+		inputs = append([]types.Type(nil), inputs...)
+		inputs[0] = types.T_decimal256.ToTypeWithScale(6)
+	} else if !input.Oid.IsDecimal() || input.Scale < 0 || input.Scale > 6 {
+		// Leave wider fractions on the released conversion path.
+		return fixedTypeMatch(overloads, inputs)
+	}
+	// The decimal overloads are shared with persisted expressions on both branches.
+	i := 3
+	if len(inputs) == 2 {
+		i = 7
+	}
+	match := fixedTypeMatch(overloads[i:i+1], inputs)
+	if text && match.status == succeedMatched {
+		return newCheckResultWithCast(i, inputs)
+	}
+	match.idx = i
+	return match
+}
+
+func fromUnixTimeReturnType(parameters []types.Type) types.Type {
+	scale := int32(0)
+	if len(parameters) > 0 {
+		switch parameters[0].Oid {
+		case types.T_float32, types.T_float64:
+			scale = 6
+		case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+			scale = parameters[0].Scale
+			if scale > 6 {
+				scale = 6
+			}
+			if scale < 0 {
+				scale = 0
+			}
+		}
+	}
+	return types.New(types.T_datetime, scale, scale)
 }
 
 func makeTimeReturnType(parameters []types.Type) types.Type {
@@ -11730,10 +11899,30 @@ var supportedControlBuiltIns = []FuncNew{
 				volatile:        true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					typ := types.T_datetime.ToTypeWithScale(parameters[0].Scale)
+					if typ.Scale > 0 {
+						typ.Width = typ.Scale
+					}
+					return typ
 				},
 				newOp: func() executeLogicOfOverload {
 					return Truncate
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_timestamp, types.T_int64, types.T_int64},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					typ := types.T_timestamp.ToTypeWithScale(parameters[0].Scale)
+					if typ.Scale > 0 {
+						typ.Width = typ.Scale
+					}
+					return typ
+				},
+				newOp: func() executeLogicOfOverload {
+					return TruncateTimestamp
 				},
 			},
 		},
@@ -12063,165 +12252,8 @@ var supportedControlBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `period_add`
-	{
-		functionId: PERIOD_ADD,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_int64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_float64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_float64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodAdd
-				},
-			},
-		},
-	},
-
-	// function `period_diff`
-	{
-		functionId: PERIOD_DIFF,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_int64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_int64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_uint64, types.T_uint64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 4,
-				args:       []types.T{types.T_float64, types.T_int64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 5,
-				args:       []types.T{types.T_int64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-			{
-				overloadId: 6,
-				args:       []types.T{types.T_float64, types.T_float64},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return PeriodDiff
-				},
-			},
-		},
-	},
+	versionedPeriodBuiltin(PERIOD_ADD, legacyPeriodAdd, PeriodAdd),
+	versionedPeriodBuiltin(PERIOD_DIFF, legacyPeriodDiff, PeriodDiff),
 
 	// function `sec_to_time`
 	{
@@ -14855,7 +14887,7 @@ var supportedOthersBuiltIns = []FuncNew{
 										}
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14868,7 +14900,7 @@ var supportedOthersBuiltIns = []FuncNew{
 									if !null2 {
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14902,6 +14934,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "bad_null" {
+									return moerr.NewBadNullError(proc.Ctx, errMsg)
+								}
 								if errType == "fk_no_referenced_row" {
 									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
 								}

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 type sqlJSONPlan struct {
@@ -1159,11 +1160,13 @@ func inspectIndexKeyExpr(idxScan *plan.Node, expr *plan.Expr, info plan.IndexSca
 		}
 		return predRange, false
 	case "=":
-		if len(fn.Args) == 2 && (isIndexKeyColExpr(idxScan, fn.Args[0]) || isIndexKeyColExpr(idxScan, fn.Args[1])) {
+		if len(fn.Args) == 2 &&
+			((isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1])) ||
+				(isIndexKeyColExpr(idxScan, fn.Args[1]) && function.IsRuntimeConstant(fn.Args[0]))) {
 			return predEq, true
 		}
 	case "prefix_eq":
-		if len(fn.Args) == 2 && isIndexKeyColExpr(idxScan, fn.Args[0]) {
+		if len(fn.Args) == 2 && isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1]) {
 			numKeyParts := len(logicalIndexParts(info.Parts))
 			fullEq := false
 			if info.IsUnique && numKeyParts > 0 {
@@ -1177,8 +1180,23 @@ func inspectIndexKeyExpr(idxScan *plan.Node, expr *plan.Expr, info plan.IndexSca
 			}
 			return predEq, fullEq
 		}
-	case "in", "prefix_in", "between", "prefix_between", "prefix_in_range", "<", "<=", ">", ">=":
-		if len(fn.Args) >= 2 && (isIndexKeyColExpr(idxScan, fn.Args[0]) || isIndexKeyColExpr(idxScan, fn.Args[1])) {
+	case "in", "prefix_in":
+		if len(fn.Args) == 2 && isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1]) {
+			return predRange, false
+		}
+	case "between", "prefix_between":
+		if len(fn.Args) == 3 && isIndexKeyColExpr(idxScan, fn.Args[0]) &&
+			function.IsRuntimeConstant(fn.Args[1]) && function.IsRuntimeConstant(fn.Args[2]) {
+			return predRange, false
+		}
+	case "in_range", "prefix_in_range":
+		if len(fn.Args) >= 3 && isIndexKeyColExpr(idxScan, fn.Args[0]) && allRuntimeConstants(fn.Args[1:]) {
+			return predRange, false
+		}
+	case "<", "<=", ">", ">=":
+		if len(fn.Args) == 2 &&
+			((isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1])) ||
+				(isIndexKeyColExpr(idxScan, fn.Args[1]) && function.IsRuntimeConstant(fn.Args[0]))) {
 			return predRange, false
 		}
 	}
@@ -1415,17 +1433,37 @@ func collectExprColumnPredicates(scan *plan.Node, expr *plan.Expr, out map[strin
 				out[lower] = mergePredicateKind(out[lower], predEq)
 			}
 		}
-	case "prefix_eq":
+	case "prefix_eq", "in", "prefix_in":
 		if len(fn.Args) == 2 {
-			if col := fn.Args[0].GetCol(); col != nil {
+			if col := fn.Args[0].GetCol(); col != nil && function.IsRuntimeConstant(fn.Args[1]) {
 				if colName := resolveScanColName(scan, col); colName != "" {
 					lower := strings.ToLower(colName)
 					out[lower] = mergePredicateKind(out[lower], predRange)
 				}
 			}
 		}
-	case "in", "prefix_in", "between", "prefix_between", "prefix_in_range", "<", "<=", ">", ">=":
-		if len(fn.Args) >= 2 {
+	case "between", "prefix_between":
+		if len(fn.Args) == 3 {
+			if col := fn.Args[0].GetCol(); col != nil &&
+				function.IsRuntimeConstant(fn.Args[1]) &&
+				function.IsRuntimeConstant(fn.Args[2]) {
+				if colName := resolveScanColName(scan, col); colName != "" {
+					lower := strings.ToLower(colName)
+					out[lower] = mergePredicateKind(out[lower], predRange)
+				}
+			}
+		}
+	case "in_range", "prefix_in_range":
+		if len(fn.Args) >= 3 {
+			if col := fn.Args[0].GetCol(); col != nil && allRuntimeConstants(fn.Args[1:]) {
+				if colName := resolveScanColName(scan, col); colName != "" {
+					lower := strings.ToLower(colName)
+					out[lower] = mergePredicateKind(out[lower], predRange)
+				}
+			}
+		}
+	case "<", "<=", ">", ">=":
+		if len(fn.Args) == 2 {
 			if colName := singleSideScanCol(scan, fn.Args[0], fn.Args[1]); colName != "" {
 				lower := strings.ToLower(colName)
 				out[lower] = mergePredicateKind(out[lower], predRange)
@@ -1435,14 +1473,25 @@ func collectExprColumnPredicates(scan *plan.Node, expr *plan.Expr, out map[strin
 }
 
 func singleSideScanCol(scan *plan.Node, a, b *plan.Expr) string {
-	c0, c1 := a.GetCol(), b.GetCol()
-	if c0 != nil && c1 == nil {
-		return resolveScanColName(scan, c0)
+	if col := a.GetCol(); col != nil && function.IsRuntimeConstant(b) {
+		return resolveScanColName(scan, col)
 	}
-	if c1 != nil && c0 == nil {
-		return resolveScanColName(scan, c1)
+	if col := b.GetCol(); col != nil && function.IsRuntimeConstant(a) {
+		return resolveScanColName(scan, col)
 	}
 	return ""
+}
+
+func allRuntimeConstants(exprs []*plan.Expr) bool {
+	if len(exprs) == 0 {
+		return false
+	}
+	for _, expr := range exprs {
+		if !function.IsRuntimeConstant(expr) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveScanColName(scan *plan.Node, col *plan.ColRef) string {

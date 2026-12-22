@@ -1,0 +1,372 @@
+drop database if exists found_rows_regression;
+create database found_rows_regression;
+use found_rows_regression;
+create table t(id bigint);
+insert into t select result from generate_series(1, 100000, 1) g;
+select sql_calc_found_rows id from t where id <= 3 order by id;
+id
+1
+2
+3
+select found_rows() as calc_without_limit;
+calc_without_limit
+3
+select sql_calc_found_rows id from t limit 0;
+id
+select found_rows() as after_zero;
+after_zero
+100000
+select sql_calc_found_rows * from t limit 0;
+id
+select found_rows() as after_star_zero;
+after_star_zero
+100000
+select sql_calc_found_rows id from t where id <= 2 union all select id from t where id between 3 and 5 order by id limit 1;
+id
+1
+select found_rows() as after_union;
+after_union
+5
+select sql_calc_found_rows id from t order by id limit 2;
+id
+1
+2
+select found_rows() as after_parallel;
+after_parallel
+100000
+select sql_calc_found_rows id from t order by id limit 2 offset 10;
+id
+11
+12
+select found_rows() as after_offset;
+after_offset
+100000
+select sql_calc_found_rows id from t where id < 0 limit 1;
+id
+select found_rows() as after_empty;
+after_empty
+0
+select sql_calc_found_rows *
+from (select id from t order by id limit 5) d
+where id <= 3
+limit 1;
+id
+1
+select found_rows() as after_derived_limit;
+after_derived_limit
+3
+with d as (select id from t order by id limit 7)
+select sql_calc_found_rows * from d where id <= 4 limit 1;
+id
+1
+select found_rows() as after_cte_limit;
+after_cte_limit
+4
+select sql_calc_found_rows *
+from (select id from t order by id limit 5) d;
+id
+1
+2
+3
+4
+5
+select found_rows() as after_derived_only_limit;
+after_derived_only_limit
+5
+with d as (select id from t order by id limit 7)
+select sql_calc_found_rows * from d;
+id
+1
+2
+3
+4
+5
+6
+7
+select found_rows() as after_cte_only_limit;
+after_cte_only_limit
+7
+prepare ps_plain from 'select id from t order by id limit 2';
+execute ps_plain;
+id
+1
+2
+select found_rows() as prepared_after_plain;
+prepared_after_plain
+2
+deallocate prepare ps_plain;
+prepare ps_found_rows from 'select sql_calc_found_rows id from t order by id limit 1';
+execute ps_found_rows;
+id
+1
+select found_rows() as after_prepared_first;
+after_prepared_first
+100000
+execute ps_found_rows;
+id
+1
+select found_rows() as after_prepared_second;
+after_prepared_second
+100000
+deallocate prepare ps_found_rows;
+prepare ps_nested_found_rows from 'select sql_calc_found_rows * from (select id from t order by id limit 5) d where id <= 3 limit 1';
+execute ps_nested_found_rows;
+id
+1
+select found_rows() as after_nested_prepared_first;
+after_nested_prepared_first
+3
+execute ps_nested_found_rows;
+id
+1
+select found_rows() as after_nested_prepared_second;
+after_nested_prepared_second
+3
+deallocate prepare ps_nested_found_rows;
+create table indexed_t(id bigint primary key, grp int, index idx_grp(grp));
+insert into indexed_t values (1, 1), (2, 1), (3, 1), (4, 2);
+select sql_calc_found_rows id from indexed_t where grp = 1 order by id limit 1;
+id
+1
+select found_rows() as after_ordered_index;
+after_ordered_index
+3
+select sql_calc_found_rows id from t where id <= 3 order by id limit 1;
+id
+1
+select found_rows(), id from t where id <= 3 order by id;
+found_rows()	id
+3	1
+3	2
+3	3
+select id from t order by id limit 2;
+id
+1
+2
+select found_rows() as after_plain;
+after_plain
+2
+select id from t where id <= 3 order by id;
+id
+1
+2
+3
+select found_rows() as plain_without_limit;
+plain_without_limit
+3
+select id from t order by id limit 2;
+id
+1
+2
+create table status_does_not_replace_found_rows(id int);
+select found_rows() as after_status;
+after_status
+2
+select sql_calc_found_rows id from t where id <= 5 order by id limit 1;
+id
+1
+set @found_rows_literal = 1;
+select found_rows() as after_set_literal;
+after_set_literal
+5
+select sql_calc_found_rows id from t where id <= 5 order by id limit 1;
+id
+1
+set @found_rows_subquery = (select 1);
+select found_rows() as after_set_subquery;
+after_set_subquery
+5
+select id from t order by id limit 2;
+id
+1
+2
+select * from missing_found_rows_table;
+-- @regex("does not exist", true)
+SQL parser error: table "missing_found_rows_table" does not exist
+select found_rows() as after_error;
+after_error
+2
+select id from t where id <= 100 order by id limit 50,10;
+id
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+select found_rows() as plain_prefix;
+plain_prefix
+60
+select id from t where id <= 3 order by id limit 5 offset 2;
+id
+3
+select found_rows() as plain_short;
+plain_short
+3
+select id from t where id <= 3 limit 5 offset 10;
+id
+select found_rows() as plain_past_end;
+plain_past_end
+3
+select id from t where id <= 3 order by id limit 0 offset 1;
+id
+select found_rows() as plain_zero;
+plain_zero
+0
+select id from (select id from t order by id limit 2 offset 3) d order by id;
+id
+4
+5
+select found_rows() as inner_prefix_excluded;
+inner_prefix_excluded
+2
+prepare pp from 'select id from t where id <= 100 order by id limit ?,?';
+set @skip = 50, @take = 10;
+execute pp using @skip, @take;
+id
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+select found_rows() as prepared_prefix;
+prepared_prefix
+60
+deallocate prepare pp;
+select sql_calc_found_rows grp from indexed_t group by grp having count(*) > 1 limit 1;
+grp
+1
+select found_rows() as group_count;
+group_count
+1
+select sql_calc_found_rows distinct grp from indexed_t order by grp limit 1;
+grp
+1
+select found_rows() as distinct_count;
+distinct_count
+2
+select sql_calc_found_rows id from indexed_t where id <= 3 union select id from indexed_t where id >= 2 order by id limit 1;
+id
+1
+select found_rows() as union_distinct_count;
+union_distinct_count
+4
+select sql_calc_found_rows id from indexed_t where id <= 3 intersect select id from indexed_t where id >= 2 order by id limit 1;
+id
+2
+select found_rows() as intersection_count;
+intersection_count
+2
+select sql_calc_found_rows id from indexed_t where id <= 3 except select id from indexed_t where id >= 2 order by id limit 1;
+id
+1
+select found_rows() as difference_count;
+difference_count
+1
+(select sql_calc_found_rows id from indexed_t order by id limit 2) union all (select id from indexed_t order by id desc limit 1) order by id limit 1;
+id
+1
+select found_rows() as arm_pages;
+arm_pages
+3
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+set @previous_count = found_rows();
+do found_rows();
+perform select sql_calc_found_rows id from indexed_t where id <= 3 limit 1;
+select @previous_count as saved, found_rows() as still_saved;
+saved	still_saved
+4	4
+insert into indexed_t values (5, 3), (6, 3) returning grp;
+grp
+3
+3
+select found_rows() as insert_returning;
+insert_returning
+2
+update indexed_t set grp = 4 where id > 4 returning grp;
+grp
+4
+4
+select found_rows() as update_returning;
+update_returning
+2
+delete from indexed_t where id > 6 returning grp;
+grp
+select found_rows() as delete_returning;
+delete_returning
+0
+create procedure count_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; set @body_total = found_rows(); end';
+call count_page();
+id
+1
+select @body_total as in_body, found_rows() as after_call;
+in_body	after_call
+3	3
+drop procedure count_page;
+create procedure bad_do_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_bad := missing_local; end';
+create procedure good_do_page() 'begin declare local_v int default 40; select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_local := local_v, @seen_found := found_rows(); end';
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+set @seen_bad = 'untouched';
+call bad_do_page();
+-- @regex("does not exist", true)
+invalid input: column 'missing_local' does not exist
+select @seen_bad as bad_var, found_rows() as after_bad_do;
+bad_var	after_bad_do
+untouched	6
+call good_do_page();
+id
+1
+select @seen_local as do_local, @seen_found as do_found, found_rows() as after_good_do;
+do_local	do_found	after_good_do
+40	3	3
+drop procedure good_do_page;
+drop procedure bad_do_page;
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+create table ctas_found_rows as select found_rows() as n;
+select found_rows() as after_ctas;
+after_ctas
+6
+select n from ctas_found_rows;
+n
+6
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+create table ctas_found_rows_multi as select found_rows() as n, id from indexed_t where id <= 2 order by id;
+select found_rows() as after_ctas_multi;
+after_ctas_multi
+6
+select n, id from ctas_found_rows_multi order by id;
+n	id
+6	1
+6	2
+create procedure proc_ctas_found_rows() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; create table proc_ctas_saved as select found_rows() as n; set @after_proc_ctas = found_rows(); end';
+call proc_ctas_found_rows();
+id
+1
+select @after_proc_ctas as in_proc_after_ctas, found_rows() as caller_after_proc_ctas;
+in_proc_after_ctas	caller_after_proc_ctas
+3	3
+select n from proc_ctas_saved;
+n
+3
+drop procedure proc_ctas_found_rows;
+drop table proc_ctas_saved;
+drop table ctas_found_rows_multi;
+drop table ctas_found_rows;
+drop database found_rows_regression;

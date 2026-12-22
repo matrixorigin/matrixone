@@ -54,6 +54,12 @@ func HasLiteralZeroLimit(n *Node) bool {
 // ValidatePublishedViewStreams checks the optimized graph, independently of
 // binding contexts. Unreachable leaves retain their authorization requirements.
 func ValidatePublishedViewStreams(ctx context.Context, q *Query, reqs []PublishedViewBindingRequirement) (PublishedViewStreams, error) {
+	return ValidatePublishedViewStreamsWithFoundRows(ctx, q, reqs, nil)
+}
+
+// ValidatePublishedViewStreamsWithFoundRows keeps the producer for a counted
+// LIMIT 0 alive. Nested zero limits still prune their own input streams.
+func ValidatePublishedViewStreamsWithFoundRows(ctx context.Context, q *Query, reqs []PublishedViewBindingRequirement, countOwner *Node) (PublishedViewStreams, error) {
 	var result PublishedViewStreams
 	if len(reqs) == 0 {
 		for _, n := range q.GetNodes() {
@@ -154,7 +160,7 @@ func ValidatePublishedViewStreams(ctx context.Context, q *Query, reqs []Publishe
 		}
 		// Keep checking logical ownership in a pruned branch, but don't count
 		// its operators as runtime message endpoints or start its producers.
-		executable = executable && !HasLiteralZeroLimit(n)
+		executable = executable && (n == countOwner || !HasLiteralZeroLimit(n))
 		sinkID, protected := result.Producers[step]
 		if prev, ok := owners[id]; ok {
 			if _, isConsumer := consumers[id]; isConsumer {

@@ -2136,6 +2136,12 @@ func (m *mysqlTaskStorage) UpdateCDCTask(
 			continue
 		}
 		if dTask.TaskStatus != task.TaskStatus_Canceled {
+			// PauseRequested owns the remaining watermark flush. Replacing it
+			// would stop pause retries while the executor is still Pausing.
+			// Returning here rolls back the catalog change in this transaction.
+			if targetStatus == task.TaskStatus_RestartRequested && dTask.TaskStatus == task.TaskStatus_PauseRequested {
+				return 0, moerr.NewInternalErrorf(ctx, "cannot restart CDC task %s while pause is pending; retry after pause completes", details.CreateCdc.TaskName)
+			}
 			if targetStatus == task.TaskStatus_ResumeRequested && dTask.TaskStatus != task.TaskStatus_Paused ||
 				targetStatus == task.TaskStatus_PauseRequested && dTask.TaskStatus != task.TaskStatus_Running {
 				createCdc := details.CreateCdc

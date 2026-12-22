@@ -248,9 +248,9 @@ infile{'filepath'='stage://wstage/wext_nn_*.csv', 'format'='csv', 'write_file_pa
 fields terminated by ',';
 insert into ext_nn values (1, 'ok');
 insert into ext_nn values (null, 'boom');
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 insert into ext_nn select null, 'boom2';
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select * from ext_nn order by a;
 ➤ a[4,32,0]  ¦  b[12,-1,0]  𝄀
 1  ¦  ok

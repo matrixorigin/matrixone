@@ -40,8 +40,9 @@ func sqlJSONQBFunc(t *testing.T, name string, args ...*plan.Expr) *plan.Expr {
 		"<": function.LESS_THAN, "<=": function.LESS_EQUAL, "between": function.BETWEEN,
 		"and": function.AND, "or": function.OR, "in": function.IN,
 		"prefix_eq": function.PREFIX_EQ, "prefix_in": function.PREFIX_IN,
-		"prefix_between": function.PREFIX_BETWEEN, "prefix_in_range": function.PREFIX_IN_RANGE,
-		"serial": function.SERIAL, "serial_full": function.SERIAL_FULL,
+		"prefix_between": function.PREFIX_BETWEEN, "in_range": function.IN_RANGE,
+		"prefix_in_range": function.PREFIX_IN_RANGE, "serial": function.SERIAL,
+		"serial_full": function.SERIAL_FULL, "+": function.PLUS, "rand": function.RANDOM,
 	}
 	fid, ok := ids[name]
 	require.True(t, ok, "unsupported test function %q", name)
@@ -277,6 +278,40 @@ func TestSQLJSONQueryBlockPlannerAccessTypes(t *testing.T) {
 			}
 		}
 		require.Equal(t, []string{"dept_composite_uk.uk_dname_loc"}, labels)
+	})
+
+	t.Run("row-dependent and volatile primary-key filters report ALL while literal equality reports const", func(t *testing.T) {
+		for _, sql := range []string{
+			"select n_name from nation where n_nationkey = 1",
+			"select n_name from nation where 1 = n_nationkey",
+		} {
+			_, decoded := sqlJSONQBOptimize(t, sql)
+			require.NotNil(t, decoded.QueryBlock.Table, sql)
+			require.Equal(t, "nation", decoded.QueryBlock.Table.TableName, sql)
+			require.Equal(t, "PRIMARY", decoded.QueryBlock.Table.Key, sql)
+			require.Equal(t, "const", decoded.QueryBlock.Table.AccessType, sql)
+			require.Contains(t, decoded.QueryBlock.Table.PossibleKeys, "PRIMARY", sql)
+			require.NotEmpty(t, decoded.MatrixOne.Steps, sql)
+			require.NotEmpty(t, decoded.MatrixOne.Nodes, sql)
+		}
+
+		for _, sql := range []string{
+			"select n_name from nation where n_nationkey = n_regionkey + 1",
+			"select n_name from nation where n_regionkey + 1 = n_nationkey",
+			"select n_name from nation where n_nationkey > n_regionkey + 1",
+			"select n_name from nation where n_nationkey in (1, n_regionkey + 1)",
+			"select n_name from nation where n_nationkey = cast(rand() as int)",
+		} {
+			_, decoded := sqlJSONQBOptimize(t, sql)
+			require.NotNil(t, decoded.QueryBlock.Table, sql)
+			require.Equal(t, "nation", decoded.QueryBlock.Table.TableName, sql)
+			require.Empty(t, decoded.QueryBlock.Table.Key, sql)
+			require.Equal(t, "ALL", decoded.QueryBlock.Table.AccessType, sql)
+			require.Empty(t, decoded.QueryBlock.Table.PossibleKeys, sql)
+			require.NotEmpty(t, decoded.QueryBlock.Table.AttachedCondition, sql)
+			require.NotEmpty(t, decoded.MatrixOne.Steps, sql)
+			require.NotEmpty(t, decoded.MatrixOne.Nodes, sql)
+		}
 	})
 }
 
@@ -1137,10 +1172,49 @@ func TestSQLJSONInspectIndexKeyExpr(t *testing.T) {
 		})
 	}
 
-	for _, name := range []string{"in", "prefix_in", "between", "prefix_between", "prefix_in_range", "<", "<=", ">", ">="} {
-		t.Run("range operator "+name, func(t *testing.T) {
-			kind, fullEq := inspectIndexKeyExpr(scan, sqlJSONQBFunc(t, name, key, lit), uniqueSingle)
+	for _, tc := range []struct {
+		name string
+		args []*plan.Expr
+	}{
+		{"in", []*plan.Expr{key, lit}},
+		{"prefix_in", []*plan.Expr{key, lit}},
+		{"between", []*plan.Expr{key, lit, lit}},
+		{"prefix_between", []*plan.Expr{key, lit, lit}},
+		{"in_range", []*plan.Expr{key, lit, lit, lit}},
+		{"prefix_in_range", []*plan.Expr{key, lit, lit, lit}},
+		{"<", []*plan.Expr{key, lit}},
+		{"<=", []*plan.Expr{key, lit}},
+		{">", []*plan.Expr{key, lit}},
+		{">=", []*plan.Expr{key, lit}},
+	} {
+		t.Run("range operator "+tc.name, func(t *testing.T) {
+			kind, fullEq := inspectIndexKeyExpr(scan, sqlJSONQBFunc(t, tc.name, tc.args...), uniqueSingle)
 			require.Equal(t, predRange, kind)
+			require.False(t, fullEq)
+		})
+	}
+
+	rowDep := sqlJSONQBFunc(t, "+", other, lit)
+	rowDepSerial := sqlJSONQBFunc(t, "serial", lit, other)
+	rowDepList := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{lit, rowDep}}}}
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		info plan.IndexScanInfo
+	}{
+		{"eq row-dependent right", sqlJSONQBFunc(t, "=", key, rowDep), uniqueSingle},
+		{"eq row-dependent left", sqlJSONQBFunc(t, "=", rowDep, key), uniqueSingle},
+		{"eq other column", sqlJSONQBFunc(t, "=", key, other), uniqueSingle},
+		{"prefix_eq row-dependent serial", sqlJSONQBFunc(t, "prefix_eq", key, rowDepSerial), plan.IndexScanInfo{IsUnique: true, Parts: []string{"a", "b"}}},
+		{"in row-dependent list", sqlJSONQBFunc(t, "in", key, rowDepList), uniqueSingle},
+		{"between row-dependent high", sqlJSONQBFunc(t, "between", key, lit, rowDep), uniqueSingle},
+		{"in_range row-dependent high", sqlJSONQBFunc(t, "in_range", key, lit, rowDep, lit), uniqueSingle},
+		{"ge row-dependent right", sqlJSONQBFunc(t, ">=", key, rowDep), uniqueSingle},
+		{"le row-dependent left", sqlJSONQBFunc(t, "<=", rowDep, key), uniqueSingle},
+	} {
+		t.Run("non-constant/"+tc.name, func(t *testing.T) {
+			kind, fullEq := inspectIndexKeyExpr(scan, tc.expr, tc.info)
+			require.Equal(t, predNone, kind)
 			require.False(t, fullEq)
 		})
 	}
@@ -1367,13 +1441,47 @@ func TestSQLJSONCollectScanColumnPredicates(t *testing.T) {
 			require.Equal(t, tc.want, out)
 		})
 	}
-	for _, name := range []string{"in", "prefix_in", "between", "prefix_between", "prefix_in_range", "<", "<=", ">", ">="} {
-		t.Run("range operator "+name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []*plan.Expr
+	}{
+		{"in", []*plan.Expr{a, lit}},
+		{"prefix_in", []*plan.Expr{a, lit}},
+		{"between", []*plan.Expr{a, lit, lit}},
+		{"prefix_between", []*plan.Expr{a, lit, lit}},
+		{"in_range", []*plan.Expr{a, lit, lit, lit}},
+		{"prefix_in_range", []*plan.Expr{a, lit, lit, lit}},
+		{"<", []*plan.Expr{a, lit}},
+		{"<=", []*plan.Expr{a, lit}},
+		{">", []*plan.Expr{a, lit}},
+		{">=", []*plan.Expr{a, lit}},
+	} {
+		t.Run("range operator "+tc.name, func(t *testing.T) {
 			out := map[string]sqlJSONPredicateKind{}
-			collectExprColumnPredicates(scan, sqlJSONQBFunc(t, name, a, lit, lit), out)
+			collectExprColumnPredicates(scan, sqlJSONQBFunc(t, tc.name, tc.args...), out)
 			require.Equal(t, map[string]sqlJSONPredicateKind{"a": predRange}, out)
 		})
 	}
+
+	rowDep := sqlJSONQBFunc(t, "+", b, lit)
+	volatile := sqlJSONQBFunc(t, "rand")
+	rowDepList := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{lit, rowDep}}}}
+	rowDepOut := map[string]sqlJSONPredicateKind{}
+	collectScanColumnPredicates(scan, []*plan.Expr{
+		sqlJSONQBFunc(t, "=", a, rowDep),
+		sqlJSONQBFunc(t, "=", rowDep, a),
+		sqlJSONQBFunc(t, "=", a, volatile),
+		sqlJSONQBFunc(t, ">", a, rowDep),
+		sqlJSONQBFunc(t, "<", rowDep, a),
+		sqlJSONQBFunc(t, "prefix_eq", a, rowDep),
+		sqlJSONQBFunc(t, "in", a, rowDepList),
+		sqlJSONQBFunc(t, "between", a, lit, rowDep),
+		sqlJSONQBFunc(t, "in_range", a, lit, rowDep, lit),
+	}, rowDepOut)
+	require.Empty(t, rowDepOut)
+	require.Empty(t, singleSideScanCol(scan, nil, lit))
+	require.Empty(t, singleSideScanCol(scan, lit, nil))
+	require.False(t, allRuntimeConstants(nil))
 
 	for _, tc := range []struct {
 		name string

@@ -1037,8 +1037,11 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	}
 
 	// Get table definition
-	table := gs.engine.GetLatestCatalogCache().GetTableById(key.AccId, key.DatabaseID, key.TableID)
-	if table == nil || table.TableDef == nil {
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return err
+	}
+	if tableDef == nil {
 		return moerr.NewInternalErrorNoCtx("table not found")
 	}
 
@@ -1055,7 +1058,7 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       stats,
-		tableDef:        table.TableDef,
+		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
 		ts:              types.TimestampToTS(now),
@@ -1082,17 +1085,15 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	table := gs.engine.GetLatestCatalogCache().GetTableById(key.AccId, key.DatabaseID, key.TableID)
-	// table or its definition is nil, means that the table is created but not committed yet.
-	if table == nil || table.TableDef == nil {
-		logutil.Errorf("cannot get table by ID %v", key)
+	// Avoid promoting a cold schema when there are no flushed objects.
+	approxObjectNum := int64(ps.ApproxDataObjectsNum())
+	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
 		return false, 0
 	}
 
-	//partitionState := gs.engine.GetOrCreateLatestPart(key.DatabaseID, key.TableID).Snapshot()
-	approxObjectNum := int64(ps.ApproxDataObjectsNum())
-	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
-		// There are no objects flushed yet.
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil || tableDef == nil {
+		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
 		return false, 0
 	}
 
@@ -1104,7 +1105,7 @@ func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay
 	// the time used to init stats info is not need to be too precise.
 	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := newUpdateStatsRequest(
-		table.TableDef,
+		tableDef,
 		ps,
 		gs.engine.fs,
 		types.TimestampToTS(now),
@@ -1428,12 +1429,15 @@ func collectTableStats(
 		return 0, err
 	}
 
+	// A failed read invalidates both sampled and full statistics, even
+	// when other workers successfully read their objects.
+	if sampleErr != nil {
+		return 0, sampleErr
+	}
+
 	// Wait for all workers before forcing a sample. Otherwise every worker
 	// arriving before the first metadata read completes bypasses the hash.
 	if isSampling && exactObjectNumber > 0 && sampledObjectCount == 0 {
-		if sampleErr != nil {
-			return 0, sampleErr
-		}
 		if err := readSample(fallback); err != nil {
 			return 0, err
 		}
@@ -1484,11 +1488,11 @@ func CollectAndCalculateStats(ctx context.Context, req *updateStatsRequest, exec
 	defer func() {
 		v2.TxnStatementUpdateStatsDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
-	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
-	info := plan2.NewTableStatsInfo(lenCols)
 	if req.approxObjectNum == 0 {
 		return 1.0, nil
 	}
+	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
+	info := plan2.NewTableStatsInfo(lenCols)
 	info.ApproxObjectNumber = req.approxObjectNum
 	baseTableDef := req.tableDef
 

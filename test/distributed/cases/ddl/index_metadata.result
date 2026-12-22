@@ -680,7 +680,7 @@ drop table t13;
 create table t_visibility (id int primary key, v int, index ix(v) invisible);
 show index from t_visibility where Key_name = 'ix';
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    null
 select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
 is_visible
 NO
@@ -695,7 +695,7 @@ drop table t_visibility_copy;
 alter table t_visibility alter index ix visible;
 show index from t_visibility where Key_name = 'ix';
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    YES    v
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    YES    null
 select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
 is_visible
 YES
@@ -710,14 +710,14 @@ drop table t_visibility_copy;
 alter table t_visibility alter index ix invisible;
 show index from t_visibility where Key_name = 'ix';
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    null
 select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
 is_visible
 NO
 truncate table t_visibility;
 show index from t_visibility where Key_name = 'ix';
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    null
 select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
 is_visible
 NO

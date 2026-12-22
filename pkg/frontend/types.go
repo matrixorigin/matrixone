@@ -314,6 +314,8 @@ type PrepareStmt struct {
 
 	compile *compile.Compile
 	Ts      timestamp.Timestamp
+	// This execution high-water mark belongs to the handle, not its cached plan.
+	groupConcatMaxLen uint64
 	// tempTableVersion is the session temporary-table mapping version used to
 	// build PreparePlan and compile.
 	tempTableVersion uint64
@@ -921,10 +923,12 @@ type rootSQLSource struct {
 }
 
 type ExecCtx struct {
+	intoResult             *selectIntoResult
 	reqCtx                 context.Context
 	boundUserVariableTypes []userVariableTypeDependency
 	selectExecutionLimit   *selectExecutionLimit
 	prepareStmt            *PrepareStmt
+	setVariables           *setVariableOverlay
 	runResult              *util.RunResult
 	// Authorization uses a statement view independently of an old user SI transaction.
 	authorizationMu             sync.Mutex
@@ -957,6 +961,7 @@ type ExecCtx struct {
 	proc            *process.Process
 	ses             FeSession
 	txnOpt          FeTxnOption
+	implicitCommit  bool
 	cws             []ComputationWrapper
 	input           *UserInput
 	//In the session migration, skip the response to the client
@@ -1008,6 +1013,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.boundUserVariableTypes = nil
 	execCtx.selectExecutionLimit = nil
 	execCtx.prepareStmt = nil
+	execCtx.setVariables = nil
 	execCtx.runResult = nil
 	execCtx.rootSQLOverride = nil
 	execCtx.stmt = nil
@@ -1025,6 +1031,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.migrationRuntimeVars = nil
 	execCtx.executeParamTypes = nil
 	execCtx.resper = nil
+	execCtx.implicitCommit = false
 	execCtx.results = nil
 	execCtx.prepareColDef = nil
 	execCtx.rewriteEnabled = false
@@ -1451,7 +1458,17 @@ func (ses *feSessionImpl) GetGlobalSysVars() *SystemVariables {
 	return ses.gSysVars
 }
 
+func (ses *feSessionImpl) secureFilePriv() string {
+	if pu := getPuIfPresent(ses.GetService()); pu != nil && pu.SV != nil {
+		return pu.SV.SecureFilePriv
+	}
+	return ""
+}
+
 func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
+	if strings.EqualFold(name, "secure_file_priv") {
+		return ses.secureFilePriv(), nil
+	}
 	name = canonicalSystemVariableName(name)
 	if sv, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
@@ -1466,20 +1483,29 @@ func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
 	return ses.gSysVars.Get(name), nil
 }
 
-func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) (err error) {
+func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) error {
 	name = canonicalSystemVariableName(name)
+	value, err := ses.prepareGlobalSysVar(ctx, name, val)
+	if err != nil {
+		return err
+	}
+	return ses.applyGlobalSysVars(ctx, []globalSysVarAssignment{{name: name, value: value}}, nil)
+}
+
+func (ses *Session) prepareGlobalSysVar(ctx context.Context, name string, val any) (any, error) {
+	var err error
 
 	def, ok := gSysVarsDefs[name]
 	if !ok {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 	}
 
 	if def.Scope == ScopeSession {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsSession())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsSession())
 	}
 
 	if !def.GetDynamic() {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
+		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
 	}
 
 	// special handle for validate_password.policy
@@ -1497,26 +1523,51 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 	if invitedlist, ok := val.(string); ok && name == InvitedNodes {
 		err = checkInvitedNodes(ctx, invitedlist)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if val, err = def.GetType().Convert(val); err != nil {
-		return err
+		return nil, err
 	}
 
 	if name == "wait_timeout" || name == "interactive_timeout" {
 		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	// save to table first
-	if err = doSetGlobalSystemVariable(ctx, ses, name, val); err != nil {
-		return
+	if name == "time_zone" {
+		canonical, _, err := resolveTimeZone(ctx, val)
+		return canonical, err
 	}
-	ses.gSysVars.Set(name, val)
-	return
+
+	return val, nil
+}
+
+type globalSysVarAssignment struct {
+	name  string
+	value any
+}
+
+func (ses *Session) applyGlobalSysVars(ctx context.Context, assignments []globalSysVarAssignment, commitSession func() error) error {
+	if len(assignments) == 0 {
+		if commitSession != nil {
+			return commitSession()
+		}
+		return nil
+	}
+	if err := persistGlobalSysVars(ctx, ses, assignments, commitSession); err != nil {
+		return err
+	}
+	vars := ses.gSysVars
+	vars.mu.Lock()
+	defer vars.mu.Unlock()
+	for _, assignment := range assignments {
+		vars.mp[assignment.name] = assignment.value
+	}
+	vars.mutationGeneration++
+	return nil
 }
 
 func (ses *feSessionImpl) GetSessionSysVars() *SystemVariables {
@@ -1524,6 +1575,9 @@ func (ses *feSessionImpl) GetSessionSysVars() *SystemVariables {
 }
 
 func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
+	if strings.EqualFold(name, "secure_file_priv") {
+		return ses.secureFilePriv(), nil
+	}
 	name = canonicalSystemVariableName(name)
 	if _, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
@@ -1553,46 +1607,42 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 }
 
 func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val interface{}) error {
-	return ses.setSessionSysVar(ctx, name, val, nil)
+	name = canonicalSystemVariableName(name)
+	value, err := ses.prepareSessionSysVar(ctx, name, val)
+	if err != nil {
+		return err
+	}
+	ses.applySessionSysVar(name, value)
+	return nil
 }
 
-func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
-	name = canonicalSystemVariableName(name)
-	oldMatrixOneNative := false
-	oldNoUnsignedSubtraction := false
-	oldOptimizerHints := ""
-	oldTimeZone := ses.GetTimeZone()
-	if name == "sql_mode" {
-		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
-		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
-	} else if name == "optimizer_hints" {
-		old, getErr := ses.GetSessionSysVar(name)
-		if getErr != nil {
-			return getErr
-		}
-		oldOptimizerHints, _ = old.(string)
-	}
+type sessionSysVarValue struct {
+	value    any
+	timeZone *time.Location
+}
 
+func (ses *Session) prepareSessionSysVar(ctx context.Context, name string, val any) (sessionSysVarValue, error) {
 	def, ok := gSysVarsDefs[name]
 	if !ok {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+		return sessionSysVarValue{}, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 	}
 
 	if def.Scope == ScopeGlobal {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsGlobal())
+		return sessionSysVarValue{}, moerr.NewInternalErrorNoCtx(errorSystemVariableIsGlobal())
 	}
 
 	if !def.GetDynamic() {
-		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
+		return sessionSysVarValue{}, moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
 	}
 
-	if val, err = def.GetType().Convert(val); err != nil {
-		return
+	val, err := def.GetType().Convert(val)
+	if err != nil {
+		return sessionSysVarValue{}, err
 	}
 
 	if name == "wait_timeout" || name == "interactive_timeout" {
 		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
-			return err
+			return sessionSysVarValue{}, err
 		}
 	}
 
@@ -1602,56 +1652,68 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 	// session unable to even clear the bad value.
 	if name == "remap_rewrites" {
 		if err = validateRemapRewrites(ctx, val); err != nil {
-			return err
+			return sessionSysVarValue{}, err
 		}
 	}
 
-	foreignKeyChecks := name == "foreign_key_checks"
-	var oldForeignKeyChecks interface{}
-	if foreignKeyChecks {
-		oldForeignKeyChecks, err = ses.GetSessionSysVar(name)
-		if err != nil {
-			return err
+	if name == "time_zone" {
+		zone, loc, err := resolveTimeZone(ctx, val)
+		return sessionSysVarValue{value: zone, timeZone: loc}, err
+	}
+	if name == "foreign_key_checks" {
+		old, _ := ses.GetSessionSysVar(name)
+		if _, err := def.GetType().Convert(old); err != nil {
+			return sessionSysVarValue{}, err
 		}
-		oldForeignKeyChecks, err = def.GetType().Convert(oldForeignKeyChecks)
-		if err != nil {
-			return err
-		}
+	}
+	return sessionSysVarValue{value: val}, nil
+}
+
+func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue) {
+	val := prepared.value
+	oldMatrixOneNative := false
+	oldNoUnsignedSubtraction := false
+	oldOptimizerHints := ""
+	oldTimeZone := ses.GetTimeZone()
+	var oldForeignKeyChecks any
+	if name == "sql_mode" {
+		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
+		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
+	} else if name == "optimizer_hints" {
+		old, _ := ses.GetSessionSysVar(name)
+		oldOptimizerHints, _ = old.(string)
+	} else if name == "foreign_key_checks" {
+		old, _ := ses.GetSessionSysVar(name)
+		oldForeignKeyChecks, _ = gSysVarsDefs[name].GetType().Convert(old)
 	}
 
-	// SQL SET may implicitly commit. Publish the converted value only after
-	// the transition succeeds, so a conflict leaves the next statement in
-	// the previous mode. Session initialization has no statement to commit.
-	if name == "autocommit" && execCtx != nil {
-		old, err := autocommitValue(ses)
-		if err != nil {
-			return err
-		}
-		if err := ses.GetTxnHandler().SetAutocommit(execCtx, old, SystemVariableBoolType{}.IsTrue(val)); err != nil {
-			return err
+	ses.sessionVariablesForWrite().Set(name, val)
+	// Change the transport limit only after the entire SET has validated.
+	if name == "max_allowed_packet" {
+		if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+			if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok {
+				protocol.applySessionPacketSize(val.(int64))
+			}
 		}
 	}
-	vars := ses.sessionVariablesForWrite()
-	if def.UpdateSessVar != nil {
-		err = def.UpdateSessVar(ctx, ses, vars, name, val)
-	} else {
-		vars.Set(name, val)
+	if prepared.timeZone != nil {
+		ses.SetTimeZone(prepared.timeZone)
 	}
-	if err == nil && name == "sql_mode" {
+	if name == "sql_mode" {
 		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)
 	}
-	if err == nil && name == "optimizer_hints" && oldOptimizerHints != val.(string) {
+	if name == "optimizer_hints" && oldOptimizerHints != val.(string) {
 		ses.cleanCache()
 	}
-	if err == nil && name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
+	if name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
 		ses.cleanCache()
 	}
-	if err == nil && foreignKeyChecks && oldForeignKeyChecks != val {
+	if name == "foreign_key_checks" && oldForeignKeyChecks != val {
 		ses.invalidateForeignKeyDeletePlans()
 	}
 
 	// Update rewriteEnabled cache when enable_remap_hint is changed
-	if err == nil && name == "enable_remap_hint" {
+	if name == "enable_remap_hint" {
 		if on, convErr := valueIsBoolTrue(val); convErr == nil {
 			ses.rewriteEnabled.Store(on)
 		}
@@ -1661,10 +1723,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 	// time (the injected hint and the remapdb applied to its AST). Changing that
 	// state must invalidate the cached prepared statements, otherwise a later
 	// EXECUTE would run with a stale remap. Drop them so they re-prepare.
-	if err == nil && (name == "remap_rewrites" || name == "enable_remap_hint") {
+	if name == "remap_rewrites" || name == "enable_remap_hint" {
 		ses.RemoveAllPrepareStmts()
 	}
-	return
 }
 
 func (ses *Session) sessionVariablesForWrite() *SystemVariables {

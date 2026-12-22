@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -372,4 +373,27 @@ func (p *PartitionBinder) constructKeyExpression(
 		return nil, err
 	}
 	return planExpr, nil
+}
+
+// PartitionColumnPositions returns distinct table ordinals in first-use order.
+// The planner and both partition writers use this order for PartitionCols,
+// independent of how the optimizer packs the input batch.
+func PartitionColumnPositions(expr *plan.Expr) []int32 {
+	var positions []int32
+	_ = visitPlanExprTree(expr, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil && !slices.Contains(positions, col.ColPos) {
+			positions = append(positions, col.ColPos)
+		}
+		return nil
+	})
+	return positions
+}
+
+func partitionColumns(table *plan.TableDef) []int32 {
+	defs := table.GetPartition().GetPartitionDefs()
+	if len(defs) == 0 {
+		return nil
+	}
+	// The binder uses the same partition key for every predicate.
+	return PartitionColumnPositions(defs[0].Def)
 }

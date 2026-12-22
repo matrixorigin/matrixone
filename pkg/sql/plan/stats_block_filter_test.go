@@ -90,13 +90,39 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	require.Equal(t, 1.0, scan)
 	require.InDelta(t, 5e-5, pruning, 1e-12)
 
+	// Top-level single BETWEEN and IN_RANGE on an unsorted high-overlap column
+	// must estimate the same broad block coverage as equivalent >= AND <=.
+	singleBetween := betweenArm(36_000_000)
+	scan, pruning = estimateScanFilterBlockSelectivity(singleBetween, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	require.InDelta(t, 5e-6, pruning, 1e-12)
+
+	singleInRange := makeInRangeExpr(col(1), bound(36_000_000), bound(36_000_100), 3)
+	singleInRange.Selectivity = 1e-8
+	scan, pruning = estimateScanFilterBlockSelectivity(singleInRange, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	require.InDelta(t, 5e-6, pruning, 1e-12)
+
+	// Ordered PK column still uses narrow layout selectivity for single BETWEEN.
+	orderedBetween := bind("between", col(0), bound(36_000_000), bound(36_000_100))
+	orderedBetween.Selectivity = 1e-8
+	scan, pruning = estimateScanFilterBlockSelectivity(orderedBetween, table, stats, nil)
+	require.Equal(t, orderedBetween.Selectivity, scan)
+	require.Equal(t, orderedBetween.Selectivity, pruning)
+
 	// Reversed and point native BETWEEN intervals retain fallback/narrow coverage.
 	reversedBetween := bind("between", col(1), bound(500_000_000), bound(499_999_990))
 	reversedBetween.Selectivity = 1e-8
 	require.Equal(t, 1e-8, rangeScanBoundSelectivity(reversedBetween.GetF(), stats, "k", 1e-8))
+	scan, pruning = estimateScanFilterBlockSelectivity(reversedBetween, table, stats, nil)
+	require.InDelta(t, 5e-6, scan, 1e-12)
+	require.InDelta(t, 5e-6, pruning, 1e-12)
 	pointBetween := bind("between", col(1), bound(500_000_000), bound(500_000_000))
 	pointBetween.Selectivity = 1e-8
 	require.Equal(t, 1e-8, rangeScanBoundSelectivity(pointBetween.GetF(), stats, "k", 1e-8))
+	scan, pruning = estimateScanFilterBlockSelectivity(pointBetween, table, stats, nil)
+	require.InDelta(t, 5e-6, scan, 1e-12)
+	require.InDelta(t, 5e-6, pruning, 1e-12)
 
 	// Wide BIGINT endpoints that collide in float64 still use range bound coverage.
 	wideLo := int64(4611686018427387905)
@@ -174,9 +200,13 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 		{regular, "closed ranges", "(n_regionkey between 499999991 and 499999999) or (n_regionkey between 749999991 and 749999999)", true},
 		{regular, "domain edges", "(n_regionkey between 1 and 9) or (n_regionkey between 999999991 and 999999999)", false},
 		{regular, "point ranges", "(n_regionkey between 499999991 and 499999991) or (n_regionkey between 749999991 and 749999991)", false},
-		{regular, "single range", "n_regionkey between 499999991 and 499999999", false},
+		{regular, "single interior range", "n_regionkey between 499999991 and 499999999", true},
+		{regular, "single domain edge", "n_regionkey between 1 and 9", false},
+		{regular, "single point range", "n_regionkey between 499999991 and 499999991", false},
 		{wide, "distinct BIGINT bounds", widePredicate(8), true},
 		{wide, "point BIGINT bounds", widePredicate(0), false},
+		{wide, "single wide BIGINT range", fmt.Sprintf("n_regionkey between %d and %d", int64(1<<62+1), int64(1<<62+9)), true},
+		{wide, "single wide BIGINT point", fmt.Sprintf("n_regionkey between %d and %d", int64(1<<62+1), int64(1<<62+1)), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)

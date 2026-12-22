@@ -1351,7 +1351,7 @@ func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef
 	col := extractColRefInFilter(expr)
 	pruning = estimateColumnBlockSelectivity(expr, tableDef, s, col)
 	fn := expr.GetF().GetFunc().GetObjName()
-	if pruning >= 1 || fn != "and" && fn != "or" {
+	if pruning >= 1 || fn != "and" && fn != "or" && fn != "between" && fn != "in_range" {
 		return pruning, pruning
 	}
 	if col == nil || tableDef == nil || col.ColPos < 0 || int(col.ColPos) >= len(tableDef.Cols) {
@@ -2426,7 +2426,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		//right joins does not support non equal join for now
 		if node.SingleJoinDistinctKey != nil || builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftChild.Stats.Outcnt*1.2 < rightChild.Stats.Outcnt {
+		} else if builder.IsEquiJoin(node) &&
+			(leftChild.Stats.Outcnt*1.2 < rightChild.Stats.Outcnt || builder.singleRowODKUProbes[nodeID]) {
+			// Build on the incoming row even when the stored key has stale empty-table statistics.
 			node.IsRightJoin = true
 		}
 

@@ -674,6 +674,31 @@ func TestPrefixInRange(t *testing.T) {
 	require.True(t, zm.PrefixInRange([]byte("aaa"), []byte("eee"), 3))
 	require.False(t, zm.PrefixInRange([]byte("ddd"), []byte("fff"), 3))
 	require.False(t, zm.PrefixInRange([]byte("aaa"), []byte("bbb"), 3))
+
+	// Uninitialized ZM must fail open.
+	uninited := NewZM(types.T_varchar, 0)
+	for hint := uint8(0); hint <= 3; hint++ {
+		require.True(t, uninited.PrefixInRange([]byte("aaa"), []byte("zzz"), hint))
+	}
+
+	// Naturally MaxTruncated ZM (>30 bytes starting with 30x0xFF) must fail open
+	// across all hints even when lb starts with 30+ 0xFF bytes.
+	ff30 := bytes.Repeat([]byte{0xff}, 30)
+	ff31 := append(append([]byte(nil), ff30...), 0xff)
+	ff32 := append(append([]byte(nil), ff31...), 0x01)
+	truncZM := BuildZM(types.T_varchar, ff31)
+	require.True(t, truncZM.MaxTruncated())
+	for hint := uint8(0); hint <= 3; hint++ {
+		require.True(t, truncZM.PrefixInRange(ff30, ff32, hint), "natural MaxTruncated hint=%d (len(lb)==30)", hint)
+		require.True(t, truncZM.PrefixInRange(ff31, ff32, hint), "natural MaxTruncated hint=%d (len(lb)==31)", hint)
+	}
+
+	// Explicit MaxTruncated flag must also fail open across all hints.
+	explicitTrunc := BuildZM(types.T_varchar, []byte("aaa"))
+	explicitTrunc.SetMaxTruncated()
+	for hint := uint8(0); hint <= 3; hint++ {
+		require.True(t, explicitTrunc.PrefixInRange([]byte("zzz"), []byte("zzzz"), hint), "explicit MaxTruncated hint=%d", hint)
+	}
 }
 
 func TestInRangeZM(t *testing.T) {

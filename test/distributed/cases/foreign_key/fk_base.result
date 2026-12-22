@@ -14,7 +14,7 @@ a	b
 drop table f1;
 internal error: can not drop table 'f1' referenced by some foreign key constraint
 truncate f1;
-internal error: can not truncate table 'f1' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('f1')
 truncate c1;
 drop table f1;
 internal error: can not drop table 'f1' referenced by some foreign key constraint
@@ -26,7 +26,7 @@ create table c1 (a int, b int, foreign key f_a(a) references f1(a));
 insert into f1 values (1,1), (2,2), (3,3);
 insert into c1 values (1,1), (2,2), (3,3);
 delete from f1 where a > 1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 drop table c1;
 create table c1 (a int, b int, foreign key f_a(a) references f1(a) on delete set null);
 insert into c1 values (1,1), (2,2), (3,3);
@@ -122,7 +122,7 @@ INSERT INTO t_emp VALUES (7788,'SCOTT',20,3500.00);
 update t_dept set id = 50 where name = 'ACCOUNTING';
 Cannot delete or update a parent row: a foreign key constraint fails
 delete from t_dept where name = 'ACCOUNTING';
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 update t_emp set deptId = 50 where salary <  1500;
 Cannot add or update a child row: a foreign key constraint fails
 update t_emp set deptId = null where salary <  1500;
@@ -298,9 +298,9 @@ create table f1(a int primary key, b int unique key);
 create table c1 (a int, b int, foreign key f_a(a) references f1(a));
 insert into f1 values (1,1), (2,2), (3,3);
 insert into c1 values (11,11);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 insert into c1 values (1,1),(11,11);
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 insert into c1 values (1,1);
 drop table c1;
 drop table f1;
@@ -334,6 +334,9 @@ drop table c1;
 drop table f1;
 create table f1(a int, b int, primary key (a,b));
 create table c1(id int primary key, aa int, bb int, CONSTRAINT `fk_aa` FOREIGN KEY(`aa`,`bb`) REFERENCES `f1`(`a`,`b`));
+select count(*) as fk_count from information_schema.table_constraints where table_schema = database() and table_name = 'c1' and constraint_name = 'fk_aa' and constraint_type = 'FOREIGN KEY';
+fk_count
+1
 insert into f1 values (1,1);
 insert into c1 values (1,1,1);
 update f1 set a=a;

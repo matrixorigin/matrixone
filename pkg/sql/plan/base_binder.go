@@ -548,8 +548,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 
 	if b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
 		colPos := int32(len(b.ctx.times))
+		typ := plan.Type{Id: int32(types.T_timestamp)}
+		if b.ctx.timeBoundaryType != nil {
+			typ = timeWindowColumnType(*b.ctx.timeBoundaryType, col)
+		}
 		expr = &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_timestamp)},
+			Typ: typ,
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: b.ctx.timeTag,
@@ -581,7 +585,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		} else if item := b.ctx.aliasMap[col]; item != nil && int(item.idx) < len(b.ctx.projects) {
 			return b.bindSelectAlias(col, item.idx, depth)
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column %s does not exist", name)
 		}
 	} else {
 		binding := b.resolveTableBinding(b.ctx, db, table)
@@ -594,7 +598,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				typ = DeepCopyType(binding.types[colPos])
 				relPos = binding.tag
 			} else {
-				err = moerr.NewInvalidInputf(localErrCtx, "column '%s' does not exist", name)
+				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
@@ -2728,6 +2732,11 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Both CONVERT USING and CHAR USING can raise conversion warnings.
+	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
+	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
+		b.builder.qry.WarningExpressionCount++
+	}
 	if strings.EqualFold(funcName, defines.IvfExactPkInName) {
 		return b.bindIvfExactPkIn(astExpr.Exprs, depth)
 	}
@@ -3101,6 +3110,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
 	if err != nil {
 		return nil, err
+	}
+	// Resolving the subject after ENUM conversion keeps plain literals out
+	// of the display cast, which would discard their connection collation.
+	switch name {
+	case "like", "reg_match", "not_reg_match":
+		if len(args) >= 2 && enumPlainTextLiteral(args[0]) && enumPlainTextLiteral(args[1]) &&
+			args[0].Typ.EnumEncoding == 0 && args[1].Typ.EnumEncoding == 0 &&
+			b.connectionStringCollation() == types.CharsetUTF8 {
+			args[0] = DeepCopyExpr(args[0])
+			args[0].Typ.EnumEncoding = uint32(types.CharsetUTF8)
+		}
 	}
 	if err = b.bindOrdinaryVariableStringComparison(name, args); err != nil {
 		return nil, err
@@ -4209,11 +4229,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		if len(args) != 2 {
 			return nil, moerr.NewInvalidArg(ctx, "truncate function need two args", len(args))
 		}
-		args[0], err = appendCastBeforeExpr(ctx, args[0], plan.Type{
-			Id: int32(types.T_datetime),
-		})
-		if err != nil {
-			return nil, err
+		if types.T(args[0].Typ.Id) != types.T_timestamp {
+			target := types.T_datetime.ToTypeWithScale(args[0].Typ.Scale)
+			args[0], err = appendCastBeforeExpr(ctx, args[0], plan.Type{Id: int32(target.Oid), Scale: target.Scale})
+			if err != nil {
+				return nil, err
+			}
 		}
 		args, err = resetDateFunction(ctx, args[0], args[1])
 		if err != nil {
@@ -4469,9 +4490,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	case "unix_timestamp":
 		if len(args) == 1 {
 			if types.T(args[0].Typ.Id).IsMySQLString() {
-				if exprC := args[0].GetLit(); exprC != nil {
-					sval := exprC.Value.(*plan.Literal_Sval)
-					tp := judgeUnixTimestampReturnType(sval.Sval)
+				// The selector chooses the string result type in the
+				// registry. Persisted plans already carry their overload ID.
+				if exprC := args[0].GetLit(); exprC != nil && !exprC.Isnull {
+					tp := judgeUnixTimestampReturnType(exprC.GetSval())
 					if tp == types.T_int64 {
 						args = append(args, makePlan2Int64ConstExprWithType(0))
 					} else {
@@ -4644,12 +4666,26 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 
 	// get function definition
 	var fGet function.FuncGetResult
-	if normalizedTemporal {
+	legacyEpoch := false
+	if name == "unix_timestamp" || name == "from_unixtime" {
+		legacyEpoch, _ = ctx.Value(legacyEpochBindingKey{}).(bool)
+		legacyEpoch = legacyEpoch || (builder != nil && builder.legacyEpoch)
+	}
+	if legacyEpoch {
+		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {
 		fGet, err = function.GetFunctionByName(ctx, name, argsType)
 		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
 			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
+		}
+		if err == nil {
+			if legacyPeriod, _ := ctx.Value(legacyPeriodBindingKey{}).(bool); legacyPeriod {
+				if legacyIdx, ok := function.LegacyPeriodOverloadIndex(fGet.GetEncodedOverloadID()); ok {
+					fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, legacyIdx)
+				}
+			}
 		}
 	}
 	var exactConditionalCasts []types.Type
@@ -4759,6 +4795,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						return true
 					}
 
+					if colOid == types.T_float32 && otherOid.IsDecimal() {
+						return exactFloat32DecimalBound(colType, otherExpr)
+					}
 					// For float types, check if conversion is safe
 					if (colOid == types.T_float32 || colOid == types.T_float64) &&
 						(otherOid == types.T_float32 || otherOid == types.T_float64 || otherOid.IsDecimal() || otherOid.IsInteger()) {
@@ -4925,6 +4964,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 
 	case "timediff":
+		// Literal strings have known precision. Leave dynamic strings at the
+		// overload's full precision so later rows cannot lose fractional digits.
+		if len(args) == 2 && args[0].GetLit() != nil && args[1].GetLit() != nil {
+			left, lok := args[0].GetLit().Value.(*plan.Literal_Sval)
+			right, rok := args[1].GetLit().Value.(*plan.Literal_Sval)
+			if lok && rok {
+				returnType.Scale = max(timeDiffLiteralScale(left.Sval), timeDiffLiteralScale(right.Sval))
+			}
+		}
 		if len(argsType) == len(argsCastType) {
 			for i := range argsType {
 				if int(argsType[i].Oid) == int(types.T_time) && int(argsCastType[i].Oid) == int(types.T_datetime) {
@@ -5037,23 +5085,43 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					args[idx] = userVariableTextRead(args[idx])
 					if argsType[idx].IsNumeric() {
 						(stringCollation{rank: 5}).apply(&typ)
+					} else if idx == 0 && (name == "reg_match" || name == "not_reg_match") {
+						// The regexp matcher reads the subject's collation. A
+						// CHAR/TEXT to VARCHAR cast must carry that metadata.
+						if collation, ok := expressionStringCollation(args[idx]); ok {
+							collation.apply(&typ)
+						}
 					}
 				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
 					castType.Oid == types.T_varchar &&
-					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun) {
-					// An implicit cast would put the argument in a new vector and
-					// lose its source kind. Decode the parameter as VARCHAR directly.
+					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun || name == "from_unixtime") {
+					// Decode the parameter directly. A cast would lose its source
+					// kind or materialize a nonconstant format vector.
 					param := *args[idx]
 					param.Typ = typ
 					args[idx] = &param
 					continue
 				}
-				args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
+				if name == "from_unixtime" && !legacyEpoch && idx == 0 && castType.Oid == types.T_decimal256 && argsType[idx].Oid.IsMySQLString() {
+					args[idx], err = makePlan2CastExprWithName(ctx, args[idx], typ, "cast_strict")
+				} else {
+					args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
+				}
 				if err != nil {
 					return nil, err
 				}
 			}
+		}
+	}
+
+	if !legacyEpoch && name == "from_unixtime" && len(args) == 2 {
+		// Slots 6/7 in saved expressions reject the entire last fractional
+		// second. Share the new unformatted conversion and its range checks
+		// without publishing any new FROM_UNIXTIME overloads.
+		_, slot := function.DecodeOverloadID(funcID)
+		if slot == 6 || slot == 7 || args[1].GetLit() == nil {
+			return bindFormattedUnixTime(ctx, args)
 		}
 	}
 
@@ -5065,7 +5133,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		Typ.CollationCoercibility = resultStringType.CollationCoercibility
 		Typ.CollationCoercibilitySet = true
 	}
-	return &Expr{
+	expr := &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: getFunctionObjRef(funcID, name),
@@ -5073,7 +5141,73 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			},
 		},
 		Typ: Typ,
-	}, nil
+	}
+	if !legacyEpoch && name == "from_unixtime" && len(args) == 1 &&
+		types.T(args[0].Typ.Id) == types.T_decimal256 && Typ.Scale == 0 {
+		// A saved width-zero slot 3 exposes microseconds on every batch.
+		// Bind the fresh conversion at that native precision and project
+		// DATETIME(0), so the call stays distinguishable during schema replay
+		// and every consumer sees the declared FSP, including nested calls.
+		expr.Typ.Width, expr.Typ.Scale = MaxFsp, MaxFsp
+		return makePlan2CastExpr(ctx, expr, Typ)
+	}
+	if name == "unix_timestamp" && len(args) == 1 && Typ.Id == int32(types.T_decimal128) && args[0].Typ.Scale < Typ.Scale {
+		// The saved overload produces microseconds at scale 6 on both
+		// branches. Keep SQL's declared TIMESTAMP precision on the result.
+		target := Typ
+		target.Scale = args[0].Typ.Scale
+		return makePlan2CastExpr(ctx, expr, target)
+	}
+	return expr, nil
+}
+
+func bindFormattedUnixTime(ctx context.Context, args []*Expr) (*Expr, error) {
+	dt, err := BindFuncExprImplByPlanExpr(ctx, "from_unixtime", args[:1])
+	if err != nil {
+		return nil, err
+	}
+	format := args[1]
+	// DATE_FORMAT treats an empty mask as NULL. FROM_UNIXTIME returns
+	// the empty string for a valid datetime, and NULL for an invalid one.
+	if lit := format.GetLit(); lit != nil {
+		if !lit.Isnull && lit.GetSval() == "" {
+			return BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{dt, makePlan2Int64ConstExprWithType(0)})
+		}
+		return BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, format})
+	}
+	if format.GetP() == nil {
+		// A row-dependent or volatile mask must be evaluated exactly once.
+		// Prefix one literal character so even an empty mask is nonempty,
+		// then remove that character from the formatted result.
+		mask, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*Expr{makePlan2StringConstExprWithType(" "), format})
+		if err != nil {
+			return nil, err
+		}
+		value, err := BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, mask})
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(ctx, "substring", []*Expr{value, makePlan2Int64ConstExprWithType(2)})
+	}
+	// A parameter is constant across the batch, so IF evaluates only one
+	// arm. Remapping mutates both arms in place before execution.
+	formatted, err := BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, format})
+	if err != nil {
+		return nil, err
+	}
+	empty, err := BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{DeepCopyExpr(dt), makePlan2Int64ConstExprWithType(0)})
+	if err != nil {
+		return nil, err
+	}
+	length, err := BindFuncExprImplByPlanExpr(ctx, "length", []*Expr{DeepCopyExpr(format)})
+	if err != nil {
+		return nil, err
+	}
+	isEmpty, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{length, makePlan2Int64ConstExprWithType(0)})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{isEmpty, empty, formatted})
 }
 
 // In a numeric comparison the bound SET column supplies only its uint64 bitmap.
@@ -5639,6 +5773,46 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 }
 
 func (b *baseBinder) GetContext() context.Context { return b.sysCtx }
+
+// The normal comparison promotes FLOAT to DOUBLE. Keep the column bare
+// only if casting the decimal bound to FLOAT preserves that same value.
+func exactFloat32DecimalBound(column types.Type, bound *Expr) bool {
+	if column.Width > 0 && column.Scale >= 0 {
+		// FLOAT(M,D) assignment also rounds to D places and checks M.
+		return false
+	}
+	target := makeTypeByPlan2Expr(bound)
+	// An explicit CAST(9.0 AS DECIMAL) wraps the literal's own cast.
+	// Look through it only when it cannot round or overflow.
+	if fn := bound.GetF(); fn != nil && fn.Func.GetObjName() == "cast" &&
+		len(fn.Args) == 2 && types.T(fn.Args[0].Typ.Id).IsDecimal() {
+		if !losslessIndexDecimalBound(fn.Args[0], target) {
+			return false
+		}
+		bound = fn.Args[0]
+	}
+	value, ok := decimalLiteralCoefficient(bound)
+	if !ok {
+		return false
+	}
+	// Match the execution casts: DECIMAL64/128 parse the formatted
+	// value, whereas DECIMAL256 converts the scaled coefficient directly.
+	var d float64
+	if target.Oid == types.T_decimal256 {
+		scaled, err := value.Scale(target.Scale - bound.Typ.Scale)
+		if err != nil {
+			return false
+		}
+		d = types.Decimal256ToFloat64(scaled, target.Scale)
+	} else {
+		var err error
+		d, err = strconv.ParseFloat(value.Format(bound.Typ.Scale), 64)
+		if err != nil {
+			return false
+		}
+	}
+	return float64(float32(d)) == d
+}
 
 // --- util functions ----
 
@@ -6233,7 +6407,8 @@ func resetDateFunctionArgs(ctx context.Context, dateExpr *Expr, intervalExpr *Ex
 	if firstExpr.GetLit() != nil {
 		lit = firstExpr.GetLit()
 		innerExpr = firstExpr
-	} else if funcExpr, ok := firstExpr.Expr.(*plan.Expr_F); ok && funcExpr.F != nil {
+	} else if funcExpr, ok := firstExpr.Expr.(*plan.Expr_F); ok && funcExpr.F != nil &&
+		funcExpr.F.Func != nil && funcExpr.F.Func.GetObjName() == "cast" {
 		// Check if it's a cast function with a literal argument
 		if len(funcExpr.F.Args) > 0 && funcExpr.F.Args[0].GetLit() != nil {
 			lit = funcExpr.F.Args[0].GetLit()
@@ -6710,4 +6885,19 @@ func (b *baseBinder) defaultNumericOuterType() *plan.Type {
 		return &typ
 	}
 	return nil
+}
+
+func timeDiffLiteralScale(value string) int32 {
+	dot := strings.LastIndexByte(value, '.')
+	if dot < 0 {
+		return 0
+	}
+	var scale int32
+	for _, c := range value[dot+1:] {
+		if c < '0' || c > '9' || scale == 6 {
+			break
+		}
+		scale++
+	}
+	return scale
 }

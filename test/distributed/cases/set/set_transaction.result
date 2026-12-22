@@ -2,3 +2,27 @@ set transaction isolation level read committed;
 set global transaction isolation level read committed , read write , isolation level read committed , read only;
 set session transaction isolation level read committed , read write , isolation level read committed , read only;
 set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable;
+set session transaction read write;
+set global transaction read write;
+drop database if exists ro_sequence_check;
+create database ro_sequence_check;
+use ro_sequence_check;
+create sequence s start with 1;
+select nextval('s') as v;
+v
+1
+prepare set_s from 'select setval(''s'', 50)';
+start transaction read only;
+select nextval('s') as v;
+Cannot execute statement in a READ ONLY transaction.
+execute set_s;
+Cannot execute statement in a READ ONLY transaction.
+select currval('s') as v;
+v
+1
+commit;
+deallocate prepare set_s;
+select nextval('s') as v;
+v
+2
+drop database ro_sequence_check;

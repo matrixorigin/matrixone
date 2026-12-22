@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -57,7 +56,8 @@ const tableChangeBucketCount = 4096
 
 // catalog cache
 type CatalogCache struct {
-	mu struct {
+	residency *schemaResidency
+	mu        struct {
 		sync.Mutex
 		start types.TS
 		end   types.TS
@@ -136,7 +136,8 @@ type TableItem struct {
 
 	// table value
 	Id           uint64
-	TableDef     *plan.TableDef
+	schema       *candidateSchema
+	ref          *schemaRef
 	Defs         []engine.TableDef
 	Version      uint32
 	Owner        uint32
@@ -169,11 +170,15 @@ func (item *TableItem) IsDeleted() bool {
 }
 
 func (item *TableItem) IsPartitionTable() bool {
-	return item.TableDef != nil && features.IsPartitioned(item.TableDef.FeatureFlag)
+	return item.schemaPublished() && features.IsPartitioned(item.ExtraInfo.GetFeatureFlag())
 }
 
 func (item *TableItem) IsIndexTable() bool {
-	return item.TableDef != nil && features.IsIndexTable(item.TableDef.FeatureFlag)
+	return item.schemaPublished() && features.IsIndexTable(item.ExtraInfo.GetFeatureFlag())
+}
+
+func (item *TableItem) schemaPublished() bool {
+	return item.Defs != nil || item.schema != nil || item.ref != nil
 }
 
 func (item *TableItem) String() string {
@@ -325,11 +330,14 @@ func tableItemCPKeyLess(a, b *TableItem) bool {
 // copyTableItem copies src to dst
 func copyTableItem(dst, src *TableItem) {
 	dst.Id = src.Id
+	dst.DatabaseName = src.DatabaseName
+	dst.CatalogVersion = src.CatalogVersion
 	dst.Defs = src.Defs
+	dst.ref = src.ref
+	dst.schema = src.schema
 	dst.Kind = src.Kind
 	dst.Comment = src.Comment
 	dst.ViewDef = src.ViewDef
-	dst.TableDef = src.TableDef
 	dst.Constraint = src.Constraint
 	dst.Partitioned = src.Partitioned
 	dst.Partition = src.Partition

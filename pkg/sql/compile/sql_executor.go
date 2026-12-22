@@ -474,6 +474,9 @@ func (exec *txnExecutor) Exec(
 	// Attach original frontend session to support session-scoped metadata
 	// (e.g. temporary-table alias mapping) in internal SQL compilation.
 	proc.Session = getInternalExecutorSession(exec.ctx)
+	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
+		proc.SetFoundRows(foundRows)
+	}
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
@@ -703,6 +706,18 @@ func (exec *txnExecutor) Exec(
 	}
 
 	result.LastInsertID = proc.GetLastInsertID()
+	switch st := stmts[0].(type) {
+	case *tree.Insert:
+		if st.ReportsFirstGeneratedID() {
+			result.LastInsertID, _ = proc.PlainInsertIDs()
+		} else if st.IsIgnore() {
+			result.LastInsertID, _ = proc.IgnoreInsertIDs(runResult.AffectRows)
+		} else if len(st.OnDuplicateUpdate) != 0 {
+			result.LastInsertID, _ = proc.ConflictInsertIDs(false)
+		}
+	case *tree.Replace:
+		result.LastInsertID, _ = proc.ConflictInsertIDs(true)
+	}
 	result.Batches = batches
 	result.AffectedRows = runResult.AffectRows
 	result.LogicalPlan = pn.GetQuery()

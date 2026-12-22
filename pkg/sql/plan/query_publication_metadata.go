@@ -84,7 +84,7 @@ func queryPublicationMetadataSQL(view string, def *TableDef) string {
 		fields["ORDINAL_POSITION"] = "cast(ord as int)"
 		fields["IS_NULLABLE"] = "if(is_required=1,'NO','YES')"
 		columnType := queryPublicationColumnTypeSQL("type_bin", "members")
-		fields["DATA_TYPE"] = "split_part(split_part(upper(" + columnType + "),' SRID ',1),'(',1)"
+		fields["DATA_TYPE"] = sysview.InformationSchemaColumnDataTypeSQL("type_bin", "members")
 		fields["COLUMN_TYPE"] = columnType
 		fields["SRS_ID"] = "(case when upper(mo_show_visible_bin(type_bin,3)) like '% SRID %' " +
 			"then cast(split_part(upper(mo_show_visible_bin(type_bin,3)), ' SRID ', 2) as bigint) else NULL end)"
@@ -299,4 +299,18 @@ func queryPublicationMetadataImplicitStringCastInput(expr *Expr) *Expr {
 		return nil
 	}
 	return fn.Args[0]
+}
+
+// 4.2 records the owning view in OriginViews, including account-qualified
+// privilege keys. Only discard the local lookup in the innermost TABLES view.
+func inInformationSchemaTables(node *Node) bool {
+	if len(node.OriginViews) == 0 {
+		return false
+	}
+	key := node.OriginViews[len(node.OriginViews)-1]
+	db, view, _, _, qualified, err := ParseViewPrivilegeKey(key)
+	if !qualified {
+		db, view, _, err = ParseViewDependencyKey(key)
+	}
+	return err == nil && strings.EqualFold(db, INFORMATION_SCHEMA) && strings.EqualFold(view, "tables")
 }

@@ -3569,6 +3569,42 @@ func TestAssignmentCastRollingUpgradePlanGate(t *testing.T) {
 	require.Contains(t, upgradedPlan, `"obj_name":"cast_assign"`)
 }
 
+func TestBinaryAssignmentRollingUpgradePlanGate(t *testing.T) {
+	proc := testutil.NewProc(nil)
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
+
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		t.Run(oid.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				version int64
+				insert  string
+				ignore  bool
+				cast    string
+			}{
+				{defines.MORPCVersion4, "INSERT", false, "cast"},
+				{defines.MORPCVersion4, "INSERT IGNORE", true, "cast"},
+				{defines.MORPCVersion5, "INSERT", false, "cast_assign"},
+				{defines.MORPCVersion5, "INSERT IGNORE", true, "cast_ignore"},
+			} {
+				rt.SetGlobalVariables(moruntime.MOProtocolVersion, tc.version)
+				mock := NewMockOptimizer(true)
+				mock.ctxt.GetProcessFunc = func() *process.Process { return proc }
+				dept := mock.ctxt.tables["dept"]
+				target := Type{Id: int32(oid), Width: 4}
+				dept.Cols[dept.Name2ColIndex["dname"]].Typ = target
+				require.Equal(t, tc.cast, assignmentCastFunctionName(target, tc.ignore, proc))
+				for _, literal := range []string{"'a'", "0xff"} {
+					stmt, err := mysql.ParseOne(t.Context(), tc.insert+" INTO dept (deptno, dname, loc) VALUES (1, "+literal+", 'NY')", 1)
+					require.NoError(t, err)
+					_, err = mock.Optimize(stmt)
+					require.NoError(t, err, "protocol %d: %s %s", tc.version, tc.insert, literal)
+				}
+			}
+		})
+	}
+}
+
 func addPositiveCheck(t *testing.T, mock *MockOptimizer, tableName, columnName string) {
 	t.Helper()
 	tableDef := mock.ctxt.tables[tableName]
@@ -6448,7 +6484,7 @@ func TestResultColumns(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")
@@ -6496,7 +6532,7 @@ func TestResultColumns2(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")

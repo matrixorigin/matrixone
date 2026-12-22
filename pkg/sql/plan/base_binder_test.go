@@ -1339,3 +1339,54 @@ func TestBindFuncExprImplByAstExpr_IntervalDisambiguation(t *testing.T) {
 		require.Equal(t, "day", list.List[1].GetLit().GetSval())
 	})
 }
+
+func TestCharUsingEnablesQueryWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint32
+	}{
+		{"select hex(char(65,255,66 using utf8mb4))", 1},
+		{"select hex(convert(char(65,255,66) using utf8mb4))", 1},
+		{"select hex(char(65,255,66))", 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := buildSingleStmt(NewMockOptimizer(false), t, tc.sql)
+			require.NoError(t, err)
+			require.Equal(t, tc.count, p.GetQuery().GetWarningExpressionCount())
+		})
+	}
+}
+
+func TestBindUnixTimestampPrecision(t *testing.T) {
+	for _, oid := range []types.T{types.T_timestamp, types.T_datetime} {
+		for scale := int32(0); scale <= 6; scale++ {
+			t.Run(fmt.Sprintf("%s_%d", oid, scale), func(t *testing.T) {
+				input := &Expr{Typ: plan.Type{Id: int32(oid), Scale: scale}}
+				epoch, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{input})
+				require.NoError(t, err)
+				require.Equal(t, scale, epoch.Typ.Scale)
+				call := epoch
+				if scale == 0 {
+					require.Equal(t, int32(types.T_int64), epoch.Typ.Id)
+				} else {
+					require.Equal(t, int32(types.T_decimal128), epoch.Typ.Id)
+					if scale < 6 {
+						require.Equal(t, "cast", epoch.GetF().GetFunc().GetObjName())
+						call = epoch.GetF().Args[0]
+					}
+					require.EqualValues(t, 6, call.Typ.Scale)
+				}
+				require.Equal(t, function.EncodeOverloadID(function.UNIX_TIMESTAMP, 5), call.GetF().GetFunc().GetObj())
+				require.Equal(t, int32(types.T_timestamp), call.GetF().Args[0].Typ.Id)
+				roundTrip, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", []*Expr{epoch})
+				require.NoError(t, err)
+				require.Equal(t, int32(types.T_datetime), roundTrip.Typ.Id)
+				require.Equal(t, scale, roundTrip.Typ.Scale)
+				if scale > 0 {
+					require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), roundTrip.GetF().GetFunc().GetObj())
+					require.Equal(t, int32(types.T_decimal256), roundTrip.GetF().Args[0].Typ.Id)
+				}
+			})
+		}
+	}
+}

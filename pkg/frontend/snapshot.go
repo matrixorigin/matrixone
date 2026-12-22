@@ -126,8 +126,10 @@ var (
 		"mo_transactions":   1,
 		"mo_cache":          1,
 
-		catalog.MO_SNAPSHOTS: 1,
-		catalog.MO_PITR:      1,
+		catalog.MO_SNAPSHOTS:       1,
+		catalog.MO_PITR:            1,
+		catalog.MO_BRANCH_METADATA: 1,
+		catalog.MO_BRANCH_ORIGIN:   1,
 
 		catalog.MOPartitionMetadata: 1,
 		catalog.MOPartitionTables:   1,
@@ -647,6 +649,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = flushRestoredBranchOrigins(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 
@@ -665,6 +670,30 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	if err = preflightRestoreSnapshotEntry(ctx, ses, bh, stmt, *snapshot); err != nil {
+		return stats, err
+	}
+
+	var sourceAccount uint32
+	switch {
+	case stmt.Level == tree.RESTORELEVELCLUSTER:
+		// The historical catalog is read as sys for all source accounts.
+	case snapshot.level == tree.RESTORELEVELCLUSTER.String():
+		source, err := getAccountRecordByTs(ctx, ses, bh, snapshotName, snapshot.ts, string(stmt.AccountName))
+		if err != nil {
+			return stats, err
+		}
+		sourceAccount = uint32(source.accountId)
+	case snapshot.level == tree.RESTORELEVELACCOUNT.String():
+		sourceAccount = uint32(snapshot.objId)
+	default:
+		sourceAccount, err = getAccountId(ctx, bh, string(stmt.AccountName))
+		if err != nil {
+			return stats, err
+		}
+	}
+	ctx, err = prepareRestoreBranchHistory(ctx, bh, snapshot.ts, sourceAccount,
+		stmt.Level == tree.RESTORELEVELCLUSTER, dbName, tblName)
+	if err != nil {
 		return stats, err
 	}
 
@@ -1461,6 +1490,9 @@ func dropClusterTable(
 	}
 
 	for _, tblInfo := range tableInfos {
+		if tblInfo.tblName == catalog.MO_BRANCH_METADATA || tblInfo.tblName == catalog.MO_BRANCH_ORIGIN {
+			continue
+		}
 		if toAccountId == 0 && tblInfo.typ == clusterTable {
 			getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop system table: %v.%v", snapshotName, moCatalog, tblInfo.tblName))
 			if err = bh.Exec(ctx, dropTableIfExistsSQL(moCatalog, tblInfo.tblName)); err != nil {
@@ -1650,11 +1682,21 @@ func sortRestoreViewDependencies(
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
-	lowerCaseTableNames int64
+	lowerCaseTableNames      int64
+	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 	return c.lowerCaseTableNames
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	return c.legacyRightJoinUsingStar
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyEpoch() bool {
+	return c.legacyEpoch
 }
 
 func collectRestoreViewDependencies(
@@ -1673,7 +1715,13 @@ func collectRestoreViewDependencies(
 	compCtx.SetDatabase(defaultDatabase)
 	if len(stmts) == 1 {
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
-			binding := restoreViewCompilerContext{TxnCompilerContext: compCtx, lowerCaseTableNames: lowerCaseTableNames}
+			settings := viewEntry.viewCreationSettings()
+			binding := restoreViewCompilerContext{
+				TxnCompilerContext:       compCtx,
+				lowerCaseTableNames:      lowerCaseTableNames,
+				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
+				legacyEpoch:              settings.legacyEpoch,
+			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
 	}
@@ -1699,7 +1747,6 @@ func recreateTable(
 			snapshotName, tblInfo.tblName, snapshotTs))
 
 	ctx = defines.AttachAccountId(ctx, toAccountId)
-	tableRecreated := true
 
 	var isMasterTable bool
 	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, snapshotName, tblInfo.dbName, tblInfo.tblName)
@@ -1723,53 +1770,27 @@ func recreateTable(
 		return
 	}
 
-	if restoreAccount == toAccountId {
-		cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
-		// insert data
-		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
-		beginTime := time.Now()
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.Exec(cloneCtx, insertIntoSql); err != nil {
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-				err = nil
-				tableRecreated = false
-			} else {
-				return err
-			}
+	insertSQL := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
+	cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
+	beginTime := time.Now()
+	var cloneErr error
+	err = executeRestoreClone(cloneCtx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, func(execCtx context.Context) error {
+		if restoreAccount == toAccountId {
+			cloneErr = bh.Exec(execCtx, insertSQL)
+		} else {
+			// The snapshot has already been resolved in the source tenant.
+			cloneErr = bh.ExecRestore(execCtx, insertSQL, restoreAccount, toAccountId)
 		}
-		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
-	} else {
-		// The restore already authorized the snapshot and resolved its source
-		// tenant. Looking up its name again in a recreated tenant would consult
-		// that tenant's unrelated snapshot catalog.
-		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
-		beginTime := time.Now()
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.ExecRestore(ctx, insertIntoSql, restoreAccount, toAccountId); err != nil {
-			return
-		}
-		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
-	}
-	if !tableRecreated {
+		return cloneErr
+	})
+	if restoreAccount == toAccountId && moerr.IsMoErrCode(cloneErr, moerr.ErrNoSuchTable) && !strings.Contains(cloneErr.Error(), tblInfo.tblName) {
 		return nil
 	}
-	var receipt *cloneReceipt
-	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
-	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
-		receipt = &cloneReceipt{
-			srcDb:      tblInfo.dbName,
-			srcTbl:     tblInfo.tblName,
-			dstDb:      tblInfo.dbName,
-			dstTbl:     tblInfo.tblName,
-			srcAccount: toAccountId,
-			toAccount:  toAccountId,
-			snapshotTS: snapshotTs,
-		}
-		if err = restoreBranchLineage(ctx, bh, receipt); err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
-	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, receipt)
+	getLogger(sid).Debug(fmt.Sprintf("[%s] restore table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
+	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, nil)
 }
 
 func needSkipDb(dbName string) bool {
@@ -2163,11 +2184,9 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
 	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
-		"reldatabase = %s and relkind not in (%s) and %s and relkind != %s and (%s)",
+		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),
-		hiddenIndexTableTypesSQL(),
-		catalog.NonTemporaryTableSQLPredicate(""),
-		quoteSQLStringLiteral(catalog.SystemPartitionRel),
+		restoreTableEligibilitySQL(),
 		accountClause,
 	)
 	if dbName == moCatalog {
@@ -2187,18 +2206,24 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	return whereClause
 }
 
-func hiddenIndexTableTypesSQL() string {
-	types := []string{catalog.SystemIndexRel}
+func hiddenIndexTableKinds() []string {
+	kinds := []string{catalog.SystemIndexRel}
 	for _, plugin := range indexplugin.All() {
-		types = append(types, plugin.Catalog().HiddenTableTypes()...)
+		kinds = append(kinds, plugin.Catalog().HiddenTableTypes()...)
 	}
-	slices.Sort(types)
-	types = slices.Compact(types)
-	quoted := make([]string, len(types))
-	for i, typ := range types {
-		quoted[i] = quoteSQLStringLiteral(typ)
+	slices.Sort(kinds)
+	return slices.Compact(kinds)
+}
+
+func restoreTableEligibilitySQL() string {
+	kinds := hiddenIndexTableKinds()
+	quoted := make([]string, len(kinds))
+	for i, kind := range kinds {
+		quoted[i] = quoteSQLStringLiteral(kind)
 	}
-	return strings.Join(quoted, ", ")
+	return fmt.Sprintf("relkind not in (%s) and %s and relkind != %s",
+		strings.Join(quoted, ", "), catalog.NonTemporaryTableSQLPredicate(""),
+		quoteSQLStringLiteral(catalog.SystemPartitionRel))
 }
 
 func quoteSQLLikePattern(literalPrefix string) string {
@@ -2282,9 +2307,11 @@ const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 type restoreViewCreationKey struct{}
 
 type restoreViewCreationSettings struct {
-	defaultDatabase string
-	parserSQLMode   string
-	securityType    string
+	defaultDatabase          string
+	parserSQLMode            string
+	securityType             string
+	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2292,9 +2319,11 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		return *tblInfo.viewCreation
 	}
 	return restoreViewCreationSettings{
-		defaultDatabase: tblInfo.dbName,
-		parserSQLMode:   legacyViewParserSQLModeForRestore,
-		securityType:    viewSecurityDefiner,
+		defaultDatabase:          tblInfo.dbName,
+		parserSQLMode:            legacyViewParserSQLModeForRestore,
+		securityType:             viewSecurityDefiner,
+		legacyRightJoinUsingStar: true,
+		legacyEpoch:              true,
 	}
 }
 
@@ -2324,6 +2353,8 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
 		}
 	}
+	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
+	settings.legacyEpoch = !data.FreshEpochSemantics
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt

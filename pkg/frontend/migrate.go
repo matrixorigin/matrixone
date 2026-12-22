@@ -221,20 +221,31 @@ func init() {
 // rejects the transfer instead of silently dropping the read minimum.
 type migrationSnapshot struct {
 	LastCommitTS timestamp.Timestamp
+	FoundRows    uint64
+	ShowFields   uint64
 	UserVars     map[string]*UserDefinedVar
+	AccessMode   tree.AccessModeType
 }
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
-	if ses.hasSessionDefault.Load() {
+	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingAccessMode() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
+	snapshot := migrationSnapshot{
+		LastCommitTS: ses.getLastCommitTS(),
+		ShowFields:   ses.showFields.Load(),
+		AccessMode:   tree.ACCESS_MODE_READ_WRITE,
+	}
+	if value, _ := ses.GetSessionSysVar("transaction_read_only"); value == int64(1) {
+		snapshot.AccessMode = tree.ACCESS_MODE_READ_ONLY
+	}
 	ses.mu.Lock()
+	snapshot.FoundRows = ses.lastFoundRows
 	if !supported {
 		hasUserVars := len(ses.userDefinedVars) != 0
 		ses.mu.Unlock()
-		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() {
+		if snapshot.FoundRows != 0 || snapshot.ShowFields != 0 || hasUserVars || !snapshot.LastCommitTS.IsEmpty() || snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		return nil, nil
@@ -254,6 +265,11 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
 	for _, assign := range sv.Assignments {
 		if !assign.SetNames && (!assign.System || assign.Global) {
+			continue
+		}
+		// The evaluated session default is restored from the snapshot.
+		// A previously consumed one-shot assignment has no state to replay.
+		if assign.SetsNextTransactionReadOnly() {
 			continue
 		}
 		if !migrationReplayableSetValue(assign.Value) ||

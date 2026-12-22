@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -38,13 +39,13 @@ func TestRetryRestoresStatementStartLastInsertID(t *testing.T) {
 	c.lastInsertIDBaseline = c.proc.GetLastInsertID()
 
 	// the failed attempt generated 42
-	c.proc.SetLastInsertID(42)
-	c.proc.SetStatementLastInsertID(42)
+	c.proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 40, Last: 42})
 
 	var wait time.Duration
 	require.NoError(t, c.prepareRetryTransition(&wait, c.proc.Sequence().Checkpoint()))
 	require.Equal(t, uint64(7), c.proc.GetLastInsertID())
 	require.Zero(t, c.proc.GetStatementLastInsertID())
+	require.Zero(t, c.proc.GetStatementFirstGeneratedID())
 }
 
 func TestSequenceResetForRetry(t *testing.T) {
@@ -85,4 +86,25 @@ func TestSequenceResetForRetry(t *testing.T) {
 		require.Equal(t, []process.SequenceDDL{{OldID: 3}}, state.TakeDDL())
 		require.Equal(t, "20", state.LastValue())
 	}
+}
+
+func TestFoundRowsRetryAfterCancellation(t *testing.T) {
+	_, txnOp := newTestTxnClientAndOp(gomock.NewController(t))
+	c := NewMockCompile(t)
+	proc := c.proc
+	proc.Base.TxnOperator = txnOp
+	c.stmt = sqlCalcFoundRowsTestStatement()
+	proc.SetFoundRows(7)
+	proc.BeginFoundRowsStatement(true)
+	proc.StageFoundRows(99)
+	proc.AddResultRows(1)
+	proc.SetSkippedRows(4)
+	var wait time.Duration
+	require.NoError(t, c.prepareRetryTransition(&wait, proc.Sequence().Checkpoint()))
+	require.Equal(t, uint64(7), proc.GetFoundRows())
+	require.True(t, proc.IsSqlCalcFoundRows())
+	require.False(t, proc.FoundRowsRecorded())
+	require.Zero(t, proc.FoundRowsForResult(proc.GetResultRows()))
+	proc.StageFoundRows(3)
+	require.Equal(t, uint64(3), proc.FoundRowsForResult(1))
 }
