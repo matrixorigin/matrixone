@@ -5431,14 +5431,16 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if name == "between" && len(args) == 3 && b.builder != nil &&
 		containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
 		_, expandDateRange := dateStringBetweenNormalization(args)
-		_, expandDatetimeRange := datetimeStringBetweenNormalization(args)
+		castBothDatetimeBounds, expandDatetimeRange := datetimeStringBetweenNormalization(args)
 		if tableDumpPreDatetimeFractionalComparison(b.GetContext()) {
+			castBothDatetimeBounds = false
 			expandDatetimeRange = false
 		}
-		if expandDateRange || expandDatetimeRange {
+		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds {
 			// Temporal/string range expansion rebinds its left operand in each
-			// comparison. Memoize it so a volatile source such as nextval still
-			// runs once, the same contract the IN expansion above uses.
+			// comparison. Fractional DATETIME bounds that stay fused here can still
+			// be expanded by the later order check. Memoize every such volatile
+			// source so all expansion paths evaluate it once.
 			if err := b.markVolatileInLeft(args[0]); err != nil {
 				return nil, err
 			}

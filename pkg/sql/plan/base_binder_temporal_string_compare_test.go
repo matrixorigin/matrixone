@@ -952,3 +952,61 @@ func TestDatetimeStringVolatileBetweenMemoization(t *testing.T) {
 		require.Equal(t, int32(-7), requireSingleNegativeAuxID(t, upperCmp.GetF().Args[0]))
 	})
 }
+
+func TestDatetimeStringVolatileBetweenLateExpansionSharesEvaluationMemo(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bounds   string
+		expanded bool
+	}{
+		{
+			name:     "reversed fractional bounds expand",
+			bounds:   "'2026-01-02 00:00:00.4' and '2026-01-02 00:00:00.3'",
+			expanded: true,
+		},
+		{
+			name:     "ordered fractional bounds stay fused",
+			bounds:   "'2026-01-02 00:00:00.3' and '2026-01-02 00:00:00.4'",
+			expanded: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+				"select cast(date_add(cast(date '2026-01-01' as datetime(0)), interval nextval('datetime_string_between_seq') day) as datetime(0)) between "+tc.bounds)
+			require.NoError(t, err)
+
+			var rangeExpr *planpb.Expr
+			var visit func(*planpb.Expr)
+			visit = func(expr *planpb.Expr) {
+				if expr == nil || rangeExpr != nil {
+					return
+				}
+				if fn := expr.GetF(); fn != nil {
+					name := fn.Func.GetObjName()
+					if (name == "between" || name == "and") && len(fn.Args) > 0 && containsVolatileFunction(fn.Args[0]) {
+						rangeExpr = expr
+						return
+					}
+					for _, arg := range fn.Args {
+						visit(arg)
+					}
+				}
+			}
+			for _, node := range logicPlan.GetQuery().Nodes {
+				for _, projection := range node.ProjectList {
+					visit(projection)
+				}
+			}
+			require.NotNil(t, rangeExpr)
+			if !tc.expanded {
+				require.Equal(t, "between", rangeExpr.GetF().Func.GetObjName())
+				return
+			}
+			lowerCmp, upperCmp := requireBetweenExpansion(t, rangeExpr)
+			lowerMemo := requireSingleNegativeAuxID(t, lowerCmp.GetF().Args[0])
+			upperMemo := requireSingleNegativeAuxID(t, upperCmp.GetF().Args[0])
+			require.Equal(t, lowerMemo, upperMemo,
+				"late expansion must consume one memoized evaluation of the volatile operand")
+		})
+	}
+}
