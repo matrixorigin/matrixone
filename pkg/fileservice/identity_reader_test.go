@@ -58,3 +58,25 @@ func TestReaderAtWithIdentity(t *testing.T) {
 	require.Equal(t, 2, calls)
 	require.EqualValues(t, 2, counters.FileService.S3ReadSize.Load())
 }
+
+func TestReaderAtWithIdentityUsesVersionOnlyWithoutStrongETag(t *testing.T) {
+	for _, tag := range []string{"", "*", " * ", `W/"abc"`, `"a", "b"`} {
+		src := &readTestObjectStorage{open: func(_ context.Context, _ string, _, _ *int64, id *ObjectIdentity) (io.ReadCloser, error) {
+			if id == nil || id.VersionID != "v1" {
+				return nil, ErrObjectChanged
+			}
+			return io.NopCloser(strings.NewReader("x")), nil
+		}}
+		fs := &S3FS{name: "s", server: newObjectStorageServer(src, minRequestRoom), rawStorage: src}
+		id := ObjectIdentity{VersionID: "v1", ETag: tag, Size: 1}
+		reader, err := fs.ReaderAtWithIdentity(t.Context(), "s:obj", id)
+		require.NoError(t, err)
+		var b [1]byte
+		_, err = reader.ReadAt(b[:], 0)
+		require.NoError(t, err)
+		require.Equal(t, byte('x'), b[0])
+		id.VersionID = "null"
+		_, err = fs.ReaderAtWithIdentity(t.Context(), "s:obj", id)
+		require.Error(t, err)
+	}
+}

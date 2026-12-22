@@ -17,7 +17,6 @@ package fileservice
 import (
 	"context"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -40,15 +39,9 @@ func (s *S3FS) ReaderAtWithIdentity(ctx context.Context, file string, id ObjectI
 	if err != nil {
 		return nil, err
 	}
-	// A suspended bucket can overwrite its null version in place.
-	if id.VersionID == "null" {
-		id.VersionID = ""
-	}
-	if err := id.Validate(); err != nil {
+	id, err = id.forCurrentRead()
+	if err != nil {
 		return nil, err
-	}
-	if id.VersionID == "" && (id.ETag == "*" || strings.HasPrefix(id.ETag, "W/")) {
-		return nil, moerr.NewInvalidInput(ctx, "conditional read requires a strong object validator")
 	}
 	return &identityReaderAt{ctx: ctx, fs: s, key: s.pathToKey(path.File), id: id}, nil
 }

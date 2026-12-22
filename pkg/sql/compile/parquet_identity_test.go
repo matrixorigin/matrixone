@@ -40,8 +40,11 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 			heads.Add(1)
 		} else {
 			gets.Add(1)
-			if r.URL.Query().Get("versionId") != "original" {
+			// A current-object reader has no permission to read historical versions.
+			if r.URL.Query().Has("versionId") || r.Header.Get("If-Match") != `"abc"` {
 				unsafeGets.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				return
 			}
 		}
 		w.Header().Set("ETag", `"abc"`)
@@ -95,7 +98,9 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 	require.NoError(t, worker.Prepare(proc))
 	require.Equal(t, tree.PARQUET, worker.Es.Extern.Format)
 	require.Len(t, worker.Es.Extern.ParquetLoadIdentities, 1)
-	require.Equal(t, "original", worker.Es.Extern.ParquetLoadIdentities[paths[0]].VersionID)
+	id := worker.Es.Extern.ParquetLoadIdentities[paths[0]]
+	require.Equal(t, "original", id.VersionID)
+	require.Equal(t, `"abc"`, id.ETag)
 	_, err = resolvedShardParamJSON(input, []string{"missing"})
 	require.Error(t, err)
 }

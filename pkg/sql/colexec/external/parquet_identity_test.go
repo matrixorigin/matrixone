@@ -38,9 +38,10 @@ func TestParquetLoadRejectsReplacement(t *testing.T) {
 		if r.Method == http.MethodHead {
 			heads.Add(1)
 			w.Header().Set("ETag", `"old"`)
+			w.Header().Set("X-Amz-Version-Id", "original")
 		} else {
 			gets.Add(1)
-			if r.Header.Get("If-Match") != `"old"` {
+			if r.URL.Query().Has("versionId") || r.Header.Get("If-Match") != `"old"` {
 				unconditional.Add(1)
 			}
 			// Same size, different generation. ServeContent handles If-Match.
@@ -73,7 +74,7 @@ func TestParquetLoadRejectsReplacement(t *testing.T) {
 	// Shards cannot refresh the generation independently, even on error.
 	param.ParquetRowGroupShards = []*pipeline.ParquetRowGroupShard{{RowGroupEnd: 1}}
 	require.ErrorContains(t, open(false), "missing Parquet LOAD file identity")
-	input.ParquetLoadIdentities = map[string]fileservice.ObjectIdentity{key: {ETag: `"old"`, Size: size}}
+	input.ParquetLoadIdentities = map[string]fileservice.ObjectIdentity{key: {VersionID: "original", ETag: `"old"`, Size: size}}
 	require.ErrorContains(t, open(false), "object changed")
 	param.FileSize[0]++
 	require.ErrorIs(t, open(false), fileservice.ErrObjectChanged)
