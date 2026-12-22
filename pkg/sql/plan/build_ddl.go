@@ -9552,7 +9552,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}

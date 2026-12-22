@@ -82,6 +82,37 @@ select constraint_name,column_name,refer_column_name
 from mo_catalog.mo_foreign_keys
 where db_name='issue_33352' and constraint_name='fk_change_mixed';
 
+-- Deferred parents bind after case-only INPLACE renames using normalized identity.
+set foreign_key_checks=0;
+create table fw_upper(id int primary key, MiX int,
+    constraint fk_fw_upper foreign key(MiX) references fw_parent(id));
+create table fw_lower(id int primary key, MiX int,
+    constraint fk_fw_lower foreign key(MiX) references fw_parent(id));
+alter table fw_upper rename column MiX to MIX, algorithm=inplace;
+alter table fw_lower rename column MiX to mix, algorithm=inplace;
+set foreign_key_checks=1;
+create table fw_parent(id int primary key);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name in ('fk_fw_upper','fk_fw_lower')
+order by constraint_name;
+insert into fw_parent values(1),(2);
+insert into fw_upper values(1,1);
+insert into fw_lower values(2,2);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into fw_upper values(3,999);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into fw_lower values(4,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from fw_parent where id=1;
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from fw_parent where id=2;
+select * from fw_upper order by id;
+select * from fw_lower order by id;
+drop table fw_upper;
+drop table fw_lower;
+drop table fw_parent;
+
 -- A failed COPY rolls back the rename, the new constraint, and prior FK metadata.
 create table rb_p(id int primary key, V int unique);
 create table rb_c(id int primary key, V int, orphan int,
