@@ -1461,8 +1461,9 @@ func TestShowPluginsResultColumns(t *testing.T) {
 	defer stmt.Free()
 	p, err := BuildPlan(ctx, stmt, false)
 	require.NoError(t, err)
-	var names []string
-	for _, col := range GetResultColumnsFromPlan(p) {
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
 		names = append(names, col.Name)
 	}
 	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)

@@ -11,9 +11,9 @@ utf8_unicode_ci    utf8    0
 utf8_bin    utf8    1
 utf8mb4_general_ci    utf8mb4    0
 utf8mb4_unicode_ci    utf8mb4    0
-utf8mb4_bin    utf8mb4    1
+utf8mb4_bin    utf8mb4    0
 utf8mb4_0900_bin    utf8mb4    0
-utf8mb4_0900_ai_ci    utf8mb4    0
+utf8mb4_0900_ai_ci    utf8mb4    1
 utf8mb4_de_pb_0900_ai_ci    utf8mb4    0
 utf8mb4_is_0900_ai_ci    utf8mb4    0
 utf8mb4_lv_0900_ai_ci    utf8mb4    0
