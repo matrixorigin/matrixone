@@ -174,3 +174,22 @@ func TestReadOnlyTransactionChainStartFailure(t *testing.T) {
 		require.False(t, th.InActiveTxn())
 	}
 }
+
+func TestExplicitSessionIsolation(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 80)
+	require.False(t, ses.isolationExplicit.Load())
+	for _, tc := range []struct{ sql, want string }{
+		{"set session transaction isolation level repeatable read", "REPEATABLE-READ"},
+		{"set session transaction isolation level read committed", "READ-COMMITTED"},
+		{"set session transaction isolation level repeatable read, isolation level serializable", "READ-COMMITTED"},
+		{"set session tx_isolation='REPEATABLE-READ'", "REPEATABLE-READ"},
+	} {
+		scalarSQL(t, ses, wire, tc.sql)
+		require.True(t, ses.isolationExplicit.Load())
+		for _, name := range []string{"tx_isolation", "transaction_isolation"} {
+			got, err := ses.GetSessionSysVar(name)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		}
+	}
+}

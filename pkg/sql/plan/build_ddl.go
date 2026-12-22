@@ -1503,6 +1503,39 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding, EnumCollation: source.EnumCollation}, nil
 }
 
+// MySQL BOOL and BOOLEAN declarations are signed TINYINT(1) aliases.
+// Resolve at the column DDL boundary only. Boolean expressions and existing
+// catalog types must keep their native representation.
+func mysqlBooleanColumn(ctx CompilerContext, col *tree.ColumnTableDef) (Type, bool) {
+	decl, ok := col.Type.(*tree.T)
+	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_BOOL) {
+		return Type{}, false
+	}
+	name := decl.InternalType.FamilyString
+	if !strings.EqualFold(name, "bool") && !strings.EqualFold(name, "boolean") {
+		return Type{}, false
+	}
+	mode, ok := ctx.(interface{ MySQLDDLCompat() bool })
+	if !ok || !mode.MySQLDDLCompat() {
+		return Type{}, false
+	}
+	// Generated expressions retain their native output type so that SHOW
+	// replay and ALTER COPY can rebind inherited boolean predicates.
+	for _, attr := range col.Attributes {
+		if _, generated := attr.(*tree.AttributeGeneratedAlways); generated {
+			return Type{}, false
+		}
+	}
+	if defines.IsInternalExecutor(ctx.GetContext()) {
+		return Type{}, false
+	}
+	proc := ctx.GetProcess()
+	if proc == nil || proc.Base == nil || proc.GetSessionInfo().MatrixOneNativeMode {
+		return Type{}, false
+	}
+	return Type{Id: int32(types.T_int8), Width: 1, Scale: -1}, true
+}
+
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
@@ -1539,6 +1572,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	for _, item := range stmt.Defs {
 		if def, ok := item.(*tree.ColumnTableDef); ok {
 			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
+			if alias, ok := mysqlBooleanColumn(ctx, def); ok {
+				cType = alias
+			}
 			if err != nil {
 				return err
 			}
@@ -2213,6 +2249,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
 		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, ctx)
+		if err == nil {
+			err = markUnicodeCIIndexes(stmt, createTable)
+		}
 		if err != nil {
 			return err
 		}
