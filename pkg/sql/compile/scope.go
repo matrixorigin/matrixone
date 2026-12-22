@@ -935,8 +935,11 @@ func (c *Compile) drainCrossStepInputs(tree *Scope) {
 	c.crossStepDrains.Add(1)
 	go func() {
 		defer c.crossStepDrains.Done()
-		for !receiver.WaitingEndWithTimeout(crossStepDrainCheckInterval) {
-			if c.stepsReturned.Load() {
+		for {
+			// Read this before the wait: a wait that timed out may have left
+			// signals on the edge, so one full wait must follow the last step.
+			last := c.stepsReturned.Load()
+			if receiver.WaitingEndWithTimeout(crossStepDrainCheckInterval) || last {
 				return
 			}
 		}
