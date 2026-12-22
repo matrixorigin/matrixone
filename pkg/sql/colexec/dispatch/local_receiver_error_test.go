@@ -16,16 +16,85 @@ package dispatch
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDispatchCallBroadcastPartialHandoff(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	first := newDispatchSpoolTestBatch(t, mp, 1)
+	second := newDispatchSpoolTestBatch(t, mp, 2)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+	defer child.Free(proc, false, nil)
+
+	borrower := process.NewPipelineEdge(1, 1)
+	failing := process.NewPipelineEdge(1, 1)
+	later := process.NewPipelineEdge(2, 1)
+	d := NewArgument()
+	defer d.Release()
+	d.FuncId = SendToAllLocalFunc
+	d.LocalRegs = []*process.WaitRegister{borrower, failing, later}
+	d.AppendChild(child)
+	require.NoError(t, d.Prepare(proc))
+	cause := moerr.NewInternalErrorNoCtx("broadcast receiver failed with queued data")
+	reset := sync.OnceFunc(func() { d.Reset(proc, true, cause) })
+	receivers := make([]*process.PipelineSignalReceiver, 0, len(d.LocalRegs))
+	defer func() {
+		reset()
+		for _, receiver := range receivers {
+			receiver.WaitingEnd()
+		}
+	}()
+	for _, reg := range d.LocalRegs {
+		receivers = append(receivers, process.InitPipelineSignalReceiver(proc.Ctx, []*process.WaitRegister{reg}))
+	}
+	sourceBytes := mp.CurrNB()
+
+	result, err := vm.Exec(d, proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecNext, result.Status)
+	for _, reg := range d.LocalRegs {
+		require.Len(t, reg.Ch2, 1)
+	}
+	borrowed, err := receivers[0].GetNextBatch(nil)
+	require.NoError(t, err)
+	require.NotNil(t, borrowed)
+	require.Equal(t, 1, borrowed.RowCount())
+	borrowedBytes := mp.CurrNB()
+	require.Greater(t, borrowedBytes, sourceBytes)
+
+	// The first broadcast keeps the middle edge full, so the next handoff
+	// must recover the error from the edge even though no signal fitted.
+	require.False(t, failing.SendError(cause))
+	require.Same(t, cause, failing.Err())
+	result, err = vm.Exec(d, proc)
+	require.Equal(t, vm.ExecStop, result.Status)
+	require.Same(t, cause, err)
+	require.Len(t, borrower.Ch2, 1, "first receiver must have the second batch queued")
+	require.Len(t, later.Ch2, 1, "handoff must stop before the last receiver")
+	require.Greater(t, mp.CurrNB(), borrowedBytes)
+
+	reset()
+	require.Equal(t, borrowedBytes, mp.CurrNB(), "Reset must only retain the borrowed batch")
+	require.Equal(t, []int64{1}, vector.MustFixedColNoTypeCheck[int64](borrowed.Vecs[0]))
+	for _, receiver := range receivers {
+		got, err := receiver.GetNextBatch(nil)
+		require.Nil(t, got)
+		require.Same(t, cause, err)
+	}
+	require.Equal(t, sourceBytes, mp.CurrNB(), "the last borrower must release the retained batch")
+}
 
 func TestDispatchCallStrictLocalReceiverOutcome(t *testing.T) {
 	cause := moerr.NewInternalErrorNoCtx("local receiver execution failed")

@@ -16,6 +16,7 @@ package connector
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,45 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConnectorCallReceiverErrorOnFullEdge(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	reg := process.NewPipelineEdge(1, 1)
+	receiver := process.InitPipelineSignalReceiver(proc.Ctx, []*process.WaitRegister{reg})
+	bat := mergeTestBatch(t, proc, 0, 1, false)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
+	defer child.Free(proc, false, nil)
+	child.WithEndOfDataCallback(func() { t.Error("capacity rejection pulled the child") })
+	conn := NewArgument().WithReg(reg)
+	defer conn.Release()
+	conn.AppendChild(child)
+	require.NoError(t, conn.Prepare(proc))
+	cause := moerr.NewInternalErrorNoCtx("receiver failed with a full edge")
+	reset := sync.OnceFunc(func() { conn.Reset(proc, true, cause) })
+	defer func() {
+		reset()
+		receiver.WaitingEnd()
+	}()
+	sourceBytes := proc.Mp().CurrNB()
+
+	result, err := vm.Exec(conn, proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecNext, result.Status)
+	require.Len(t, reg.Ch2, 1)
+	require.Greater(t, proc.Mp().CurrNB(), sourceBytes)
+	require.False(t, reg.SendError(cause), "terminal signal must not fit behind queued data")
+	require.Same(t, cause, reg.Err())
+
+	result, err = vm.Exec(conn, proc)
+	require.Equal(t, vm.CancelResult, result)
+	require.Same(t, cause, err)
+
+	reset()
+	require.Equal(t, sourceBytes, proc.Mp().CurrNB())
+	received, err := receiver.GetNextBatch(nil)
+	require.Nil(t, received)
+	require.Same(t, cause, err)
+}
 
 func TestConnectorCallReceiverOutcome(t *testing.T) {
 	cause := moerr.NewInternalErrorNoCtx("receiver execution failed")
