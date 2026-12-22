@@ -496,7 +496,10 @@ func (ip IcebergParameters) Validate(ctx context.Context) error {
 
 // FrontendParameters of the frontend
 type FrontendParameters struct {
-	MoVersion string
+	// SecureFilePriv confines plain server-side LOAD DATA INFILE reads to
+	// this absolute directory. Empty retains the existing unrestricted path.
+	SecureFilePriv string `toml:"secure-file-priv" user_setting:"advanced"`
+	MoVersion      string
 
 	//port defines which port the mo-server listens on and clients connect to
 	Port int64 `toml:"port" user_setting:"basic"`

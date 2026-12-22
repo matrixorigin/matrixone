@@ -243,13 +243,13 @@ func TestGroupingKeyFilterEvaluation(t *testing.T) {
 func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
 	for _, tc := range []struct {
 		key, suffix, aggregate, predicate string
-		group                             bool
+		group, publish                    bool
 	}{
-		{"n_nationkey", "", "count(*)", "k = 2", false},
-		{"n_nationkey", " limit 1", "count(*)", "k = 2", true},
-		{"n_regionkey", "", "count(*)", "k = 2", true},
-		{"n_nationkey", "", "count(*)", "x = currval('s')", true},
-		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", true},
+		{"n_nationkey", "", "count(*)", "k = 2", false, false},
+		{"n_nationkey", " limit 1", "count(*)", "k = 2", true, false},
+		{"n_regionkey", "", "count(*)", "k = 2", true, false},
+		{"n_nationkey", "", "count(*)", "x = currval('s')", false, true},
+		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", false, true},
 	} {
 		stmt := "select " + tc.aggregate + " from (select distinct " + tc.key + " k, nextval('s') x from nation" + tc.suffix + ") d where " + tc.predicate
 		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
@@ -260,6 +260,7 @@ func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
 		for {
 			if containsFilterFunction(n.ProjectList, "nextval") || containsFilterFunction(n.GroupBy, "nextval") {
 				evaluations++
+				require.Equal(t, tc.publish, n.ExtraOptions == SequencePublication, stmt)
 				require.Equal(t, tc.group, n.NodeType == plan.Node_AGG, stmt)
 			}
 			if len(n.Children) == 0 {
@@ -1527,4 +1528,91 @@ func TestPushdownGeneratedIvfEntriesRank(t *testing.T) {
 	_, _, err = idx.Search(sqlproc, cfg, vectorindex.IndexTableConfig{DbName: "tpch", EntriesTable: entries.Name},
 		[]float32{1, 2}, vectorindex.RuntimeConfig{Limit: 260}, 0)
 	require.NoError(t, err)
+}
+
+func TestFullTextProjectionFilterPushdown(t *testing.T) {
+	const query = "with hits as (select id, base_id, match(title,body) against('hello') score %s " +
+		"from ft where match(title,body) against('hello') %s) select id, score from hits " +
+		"where locate('open',base_id)>0 %s limit 2"
+	for _, tc := range []struct {
+		name, sibling, window, extra string
+		push                         bool
+	}{
+		{name: "independent column", push: true},
+		{name: "score stays above MATCH", extra: "and score is not null", push: true},
+		{name: "limit", window: "limit 3"},
+		{name: "offset", window: "limit 3 offset 1"},
+		{name: "computed output", sibling: ", rand() r", extra: "and r < 0.5"},
+		{name: "potential conversion error", extra: "and cast(base_id as signed) > 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newIssue24822Optimizer(), t, fmt.Sprintf(query, tc.sibling, tc.window, tc.extra))
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, 1, countReachableFullTextScans(q))
+			require.Zero(t, countReachableFullTextMatches(q))
+			scan := issue28158FindTableScanUnder(q, q.Steps[0], "ft")
+			require.NotNil(t, scan)
+			if tc.push {
+				require.Len(t, scan.FilterList, 1)
+				require.Equal(t, ">", scan.FilterList[0].GetF().GetFunc().GetObjName())
+			} else {
+				require.Empty(t, scan.FilterList)
+			}
+		})
+	}
+}
+
+func TestSequenceGroupingPublicationEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		keys    string
+		publish bool
+	}{
+		{"nextval('s') x", true},
+		{"cast(nextval('s') as signed) x", true},
+		{"nextval('s') x, currval('other') y", false},
+		{"nextval('s') x, lastval() y", false},
+		{"nextval('s') x, nextval('s') y", false},
+		{"case when n_regionkey>0 then nextval('s') else '0' end x", false},
+		{"setval('s','1') x", false},
+	} {
+		stmt := "select count(*) from (select distinct n_nationkey, " + tc.keys + " from nation) d where x=currval('s')"
+		checkSequenceGroupingPlan(t, stmt, tc.publish)
+	}
+}
+
+func TestSequenceGroupingConsumerEffects(t *testing.T) {
+	for _, tc := range []struct {
+		aggregate, predicate string
+		publish              bool
+	}{
+		{"max(cast(currval('s') as signed))", "x < currval('s')", true},
+		{"max(cast(lastval() as signed))", "x = lastval()", true},
+		{"max(cast(nextval('s') as signed))", "x < currval('s')", false},
+		{"max(cast(setval('s','7') as signed))", "x < currval('s')", false},
+		{"count(*)", "x < currval('s') and nextval('other') is not null", false},
+		{"count(*)", "x = currval(nextval('other'))", false},
+	} {
+		stmt := "select " + tc.aggregate + " from (select distinct n_nationkey, nextval('s') x from nation) d where " + tc.predicate
+		checkSequenceGroupingPlan(t, stmt, tc.publish)
+	}
+}
+
+func checkSequenceGroupingPlan(t *testing.T, stmt string, publish bool) {
+	t.Helper()
+	p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
+	require.NoError(t, err, stmt)
+	q := p.GetQuery()
+	for n := q.Nodes[q.Steps[0]]; ; n = q.Nodes[n.Children[0]] {
+		if n.ExtraOptions == SequencePublication {
+			require.True(t, publish, stmt)
+			require.Len(t, n.ProjectList, 1, stmt)
+			break
+		}
+		if len(n.GroupBy) > 0 {
+			require.False(t, publish, stmt)
+			break
+		}
+		require.Len(t, n.Children, 1, stmt)
+	}
 }

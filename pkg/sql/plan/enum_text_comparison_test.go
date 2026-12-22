@@ -97,3 +97,24 @@ func TestEnumLiteralSubqueryComparisonUsesStoredOrdinal(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, groupedNumericFunctions(p, "_enum_general_ci_key"))
 }
+
+func TestRegexpSubjectCastPreservesCollation(t *testing.T) {
+	for _, name := range []string{"reg_match", "not_reg_match"} {
+		for _, oid := range []types.T{types.T_char, types.T_text} {
+			for _, identity := range []uint32{types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin} {
+				t.Run(name+"/"+oid.String(), func(t *testing.T) {
+					col := &Expr{Typ: Type{Id: int32(oid), Width: 5}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
+					(stringCollation{identity: identity, rank: 2}).apply(&col.Typ)
+					pattern := makePlan2StringConstExprWithType("^alice$")
+					bound, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*Expr{col, pattern})
+					require.NoError(t, err)
+					subject := bound.GetF().Args[0]
+					require.Equal(t, "cast", subject.GetF().Func.ObjName)
+					require.Equal(t, int32(types.T_varchar), subject.Typ.Id)
+					require.Equal(t, identity, subject.Typ.EnumEncoding)
+					require.Equal(t, identity, subject.GetF().Args[1].Typ.EnumEncoding)
+				})
+			}
+		}
+	}
+}

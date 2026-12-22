@@ -26,7 +26,7 @@ var (
 			Namespace: "mo",
 			Subsystem: "cdc",
 			Name:      "task_total",
-			Help:      "Total number of CDC tasks by state (running, paused, failed)",
+			Help:      "Total number of CDC tasks by state (running, pausing, paused, failed)",
 		}, []string{"state"})
 
 	// CdcTaskStateChangeCounter tracks task state changes

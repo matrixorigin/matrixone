@@ -396,6 +396,7 @@ const (
 	ErrCastWidthExceeded uint16 = 20907
 	ErrSelectIntoRows    uint16 = 20908
 	ErrSelectIntoColumns uint16 = 20909
+	ErrSecureFilePriv    uint16 = 20910
 
 	// Group 10: skip list
 	ErrKeyAlreadyExists uint16 = 21001
@@ -459,6 +460,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
 	ErrSelectIntoRows:              {ER_TOO_MANY_ROWS, []string{"42000"}, "Result consisted of more than one row"},
+	ErrSecureFilePriv:              {ER_OPTION_PREVENTS_STATEMENT, []string{MySQLDefaultSqlState}, "The server is running with the --secure-file-priv option so it cannot execute this statement"},
 	ErrSelectIntoColumns:           {ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, []string{"21000"}, "The used SELECT statements have a different number of columns"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
@@ -1782,6 +1784,13 @@ func NewBadFieldError(ctx context.Context, column, table string) *Error {
 	return newError(ctx, ErrBadFieldError, column, table)
 }
 
+// NewBadFieldErrorf keeps the planner diagnostic while reporting MySQL 1054.
+func NewBadFieldErrorf(ctx context.Context, format string, args ...any) *Error {
+	err := NewBadFieldError(ctx, "", "")
+	err.message = fmt.Sprintf(format, args...)
+	return err
+}
+
 func NewWrongDatetimeSpec(ctx context.Context, val string) *Error {
 	return newError(ctx, ErrWrongDatetimeSpec, val)
 }
@@ -2033,6 +2042,7 @@ func NewErrInvalidDefault(ctx context.Context, k any) *Error {
 }
 
 func NewSelectIntoRows(ctx context.Context) *Error    { return newError(ctx, ErrSelectIntoRows) }
+func NewSecureFilePriv(ctx context.Context) *Error    { return newError(ctx, ErrSecureFilePriv) }
 func NewSelectIntoColumns(ctx context.Context) *Error { return newError(ctx, ErrSelectIntoColumns) }
 
 func NewErrCastWidthExceeded(ctx context.Context, msg string) *Error {

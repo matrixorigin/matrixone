@@ -163,7 +163,7 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 	}
 }
 
-func TestIvfPostL2UpperBoundPlan(t *testing.T) {
+func TestIvfL2UpperBoundPlan(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		quantization string
@@ -183,8 +183,23 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 		wantBudget   uint64
 		readerBound  bool
 		dynamicPage  bool
+		sequence     bool
+		probes       int64
+		width        int32
+		rows         float64
 		wantSearch   bool
 	}{
+		{name: "PRE wide vectors", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, strict: true, wantSearch: true, wantBudget: 4},
+		{name: "PRE sequence before pagination", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, sequence: true},
+		{name: "PRE runtime bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, runtimeBound: true},
+		{name: "PRE near-exhaustive", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, probes: 15},
+		{name: "PRE narrow vectors", mode: "pre", quantization: "implicit", width: 128, rows: 16384},
+		{name: "PRE small scan", mode: "pre", quantization: "implicit", width: 1024, rows: 100},
+		{name: "PRE lower bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, lower: true},
+		{name: "PRE window 150", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 147, wantSearch: true, wantBudget: 150},
+		{name: "PRE window 151", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148, wantSearch: true, wantBudget: 151, readerBound: true},
+		{name: "PRE deep strict bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 100000, strict: true, wantSearch: true, wantBudget: 100003, readerBound: true},
+		{name: "PRE dynamic offset", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148, dynamicPage: true},
 		{name: "inclusive upper bound", wantSearch: true},
 		{name: "exclusive upper bound", strict: true, wantSearch: true},
 		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
@@ -210,6 +225,11 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, bindCtx, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			if tc.mode == "pre" {
+				scan.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)
+				scan.TableDef.Cols[1].Typ.Width = tc.width
+				scan.Stats = &pb.Stats{TableCnt: tc.rows}
+			}
 			if tc.float64 {
 				scan.TableDef.Cols[1].Typ.Id = int32(types.T_array_float64)
 			}
@@ -224,6 +244,9 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				quantization = tc.quantization
 			}
 			params := map[string]string{"op_type": "vector_l2_ops", "lists": "2", "quantization": quantization}
+			if tc.mode == "pre" {
+				params["lists"] = "16"
+			}
 			if tc.quantization == "implicit" {
 				delete(params, "quantization")
 			}
@@ -250,6 +273,9 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				wantNprobe = 10 // session probe_limit
 			} else {
 				ctx.rankOption.Nprobe = 1
+				if tc.probes > 0 {
+					ctx.rankOption.Nprobe = tc.probes
+				}
 			}
 			ctx.hasMembership = tc.membership
 			offset := tc.offset
@@ -279,6 +305,16 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, DeepCopyExpr(ctx.orderExpr))
 			}
 
+			if mode == "pre" {
+				sibling := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
+				if tc.sequence {
+					sibling, err = BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*pb.Expr{MakePlan2StringConstExprWithType("s")})
+					require.NoError(t, err)
+				}
+				ctx.childNode.ProjectList = append(ctx.childNode.ProjectList, sibling)
+				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, GetColExpr(sibling.Typ, childTag, 1))
+			}
+
 			business, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*pb.Expr{
 				GetColExpr(scan.TableDef.Cols[3].Typ, scan.BindingTags[0], 3), MakePlan2Int32ConstExprWithType(7),
 			})
@@ -302,6 +338,9 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				require.NoError(t, err)
 				scan.FilterList = append(scan.FilterList, additional)
 			}
+			if mode == "pre" {
+				scan.FilterList = append(scan.FilterList, makeIvfIncludeModeIsNotNullFilter(scan, 1))
+			}
 			originalFilters := DeepCopyExprList(scan.FilterList)
 
 			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
@@ -316,14 +355,24 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 			require.NotNil(t, search)
 			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
 			require.EqualValues(t, offset, sort.Offset.GetLit().GetU64Val())
-			if gpumode.GpuMode || tc.readerBound {
+			if gpumode.GpuMode || (tc.readerBound && mode == "ordinary") {
 				// The ordinary fallback keeps the range inside the entries reader.
 				require.NotNil(t, search.IndexReaderParam.DistRange)
 				require.Empty(t, search.FilterList)
 				return
 			}
-			require.Nil(t, search.IndexReaderParam.DistRange)
-			require.Empty(t, search.RuntimeFilterProbeList)
+			if tc.readerBound {
+				r := search.IndexReaderParam.DistRange
+				require.NotNil(t, r)
+				require.Equal(t, bound, r.UpperBound)
+				kind := pb.BoundType_INCLUSIVE
+				if tc.strict {
+					kind = pb.BoundType_EXCLUSIVE
+				}
+				require.Equal(t, kind, r.UpperBoundType)
+			} else {
+				require.Nil(t, search.IndexReaderParam.DistRange)
+			}
 			wantBudget := tc.wantBudget
 			if wantBudget == 0 {
 				wantBudget = 20
@@ -336,7 +385,19 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 			require.Equal(t, []*pb.Expr{business}, scan.FilterList)
 			join := builder.qry.Nodes[sort.Children[0]]
 			require.Equal(t, pb.Node_JOIN, join.NodeType)
-			require.Contains(t, join.Children, search.NodeId)
+			if mode == "pre" {
+				require.True(t, config.FixedPreProbe)
+				require.Len(t, search.RuntimeFilterProbeList, 1)
+				require.True(t, search.RuntimeFilterProbeList[0].MustApply)
+				inner := builder.qry.Nodes[join.Children[1]]
+				require.Equal(t, search.NodeId, inner.Children[0])
+				producer := builder.qry.Nodes[builder.qry.Nodes[inner.Children[1]].Children[0]]
+				require.Len(t, producer.FilterList, 1)
+				require.Equal(t, "=", producer.FilterList[0].GetF().Func.ObjName)
+			} else {
+				require.Empty(t, search.RuntimeFilterProbeList)
+				require.Contains(t, join.Children, search.NodeId)
+			}
 			require.Len(t, search.FilterList, 1)
 			predicate := search.FilterList[0].GetF()
 			require.Equal(t, op, predicate.GetFunc().GetObjName())

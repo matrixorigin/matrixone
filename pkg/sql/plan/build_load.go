@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -739,6 +740,22 @@ func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error
 		return "", nil
 	}
 
+	if source, ok := ctx.(interface{ LoadFileRoot() string }); ok {
+		param.LoadFileRoot = source.LoadFileRoot()
+	}
+	if param.LoadFileRoot != "" && param.ScanType != tree.S3 {
+		parsed, err := fileservice.ParseETLService(param.Filepath)
+		if err != nil {
+			return "", err
+		}
+		if parsed.Service == "" {
+			// Discovery would enumerate parent directories before opening the
+			// files. Only concrete local paths are supported in confined mode.
+			if LoadFilepathHasGlob(param) || !filepath.IsAbs(param.Filepath) {
+				return "", moerr.NewSecureFilePriv(ctx.GetContext())
+			}
+		}
+	}
 	param.Ctx = process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())
 	if LoadMayListFiles(param) {
 		fileList, fileSize, err := ReadDir(param)
