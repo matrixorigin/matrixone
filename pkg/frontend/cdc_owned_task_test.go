@@ -20,6 +20,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -494,6 +495,35 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 	}
 }
 
+func TestCDCRestartRejectsUnconfirmedErrorClear(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		name := "guard failed"
+		if unknown {
+			name = "commit response lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			exec := newPauseRestartExecutor(t)
+			require.NoError(t, exec.Pause())
+			rejected := &taskservice.CDCTaskStorageError{Err: errors.New(name), CommitUnknown: unknown}
+			exec.taskService = &ownedStartupStorage{firstErr: rejected}
+			started := make(chan struct{})
+			exec.startFunc = func(context.Context) error {
+				close(started)
+				return nil
+			}
+			require.ErrorIs(t, exec.Restart(), rejected)
+			require.Equal(t, StateFailed, exec.stateMachine.State())
+			require.Nil(t, exec.activeStart())
+			require.False(t, exec.ie.(*captureCDCExecutor).tableErrorsAreCleared())
+			select {
+			case <-started:
+				t.Fatal("unconfirmed clear started a replacement")
+			default:
+			}
+		})
+	}
+}
+
 func TestCDCResumeFailurePublicationFences(t *testing.T) {
 	for _, tc := range []string{"pause", "superseded", "shutdown"} {
 		t.Run(tc, func(t *testing.T) {
@@ -627,4 +657,13 @@ func TestCDCRunningGaugeRequiresPublication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCDCStaleRestartGenerationCannotClear(t *testing.T) {
+	exec := newPauseRestartExecutor(t)
+	stale := exec.callbackGeneration.Load()
+	exec.callbackGeneration.Add(1)
+	var conflict *cdcCatalogStateConflict
+	require.ErrorAs(t, exec.clearTableErrors(t.Context(), stale, true), &conflict)
+	require.False(t, exec.ie.(*captureCDCExecutor).tableErrorsAreCleared())
 }

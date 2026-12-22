@@ -779,7 +779,7 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 		exec.pauseMu.Unlock()
 		return moerr.NewInternalErrorNoCtx("CDC startup superseded before detector registration")
 	}
-	exec.watermarkUpdater = cdc.GetCDCWatermarkUpdater(exec.cnUUID, exec.ie)
+	exec.watermarkUpdater = cdc.GetCDCWatermarkUpdater(exec.cnUUID, exec.ie, cdc.WithBarrierExecutor(NewInternalExecutor(exec.cnUUID)))
 	exec.pauseMu.Unlock()
 
 	// register to table scanner
@@ -940,8 +940,9 @@ func (exec *CDCTaskExecutor) Resume() error {
 	}()
 
 	// An ordinary resume is not confirmation of a disputed snapshot commit.
-	ctx := defines.AttachAccountId(context.Background(), uint32(exec.spec.Accounts[0].GetId()))
-	if err := exec.clearTableErrors(ctx, false); err != nil {
+	ctx, cancel := context.WithTimeoutCause(exec.replacementStartContext(), exec.restartTimeout(), moerr.CauseResumeTaskHandle)
+	defer cancel()
+	if err := exec.clearTableErrors(ctx, generation, false); err != nil {
 		logutil.Warn(
 			"cdc.frontend.task.resume_clear_errors_failed",
 			zap.String("task-id", exec.spec.TaskId),
@@ -1113,20 +1114,19 @@ func (exec *CDCTaskExecutor) Restart() error {
 		return moerr.NewInternalErrorNoCtx("CDC restart was superseded during reader drain")
 	}
 
-	// FIX: Unmark task as paused to allow watermark updates after restart
-	// Without this, if task was paused before restart, it would remain in pausedTasks
-	// and all watermark updates would be blocked, causing CDC to stop working
-	if exec.watermarkUpdater != nil {
-		exec.watermarkUpdater.UnmarkTaskPaused(exec.spec.TaskId)
-	}
-
 	if shouldClearTableErrors {
-		ctx := defines.AttachAccountId(restartCtx, uint32(exec.spec.Accounts[0].GetId()))
-		if err := exec.clearTableErrors(ctx, true); err != nil {
+		if err := exec.clearTableErrors(restartCtx, generation, true); err != nil {
 			eventCDCExecutorRestartClearErr.WarnLazy(func() []zap.Field {
 				return exec.restartFields(logutil.ErrorFingerprintFields("error", err)...)
 			})
-			// Don't fail Restart if clearing errors fails - continue anyway
+			// A failed lease check or lost commit acknowledgement cannot
+			// authorize the replacement or discard the local snapshot guard.
+			exec.pauseMu.Lock()
+			if exec.isCurrentCallbackGeneration(generation) {
+				_ = exec.stateMachine.SetFailed(err.Error())
+			}
+			exec.pauseMu.Unlock()
+			return err
 		}
 	}
 	if err := restartCtx.Err(); err != nil {
@@ -1137,6 +1137,16 @@ func (exec *CDCTaskExecutor) Restart() error {
 	eventCDCExecutorRestartStarting.InfoLazy(func() []zap.Field {
 		return exec.restartFields(zap.String("state", exec.stateMachine.State().String()))
 	})
+
+	exec.pauseMu.Lock()
+	if !exec.isCurrentCallbackGeneration(generation) {
+		exec.pauseMu.Unlock()
+		return moerr.NewInternalErrorNoCtx("CDC restart was superseded before replacement")
+	}
+	if exec.watermarkUpdater != nil {
+		exec.watermarkUpdater.UnmarkTaskPaused(exec.spec.TaskId)
+	}
+	exec.pauseMu.Unlock()
 
 	startCtx, attempt := newCDCStartAttempt(exec.replacementStartContext(), generation)
 	if !exec.installReplacementStartAttempt(attempt) {
@@ -1291,8 +1301,6 @@ func (exec *CDCTaskExecutor) runPauseCleanup(cleanup *cdcTaskCleanup) {
 		cleanup.err = moerr.NewInternalErrorf(context.Background(), "cannot complete pause: %v", err)
 		return
 	}
-	v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
-	v2.CdcTaskTotalGauge.WithLabelValues("paused").Inc()
 	v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "paused").Inc()
 	logutil.Info("cdc.frontend.task.pause_success", zap.String("task-id", exec.spec.TaskId),
 		zap.String("task-name", exec.spec.TaskName), zap.String("state", StatePaused.String()))
@@ -2084,33 +2092,6 @@ func updateCDCTaskState(
 		return err
 	}
 	return nil
-}
-
-func (exec *CDCTaskExecutor) clearTableErrors(ctx context.Context, restart bool) error {
-	if exec.ie == nil {
-		return moerr.NewInternalErrorNoCtx("cannot clear CDC table errors: internal executor is not initialized")
-	}
-
-	accountId := uint64(exec.spec.Accounts[0].GetId())
-	taskId := exec.spec.TaskId
-
-	clearSQL := cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL
-	if restart {
-		clearSQL = cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL
-	}
-
-	logutil.Info(
-		"cdc.frontend.task.clear_table_errors",
-		zap.String("task-id", taskId),
-		zap.Uint64("account-id", accountId),
-	)
-
-	err := exec.ie.Exec(defines.AttachAccountId(ctx, catalog.System_Account),
-		clearSQL(accountId, taskId), ie.SessionOverrideOptions{})
-	if err == nil && restart && exec.watermarkUpdater != nil {
-		exec.watermarkUpdater.ForgetTaskErrors(accountId, taskId)
-	}
-	return err
 }
 
 func (exec *CDCTaskExecutor) handleNewTables(allAccountTbls map[uint32]cdc.TblMap) error {

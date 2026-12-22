@@ -1685,6 +1685,7 @@ func TestCdcTask_Resume(t *testing.T) {
 
 	capture := &captureCDCExecutor{}
 	executor.ie = capture
+	bindOwnedCatalogTest(executor, capture)
 
 	// Transition to Paused state first
 	_ = executor.stateMachine.Transition(TransitionStart)
@@ -1694,7 +1695,10 @@ func TestCdcTask_Resume(t *testing.T) {
 
 	err := executor.Resume()
 	require.NoError(t, err)
-	require.Equal(t, []string{cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, "")}, capture.capturedExecSQLs())
+	sqls := capture.capturedExecSQLs()
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "AND state = 'running'")
+	require.Equal(t, cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, ""), sqls[1])
 }
 
 func TestCdcTask_Restart(t *testing.T) {
@@ -3338,6 +3342,7 @@ func TestCdcTask_RestartFromPausedClearsPermanentTableErrors(t *testing.T) {
 			return nil
 		},
 	}
+	service := bindOwnedCatalogTest(cdcTask, executor)
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionStart))
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionStartSuccess))
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionPause))
@@ -3348,8 +3353,12 @@ func TestCdcTask_RestartFromPausedClearsPermanentTableErrors(t *testing.T) {
 
 	require.True(t, executor.tableErrorsAreCleared())
 	sqls := executor.capturedExecSQLs()
-	require.Len(t, sqls, 1)
-	require.Equal(t, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, "task-1"), sqls[0])
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "AND state = 'restarting'")
+	require.Equal(t, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, "task-1"), sqls[1])
+	require.Len(t, service.owners, 1)
+	require.Equal(t, task.TaskStatus_RestartRequested, service.owners[0].Status)
+	require.Equal(t, task.TaskStatus_RestartRequested, service.transitions[0].Status)
 }
 
 func TestCdcTask_RestartFromFailedUpdatesFailedMetrics(t *testing.T) {
@@ -3511,15 +3520,16 @@ func TestCdcTask_RestartClearsPermanentTableErrorAndRecovers(t *testing.T) {
 	require.True(t, executor.tableErrorsAreCleared())
 
 	sqls := executor.capturedExecSQLs()
-	require.Len(t, sqls, 3)
+	require.Len(t, sqls, 4)
 	require.Contains(t, sqls[0], "SET state = 'failed'")
 	// The retry explicitly reopens the failure state before it clears table
 	// errors, so a prior timed-out/retried restart cannot remain admitted as
 	// restarting with its original failure cause lost.
 	require.Contains(t, sqls[1], "SET state = 'restarting'")
 	require.Contains(t, sqls[1], "AND state = 'failed'")
-	require.Contains(t, sqls[2], "UPDATE `mo_catalog`.`mo_cdc_watermark` SET err_msg = ''")
-	require.Contains(t, sqls[2], "task-1")
+	require.Contains(t, sqls[2], "AND state = 'restarting'")
+	require.Contains(t, sqls[3], "UPDATE `mo_catalog`.`mo_cdc_watermark` SET err_msg = ''")
+	require.Contains(t, sqls[3], "task-1")
 
 	cdcTask.activeRoutine.CloseCancel()
 	if val, ok := cdcTask.runningReaders.Load("db1.tb1"); ok {

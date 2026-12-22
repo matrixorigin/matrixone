@@ -150,13 +150,7 @@ func (exec *CDCTaskExecutor) updateOwnedCatalog(
 		if matched == 0 && acceptTarget && from != to {
 			// Recheck and lock an already-published target in the same
 			// transaction as the lease guard, including after a lost ACK.
-			result, err = tx.ExecContext(ctx,
-				"update mo_catalog.mo_cdc_task set state=state where account_id=? and task_id=? and state=?",
-				owner.Key.AccountId, owner.Key.TaskId, to)
-			if err != nil {
-				return &taskservice.CDCTaskStorageError{Err: err}
-			}
-			matched, err = result.RowsAffected()
+			matched, err = lockCDCCatalogState(ctx, tx, owner.Key, to)
 			if err != nil {
 				return &taskservice.CDCTaskStorageError{Err: err}
 			}
@@ -166,6 +160,59 @@ func (exec *CDCTaskExecutor) updateOwnedCatalog(
 		}
 		return nil
 	})
+}
+
+func lockCDCCatalogState(ctx context.Context, tx taskservice.SqlExecutor, key taskservice.CDCTaskKey, state string) (int64, error) {
+	res, err := tx.ExecContext(ctx,
+		"update mo_catalog.mo_cdc_task set state=state where account_id=? and task_id=? and state=?",
+		key.AccountId, key.TaskId, state)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// A local generation check alone cannot fence a delayed clear after a
+// different CN has claimed the task. The clear and the daemon owner check
+// must commit together. Restart serializes local restart attempts via restartMu.
+func (exec *CDCTaskExecutor) clearTableErrors(ctx context.Context, generation uint64, restart bool) error {
+	if exec.taskService == nil {
+		return moerr.NewInternalError(ctx, "CDC task service is unavailable")
+	}
+	owner := exec.taskOwner
+	owner.Status = task.TaskStatus_Running
+	state := cdc.CDCState_Running
+	clearSQL := cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL
+	if restart {
+		owner.Status = task.TaskStatus_RestartRequested
+		state = cdc.CDCState_Restarting
+		clearSQL = cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL
+	}
+
+	key := owner.Key
+	err := exec.taskService.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: owner.Status},
+		func(ctx context.Context, tx taskservice.SqlExecutor) error {
+			// Take the same task-first lock order as DROP and lifecycle changes.
+			matched, err := lockCDCCatalogState(ctx, tx, key, state)
+			if err != nil {
+				return err
+			}
+			if matched != 1 || !exec.isCurrentCallbackGeneration(generation) {
+				return &cdcCatalogStateConflict{cause: moerr.NewInternalError(ctx, "CDC error clear was superseded")}
+			}
+			_, err = tx.ExecContext(ctx, clearSQL(key.AccountId, key.TaskId))
+			return err
+		})
+	if err != nil {
+		return err
+	}
+	if !exec.isCurrentCallbackGeneration(generation) {
+		return moerr.NewInternalError(ctx, "CDC error clear was superseded")
+	}
+	if restart && exec.watermarkUpdater != nil {
+		exec.watermarkUpdater.ForgetTaskErrors(key.AccountId, key.TaskId)
+	}
+	return nil
 }
 
 // CompleteRestart publishes the in-process restart only if no later control

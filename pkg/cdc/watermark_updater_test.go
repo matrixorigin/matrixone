@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -3142,4 +3143,152 @@ func TestCDCWatermarkUpdater_wrapCronJob_NoKeysToRemove(t *testing.T) {
 	_, exists := updater.cacheCommitted[key]
 	updater.RUnlock()
 	require.True(t, exists)
+}
+
+type blockedTaskExecutor struct {
+	retryableMockExecutor
+	blocked error
+}
+
+func (e *blockedTaskExecutor) Exec(ctx context.Context, sql string, opts ie.SessionOverrideOptions) error {
+	if strings.Contains(sql, "'dropping'") {
+		return e.blocked
+	}
+	return e.retryableMockExecutor.Exec(ctx, sql, opts)
+}
+
+func TestWatermarkTaskBarrierExcludesUnrelatedWrites(t *testing.T) {
+	for _, sibling := range []string{"pending", "barrier", "global", "keyed"} {
+		t.Run(sibling, func(t *testing.T) {
+			ctx := t.Context()
+			executor := &blockedTaskExecutor{blocked: moerr.NewInternalErrorNoCtx("DROP holds task row")}
+			u := NewCDCWatermarkUpdater(t.Name(), executor)
+			live := WatermarkKey{AccountId: 1, TaskId: "live", DBName: "db", TableName: "t"}
+			dropping := live
+			dropping.TaskId = "dropping"
+			wm := types.BuildTS(12, 1)
+			u.cacheUncommitted[live], u.cacheUncommitted[dropping] = wm, wm
+			u.customized.scheduleJob = func(job *UpdaterJob) error {
+				other := NewCommittingWMJob(ctx)
+				switch sibling {
+				case "pending":
+					u.onJobs(job)
+					require.Zero(t, u.commitFailureCount[dropping])
+					return nil
+				case "barrier":
+					other.barrier = &taskFlushBarrier{taskID: dropping.TaskId, ctx: ctx, done: make(chan struct{})}
+				case "keyed":
+					other.Key = &dropping
+				}
+				u.onJobs(other, job)
+				require.ErrorIs(t, other.GetResult().Err, executor.blocked)
+				require.Equal(t, uint32(1), u.commitFailureCount[dropping])
+				return nil
+			}
+			require.NoError(t, u.ForceFlushTask(ctx, live.TaskId))
+			require.Equal(t, wm, u.cacheCommitted[live])
+			require.Equal(t, wm, u.cacheUncommitted[dropping])
+			require.Zero(t, u.commitFailureCount[live])
+		})
+	}
+}
+
+type heldBarrierExecutor struct {
+	retryableMockExecutor
+	entered chan struct{}
+}
+
+func (e *heldBarrierExecutor) Exec(ctx context.Context, _ string, _ ie.SessionOverrideOptions) error {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWatermarkBarrierBatchDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		held := &heldBarrierExecutor{entered: make(chan struct{}, 1)}
+		u := NewCDCWatermarkUpdater(t.Name(), held, WithBarrierExecutor(&heldBarrierExecutor{}))
+		var jobs []any
+		for i := range 199 {
+			id := fmt.Sprint(i)
+			k := WatermarkKey{TaskId: id, DBName: "db", TableName: "t"}
+			u.cacheUncommitted[k] = types.BuildTS(10, 1)
+			job := NewCommittingWMJob(ctx)
+			job.barrier = &taskFlushBarrier{taskID: id, ctx: ctx, done: make(chan struct{})}
+			jobs = append(jobs, job)
+		}
+		jobs = append(jobs, NewCommittingWMJob(ctx))
+		start := time.Now()
+		u.onJobs(jobs...)
+		require.Equal(t, 20*time.Second, time.Since(start))
+		for _, item := range jobs {
+			require.Error(t, item.(*UpdaterJob).GetResult().Err)
+		}
+		require.Len(t, u.cacheUncommitted, 199)
+		require.Empty(t, u.cacheCommitting)
+	})
+}
+
+func TestWatermarkGlobalWaitsForBlockedBarrier(t *testing.T) {
+	for _, order := range []string{"together", "separate", "global with B", "retry with B"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				held := &heldBarrierExecutor{entered: make(chan struct{}, 1)}
+				u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithBarrierExecutor(held))
+				taskJob := func(id string) *UpdaterJob {
+					k := WatermarkKey{TaskId: id, DBName: "db", TableName: "t"}
+					u.cacheUncommitted[k] = types.BuildTS(10, 1)
+					job := NewCommittingWMJob(ctx)
+					job.barrier = &taskFlushBarrier{taskID: id, ctx: ctx, done: make(chan struct{})}
+					return job
+				}
+				a, b, global := taskJob("held"), taskJob("other"), NewCommittingWMJob(ctx)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					switch order {
+					case "together":
+						u.onJobs(a, b, global)
+					case "separate":
+						u.onJobs(a)
+						u.onJobs(b)
+						u.onJobs(global)
+					case "global with B":
+						u.onJobs(a)
+						u.onJobs(b, global)
+					case "retry with B":
+						u.onJobs(a)
+						retry := NewCommittingWMJob(ctx)
+						retry.barrier = &taskFlushBarrier{taskID: "held", ctx: ctx, done: make(chan struct{})}
+						u.onJobs(retry, b, global)
+					}
+				}()
+				<-held.entered
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("global flush passed the blocked task")
+				default:
+				}
+				select {
+				case <-b.barrier.done:
+					require.NoError(t, b.GetResult().Err)
+				default:
+					t.Fatal("independent barrier is blocked")
+				}
+				<-done
+				require.Error(t, a.GetResult().Err)
+				if order == "together" || order == "retry with B" {
+					require.Error(t, global.GetResult().Err)
+				} else {
+					require.NoError(t, global.GetResult().Err, "a later flush retries the restored write")
+				}
+			})
+		})
+	}
 }

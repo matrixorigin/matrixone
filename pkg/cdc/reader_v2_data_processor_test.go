@@ -1179,3 +1179,54 @@ func TestDataProcessor_NoMoreData_WithoutActiveTransaction_HeartbeatOnly(t *test
 	// Watermark should be updated
 	require.True(t, h.update.updateCalled)
 }
+
+type rejectingCheckpointUpdater struct {
+	WatermarkUpdater
+	err error
+}
+
+func (u rejectingCheckpointUpdater) UpdateWatermarkOnly(context.Context, *WatermarkKey, *types.TS) error {
+	return u.err
+}
+
+func TestRoundCheckpointFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		txn, initial bool
+	}{
+		{"snapshot commit", true, true},
+		{"incremental commit", true, false},
+		{"split or empty round", false, true},
+		{"heartbeat", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newDataProcessorHarness(t, !tc.txn)
+			cause := moerr.NewInternalError(ctx, "checkpoint rejected")
+			h.txnMgr.watermarkUpdater = rejectingCheckpointUpdater{h.update, cause}
+			from, to := types.BuildTS(1, 0), types.BuildTS(2, 0)
+			if tc.initial {
+				from = types.TS{}
+			}
+			h.dp.SetTransactionRange(from, to)
+			if tc.txn {
+				require.NoError(t, h.txnMgr.BeginTransaction(ctx, from, to))
+			}
+			h.sinker.resetOps()
+			err := h.dp.ProcessChange(ctx, &ChangeData{Type: ChangeTypeNoMoreData})
+			require.ErrorIs(t, err, cause)
+			if tc.initial && tc.txn {
+				var unknown *snapshotCommitError
+				require.ErrorAs(t, err, &unknown)
+				require.Equal(t, to, unknown.end)
+			}
+			require.NoError(t, h.txnMgr.EnsureCleanup(ctx))
+			require.NoError(t, h.txnMgr.CommitTransaction(ctx))
+			want := []string{"sink", "dummy"}
+			if tc.txn {
+				want = append(want, "commit", "dummy")
+			}
+			require.Equal(t, want, h.sinker.opsSnapshot())
+		})
+	}
+}

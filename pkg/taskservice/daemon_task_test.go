@@ -2503,3 +2503,46 @@ func TestRestartStartClaimErrorPreservesSupersedingControlRequest(t *testing.T) 
 	assert.Equal(t, int64(1), updateCalls.Load())
 	assert.False(t, executed.Load())
 }
+
+func TestTaskRunnerRenewsLeaseThroughCDCDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, store := newDaemonHandleTestRunner(t)
+		r.options.fetchInterval = time.Hour
+		dt := newDaemonTaskForTest(1, task.TaskStatus_Running, r.runnerID)
+		dt.Metadata.ID = "draining-cdc"
+		dt.Metadata.Executor = task.TaskCode_InitCdc
+		dt.TaskType = task.TaskType_CreateCdc
+		dt.LastHeartbeat = time.Now()
+		mustAddTestDaemonTask(t, store, 1, dt)
+		waiter := &readerJoinRoutine{
+			drainableRoutine: drainableRoutine{release: make(chan struct{})},
+			joins:            make(chan context.Context, 1),
+		}
+		release := sync.OnceFunc(func() { close(waiter.release) })
+		defer release()
+		local := &daemonTask{task: dt}
+		var routine ActiveRoutine = waiter
+		local.activeRoutine.Store(&routine)
+		r.addDaemonTask(local)
+		require.NoError(t, r.startDaemonTaskWorker())
+		r.started.Store(true)
+		stopped := make(chan error, 1)
+		go func() { stopped <- r.Stop() }()
+		<-waiter.joins
+		// Advance the virtual clock past the original lease while a reader
+		// still owns its in-flight transaction.
+		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
+		synctest.Wait()
+		contender := NewTaskRunner("r2", r.service, func(string) bool { return true }).(*taskRunner)
+		defer contender.stopper.Stop()
+		claimed, err := contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
+		require.NoError(t, err)
+		require.False(t, claimed, "shutdown must not surrender the lease before the reader returns")
+		release()
+		require.NoError(t, <-stopped)
+		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
+		claimed, err = contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
+		require.NoError(t, err)
+		require.True(t, claimed, "renewal must end once the drain has completed")
+	})
+}

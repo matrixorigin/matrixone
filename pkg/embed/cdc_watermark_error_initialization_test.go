@@ -156,7 +156,8 @@ func TestCDCWatermarkDropDoesNotRestoreProgress(t *testing.T) {
 		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?), (0, ?)", liveID, droppedID)
 		require.NoError(t, err)
 		exec := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
-		updater := cdc.NewCDCWatermarkUpdater(t.Name(), exec, cdc.WithCronJobInterval(time.Hour))
+		other := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
+		updater := cdc.NewCDCWatermarkUpdater(t.Name(), exec, cdc.WithCronJobInterval(time.Hour), cdc.WithBarrierExecutor(other))
 		updater.Start()
 		defer updater.Stop()
 		live := cdc.WatermarkKey{AccountId: 0, TaskId: liveID, DBName: "db", TableName: "table"}
@@ -169,7 +170,8 @@ func TestCDCWatermarkDropDoesNotRestoreProgress(t *testing.T) {
 			require.NoError(t, updater.UpdateWatermarkOnly(ctx, key, &progress))
 		}
 
-		// DROP commits before the buffered checkpoint is flushed.
+		// Hold the other task's DROP open. A live task barrier must persist
+		// its own progress without acquiring the lock held by this transaction.
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
@@ -177,7 +179,31 @@ func TestCDCWatermarkDropDoesNotRestoreProgress(t *testing.T) {
 		require.NoError(t, err)
 		_, err = tx.ExecContext(ctx, "delete from "+schema+".watermark where account_id=0 and task_id=?", droppedID)
 		require.NoError(t, err)
+		var tableID string
+		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='task'", schema).Scan(&tableID))
+		blocked := make(chan error, 1)
+		go func() { blocked <- updater.ForceFlushTask(ctx, droppedID) }()
+		require.Eventually(t, func() bool {
+			var waiting int
+			return db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_locks where table_id=? and lock_wait<>''", tableID).Scan(&waiting) == nil && waiting > 0
+		}, 10*time.Second, 20*time.Millisecond)
+		require.NoError(t, updater.ForceFlushTask(ctx, liveID))
+		select {
+		case err := <-blocked:
+			t.Fatalf("unrelated barrier waited for DROP: %v", err)
+		default:
+		}
+		var visible string
+		require.NoError(t, db.QueryRowContext(ctx, "select watermark from "+schema+".watermark where task_id=?", liveID).Scan(&visible))
+		require.Equal(t, progress.ToString(), visible)
+		require.Zero(t, updater.GetCommitFailureCount(&dropped))
+
+		// Keep the mixed global flush after DROP as a separate assertion.
+		progress = types.BuildTS(789, 9)
+		require.NoError(t, updater.UpdateWatermarkOnly(ctx, &live, &progress))
 		require.NoError(t, tx.Commit())
+		require.NoError(t, <-blocked)
+		require.NoError(t, updater.UpdateWatermarkOnly(ctx, &dropped, &progress))
 		require.NoError(t, updater.ForceFlush(ctx))
 		var watermark string
 		require.NoError(t, db.QueryRowContext(ctx, "select watermark from "+schema+".watermark where task_id=?", liveID).Scan(&watermark))
