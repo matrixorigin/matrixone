@@ -211,18 +211,19 @@ func (lp *localLockTableProxy) lock(
 		return
 	}
 	key := util.UnsafeBytesToString(rows[0])
-	if pending, ok := lp.mu.pendingRemoteHolders[key]; ok && len(pending) == 0 {
-		// The owner may already have applied the last-holder Unlock even
-		// though its response was lost. Until the retry confirms that
-		// transition, the stale local holder cannot safely represent a remote
-		// shared lock. Route new sharers through the owner so they observe any
-		// exclusive owner acquired in the meantime.
+	v, ok := lp.mu.holders[key]
+	_, pending := lp.mu.pendingRemoteHolders[key]
+	if pending || (ok && v.detachWaiters != 0) {
+		// A handoff has fixed its replacement, possibly the last-holder
+		// release. Keep new readers at the owner until it is acknowledged
+		// and any parked detachment has rechecked the cohort. Otherwise a
+		// confirmed direct holder may inherit new cache-only readers while
+		// waiting to promote, or a last-holder release may strand them.
 		lp.mu.Unlock()
 		markMixed()
 		lp.lockRemote(ctx, txn, h, bind.Table, rows, options, cb)
 		return
 	}
-	v, ok := lp.mu.holders[key]
 	if !ok {
 		v = &sharedOps{proxy: lp, key: key}
 		lp.mu.holders[key] = v
@@ -409,7 +410,7 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		if lp.mu.closed {
 			return false, ErrLockTableBindChanged
 		}
-		detached, pending := lp.tryDetachCachedGrantsLocked(txn, h.tableKeys[table], requested, options)
+		detached, pending, cohorts := lp.tryDetachCachedGrantsLocked(txn, h.tableKeys[table], requested, options)
 		if pending == nil {
 			return detached, nil
 		}
@@ -429,6 +430,12 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		}
 		retired := lp.mu.retired
 		stop := txn.pinHandoffWaitLocked()
+		// The acknowledgement can remove the pending marker before this
+		// waiter reacquires both mutexes. Reserve admission to the checked
+		// cohorts until revalidation, including when several rows are involved.
+		for _, cohort := range cohorts {
+			cohort.detachWaiters++
+		}
 		lp.mu.Unlock()
 		txn.Unlock()
 		select {
@@ -440,6 +447,9 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		txn.Lock()
 		txn.finishHandoffWaitLocked()
 		lp.mu.Lock()
+		for _, cohort := range cohorts {
+			cohort.detachWaiters--
+		}
 		if err := waitCtx.Err(); err != nil {
 			return false, lockWaitContextError(waitCtx, err)
 		}
@@ -458,24 +468,26 @@ func (lp *localLockTableProxy) detachCachedGrants(
 // tryDetachCachedGrantsLocked switches sole representatives to direct
 // ownership and settles redundant follower registrations. Validate the entire
 // set before removing any cache entries or waiting on an active handoff.
+// When waiting is required, return the checked cohorts to reserve their cache
+// admission through the next revalidation.
 func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 	txn *activeTxn,
 	keys *cowSlice,
 	requested [][]byte,
 	options LockOptions,
-) (bool, <-chan struct{}) {
+) (bool, <-chan struct{}, []*sharedOps) {
 	// FastFail and shared point bypasses retain their immediate refusal
 	// when another request may still be publishing grants.
 	if txn.remoteInFlight != 0 &&
 		(options.Policy == pb.WaitPolicy_FastFail ||
 			(options.Mode == pb.LockMode_Shared && options.Granularity != pb.Granularity_Range)) {
-		return false, nil
+		return false, nil, nil
 	}
 
 	if keys == nil {
 		// With no recorded grant, an outstanding request may still
 		// publish the first cached entry. Preserve the original refusal.
-		return txn.remoteInFlight == 0, nil
+		return txn.remoteInFlight == 0, nil, nil
 	}
 
 	rows := keys.slice()
@@ -483,6 +495,7 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 	var detached []string
 	var settled []string
 	var waitFor <-chan struct{}
+	var cohorts []*sharedOps
 	canDetach := true
 	rows.iter(func(row []byte) bool {
 		key := util.UnsafeBytesToString(row)
@@ -491,6 +504,7 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 		}
 		if v := lp.mu.holders[key]; v != nil {
 			if replacement, held := v.lastExcept(txn); held {
+				cohorts = append(cohorts, v)
 				if _, pending := lp.mu.pendingRemoteHolders[key]; pending {
 					if done := lp.mu.handoffDone[key]; done != nil &&
 						options.Policy != pb.WaitPolicy_FastFail && lp.hasDirectOwnerConfirmedLocked(txn, key) {
@@ -525,15 +539,15 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 		return true
 	})
 	if !canDetach {
-		return false, nil
+		return false, nil, nil
 	}
 	if waitFor != nil {
-		return false, waitFor
+		return false, waitFor, cohorts
 	}
 	// A sibling may still publish grants. Wait before evicting any cached
 	// entries, then revalidate the whole selection under both mutexes.
 	if txn.remoteInFlight != 0 {
-		return false, txn.remoteIdleLocked()
+		return false, txn.remoteIdleLocked(), cohorts
 	}
 	for _, key := range detached {
 		if v := lp.mu.holders[key]; v != nil {
@@ -554,7 +568,7 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 		}
 		lp.clearDirectOwnerConfirmedLocked(txn, key)
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 func proxyKeyInRows(key string, requested [][]byte, granularity pb.Granularity) bool {
@@ -778,8 +792,8 @@ func (lp *localLockTableProxy) releaseLocks(
 	})
 
 	// The owner RPC can synchronously refresh the binding and close this
-	// proxy. Pending handoffs pin their cohort and last-holder releases
-	// route new admissions to the owner while lp.mu is dropped.
+	// proxy. Pending handoffs pin their cohort and route new admissions
+	// to the owner while lp.mu is dropped.
 	var err error
 	if skipped != n {
 		if !lp.mu.closed {
@@ -984,6 +998,9 @@ type sharedOps struct {
 	result   pb.Result
 	txns     []*activeTxn
 	waiters  []*waiter
+	// detachWaiters keeps cache admission closed while a detachment may recheck
+	// this cohort after dropping lp.mu. Protected by lp.mu.
+	detachWaiters int
 	// ownerAttempts conservatively tracks direct-route attempts, including
 	// failed or partially applied batches, for handoff target selection.
 	ownerAttempts map[*activeTxn]struct{}

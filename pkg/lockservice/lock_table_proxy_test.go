@@ -879,29 +879,38 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 			err = s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{})
 			require.EqualError(t, err, "handoff response lost")
 
-			// A later local sharer must not overwrite the representative selected
-			// by the unacknowledged handoff.
+			// A later reader acquires its own owner grant while the original
+			// handoff remains uncertain. The retry must keep its fixed target.
 			proxy.remote = remote
 			_, err = s2.Lock(ctx, tableID, [][]byte{row}, lateSharerTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 			require.NoError(t, s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{}))
 
-			holder, ok, err := owner.getLockHolder(ctx, row)
-			require.NoError(t, err)
-			require.True(t, ok)
-			require.Equal(t, firstReplacementTxn, holder.TxnID)
-			proxy.mu.RLock()
-			require.Equal(t, firstReplacementTxn, proxy.mu.currentHolder[string(row)])
-			require.Empty(t, proxy.mu.pendingRemoteHolders)
-			proxy.mu.RUnlock()
+			checkLock(t, owner, row, [][]byte{firstReplacementTxn, lateSharerTxn}, nil, nil)
+			require.NoError(t, owner.getLock(ctx, row, pb.WaitTxn{}, func(lock Lock) {
+				require.True(t, lock.isShared())
+				require.Equal(t, 2, lock.holders.size())
+			}))
+			requireOwnerLedgerRows(t, s1, tableID, firstReplacementTxn, [][]byte{row})
+			requireOwnerLedgerRows(t, s1, tableID, lateSharerTxn, [][]byte{row})
+			func() {
+				proxy.mu.RLock()
+				defer proxy.mu.RUnlock()
+				require.Equal(t, firstReplacementTxn, proxy.mu.currentHolder[string(row)])
+				require.Empty(t, proxy.mu.pendingRemoteHolders)
+				require.Empty(t, proxy.mu.handoffDone)
+				require.Equal(t, 1, proxy.mu.cachedEntries)
+				require.Zero(t, proxy.mu.cachedTxnEntries[string(lateSharerTxn)])
+			}()
 
-			// Let the first replacement finish. The owner must now move to the
-			// still-active late sharer, rather than retaining an orphan holder.
+			// Let the first replacement finish. The late sharer's independent
+			// owner grant must remain, and the finished holder must disappear.
 			require.NoError(t, s2.Unlock(ctx, firstReplacementTxn, timestamp.Timestamp{}))
-			holder, ok, err = owner.getLockHolder(ctx, row)
-			require.NoError(t, err)
-			require.True(t, ok)
-			require.Equal(t, lateSharerTxn, holder.TxnID)
+			checkLock(t, owner, row, [][]byte{lateSharerTxn}, nil, nil)
+			require.NoError(t, owner.getLock(ctx, row, pb.WaitTxn{}, func(lock Lock) {
+				require.True(t, lock.isShared())
+				require.Equal(t, 1, lock.holders.size())
+			}))
 
 			// In the real service, an ordinary live txn is reported by the
 			// frontend iterator. Keep the late sharer visible while exercising the
@@ -948,6 +957,18 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 				require.NoError(t, exclusiveCtx.Err())
 			}
 			require.NoError(t, s1.Unlock(ctx, exclusiveTxn, timestamp.Timestamp{}))
+			checkLock(t, owner, row, nil, nil, nil)
+			func() {
+				proxy.mu.RLock()
+				defer proxy.mu.RUnlock()
+				require.Empty(t, proxy.mu.holders)
+				require.Empty(t, proxy.mu.currentHolder)
+				require.Empty(t, proxy.mu.pendingRemoteHolders)
+				require.Empty(t, proxy.mu.handoffDone)
+				require.Empty(t, proxy.mu.cachedTxnEntries)
+				require.Empty(t, proxy.mu.directOwnerConfirmed)
+				require.Zero(t, proxy.mu.cachedEntries)
+			}()
 		},
 	)
 }
@@ -3184,18 +3205,24 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 	const table = uint64(36)
 	lost := errors.New("handoff response lost")
 	for _, tc := range []struct {
-		name       string
-		cachedOnly bool
-		partial    bool
-		fastFail   bool
-		rangeLock  bool
-		cancel     bool
-		deadline   bool
-		unlockErr  error
-		closeProxy bool
-		rebind     bool
+		name        string
+		cachedOnly  bool
+		partial     bool
+		fastFail    bool
+		rangeLock   bool
+		cancel      bool
+		deadline    bool
+		unlockErr   error
+		closeProxy  bool
+		rebind      bool
+		thirdReader string
 	}{
 		{name: "row-batch"},
+		{name: "third-reader-before-handoff", thirdReader: "before-handoff"},
+		{name: "third-reader-before-park", thirdReader: "before-park"},
+		{name: "third-reader-after-park", thirdReader: "after-park"},
+		{name: "third-reader-after-ack", thirdReader: "after-ack"},
+		{name: "third-reader-uncertain-handoff", thirdReader: "uncertain", unlockErr: lost},
 		{name: "range", rangeLock: true},
 		{name: "cancellation", cancel: true},
 		{name: "deadline", deadline: true},
@@ -3215,6 +3242,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 				client.cfg.EnableRemoteLocalProxy = true
 				rows := newTestRows(1, 2)
 				seed, leader, upgrader := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+				reader := newTestTxnID(4)
 				shared := newTestRowSharedOptions()
 				unlock := func(s *service, id []byte) {
 					t.Helper()
@@ -3223,7 +3251,21 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 				_, err := owner.Lock(ctx, table, rows, seed, shared)
 				require.NoError(t, err)
 				unlock(owner, seed)
-				for _, id := range [][]byte{leader, upgrader} {
+				lockReader := func() {
+					t.Helper()
+					_, err := client.Lock(ctx, table, rows[:1], reader, shared)
+					require.NoError(t, err)
+				}
+				// Register cleanup before any of the schedules can acquire R3.
+				if tc.thirdReader != "" {
+					defer unlock(client, reader)
+				}
+				for i, id := range [][]byte{leader, upgrader} {
+					if tc.thirdReader == "before-handoff" && i == 1 {
+						// R3 registers before P, so last-reader selection alone would
+						// pick P. The clean cache-only reader must be preferred.
+						lockReader()
+					}
 					for _, row := range rows {
 						_, err := client.Lock(ctx, table, [][]byte{row}, id, shared)
 						require.NoError(t, err)
@@ -3275,13 +3317,18 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 				}
 
 				notifications := make(map[string]<-chan struct{}, len(rows))
+				cohorts := make(map[string]*sharedOps, len(rows))
 				checkPending := func() {
 					t.Helper()
 					proxy.mu.RLock()
 					defer proxy.mu.RUnlock()
 					require.Len(t, proxy.mu.handoffDone, len(rows))
 					require.Len(t, proxy.mu.pendingRemoteHolders, len(rows))
-					require.Equal(t, 2*len(rows), proxy.mu.cachedEntries)
+					entries := 2 * len(rows)
+					if tc.thirdReader == "before-handoff" {
+						entries++
+					}
+					require.Equal(t, entries, proxy.mu.cachedEntries)
 					for i, row := range rows {
 						key := string(row)
 						done := proxy.mu.handoffDone[key]
@@ -3290,6 +3337,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 							require.Equal(t, previous, (<-chan struct{})(done))
 						} else {
 							notifications[key] = done
+							cohorts[key] = proxy.mu.holders[key]
 						}
 						select {
 						case <-done:
@@ -3297,12 +3345,20 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 						default:
 						}
 						require.Equal(t, leader, proxy.mu.currentHolder[key])
-						require.Equal(t, upgrader, proxy.mu.pendingRemoteHolders[key])
+						if tc.thirdReader == "before-handoff" && i == 0 {
+							require.Equal(t, reader, proxy.mu.pendingRemoteHolders[key])
+							require.Len(t, proxy.mu.holders[key].txns, 3)
+						} else {
+							require.Equal(t, upgrader, proxy.mu.pendingRemoteHolders[key])
+							require.Len(t, proxy.mu.holders[key].txns, 2)
+						}
 						require.Equal(t, !tc.cachedOnly && (!tc.partial || i == 0), proxy.hasDirectOwnerConfirmedLocked(txn, key))
-						require.Len(t, proxy.mu.holders[key].txns, 2)
 					}
 				}
 				checkPending()
+				if tc.thirdReader == "before-park" {
+					lockReader()
+				}
 				checkNotificationsClosed := func() {
 					t.Helper()
 					for row, done := range notifications {
@@ -3361,7 +3417,12 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 						return txn.handoffWaiters == 1 && txn.remoteInFlight == 0
 					}, 3*time.Second, time.Millisecond)
 					require.Zero(t, gate.exclusiveCalls.Load())
-					checkPending()
+					if tc.thirdReader != "before-park" {
+						checkPending()
+					}
+					if tc.thirdReader == "after-park" {
+						lockReader()
+					}
 				}
 
 				switch {
@@ -3420,9 +3481,27 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					}()
 				}
 
-				resume()
-				err = result(released)
-				checkNotificationsClosed()
+				if tc.thirdReader == "after-ack" {
+					// Keep P parked after the acknowledgement removes the pending
+					// marker, until R3 has acquired its lock.
+					func() {
+						txn.Lock()
+						defer txn.Unlock()
+						resume()
+						err = result(released)
+						checkNotificationsClosed()
+						func() {
+							proxy.mu.RLock()
+							defer proxy.mu.RUnlock()
+							require.Empty(t, proxy.mu.pendingRemoteHolders)
+						}()
+						lockReader()
+					}()
+				} else {
+					resume()
+					err = result(released)
+					checkNotificationsClosed()
+				}
 				if tc.unlockErr != nil {
 					require.ErrorIs(t, err, tc.unlockErr)
 					func() {
@@ -3439,6 +3518,18 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 						require.True(t, moerr.IsMoErrCode(result(promoted), moerr.ErrNotSupported))
 						require.Zero(t, gate.exclusiveCalls.Load())
 						promotionReturned = true
+						if tc.thirdReader == "uncertain" {
+							lockReader()
+							func() {
+								proxy.mu.RLock()
+								defer proxy.mu.RUnlock()
+								require.Empty(t, proxy.mu.handoffDone)
+								require.Equal(t, upgrader, proxy.mu.pendingRemoteHolders[string(rows[0])])
+								require.Zero(t, proxy.mu.cachedTxnEntries[string(reader)])
+							}()
+							checkLock(t, local, rows[0], [][]byte{leader, upgrader, reader}, nil, nil)
+							requireOwnerLedgerRows(t, owner, table, reader, rows[:1])
+						}
 					} else {
 						// Rollback leaves the original grant in place. The
 						// confirmed follower may now wait at the actual owner.
@@ -3447,6 +3538,55 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					unlock(client, leader)
 				} else {
 					require.NoError(t, err)
+				}
+				if tc.thirdReader != "" && !promotionReturned {
+					// Observe P at the owner while R3 still holds its S grant. A
+					// return before that point is a failure, including ErrNotSupported.
+					var earlyErr error
+					var returned bool
+					require.Eventually(t, func() bool {
+						select {
+						case earlyErr = <-promoted:
+							returned = true
+							return true
+						default:
+						}
+						local.mu.RLock()
+						defer local.mu.RUnlock()
+						lock, ok := local.mu.store.Get(rows[0])
+						return ok && lock.waiters.size() == 1
+					}, 3*time.Second, time.Millisecond)
+					require.NoError(t, earlyErr)
+					require.False(t, returned, "exclusive promotion returned before the third reader released")
+					require.EqualValues(t, 1, gate.exclusiveCalls.Load())
+					func() {
+						local.mu.RLock()
+						defer local.mu.RUnlock()
+						lock, ok := local.mu.store.Get(rows[0])
+						require.True(t, ok)
+						require.True(t, lock.isShared())
+						require.Equal(t, 2, lock.holders.size())
+						require.True(t, lock.holders.contains(upgrader))
+						require.True(t, lock.holders.contains(reader))
+						lock.waiters.iter(func(w *waiter) bool {
+							require.Equal(t, upgrader, w.txn.TxnID)
+							return true
+						})
+					}()
+					requireOwnerLedgerRows(t, owner, table, reader, rows[:1])
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						if tc.thirdReader == "before-handoff" {
+							require.Equal(t, reader, proxy.mu.currentHolder[string(rows[0])])
+							require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(reader)])
+						} else {
+							require.Zero(t, proxy.mu.cachedTxnEntries[string(reader)])
+						}
+					}()
+				}
+				if tc.thirdReader != "" {
+					unlock(client, reader)
 				}
 				if !promotionReturned {
 					require.NoError(t, result(promoted))
@@ -3458,6 +3598,12 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 						}))
 					}
 				}
+				func() {
+					txn.Lock()
+					defer txn.Unlock()
+					require.Zero(t, txn.handoffWaiters)
+					require.Zero(t, txn.remoteInFlight)
+				}()
 				unlock(client, upgrader)
 				for _, row := range rows {
 					checkLock(t, local, row, nil, nil, nil)
@@ -3472,6 +3618,11 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					require.Empty(t, proxy.mu.directOwnerConfirmed)
 					require.Empty(t, proxy.mu.cachedTxnEntries)
 					require.Zero(t, proxy.mu.cachedEntries)
+					require.False(t, proxy.mu.releaseBusy)
+					require.Nil(t, proxy.mu.releaseDone)
+					for _, cohort := range cohorts {
+						require.Zero(t, cohort.detachWaiters)
+					}
 				}()
 			})
 		})
