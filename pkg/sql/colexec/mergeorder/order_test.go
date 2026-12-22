@@ -1464,47 +1464,6 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	require.Equal(t, 1, ctr.computeWinnerChunk(root, second, 3))
 }
 
-func TestComputeBatchDrainChunkFixedWidth(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer func() {
-		proc.Free()
-		require.Equal(t, int64(0), proc.Mp().CurrNB())
-	}()
-
-	src := batch.NewWithSize(1)
-	values := make([]int64, 100)
-	for i := range values {
-		values[i] = int64(i)
-	}
-	src.Vecs[0] = testutil.NewVector(100, types.T_int64.ToType(), proc.Mp(), false, values)
-	src.SetRowCount(100)
-	defer src.Clean(proc.Mp())
-
-	require.Equal(t, 100, computeBatchDrainChunk(src, 0, 0, calcFixedRowBytes(src.Vecs)))
-	require.Equal(t, 1, computeBatchDrainChunk(src, 0, maxBatchSizeToSend-1, calcFixedRowBytes(src.Vecs)))
-}
-
-func TestComputeBatchDrainChunkVarlen(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer func() {
-		proc.Free()
-		require.Equal(t, int64(0), proc.Mp().CurrNB())
-	}()
-
-	src := batch.NewWithSize(1)
-	values := make([]string, 100)
-	for i := range values {
-		values[i] = fmt.Sprintf("v-%d", i)
-	}
-	src.Vecs[0] = testutil.NewVector(100, types.T_varchar.ToType(), proc.Mp(), false, values)
-	src.SetRowCount(100)
-	defer src.Clean(proc.Mp())
-
-	chunk := computeBatchDrainChunk(src, 0, 0, calcFixedRowBytes(src.Vecs))
-	require.Greater(t, chunk, 0)
-	require.LessOrEqual(t, chunk, maxVarlenDrainChunkRows)
-}
-
 func TestComputeInMemoryWinnerChunkThreeRuns(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {
@@ -1588,7 +1547,7 @@ func TestComputeInMemoryWinnerChunkFallbackToOne(t *testing.T) {
 	require.Equal(t, 1, ctr.computeInMemoryWinnerChunk(0, 1, 3))
 }
 
-func TestInMemoryHeapAdvance(t *testing.T) {
+func TestRunMergerAdvance(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {
 		proc.Free()
@@ -1615,13 +1574,16 @@ func TestInMemoryHeapAdvance(t *testing.T) {
 		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, mid.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0, 0},
 	}
-	ctr.initInMemoryHeap()
-	require.NotNil(t, ctr.inMemoryHeap)
-	require.Equal(t, 1, ctr.inMemoryHeap.items[0])
+	ctr.initMerger()
+	require.NotNil(t, ctr.merger)
+	require.Equal(t, 1, ctr.merger.winner())
+	require.Equal(t, 2, ctr.merger.runnerUp())
 
-	require.NoError(t, ctr.advanceInMemoryBatchByChunk(proc, 1, 1))
-	require.Equal(t, 2, ctr.inMemoryHeap.Len())
-	require.Equal(t, 2, ctr.inMemoryHeap.items[0])
+	ctr.advanceInMemoryBatch(proc, 1, 1)
+	require.Nil(t, ctr.batchList[1])
+	require.Equal(t, 2, ctr.merger.alive)
+	require.Equal(t, 2, ctr.merger.winner())
+	require.Equal(t, 0, ctr.merger.runnerUp())
 }
 
 func TestPickAndSendAfterFirstBatchReleased(t *testing.T) {
@@ -1630,16 +1592,14 @@ func TestPickAndSendAfterFirstBatchReleased(t *testing.T) {
 	output, err := proc.NewBatchFromSrc(remaining, 0)
 	require.NoError(t, err)
 	ctr := &container{
-		batchList:       []*batch.Batch{nil, remaining},
-		orderCols:       [][]*vector.Vector{nil, {remaining.Vecs[0]}},
-		orderKeys:       make([][]vector.SQLColumn, 2),
-		indexList:       []int64{-1, 0},
-		compares:        int8Compares(t),
-		buf:             output,
-		bufMP:           proc.Mp(),
-		inMemoryHeapPos: []int{-1, 0},
+		batchList: []*batch.Batch{nil, remaining},
+		orderCols: [][]*vector.Vector{nil, {remaining.Vecs[0]}},
+		indexList: []int64{-1, 0},
+		compares:  int8Compares(t),
+		buf:       output,
+		bufMP:     proc.Mp(),
 	}
-	ctr.inMemoryHeap = &inMemoryMergeHeap{ctr: ctr, items: []int{1}}
+	ctr.initMerger()
 
 	var result vm.CallResult
 	sendOver, err := ctr.pickAndSend(proc, &result)
@@ -1943,7 +1903,7 @@ func TestRemoveInMemoryBatchReleasesAccountedBatch(t *testing.T) {
 		spillMemUsage:      int64(input.Allocated()),
 		retainedAllocation: view,
 	}
-	require.NoError(t, ctr.removeInMemoryBatch(proc, 0))
+	ctr.removeInMemoryBatch(proc, 0)
 	require.Nil(t, ctr.batchList[0])
 	require.Nil(t, ctr.orderCols[0])
 	require.Zero(t, ctr.spillMemUsage)
@@ -2047,30 +2007,6 @@ func TestSpillHelperBranches(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestInMemoryHeapPushAndSingleInit(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer func() {
-		proc.Free()
-		require.Equal(t, int64(0), proc.Mp().CurrNB())
-	}()
-
-	ctr := &container{
-		batchList: []*batch.Batch{newValuesBatch(proc, []int8{1})},
-	}
-	defer ctr.batchList[0].Clean(proc.Mp())
-
-	ctr.initInMemoryHeap()
-	require.Nil(t, ctr.inMemoryHeap)
-	require.Nil(t, ctr.inMemoryHeapPos)
-
-	ctr.inMemoryHeapPos = make([]int, 3)
-	h := &inMemoryMergeHeap{ctr: ctr}
-	heap.Push(h, 2)
-	require.Equal(t, 0, ctr.inMemoryHeapPos[2])
-	heap.Pop(h)
-	require.Equal(t, -1, ctr.inMemoryHeapPos[2])
-}
-
 func TestSpillReaderLifecycleAndCleanup(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {
@@ -2156,7 +2092,7 @@ func TestAdditionalCoverageBranches(t *testing.T) {
 		require.Equal(t, int64(0), proc.Mp().CurrNB())
 	}()
 
-	// prepareInMemoryMerge early return (len <= 1) and pickAndSend empty-heap branch.
+	// prepareInMemoryMerge early return (len <= 1) and pickAndSend without a merger.
 	ctr := &container{
 		batchList: []*batch.Batch{newValuesBatch(proc, []int8{1})},
 	}
@@ -2193,7 +2129,7 @@ func TestAdditionalCoverageBranches(t *testing.T) {
 	nilReader.close(proc)
 }
 
-func TestPrepareInMemoryMergeAndHeapEdgeBranches(t *testing.T) {
+func TestPrepareInMemoryMergeEdgeBranches(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {
 		proc.Free()
@@ -2215,8 +2151,9 @@ func TestPrepareInMemoryMergeAndHeapEdgeBranches(t *testing.T) {
 		batchList: []*batch.Batch{b1, nil},
 		orderCols: [][]*vector.Vector{{b1.Vecs[0]}, nil},
 	}
-	ctr2.initInMemoryHeap()
-	require.NotNil(t, ctr2.inMemoryHeap)
+	ctr2.initMerger()
+	require.Equal(t, 1, ctr2.merger.alive)
+	require.Equal(t, 0, ctr2.merger.winner())
 }
 
 func BenchmarkOrder(b *testing.B) {

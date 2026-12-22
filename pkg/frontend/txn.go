@@ -957,6 +957,11 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	)
 	backSes, forceBackgroundPessimistic := execCtx.ses.(*backSession)
 	if execCtx.txnOpt.forcePessimisticObjectLifecycle ||
+		// The statement export writer requests RC for its explicit transaction.
+		// Only the internal logger's one-shot override changes the txn mode;
+		// ordinary RC sessions retain their configured mode.
+		(execCtx.txnOpt.byBegin && accountID == 0 && userName == "mo_logger" &&
+			consumeNextTxnIsolation && selectedIsolation == pbtxn.TxnIsolation_RC) ||
 		(forceBackgroundPessimistic && backSes.forcePessimisticRC) {
 		// DROP, CREATE OR REPLACE VIEW, and object-scoped GRANT must
 		// participate in one catalog-row lock protocol even when the deployment
