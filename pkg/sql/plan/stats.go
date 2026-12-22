@@ -3837,7 +3837,7 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
 		} else if builder.IsEquiJoin(node) &&
-			(leftBuildRows*1.2 < rightChild.Stats.Outcnt || builder.singleRowOnDupProbes[nodeID]) {
+			(buildsOnLeftInput(leftBuildRows, rightChild.Stats.Outcnt) || builder.singleRowOnDupProbes[nodeID]) {
 			// Build on the offered row even if the stored table still has
 			// empty-table statistics, so its lookup can filter the scan.
 			node.IsRightJoin = true
@@ -3879,6 +3879,13 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		builder.hasRecursiveScan(builder.qry.Nodes[node.Children[1]]) {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 	}
+}
+
+// buildsOnLeftInput is the size rule by which determineBuildAndProbeSide makes
+// a LEFT, SEMI, ANTI or SINGLE equi-join right-sided, building its hash table
+// on the left input.
+func buildsOnLeftInput(leftRows, rightRows float64) bool {
+	return leftRows*1.2 < rightRows
 }
 
 func completeStatsSizeMap(stats *pb.StatsInfo, tableDef *plan.TableDef) (uint64, bool) {
