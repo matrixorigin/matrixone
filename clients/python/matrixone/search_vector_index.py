@@ -556,7 +556,7 @@ class PineconeCompatibleIndex:
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=select_columns,
+            select_columns=[sql_identifier(name) for name in select_columns],
             where_clause=where_clause,
         )
 
@@ -614,7 +614,7 @@ class PineconeCompatibleIndex:
             query_vector=vector,
             distance_type=self._distance_type(index_info),
             limit=top_k,
-            select_columns=select_columns,
+            select_columns=[sql_identifier(name) for name in select_columns],
             where_clause=where_clause,
         )
 
@@ -678,7 +678,7 @@ class PineconeCompatibleIndex:
 
             id_column = self._get_id_column()
             placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{id_column} IN ({placeholders})"
+            where_condition = f"{sql_identifier(id_column)} IN ({placeholders})"
 
             sql, params = build_delete_query(
                 table_name=self.table_name, where_conditions=[where_condition], where_params=ids
@@ -713,7 +713,7 @@ class PineconeCompatibleIndex:
 
             id_column = await self._get_id_column_async()
             placeholders = ",".join(["?" for _ in ids])
-            where_condition = f"{id_column} IN ({placeholders})"
+            where_condition = f"{sql_identifier(id_column)} IN ({placeholders})"
 
             sql, params = build_delete_query(
                 table_name=self.table_name, where_conditions=[where_condition], where_params=ids
