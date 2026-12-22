@@ -212,20 +212,12 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 			if err = ctr.nextWindow(timeWin, proc); err != nil {
 				return result, err
 			}
-			ctr.status = fill
 
 		case nextBatch:
 			if ctr.curVecIdx < ctr.i-1 {
 				ctr.curVecIdx++
 				ctr.curRowIdx = 0
 				ctr.status = fill
-				break
-			}
-
-			if ctr.last {
-				ctr.wStart = append(ctr.wStart, ctr.left)
-				ctr.wEnd = append(ctr.wEnd, ctr.right)
-				ctr.status = flush
 				break
 			}
 
@@ -239,15 +231,15 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 					ctr.status = flush
 					break
 				}
+				// Equality still requires another window, even at a batch boundary.
 				if ctr.preVecIdx == ctr.i-1 &&
-					ctr.preRowIdx == ctr.tsVec[ctr.preVecIdx].Length()-1 {
+					ctr.preRowIdx == ctr.tsVec[ctr.preVecIdx].Length()-1 &&
+					ctr.lastVal < ctr.nextLeft {
 					ctr.last = true
-					if ctr.lastVal < ctr.nextLeft {
-						ctr.wStart = append(ctr.wStart, ctr.left)
-						ctr.wEnd = append(ctr.wEnd, ctr.right)
-						ctr.status = flush
-						break
-					}
+					ctr.wStart = append(ctr.wStart, ctr.left)
+					ctr.wEnd = append(ctr.wEnd, ctr.right)
+					ctr.status = flush
+					break
 				}
 				ctr.status = nextWindow
 				break
@@ -308,7 +300,6 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				ctr.partIdx = -1
 				ctr.group = -1
 				ctr.withoutFill = true
-				ctr.partEnd = false
 				ctr.partitionBreak = false
 				ctr.partitionWindows = 0
 				ctr.status = firstWindow
@@ -325,9 +316,8 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				// normal terminal cleanup path.
 				ctr.freeAgg()
 				ctr.aggs = replacements
-				ctr.status = nextWindow
 				ctr.group = 0
-				ctr.withoutFill = true
+				ctr.status = fill
 			}
 
 			result.Batch = ctr.bat
@@ -496,21 +486,27 @@ func (ctr *container) nextWindow(t *TimeWin, proc *process.Process) error {
 	ctr.setWindow(ctr.nextLeft, t, proc)
 	ctr.curVecIdx = ctr.preVecIdx
 	ctr.curRowIdx = ctr.preRowIdx
+	ctr.withoutFill = true
+	ctr.status = fill
 
 	if emit {
+		ctr.partitionWindows++
+		if err := ctr.accountGapFillWindow(t); err != nil {
+			return err
+		}
+		// The completed window belongs to this batch. At capacity the
+		// replacement executors provide group zero for the next window.
+		if len(ctr.wStart) >= maxTimeWindowRows {
+			ctr.status = flush
+			return nil
+		}
 		for _, ag := range ctr.aggs {
 			if err := ag.GroupGrow(1); err != nil {
 				return err
 			}
 		}
 		ctr.group++
-		ctr.partitionWindows++
-		if err := ctr.accountGapFillWindow(t); err != nil {
-			return err
-		}
 	}
-	// See firstWindow: the new window is empty until a row lands in it.
-	ctr.withoutFill = true
 	return nil
 }
 
@@ -607,7 +603,6 @@ func (ctr *container) fillRows(t *TimeWin, proc *process.Process) error {
 		// where to resume and fall through to the same slide-to-exhaustion
 		// logic that end-of-stream uses.
 		if len(ctr.partExe) > 0 && !ctr.samePartition(ctr.curVecIdx, ctr.curRowIdx, ctr.partIdx, ctr.partRow) {
-			ctr.partEnd = true
 			ctr.breakVecIdx = ctr.curVecIdx
 			ctr.breakRowIdx = ctr.curRowIdx
 			partBreak = true
@@ -658,13 +653,7 @@ func (ctr *container) fillRows(t *TimeWin, proc *process.Process) error {
 			ctr.status = fill
 			return nil
 		}
-		if ctr.group > maxTimeWindowRows {
-			ctr.wStart = append(ctr.wStart, ctr.left)
-			ctr.wEnd = append(ctr.wEnd, ctr.right)
-			ctr.status = flush
-		} else {
-			ctr.status = nextWindow
-		}
+		ctr.status = nextWindow
 	default:
 		ctr.lastVal = ctr.windowValue(ctr.curVecIdx, cnt-1)
 		ctr.status = nextBatch

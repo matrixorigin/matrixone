@@ -274,6 +274,40 @@ func TestGapFillGeneratesOnlyInteriorBuckets(t *testing.T) {
 	}
 }
 
+func TestGapFillAcrossResultBatches(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	const step = types.Datetime(types.MicroSecsPerSec)
+	start := mustDatetime(t, "2026-01-01 00:00:00")
+	// The last input lands exactly on the first start of a new batch,
+	// once before a partition change and once at end of stream.
+	in := makePartInput(t, proc.Mp(), []row{
+		{start.String(), 1, 1},
+		{(start + 2*maxTimeWindowRows*step).String(), 2, 1},
+		{start.String(), 3, 2},
+		{(start + maxTimeWindowRows*step).String(), 4, 2},
+	})
+	arg := newPartArg(t, proc, step, true)
+	arg.Interval = 2 * step
+	arg.GapFill = true
+	starts, sums, parts := runPartArg(t, arg, proc, in)
+	require.Len(t, starts, 3*maxTimeWindowRows+2)
+	for i, ts := range starts {
+		part, offset := int64(1), i
+		if i > 2*maxTimeWindowRows {
+			part, offset = 2, i-(2*maxTimeWindowRows+1)
+		}
+		if parts[i] != part || ts != start+types.Datetime(offset)*step {
+			t.Fatalf("unexpected window at row %d: partition %d, start %s", i, parts[i], ts)
+		}
+	}
+	require.Equal(t, []int64{2, 2, 3}, sums[2*maxTimeWindowRows-1:2*maxTimeWindowRows+2])
+	require.Equal(t, []int64{4, 4}, sums[len(sums)-2:])
+	arg.Free(proc, false, nil)
+	in.Clean(proc.Mp())
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
 func TestGapFillResourceAccountingLimits(t *testing.T) {
 	arg := &TimeWin{GapFill: true}
 	ctr := container{partitionWindows: maxGapFillRowsPerPartition + 1}
