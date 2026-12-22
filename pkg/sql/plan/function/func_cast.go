@@ -7867,23 +7867,31 @@ func CompatibilityModeFromProcess(proc *process.Process) SQLCompatibilityMode {
 	return SQLCompatibilityMySQL
 }
 
+// newUnreportedCastError is the error for text that is not a number. An explicit
+// CAST creates it for every such row and mostly turns it into a warning. A report
+// records a stack and writes a row to the error log, which is far more work than
+// the CAST. If the error does fail the statement, the statement reports it.
+func newUnreportedCastError(format string, args ...any) error {
+	return moerr.NewInvalidInputf(moerr.NoReportContext(), format, args...)
+}
+
 func parseCastNumericToken(s string) (castNumericToken, error) {
 	trimmed, body, negative, _ := splitCastNumericSign(s)
 	if body == "" {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 	if body[0] == '+' || body[0] == '-' {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 	if strings.IndexFunc(body, unicode.IsSpace) >= 0 {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 
 	base := castNumericRadix(body)
 	if base != 10 {
 		body = body[2:]
 		if body == "" {
-			return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+			return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 		}
 	}
 	return castNumericToken{digits: body, base: base, negative: negative}, nil
@@ -7909,7 +7917,7 @@ func prefixedDigitsToDecimalString(digits string, base int) (string, error) {
 	}
 	var value big.Int
 	if _, ok := value.SetString(digits, base); !ok {
-		return "", moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", digits)
+		return "", newUnreportedCastError("%q is invalid numeric string", digits)
 	}
 	return value.String(), nil
 }
@@ -9239,7 +9247,7 @@ func decimalCastCoefficient(token castNumericToken, width, scale int32, scratch 
 	var facts decimalPrefixFacts
 	prefix, negative, ok := scanDecimalPrefix(s, &facts)
 	if !ok || prefix != s {
-		return nil, false, false, moerr.NewInvalidInputNoCtxf("%q is invalid decimal string", s)
+		return nil, false, false, newUnreportedCastError("%q is invalid decimal string", s)
 	}
 	coefficient, overflow, err := quantizeDecimalCoefficient(facts, width, scale, scratch)
 	return coefficient, negative, overflow, err
