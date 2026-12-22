@@ -15,11 +15,13 @@
 package plan
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -122,6 +124,95 @@ func TestTableDumpDatetimeFractionalRejectsUnprovenBindings(t *testing.T) {
 			_, err := AnalyzeTableDumpBindings(compiler, forged, forged)
 			require.ErrorContains(t, err, "cannot verify bound check expression fractional_boundary")
 			require.True(t, proto.Equal(before, forged), "rejection must not normalize the supplied payload")
+		})
+	}
+}
+
+func TestTableDumpDatetimeFractionalBinaryHexRoundTrip(t *testing.T) {
+	const ddl = "create table legacy_datetime_fractional_binary(id int primary key, u datetime(0), constraint fractional_binary_boundary check(u < _binary '2024-01-01 00:00:00.4'))"
+	const literalText = "2024-01-01 00:00:00.4"
+
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	current := tableDumpDDLCreate(t, compiler, ddl)
+	items := tableDumpExpressions(current)
+	require.Len(t, items, 1)
+	stmt, ast, _, err := parseTableDumpExpression(t.Context(), items[0].origin, "")
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	comparison, ok := ast.(*tree.ComparisonExpr)
+	require.True(t, ok)
+	literal, ok := comparison.Right.(*tree.NumVal)
+	require.True(t, ok)
+	require.Equal(t, tree.P_ScoreBinaryHexnum, literal.ValType,
+		"the released formatter replays a binary string as a hexadecimal introducer")
+	encoded := literal.String()
+	require.GreaterOrEqual(t, len(encoded), 2)
+	require.Equal(t, "0x", encoded[:2])
+	decoded, err := hex.DecodeString(encoded[2:])
+	require.NoError(t, err)
+	require.Equal(t, literalText, string(decoded))
+
+	legacy, err := bindTableDumpExpression(compiler, current, items[0], ast, 0,
+		tableDumpBindingPreDatetimeFractionalComparison, &tableDumpDefaultSession{})
+	require.NoError(t, err)
+	historical := DeepCopyTableDef(current, true)
+	historical.Checks[0].Check = legacy
+	oldCast := historical.Checks[0].Check.GetF().Args[1]
+	newCast := current.Checks[0].Check.GetF().Args[1]
+	require.Zero(t, oldCast.Typ.Scale)
+	require.Equal(t, int32(6), newCast.Typ.Scale)
+	require.False(t, sameTableDumpBoundExpression(oldCast, newCast))
+	require.Equal(t, planpb.StringLiteralForm_STRING_LITERAL_BINARY_INTRODUCER,
+		oldCast.GetF().Args[0].GetLit().LiteralForm)
+	require.Equal(t, literalText, oldCast.GetF().Args[0].GetLit().GetSval())
+
+	historicalBefore := proto.Clone(historical).(*planpb.TableDef)
+	sensitive, err := AnalyzeTableDumpBindings(compiler, historical, historical)
+	require.NoError(t, err, "DUMP must verify a historical binary-introducer expression")
+	require.True(t, sensitive)
+	require.True(t, proto.Equal(historicalBefore, historical),
+		"verification must preserve the historical catalog bytes")
+
+	currentBefore := proto.Clone(current).(*planpb.TableDef)
+	for _, pair := range [][2]*planpb.TableDef{
+		{current, current},
+		{historical, current},
+		{current, historical},
+	} {
+		target := DeepCopyTableDef(pair[0], true)
+		supplied := DeepCopyTableDef(pair[1], true)
+		_, err = AnalyzeTableDumpBindings(compiler, target, supplied)
+		require.NoError(t, err, "fresh and historical bound payloads must both restore")
+	}
+	require.True(t, proto.Equal(currentBefore, current),
+		"fresh definition verification must not mutate its payload")
+	restored := DeepCopyTableDef(historical, true)
+	_, err = AnalyzeTableDumpBindings(compiler, current, restored)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(historical.Checks[0].Check, restored.Checks[0].Check),
+		"restore must retain the historical binary CHECK write semantics")
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*planpb.TableDef)
+	}{
+		{name: "forged decoded literal", mutate: func(def *planpb.TableDef) {
+			lit := def.Checks[0].Check.GetF().Args[1].GetF().Args[0].GetLit()
+			lit.Value = &planpb.Literal_Sval{Sval: "2024-01-01 00:00:00.5"}
+		}},
+		{name: "malformed cast", mutate: func(def *planpb.TableDef) {
+			def.Checks[0].Check.GetF().Args[1].GetF().Args = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forged := DeepCopyTableDef(historical, true)
+			tc.mutate(forged)
+			before := proto.Clone(forged).(*planpb.TableDef)
+			_, err := AnalyzeTableDumpBindings(compiler, forged, forged)
+			require.ErrorContains(t, err, "cannot verify bound check expression fractional_binary_boundary")
+			require.True(t, proto.Equal(before, forged),
+				"rejection must not normalize the supplied payload")
 		})
 	}
 }

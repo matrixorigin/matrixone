@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"iter"
 	"math"
@@ -89,12 +90,29 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 		v.hasColumn = true
 	}
 	if literal, ok := e.(*tree.NumVal); ok {
+		var text string
 		switch literal.ValType {
 		case tree.P_char, tree.P_ScoreBinary:
+			text = literal.String()
+		case tree.P_ScoreBinaryHexnum:
+			// Mode-independent formatting persists _binary text as _binary 0x....
+			// Decode the same bytes the binder will see before probing the value.
+			encoded := literal.String()
+			if len(encoded) >= 2 {
+				digits := encoded[2:]
+				if len(digits)%2 != 0 {
+					digits = "0" + digits
+				}
+				if decoded, err := hex.DecodeString(digits); err == nil {
+					text = string(decoded)
+				}
+			}
+		}
+		if text != "" {
 			// Any fractional value that can change at a column's scale also
 			// changes at scale zero. Use the production decision only to bound
 			// the candidate census; exact rebinding still proves the full tree.
-			probe := makePlan2StringConstExprWithType(literal.String())
+			probe := makePlan2StringConstExprWithType(text)
 			promote, _ := datetimeStringLiteralPromotion(probe, 0)
 			v.hasDatetimeFractionalString = v.hasDatetimeFractionalString || promote
 		}
