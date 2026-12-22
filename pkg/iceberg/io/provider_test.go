@@ -394,7 +394,7 @@ func TestProviderObjectReaderReleasesReadBuffer(t *testing.T) {
 		err  error
 	}{
 		{"success", nil},
-		{"partial read", errors.New("read interrupted")},
+		{"partial read", api.NewError(api.ErrObjectIO, "read interrupted", nil)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := &trackedReadBuffer{payload: []byte("abc")}
