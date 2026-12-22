@@ -451,22 +451,34 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 		require.NoError(t, err)
 		cn1, err := c.GetCNService(1)
 		require.NoError(t, err)
-		open := func(user string, port int64) *sql.DB {
+		open := func(t *testing.T, user string, port int64) *sql.DB {
+			t.Helper()
 			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
-		sys := open("dump", cn0.GetServiceConfig().CN.Frontend.Port)
-		const account = "issue_29399_scope"
-		defer func() {
+		closeDB := func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			if err := db.Close(); err != nil {
+				t.Errorf("close SQL pool: %v", err)
+			}
+		}
+		sys := open(t, "dump", cn0.GetServiceConfig().CN.Frontend.Port)
+		// Register sys first so all fixture cleanup defers run before it closes.
+		defer closeDB(t, sys)
+		cleanupSQL := func(t *testing.T, statement string) {
+			t.Helper()
 			cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
-			_, err := sys.ExecContext(cleanup, "drop account if exists "+account)
-			require.NoError(t, err)
-		}()
+			if _, err := sys.ExecContext(cleanup, statement); err != nil {
+				t.Errorf("cleanup %q: %v", statement, err)
+			}
+		}
+		const account = "issue_29399_scope"
+		defer cleanupSQL(t, "drop account if exists "+account)
 		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
-		admin := open(account+"#admin", cn0.GetServiceConfig().CN.Frontend.Port)
+		admin := open(t, account+"#admin", cn0.GetServiceConfig().CN.Frontend.Port)
+		defer closeDB(t, admin)
 		for _, stmt := range []string{
 			"create database allowed", "create database denied",
 			"create table allowed.t(id int)", "create table denied.t(id int)",
@@ -478,7 +490,8 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			execSQLRequire(t, ctx, admin, stmt)
 		}
 		syncAuthenticatedClusterCommit(t, ctx, c)
-		user := open(account+"#u#reader", cn1.GetServiceConfig().CN.Frontend.Port)
+		user := open(t, account+"#u#reader", cn1.GetServiceConfig().CN.Frontend.Port)
+		defer closeDB(t, user)
 		conn, err := user.Conn(ctx)
 		require.NoError(t, err)
 		defer conn.Close()
@@ -544,12 +557,7 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			const snapshot = "issue_29399_scope_membership"
 			execSQLRequire(t, ctx, admin, "revoke reader from u")
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			defer func() {
-				cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
-				defer done()
-				_, err := sys.ExecContext(cleanup, "drop snapshot if exists "+snapshot)
-				require.NoError(t, err)
-			}()
+			defer cleanupSQL(t, "drop snapshot if exists "+snapshot)
 			execSQLRequire(t, ctx, sys, "create snapshot "+snapshot+" for account "+account)
 			execSQLRequire(t, ctx, admin, "grant reader to u")
 			syncAuthenticatedClusterCommit(t, ctx, c)
@@ -569,7 +577,9 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			execSQLRequire(t, ctx, admin, "grant select on table allowed.t to public")
 			execSQLRequire(t, ctx, admin, "create user public_u identified by '111'")
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			public, err := open(account+"#public_u#public", cn1.GetServiceConfig().CN.Frontend.Port).Conn(ctx)
+			publicDB := open(t, account+"#public_u#public", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, publicDB)
+			public, err := publicDB.Conn(ctx)
 			require.NoError(t, err)
 			defer public.Close()
 			require.NoError(t, public.QueryRowContext(ctx, "select id from allowed.t").Scan(&count))
@@ -577,7 +587,8 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			// The DROP commits on CN0. Authorization on CN1 uses its own applied
 			// snapshot, so test the retained session after that commit is visible.
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			observer := open(account+"#admin", cn1.GetServiceConfig().CN.Frontend.Port)
+			observer := open(t, account+"#admin", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, observer)
 			var users int
 			require.NoError(t, observer.QueryRowContext(ctx,
 				"select count(*) from mo_catalog.mo_user where user_name = 'public_u'").Scan(&users))
@@ -590,14 +601,9 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 			defer cancel()
 			const source, target, snapshot = "issue_29399_identity_source", "issue_29399_identity_target", "issue_29399_identity"
-			defer func() {
-				cleanup, done := context.WithTimeout(context.Background(), 30*time.Second)
-				defer done()
-				for _, q := range []string{"drop snapshot if exists " + snapshot, "drop account if exists " + target, "drop account if exists " + source} {
-					_, err := sys.ExecContext(cleanup, q)
-					require.NoError(t, err)
-				}
-			}()
+			defer cleanupSQL(t, "drop account if exists "+source)
+			defer cleanupSQL(t, "drop account if exists "+target)
+			defer cleanupSQL(t, "drop snapshot if exists "+snapshot)
 			var old []*sql.Conn
 			var oldAdmin *sql.Conn
 			cn2, err := c.GetCNService(2)
@@ -609,7 +615,8 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 					adminName, roleName, userName = "target_admin", "guest", "target_user"
 				}
 				execSQLRequire(t, ctx, sys, "create account "+name+" admin_name '"+adminName+"' identified by '111'")
-				a := open(name+"#"+adminName, cn0.GetServiceConfig().CN.Frontend.Port)
+				a := open(t, name+"#"+adminName, cn0.GetServiceConfig().CN.Frontend.Port)
+				defer closeDB(t, a)
 				for _, q := range []string{"create database app", "create table app.secret(id int)", "create table app.visible(id int)", "insert into app.secret values(42)", "insert into app.visible values(1)", "create role " + roleName, "create user " + userName + " identified by '111'", "grant connect on account * to " + roleName, "grant " + roleName + " to " + userName, "grant select on table app.visible to " + roleName} {
 					execSQLRequire(t, ctx, a, q)
 				}
@@ -622,7 +629,9 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 					require.NoError(t, a.QueryRowContext(ctx, "select role_id from mo_catalog.mo_role where role_name = ?", roleName).Scan(&targetRoleID))
 					syncAuthenticatedClusterCommit(t, ctx, c)
 					for _, port := range []int64{cn1.GetServiceConfig().CN.Frontend.Port, cn2.GetServiceConfig().CN.Frontend.Port} {
-						conn, err := open(name+"#"+userName+"#"+roleName, port).Conn(ctx)
+						readerDB := open(t, name+"#"+userName+"#"+roleName, port)
+						defer closeDB(t, readerDB)
+						conn, err := readerDB.Conn(ctx)
 						require.NoError(t, err)
 						defer conn.Close()
 						old = append(old, conn)
@@ -685,7 +694,8 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			require.NoError(t, oldAdmin.QueryRowContext(ctx, "select @auth_native_probe").Scan(&localEffect))
 			require.Zero(t, localEffect, "denied mixed SET partially executed its local assignment")
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			freshAdmin := open(target+"#source_admin#accountadmin", cn1.GetServiceConfig().CN.Frontend.Port)
+			freshAdmin := open(t, target+"#source_admin#accountadmin", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, freshAdmin)
 			require.NoError(t, freshAdmin.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_stages where stage_name='retained_admin_probe'").Scan(&count))
 			require.Zero(t, count, "denied CREATE STAGE mutated the restored catalog")
 			for i, conn := range old {
@@ -699,7 +709,8 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			require.ErrorContains(t, err, "do not have privilege")
 			_, err = oldAdmin.ExecContext(ctx, "revoke select on table app.secret from secret_reader")
 			require.ErrorContains(t, err, "do not have privilege")
-			fresh := open(target+"#source_user#secret_reader", cn1.GetServiceConfig().CN.Frontend.Port)
+			fresh := open(t, target+"#source_user#secret_reader", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, fresh)
 			require.NoError(t, fresh.QueryRowContext(ctx, "select id from app.secret").Scan(&count))
 			require.Equal(t, 42, count)
 		}) {
@@ -750,14 +761,16 @@ func TestIssue29399AuthorizationScopeAndRevokedRole(t *testing.T) {
 			execSQLRequire(t, ctx, admin, "create user replacement identified by '111'")
 			execSQLRequire(t, ctx, admin, "grant reader to replacement")
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			namesake := open(account+"#replacement#reader", cn1.GetServiceConfig().CN.Frontend.Port)
+			namesake := open(t, account+"#replacement#reader", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, namesake)
 			_, err = namesake.ExecContext(ctx, "drop table allowed.owned")
 			require.ErrorContains(t, err, "do not have privilege")
 			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from allowed.t").Scan(&count))
 			execSQLRequire(t, ctx, admin, "drop user u")
 			// The retained session is on CN1; wait until it observes CN0's deletion.
 			syncAuthenticatedClusterCommit(t, ctx, c)
-			observer := open(account+"#admin", cn1.GetServiceConfig().CN.Frontend.Port)
+			observer := open(t, account+"#admin", cn1.GetServiceConfig().CN.Frontend.Port)
+			defer closeDB(t, observer)
 			require.NoError(t, observer.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_user where user_name = 'u'").Scan(&count))
 			require.Zero(t, count)
 			require.ErrorContains(t, conn.QueryRowContext(ctx, "select count(*) from allowed.t").Scan(&count), "do not have privilege")
