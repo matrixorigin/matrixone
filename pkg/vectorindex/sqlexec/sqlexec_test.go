@@ -149,13 +149,36 @@ func TestProcessBackedSQLPropagatesCNLabels(t *testing.T) {
 	require.Equal(t, "tp", capturing.txnLabels[0]["role"])
 }
 
-type exactSearchExecutor struct {
+type callbackSQLExecutor struct {
 	MockSQLExecutor
 	exec func(context.Context, executor.Options) (executor.Result, error)
 }
 
-func (e *exactSearchExecutor) Exec(ctx context.Context, _ string, opts executor.Options) (executor.Result, error) {
+func (e *callbackSQLExecutor) Exec(ctx context.Context, _ string, opts executor.Options) (executor.Result, error) {
 	return e.exec(ctx, opts)
+}
+
+func TestBackgroundSQLStatementOwnership(t *testing.T) {
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(t.Name(), rt)
+	defer moruntime.RemoveServiceBasedRuntime(t.Name(), rt)
+
+	var calls []executor.Options
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &callbackSQLExecutor{exec: func(_ context.Context, opts executor.Options) (executor.Result, error) {
+		calls = append(calls, opts)
+		return executor.Result{}, nil
+	}})
+	txn := &txnStartTestOperator{}
+	for _, op := range []client.TxnOperator{nil, txn} {
+		proc := NewSqlProcessWithContext(NewSqlContext(t.Context(), t.Name(), op, 0, nil))
+		_, err := RunSql(proc, "select 1")
+		require.NoError(t, err)
+	}
+	require.Len(t, calls, 2)
+	require.Nil(t, calls[0].Txn())
+	require.False(t, calls[0].DisableIncrStatement())
+	require.Same(t, txn, calls[1].Txn())
+	require.True(t, calls[1].DisableIncrStatement())
 }
 
 func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
@@ -173,7 +196,7 @@ func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
 	sqlproc.IvfMembershipFilter = []byte("old filter")
 	keys := []byte{0, 0x27, 0x5c, 0x80, 0xff}
 	called := false
-	exec := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+	exec := &callbackSQLExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
 		called = true
 		require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
 		require.Nil(t, ctx.Value(defines.IvfMembershipFilter{}))
@@ -366,7 +389,7 @@ func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 	calls := 0
 	var native bool
-	capture := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+	capture := &callbackSQLExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
 		calls++
 		if native {
 			require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
