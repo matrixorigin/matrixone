@@ -1406,14 +1406,8 @@ read_disk_cache:
 			forceMinimalRangeRead = true
 		}
 	}
-	// An exact read reads its entries apart when one range around them holds other bytes,
-	// or when an active BoundedColumnPrefetch read mixes distinct per-column bounds.
-	splitDistinctBounds := vector.Policy.Any(ColumnPrefetch) &&
-		vector.Policy.Any(BoundedColumnPrefetch) &&
-		!vector.Policy.Any(ExactRead) &&
-		vector.hasDistinctPrefetchBounds()
-	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead &&
-		(vector.sparse() || splitDistinctBounds) {
+	// An exact read reads its entries apart when one range around them holds other bytes.
+	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead && vector.sparse() {
 		forcePerEntryRangeRead = true
 	}
 	// An exact read takes the bytes fills of its cache read from them, and a stream reads
@@ -1599,10 +1593,10 @@ var errReadApart = moerr.NewInternalErrorNoCtx("fileservice: read entries apart"
 // planStorage returns the groups the entries of vector not done read object storage in,
 // in order: with apart, each entry alone, by offset; with a streamed entry beside other
 // entries, the entries that do not stream, if any, then each streamed entry alone;
-// otherwise all of them.
+// otherwise keep contiguous entries together except where a column tile expands.
 // minimal is set on every group but the entries read alone, which read only their own
 // range.
-func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup {
+func (s *S3FS) planStorage(ctx context.Context, vector *IOVector, minimal, apart bool) []storageGroup {
 	var undone []int
 	for i := range vector.Entries {
 		if !vector.Entries[i].done {
@@ -1622,6 +1616,12 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 		})
 		return alone(undone)
 	}
+	if len(undone) > 1 && vector.Policy.Any(BoundedColumnPrefetch) &&
+		vector.hasDistinctPrefetchBounds() && s.sourcesFor(ctx, vector).window {
+		if unit := s.diskCache.boundedPrefetchUnit(vector); unit > 0 {
+			return planBoundedColumns(vector.Entries, undone, unit)
+		}
+	}
 	var joined, streamed []int
 	for _, i := range undone {
 		if vector.Entries[i].streams() {
@@ -1639,15 +1639,45 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 	return []storageGroup{{entries: undone, minimal: minimal}}
 }
 
+// planBoundedColumns isolates only entries whose column-relative tile adds bytes.
+// Adjacent complete columns can share one exact GET even next to a partial column.
+func planBoundedColumns(entries []IOEntry, indices []int, unit int64) []storageGroup {
+	slices.SortStableFunc(indices, func(a, b int) int {
+		return cmp.Compare(entries[a].Offset, entries[b].Offset)
+	})
+	var groups []storageGroup
+	start := 0
+	for j, i := range indices {
+		e := &entries[i]
+		b := e.PrefetchBounds
+		if e.Size >= unit || !validPrefetchBounds(b, e.Offset, e.Size) {
+			continue
+		}
+		end := e.Offset + e.Size
+		if (e.Offset-b.Offset)%unit == 0 && end == b.Offset+b.Size {
+			continue
+		}
+		if j > start {
+			groups = append(groups, storageGroup{entries: indices[start:j], minimal: true})
+		}
+		groups = append(groups, storageGroup{entries: indices[j : j+1], minimal: true, alone: true})
+		start = j + 1
+	}
+	if start < len(indices) {
+		groups = append(groups, storageGroup{entries: indices[start:], minimal: true})
+	}
+	return groups
+}
+
 // readStorage reads the entries of vector not done from object storage, the groups of
 // planStorage in order, a streamed entry by readStream, the others by read; a group read
 // finds to read entry by entry is planned again so. Once a group proved the object
-// readable, a 416 for an entry read alone past its first byte is a short object: a group
+// readable, a 416 for a later group past its first byte is a short object: a group
 // of several entries proves it from the least offset of its entries, an entry read alone
 // that does not stream from its offset. With short416, a 416 for any read is a short
 // object.
 func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart, short416 bool) error {
-	groups := s.planStorage(vector, minimal, apart)
+	groups := s.planStorage(ctx, vector, minimal, apart)
 	// The groups that do not stream are read first; the streamed entries then take their
 	// slots at once, so caller code those groups run may open streams of its own.
 	streams := func(g storageGroup) bool { return vector.Entries[g.entries[0]].streams() }
@@ -1691,7 +1721,7 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}
-		later := short416 || g.alone && sub.Entries[0].Offset > validated
+		later := short416 || sub.Entries[0].Offset > validated
 		var err error
 		if sub.streams() {
 			i := g.entries[0]

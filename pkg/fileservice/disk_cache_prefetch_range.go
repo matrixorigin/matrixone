@@ -104,18 +104,30 @@ func validPrefetchBounds(bounds PrefetchRange, offset, size int64) bool {
 	return bounds.Offset <= offset && offset+size <= bounds.Offset+bounds.Size
 }
 
-// boundedPrefetchWindow returns the column-relative tile width and column bounds for a
-// miss-time BoundedColumnPrefetch read, or false when the read must stay exact.
-func (d *DiskCache) boundedPrefetchWindow(vector *IOVector, lo, hi int64) (int64, PrefetchRange, bool) {
+func (d *DiskCache) boundedPrefetchUnit(vector *IOVector) int64 {
 	if !d.prefetchRange.on {
-		return 0, PrefetchRange{}, false
+		return 0
 	}
 	if !vector.Policy.Any(ColumnPrefetch) || !vector.Policy.Any(BoundedColumnPrefetch) ||
 		vector.Policy.Any(SkipDiskCacheReads, SkipDiskCacheWrites, ExactRead) ||
 		!vector.Policy.CacheIOEntry() {
-		return 0, PrefetchRange{}, false
+		return 0
 	}
 	if path, err := ParsePath(vector.FilePath); err != nil || strings.Contains(pathpkg.Clean(path.File), "/") {
+		return 0
+	}
+	unit := int64(boundedColumnPrefetchMax)
+	if d.prefetchRange.fixed > 0 {
+		unit = min(d.prefetchRange.fixed, boundedColumnPrefetchMax)
+	}
+	return unit
+}
+
+// boundedPrefetchWindow returns the column-relative tile width and column bounds for a
+// miss-time BoundedColumnPrefetch read, or false when the read must stay exact.
+func (d *DiskCache) boundedPrefetchWindow(vector *IOVector, lo, hi int64) (int64, PrefetchRange, bool) {
+	unit := d.boundedPrefetchUnit(vector)
+	if unit == 0 {
 		return 0, PrefetchRange{}, false
 	}
 	var bounds PrefetchRange
@@ -138,11 +150,7 @@ func (d *DiskCache) boundedPrefetchWindow(vector *IOVector, lo, hi int64) (int64
 	if !seen {
 		return 0, PrefetchRange{}, false
 	}
-	unit := int64(boundedColumnPrefetchMax)
-	if d.prefetchRange.fixed > 0 {
-		unit = min(d.prefetchRange.fixed, boundedColumnPrefetchMax)
-	}
-	if unit <= 0 || lo < bounds.Offset || hi <= lo || hi > bounds.Offset+bounds.Size {
+	if lo < bounds.Offset || hi <= lo || hi > bounds.Offset+bounds.Size {
 		return 0, PrefetchRange{}, false
 	}
 	if hi-lo >= unit {

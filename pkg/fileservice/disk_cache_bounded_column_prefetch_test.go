@@ -273,6 +273,66 @@ func TestBoundedColumnPrefetchGuardsAndCaps(t *testing.T) {
 		require.Equal(t, int64(64)+boundedColumnPrefetchMax, reads[0].end)
 	})
 
+	for _, tc := range []struct {
+		name    string
+		count   int
+		skip    Policy
+		partial bool
+	}{
+		{name: "adjacent_complete_pair", count: 2},
+		{name: "adjacent_complete_eight", count: 8},
+		{name: "adjacent_partial_without_disk_cache", count: 2, skip: SkipDiskCache, partial: true},
+		{name: "adjacent_partial_without_disk_writes", count: 2, skip: SkipDiskCacheWrites, partial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, s, data, _ := jpUnitFS(t, unit, objSize)
+			policy := SkipFullFilePreloads | SkipMemoryCache | ColumnPrefetch | BoundedColumnPrefetch | tc.skip
+			entries := make([]IOEntry, tc.count)
+			const size = 128 << 10
+			for i := range entries {
+				offset := int64(64 + i*size)
+				entries[i] = IOEntry{Offset: offset, Size: size, PrefetchBounds: PrefetchRange{Offset: offset, Size: size}}
+			}
+			if tc.partial {
+				entries[0].Offset += size / 2
+				entries[0].Size /= 2
+				entries[1].Size /= 2
+			}
+			got := boundedColumnRead(t, fs, "object", policy, entries)
+			for i, e := range entries {
+				require.Equal(t, data[e.Offset:e.Offset+e.Size], got[i])
+			}
+			probeWaitIdle(t, fs)
+			reads := s.readsOf(fs.pathToKey("object"))
+			require.Len(t, reads, 1)
+			require.Equal(t, entries[0].Offset, reads[0].start)
+			last := entries[len(entries)-1]
+			require.Equal(t, last.Offset+last.Size, reads[0].end)
+		})
+	}
+
+	t.Run("adjacent_complete_pair_then_partial_column", func(t *testing.T) {
+		fs, s, data, _ := jpUnitFS(t, unit, objSize)
+		policy := Policy(SkipFullFilePreloads | SkipMemoryCache | ColumnPrefetch | BoundedColumnPrefetch)
+		const size = 128 << 10
+		entries := []IOEntry{
+			{Offset: 0, Size: size, PrefetchBounds: PrefetchRange{Size: size}},
+			{Offset: size, Size: size, PrefetchBounds: PrefetchRange{Offset: size, Size: size}},
+			{Offset: 2 * size, Size: size / 2, PrefetchBounds: PrefetchRange{Offset: 2 * size, Size: size}},
+		}
+		got := boundedColumnRead(t, fs, "object", policy, entries)
+		for i, e := range entries {
+			require.Equal(t, data[e.Offset:e.Offset+e.Size], got[i])
+		}
+		probeWaitIdle(t, fs)
+		reads := s.readsOf(fs.pathToKey("object"))
+		require.Len(t, reads, 2)
+		require.Equal(t, int64(0), reads[0].start)
+		require.Equal(t, int64(2*size), reads[0].end)
+		require.Equal(t, int64(2*size), reads[1].start)
+		require.Equal(t, int64(3*size), reads[1].end)
+	})
+
 	t.Run("touching_boundary_blocks_of_distinct_columns_split_per_entry", func(t *testing.T) {
 		fs, s, data, _ := jpUnitFS(t, unit, objSize)
 		key := fs.pathToKey("object")
@@ -373,8 +433,11 @@ func TestBoundedColumnPrefetchConcurrencyPartialCacheFileBackedAndShortObject(t 
 		case <-time.After(5 * time.Second):
 			t.Fatal("first reader did not receive already-streamed prefix bytes")
 		}
-		// e2 waits on the same tile fill without starting a second S3 GET.
-		require.Never(t, func() bool { return len(s.readsOf(key)) > 1 }, 100*time.Millisecond, time.Millisecond)
+		// Only e2 can be waiting for bytes after e1 has returned.
+		diskPath := fs.diskCache.objectKey("object")
+		require.Eventually(t, func() bool {
+			return memoryWaiters(fs, diskPath) == 1
+		}, 5*time.Second, time.Millisecond, "second reader must join the stalled tile")
 		release()
 
 		select {
