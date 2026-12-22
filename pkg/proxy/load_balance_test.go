@@ -104,22 +104,45 @@ func TestLoadAwareRegistration(t *testing.T) {
 }
 
 func TestLoadAwareHotSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		full  string
+		empty string
+	}{
+		{name: "two CNs", full: "b"},
+		{name: "expansion with full CN first", full: "b", empty: "c"},
+		{name: "expansion with empty CN first", full: "c", empty: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testLoadAwareHotSessions(t, tc.full, tc.empty)
+		})
+	}
+}
+
+func testLoadAwareHotSessions(t *testing.T, full, empty string) {
 	m := newConnManager()
 	q := make(chan transferRequest, 1)
 	r := &rebalancer{connManager: m, interval: time.Second, queue: q, tolerance: .3}
 	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
 	withLoadBalancing(nil)(r)
-	ids := []string{"b", "a"}
+	ids := []string{full, "a"}
+	active := map[string]int{"a": 3, full: 1}
+	target := full
+	if empty != "" {
+		ids = append(ids, empty)
+		active["a"], active[full] = 2, 0
+		target = empty
+	}
 	id := poolKey(ids)
 	p := newPoolLoad(ids)
-	for _, node := range ids {
+	for _, node := range []string{"a", full} {
 		for i := range 4 {
 			cn := &CNServer{uuid: node, hash: "g"}
 			tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
 			tu.mu.started = true
 			tu.mu.sc = &mockServerConn{cn: cn}
 			m.connect(cn, tu)
-			if i == 0 || node == "a" && i < 3 {
+			if i < active[node] {
 				tu.completed.Store(10)
 			}
 		}
@@ -129,13 +152,14 @@ func TestLoadAwareHotSessions(t *testing.T) {
 	}
 	h := r.balancePool(id, p, poolHistory{}, 2)
 	require.Equal(t, "a", h.hot)
+	require.Equal(t, target, h.cold)
 	h = r.balancePool(id, p, h, 2)
 	r.balancePool(id, p, h, 2)
 	moved := 0
 	for _, s := range p.sessions {
 		if plan := s.t.claimActiveMove(); plan != nil {
 			require.Equal(t, "a", plan.source)
-			require.Equal(t, "b", plan.target)
+			require.Equal(t, target, plan.target)
 			require.True(t, s.t.validMove(plan))
 			moved++
 		}

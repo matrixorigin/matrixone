@@ -202,6 +202,31 @@ func extremes(counts map[string]int) (hot, cold string) {
 	return
 }
 
+func (r *rebalancer) activeDestination(p *poolLoad, limits map[LabelHash]int, source string, minActive int, minRequests uint64) string {
+	groups := make(map[LabelHash]struct{})
+	for _, s := range p.sessions {
+		if s.source == source && s.requests >= minRequests {
+			groups[s.hash] = struct{}{}
+		}
+	}
+
+	// Apply the UUID tie-break only to equally cold CNs that can take an
+	// active session without exceeding its label group's limit.
+	var target string
+	for id, n := range p.active {
+		if n != minActive || (target != "" && id >= target) || r.avoidMove(source, id) {
+			continue
+		}
+		for h := range groups {
+			if p.groups[h][id] < limits[h] {
+				target = id
+				break
+			}
+		}
+	}
+	return target
+}
+
 func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRequests uint64) poolHistory {
 	now := time.Now()
 	if now.Before(prev.cooldown) {
@@ -222,7 +247,8 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	}
 	hot, cold := extremes(p.active)
 	if p.active[hot]-p.active[cold] >= 2 {
-		if r.avoidMove(hot, cold) {
+		cold = r.activeDestination(p, limits, hot, p.active[cold], minRequests)
+		if cold == "" {
 			return poolHistory{}
 		}
 		if prev.hot != hot || prev.cold != cold {
