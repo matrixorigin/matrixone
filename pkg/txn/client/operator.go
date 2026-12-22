@@ -2683,7 +2683,9 @@ func (tc *txnOperator) markAbortedIfGeneration(
 	reason error,
 ) bool {
 	tc.mu.Lock()
-	if tc.opts.options.ReadOnly() || string(tc.reset.txnID) != txnID ||
+	// A skipped SQL token can outlive commit. A delayed scan must not
+	// cancel that statement after the transaction has closed.
+	if tc.mu.closed || tc.opts.options.ReadOnly() || string(tc.reset.txnID) != txnID ||
 		!tc.reset.createAt.Equal(createAt) {
 		tc.mu.Unlock()
 		return false

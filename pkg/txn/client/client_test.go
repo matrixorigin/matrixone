@@ -1416,6 +1416,45 @@ func TestRestartTxnDoesNotRetainAbortFlag(t *testing.T) {
 	})
 }
 
+func TestAbortScanDoesNotCancelCommittedSQL(t *testing.T) {
+	for _, method := range []string{"Commit", "WriteAndCommit"} {
+		t.Run(method, func(t *testing.T) {
+			RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				client := tc.(*txnClient)
+				op, err := client.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				sqlCtx, cancelSQL := context.WithCancelCause(ctx)
+				defer cancelSQL(nil)
+				token, err := TryEnterRunSqlWithTokenAndSQLCause(op, cancelSQL, "set autocommit=1")
+				require.NoError(t, err)
+
+				// The scan observes a live transaction, but delivers the fence
+				// after commit and before the frontend releases its own token.
+				cutoff := op.(*txnOperator).reset.createAt.Add(time.Nanosecond)
+				collected := client.collectActiveTxnGenerationsBefore(cutoff)
+				require.Len(t, collected, 1)
+				commitCtx := WithRunSQLSkipToken(sqlCtx, token)
+				if method == "Commit" {
+					require.NoError(t, op.Commit(commitCtx))
+				} else {
+					result, err := op.WriteAndCommit(commitCtx, []txn.TxnRequest{newTNRequest(1, 1)})
+					require.NoError(t, err)
+					if result != nil {
+						result.Release()
+					}
+				}
+
+				marked := collected[0].markAborted(moerr.NewCannotCommitOnInvalidCNNoCtx())
+				require.NoError(t, ExitRunSQLWithCause(op, token, false))
+				require.NoError(t, context.Cause(sqlCtx))
+				require.False(t, marked)
+			})
+		})
+	}
+}
+
 func TestAbortScanDoesNotMarkRestartedGeneration(t *testing.T) {
 	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
