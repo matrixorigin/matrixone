@@ -932,6 +932,31 @@ func TestDefaultFunctionExternalTable(t *testing.T) {
 		require.True(t, fields[1].GetLit().GetIsnull())
 	})
 
+	t.Run("scan columns keep default eligibility across projections", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT DEFAULT(p) FROM (SELECT __mo_filepath AS p FROM ext_defaults) d",
+			"SELECT DEFAULT(d.label) FROM (SELECT p AS label FROM (SELECT __mo_filepath AS p FROM ext_defaults) i) d",
+			"WITH c AS (SELECT __mo_filepath AS p FROM ext_defaults) SELECT DEFAULT(p) FROM c",
+			"SELECT DEFAULT(p) FROM (SELECT __mo_filepath AS p FROM ext_defaults LIMIT 1) d",
+			"SELECT DEFAULT(p) FROM (SELECT result AS p FROM generate_series(1,2) g) d",
+		} {
+			_, err := buildSingleStmt(mock, t, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%s: %v", sql, err)
+		}
+	})
+
+	t.Run("declared fields and new expressions keep their own defaults", func(t *testing.T) {
+		p, err := buildSingleStmt(mock, t, `SELECT DEFAULT(p), DEFAULT(n), DEFAULT(x)
+			FROM (SELECT label AS p, n, CONCAT(__mo_filepath, 'x') AS x FROM ext_defaults LIMIT 1) d`)
+		require.NoError(t, err)
+		q := resolveQueryPlan(p).GetQuery()
+		fields := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
+		require.Len(t, fields, 3)
+		require.Equal(t, "style", fields[0].GetLit().GetSval())
+		require.True(t, fields[1].GetLit().GetIsnull())
+		require.True(t, fields[2].GetLit().GetIsnull())
+	})
+
 	for _, col := range []string{"id", catalog.ExternalFilePath} {
 		_, err := buildSingleStmt(mock, t, "SELECT DEFAULT("+col+") FROM ext_defaults")
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%s: %v", col, err)

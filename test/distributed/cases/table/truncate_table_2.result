@@ -100,6 +100,11 @@ create external table trun_table_03(clo1 tinyint AUTO_INCREMENT,clo2 smallint no
 select default(col11) from trun_table_03 limit 1;
 ➤ default(`col11`)[12,255,0]  𝄀
 style
+select default(p) from (select __mo_filepath as p from trun_table_03) as d;
+Field 'p' doesn't have a default value
+select default(p) from (select col11 as p from trun_table_03) as d limit 1;
+➤ default(`p`)[12,255,0]  𝄀
+style
 select * from  trun_table_03;
 ➤ clo1[-6,8,0]  ¦  clo2[5,16,0]  ¦  clo3[4,32,0]  ¦  clo4[-5,64,0]  ¦  clo5[-6,8,0]  ¦  clo6[5,16,0]  ¦  clo7[4,32,0]  ¦  clo8[-5,64,0]  ¦  col9[7,24,0]  ¦  col10[8,54,0]  ¦  col11[12,-1,0]  ¦  col12[91,64,0]  ¦  col13[93,64,0]  ¦  col14[93,64,0]  ¦  col15[-7,1,0]  ¦  col16[3,5,2]  ¦  col17[12,0,0]  ¦  col18[-1,2147483647,0]  𝄀
 1  ¦  -2  ¦  3  ¦  56  ¦  9  ¦  8  ¦  10  ¦  50  ¦  99.0  ¦  82.99  ¦  yellllow  ¦  1999-11-11  ¦  1999-11-11 12:00:00  ¦  2010-11-11 11:00:00  ¦  0  ¦  23.98  ¦  tttext  ¦  {"a": "3", "b": [0, 1, 2]}  𝄀

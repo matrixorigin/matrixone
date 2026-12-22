@@ -18963,6 +18963,17 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 					Metadata: meta,
 				},
 			}
+			// A single source need not be a catalog field. Record eligibility
+			// here so aliases retain it without changing schema or CTAS lineage.
+			catalogColumn := node.NodeType == plan.Node_TABLE_SCAN
+			if node.NodeType == plan.Node_EXTERNAL_SCAN && node.TableDef.TableType == catalog.SystemExternalRel {
+				// The catalog index predates scan-only fields such as __mo_filepath.
+				pos, declared := node.TableDef.Name2ColIndex[col.Name]
+				catalogColumn = declared && pos == int32(i)
+			}
+			if !catalogColumn {
+				binding.outputColumnProvenance[i].DefaultFuncField = defaultFuncMissingDefault
+			}
 		}
 	} else {
 		// Subquery
