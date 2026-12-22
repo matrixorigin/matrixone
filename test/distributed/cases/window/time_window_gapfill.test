@@ -46,4 +46,17 @@ from readings
 group by pump interval(ts, 1, minute) fill(null)
 order by pump, _wstart;
 
+-- A repeated bucket would turn into an extra non-NULL value after FILL(PREV).
+insert into readings select 'dense', date_add('2026-01-01 00:00:00', interval result second), 1
+from generate_series(0, 8195) g;
+select count(*) as buckets, count(distinct ws) as starts, sum(v) as total
+from (select _wstart as ws, sum(value) as v from readings where pump = 'dense'
+interval(ts, 2, second) sliding(1, second) gapfill(partition) fill(prev)) w;
+
+-- LIMIT can stop before the full range would exceed the partition cap.
+insert into readings values ('sparse', '2026-01-01 00:00:00', 7), ('sparse', '2026-02-01 00:00:00', 9);
+select count(*) as buckets, sum(v) as total
+from (select _wstart, sum(value) as v from readings where pump = 'sparse'
+interval(ts, 1, second) gapfill(partition) fill(prev) limit 2) w;
+
 drop database time_window_gapfill_bvt;

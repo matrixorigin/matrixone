@@ -3,9 +3,9 @@ create database db2;
 use db2;
 CREATE TABLE t1 (a INTEGER PRIMARY KEY, b CHAR(10));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
 insert into t1 values(1, 'ab');
 insert into t1 values(2, 'ac');
 insert into t1 values(3, 'ad');
@@ -16,9 +16,9 @@ a    b
 3    ad
 alter table t1 change a x VARCHAR(20);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    VARCHAR(20)    NO    PRI    null        
-b    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    varchar(20)    NO    PRI    null
+b    char(10)    YES        null
 select * from t1;
 x    b
 1    ab
@@ -27,10 +27,10 @@ x    b
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER PRIMARY KEY, b CHAR(10), c date);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
 insert into t1 values(1, 'ab', '1980-12-17');
 insert into t1 values(2, 'ac', '1981-02-20');
 insert into t1 values(3, 'ad', '1981-02-22');
@@ -41,10 +41,10 @@ a    b    c
 3    ad    1981-02-22
 alter table t1 change a x VARCHAR(20) after b;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-b    CHAR(10)    YES        null        
-x    VARCHAR(20)    NO    PRI    null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+b    char(10)    YES        null
+x    varchar(20)    NO    PRI    null
+c    date    YES        null
 select * from t1;
 b    x    c
 ab    1    1980-12-17
@@ -53,10 +53,10 @@ ad    3    1981-02-22
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER PRIMARY KEY, b CHAR(10), c date);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
 insert into t1 values(1, 'ab', '1980-12-17');
 insert into t1 values(2, 'ac', '1981-02-20');
 insert into t1 values(3, 'ad', '1981-02-22');
@@ -67,10 +67,10 @@ a    b    c
 3    ad    1981-02-22
 alter table t1 change a x VARCHAR(20) after c;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-x    VARCHAR(20)    NO    PRI    null        
+Field    Type    Null    Key    Default    Extra
+b    char(10)    YES        null
+c    date    YES        null
+x    varchar(20)    NO    PRI    null
 select * from t1;
 b    c    x
 ab    1980-12-17    1
@@ -79,10 +79,10 @@ ad    1981-02-22    3
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER, b CHAR(10), c date, PRIMARY KEY(a));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
 insert into t1 values(1, 'ab', '1980-12-17');
 insert into t1 values(2, 'ac', '1981-02-20');
 insert into t1 values(3, 'ad', '1981-02-22');
@@ -93,10 +93,10 @@ a    b    c
 3    ad    1981-02-22
 alter table t1 change b x VARCHAR(20) first;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    VARCHAR(20)    YES        null        
-a    INT(32)    NO    PRI    null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    varchar(20)    YES        null
+a    int    NO    PRI    null
+c    date    YES        null
 select * from t1;
 x    a    c
 ab    1    1980-12-17
@@ -105,11 +105,11 @@ ad    3    1981-02-22
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -120,11 +120,11 @@ a    b    c    d
 3    ad    1981-02-22    500.00
 alter table t1 change b x VARCHAR(20), change d y int unsigned;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-x    VARCHAR(20)    YES        null        
-c    DATE(0)    YES        null        
-y    INT UNSIGNED(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+x    varchar(20)    YES        null
+c    date    YES        null
+y    int unsigned    YES        null
 select * from t1;
 a    x    c    y
 1    ab    1980-12-17    800
@@ -133,11 +133,11 @@ a    x    c    y
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -154,11 +154,11 @@ alter table t1 change b z VARCHAR(20) first, change d m int unsigned after b;
 Unknown column 'b' in 'Columns Set'
 ALTER TABLE t1 CHANGE a a INT NOT NULL;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -166,11 +166,11 @@ a    b    c    d
 3    ad    1981-02-22    500.00
 alter table t1 change b z VARCHAR(20) first, change d m int unsigned after z;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-z    VARCHAR(20)    YES        null        
-m    INT UNSIGNED(32)    YES        null        
-a    INT(32)    NO    PRI    null        
-c    DATE(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+z    varchar(20)    YES        null
+m    int unsigned    YES        null
+a    int    NO    PRI    null
+c    date    YES        null
 select * from t1;
 z    m    a    c
 ab    800    1    1980-12-17
@@ -179,11 +179,11 @@ ad    500    3    1981-02-22
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER, b CHAR(10), c datetime, d decimal(7,2), PRIMARY KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    NO    PRI    null        
-c    DATETIME(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    NO    PRI    null
+c    datetime(0)    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17 11:34:45', 800);
 insert into t1 values(2, 'ac', '1981-02-20 10:34:45', 1600);
 insert into t1 values(3, 'ad', '1981-02-22 09:34:45', 500);
@@ -194,11 +194,11 @@ a    b    c    d
 3    ad    1981-02-22 09:34:45    500.00
 alter table t1 change c x datetime default '2023-06-21 12:34:45' on update CURRENT_TIMESTAMP;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    NO    PRI    null        
-x    DATETIME(0)    YES        2023-06-21 12:34:45        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    NO    PRI    null
+x    datetime(0)    YES        2023-06-21 12:34:45
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    x    d
 1    ab    1980-12-17 11:34:45    800.00
@@ -206,11 +206,11 @@ a    b    x    d
 3    ad    1981-02-22 09:34:45    500.00
 alter table t1 change x y date;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    NO    PRI    null        
-y    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    NO    PRI    null
+y    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    y    d
 1    ab    1980-12-17    800.00
@@ -219,10 +219,10 @@ a    b    y    d
 drop table if exists t1;
 CREATE TABLE t1 (a INTEGER, b CHAR(10), c datetime PRIMARY KEY default '2023-06-21' on update CURRENT_TIMESTAMP);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    YES        null        
-b    CHAR(10)    YES        null        
-c    DATETIME(0)    NO    PRI    2023-06-21        
+Field    Type    Null    Key    Default    Extra
+a    int    YES        null
+b    char(10)    YES        null
+c    datetime(0)    NO    PRI    2023-06-21
 insert into t1 values(1, 'ab', '1980-12-17');
 insert into t1 values(2, 'ac', '1981-02-20');
 insert into t1 values(3, 'ad', '1981-02-22');
@@ -233,10 +233,10 @@ a    b    c
 3    ad    1981-02-22 00:00:00
 alter table t1 change c x date first;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    DATE(0)    NO    PRI    null        
-a    INT(32)    YES        null        
-b    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    date    NO    PRI    null
+a    int    YES        null
+b    char(10)    YES        null
 select * from t1;
 x    a    b
 1980-12-17    1    ab
@@ -244,10 +244,10 @@ x    a    b
 1981-02-22    3    ad
 alter table t1 change x y datetime default '2023-06-21';
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-y    DATETIME(0)    NO    PRI    2023-06-21        
-a    INT(32)    YES        null        
-b    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+y    datetime(0)    NO    PRI    2023-06-21
+a    int    YES        null
+b    char(10)    YES        null
 select * from t1;
 y    a    b
 1980-12-17 00:00:00    1    ab
@@ -256,11 +256,11 @@ y    a    b
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -276,11 +276,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    x    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-x    VARCHAR(20)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+x    varchar(20)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    x    c    d
 1    ab    1980-12-17    800.00
@@ -294,11 +294,11 @@ t1    0    a    2    y    A    0    NULL    NULL    YES                    YES  
 t1    0    y    1    y    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-y    VARCHAR(20)    YES    UNI    null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+y    varchar(20)    YES    UNI    null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    y    c    d
 1    ab    1980-12-17    800.00
@@ -313,11 +313,11 @@ t1    0    y    1    z    A    0    NULL    NULL    YES                    YES  
 t1    0    z    1    z    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-z    VARCHAR(20)    YES    UNI    null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+z    varchar(20)    YES    UNI    null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    z    c    d
 1    ab    1980-12-17    800.00
@@ -326,11 +326,11 @@ a    z    c    d
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -346,11 +346,11 @@ t1    0    a    1    x    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    x    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    b    c    d
 1    ab    1980-12-17    800.00
@@ -363,11 +363,11 @@ t1    0    a    1    x    A    0    NULL    NULL                        YES    n
 t1    0    a    2    y    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    x    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    INT(32)    NO    PRI    null        
-y    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    int    NO    PRI    null
+y    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    y    c    d
 1    ab    1980-12-17    800.00
@@ -376,11 +376,11 @@ x    y    c    d
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2), INDEX(a, b), KEY(c));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES    MUL    null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES    MUL    null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -397,11 +397,11 @@ t1    1    a    2    b    A    0    NULL    NULL    YES                    YES  
 t1    1    c    1    x    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-x    DATETIME(0)    YES    MUL    null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+x    datetime(0)    YES    MUL    null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    x    d
 1    ab    1980-12-17 00:00:00    800.00
@@ -418,11 +418,11 @@ t1    1    a    2    b    A    0    NULL    NULL    YES                    YES  
 t1    1    c    1    y    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-y    VARCHAR(20)    YES    UNI    null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+y    varchar(20)    YES    UNI    null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    y    d
 1    ab    1980-12-17 00:00:00    800.00
@@ -431,11 +431,11 @@ a    b    y    d
 drop table if exists t1;
 create table t1(a int unsigned, b varchar(15) NOT NULL, c date, d decimal(7,2), primary key(a));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT UNSIGNED(32)    NO    PRI    null        
-b    VARCHAR(15)    NO        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int unsigned    NO    PRI    null
+b    varchar(15)    NO        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values (7369,'SMITH','1980-12-17',800);
 insert into t1 values  (7499,'ALLEN','1981-02-20',1600);
 insert into t1 values (7521,'WARD','1981-02-22',1250);
@@ -450,11 +450,11 @@ a    b    c    d
 7654    MARTIN    1981-09-28    1250.00
 alter table t1 change a x int auto_increment;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    INT(32)    NO    PRI    null    auto_increment    
-b    VARCHAR(15)    NO        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    int    NO    PRI    null    auto_increment
+b    varchar(15)    NO        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    b    c    d
 7369    SMITH    1980-12-17    800.00
@@ -464,11 +464,11 @@ x    b    c    d
 7654    MARTIN    1981-09-28    1250.00
 alter table t1 change d y decimal(6,2);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    INT(32)    NO    PRI    null    auto_increment    
-b    VARCHAR(15)    NO        null        
-c    DATE(0)    YES        null        
-y    DECIMAL(6,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    int    NO    PRI    null    auto_increment
+b    varchar(15)    NO        null
+c    date    YES        null
+y    decimal(6,2)    YES        null
 select * from t1;
 x    b    c    y
 7369    SMITH    1980-12-17    800.00
@@ -479,11 +479,11 @@ x    b    c    y
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER, b CHAR(10), c datetime, d decimal(7,2), PRIMARY KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    NO    PRI    null        
-c    DATETIME(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    NO    PRI    null
+c    datetime(0)    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17 11:34:45', 800);
 insert into t1 values(2, 'ac', '1981-02-20 10:34:45', 1600);
 insert into t1 values(3, 'ad', '1981-02-22 09:34:45', 500);
@@ -494,11 +494,11 @@ a    b    c    d
 3    ad    1981-02-22 09:34:45    500.00
 alter table t1 change a x decimal(7,2);
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    DECIMAL(7,2)    NO    PRI    null        
-b    CHAR(10)    NO    PRI    null        
-c    DATETIME(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    decimal(7,2)    NO    PRI    null
+b    char(10)    NO    PRI    null
+c    datetime(0)    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    b    c    d
 1.00    ab    1980-12-17 11:34:45    800.00
@@ -506,11 +506,11 @@ x    b    c    d
 3.00    ad    1981-02-22 09:34:45    500.00
 alter table t1 rename column b to y;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    DECIMAL(7,2)    NO    PRI    null        
-y    CHAR(10)    NO    PRI    null        
-c    DATETIME(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    decimal(7,2)    NO    PRI    null
+y    char(10)    NO    PRI    null
+c    datetime(0)    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    y    c    d
 1.00    ab    1980-12-17 11:34:45    800.00
@@ -518,11 +518,11 @@ x    y    c    d
 3.00    ad    1981-02-22 09:34:45    500.00
 alter table t1 rename column c to z;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-x    DECIMAL(7,2)    NO    PRI    null        
-y    CHAR(10)    NO    PRI    null        
-z    DATETIME(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+x    decimal(7,2)    NO    PRI    null
+y    char(10)    NO    PRI    null
+z    datetime(0)    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 x    y    z    d
 1.00    ab    1980-12-17 11:34:45    800.00
@@ -574,15 +574,15 @@ alter table emp change deptno deptno varchar(10);
 Cannot change column 'deptno': used in a foreign key constraint 'c1'
 alter table emp change deptno deptno varchar(25);
 desc emp;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    
-ename    VARCHAR(15)    YES        null        
-job    VARCHAR(10)    YES        null        
-mgr    INT UNSIGNED(32)    YES        null        
-hiredate    DATE(0)    YES        null        
-sal    DECIMAL(7,2)    YES        null        
-comm    DECIMAL(7,2)    YES        null        
-deptno    VARCHAR(25)    YES    MUL    null        
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO    PRI    null    auto_increment
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
+mgr    int unsigned    YES        null
+hiredate    date    YES        null
+sal    decimal(7,2)    YES        null
+comm    decimal(7,2)    YES        null
+deptno    varchar(25)    YES    MUL    null
 select * from emp;
 empno    ename    job    mgr    hiredate    sal    comm    deptno
 7369    SMITH    CLERK    7902    1980-12-17    800.00    null    20
@@ -601,15 +601,15 @@ empno    ename    job    mgr    hiredate    sal    comm    deptno
 7934    MILLER    CLERK    7782    1982-01-23    1300.00    null    10
 alter table emp change deptno deptId varchar(25);
 desc emp;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    
-ename    VARCHAR(15)    YES        null        
-job    VARCHAR(10)    YES        null        
-mgr    INT UNSIGNED(32)    YES        null        
-hiredate    DATE(0)    YES        null        
-sal    DECIMAL(7,2)    YES        null        
-comm    DECIMAL(7,2)    YES        null        
-deptId    VARCHAR(25)    YES    MUL    null        
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO    PRI    null    auto_increment
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
+mgr    int unsigned    YES        null
+hiredate    date    YES        null
+sal    decimal(7,2)    YES        null
+comm    decimal(7,2)    YES        null
+deptId    varchar(25)    YES    MUL    null
 select * from emp;
 empno    ename    job    mgr    hiredate    sal    comm    deptid
 7369    SMITH    CLERK    7902    1980-12-17    800.00    null    20
@@ -629,11 +629,11 @@ empno    ename    job    mgr    hiredate    sal    comm    deptid
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -649,11 +649,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    100        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    100
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -666,11 +666,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -683,11 +683,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -696,11 +696,11 @@ a    b    c    d
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date default '1990-12-17', d decimal(7,2), UNIQUE KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        1990-12-17        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        1990-12-17
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -716,11 +716,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        2003-12-17        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        2003-12-17
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -733,11 +733,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -751,11 +751,11 @@ t1    0    a    1    a    A    0    NULL    NULL                        YES    n
 t1    0    a    2    b    A    0    NULL    NULL    YES                    YES    null
 t1    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -764,11 +764,11 @@ a    b    c    d
 drop table if exists t1;
 CREATE TABLE t1(a INTEGER PRIMARY KEY, b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 insert into t1 values(1, 'ab', '1980-12-17', 800);
 insert into t1 values(2, 'ac', '1981-02-20', 1600);
 insert into t1 values(3, 'ad', '1981-02-22', 500);
@@ -779,11 +779,11 @@ a    b    c    d
 3    ad    1981-02-22    500.00
 alter table t1 order by a DESC, b ASC;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -791,11 +791,11 @@ a    b    c    d
 3    ad    1981-02-22    500.00
 alter table t1 order by a DESC, c;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-b    CHAR(10)    YES        null        
-c    DATE(0)    YES        null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+b    char(10)    YES        null
+c    date    YES        null
+d    decimal(7,2)    YES        null
 select * from t1;
 a    b    c    d
 1    ab    1980-12-17    800.00
@@ -813,14 +813,14 @@ col1    col2
 alter table t1 change col1 col1 int primary key;
 Duplicate entry '1' for key 'col1'
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    INT(32)    NO        null        
-col2    VARCHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1    int    NO        null
+col2    varchar(10)    YES        null
 alter table t1 change col2 col2 varchar(10) primary key;
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    INT(32)    NO        null        
-col2    VARCHAR(10)    NO    PRI    null        
+Field    Type    Null    Key    Default    Extra
+col1    int    NO        null
+col2    varchar(10)    NO    PRI    null
 insert into t1 values (1, 'cdsdsa');
 select * from t1;
 col1    col2
@@ -903,9 +903,9 @@ show create table bool01;
 Table    Create Table
 bool01    CREATE TABLE `bool01` (\n  `col1` int DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from bool01;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    INT(32)    YES        null        
-col2    CHAR(1)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1    int    YES        null
+col2    char(1)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'bool01' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 bool01    col1    INT    YES
@@ -932,9 +932,9 @@ truncate table char01;
 select * from char01;
 col1    col2new
 show columns from char01;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    INT(32)    YES        null        
-col2New    VARCHAR(20)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1    int    YES        null
+col2New    varchar(20)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'char01' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 char01    col1    INT    YES
@@ -975,9 +975,9 @@ col2new    col1
 738fewhu&^YUH    100
 w43234rfq    100
 show columns from char02;
-Field    Type    Null    Key    Default    Extra    Comment
-col2New    CHAR(20)    YES        null        
-col1    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col2New    char(20)    YES        null
+col1    int    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'char02' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 char02    col1    INT    YES
@@ -999,9 +999,9 @@ show create table char03;
 Table    Create Table
 char03    CREATE TABLE `char03` (\n  `col1` int DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from char03;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    INT(32)    YES        null        
-col2    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1    int    YES        null
+col2    char(10)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'char03' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 char03    col1    INT    YES
@@ -1032,9 +1032,9 @@ null    ahu323ew32
 32jhbfchjecmwd%^&^(*&)UJHFRE%^T&YUHIJKNM    null
 4    eyuiwqewq3
 show columns from char04;
-Field    Type    Null    Key    Default    Extra    Comment
-col1    VARCHAR(200)    YES        null        
-col2    CHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1    varchar(200)    YES        null
+col2    char(10)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'char04' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 char04    col1    VARCHAR    YES
@@ -1078,10 +1078,10 @@ e    324214    1
 4    -242134    2
 32143124    42432321    132432
 show columns from alter03;
-Field    Type    Null    Key    Default    Extra    Comment
-col2New    VARBINARY(20)    YES        null        
-col3    DECIMAL(38,0)    YES        null        
-col1New    DECIMAL(38,0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col2New    varbinary(20)    YES        null
+col3    decimal(38,0)    YES        null
+col1New    decimal(38,0)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'alter03' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 alter03    col1New    DECIMAL    YES
@@ -1121,8 +1121,8 @@ show create table alter05;
 Table    Create Table
 alter05    CREATE TABLE `alter05` (\n  `col1New` int NOT NULL,\n  PRIMARY KEY (`col1New`),\n  UNIQUE KEY `col1new` (`col1New`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from alter05;
-Field    Type    Null    Key    Default    Extra    Comment
-col1New    INT(32)    NO    PRI    null        
+Field    Type    Null    Key    Default    Extra
+col1New    int    NO    PRI    null
 select * from alter05;
 col1new
 1
@@ -1148,9 +1148,9 @@ col1new    col2
 2.0    243ewfvefreverewfcwr
 2378.3242    234242))())_
 show columns from primary01;
-Field    Type    Null    Key    Default    Extra    Comment
-col1New    FLOAT(0)    NO    PRI    null        
-col2    TEXT(0)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1New    float(0)    NO    PRI    null
+col2    text    YES        null
 update primary01 set col2 = 'whuihedjwqncew' where col1 = 1;
 invalid input: column col1 does not exist
 update primary01 set col2 = 'whuihedjwqncew' where col1New = 1;
@@ -1184,9 +1184,9 @@ show create table primary02;
 Table    Create Table
 primary02    CREATE TABLE `primary02` (\n  `col1New` int NOT NULL,\n  `col2` binary(10) DEFAULT NULL,\n  PRIMARY KEY (`col1New`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from primary02;
-Field    Type    Null    Key    Default    Extra    Comment
-col1New    INT(32)    NO    PRI    null        
-col2    BINARY(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1New    int    NO    PRI    null
+col2    binary(10)    YES        null
 insert into primary02 (col1, col2) VALUES (3, 'ehuwu32');
 Unknown column 'col1' in 'primary02'
 delete from primary02 where col1 = 1;
@@ -1220,9 +1220,9 @@ col1new    col2
 2    3e        
 3    *         
 show columns from primary03;
-Field    Type    Null    Key    Default    Extra    Comment
-col1New    INT(32)    NO    PRI    null        
-col2    BINARY(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1New    int    NO    PRI    null
+col2    binary(10)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary03' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 primary03    col1New    INT    NO
@@ -1249,9 +1249,9 @@ col1new    col2new
 2.0    324543##
 3.0    qw
 show columns from primary04;
-Field    Type    Null    Key    Default    Extra    Comment
-col1New    FLOAT(0)    NO    PRI    null        
-col2New    VARBINARY(50)    YES        null        
+Field    Type    Null    Key    Default    Extra
+col1New    float(0)    NO    PRI    null
+col2New    varbinary(50)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary04' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 primary04    col1New    FLOAT    NO
@@ -1427,11 +1427,11 @@ insert into index02 values (5, 'gh', '1999-12-31', 20000);
 delete from index02 where bnewnew = 'ab';
 update index02 set bnewnew = 'database' where bnewnEW = 'ad';
 desc index02;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    NO    PRI    null        
-bnewNew    VARCHAR(20)    YES    UNI    null        
-c    DATE(0)    YES    MUL    null        
-d    DECIMAL(7,2)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    NO    PRI    null
+bnewNew    varchar(20)    YES    UNI    null
+c    date    YES    MUL    null
+d    decimal(7,2)    YES        null
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'index02' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 index02    a    INT    NO
@@ -2158,52 +2158,52 @@ show create table t1;
 Table    Create Table
 t1    CREATE TABLE `t1` (\n  `name` enum('A','B','C','D') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `age` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc t1;
-Field    Type    Null    Key    Default    Extra    Comment
-name    ENUM('A','B','C','D')    YES        null        
-age    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+name    ENUM('A','B','C','D')    YES        null
+age    int    YES        null
 drop table t1;
 drop table if exists tb_3;
 create table tb_3 (c1 varchar(25) not null, c2 varchar(25) not null, c3 varchar(25) not null, c4 int , primary key pk1(c1, c2, c3));
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(25)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(25)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    int    YES        null
 alter table tb_3 modify c1 VARCHAR(30) not null;
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(30)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(30)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    int    YES        null
 alter table tb_3 modify c1 VARCHAR(30);
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(30)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(30)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    int    YES        null
 alter table tb_3 modify c1 VARCHAR(40);
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(40)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    INT(32)    YES        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(40)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    int    YES        null
 alter table tb_3 modify c4 VARCHAR(40);
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(40)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    VARCHAR(40)    YES        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(40)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    varchar(40)    YES        null
 alter table tb_3 modify c4 VARCHAR(40) NOT null;
 desc tb_3;
-Field    Type    Null    Key    Default    Extra    Comment
-c1    VARCHAR(40)    NO    PRI    null        
-c2    VARCHAR(25)    NO    PRI    null        
-c3    VARCHAR(25)    NO    PRI    null        
-c4    VARCHAR(40)    NO        null        
+Field    Type    Null    Key    Default    Extra
+c1    varchar(40)    NO    PRI    null
+c2    varchar(25)    NO    PRI    null
+c3    varchar(25)    NO    PRI    null
+c4    varchar(40)    NO        null
 drop table tb_3;
 drop database db2;
