@@ -597,7 +597,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: missing FROM-clause entry for table '%v'", table)
 		}
 	}
 
