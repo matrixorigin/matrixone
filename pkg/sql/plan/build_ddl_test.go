@@ -2974,3 +2974,29 @@ func TestCheckNoNeedCastTemporalScalePrecision(t *testing.T) {
 	require.False(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtFrac)}}}}))
 	require.True(t, checkNoNeedCast(dt0, dt3, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
 }
+
+func TestSessionDatabaseNullability(t *testing.T) {
+	for _, database := range []string{"", "tpch"} {
+		t.Run("database="+database, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			mock.ctxt.SetDefaultDatabase(database)
+			const selectSQL = "select database() as d, schema() as s, " +
+				"concat('db=', database()) as c, ifnull(database(), 'none') as i, " +
+				"coalesce(schema(), 'none') as f, coalesce(schema(), null) as n"
+			wantNullable := []bool{true, true, true, false, false, true}
+			query, err := buildSingleStmt(mock, t, selectSQL)
+			require.NoError(t, err)
+			columns := GetResultColumnsFromPlan(query)
+			require.Len(t, columns, len(wantNullable))
+			for i, nullable := range wantNullable {
+				require.Equal(t, !nullable, columns[i].Typ.NotNullable, columns[i].Name)
+			}
+			ctas, err := buildSingleStmt(mock, t, "create table tpch.ctas_session_database as "+selectSQL)
+			require.NoError(t, err)
+			columns = ctas.GetDdl().GetCreateTable().GetTableDef().GetCols()
+			for i, nullable := range wantNullable {
+				require.Equal(t, nullable, columns[i].GetDefault().GetNullAbility(), columns[i].Name)
+			}
+		})
+	}
+}

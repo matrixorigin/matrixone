@@ -42,7 +42,7 @@ var (
 	}
 	InitInformationSchemaSysTables = []string{
 		InformationSchemaKeyColumnUsageDDL,
-		InformationSchemaColumnsDeclaredMetadataDDL(),
+		InformationSchemaColumnsDataTypeDDL(),
 		InformationSchemaProfilingDDL,
 		InformationSchemaProcesslistWithIDDDL,
 		InformationSchemaUserPrivilegesDDL,
