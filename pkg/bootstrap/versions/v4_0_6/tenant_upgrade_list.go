@@ -40,6 +40,8 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
+	constraintView("views", sysview.InformationSchemaViewsDDL),
+	constraintView("partitions", sysview.InformationSchemaPartitionsDDL),
 }
 
 func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {

@@ -1,0 +1,18 @@
+drop database if exists php_view_partition_metadata;
+create database php_view_partition_metadata;
+use php_view_partition_metadata;
+create table t(i int primary key) partition by hash(i) partitions 2;
+create table plain(i int primary key,j int unique);
+create view vl as select i from plain with local check option;
+create view vc as select i from plain with check option;
+create view vn as select 'with local check option' as x from plain;
+select count(*) from information_schema.views where table_schema=database() and view_definition like 'select %' and ((table_name='vl' and check_option='LOCAL') or (table_name='vc' and check_option='CASCADED') or (table_name='vn' and check_option='NONE'));
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from information_schema.partitions where table_schema=database() and table_name='plain' and partition_name is null and partition_ordinal_position is null;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from information_schema.partitions where table_schema=database() and table_name='t' and partition_ordinal_position in (1,2);
+➤ count(*)[-5,64,0]  𝄀
+2
+drop database php_view_partition_metadata;
