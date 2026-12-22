@@ -54,12 +54,9 @@ func pageCacheFileIDOf(st *syscall.Stat_t) pageCacheFileID {
 		mtimeSec: int64(st.Mtim.Sec), mtimeNsec: int64(st.Mtim.Nsec)}
 }
 
-type pageCacheQueue struct {
-	ch      chan pageCacheAdvice
-	running atomic.Bool
-}
-
-var pageCacheAdviceQueue = pageCacheQueue{ch: make(chan pageCacheAdvice, pageCacheAdviceMax)}
+// All file services share one process-lifetime queue and worker. No individual
+// read or service owns the worker, so closing a service never waits for advice.
+var pageCacheAdviceQueue = make(chan pageCacheAdvice, pageCacheAdviceMax)
 
 // pageCacheAdvise gives the advice for fd. Tests replace it.
 var pageCacheAdvise atomic.Pointer[func(fd int, offset, length int64)]
@@ -69,6 +66,13 @@ func init() {
 		_ = unix.Fadvise(fd, offset, length, unix.FADV_DONTNEED)
 	}
 	pageCacheAdvise.Store(&advise)
+	// Finish starting the process worker before any service can issue a read.
+	ready := make(chan struct{})
+	go func() {
+		close(ready)
+		givePageCacheAdvice(pageCacheAdviceQueue)
+	}()
+	<-ready
 }
 
 // fadviseDontNeed queues the advice for the bytes of file, open at the path it was
@@ -104,8 +108,7 @@ func fadviseDontNeedPublished(path string, staged os.FileInfo, offset int64, len
 }
 
 func pageCacheAdviceFull() bool {
-	ch := pageCacheAdviceQueue.ch
-	return len(ch) == cap(ch)
+	return len(pageCacheAdviceQueue) == cap(pageCacheAdviceQueue)
 }
 
 func queuePageCacheAdvice(path string, info os.FileInfo, offset, length int64) {
@@ -113,38 +116,16 @@ func queuePageCacheAdvice(path string, info os.FileInfo, offset, length int64) {
 	if !ok {
 		return
 	}
-	pageCacheAdviceQueue.enqueue(pageCacheAdvice{path: path, id: pageCacheFileIDOf(st), offset: offset, length: length})
-}
-
-func (q *pageCacheQueue) enqueue(a pageCacheAdvice) {
 	select {
-	case q.ch <- a:
-		if !q.running.Load() && q.running.CompareAndSwap(false, true) {
-			go q.drain()
-		}
+	case pageCacheAdviceQueue <- pageCacheAdvice{path: path, id: pageCacheFileIDOf(st), offset: offset, length: length}:
 	default:
 	}
 }
 
-func (q *pageCacheQueue) drain() {
-	for {
-		select {
-		case a := <-q.ch:
-			a.give()
-		default:
-			if !q.releaseAndReclaim() {
-				return
-			}
-		}
+func givePageCacheAdvice(ch <-chan pageCacheAdvice) {
+	for a := range ch {
+		a.give()
 	}
-}
-
-// A producer can enqueue after the last receive but before we release
-// ownership. Recheck after releasing so either we reclaim that work or
-// another worker already owns it.
-func (q *pageCacheQueue) releaseAndReclaim() bool {
-	q.running.Store(false)
-	return len(q.ch) != 0 && q.running.CompareAndSwap(false, true)
 }
 
 // Reopen without blocking on a FIFO and verify the file before giving advice.

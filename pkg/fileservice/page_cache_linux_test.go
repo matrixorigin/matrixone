@@ -25,7 +25,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -310,31 +309,39 @@ func TestPageCacheAdviceFullDropsOverflow(t *testing.T) {
 		"worker did not drain the queued advice")
 }
 
-// The first read must not leave a permanent goroutine behind. Use a private
-// queue so earlier tests cannot hide a worker that survives the first burst.
-func TestPageCacheAdviceWorkerRetiresAndRestarts(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		q := pageCacheQueue{ch: make(chan pageCacheAdvice, pageCacheAdviceMax)}
-		for range 2 {
-			for range pageCacheAdviceMax {
-				go q.enqueue(pageCacheAdvice{})
-			}
-			synctest.Wait()
-			require.Empty(t, q.ch)
-			require.False(t, q.running.Load())
+// A single worker serves successive bursts even when the queue drains
+// completely between them. Closing a private queue drains its last item.
+func TestPageCacheAdviceWorkerAcrossBursts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	writeFiles(t, path)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	id := pageCacheFileIDOf(info.Sys().(*syscall.Stat_t))
+	given, _ := hookPageCacheAdvice(t, nil)
+	ch := make(chan pageCacheAdvice, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		givePageCacheAdvice(ch)
+	}()
+	stop := sync.OnceFunc(func() { close(ch) })
+	defer stop()
+	for i := range 3 {
+		select {
+		case ch <- pageCacheAdvice{path: path, id: id, offset: int64(i), length: 1}:
+		case <-time.After(diskCacheLifecycleTestTimeout):
+			t.Fatal("worker stopped receiving advice")
 		}
-	})
-}
-
-func TestPageCacheAdviceEnqueueDuringRetirement(t *testing.T) {
-	q := pageCacheQueue{ch: make(chan pageCacheAdvice, 1)}
-	// The worker saw an empty queue. Enqueue before it gives up ownership,
-	// so the producer sees an active worker and will not start another.
-	q.running.Store(true)
-	q.enqueue(pageCacheAdvice{path: "late"})
-	require.True(t, q.releaseAndReclaim())
-	require.True(t, q.running.Load())
-	require.Equal(t, "late", (<-q.ch).path)
-	require.False(t, q.releaseAndReclaim())
-	require.False(t, q.running.Load())
+		if i == 2 {
+			stop()
+		}
+		waitAdvice(t, given, func(a givenAdvice) bool {
+			return a.path == path && a.offset == int64(i)
+		}, "worker did not process the next burst")
+	}
+	select {
+	case <-done:
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("worker did not exit after its queue closed")
+	}
 }
