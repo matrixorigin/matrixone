@@ -6048,10 +6048,11 @@ func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Nod
 	return scan
 }
 
-// nameRegularIndexOnlyScan retains the source binding in EXPLAIN column
-// names. The hidden table definition and object references remain physical.
+// nameRegularIndexOnlyScan records the source binding independently of the
+// physical column names used by text EXPLAIN and scan consumers.
 func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
 	tag := scan.BindingTags[0]
+	builder.addNameByColRef(tag, scan.TableDef)
 	sourceTag := source.BindingTags[0]
 	var tableName string
 	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
@@ -6062,12 +6063,8 @@ func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
 	if tableName == "" && len(source.TableDef.Cols) > 0 {
 		tableName = qualifiedColumnTableName(builder.nameByColRef[[2]int32{sourceTag, 0}], source.TableDef.Cols[0].Name)
 	}
-	if tableName == "" {
-		builder.addNameByColRef(tag, scan.TableDef)
-		return
-	}
-	for i, col := range scan.TableDef.Cols {
-		builder.nameByColRef[[2]int32{tag, int32(i)}] = tableName + "." + col.Name
+	if tableName != "" {
+		builder.scanTableAliasByTag[tag] = tableName
 	}
 }
 

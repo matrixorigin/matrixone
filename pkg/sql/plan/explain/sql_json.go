@@ -2339,20 +2339,22 @@ func sqlJSONBoundTableAlias(node *plan.Node) string {
 		if col == nil || col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
 			continue
 		}
-		candidate := ""
 		name := strings.TrimSpace(col.Name)
-		if dot := strings.LastIndexByte(name, '.'); dot > 0 {
-			candidate = name[:dot]
-		}
-		if candidate == "" {
-			candidate = col.TblName
-		}
-		// A validated SQL binding can coincide with a physical table name.
-		explicitBinding := col.TblName == candidate && strings.HasPrefix(name, candidate+".")
-		if candidate == "" || (!explicitBinding &&
-			((node.IndexScanInfo.IsIndexScan && strings.HasPrefix(candidate, catalog.IndexTableNamePrefix)) ||
-				sqlJSONNameInList(candidate, physicalNames))) {
-			continue
+		candidate := col.TblName
+		// Projected scan bindings are authoritative, including aliases that
+		// coincide with physical names. Older ordinary scan plans may carry
+		// the physical table in TblName and the authored alias in Name.
+		if candidate == "" || name == "" ||
+			(!node.IndexScanInfo.IsIndexScan && sqlJSONNameInList(candidate, physicalNames) &&
+				!strings.HasPrefix(name, candidate+".")) {
+			if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+				candidate = name[:dot]
+			}
+			if candidate == "" ||
+				(node.IndexScanInfo.IsIndexScan && strings.HasPrefix(candidate, catalog.IndexTableNamePrefix)) ||
+				sqlJSONNameInList(candidate, physicalNames) {
+				continue
+			}
 		}
 		if alias == "" {
 			alias = candidate

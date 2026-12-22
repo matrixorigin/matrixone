@@ -1580,6 +1580,80 @@ func buildRealSQLJSONIndexPlan(t *testing.T, ctx *sqlJSONIndexPlannerContext, sq
 	return q, decoded
 }
 
+func TestExplainTextRealCoveringIndexScan(t *testing.T) {
+	ctx := newSQLJSONIndexPlannerContext(t)
+	for _, tc := range []struct {
+		name, sql, table, predicate string
+	}{
+		{"costed", "SELECT id,a FROM index_hint_t WHERE a = 9", "index_hint_t", "prefix_eq"},
+		{"hinted", "SELECT a FROM index_hint_t FORCE INDEX(idx_a) WHERE a = 1", "index_hint_t", "prefix_eq"},
+		{"aliased", "SELECT a FROM index_hint_t AS u FORCE INDEX(idx_a) WHERE a = 1", "u", "prefix_eq"},
+		{"range", "SELECT a FROM index_hint_t AS u FORCE INDEX(idx_a) WHERE a BETWEEN 100 AND 200", "u", "prefix_between"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "EXPLAIN "+tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := planpkg.BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.NotNil(t, q)
+
+			buffer := NewExplainDataBuffer()
+			require.NoError(t, NewExplainQueryImpl(q).ExplainPlan(t.Context(), buffer, NewExplainDefaultOptions()))
+			var filters []string
+			for _, line := range buffer.Lines {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "Filter Cond:") || strings.HasPrefix(line, "Block Filter Cond:") {
+					filters = append(filters, line)
+				}
+			}
+			predicate := tc.predicate + "(" + catalog.IndexTableIndexColName + ")"
+			require.Equal(t, []string{"Filter Cond: " + predicate, "Block Filter Cond: " + predicate}, filters)
+
+			var scans []*plan.Node
+			for _, node := range q.Nodes {
+				if node.IndexScanInfo.IsIndexScan {
+					scans = append(scans, node)
+				}
+			}
+			require.Len(t, scans, 1)
+			scan := scans[0]
+			require.Equal(t, "idx_a", scan.IndexScanInfo.IndexName)
+			require.NotEmpty(t, scan.ProjectList)
+			for _, expr := range scan.ProjectList {
+				col := expr.GetCol()
+				require.NotNil(t, col)
+				require.Equal(t, scan.TableDef.Name+"."+scan.TableDef.Cols[col.ColPos].Name, col.Name)
+				require.Equal(t, tc.table, col.TblName)
+			}
+		})
+	}
+}
+
+func TestBuildSQLJSONPlanRealOrdinaryScanBinding(t *testing.T) {
+	ctx := newSQLJSONIndexPlannerContext(t)
+	for _, projection := range []string{"__mo_index_user.id", "1"} {
+		t.Run(projection, func(t *testing.T) {
+			q, decoded := buildRealSQLJSONIndexPlan(t, ctx, "SELECT "+projection+" FROM index_hint_t AS __mo_index_user")
+			require.NotNil(t, decoded.QueryBlock.Table)
+			require.Equal(t, "__mo_index_user", decoded.QueryBlock.Table.TableName)
+			var scans []*plan.Node
+			for _, node := range q.Nodes {
+				if node.NodeType == plan.Node_TABLE_SCAN {
+					scans = append(scans, node)
+				}
+			}
+			require.Len(t, scans, 1)
+			require.False(t, scans[0].IndexScanInfo.IsIndexScan)
+			require.NotEmpty(t, scans[0].ProjectList)
+			for _, expr := range scans[0].ProjectList {
+				require.Equal(t, "__mo_index_user", expr.GetCol().GetTblName())
+			}
+		})
+	}
+}
+
 func TestBuildSQLJSONPlanRealCoveringAliases(t *testing.T) {
 	ctx := newSQLJSONIndexPlannerContext(t)
 	_, ordinary := buildRealSQLJSONIndexPlan(t, ctx, "SELECT __mo_index_user.id FROM index_hint_t AS __mo_index_user")

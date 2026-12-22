@@ -220,6 +220,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		compCtx:                  ctx,
 		ctxByNode:                []*BindContext{},
 		nameByColRef:             make(map[[2]int32]string),
+		scanTableAliasByTag:      make(map[int32]string),
 		protectedScans:           make(map[int32]int),
 		projectSpecialGuards:     make(map[int32]*specialIndexGuard),
 		setBitmapByDisplayNode:   make(map[[2]int32]int32),
@@ -413,21 +414,13 @@ func qualifiedColumnTableName(name, column string) string {
 	return ""
 }
 
-func (builder *QueryBuilder) scanProjectColRef(node *plan.Node, globalRef [2]int32, colPos int32) *plan.ColRef {
-	ref := &plan.ColRef{
-		RelPos: 0,
-		ColPos: colPos,
-		Name:   builder.nameByColRef[globalRef],
+func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
+	return &plan.ColRef{
+		RelPos:  0,
+		ColPos:  colPos,
+		Name:    builder.nameByColRef[globalRef],
+		TblName: builder.scanTableAliasByTag[globalRef[0]],
 	}
-	// Covering-index rewrites retain the source binding in the display name.
-	// Publish it for every projected column, including a row-count carrier.
-	if node.IndexScanInfo.IsIndexScan {
-		tableName := qualifiedColumnTableName(ref.Name, node.TableDef.Cols[colPos].Name)
-		if !strings.EqualFold(tableName, node.TableDef.Name) {
-			ref.TblName = tableName
-		}
-	}
-	return ref
 }
 
 func (builder *QueryBuilder) remapSingleColRef(col *plan.ColRef, colMap map[[2]int32][2]int32, remapInfo *RemapInfo) error {
@@ -2066,7 +2059,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
 				Typ:  col.Typ,
-				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(node, internalRemapping.localToGlobal[i], int32(i))},
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2093,7 +2086,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
 				Typ:  node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(node, internalRemapping.localToGlobal[0], 0)},
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 
@@ -18902,6 +18895,10 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 
 		binding = NewBinding(tag, nodeID, sqlDatabase, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
+		if alias.Alias != "" && (node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_MATERIAL_SCAN ||
+			node.NodeType == plan.Node_EXTERNAL_SCAN) {
+			builder.scanTableAliasByTag[tag] = binding.table
+		}
 		binding.originCols = originCols
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
