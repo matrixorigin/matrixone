@@ -551,6 +551,13 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
 		}
 	}
+	// The internal logger's explicit statement export transaction must hold
+	// its fence in pessimistic RC, even on an optimistic CN.
+	if execCtx.txnOpt.byBegin && accountID == 0 && userName == "mo_logger" {
+		opts = append(opts,
+			txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic),
+			txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+	}
 
 	if backSes, ok := execCtx.ses.(*backSession); ok && !backSes.readSnapshot.IsEmpty() {
 		opts = append(opts, txnclient.WithReadOnlySnapshot(backSes.readSnapshot))
