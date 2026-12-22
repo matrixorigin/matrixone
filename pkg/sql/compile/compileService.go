@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	txnClient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -87,6 +88,11 @@ func TryMarkQueryRunning(c *Compile, txn txnClient.TxnOperator) error {
 }
 
 func MarkQueryDone(c *Compile, txn txnClient.TxnOperator) {
+	var err error
+	finishQuery(c, txn, &err)
+}
+
+func finishQuery(c *Compile, txn txnClient.TxnOperator, err *error) {
 	c.proc.SetBaseProcessRunningStatus(false)
 	if txn == nil {
 		c.runSqlToken = 0
@@ -94,5 +100,9 @@ func MarkQueryDone(c *Compile, txn txnClient.TxnOperator) {
 	}
 	token := c.runSqlToken
 	c.runSqlToken = 0
-	txn.ExitRunSqlWithToken(token)
+	// The fence can arrive after the last pipeline context check.
+	cause := txnClient.ExitRunSQLWithCause(txn, token, false)
+	if moerr.MustRollbackTxn(cause) && !moerr.MustRollbackTxn(*err) && moerr.FindTxnUnknown(*err) == nil {
+		*err = cause
+	}
 }

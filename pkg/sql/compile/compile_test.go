@@ -2595,6 +2595,31 @@ func TestMarkQueryRunningPreservesLegacyContract(t *testing.T) {
 	require.False(t, c.proc.GetBaseProcessRunningStatus())
 }
 
+func TestFinishQueryObservesLateFence(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		trigger, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		c := &Compile{proc: testutil.NewProcess(t), originSQL: "select 1"}
+		c.proc.Base.GetContextBase().BuildQueryCtx(ctx)
+		require.NoError(t, TryMarkQueryRunning(c, op))
+		query, _ := process.GetQueryCtxCauseCancelFromProc(c.proc)
+		require.NoError(t, query.Err())
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+		<-query.Done()
+		finishQuery(c, op, &err)
+		require.ErrorIs(t, err, reason)
+		require.True(t, moerr.MustRollbackTxn(err))
+		require.False(t, c.proc.GetBaseProcessRunningStatus())
+		require.Zero(t, c.runSqlToken)
+	})
+}
+
 func TestTryMarkQueryRunningRejectsSealedTransaction(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	txnOperator := mock_frontend.NewMockTxnOperator(ctrl)

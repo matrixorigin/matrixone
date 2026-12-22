@@ -498,7 +498,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		if err = TryMarkQueryRunning(c, txnOperator); err != nil {
 			return nil, err
 		}
-		defer MarkQueryDone(c, txnOperator)
+		defer finishQuery(c, txnOperator, &err)
 	} else {
 		// The internal executor admitted this same statement before workspace
 		// preparation. Its owner exits after all statement cleanup.

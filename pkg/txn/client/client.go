@@ -234,8 +234,14 @@ type activeTxnGeneration struct {
 	createAt time.Time
 }
 
-func (g activeTxnGeneration) markAborted(reason error) bool {
-	return g.op.markAbortedIfGeneration(g.txnID, g.createAt, reason)
+func (g activeTxnGeneration) tryMarkAborted(reason error) (marked, retry bool) {
+	if !g.op.mu.TryLock() {
+		// Commit and rollback hold mu through the terminal RPC and close.
+		// A blocking lock would only observe a closed or reused generation.
+		// All other contention must be retried before releasing admission.
+		return false, !g.op.closingUnderLock.Load()
+	}
+	return g.op.markAbortedAndUnlock(g.txnID, g.createAt, reason), false
 }
 
 type abortObservation struct {
@@ -1586,11 +1592,26 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 				generations := client.collectActiveTxnGenerationsBefore(observation.at)
 				abortedCount := 0
 				affected := make([]string, 0, 16)
-				for _, generation := range generations {
-					if generation.markAborted(observation.err) {
-						abortedCount++
-						if len(affected) < 16 {
-							affected = append(affected, hex.EncodeToString([]byte(generation.txnID)))
+				for len(generations) > 0 {
+					pending := generations[:0]
+					for _, generation := range generations {
+						marked, retry := generation.tryMarkAborted(observation.err)
+						if retry {
+							pending = append(pending, generation)
+						}
+						if marked {
+							abortedCount++
+							if len(affected) < 16 {
+								affected = append(affected, hex.EncodeToString([]byte(generation.txnID)))
+							}
+						}
+					}
+					generations = pending
+					if len(pending) > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(time.Millisecond):
 						}
 					}
 				}

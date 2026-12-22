@@ -1446,7 +1446,8 @@ func TestAbortScanDoesNotCancelCommittedSQL(t *testing.T) {
 					}
 				}
 
-				marked := collected[0].markAborted(moerr.NewCannotCommitOnInvalidCNNoCtx())
+				marked, retry := collected[0].tryMarkAborted(moerr.NewCannotCommitOnInvalidCNNoCtx())
+				require.False(t, retry)
 				require.NoError(t, ExitRunSQLWithCause(op, token, false))
 				require.NoError(t, context.Cause(sqlCtx))
 				require.False(t, marked)
@@ -1479,7 +1480,9 @@ func TestAbortScanDoesNotMarkRestartedGeneration(t *testing.T) {
 		current := restarted.(*txnOperator)
 		require.Same(t, old, current)
 
-		require.False(t, collected[0].markAborted(nil))
+		marked, retry := collected[0].tryMarkAborted(nil)
+		require.False(t, marked)
+		require.False(t, retry)
 		require.False(t, txnMarkedAborted(current))
 		result, err := current.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
 		require.NoError(t, err)
@@ -3451,6 +3454,117 @@ func (s *blockingResumeLockService) Resume() error {
 }
 
 func (s *blockingResumeLockService) GetServiceID() string { return "test-service" }
+
+func TestAbortScanRetriesBusyGeneration(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		other, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer other.Rollback(ctx)
+		query, stop := context.WithCancelCause(ctx)
+		defer stop(nil)
+		token, err := TryEnterRunSqlWithTokenAndSQLCause(other, stop, "select sleep(30)")
+		require.NoError(t, err)
+		defer other.ExitRunSqlWithToken(token)
+
+		busy := op.(*txnOperator)
+		busy.mu.Lock()
+		tc.(*txnClient).markAllActiveTxnAborted()
+		<-query.Done()
+		busy.mu.Unlock()
+		require.True(t, moerr.IsMoErrCode(context.Cause(query), moerr.ErrCannotCommitOnInvalidCN))
+		require.Eventually(t, func() bool {
+			return moerr.IsMoErrCode(busy.abortErr(), moerr.ErrCannotCommitOnInvalidCN)
+		}, time.Second, time.Millisecond)
+	})
+}
+
+func TestAbortScanBypassesPendingCommit(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, sender rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		pending, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		running, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer running.Rollback(ctx)
+		query, stop := context.WithCancelCause(ctx)
+		defer stop(nil)
+		token, err := TryEnterRunSqlWithTokenAndSQLCause(running, stop, "select sleep(30)")
+		require.NoError(t, err)
+		defer running.ExitRunSqlWithToken(token)
+
+		sent, release := make(chan struct{}), make(chan struct{})
+		sender.(*testTxnSender).setManual(func(result *rpc.SendResult, err error) (*rpc.SendResult, error) {
+			close(sent)
+			<-release
+			return result, err
+		})
+		done := make(chan error, 1)
+		go func() {
+			resp, err := pending.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+			if resp != nil {
+				resp.Release()
+			}
+			done <- err
+		}()
+		defer func() {
+			close(release)
+			require.NoError(t, <-done)
+		}()
+		select {
+		case <-sent:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		service := &blockingResumeLockService{entered: make(chan struct{}), release: make(chan struct{})}
+		close(service.release)
+		client := tc.(*txnClient)
+		client.lockService = service
+		client.markAllActiveTxnAborted()
+		select {
+		case <-service.entered:
+			require.True(t, moerr.IsMoErrCode(context.Cause(query), moerr.ErrCannotCommitOnInvalidCN))
+		case <-time.After(time.Second):
+			t.Fatal("pending commit blocked abort scan and admission")
+		}
+	})
+}
+
+func TestFencedInternalCommitBeforeAdmission(t *testing.T) {
+	for _, method := range []string{"Commit", "WriteAndCommit"} {
+		t.Run(method, func(t *testing.T) {
+			RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				op, err := tc.New(ctx, timestamp.Timestamp{}, WithTxnMode(txn.TxnMode_Pessimistic))
+				require.NoError(t, err)
+				operator := op.(*txnOperator)
+				ws := &trackingWorkspace{}
+				operator.AddWorkspace(ws)
+				reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+				require.True(t, operator.markAbortedIfGeneration(string(operator.reset.txnID), operator.reset.createAt, reason))
+				operator.reset.tryAcquireUnknownCommit = func() bool {
+					t.Error("fenced commit attempted admission")
+					return false
+				}
+				if method == "Commit" {
+					err = op.Commit(ctx)
+				} else {
+					_, err = op.WriteAndCommit(ctx, nil)
+				}
+				require.ErrorIs(t, err, reason)
+				require.Zero(t, ws.commitCount)
+				require.Equal(t, 1, ws.rollbackCount)
+			}, WithLockService(&unknownCommitResolverLockService{}))
+		})
+	}
+}
 
 func TestAbortAdmissionWaitsForResumeBeforeOpeningNewTxn(t *testing.T) {
 	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {

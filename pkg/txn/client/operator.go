@@ -270,6 +270,7 @@ type txnOperator struct {
 	lockService         lockservice.LockService
 	timestampWaiter     TimestampWaiter
 	terminalCall        atomic.Uint32
+	closingUnderLock    atomic.Bool
 	catalogReadRevision atomic.Uint64
 
 	mu struct {
@@ -1279,7 +1280,9 @@ func (tc *txnOperator) rollbackOwned(ctx context.Context) (err error) {
 	}
 
 	tc.mu.Lock()
+	tc.closingUnderLock.Store(true)
 	defer tc.mu.Unlock()
+	defer tc.closingUnderLock.Store(false)
 
 	if tc.mu.closed {
 		return workspaceErr
@@ -1500,24 +1503,6 @@ func (tc *txnOperator) doWrite(
 	var commitDeadline time.Time
 	var hasCommitDeadline bool
 	var commitSequence uint64
-	if commit && !tc.opts.options.UserTxn() && tc.needUnlockLocked() &&
-		tc.reset.tryAcquireUnknownCommit != nil {
-		if !tc.reset.tryAcquireUnknownCommit() {
-			busyErr := moerr.NewAllCNServersBusyNoCtx()
-			if rollbackErr := tc.rollback(ctx); rollbackErr != nil {
-				return nil, errors.Join(busyErr, rollbackErr)
-			}
-			return nil, busyErr
-		}
-		tc.reset.internalUnknownCommitAdmissionHeld = true
-		defer func() {
-			if tc.reset.internalUnknownCommitAdmissionHeld &&
-				!tc.reset.commitNeedsResolution {
-				tc.reset.unknownCommitResolved()
-				tc.reset.internalUnknownCommitAdmissionHeld = false
-			}
-		}()
-	}
 	if commit {
 		if abortErr := tc.abortErr(); abortErr != nil {
 			tc.mu.Lock()
@@ -1540,6 +1525,26 @@ func (tc *txnOperator) doWrite(
 			}
 			return nil, abortErr
 		}
+	}
+	if commit && !tc.opts.options.UserTxn() && tc.needUnlockLocked() &&
+		tc.reset.tryAcquireUnknownCommit != nil {
+		if !tc.reset.tryAcquireUnknownCommit() {
+			busyErr := moerr.NewAllCNServersBusyNoCtx()
+			if rollbackErr := tc.rollback(ctx); rollbackErr != nil {
+				return nil, errors.Join(busyErr, rollbackErr)
+			}
+			return nil, busyErr
+		}
+		tc.reset.internalUnknownCommitAdmissionHeld = true
+		defer func() {
+			if tc.reset.internalUnknownCommitAdmissionHeld &&
+				!tc.reset.commitNeedsResolution {
+				tc.reset.unknownCommitResolved()
+				tc.reset.internalUnknownCommitAdmissionHeld = false
+			}
+		}()
+	}
+	if commit {
 		if tc.reset.workspace != nil {
 			var reqs []txn.TxnRequest
 			reqs, err = tc.reset.workspace.Commit(ctx)
@@ -1569,10 +1574,12 @@ func (tc *txnOperator) doWrite(
 			}()
 		}
 		tc.mu.Lock()
+		tc.closingUnderLock.Store(true)
 		// Keep unlock in its own defer. closeLocked invokes callbacks while the
 		// mutex is held; if one panics or calls runtime.Goexit, later statements
 		// in that callback-owning defer would not run.
 		defer tc.mu.Unlock()
+		defer tc.closingUnderLock.Store(false)
 		defer func() {
 			// Set the guard before closeLocked. A later Rollback
 			// must not delete objects when the Commit result is unknown and TN
@@ -2683,6 +2690,10 @@ func (tc *txnOperator) markAbortedIfGeneration(
 	reason error,
 ) bool {
 	tc.mu.Lock()
+	return tc.markAbortedAndUnlock(txnID, createAt, reason)
+}
+
+func (tc *txnOperator) markAbortedAndUnlock(txnID string, createAt time.Time, reason error) bool {
 	// A skipped SQL token can outlive commit. A delayed scan must not
 	// cancel that statement after the transaction has closed.
 	if tc.mu.closed || tc.opts.options.ReadOnly() || string(tc.reset.txnID) != txnID ||
