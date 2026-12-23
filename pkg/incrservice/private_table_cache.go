@@ -31,7 +31,7 @@ import (
 type lazyPrivateTableCache struct {
 	tableID  uint64
 	build    func(context.Context, []AutoColumn) (incrTableCache, error)
-	publish  func()
+	publish  func(*lazyPrivateTableCache)
 	readback func(context.Context) ([]AutoColumn, error)
 	shutdown <-chan struct{}
 
@@ -155,7 +155,7 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	if c.publish != nil {
-		c.publish()
+		c.publish(c)
 	}
 	return cache, nil
 }

@@ -448,6 +448,10 @@ type Transaction struct {
 	rollbackCount int
 	//current statement id
 	statementID int
+	// Statement-owned non-workspace state. Independent of txn.Lock so
+	// registrations and undo never acquire cache locks under txn.Lock.
+	statementRollbackMu sync.Mutex
+	statementRollback   map[any]func()
 	//offsets of the txn.writes for statements in a txn.
 	offsets    []int
 	savepoints []workspaceSavepoint
@@ -908,6 +912,27 @@ func (txn *Transaction) PPString() string {
 		stringifySlice(txn.transfer.statements, func(a any) string { return fmt.Sprintf("%+v", a) }))
 }
 
+// Capture under a separate lock to deduplicate concurrent operators without
+// nesting the workspace write lock with any of their cache locks.
+func (txn *Transaction) RegisterStatementRollback(key any, capture func() func()) {
+	txn.statementRollbackMu.Lock()
+	defer txn.statementRollbackMu.Unlock()
+	if txn.statementRollback == nil {
+		txn.statementRollback = make(map[any]func())
+	}
+	if _, exists := txn.statementRollback[key]; !exists {
+		txn.statementRollback[key] = capture()
+	}
+}
+
+func (txn *Transaction) takeStatementRollback() map[any]func() {
+	txn.statementRollbackMu.Lock()
+	defer txn.statementRollbackMu.Unlock()
+	callbacks := txn.statementRollback
+	txn.statementRollback = nil
+	return callbacks
+}
+
 func (txn *Transaction) StartStatement() {
 	if txn.startStatementCalled {
 		logutil.Fatal("BUG: StartStatement called twice")
@@ -928,6 +953,14 @@ func (txn *Transaction) EndStatement() {
 func (txn *Transaction) IncrStatementID(ctx context.Context, commit bool) error {
 	txn.op.EnterIncrStmt()
 	defer txn.op.ExitIncrStmt()
+	// Only a successfully established boundary supersedes the preceding
+	// statement checkpoint. Release it outside the workspace lock.
+	advanced := false
+	defer func() {
+		if advanced {
+			txn.takeStatementRollback()
+		}
+	}()
 	if !commit {
 		if !txn.startStatementCalled {
 			logutil.Fatal("BUG: StartStatement not called")
@@ -951,6 +984,7 @@ func (txn *Transaction) IncrStatementID(ctx context.Context, commit bool) error 
 	txn.offsets = append(txn.offsets, len(txn.writes))
 
 	txn.statementID++
+	advanced = true
 
 	if txn.op.Txn().IsRCIsolation() {
 		if txn.transfer.lastTransferred.IsEmpty() {
@@ -1324,6 +1358,18 @@ func (txn *Transaction) rolledBackWorkspaceObjectNames(start, end int) []string 
 func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	txn.op.EnterRollbackStmt()
 	defer txn.op.ExitRollbackStmt()
+	// Restore allocator state only after workspace rollback and after
+	// releasing txn.Lock. Callbacks cannot invert workspace/cache locks.
+	rolledBack := false
+	defer func() {
+		if rolledBack {
+			for _, undo := range txn.takeStatementRollback() {
+				if undo != nil {
+					undo()
+				}
+			}
+		}
+	}()
 	v2.TxnRollbackLastStatementCounter.Inc()
 	txn.Lock()
 	txn.invalidateStatementKeyViewsLocked()
@@ -1413,6 +1459,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	// current statement has been rolled back, make can call IncrStatementID again.
 	txn.incrStatementCalled = false
 	txn.removeLoadFileProtectionsLocked(deletedLoadFiles)
+	rolledBack = true
 	return loadCleanupErr
 }
 

@@ -297,24 +297,7 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 		newCol.catalogName = newAutoCols[i].catalogName
 		newCol.epoch = epoch
 		newAutoCols[i].epoch = epoch
-		newCC := &columnCache{
-			logger:        oldCC.logger,
-			col:           newCol,
-			epochKnown:    oldCC.epochKnown,
-			cfg:           oldCC.cfg,
-			ranges:        oldCC.ranges,
-			allocator:     oldCC.allocator,
-			overflow:      oldCC.overflow,
-			terminal:      oldCC.terminal,
-			terminalValue: oldCC.terminalValue,
-			terminalTS:    oldCC.terminalTS,
-			committed:     oldCC.committed,
-			hasIssued:     oldCC.hasIssued,
-			lastIssued:    oldCC.lastIssued,
-		}
-		if newCol.onDemand {
-			newCC.demandTurn = make(chan struct{}, 1)
-		}
+		newCC := oldCC.copyWithRangesLocked(newCol, oldCC.ranges)
 		oldCC.ranges = &ranges{step: oldCC.col.Step}
 		oldCC.terminal = false
 		oldCC.terminalValue = 0

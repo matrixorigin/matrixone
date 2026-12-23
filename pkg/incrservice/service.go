@@ -254,6 +254,7 @@ func (s *service) Create(
 	cols []AutoColumn,
 	txnOp client.TxnOperator,
 ) error {
+	s.checkpointStatement(tableID, txnOp)
 	s.logger.Info(
 		"incrservice.create.table",
 		zap.Uint64("table-id", tableID),
@@ -377,9 +378,11 @@ func (s *service) Delete(
 	ctx context.Context,
 	tableID uint64,
 	txnOp client.TxnOperator) error {
+	s.checkpointStatement(tableID, txnOp)
+	txnMeta := txnOp.Txn()
 	s.logger.Info("delete auto increment table",
 		zap.Uint64("table-id", tableID),
-		zap.String("txn", txnOp.Txn().DebugString()))
+		zap.String("txn", txnMeta.DebugString()))
 
 	txnOp.AppendEventCallback(
 		client.ClosedEvent,
@@ -391,12 +394,12 @@ func (s *service) Delete(
 	if err != nil {
 		return err
 	}
-	key := string(txnOp.Txn().ID)
+	key := string(txnMeta.ID)
 	s.mu.deletes[key] = append(s.mu.deletes[key], delCtx)
 	if s.logger.Enabled(zap.InfoLevel) {
 		s.logger.Info("ready to delete auto increment table cache",
 			zap.Uint64("table-id", tableID),
-			zap.String("txn", hex.EncodeToString(txnOp.Txn().ID)))
+			zap.String("txn", hex.EncodeToString(txnMeta.ID)))
 	}
 	return nil
 }
@@ -856,6 +859,7 @@ func (s *service) RenameColumn(
 	if !ok {
 		return moerr.NewNotSupported(ctx, "auto-increment store cannot reconcile column rename")
 	}
+	s.checkpointStatement(tableID, txnOp)
 	if err := renamer.RenameColumn(ctx, tableID, oldName, newName, colIndex, txnOp); err != nil {
 		return err
 	}
@@ -1281,6 +1285,7 @@ func (s *service) SetOffsets(
 	if txnOp != nil && !client.RequireAutoIncrEpochFenceCommit(txnOp) {
 		return moerr.NewNotSupported(ctx, "transaction operator cannot enforce AUTO_INCREMENT epochs")
 	}
+	s.checkpointStatement(tableID, txnOp)
 	var (
 		txnKey           string
 		ownedCreate      bool
@@ -1461,11 +1466,11 @@ func (s *service) SetOffsets(
 		defer stop()
 		return s.store.GetColumns(ctx, tableID, txnOp)
 	}
-	lazy.publish = func() {
+	lazy.publish = func(cache *lazyPrivateTableCache) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if built := builtPrivateResetCache(private); built != nil && built.epoch() != 0 {
-			s.registerPromotionLocked(key, private, built)
+		if built := builtPrivateResetCache(cache); built != nil && built.epoch() != 0 {
+			s.registerPromotionLocked(key, cache, built)
 		}
 	}
 	if err := s.installPrivateReset(ctx, tableID, txnOp, private); err != nil {
@@ -2115,6 +2120,18 @@ func (s *service) acquireTableCacheForEpoch(
 		// Check ownership under the same lock as cold admission. An ALTER
 		// must never join its own pending publication.
 		rkey := privateResetKey{txnID: txnID, tableID: tableID}
+		// Caller-owned grants (including lazy materialization by a timestamp
+		// lookup) are written in the caller's statement. Public allocations
+		// are independently durable and need no statement checkpoint.
+		if s.mu.private[rkey] != nil || s.mu.renameStates[rkey] != nil || s.ownsCreateLocked(txnID, tableID) {
+			s.mu.Unlock()
+			s.checkpointStatement(tableID, txnOp)
+			s.mu.Lock()
+			if s.mu.closed {
+				s.mu.Unlock()
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
 		if private := s.mu.private[rkey]; private != nil {
 			private.acquire()
 			s.mu.Unlock()
@@ -2344,7 +2361,9 @@ func (s *service) acquirePrivateRenameCacheLocked(
 	} else {
 		build.err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	rs.build = nil
+	if rs.build == build {
+		rs.build = nil
+	}
 	close(build.ready)
 	s.mu.Unlock()
 	if obsolete != nil {

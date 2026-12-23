@@ -104,6 +104,30 @@ func newColumnCache(
 	return item
 }
 
+// The caller holds the column lock and supplies either a transferred range
+// or an independent statement checkpoint. Neither copy shares mutable locks.
+func (col *columnCache) copyWithRangesLocked(metadata AutoColumn, ranges *ranges) *columnCache {
+	copy := &columnCache{
+		logger:        col.logger,
+		col:           metadata,
+		epochKnown:    col.epochKnown,
+		cfg:           col.cfg,
+		ranges:        ranges,
+		allocator:     col.allocator,
+		overflow:      col.overflow,
+		terminal:      col.terminal,
+		terminalValue: col.terminalValue,
+		terminalTS:    col.terminalTS,
+		committed:     col.committed,
+		hasIssued:     col.hasIssued,
+		lastIssued:    col.lastIssued,
+	}
+	if metadata.onDemand {
+		copy.demandTurn = make(chan struct{}, 1)
+	}
+	return copy
+}
+
 func (col *columnCache) reserve(ctx context.Context, tableID uint64, txnOp client.TxnOperator) error {
 	if col.col.onDemand {
 		return nil

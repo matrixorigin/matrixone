@@ -27,6 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -378,6 +380,117 @@ func TestAutoIncrementAlterLegacyMultiColumnRename(t *testing.T) {
 				require.NoError(t, conn.QueryRowContext(ctx, "SELECT MAX("+first+"), MAX(c) FROM "+table).Scan(&a, &b))
 				require.Equal(t, nextA+1, a)
 				require.Equal(t, nextB+1, b)
+			})
+		}
+	})
+}
+
+func TestAutoIncrementAlterStatementRollback(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		conn := alterCheckConnection(t, ctx, cn)
+		const db = "auto_increment_statement_rollback"
+		alterCheckExec(t, ctx, conn, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, conn, "CREATE DATABASE "+db)
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		alterCheckExec(t, ctx, conn, "SET mo_rollback_txn_on_error=0")
+		t.Run("case-only", func(t *testing.T) {
+			const table = db + ".t"
+			alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+"(id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT, CONSTRAINT c CHECK(v>0) NOT ENFORCED)")
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,-1)")
+			alterCheckExec(t, ctx, conn, "BEGIN")
+			defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,1)")
+			_, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" RENAME COLUMN id TO ID, ALTER CHECK c ENFORCED, ALGORITHM=INPLACE")
+			require.ErrorContains(t, err, "constraint")
+			alterCheckExec(t, ctx, conn, "COMMIT")
+			retries := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,2)")
+			require.Equal(t, retries, testutil.ToFloat64(metricv2.TxnStatementRetryCounter))
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count))
+			require.Equal(t, 3, count)
+		})
+		t.Run("legacy-displacement", func(t *testing.T) {
+			const table = db + ".legacy"
+			alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+"(a BIGINT AUTO_INCREMENT PRIMARY KEY, b BIGINT AUTO_INCREMENT, v INT, CONSTRAINT c CHECK(v>0) NOT ENFORCED)")
+			var id uint64
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname='legacy'", db).Scan(&id))
+			internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+			accountCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+			res, err := internal.Exec(accountCtx, fmt.Sprintf("UPDATE mo_catalog.mo_increment_columns SET col_name='id' WHERE table_id=%d AND col_index=0", id), executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied())
+			require.NoError(t, err)
+			res.Close()
+			require.NoError(t, incrservice.GetAutoIncrementService(cn.ServiceID()).Reload(accountCtx, id))
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,NULL,-1)")
+			alterCheckExec(t, ctx, conn, "BEGIN")
+			defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,NULL,1)")
+			_, err = conn.ExecContext(ctx, "ALTER TABLE "+table+" RENAME COLUMN b TO id, ALTER CHECK c ENFORCED, ALGORITHM=INPLACE")
+			require.ErrorContains(t, err, "constraint")
+			alterCheckExec(t, ctx, conn, "COMMIT")
+			var key string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT col_name FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=0", id).Scan(&key))
+			require.Equal(t, "id", key)
+			alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES(NULL,NULL,2)")
+		})
+	})
+}
+
+func TestAutoIncrementAlterStatementRollbackTwoCN(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cnA, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cnB, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		a, b := alterCheckConnection(t, ctx, cnA), alterCheckConnection(t, ctx, cnB)
+		const db = "auto_increment_grant_rollback"
+		alterCheckExec(t, ctx, a, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, a, "CREATE DATABASE "+db)
+		defer func() { _, _ = a.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		alterCheckExec(t, ctx, a, "SET mo_rollback_txn_on_error=0")
+		for _, tc := range []struct{ name, failedInsert, reason string }{
+			{"overflow", "(2,NULL,NULL)", "data type tinyint, value 128"},
+			{"duplicate", "(1,NULL,1)", "Duplicate entry '1' for key 'k'"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table := db + "." + tc.name
+				alterCheckExec(t, ctx, a, "CREATE TABLE "+table+"(k INT PRIMARY KEY, id BIGINT AUTO_INCREMENT, b TINYINT AUTO_INCREMENT)")
+				alterCheckExec(t, ctx, a, "INSERT INTO "+table+" VALUES(1,NULL,127)")
+				var id, offset, firstID uint64
+				require.NoError(t, a.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE k=1").Scan(&firstID))
+				require.NoError(t, a.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname=?", db, tc.name).Scan(&id))
+				const offsetSQL = "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=1"
+				require.NoError(t, a.QueryRowContext(ctx, offsetSQL, id).Scan(&offset))
+				alterCheckExec(t, ctx, a, "BEGIN")
+				defer func() { _, _ = a.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" RENAME COLUMN id TO ID, ALGORITHM=INPLACE")
+				_, err := a.ExecContext(ctx, "INSERT INTO "+table+" VALUES"+tc.failedInsert)
+				require.ErrorContains(t, err, tc.reason)
+				alterCheckExec(t, ctx, a, "COMMIT")
+				var got uint64
+				require.NoError(t, a.QueryRowContext(ctx, offsetSQL, id).Scan(&got))
+				require.Equal(t, offset, got)
+				alterCheckExec(t, ctx, a, "INSERT INTO "+table+" VALUES(3,NULL,1)")
+				waitAlterCheckCommit(t, ctx, cnA, cnB)
+				alterCheckExec(t, ctx, b, "INSERT INTO "+table+" VALUES(4,NULL,2),(5,NULL,3)")
+				waitAlterCheckCommit(t, ctx, cnB, cnA)
+				var count, distinct int
+				require.NoError(t, a.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT ID) FROM "+table).Scan(&count, &distinct))
+				require.Equal(t, 4, count)
+				require.Equal(t, count, distinct)
+				require.NoError(t, a.QueryRowContext(ctx, offsetSQL, id).Scan(&got))
+				require.Greater(t, got, offset)
+				var warmID, coldMin uint64
+				require.NoError(t, a.QueryRowContext(ctx, "SELECT ID FROM "+table+" WHERE k=3").Scan(&warmID))
+				require.NoError(t, a.QueryRowContext(ctx, "SELECT MIN(ID) FROM "+table+" WHERE k IN (4,5)").Scan(&coldMin))
+				require.Greater(t, warmID, firstID)
+				require.Greater(t, coldMin, max(warmID, offset))
 			})
 		}
 	})

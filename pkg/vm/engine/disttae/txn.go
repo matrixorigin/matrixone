@@ -3265,6 +3265,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 }
 
 func (txn *Transaction) delTransaction() {
+	defer txn.takeStatementRollback()
 	txn.Lock()
 	defer txn.Unlock()
 	if txn.removed {
