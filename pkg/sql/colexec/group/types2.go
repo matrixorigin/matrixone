@@ -291,10 +291,11 @@ type container struct {
 	portableStringGroups bool
 
 	// hash.
-	hr          ResHashRelated
-	mtyp        int32
-	keyWidth    int32
-	keyNullable bool
+	hr            ResHashRelated
+	mtyp          int32
+	keyWidth      int32
+	keyNullable   bool
+	nullableCells bool
 
 	// x, y of `group by x, y`.
 	groupByEvaluate colexec.ExprEvalVector

@@ -343,10 +343,12 @@ func (s *Segment) decodeDocmap(data []byte) error {
 		return moerr.NewInternalErrorNoCtx("fulltext2: docmap truncated docLen")
 	}
 	dl := make([]int32, n)
+	var maxDocLen int32
 	for i := int64(0); i < n; i++ {
 		dl[i] = int32(binary.LittleEndian.Uint32(data[pos+int(i)*4:]))
+		maxDocLen = max(maxDocLen, dl[i])
 	}
-	s.docLen = dl
+	s.docLen, s.maxDocLen = dl, maxDocLen
 	pos += int(n) * 4
 
 	// Optional INCLUDE section. Absent ⇒ nothing after docLen (plain index).

@@ -398,7 +398,7 @@ func TestDAATPrefixPresenceWinsPositionalDFTie(t *testing.T) {
 	iters := []daatIter{phrase, &prefix}
 	require.True(t, primeDAATMust(iters))
 	require.Same(t, &prefix, iters[0])
-	intersectDAAT(iters, ordSet{2: {}}, func(d int64) {
+	intersectDAAT(iters, ordSet{2: {}}, nil, func(d int64) {
 		t.Errorf("unexpected match at ordinal %d", d)
 	})
 	require.Empty(t, scratch.slots, "membership must be checked before positional probes")
