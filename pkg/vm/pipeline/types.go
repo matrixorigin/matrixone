@@ -173,16 +173,17 @@ func (p *Pipeline) Cleanup(proc *process.Process, pipelineFailed bool, isPrepare
 	resetDone := make(map[vm.Operator]struct{})
 	resetChildOwners(p.rootOp, resetDone, proc, pipelineFailed, err)
 
-	// do special cleanup for the pipeline at a loop.
-	isMergeCte, isSpecial := IsCtePipelineAtLoop(p.rootOp)
+	// Every pipeline of a recursive loop publishes its own end before it
+	// waits for its inputs: the RECURSIVE_CTE step and each recursive member
+	// wait on each other, so one that waited first could hold the other until
+	// the merge timeout when the query fails (#35708).
+	_, isSpecial := IsCtePipelineAtLoop(p.rootOp)
 	if isSpecial {
-		if proc.Base.GetContextBase().DoSpecialCleanUp(isMergeCte) {
-			p.cleanupLoopPipeline(proc, pipelineFailed, isPrepare, err, resetDone)
-			return
-		}
+		p.cleanupLoopPipeline(proc, pipelineFailed, isPrepare, err, resetDone)
+		return
 	}
 
-	if !isSpecial && isTerminalSender(p.rootOp) {
+	if isTerminalSender(p.rootOp) {
 		if mergeOperator, ok := getLeafMerge(p.rootOp); ok {
 			p.cleanupSenderReceiverPipeline(proc, pipelineFailed, isPrepare, err, mergeOperator, resetDone)
 			return
