@@ -1121,6 +1121,14 @@ func TestStoredGeneratedIndexCopy(t *testing.T) {
 		_, err = buildSingleStmt(mock, t, prefix+suffix)
 		require.Error(t, err, suffix)
 	}
+	for _, sql := range []string{
+		"alter table a add bill int, add index by_bill(bill)",
+		"alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)",
+		prefix + "by_bill(bill, v)",
+	} {
+		_, err = buildSingleStmt(mock, t, sql)
+		require.ErrorContains(t, err, "unsupported alter option in copy mode", sql)
+	}
 	_, err = buildSingleStmt(mock, t, "alter table a drop column v")
 	require.ErrorContains(t, err, "depends on it")
 	require.Equal(t, uint16(3108), err.(interface{ MySQLCode() uint16 }).MySQLCode())

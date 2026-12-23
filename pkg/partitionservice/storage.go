@@ -1544,7 +1544,7 @@ func (s *storage) parsePartitionCreate(ctx context.Context, def *plan.TableDef) 
 	if err != nil {
 		return nil, err
 	}
-	if err := restorePartitionChecks(ctx, stmt, def.Checks); err != nil {
+	if err := restorePartitionChecks(ctx, stmt, def.Checks, def.NotEnforcedChecks()); err != nil {
 		stmt.Free()
 		return nil, err
 	}
@@ -1558,7 +1558,7 @@ func (s *storage) parsePartitionCreate(ctx context.Context, def *plan.TableDef) 
 // CREATE LIKE in older builds persisted a partition skeleton without the
 // checks it had already installed in the catalog. Render from the complete
 // structured list when present. SQL-only legacy tables keep their parsed CHECKs.
-func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks []*plan.CheckDef) error {
+func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks []*plan.CheckDef, disabled []string) error {
 	if len(checks) == 0 {
 		return nil
 	}
@@ -1577,6 +1577,37 @@ func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks 
 	}
 	replay := parsed.(*tree.CreateTable)
 	defer replay.Free()
+	checkIndex := 0
+	applyEnforced := func(name string, enforced *bool) error {
+		checkIndex++
+		if checkIndex > len(checks) || checks[checkIndex-1] == nil || !sqlcompat.EqualFold(name, checks[checkIndex-1].Name) {
+			return moerr.NewInternalErrorf(ctx, "partition CHECK metadata mismatch for %q", name)
+		}
+		*enforced = true
+		for _, disabledName := range disabled {
+			if sqlcompat.EqualFold(disabledName, checks[checkIndex-1].Name) {
+				*enforced = false
+				break
+			}
+		}
+		return nil
+	}
+	for _, item := range replay.Defs[1:] {
+		switch d := item.(type) {
+		case *tree.CheckIndex:
+			if err := applyEnforced(d.ConstraintSymbol, &d.Enforced); err != nil {
+				return err
+			}
+		case *tree.ColumnTableDef:
+			for _, attr := range d.Attributes {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					if err := applyEnforced(check.Name, &check.Enforced); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 
 	stmt.Defs = slices.DeleteFunc(stmt.Defs, func(def tree.TableDef) bool {
 		switch d := def.(type) {

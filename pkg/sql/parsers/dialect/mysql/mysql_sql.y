@@ -3965,11 +3965,11 @@ rename_option:
 alter_option_list:
     alter_option
     {
-        $$ = []tree.AlterTableOption{$1}
+        $$ = []tree.AlterTableOption{yylex.(*Lexer).finishAlterOption($1)}
     }
 |   alter_option_list ',' alter_option
     {
-        $$ = append($1, $3)
+        $$ = append($1, yylex.(*Lexer).finishAlterOption($3))
     }
 
 alter_partition_option:
@@ -4512,13 +4512,15 @@ alter_table_alter:
     {
         var checkType = $1
         var enforce = $3
-        $$ = tree.NewAlterOptionAlterCheck(checkType, enforce)
+        option := tree.NewAlterOptionAlterCheck(checkType, enforce)
+        $$ = option
     }
 |   CONSTRAINT ident enforce
     {
         var checkType = $1
         var enforce = $3
-        $$ = tree.NewAlterOptionAlterCheck(checkType, enforce)
+        option := tree.NewAlterOptionAlterCheck(checkType, enforce)
+        $$ = option
     }
 
 visibility:
