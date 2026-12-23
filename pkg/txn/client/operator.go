@@ -318,6 +318,7 @@ type txnOperator struct {
 		unknownCommitResolved              func()
 		boundedUnlock                      *lockservice.BoundedUnlockToken
 		lastBoundedUnlockStatus            atomic.Uint32
+		rollbackUnlockOnly                 atomic.Bool
 		cache                              sync.Map
 	}
 
@@ -765,6 +766,7 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.unknownCommitResolved = nil
 	tc.reset.boundedUnlock = nil
 	tc.reset.lastBoundedUnlockStatus.Store(uint32(lockservice.BoundedUnlockNone))
+	tc.reset.rollbackUnlockOnly.Store(false)
 	tc.reset.cache = sync.Map{}
 }
 
@@ -1261,6 +1263,7 @@ func (tc *txnOperator) rollbackOwned(ctx context.Context) (err error) {
 		defer func() {
 			if unlockErr := tc.unlock(ctx); unlockErr != nil {
 				if err == nil {
+					tc.reset.rollbackUnlockOnly.Store(true)
 					err = unlockErr
 				} else {
 					err = errors.Join(err, unlockErr)
@@ -2059,6 +2062,12 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 }
 
 var _ BoundedUnlockStatusProvider = (*txnOperator)(nil)
+
+// RollbackFailedOnlyOnUnlock distinguishes an unlock error from a workspace
+// or TN failure, which can coexist with the same bounded unlock status.
+func (tc *txnOperator) RollbackFailedOnlyOnUnlock() bool {
+	return tc.reset.rollbackUnlockOnly.Load()
+}
 
 func (tc *txnOperator) LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus {
 	return lockservice.BoundedUnlockStatus(tc.reset.lastBoundedUnlockStatus.Load())
