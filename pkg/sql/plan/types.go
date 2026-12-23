@@ -738,6 +738,7 @@ type baseBinder struct {
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
+	retainDivisionPrecision          bool
 }
 
 type DefaultBinder struct {

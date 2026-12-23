@@ -134,6 +134,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindBinaryExpr(exprImpl, depth, isRoot)
 
 	case *tree.ComparisonExpr:
+		// Comparisons consume the intermediate decimal rather than the
+		// rounded text-protocol projection. Keep this local to the operands.
+		previous := b.retainDivisionPrecision
+		b.retainDivisionPrecision = true
+		defer func() { b.retainDivisionPrecision = previous }()
 		expr, err = b.bindComparisonExpr(exprImpl, depth, isRoot)
 
 	case *tree.FuncExpr:
@@ -205,6 +210,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		parentParamType := b.numericParamType
 		b.numericParamType = nil
+		// A nested numeric expression (e.g. ABS) must not round its
+		// division operand before the explicit conversion.
+		previous := b.retainDivisionPrecision
+		b.retainDivisionPrecision = types.T(typ.Id).IsDecimal()
+		defer func() { b.retainDivisionPrecision = previous }()
 		div := decimalLiteralDivision(exprImpl.Expr)
 		if div != nil && types.T(typ.Id).IsDecimal() {
 			expr, err = b.bindDivision(div, depth, &typ)
@@ -1037,6 +1047,8 @@ func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castTyp
 		available := (scale + 8) / 9 * 9
 		if castType != nil && divisor.B0_63 != 0 {
 			scale = min(castType.Scale, available)
+		} else if b.retainDivisionPrecision && divisor.B0_63 != 0 {
+			scale = available
 		}
 		resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
 		if divisor.B0_63 != 0 {

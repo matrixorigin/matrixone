@@ -170,6 +170,18 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, pos, twice)
 			require.Equal(t, "0.666666666000", padded)
 		})
+		t.Run("division comparison precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var equal, control, rounded int
+			var absolute, display string
+			row := conn.QueryRowContext(ctx, "select 1/32=cast(1/32 as decimal(24,6)), 1/16=cast(1/16 as decimal(24,6)), 1/3=cast(1/3 as decimal(24,6)), cast(abs(-1/32) as decimal(24,6)), 1/32")
+			require.NoError(t, row.Scan(&equal, &control, &rounded, &absolute, &display))
+			require.Equal(t, 1, equal)
+			require.Equal(t, 1, control)
+			require.Equal(t, 0, rounded)
+			require.Equal(t, "0.031250", absolute)
+			require.Equal(t, "0.0313", display)
+		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
 			// The first coefficient reaches 10^38; the second exceeds 128 bits.
