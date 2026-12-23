@@ -2607,9 +2607,10 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
+	builder.addGeneratedJSONIndexFilters(node)
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
-		// The synthesized ranges are only for index matching. Keep them out of
+		// The synthesized predicates are only for index matching. Keep them out of
 		// the executable base scan, regardless of which access path wins.
 		defer func() { node.FilterList = originalFilters }()
 	}
