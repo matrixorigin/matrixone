@@ -1536,6 +1536,7 @@ func widenDecimal256Batch(from *vector.Vector, to *vector.FunctionResult[types.D
 
 func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper, length int, mode castMode) error {
 	rs := vector.MustFunctionResult[types.Decimal256](result)
+	// typeswitch:partial YEAR uses integer conversion. explicitNumericToDecimal handles the other temporal sources earlier.
 	switch from.GetType().Oid {
 	case types.T_any:
 		return appendNulls[types.Decimal256](result, length)
@@ -3353,6 +3354,7 @@ func jsonToOthers(proc *process.Process, ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Varlena],
 	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, allowTrailingSpaceTrim, reportDataTooLong bool) error {
+	// typeswitch:partial JSON temporal casts follow isTemporalContextSource, which excludes YEAR.
 	switch toType.Oid {
 	case types.T_json:
 		rs := vector.MustFunctionResult[types.Varlena](result)
