@@ -238,25 +238,29 @@ func (tbl *txnTable) AnalyzeTable(
 	}()
 	for first := 0; first < len(columns); first += columnsPerPass {
 		last := min(first+columnsPerPass, len(columns))
-		states := make([]analyzeColumnState, last-first)
-		for i, column := range columns[first:last] {
-			ndv := analyzestats.NewNDVAccumulator(request.MaxDistinctValues)
-			if request.FullScan {
-				ndv = analyzestats.NewFullScanNDVAccumulator()
+		newStates := func() []analyzeColumnState {
+			states := make([]analyzeColumnState, last-first)
+			for i, column := range columns[first:last] {
+				ndv := analyzestats.NewNDVAccumulator(request.MaxDistinctValues)
+				if request.FullScan {
+					ndv = analyzestats.NewFullScanNDVAccumulator()
+				}
+				states[i] = analyzeColumnState{
+					name:   column.Name,
+					seqnum: uint16(column.Seqnum),
+					typ:    types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
+					ndv:    ndv,
+				}
+				if stringSlots > 0 && !column.Typ.PadSpace && analyzestats.SupportsByteRange(types.NewWithCharset(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale, uint8(column.Typ.Charset))) {
+					states[i].distribution = analyzestats.NewByteRangeSampler(stringSlots)
+					states[i].column = column
+					states[i].tableVersion = tableDef.Version
+				}
+				states[i].zoneMap = index.NewZM(states[i].typ.Oid, states[i].typ.Scale)
 			}
-			states[i] = analyzeColumnState{
-				name:   column.Name,
-				seqnum: uint16(column.Seqnum),
-				typ:    types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
-				ndv:    ndv,
-			}
-			if stringSlots > 0 && !column.Typ.PadSpace && analyzestats.SupportsByteRange(types.NewWithCharset(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale, uint8(column.Typ.Charset))) {
-				states[i].distribution = analyzestats.NewByteRangeSampler(stringSlots)
-				states[i].column = column
-				states[i].tableVersion = tableDef.Version
-			}
-			states[i].zoneMap = index.NewZM(states[i].typ.Oid, states[i].typ.Scale)
+			return states
 		}
+		states := newStates()
 		workers, sessionDOP := 1, -1
 		scanCPU := min(system.GoMaxProcs(), runtime.GOMAXPROCS(0))
 		if stmt != nil && stmt.Base != nil && len(states) == 1 && analyzeParallelBatchBytes(states[0].typ) > 0 && !request.FullScan && request.MaxDistinctValues >= analyzestats.SampleSketchCapacity {
@@ -287,7 +291,16 @@ func (tbl *txnTable) AnalyzeTable(
 		var passRows, passBytes uint64
 		if workers > 1 {
 			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
-		} else {
+			if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
+				// One worker needs a fraction of this memory. Nothing of the
+				// failed scan is kept: its states are incomplete.
+				held.Release()
+				held = nil
+				states = newStates()
+				workers, err = 1, nil
+			}
+		}
+		if workers == 1 {
 			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
 		}
 		if err != nil {
@@ -879,14 +892,18 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 		reader := readers[0]
 		// Test the worker's read-error path after it owns a real reader.
 		// Poll only once per persisted shard, never on the per-row path.
-		failRead := false
+		failRead, failMemory := false, false
 		if builds != nil && rangeIndex == 0 {
-			_, target, on := fault.TriggerFault("analyze_parallel_read_error")
+			kind, target, on := fault.TriggerFault("analyze_parallel_read_error")
 			failRead = on && target == tbl.tableName
+			failMemory = failRead && kind == 1
 		}
 		for {
 			data.CleanOnlyData()
 			end, readErr := reader.Read(ctx, attrs, nil, proc.Mp(), data)
+			if failMemory && readErr == nil {
+				readErr = moerr.NewMPoolCapacityNoCtxf("injected parallel ANALYZE allocation failure")
+			}
 			if failRead && readErr == nil {
 				readErr = moerr.NewInternalErrorNoCtx("injected parallel ANALYZE reader failure")
 			}
