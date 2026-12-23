@@ -31,7 +31,7 @@ var (
 	MpoolBased = SPI(1)
 
 	defaultSPI    = SyncBased
-	enableChecker atomic.Bool
+	checkerScopes atomic.Int64
 	enableVerbose atomic.Bool
 )
 
