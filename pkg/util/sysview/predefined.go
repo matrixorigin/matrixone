@@ -212,8 +212,8 @@ func ColumnCollationSQL(encodedType string, includeLegacy bool) string {
 // InformationSchemaColumnsDDL and InformationSchemaColumnsUTF8MB4DDL frozen (#31489).
 func InformationSchemaColumnsDeclaredMetadataDDL() string {
 	return strings.NewReplacer(
-		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1002 then 'utf8mb4' WHEN 1001 then 'latin1' WHEN 0 then 'utf8' ",
-		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8_bin' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1002 then 'utf8mb4_0900_ai_ci' WHEN 1001 then 'latin1_swedish_ci' WHEN 0 then 'utf8_bin' ",
+		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1003 then 'utf8' WHEN 1004 then 'utf8' WHEN 1002 then 'utf8mb4' WHEN 1001 then 'latin1' WHEN 0 then 'utf8' ",
+		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8_bin' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1003 then 'utf8_general_ci' WHEN 1004 then 'utf8_unicode_ci' WHEN 1002 then 'utf8mb4_0900_ai_ci' WHEN 1001 then 'latin1_swedish_ci' WHEN 0 then 'utf8_bin' ",
 		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,",
 		"internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,",

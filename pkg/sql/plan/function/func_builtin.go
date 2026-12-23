@@ -1016,8 +1016,12 @@ func declaredUTF8Defaults(ddl string) map[string]int64 {
 			for _, attr := range c.Attributes {
 				if a, ok := attr.(*tree.AttributeCollate); ok {
 					switch strings.ToLower(a.Collate) {
-					case "utf8_bin":
+					case "utf8_bin", "utf8mb3_bin":
 						cols[strings.ToLower(c.Name.ColName())] = 0
+					case "utf8_general_ci", "utf8mb3_general_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1003
+					case "utf8_unicode_ci", "utf8mb3_unicode_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1004
 					case "utf8mb4_0900_ai_ci":
 						cols[strings.ToLower(c.Name.ColName())] = 1002
 					}
