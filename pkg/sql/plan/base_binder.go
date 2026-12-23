@@ -205,7 +205,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		parentParamType := b.numericParamType
 		b.numericParamType = nil
-		if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
+		div, _ := unwrapParenExpr(exprImpl.Expr).(*tree.BinaryExpr)
+		if div != nil && div.Op == tree.DIV && types.T(typ.Id).IsDecimal() && isIntegerLiteralDivision(div) {
+			expr, err = b.bindDivision(div, depth, &typ)
+		} else if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
 				return b.impl.BindExpr(exprImpl.Expr, depth, false)
 			})
@@ -974,6 +977,88 @@ func quotedDecimalOperand(expr tree.Expr) (*Expr, bool) {
 	return makePlan2Float64ConstExprWithType(f), true
 }
 
+func isIntegerLiteralDivision(div *tree.BinaryExpr) bool {
+	_, _, left := integerLiteralMagnitude(div.Left)
+	_, _, right := integerLiteralMagnitude(div.Right)
+	return left && right
+}
+
+func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
+	// Exact integer literals have zero input scale. Preserve DECIMAL metadata
+	// in the text and prepared statement protocols.
+	dividend, dividendNegative, lok := integerLiteralMagnitude(astExpr.Left)
+	divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
+	if lok && rok && b.builder != nil && b.builder.compCtx != nil {
+		b.builder.hasUntrackedSessionDependency = true
+		scale := int32(4)
+		if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
+			if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
+				scale = int32(n)
+			}
+		}
+		// MySQL retains complete nine-digit fractional groups until an
+		// explicit DECIMAL cast. Round once at the requested scale, or
+		// truncate at the last available group and let CAST pad zeros.
+		available := (scale + 8) / 9 * 9
+		if castType != nil && divisor.B0_63 != 0 {
+			scale = min(castType.Scale, available)
+		}
+		resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
+		if divisor.B0_63 != 0 {
+			// A scaled uint64 may need 50 digits even when its quotient
+			// fits DECIMAL(38, scale).
+			scaled, err := dividend.Scale(scale)
+			if err != nil {
+				return nil, err
+			}
+			// MySQL computes fractional digits in groups of nine. At a
+			// group boundary no guard digit remains for display rounding.
+			var wide types.Decimal256
+			if scale == available {
+				wide, err = scaled.Div256Trunc(divisor)
+			} else {
+				wide, err = scaled.Div256(divisor)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if scale > 18 {
+				limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
+				if err != nil {
+					return nil, err
+				}
+				if wide.Compare(limit) >= 0 {
+					return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+				}
+			}
+			quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
+			if dividendNegative != divisorNegative {
+				quotient = quotient.Minus()
+			}
+			return MakePlan2Decimal128ExprWithType(quotient, &resultType), nil
+		}
+		// Keep division by zero on the existing path so that evaluation
+		// still observes SQL mode and short-circuit selection.
+		args := make([]*Expr, 2)
+		for i, node := range []tree.Expr{astExpr.Left, astExpr.Right} {
+			e, err := b.impl.BindExpr(node, depth, false)
+			if err != nil {
+				return nil, err
+			}
+			args[i], err = appendCastBeforeExpr(b.GetContext(), e, Type{Id: int32(types.T_decimal128), Width: 20})
+			if err != nil {
+				return nil, err
+			}
+		}
+		quotient, err := BindFuncExprImplByPlanExpr(b.GetContext(), "/", args)
+		if err != nil {
+			return nil, err
+		}
+		return appendCastBeforeExpr(b.GetContext(), quotient, resultType)
+	}
+	return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+}
+
 func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
@@ -993,72 +1078,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	case tree.MOD:
 		return b.bindFuncExprImplByAstExpr("%", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.DIV:
-		// Exact integer literals have zero input scale. Preserve DECIMAL metadata
-		// in the text and prepared statement protocols.
-		dividend, dividendNegative, lok := integerLiteralMagnitude(astExpr.Left)
-		divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
-		if lok && rok && b.builder != nil && b.builder.compCtx != nil {
-			b.builder.hasUntrackedSessionDependency = true
-			scale := int32(4)
-			if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
-				if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
-					scale = int32(n)
-				}
-			}
-			resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
-			if divisor.B0_63 != 0 {
-				// A scaled uint64 may need 50 digits even when its quotient
-				// fits DECIMAL(38, scale).
-				scaled, err := dividend.Scale(scale)
-				if err != nil {
-					return nil, err
-				}
-				// MySQL computes fractional digits in groups of nine. At a
-				// group boundary no guard digit remains for display rounding.
-				var wide types.Decimal256
-				if scale%9 == 0 {
-					wide, err = scaled.Div256Trunc(divisor)
-				} else {
-					wide, err = scaled.Div256(divisor)
-				}
-				if err != nil {
-					return nil, err
-				}
-				if scale > 18 {
-					limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
-					if err != nil {
-						return nil, err
-					}
-					if wide.Compare(limit) >= 0 {
-						return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
-					}
-				}
-				quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
-				if dividendNegative != divisorNegative {
-					quotient = quotient.Minus()
-				}
-				return MakePlan2Decimal128ExprWithType(quotient, &resultType), nil
-			}
-			// Keep division by zero on the existing path so that evaluation
-			// still observes SQL mode and short-circuit selection.
-			args := make([]*Expr, 2)
-			for i, node := range []tree.Expr{astExpr.Left, astExpr.Right} {
-				e, err := b.impl.BindExpr(node, depth, false)
-				if err != nil {
-					return nil, err
-				}
-				args[i], err = appendCastBeforeExpr(b.GetContext(), e, Type{Id: int32(types.T_decimal128), Width: 20})
-				if err != nil {
-					return nil, err
-				}
-			}
-			quotient, err := BindFuncExprImplByPlanExpr(b.GetContext(), "/", args)
-			if err != nil {
-				return nil, err
-			}
-			return appendCastBeforeExpr(b.GetContext(), quotient, resultType)
-		}
-		return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+		return b.bindDivision(astExpr, depth, nil)
 	case tree.INTEGER_DIV:
 		return b.bindFuncExprImplByAstExpr("div", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.BIT_XOR:
