@@ -1154,6 +1154,19 @@ func (ae *aggExec) preflightDistinctBatchFillArgs(
 	groups []uint64,
 	vectors []*vector.Vector,
 ) error {
+	// The scalar output cardinality says nothing about the number of input
+	// probes. Use the existing exact index for vectorized scalar counts too,
+	// but only before publishing a key and under the normal merge budget.
+	if ae.chunkSize == 1 && ae.aggId == AggIdOfCountColumn &&
+		len(ae.state) == 1 && !ae.state[0].distinctFixedDeferred &&
+		len(groups) == hashmap.UnitLimit && len(ae.state[0].argCnt) == 1 &&
+		ae.state[0].argCnt[0] == 0 && ae.allocation != nil && ae.allocation.account != nil &&
+		ae.allocation.account.Snapshot().Limit >= distinctFixedIndexMinAccountLimit {
+		if width := distinctFixedKeyWidth(&ae.aggInfo); width != 0 {
+			ae.state[0].distinctKeyWidth = width
+			ae.state[0].distinctFixedDeferred = true
+		}
+	}
 	err := ae.preflightDistinctBatchFillArgsOnce(offset, groups, vectors)
 	if errors.Is(err, mpool.ErrAllocationAccountCapacity) &&
 		ae.disableEmptyDistinctFixedStates() {

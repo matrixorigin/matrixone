@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -211,6 +213,7 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 			},
 		}, nil
 	}
+	retainResultColumnPrimaryIndexes(builder.qry)
 	query, err := builder.optimizeQuery(standaloneSelect)
 	if err != nil {
 		return nil, err
@@ -1141,11 +1144,9 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					}
 				}
 			}
-			if exprCol, ok := expr.Expr.(*plan.Expr_Col); ok {
-				if col := exprCol.Col; col != nil {
-					columns[idx].TblName = col.TblName
-					columns[idx].DbName = col.DbName
-				}
+			if col := resultColumnDirectColRef(expr); col != nil {
+				columns[idx].TblName = col.TblName
+				columns[idx].DbName = col.DbName
 			}
 
 			var source *resultColumnSource
@@ -1183,6 +1184,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				columns[idx].OriginName = source.columnName
 				columns[idx].Primary = source.primary
 				columns[idx].Unique = source.unique
+				columns[idx].MultipleKey = source.multipleKey
 				columns[idx].NotNull = source.notNull
 				if source.queryPublication || source.nullExtended {
 					columns[idx].Typ.NotNullable = source.notNull
@@ -1257,10 +1259,24 @@ type resultColumnSource struct {
 	columnName       string
 	primary          bool
 	unique           bool
+	multipleKey      bool
 	notNull          bool
 	autoIncr         bool
 	nullExtended     bool
 	queryPublication bool
+}
+
+func resultColumnDirectColRef(expr *plan.Expr) *plan.ColRef {
+	if expr == nil {
+		return nil
+	}
+	if col := expr.GetCol(); col != nil {
+		return col
+	}
+	if sourceExpr, ok := transparentOutputSourceExpr(expr); ok {
+		return sourceExpr.GetCol()
+	}
+	return nil
 }
 
 // findResultColumnSource follows a result projection through transparent plan
@@ -1269,14 +1285,15 @@ type resultColumnSource struct {
 // do not produce source metadata: marking those outputs as key columns would
 // be less compatible than leaving the flags unset.
 func findResultColumnSource(query *plan.Query, nodeID int32, expr *plan.Expr) *resultColumnSource {
-	if query == nil || expr == nil || expr.GetCol() == nil {
+	col := resultColumnDirectColRef(expr)
+	if query == nil || col == nil {
 		return nil
 	}
 	// The result expression belongs to the node's own projection list, so its
 	// ColPos already carries that list's source identity. Local-slot semantics
 	// are introduced only when a PROJECT passes an output reference into a
 	// transparent child node.
-	return findResultColumnSourceAtNode(query, nodeID, expr.GetCol(), make(map[int32]bool), false)
+	return findResultColumnSourceAtNode(query, nodeID, col, make(map[int32]bool), false)
 }
 
 func findResultColumnSourceAtNode(
@@ -1363,7 +1380,7 @@ func findResultColumnSourceAtNode(
 	if projected == nil {
 		return nil
 	}
-	projectedRef := projected.GetCol()
+	projectedRef := resultColumnDirectColRef(projected)
 	if projectedRef == nil {
 		return nil
 	}
@@ -1433,7 +1450,7 @@ func findResultColumnSourceAtSinkScan(
 	} else {
 		projected = resultColumnProjectionByIdentity(node, ref)
 	}
-	slot := projected.GetCol()
+	slot := resultColumnDirectColRef(projected)
 	step := node.SourceStep[0]
 	if slot == nil || step < 0 || int(step) >= len(query.Steps) {
 		return nil
@@ -1448,7 +1465,7 @@ func findResultColumnSourceAtSinkScan(
 		slot.ColPos < 0 || int(slot.ColPos) >= len(sink.ProjectList) {
 		return nil
 	}
-	childRef := sink.ProjectList[slot.ColPos].GetCol()
+	childRef := resultColumnDirectColRef(sink.ProjectList[slot.ColPos])
 	if childRef == nil {
 		return nil
 	}
@@ -1468,7 +1485,7 @@ func findResultColumnSourceAtJoin(
 	}
 
 	route := resultColumnRouteAtJoin(query, node, ref, preferLocal)
-	if route.computed || route.childExpr != nil && route.childExpr.GetCol() == nil {
+	if route.computed || route.childExpr != nil && resultColumnDirectColRef(route.childExpr) == nil {
 		return nil
 	}
 	projectedRef, childIdx := route.ref, route.childIdx
@@ -1545,7 +1562,7 @@ func resultColumnRouteJoinProjection(query *plan.Query, node *plan.Node, project
 		return route
 	}
 	if route.projected != nil {
-		route.ref = route.projected.GetCol()
+		route.ref = resultColumnDirectColRef(route.projected)
 		if route.ref == nil {
 			route.computed = true
 			return route
@@ -1564,7 +1581,7 @@ func resultColumnRouteJoinProjection(query *plan.Query, node *plan.Node, project
 		if col := route.ref; col.RelPos >= 0 && int(col.RelPos) < len(node.Children) {
 			route.childIdx = int(col.RelPos)
 			route.childExpr = resultColumnJoinChildProjection(query, node, route.childIdx, col.ColPos)
-			if childRef := route.childExpr.GetCol(); childRef != nil {
+			if childRef := resultColumnDirectColRef(route.childExpr); childRef != nil {
 				route.ref = childRef
 			}
 		}
@@ -1578,7 +1595,7 @@ func resultColumnJoinChildProjectionRef(
 	childIdx int,
 	colPos int32,
 ) *plan.ColRef {
-	return resultColumnJoinChildProjection(query, node, childIdx, colPos).GetCol()
+	return resultColumnDirectColRef(resultColumnJoinChildProjection(query, node, childIdx, colPos))
 }
 
 func resultColumnJoinChildProjection(
@@ -1682,7 +1699,7 @@ func resultColumnProjectionByIdentity(node *plan.Node, ref *plan.ColRef) *plan.E
 	// the metadata of a different source column.  Resolve the source identity
 	// across the whole projection first.
 	for _, expr := range node.ProjectList {
-		col := expr.GetCol()
+		col := resultColumnDirectColRef(expr)
 		if col == nil {
 			continue
 		}
@@ -1696,7 +1713,7 @@ func resultColumnProjectionByIdentity(node *plan.Node, ref *plan.ColRef) *plan.E
 	// available on both refs to agree so an ambiguous table-only match cannot
 	// claim key metadata.
 	for _, expr := range node.ProjectList {
-		col := expr.GetCol()
+		col := resultColumnDirectColRef(expr)
 		if col == nil {
 			continue
 		}
@@ -1775,34 +1792,57 @@ func resultColumnSourceFromTableDef(tableDef *plan.TableDef, colPos int32) *resu
 	if col == nil {
 		return nil
 	}
-	primary := col.Primary
-	if !primary && tableDef.Pkey != nil {
-		primary = resultColumnNameInList(tableDef.Pkey.Names, col.Name)
+	hasPrimary, primary := resultColumnUserPrimaryKey(tableDef, col.Name)
+	var primaryIndex *plan.IndexDef
+	if !hasPrimary {
+		primaryIndex = resultColumnMetadataPrimaryIndex(tableDef)
+		if primaryIndex != nil {
+			primary = slices.ContainsFunc(primaryIndex.Parts, func(part string) bool {
+				return resultColumnUserKeyPart(part) && strings.EqualFold(part, col.Name)
+			})
+		}
 	}
-	unique := col.Unique && !primary
-	if !primary && !unique {
-		for _, index := range tableDef.Indexes {
-			if index == nil || !index.Unique {
+
+	unique, multipleKey := false, false
+	for _, index := range tableDef.Indexes {
+		if index == nil || index == primaryIndex {
+			continue
+		}
+		logicalParts := 0
+		var firstPart string
+		for _, part := range index.Parts {
+			if !resultColumnUserKeyPart(part) {
 				continue
 			}
-			if resultColumnNameInList(index.Parts, col.Name) {
+			if logicalParts == 0 {
+				firstPart = part
+			}
+			logicalParts++
+		}
+		// Secondary key flags accumulate independently, including on columns
+		// already marked as primary or unique by another index.
+		if logicalParts > 0 && strings.EqualFold(firstPart, col.Name) {
+			if index.Unique && logicalParts == 1 {
 				unique = true
-				break
+			} else {
+				multipleKey = true
 			}
 		}
 	}
+	unique = unique || (col.Unique && !primary)
 	tableName := tableDef.OriginalName
 	if tableName == "" {
 		tableName = tableDef.Name
 	}
 	return &resultColumnSource{
-		dbName:     tableDef.DbName,
-		tableName:  tableName,
-		columnName: col.GetOriginCaseName(),
-		primary:    primary,
-		unique:     unique,
-		notNull:    primary || col.NotNull || col.Typ.NotNullable,
-		autoIncr:   col.Typ.AutoIncr,
+		dbName:      tableDef.DbName,
+		tableName:   tableName,
+		columnName:  col.GetOriginCaseName(),
+		primary:     primary,
+		unique:      unique,
+		multipleKey: multipleKey,
+		notNull:     primary || col.NotNull || col.Typ.NotNullable,
+		autoIncr:    col.Typ.AutoIncr,
 	}
 }
 
@@ -1813,4 +1853,131 @@ func resultColumnNameInList(names []string, name string) bool {
 		}
 	}
 	return false
+}
+
+func resultColumnUserKeyPart(name string) bool {
+	return name != "" && !catalog.IsAlias(name) &&
+		!strings.EqualFold(name, catalog.FakePrimaryKeyColName) &&
+		!strings.EqualFold(name, catalog.CPrimaryKeyColName)
+}
+
+// resultColumnUserPrimaryKey identifies the explicitly declared user PK,
+// including the logical components of a hidden compound storage key.
+func resultColumnUserPrimaryKey(tableDef *plan.TableDef, columnName string) (hasPrimary, primary bool) {
+	if pkey := tableDef.Pkey; pkey != nil {
+		parts := pkey.Names
+		if len(parts) == 0 {
+			parts = []string{pkey.PkeyColName}
+		}
+		for _, part := range parts {
+			if resultColumnUserKeyPart(part) {
+				hasPrimary = true
+				primary = primary || strings.EqualFold(part, columnName)
+			}
+		}
+	} else {
+		// Older table definitions can carry primary-key metadata on columns.
+		for _, col := range tableDef.Cols {
+			if col != nil && col.Primary && resultColumnUserKeyPart(col.Name) {
+				hasPrimary = true
+				primary = primary || strings.EqualFold(col.Name, columnName)
+			}
+		}
+	}
+	return hasPrimary, primary
+}
+
+// This plan-only TableDef property identifies the first eligible unique
+// index on a table without a user primary key. The scan's column pruning
+// can discard other key parts, so its complete schema must be consulted
+// before pruning. A property on the plan-owned copy survives plan cloning
+// and serialization without changing physical PK or index metadata.
+const resultMetadataPrimaryIndexProperty = "__mo_result_metadata_primary_index"
+
+func retainResultColumnPrimaryIndexes(query *plan.Query) {
+	for _, node := range query.Nodes {
+		if node == nil || node.TableDef == nil || len(node.TableDef.Indexes) == 0 || !isResultColumnSourceNode(node.NodeType) {
+			continue
+		}
+		tableDef := node.TableDef
+		hasPrimary, _ := resultColumnUserPrimaryKey(tableDef, "")
+		if hasPrimary {
+			continue
+		}
+		index := resultColumnMetadataPrimaryIndex(tableDef)
+		if index == nil || index.IndexName == "" {
+			continue
+		}
+		cloned := CloneTableDefForPlan(tableDef, true)
+		cloned.Props = append(slices.Clone(cloned.Props), &plan.PropertyDef{
+			Key: resultMetadataPrimaryIndexProperty, Value: index.IndexName,
+		})
+		node.TableDef = cloned
+	}
+}
+
+func resultColumnMetadataPrimaryIndex(tableDef *plan.TableDef) *plan.IndexDef {
+	for _, prop := range tableDef.Props {
+		if prop != nil && prop.Key == resultMetadataPrimaryIndexProperty {
+			for _, index := range tableDef.Indexes {
+				if index != nil && index.Unique && index.IndexName == prop.Value {
+					return index
+				}
+			}
+		}
+	}
+	for _, index := range tableDef.Indexes {
+		if index == nil || !index.Unique {
+			continue
+		}
+		prefixes, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+		if err != nil {
+			continue
+		}
+		hasFullKey := false
+		for _, part := range index.Parts {
+			if !resultColumnUserKeyPart(part) {
+				continue
+			}
+			pos, found := resultColumnPositionByName(tableDef, part)
+			if !found || !resultColumnMetadataPrimaryKeyPartEligible(tableDef.Cols[pos], prefixes[part]) {
+				hasFullKey = false
+				break
+			}
+			hasFullKey = true
+		}
+		if hasFullKey {
+			return index
+		}
+	}
+	return nil
+}
+
+func resultColumnMetadataPrimaryKeyPartEligible(col *plan.ColDef, prefixLength int) bool {
+	if col.Hidden || !fkColumnNotNullable(col) ||
+		(col.GeneratedCol != nil && !col.GeneratedCol.IsStored) {
+		return false
+	}
+	if prefixLength <= 0 {
+		return true
+	}
+	// DDL records character prefixes in characters and binary prefixes in
+	// bytes, matching their declared Width, including RuneX storage of short
+	// character strings and finite BLOB byte capacities.
+	switch types.T(col.Typ.Id) {
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4, types.T_blob:
+		return col.Typ.Width > 0 && prefixLength >= int(col.Typ.Width)
+	case types.T_text:
+		// TEXT capacity is measured in bytes, while prefixes count characters.
+		// Require an exact capacity match without multiplying the prefix length.
+		definition, err := collation.EffectiveDefinition(col.Typ.Charset, col.Typ.CollationVersion)
+		if err != nil {
+			return false
+		}
+		maxBytes := int(definition.Charset.MaxBytes())
+		return col.Typ.Width > 0 && maxBytes > 0 && int(col.Typ.Width)%maxBytes == 0 && prefixLength == int(col.Typ.Width)/maxBytes
+	default:
+		return false
+	}
 }

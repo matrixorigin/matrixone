@@ -6,9 +6,20 @@
 import json
 import math
 import ssl
+import sys
 
 import pymysql
 from pymysql.constants import CLIENT
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout as _timeout
+else:
+    from async_timeout import timeout as _timeout
+
+
+def query_deadline(seconds):
+    """Keep SQL in the caller task so cancellation cannot race a child task's result."""
+    return _timeout(positive_timeout(seconds, 'query_timeout'))
 
 
 def positive_timeout(value, name):

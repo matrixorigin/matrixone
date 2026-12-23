@@ -168,6 +168,36 @@ select p.id, (with x as (select max(c.v) as m from child_agg c where c.corr_key 
 from parent_agg p order by p.id;
 
 -- @case
+-- @desc:an unmatched outer row returns NULL, and no expression is computed for a row that does not match
+-- @label:bvt
+create table null_ext_a (id bigint primary key, n bigint);
+create table null_ext_b (id bigint primary key);
+create table null_ext_o (id bigint primary key);
+insert into null_ext_a values (1, 10), (2, null), (3, 30);
+insert into null_ext_b values (1), (2);
+insert into null_ext_o values (1), (2), (3), (4);
+-- No outer row selects the smallest id, so no expression may fail on it.
+insert into null_ext_a values (-9223372036854775808, 0);
+select o.id, (select a.id - 1 from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select abs(a.id) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select abs(a.id) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
+-- The join key must not be computed for an unmatched row: it would overflow there.
+select o.id, (select abs(a.id) from null_ext_a a where a.id + abs(coalesce(a.id, -9223372036854775807) - 1) = o.id and a.id > 0) as v from null_ext_o o order by o.id;
+select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a left join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
+select o.id, char_length((select cast(abs(a.id) as char(20)) from null_ext_a a where a.id <=> o.id)) as v from null_ext_o o order by o.id;
+select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where abs(d.n) = o.id * 10) as v from null_ext_o o order by o.id;
+select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where coalesce(d.n, 20) = o.id * 10) as v from null_ext_o o order by o.id;
+select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
+-- Only matched rows reach it: abs() overflows on the smallest id.
+select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select date_sub(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+-- A computed residual condition runs only for candidate matches (abs() overflows on the smallest id).
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
+select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id) as v from null_ext_o o where o.id < 0 order by o.id;
+-- The second argument only gives the type: its NULL (id 2) must not look like a missing row.
+select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
+
+-- @case
 -- @desc:ONLY_FULL_GROUP_BY allows inner HAVING to reference an ungrouped outer row
 -- @label:bvt
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';

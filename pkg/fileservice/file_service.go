@@ -219,6 +219,11 @@ type IOEntry struct {
 	// inPrefetchRange marks an entry read within a prefetch range the disk cache
 	// stores in its place.
 	inPrefetchRange bool
+
+	// PrefetchBounds, when Size > 0 and containing [Offset, Offset+Size), bounds a
+	// miss-time BoundedColumnPrefetch tile fetch strictly within this column range.
+	// It does not affect disk-cache entry paths or keys.
+	PrefetchBounds PrefetchRange
 }
 
 // ReadAtMostEntry returns a raw stream limited to size bytes (or EOF for -1).
@@ -257,6 +262,7 @@ type DirEntry struct {
 	Name  string
 	IsDir bool
 	Size  int64
+	etag  string // Optional object LIST metadata, in the provider's wire format.
 }
 
 type CostItem uint8

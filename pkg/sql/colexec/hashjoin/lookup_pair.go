@@ -17,10 +17,14 @@ package hashjoin
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 type lookupProbeState struct {
+	inputRows        int
+	borrow           *HashJoin
+	payload          *payloadProbe
 	eligible, prefer bool
 	unverified       int
 	parent           *HashJoin // borrowed for one synchronous vm.ChildrenCall, never owns a map
@@ -137,4 +141,119 @@ func (hashJoin *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, boo
 		return original, valid, true
 	}
 	return hashmap.FindInt32Subset(c.itr, inner, start, n, outer)
+}
+
+// A unique dimension lookup can avoid fetching its payload for a fact row
+// that the very next inner join will drop. The consumer still rechecks every
+// surviving row; it owns the map and is paused in ChildrenCall while lent.
+type payloadProbe struct {
+	cols                          []int
+	inputs                        []*vector.Vector
+	payloadBytes, keyBytes, saved int
+	active                        bool
+}
+
+func plainLookup(j *HashJoin) bool {
+	if j == nil || !j.IsInner() || j.IsRightJoin || j.IsShuffle || j.NonEqCond != nil ||
+		j.recursiveProbe || j.JoinDiagnostic != nil || j.OwnsConstantFilterDiagnostics ||
+		j.EmitCompressedRowCount || j.ExistenceOnly || j.CanSkipProbe || len(j.RuntimeFilterSpecs) != 0 ||
+		len(j.EqConds) != 2 || len(j.EqConds[0]) == 0 || len(j.EqConds[0]) != len(j.EqConds[1]) {
+		return false
+	}
+	for _, side := range j.EqConds {
+		for _, e := range side {
+			if e == nil || e.GetCol() == nil || !types.T(e.Typ.Id).IsInteger() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (hashJoin *HashJoin) initPayloadProbe() {
+	if hashJoin.NumChildren() != 1 || !plainLookup(hashJoin) {
+		return
+	}
+	c, ok := hashJoin.GetChildren(0).(*HashJoin)
+	if !ok || !plainLookup(c) || !c.HashOnPK {
+		return
+	}
+	payload, keyBytes := 0, 0
+	for _, r := range c.ResultCols {
+		if r.Rel == 1 && r.Pos >= 0 && int(r.Pos) < len(c.RightTypes) {
+			payload += c.RightTypes[r.Pos].TypeSize()
+		}
+	}
+	for _, e := range hashJoin.EqConds[0] {
+		keyBytes += types.T(e.Typ.Id).TypeLen()
+	}
+	if payload < keyBytes {
+		return
+	}
+	cols := make([]int, len(hashJoin.EqConds[0]))
+	for i, key := range hashJoin.EqConds[0] {
+		pos := int(key.GetCol().ColPos)
+		if pos < 0 || pos >= len(c.ResultCols) {
+			return
+		}
+		saved := c.ResultCols[pos]
+		if saved.Rel != 0 || saved.Pos < 0 {
+			return
+		}
+		cols[i] = int(saved.Pos)
+	}
+	hashJoin.siblingLookup.payload = &payloadProbe{payloadBytes: payload, keyBytes: keyBytes, cols: cols, inputs: make([]*vector.Vector, len(cols))}
+}
+
+func (hashJoin *HashJoin) observePayload(output int, whole bool) {
+	x := hashJoin.siblingLookup.payload
+	if !whole {
+		x.active = false
+		x.saved = 0
+		return
+	}
+	c := hashJoin.GetChildren(0).(*HashJoin)
+	n := c.siblingLookup.inputRows
+	saved := x.saved
+	if !x.active {
+		// Before lending, use actual row counts from one complete lookup pair.
+		// Fanout in the parent only underestimates eliminable rows.
+		saved = hashJoin.siblingLookup.inputRows - output
+	}
+	// Rejecting R rows must cover the remaining payload and an additional
+	// pass over the raw key columns for all N probe rows.
+	x.active = saved > 0 && saved <= n && saved*x.payloadBytes > (n-saved)*x.payloadBytes+n*x.keyBytes
+	x.saved = 0
+}
+
+func (hashJoin *HashJoin) prunePayload(start, n int) {
+	p := hashJoin.siblingLookup.borrow
+	x := p.siblingLookup.payload
+	ctr := &hashJoin.ctr
+	if ctr.spillEngine != nil || !ctr.probeHashOnPK || ctr.probeTrackBuildMatches || ctr.itr == p.ctr.itr {
+		return
+	}
+	defer clear(x.inputs)
+	for i, pos := range x.cols {
+		if pos >= len(ctr.leftBat.Vecs) {
+			return
+		}
+		v := ctr.leftBat.Vecs[pos]
+		if v == nil || v.IsConst() || v.IsDict() || v.GetType().Oid != types.T(p.EqConds[0][i].Typ.Id) {
+			return
+		}
+		x.inputs[i] = v
+	}
+	hits, valid, err := p.ctr.itr.Find(start, n, x.inputs)
+	if err != nil {
+		return
+	}
+	saved := 0
+	for i, v := range ctr.vs {
+		if v != 0 && ctr.zvs[i] != 0 && (hits[i] == 0 || valid[i] == 0) {
+			ctr.vs[i] = 0
+			saved++
+		}
+	}
+	x.saved += saved
 }
