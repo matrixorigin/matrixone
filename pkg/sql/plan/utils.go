@@ -715,16 +715,17 @@ func unionSlice(left, right []string) []string {
 	if len(right) < 1 {
 		return left
 	}
+	// Keep first-seen order: it decides the order of the filters derived from a
+	// DNF, and a map's order would make the plan change from run to run.
 	m := make(map[string]bool, len(left)+len(right))
-	for _, s := range left {
-		m[s] = true
-	}
-	for _, s := range right {
-		m[s] = true
-	}
-	ret := make([]string, 0)
-	for s := range m {
-		ret = append(ret, s)
+	ret := make([]string, 0, len(left)+len(right))
+	for _, list := range [][]string{left, right} {
+		for _, s := range list {
+			if !m[s] {
+				m[s] = true
+				ret = append(ret, s)
+			}
+		}
 	}
 	return ret
 }
