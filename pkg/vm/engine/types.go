@@ -213,6 +213,7 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		DefaultCharset:         tableDef.DefaultCharset,
 		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault),
 		Checks:                 tableDef.Checks,
+		NotEnforcedChecks:      tableDef.NotEnforcedChecks(),
 	}
 	propDef.Properties = append(
 		propDef.Properties,

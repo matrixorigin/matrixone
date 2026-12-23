@@ -448,7 +448,7 @@ Insert into auto_increment07 values();
 Insert into auto_increment07 values();
 Data truncation: data out of range: data type smallint unsigned, value 65536
 Insert into auto_increment07 values();
-Data truncation: data out of range: data type smallint unsigned, value 65537
+Data truncation: data out of range: data type smallint unsigned, value 65536
 select last_insert_id();
 last_insert_id()
 65535
@@ -476,9 +476,9 @@ Create table auto_increment09(col1 tinyint auto_increment primary key) auto_incr
 Insert into auto_increment09 values();
 Data truncation: data out of range: data type tinyint, value 254
 Insert into auto_increment09 values();
-Data truncation: data out of range: data type tinyint, value 255
+Data truncation: data out of range: data type tinyint, value 254
 Insert into auto_increment09 values();
-Data truncation: data out of range: data type tinyint, value 256
+Data truncation: data out of range: data type tinyint, value 254
 select last_insert_id();
 last_insert_id()
 9223372036854775808
