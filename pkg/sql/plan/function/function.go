@@ -428,6 +428,28 @@ func GetFunctionIsProvenPureFoldableById(overloadID int64) bool {
 	return !ov.CannotFold() && !ov.IsRealTimeRelated()
 }
 
+// IsEffectFreeCall reports whether evaluating the call has no effect besides
+// its result, so that it may be evaluated again over the same or fewer rows. It
+// admits the proven pure functions and, besides them, native operators and
+// conversions that only compute from their arguments. The conversions of ENUM
+// and SET values are among them although they are declared volatile.
+func IsEffectFreeCall(fn *plan.Function) bool {
+	if fn == nil || fn.Func == nil || fn.RoutineCall != nil || fn.ValueIndex > 0 {
+		return false
+	}
+	fid, _ := DecodeOverloadID(fn.Func.Obj)
+	switch fid {
+	case UNARY_PLUS, UNARY_MINUS, UNARY_TILDE, PLUS, MINUS, MULTI, DIV, INTEGER_DIV, MOD,
+		ISNULL, IN_RANGE, PREFIX_EQ, PREFIX_IN, PREFIX_IN_ROW, PREFIX_BETWEEN, PREFIX_IN_RANGE,
+		CAST, STR_TO_DATE, SERIAL, SERIAL_FULL,
+		CAST_INDEX_TO_VALUE, CAST_VALUE_TO_INDEX, CAST_INDEX_VALUE_TO_INDEX,
+		CAST_INDEX_TO_SET_VALUE, CAST_SET_VALUE_TO_INDEX, CAST_SET_INDEX_VALUE_TO_INDEX,
+		ENUM_DISPLAY_TO_INDEX, ENUM_GENERAL_CI_KEY, ENUM_GENERAL_CI_COMPARE:
+		return true
+	}
+	return GetFunctionIsProvenPureFoldableById(fn.Func.Obj)
+}
+
 func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 	fid, oIndex := DecodeOverloadID(overloadID)
 	if !validFunctionOverloadID(fid, oIndex) {
