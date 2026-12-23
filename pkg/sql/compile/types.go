@@ -253,6 +253,10 @@ type Scope struct {
 	// execution-local state and must be cleared before scope reuse.
 	resourceExecutedLocally bool
 
+	// buildFailed is set by MergeRun when a join build of the scope failed, or
+	// one below a pre-scope that it reads.
+	buildFailed bool
+
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
 
@@ -416,6 +420,7 @@ type Compile struct {
 	stepRegs map[int32][][2]int32
 
 	materializedSinkScanNodes map[int32][]int32
+	sequencePublications      map[int32]bool
 	materializedSources       map[int32]*materialized.Source
 	// productL2IgnoredOf holds, by product_l2 join node, how it treats the rows its IVF-FLAT index
 	// cannot store.

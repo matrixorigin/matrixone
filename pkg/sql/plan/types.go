@@ -596,6 +596,9 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// sinkScanNdvVisiting holds the Sink Scans whose column NDV is being
+	// followed into their producer (sinkScanColNdv).
+	sinkScanNdvVisiting map[int32]bool
 	// syntheticNDVCols is an explicit allowlist for planner-generated column
 	// bindings whose Expr.Ndv was copied from a real source expression. Unknown
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
@@ -710,6 +713,18 @@ type QueryBuilder struct {
 	// optimizationHistory records key optimization steps for debugging remap errors
 	// Only records when optimizations actually change the plan structure
 	optimizationHistory []string
+
+	// orderingJoins is set from the start of a step's optimization until its
+	// joins are ordered and rotated. Estimates that are right on average but
+	// compound an input's underestimate are left out then: see
+	// fewKeysJoinRows.
+	orderingJoins bool
+
+	// capacityRows holds each node's output rows under the estimate join
+	// ordering uses, recorded once its joins are ordered. A filter sized
+	// before its input runs is sized for the larger of these and the final
+	// estimate: too small a filter passes most of what it should reject.
+	capacityRows map[*plan.Node]float64
 
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested

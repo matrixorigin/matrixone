@@ -89,6 +89,9 @@ type TableScan struct {
 	ReadPolicy         fileservice.Policy // added to the read context's fileservice policy
 
 	PreferSmallExtentReads bool
+	// DictOutput keeps dictionary-coded columns coded in the batches the
+	// scan returns: set when its consumer reads DICT vectors natively.
+	DictOutput bool
 
 	vm.OperatorBase
 	colexec.Projection

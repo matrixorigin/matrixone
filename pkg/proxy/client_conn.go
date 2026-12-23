@@ -1016,6 +1016,11 @@ func (c *clientConn) connectToBackendContext(
 		if _, pluginMode := c.router.(*pluginRouter); pluginMode {
 			goto skipConnCache
 		}
+		// Cache reauthentication drops connection attributes. Forward the full
+		// handshake so CN can reject lossy sequence exports by mysqldump.
+		if c.mysqlProto.GetConnectAttrs()["program_name"] == "mysqldump" {
+			goto skipConnCache
+		}
 		if contextual, ok := c.connCache.(identityContextConnCacheWithError); ok {
 			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
 			sc, cachePopErr = contextual.PopContextWithIdentityError(

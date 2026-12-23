@@ -364,6 +364,7 @@ func replaceColRefs(expr *plan.Expr, tag int32, projects []*plan.Expr) *plan.Exp
 	return expr
 }
 
+// Tag -1 matches by position, just like replaceColRefsForSet.
 func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*plan.Expr) bool {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
@@ -374,7 +375,10 @@ func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*pl
 		}
 	case *plan.Expr_Col:
 		colRef := exprImpl.Col
-		return colRef.RelPos == tag && ContainsVolatileFunction(projects[colRef.ColPos])
+		if tag != -1 && colRef.RelPos != tag {
+			return false
+		}
+		return colRef.ColPos < 0 || int(colRef.ColPos) >= len(projects) || ContainsVolatileFunction(projects[colRef.ColPos])
 	case *plan.Expr_W:
 		if replaceColRefsIntroducesVolatile(exprImpl.W.WindowFunc, tag, projects) {
 			return true
@@ -2221,7 +2225,13 @@ func constantFoldWithPreparedExactSource(
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+// unwindTupleComparison expands a row ordering comparison. Each field before the
+// last occurs in a strict and in an equality comparison; share, if set, receives
+// both bound comparisons before they are combined.
+func unwindTupleComparison(
+	ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int,
+	share func(strict, equal *plan.Expr) error,
+) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
 		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
 			leftExprs[idx],
@@ -2245,7 +2255,13 @@ func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, r
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	if share != nil {
+		if err = share(expr, eqExpr); err != nil {
+			return nil, err
+		}
+	}
+
+	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1, share)
 	if err != nil {
 		return nil, err
 	}
@@ -9103,10 +9119,17 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 	}
 	return objRef.SubscriptionName
 }
-func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	loc, err := time.LoadLocation("Local")
-	if err != nil {
-		return 0, err
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+		}
+		return utc.UnixNano(), nil
+	}
+	if loc == nil {
+		loc = time.Local
 	}
 	if len(timeStamp) == 0 {
 		return 0, moerr.NewInvalidInputNoCtx("timestamp is empty")
@@ -9115,7 +9138,11 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	ts = t.UTC().UnixNano()
+	utc := t.UTC()
+	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	}
+	ts = utc.UnixNano()
 	return ts, nil
 }
 

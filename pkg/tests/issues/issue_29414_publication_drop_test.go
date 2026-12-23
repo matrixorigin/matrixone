@@ -70,10 +70,6 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 		execSQLMaybe(t, ctx, sys0, "drop account if exists `"+accountName+"`")
 		execSQLRequire(t, ctx, sys0,
 			"create account `"+accountName+"` admin_name = 'admin' identified by '111'")
-		var accountID uint32
-		require.NoError(t, sys0.QueryRowContext(ctx,
-			"select account_id from mo_catalog.mo_account where account_name = ?", accountName,
-		).Scan(&accountID))
 		tenant := openDB(t, cn0.GetServiceConfig().CN.Frontend.Port, accountName+"#admin#accountadmin")
 
 		for _, arm := range []string{"rollback", "commit", "replace", "cancel"} {
@@ -91,16 +87,8 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 				require.NoError(t, tenant.QueryRowContext(ctx,
 					"select dat_id from mo_catalog.mo_database where datname = ?", dbName,
 				).Scan(&oldID))
-				// The publisher runs on the second CN. Make the fixture visible there
-				// before starting the race, so its initial lookup reaches the lock.
-				require.Eventually(t, func() bool {
-					var seen int
-					err := sys1.QueryRowContext(ctx,
-						"select count(*) from mo_catalog.mo_database where account_id = ? and datname = ?",
-						accountID, dbName,
-					).Scan(&seen)
-					return err == nil && seen == 1
-				}, 20*time.Second, 10*time.Millisecond)
+				// CN1 must see the source created on CN0 before racing the DROP.
+				waitForAuthCatalogReplay(t, ctx, cluster)
 
 				publisher, err := sys1.Conn(ctx)
 				require.NoError(t, err)
@@ -192,6 +180,9 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 				} else {
 					require.Error(t, err)
 				}
+				// The publisher ran on CN1. Read mo_pubs once on CN0 after
+				// replay so a stale snapshot cannot hide a committed row.
+				waitForAuthCatalogReplay(t, ctx, cluster)
 				var pubRows int
 				var storedID uint64
 				require.NoError(t, sys0.QueryRowContext(ctx,
