@@ -4397,6 +4397,9 @@ func TestCastJsonToNumeric(t *testing.T) {
 			[]bool{false, false, false, false, true}, target, want, []bool{false, false, false, true, true}, false)
 		run(t, "overflow", []string{"18446744073709551615"}, nil, types.New(types.T_decimal256, 39, 30), nil, nil, true)
 		run(t, "invalid", []string{"{}"}, nil, target, nil, nil, true)
+		for _, doc := range []string{`"12tail"`, `"1e+"`, `" 12"`, `"12 "`, `"0x10"`, `"1e2tail"`, "true"} {
+			run(t, doc, []string{doc}, nil, target, nil, nil, true)
+		}
 	})
 
 	t.Run("json_number_to_int64", func(t *testing.T) {
