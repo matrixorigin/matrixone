@@ -197,10 +197,27 @@ func (m *MockAutoIncrementService) CurrentValue(
 	return 0, nil
 }
 
-func (m *MockAutoIncrementService) PeekCurrentValue(
-	ctx context.Context, tableID uint64, _ uint32, _ client.TxnOperator, col string,
+// CurrentValueByIndex returns the counter for the caller's column ordinal.
+func (m *MockAutoIncrementService) CurrentValueByIndex(
+	ctx context.Context,
+	tableID uint64,
+	colIndex int,
 ) (uint64, error) {
-	return m.CurrentValue(ctx, tableID, col)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, col := range m.columns[tableID] {
+		if col.ColIndex == colIndex {
+			return m.counters[tableID][col.ColName], nil
+		}
+	}
+	return 0, nil
+}
+
+func (m *MockAutoIncrementService) PeekCurrentValue(
+	ctx context.Context, tableID uint64, _ uint32, _ client.TxnOperator, colIndex int,
+) (uint64, error) {
+	return m.CurrentValueByIndex(ctx, tableID, colIndex)
 }
 
 // Reload reloads auto-increment cache

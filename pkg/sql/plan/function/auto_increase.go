@@ -15,8 +15,6 @@
 package function
 
 import (
-	"context"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -64,14 +62,15 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		// Unlike the legacy two-argument form, this must not reserve a range.
 		if wantedColumn != nil {
 			column, isNull := wantedColumn.GetStrValue(i)
-			if isNull || !hasVisibleAutoIncrColumn(tableDef, string(column)) {
+			colIndex := visibleAutoIncrColumnIndex(tableDef, string(column))
+			if isNull || colIndex < 0 {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
 			value, err := incrservice.GetAutoIncrementService(proc.GetService()).PeekCurrentValue(
-				proc.Ctx, relation.GetTableID(proc.Ctx), tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator(), string(column))
+				proc.Ctx, relation.GetTableID(proc.Ctx), tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator(), colIndex)
 			if err != nil {
 				return err
 			}
@@ -81,11 +80,10 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 			continue
 		}
 		autoIncrCol := getTableAutoIncrCol(tableDef)
-		if autoIncrCol != "" {
+		if autoIncrCol >= 0 {
 			tableID := relation.GetTableID(proc.Ctx)
-			autoIncrement, err := getCurrentValue(
+			autoIncrement, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValueByIndex(
 				proc.Ctx,
-				proc.GetService(),
 				tableID,
 				autoIncrCol,
 			)
@@ -104,23 +102,23 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func hasVisibleAutoIncrColumn(tableDef *plan.TableDef, name string) bool {
+func visibleAutoIncrColumnIndex(tableDef *plan.TableDef, name string) int {
 	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
-		return false
+		return -1
 	}
-	for _, col := range tableDef.Cols {
+	for i, col := range tableDef.Cols {
 		if col != nil && col.Name == name && !col.Hidden && col.Typ.AutoIncr {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
-func getTableAutoIncrCol(tableDef *plan.TableDef) string {
+func getTableAutoIncrCol(tableDef *plan.TableDef) int {
 	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
-		return ""
+		return -1
 	}
-	for _, col := range tableDef.Cols {
+	for i, col := range tableDef.Cols {
 		if col == nil || !col.Typ.AutoIncr {
 			continue
 		}
@@ -128,20 +126,8 @@ func getTableAutoIncrCol(tableDef *plan.TableDef) string {
 		if name == catalog.Row_ID {
 			continue
 		}
-		// Preserve 4.2 TableDefs ordering and names, including the implicit key.
-		return name
+		// Preserve 4.2 TableDefs ordering, including the implicit key.
+		return i
 	}
-	return ""
-}
-
-func getCurrentValue(
-	ctx context.Context,
-	sid string,
-	tableID uint64,
-	col string) (uint64, error) {
-	return incrservice.GetAutoIncrementService(sid).CurrentValue(
-		ctx,
-		tableID,
-		col,
-	)
+	return -1
 }

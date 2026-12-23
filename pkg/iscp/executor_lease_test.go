@@ -55,22 +55,31 @@ func (t *repairTestTxn) GetWorkspace() client.Workspace {
 	return repairTestWorkspace{events: t.events, err: t.advanceErr}
 }
 
-type repairTestClient struct {
+type recoveryTestClient struct {
 	client.TxnClient
+	waited  timestamp.Timestamp
+	waitErr error
+}
+
+func (*recoveryTestClient) GetLatestCommitTS() timestamp.Timestamp { return timestamp.Timestamp{} }
+
+func (c *recoveryTestClient) WaitLogTailAppliedAt(_ context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+	c.waited = ts
+	return ts, c.waitErr
+}
+
+type repairTestClient struct {
+	recoveryTestClient
 	txn client.TxnOperator
 	err error
 }
 
-func (*repairTestClient) GetLatestCommitTS() timestamp.Timestamp { return timestamp.Timestamp{} }
-
 type handoffTestClient struct {
-	client.TxnClient
+	recoveryTestClient
 	calls      atomic.Int32
 	repaired   atomic.Bool
 	rolledBack chan struct{}
 }
-
-func (*handoffTestClient) GetLatestCommitTS() timestamp.Timestamp { return timestamp.Timestamp{} }
 
 func (c *handoffTestClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
 	switch c.calls.Add(1) {
@@ -97,6 +106,17 @@ func (t *handoffTestTxn) Rollback(context.Context) error {
 
 func (c *repairTestClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
 	return c.txn, c.err
+}
+
+func TestRepairAbandonedJobsBarrierFailure(t *testing.T) {
+	barrierErr := errors.New("logtail barrier unavailable")
+	storage := &recoveryTestClient{}
+	exec := &ISCPTaskExecutor{
+		txnEngine:   statusTestEngine{barrierErr: barrierErr},
+		cnTxnClient: storage,
+	}
+	require.ErrorIs(t, exec.repairAbandonedJobs(t.Context()), barrierErr)
+	require.True(t, storage.waited.IsEmpty(), "a failed barrier cannot establish a wait target")
 }
 
 func TestRepairAbandonedJobsTransactionCreationFailure(t *testing.T) {
@@ -227,12 +247,14 @@ func TestRepairAbandonedJobsBatchBoundaries(t *testing.T) {
 		name           string
 		rows           int
 		selectionError bool
+		waitError      bool
 		snapshotError  bool
 		loseOwnerOn    int
 		wantCommits    int
 		wantRollbacks  int
 		wantUpdates    int
 	}{
+		{name: "logtail wait fails before scan", waitError: true},
 		{name: "empty still checks ownership", rows: 0, wantCommits: 2},
 		{name: "empty rejects lost owner", rows: 0, loseOwnerOn: 1, wantCommits: 1, wantRollbacks: 1},
 		{name: "selection error releases results", rows: 1, selectionError: true, wantRollbacks: 1},
@@ -249,6 +271,9 @@ func TestRepairAbandonedJobsBatchBoundaries(t *testing.T) {
 				scanTxn.advanceErr = snapshotErr
 			}
 			testClient := &repairTestClient{txn: scanTxn}
+			if tc.waitError {
+				testClient.waitErr = context.DeadlineExceeded
+			}
 			exec := &ISCPTaskExecutor{cnUUID: "current-cn", taskID: 7, txnEngine: statusTestEngine{}, cnTxnClient: testClient}
 			old := ExecWithResult
 			t.Cleanup(func() { ExecWithResult = old })
@@ -295,7 +320,10 @@ func TestRepairAbandonedJobsBatchBoundaries(t *testing.T) {
 				}
 			}
 			err := exec.repairAbandonedJobs(t.Context())
-			if tc.snapshotError {
+			require.Equal(t, timestamp.Timestamp{PhysicalTime: 42}, testClient.waited)
+			if tc.waitError {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			} else if tc.snapshotError {
 				require.ErrorIs(t, err, snapshotErr)
 			} else if tc.selectionError {
 				require.ErrorIs(t, err, selectionErr)

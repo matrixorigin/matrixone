@@ -29,12 +29,12 @@ func TestGetTableAutoIncrCol(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		def  *plan.TableDef
-		want string
+		want int
 	}{
 		{
 			name: "hidden fake primary key only",
 			def:  &plan.TableDef{Cols: []*plan.ColDef{{Name: "payload"}, fakePK}},
-			want: catalog.FakePrimaryKeyColName,
+			want: 1,
 		},
 		{
 			name: "first user allocator",
@@ -44,16 +44,17 @@ func TestGetTableAutoIncrCol(t *testing.T) {
 				userColumn,
 				{Name: "another", Typ: auto},
 			}},
-			want: "ID",
+			want: 2,
 		},
 		{
 			name: "visible fake primary key name",
 			def:  &plan.TableDef{Cols: []*plan.ColDef{{Name: catalog.FakePrimaryKeyColName, Typ: auto}}},
-			want: catalog.FakePrimaryKeyColName,
+			want: 0,
 		},
 		{
 			name: "view over an auto increment column",
 			def:  &plan.TableDef{ViewSql: &plan.ViewDef{View: "select ID from t"}, Cols: []*plan.ColDef{userColumn}},
+			want: -1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,9 +70,9 @@ func TestShowAutoIncrementUsesVisibleAllocatorKey(t *testing.T) {
 		{Name: "idnew", OriginName: "IdNew", Typ: auto},
 		{Name: "plain"},
 	}}
-	require.True(t, hasVisibleAutoIncrColumn(def, "idnew"))
-	require.False(t, hasVisibleAutoIncrColumn(def, "IdNew"))
-	require.False(t, hasVisibleAutoIncrColumn(def, catalog.FakePrimaryKeyColName))
-	require.False(t, hasVisibleAutoIncrColumn(def, "plain"))
-	require.False(t, hasVisibleAutoIncrColumn(nil, "idnew"))
+	require.Equal(t, 1, visibleAutoIncrColumnIndex(def, "idnew"))
+	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, "IdNew"))
+	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, catalog.FakePrimaryKeyColName))
+	require.Equal(t, -1, visibleAutoIncrColumnIndex(def, "plain"))
+	require.Equal(t, -1, visibleAutoIncrColumnIndex(nil, "idnew"))
 }

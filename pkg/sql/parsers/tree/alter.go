@@ -1098,6 +1098,7 @@ func (node *AlterOptionAlterAutoUpdate) reset() {
 
 type AlterOptionAlterCheck struct {
 	alterOptionImpl
+	Name    Identifier
 	Type    string
 	Enforce bool
 }
@@ -1114,11 +1115,11 @@ func (node *AlterOptionAlterCheck) Free() { reuse.Free[AlterOptionAlterCheck](no
 func (node *AlterOptionAlterCheck) Format(ctx *FmtCtx) {
 	ctx.WriteString("alter ")
 	ctx.WriteString(node.Type + " ")
-	if node.Enforce {
-		ctx.WriteString("enforce")
-	} else {
-		ctx.WriteString("not enforce")
+	ctx.WriteIdentifier(node.Name)
+	if !node.Enforce {
+		ctx.WriteString(" not")
 	}
+	ctx.WriteString(" enforced")
 }
 
 func (node AlterOptionAlterCheck) TypeName() string { return "tree.AlterOptionAlterCheck" }

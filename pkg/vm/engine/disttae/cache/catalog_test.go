@@ -148,6 +148,11 @@ func TestGetTableDefRestoresChecksFromSchemaExtra(t *testing.T) {
 	check.Name, enum.Charset = "changed", "changed"
 	require.Equal(t, "t_chk_1", tableDef.Checks[0].Name)
 	require.Equal(t, "legacy", tableDef.EnumUnsupportedDefault.Charset)
+	require.True(t, tableDef.CheckEnforced(check.Name))
+	disabledCheck := &plan.CheckDef{Name: "t_chk_1", Check: &plan.Expr{}}
+	disabled, _ := getTableDef(&TableItem{Name: "t", ExtraInfo: &api.SchemaExtra{Checks: []*plan.CheckDef{disabledCheck}, NotEnforcedChecks: []string{disabledCheck.Name}}}, nil)
+	require.Equal(t, tableDef.Checks, disabled.Checks)
+	require.Empty(t, disabled.EnforcedChecks())
 }
 
 func TestGetTableDefKeepsTemporarySessionStateContextual(t *testing.T) {

@@ -4984,6 +4984,12 @@ func getSqlForRenameTable(db, oldName, newName string) (ret []string) {
 	return
 }
 
+// GetSqlForRenameTable returns the catalog statements needed after a table
+// relation has been renamed by ALTER COPY.
+func GetSqlForRenameTable(db, oldName, newName string) []string {
+	return getSqlForRenameTable(db, oldName, newName)
+}
+
 // GetSqlForTransferAlterCopyFk returns the catalog statements that transfer
 // child-side foreign-key metadata from the source relation to its COPY
 // replacement. The source rows are authoritative because UpdateFkSqls has

@@ -19,7 +19,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +58,13 @@ type txnEpochCacheCallback struct {
 	registration *privateResetRegistration
 }
 
+// A committed cache build owns admission until publication or invalidation.
+type committedCacheBuild struct {
+	ready      chan struct{}
+	epoch      uint32
+	allocating bool
+}
+
 type service struct {
 	sid       string
 	logger    *log.MOLogger
@@ -67,6 +73,7 @@ type service struct {
 	allocator valueAllocator
 	stopper   *stopper.Stopper
 	builders  sync.WaitGroup
+	inserts   sync.WaitGroup
 
 	mu struct {
 		sync.Mutex
@@ -75,6 +82,7 @@ type service struct {
 		tables           map[uint64]incrTableCache
 		generation       map[uint64]uint64
 		generationBuilds map[uint64]uint64
+		committedBuilds  map[uint64]*committedCacheBuild
 		private          map[privateResetKey]incrTableCache
 		privateCallbacks map[privateResetKey]*privateResetRegistration
 		createdResets    map[privateResetKey]incrTableCache
@@ -102,6 +110,7 @@ func NewIncrService(
 	s.mu.tables = make(map[uint64]incrTableCache, 1024)
 	s.mu.generation = make(map[uint64]uint64, 1024)
 	s.mu.generationBuilds = make(map[uint64]uint64)
+	s.mu.committedBuilds = make(map[uint64]*committedCacheBuild)
 	s.mu.private = make(map[privateResetKey]incrTableCache)
 	s.mu.privateCallbacks = make(map[privateResetKey]*privateResetRegistration)
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
@@ -276,6 +285,24 @@ func (s *service) InsertValues(
 	rows int,
 	estimate int64,
 ) (GeneratedIDs, error) {
+	// Admit the entire insert under the same lock that publishes a committed
+	// delete. A pin spans cache reloads and private caches, and each accepted
+	// allocator action independently keeps its pin until its callback ends.
+	s.mu.Lock()
+	if s.mu.closed {
+		s.mu.Unlock()
+		return GeneratedIDs{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if _, deleted := s.mu.destroyed[tableID]; deleted {
+		s.mu.Unlock()
+		return GeneratedIDs{}, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
+	}
+	s.inserts.Add(1)
+	s.allocator.retainTable(tableID)
+	s.mu.Unlock()
+	defer s.inserts.Done()
+	defer s.allocator.releaseTable(tableID)
+
 	ts, err := s.acquireTableCacheForEpoch(
 		ctx,
 		tableID,
@@ -305,7 +332,72 @@ func (s *service) CurrentValue(
 		return 0, err
 	}
 	defer ts.release()
-	return ts.currentValue(ctx, tableID, col)
+	// Name-based callers have not supplied a table definition. Resolve the
+	// current SQL name even when the CN has a cache from before a rename.
+	cols, err := s.currentColumns(ctx, tableID, ts)
+	if err != nil {
+		return 0, err
+	}
+	for _, current := range cols {
+		if current.sqlName() == col {
+			if current.onDemand {
+				return nextDemandValue(current), nil
+			}
+			return ts.currentValue(ctx, tableID, current.ColName)
+		}
+	}
+	return 0, nil
+}
+
+func (s *service) CurrentValueByIndex(
+	ctx context.Context,
+	tableID uint64,
+	colIndex int,
+) (uint64, error) {
+	ts, err := s.acquireCommittedTableCache(ctx, tableID)
+	if err != nil {
+		return 0, err
+	}
+	defer ts.release()
+	// The physical table and ordinal identify the allocator across a rename,
+	// including when the old name has been reused by another column.
+	for _, col := range ts.columns() {
+		if col.ColIndex != colIndex {
+			continue
+		}
+		if !col.onDemand {
+			return ts.currentValue(ctx, tableID, col.ColName)
+		}
+		// Demand columns have no cached suffix. Read their live durable
+		// offset by ordinal, independently of the current catalog name.
+		cols, err := s.currentColumns(ctx, tableID, ts)
+		if err != nil {
+			return 0, err
+		}
+		for _, current := range cols {
+			if current.ColIndex == colIndex {
+				return nextDemandValue(current), nil
+			}
+		}
+		break
+	}
+	return 0, nil
+}
+
+func (s *service) currentColumns(ctx context.Context, tableID uint64, ts incrTableCache) ([]AutoColumn, error) {
+	var ownerTxn client.TxnOperator
+	if table, ok := ts.(*tableCache); ok {
+		ownerTxn = table.getTxn()
+	}
+	return s.store.GetColumns(ctx, tableID, ownerTxn)
+}
+
+func nextDemandValue(col AutoColumn) uint64 {
+	// SHOW must not reserve values merely to display the next value.
+	if col.Offset <= math.MaxUint64-col.Step {
+		return col.Offset + col.Step
+	}
+	return 0
 }
 
 // PeekCurrentValue never turns a metadata read into range allocation.
@@ -314,7 +406,7 @@ func (s *service) PeekCurrentValue(
 	tableID uint64,
 	autoIncrEpoch uint32,
 	txnOp client.TxnOperator,
-	col string,
+	colIndex int,
 ) (uint64, error) {
 	var key privateResetKey
 	if txnOp != nil {
@@ -362,12 +454,12 @@ func (s *service) PeekCurrentValue(
 		private.mu.Unlock()
 		cache = loaded
 		if cache == nil {
-			return nextUnreservedAutoValue(private.cols, col), nil
+			return nextUnreservedAutoValue(private.cols, colIndex), nil
 		}
 	}
 	if c, ok := cache.(*tableCache); ok {
 		for _, ac := range c.cols {
-			if strings.EqualFold(ac.ColName, col) {
+			if ac.ColIndex == colIndex && !ac.onDemand {
 				cc := c.getColumnCache(ac.ColName)
 				cc.Lock()
 				v := cc.ranges.current()
@@ -398,16 +490,13 @@ func (s *service) PeekCurrentValue(
 	if stale {
 		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	return nextUnreservedAutoValue(cols, col), nil
+	return nextUnreservedAutoValue(cols, colIndex), nil
 }
 
-func nextUnreservedAutoValue(cols []AutoColumn, name string) uint64 {
+func nextUnreservedAutoValue(cols []AutoColumn, colIndex int) uint64 {
 	for _, col := range cols {
-		if strings.EqualFold(col.ColName, name) {
-			if col.Step != 0 && col.Offset <= math.MaxUint64-col.Step {
-				return col.Offset + col.Step
-			}
-			return 0
+		if col.ColIndex == colIndex && col.Step != 0 {
+			return nextDemandValue(col)
 		}
 	}
 	return 0
@@ -583,16 +672,28 @@ func (s *service) startGenerationBuildLocked(tableID uint64) uint64 {
 
 func (s *service) finishGenerationBuild(tableID uint64) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finishGenerationBuildLocked(tableID)
+}
+
+func (s *service) finishGenerationBuildLocked(tableID uint64) {
 	if s.mu.generationBuilds[tableID] <= 1 {
 		delete(s.mu.generationBuilds, tableID)
 		delete(s.mu.generation, tableID)
 	} else {
 		s.mu.generationBuilds[tableID]--
 	}
-	s.mu.Unlock()
+}
+
+func (s *service) invalidateCommittedBuildLocked(tableID uint64) {
+	if build := s.mu.committedBuilds[tableID]; build != nil {
+		delete(s.mu.committedBuilds, tableID)
+		close(build.ready)
+	}
 }
 
 func (s *service) bumpGenerationLocked(tableID uint64) uint64 {
+	s.invalidateCommittedBuildLocked(tableID)
 	if s.mu.generationBuilds[tableID] == 0 {
 		delete(s.mu.generation, tableID)
 		return 0
@@ -675,9 +776,13 @@ func (s *service) Close() {
 		return
 	}
 	s.mu.closed = true
+	for tableID := range s.mu.committedBuilds {
+		s.invalidateCommittedBuildLocked(tableID)
+	}
 	s.mu.Unlock()
 
 	s.stopper.Stop()
+	s.inserts.Wait()
 	s.builders.Wait()
 
 	s.mu.Lock()
@@ -702,6 +807,18 @@ func (s *service) Close() {
 	}
 
 	s.allocator.close()
+
+	// A canceled caller can leave an accepted action behind. Any cleanup
+	// skipped while it was active must get a final opportunity after drain.
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, moerr.CauseDestroyTables)
+	defer cancel()
+	s.destroyTablesOnce(ctx)
+	s.mu.Lock()
+	pending := len(s.mu.destroyed)
+	s.mu.Unlock()
+	if pending != 0 {
+		s.logger.Warn("auto increment cleanup incomplete at shutdown", zap.Int("pending", pending))
+	}
 	s.store.Close()
 }
 
@@ -717,6 +834,10 @@ func (s *service) acquireTableCacheForEpoch(
 		if s.mu.closed {
 			s.mu.Unlock()
 			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		if _, deleted := s.mu.destroyed[tableID]; deleted {
+			s.mu.Unlock()
+			return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
 		}
 		if private, ok := s.mu.private[key]; ok {
 			// A reset cache is transaction-private and authoritative while it
@@ -869,42 +990,13 @@ func (s *service) doCreateLocked(
 
 func (s *service) getCommittedTableCache(
 	ctx context.Context,
-	tableID uint64) (incrTableCache, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.mu.tables[tableID]
-	if ok {
-		return c, nil
+	tableID uint64,
+) (incrTableCache, error) {
+	c, err := s.acquireCommittedTableCache(ctx, tableID)
+	if err == nil {
+		c.release()
 	}
-
-	if _, ok := s.mu.destroyed[tableID]; ok {
-		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
-	}
-
-	cols, err := s.store.GetColumns(ctx, tableID, nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(cols) == 0 {
-		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
-	}
-
-	c, err = newTableCache(
-		ctx,
-		s.sid,
-		tableID,
-		0,
-		cols,
-		s.cfg,
-		s.allocator,
-		nil,
-		true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	s.doCreateLocked(tableID, c, nil)
-	return c, nil
+	return c, err
 }
 
 func (s *service) getCommittedTableCacheForEpoch(
@@ -913,30 +1005,97 @@ func (s *service) getCommittedTableCacheForEpoch(
 	autoIncrEpoch uint32,
 	txnOp client.TxnOperator,
 ) (incrTableCache, error) {
-	s.mu.Lock()
-	if s.mu.closed {
+	return s.acquireOrBuildCommittedCache(ctx, tableID, &autoIncrEpoch, txnOp)
+}
+
+func (s *service) acquireOrBuildCommittedCache(
+	ctx context.Context,
+	tableID uint64,
+	epoch *uint32,
+	txnOp client.TxnOperator,
+) (incrTableCache, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.mu.closed {
+			s.mu.Unlock()
+			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		if c := s.mu.tables[tableID]; c != nil {
+			if epoch == nil || c.epoch() == *epoch {
+				c.acquire()
+				s.mu.Unlock()
+				return c, nil
+			}
+			if c.epoch() > *epoch {
+				s.mu.Unlock()
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+		if _, deleted := s.mu.destroyed[tableID]; deleted {
+			s.mu.Unlock()
+			return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
+		}
+		if build := s.mu.committedBuilds[tableID]; build != nil {
+			if epoch != nil && *epoch < build.epoch {
+				s.mu.Unlock()
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			if epoch != nil && *epoch > build.epoch && !build.allocating {
+				// A metadata read can be superseded without abandoning a
+				// reservation. Once allocation begins, let its owner publish
+				// before any epoch replacement reserves another range. Revoke
+				// build ownership here; reserve generation changes for hard
+				// invalidation of all active builders.
+				s.invalidateCommittedBuildLocked(tableID)
+			} else {
+				s.mu.Unlock()
+				select {
+				case <-build.ready:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+
+		build := &committedCacheBuild{ready: make(chan struct{})}
+		if epoch != nil {
+			build.epoch = *epoch
+		}
+		s.mu.committedBuilds[tableID] = build
+		generation := s.startGenerationBuildLocked(tableID)
+		s.builders.Add(1)
 		s.mu.Unlock()
-		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+
+		cache, err := s.buildCommittedCache(ctx, tableID, generation, build, epoch, txnOp)
+		if cache != nil || err != nil {
+			return cache, err
+		}
+		// An epochless metadata reader lost admission to a newer builder.
+		// Its build has finished; rejoin admission for the winning cache.
 	}
-	c, ok := s.mu.tables[tableID]
-	if ok && c.epoch() == autoIncrEpoch {
-		c.acquire()
-		s.mu.Unlock()
-		return c, nil
-	}
-	if ok && c.epoch() > autoIncrEpoch {
-		s.mu.Unlock()
-		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
-	}
-	if _, ok := s.mu.destroyed[tableID]; ok {
-		s.mu.Unlock()
-		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
-	}
-	generation := s.startGenerationBuildLocked(tableID)
-	s.builders.Add(1)
-	s.mu.Unlock()
+}
+
+func (s *service) buildCommittedCache(
+	ctx context.Context,
+	tableID uint64,
+	generation uint64,
+	build *committedCacheBuild,
+	epoch *uint32,
+	txnOp client.TxnOperator,
+) (incrTableCache, error) {
 	defer s.builders.Done()
-	defer s.finishGenerationBuild(tableID)
+	defer func() {
+		s.mu.Lock()
+		if s.mu.committedBuilds[tableID] == build {
+			s.invalidateCommittedBuildLocked(tableID)
+		}
+		s.finishGenerationBuildLocked(tableID)
+		s.mu.Unlock()
+	}()
 
 	cols, err := s.store.GetColumns(ctx, tableID, nil)
 	if err != nil {
@@ -946,34 +1105,38 @@ func (s *service) getCommittedTableCacheForEpoch(
 		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	if s.mu.closed || s.mu.generation[tableID] != generation {
 		s.mu.Unlock()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	if current, ok := s.mu.tables[tableID]; ok {
-		if current.epoch() == autoIncrEpoch {
+	if s.mu.committedBuilds[tableID] != build {
+		s.mu.Unlock()
+		if epoch == nil {
+			return nil, nil
+		}
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if current := s.mu.tables[tableID]; current != nil {
+		if epoch == nil || current.epoch() == *epoch {
 			current.acquire()
 			s.mu.Unlock()
 			return current, nil
 		}
-		if current.epoch() > autoIncrEpoch {
+		if current.epoch() > *epoch {
 			s.mu.Unlock()
 			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
 	}
+	build.allocating = true
 	s.mu.Unlock()
 
 	replacement, err := newTableCache(
-		ctx,
-		s.sid,
-		tableID,
-		autoIncrEpoch,
-		cols,
-		s.cfg,
-		s.allocator,
-		nil,
-		true,
+		ctx, s.sid, tableID, build.epoch, cols, s.cfg, s.allocator, nil, true,
 	)
 	if err != nil {
 		return nil, err
@@ -988,7 +1151,7 @@ func (s *service) getCommittedTableCacheForEpoch(
 		}
 		if err := s.appendTxnEpochCacheCallback(txnOp, callback); err != nil {
 			close(registration.ready)
-			_ = replacement.close()
+			replacement.retire()
 			return nil, err
 		}
 		defer close(registration.ready)
@@ -997,35 +1160,33 @@ func (s *service) getCommittedTableCacheForEpoch(
 	s.mu.Lock()
 	if s.mu.closed || s.mu.generation[tableID] != generation {
 		s.mu.Unlock()
-		_ = replacement.close()
+		replacement.retire()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	if _, ok := s.mu.destroyed[tableID]; ok {
+	if _, deleted := s.mu.destroyed[tableID]; deleted {
 		s.mu.Unlock()
-		_ = replacement.close()
+		replacement.retire()
 		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
 	}
-	if current, ok := s.mu.tables[tableID]; ok {
-		if current.epoch() == autoIncrEpoch {
+	current := s.mu.tables[tableID]
+	if current != nil {
+		if epoch == nil || current.epoch() == *epoch {
 			current.acquire()
 			s.mu.Unlock()
-			_ = replacement.close()
+			replacement.retire()
 			return current, nil
 		}
-		if current.epoch() > autoIncrEpoch {
+		if current.epoch() > *epoch {
 			s.mu.Unlock()
-			_ = replacement.close()
+			replacement.retire()
 			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
-		c = current
-	} else {
-		c = nil
 	}
-	s.mu.tables[tableID] = replacement
+	s.doCreateLocked(tableID, replacement, nil)
 	replacement.acquire()
 	s.mu.Unlock()
-	if c != nil {
-		c.retire()
+	if current != nil {
+		current.retire()
 	}
 	return replacement, nil
 }
@@ -1050,19 +1211,7 @@ func (s *service) acquireCommittedTableCache(
 	ctx context.Context,
 	tableID uint64,
 ) (incrTableCache, error) {
-	for {
-		c, err := s.getCommittedTableCache(ctx, tableID)
-		if err != nil {
-			return nil, err
-		}
-		s.mu.Lock()
-		if s.mu.tables[tableID] == c {
-			c.acquire()
-			s.mu.Unlock()
-			return c, nil
-		}
-		s.mu.Unlock()
-	}
+	return s.acquireOrBuildCommittedCache(ctx, tableID, nil, nil)
 }
 
 func (s *service) txnClosed(ctx context.Context, txnOp client.TxnOperator, event client.TxnEvent, v any) error {
@@ -1114,15 +1263,30 @@ func (s *service) handleDeletesLocked(txnMeta txn.TxnMeta) {
 
 	if txnMeta.Status == txn.TxnStatus_Committed {
 		for _, ctx := range tables {
+			s.bumpGenerationLocked(ctx.tableID)
+			if _, exists := s.mu.destroyed[ctx.tableID]; !exists {
+				s.mu.destroyed[ctx.tableID] = ctx
+			}
 			if tc, ok := s.mu.tables[ctx.tableID]; ok {
 				tc.retire()
 				delete(s.mu.tables, ctx.tableID)
-				s.mu.destroyed[ctx.tableID] = ctx
 				s.logger.Info(
 					"incrservice.cache.deleted",
 					zap.Uint64("table-id", ctx.tableID),
 					zap.String("txn", hex.EncodeToString(txnMeta.ID)),
 				)
+			}
+			for key, tc := range s.mu.private {
+				if key.tableID == ctx.tableID {
+					tc.retire()
+					delete(s.mu.private, key)
+				}
+			}
+			for key, tc := range s.mu.createdResets {
+				if key.tableID == ctx.tableID {
+					tc.retire()
+					delete(s.mu.createdResets, key)
+				}
 			}
 		}
 	}
@@ -1142,27 +1306,38 @@ func (s *service) destroyTables(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(lazyDeleteInterval):
-			s.mu.Lock()
-			deletes := make([]deleteCtx, 0, len(s.mu.destroyed))
-			for _, ctx := range s.mu.destroyed {
-				deletes = append(deletes, ctx)
-			}
-			s.mu.Unlock()
-
-			for _, dc := range deletes {
-				ctx, cancel := context.WithTimeoutCause(defines.AttachAccountId(ctx, dc.accountID), time.Second*30, moerr.CauseDestroyTables)
-				commitTS, err := s.store.Delete(ctx, dc.tableID, dc.commitTS)
-				cancel()
-				s.mu.Lock()
-				if err == nil {
-					delete(s.mu.destroyed, dc.tableID)
-				} else if !commitTS.IsEmpty() {
-					dc.commitTS = commitTS
-					s.mu.destroyed[dc.tableID] = dc
-				}
-				s.mu.Unlock()
-			}
+			s.destroyTablesOnce(ctx)
 		}
+	}
+}
+
+func (s *service) destroyTablesOnce(ctx context.Context) {
+	s.mu.Lock()
+	deletes := make([]deleteCtx, 0, len(s.mu.destroyed))
+	for _, dc := range s.mu.destroyed {
+		if s.mu.generationBuilds[dc.tableID] != 0 ||
+			(s.allocator != nil && s.allocator.tableBusy(dc.tableID)) {
+			continue
+		}
+		deletes = append(deletes, dc)
+	}
+	s.mu.Unlock()
+
+	for _, dc := range deletes {
+		if ctx.Err() != nil {
+			break
+		}
+		deleteCtx, cancel := context.WithTimeoutCause(defines.AttachAccountId(ctx, dc.accountID), time.Second*30, moerr.CauseDestroyTables)
+		commitTS, err := s.store.Delete(deleteCtx, dc.tableID, dc.commitTS)
+		cancel()
+		s.mu.Lock()
+		if err == nil {
+			delete(s.mu.destroyed, dc.tableID)
+		} else if !commitTS.IsEmpty() {
+			dc.commitTS = commitTS
+			s.mu.destroyed[dc.tableID] = dc
+		}
+		s.mu.Unlock()
 	}
 }
 

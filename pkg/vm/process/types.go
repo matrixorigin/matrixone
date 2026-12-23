@@ -773,7 +773,7 @@ func (proc *Process) ResetStatementInsertIDs() {
 // contribute only their first ID. The existing local last ID remains visible
 // during execution and for statements that can discard generated candidates.
 func (proc *Process) PublishStatementGeneratedIDs(ids incrservice.GeneratedIDs) {
-	if proc.Base == nil || ids == (incrservice.GeneratedIDs{}) {
+	if proc.Base == nil || (ids.First == 0 && ids.Last == 0) {
 		return
 	}
 	proc.Base.statementInsertIDMu.Lock()
