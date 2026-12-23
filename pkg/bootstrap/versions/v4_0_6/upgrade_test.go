@@ -491,3 +491,60 @@ func TestReconcileGeneratedDecimals(t *testing.T) {
 		})
 	}
 }
+
+func TestRepairTenantInformationSchema(t *testing.T) {
+	pool := mpool.MustNewZero()
+	defer func() { require.Zero(t, pool.CurrNB()) }()
+	op, closeTxn := client.NewTestTxnOperator(t.Context())
+	defer closeTxn()
+	var repaired []uint32
+	// Count tenant visits without replaying all the view definitions tested above.
+	stub := gostub.Stub(&tenantUpgEntries, []versions.UpgradeEntry{
+		{Schema: catalog.MO_CATALOG},
+		{Schema: sysview.InformationDBConst, CheckFunc: func(_ executor.TxnExecutor, id uint32) (bool, error) {
+			repaired = append(repaired, id)
+			return true, nil
+		}},
+	})
+	defer stub.Reset()
+	calls := 0
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		calls++
+		switch calls {
+		case 1:
+			require.Contains(t, sql, "a.account_id > -1")
+			res := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, pool)
+			for _, start := range []int32{0, 8} {
+				res.NewBatchWithRowCount(8)
+				ids := make([]int32, 8)
+				for i := range ids {
+					ids[i] = start + int32(i)
+				}
+				require.NoError(t, executor.AppendFixedRows(res, 0, ids))
+			}
+			return res.GetResult(), nil
+		case 2:
+			require.Contains(t, sql, "a.account_id > 15")
+			return executor.Result{}, nil
+		default:
+			return executor.Result{}, moerr.NewInternalErrorNoCtx("discovery failed")
+		}
+	}, op)
+	ids, more, err := IncompleteTenantSchemas(txn, -1)
+	require.NoError(t, err)
+	require.True(t, more)
+	require.Len(t, ids, 16)
+	for _, id := range ids {
+		require.NoError(t, RepairTenantInformationSchema(txn, uint32(id)))
+	}
+	require.Len(t, repaired, 16)
+	for i, id := range repaired {
+		require.EqualValues(t, i, id)
+	}
+	rest, more, err := IncompleteTenantSchemas(txn, ids[len(ids)-1])
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Empty(t, rest)
+	_, _, err = IncompleteTenantSchemas(txn, -1)
+	require.ErrorContains(t, err, "discovery failed")
+}
