@@ -13824,7 +13824,10 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: UNICODE_CI_LIKE,
 		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
-		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }}},
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
+		},
 	},
 	{
 		functionId: ENUM_GENERAL_CI_KEY,

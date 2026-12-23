@@ -126,6 +126,8 @@ const (
 	ErrWindowInvalidUse     uint16 = 20323
 	ErrViewSelectTmpTable   uint16 = 20324
 	ErrCannotConvertString  uint16 = 20337
+
+	ErrIllegalMixOfCollations uint16 = 20338
 	// Keep the serialized code distinct from errors already allocated on main.
 	ErrDupValueInType          uint16 = 20353
 	ErrInvalidJSONPathWildcard uint16 = 20340
@@ -497,6 +499,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSubqueryNo1Row:       {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
 	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."},
 	ErrCannotConvertString:  {ER_CANNOT_CONVERT_STRING, []string{MySQLDefaultSqlState}, "Cannot convert string '%.64s' from %s to %s"},
+
+	ErrIllegalMixOfCollations: {ER_CANT_AGGREGATE_2COLLATIONS, []string{MySQLDefaultSqlState}, "Illegal mix of collations (%s,%s) and (%s,%s) for operation '%s'"},
+
 	ErrUnknownStmtHandler:   {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:        {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
 	ErrWrongArguments:       {ER_WRONG_ARGUMENTS, []string{MySQLDefaultSqlState}, "Incorrect arguments to %s"},
@@ -1263,6 +1268,10 @@ func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
 
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
+}
+
+func NewIllegalMixOfCollations(ctx context.Context, left, leftRank, right, rightRank, operation string) *Error {
+	return newError(ctx, ErrIllegalMixOfCollations, left, leftRank, right, rightRank, operation)
 }
 
 func NewCannotConvertString(ctx context.Context, value, from, to string) *Error {

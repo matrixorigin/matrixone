@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
@@ -116,6 +117,23 @@ func TestRegexpSubjectCastPreservesCollation(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestExplicitCollationConflicts(t *testing.T) {
+	for _, sql := range []string{
+		"select 'straße' collate utf8mb4_unicode_ci = 'STRASSE' collate utf8mb4_general_ci",
+		"select 'STRASSE' collate utf8mb4_general_ci = 'straße' collate utf8mb4_unicode_ci",
+		"select 'a' collate utf8mb4_bin like 'A' collate utf8mb4_unicode_ci",
+		"select regexp_like('a' collate utf8mb4_general_ci, 'A' collate utf8mb4_bin, 'i')",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			require.ErrorContains(t, err, "Illegal mix of collations")
+			var mix *moerr.Error
+			require.ErrorAs(t, err, &mix)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+		})
 	}
 }
 

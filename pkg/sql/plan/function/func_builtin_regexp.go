@@ -184,14 +184,26 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	generalCI bool,
 	binary bool,
 ) error {
-	if !parameters[2].IsConst() {
-		return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	escape, escapeEnabled, err := likeEscape(parameters[2], proc, binary)
+	if err != nil {
+		return err
 	}
+	if binary {
+		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
+	}
+	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+}
 
+func likeEscape(arg *vector.Vector, proc *process.Process, binary bool) (rune, bool, error) {
+	if !arg.IsConst() {
+		return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	}
 	var escapeBytes []byte
-	escapeIsNull := parameters[2].IsConstNull()
+	escapeIsNull := arg.IsConstNull()
 	if !escapeIsNull {
-		escapeParam := vector.GenerateFunctionStrParameter(parameters[2])
+		escapeParam := vector.GenerateFunctionStrParameter(arg)
 		var isNull bool
 		escapeBytes, isNull = escapeParam.GetStrValue(0)
 		escapeIsNull = isNull
@@ -201,10 +213,10 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	var escape rune
 	if !escapeIsNull {
 		if (binary && len(escapeBytes) > 1) || (!binary && (!utf8.Valid(escapeBytes) || utf8.RuneCount(escapeBytes) > 1)) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 		if len(escapeBytes) == 0 && sessionNoBackslashEscapes(proc) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 
 		escapeEnabled = len(escapeBytes) != 0
@@ -216,12 +228,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 			}
 		}
 	}
-	if binary {
-		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+	return escape, escapeEnabled, nil
 }
 
 // Go regexp operates on runes. Represent each byte as one rune to retain its

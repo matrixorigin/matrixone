@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -397,10 +398,6 @@ func enumTextOperand(expr *Expr) bool {
 // The text charset is plan field 8 on main. Mark only the LIKE subject, so
 // existing LIKE execution can select the resolved text or byte semantics.
 func enumLikeWithCharset(ctx context.Context, args []*Expr, charset uint32) ([]*Expr, error) {
-	// Pattern operations match characters, not expanded weight strings.
-	if charset == unicodeCILiteralCollation {
-		charset = types.EnumCollationGeneralCI
-	}
 	var value *Expr
 	if isEnumOrSetDisplayValueExpr(args[0]) || enumRuntimeParameter(args[0]) {
 		value = DeepCopyExpr(args[0])
@@ -575,7 +572,52 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 	return nil, false, nil
 }
 
+func explicitCollationName(id uint32) string {
+	if id == unicodeCILiteralCollation {
+		return "utf8mb4_unicode_ci"
+	}
+	return types.EnumCollationName(id)
+}
+
+// An explicit derivation cannot lose a tie to another explicit collation.
+// Check before rewriting either operand into an ordinal or a weight string.
+func checkExplicitCollations(ctx context.Context, name string, args []*Expr) error {
+	var first uint32
+	var visit func(*Expr) error
+	visit = func(arg *Expr) error {
+		if list := arg.GetList(); list != nil {
+			for _, item := range list.List {
+				if err := visit(item); err != nil {
+					return err
+				}
+			}
+		} else if arg != nil && arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
+			if first != 0 && first != arg.Typ.EnumEncoding {
+				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
+					explicitCollationName(arg.Typ.EnumEncoding), "EXPLICIT", name)
+			}
+			first = arg.Typ.EnumEncoding
+		}
+		return nil
+	}
+	for _, arg := range args {
+		if err := visit(arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
+		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
+		if len(args) >= 2 {
+			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if result, ok, err := rewriteEnumValueComparison(ctx, name, args, bindCtx, builder, false, true); ok || err != nil {
 		return result, err
 	}
@@ -639,6 +681,10 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 				if err != nil {
 					return nil, err
 				}
+				// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
+				if selected.identity == unicodeCILiteralCollation {
+					selected.identity = types.EnumCollationGeneralCI
+				}
 				converted, err = enumLikeWithCharset(ctx, converted, selected.identity)
 				if err != nil {
 					return nil, err
@@ -649,7 +695,13 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		return args, nil
 	}
 	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
-		selected, found := enumComparisonCollation(args, bindCtx)
+		// COLLATE on the escape character must not choose the comparison
+		// collation. Keep the existing byte semantics of ESCAPE BINARY.
+		operands := args
+		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
+			operands = args[:2]
+		}
+		selected, found := enumComparisonCollation(operands, bindCtx)
 		if found && selected.identity != types.EnumCollationLegacy {
 			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)
 			if err != nil {

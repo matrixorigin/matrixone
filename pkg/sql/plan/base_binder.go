@@ -3155,6 +3155,14 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
+	if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == unicodeCILiteralCollation {
+		// Keep the Unicode predicate out of byte-prefix rewrites. The released
+		// two-argument _unicode_ci_like overload retains its original behavior.
+		name = "_unicode_ci_like"
+		if len(args) == 2 {
+			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
+		}
+	}
 	// Resolving the subject after ENUM conversion keeps plain literals out
 	// of the display cast, which would discard their connection collation.
 	switch name {
