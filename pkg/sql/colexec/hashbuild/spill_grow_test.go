@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -121,5 +122,32 @@ func TestSpillGrowRefusalSweepLeavesNothingCharged(t *testing.T) {
 		}
 		require.Positive(t, retried, "rowids=%t: no cut succeeded after a refused grow", rowIDs)
 		require.Positive(t, succeeded, "rowids=%t", rowIDs)
+	}
+}
+
+// An invalid grow (negative length or no allocation account) fails and returns
+// the slice it was given, so its owner keeps it and the scratch release frees
+// it (#35684).
+func TestSpillGrowInvalidArgumentsKeepSlice(t *testing.T) {
+	h := newSpillTestHarness(t, 1<<30)
+	defer h.close(t)
+	account := h.op.ctr.hashmapBuilder.mapAllocationAccount
+	for _, tc := range []struct {
+		name    string
+		length  int
+		account *mpool.AllocationAccount
+	}{
+		{"negative-length", -1, account},
+		{"no-account", 16, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([]uint64, 3, 8)
+			got, err := growHashBuildSpillSlice(values, tc.length, h.proc.Mp(), tc.account,
+				HashBuildSpillAllocationSiteHashValues, h.op.ctr.recoveryCapacityClass)
+			require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
+			require.Len(t, got, 3)
+			require.Equal(t, 8, cap(got))
+			require.Same(t, &values[0], &got[0])
+		})
 	}
 }
