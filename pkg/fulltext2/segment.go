@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"encoding/binary"
+	"math"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -209,8 +210,18 @@ func docPositionCount(data []byte) (int, []byte) {
 	return int(min(pc, uint64(len(data)))), data
 }
 
+// singleByteDocPosition recognizes a single position with a one-byte gap.
+// Keeping this check inline lets cursor loops handle the common case locally.
+func singleByteDocPosition(data []byte) bool {
+	return len(data) >= 2 && data[0] == 1 && data[1] < 0x80
+}
+
 func skipDocPositions(data []byte) []byte {
-	pc, data := docPositionCount(data)
+	pc, gaps := docPositionCount(data)
+	return skipDocPositionGaps(pc, gaps)
+}
+
+func skipDocPositionGaps(pc int, data []byte) []byte {
 	for i := 0; i < pc && len(data) != 0; i++ {
 		if data[0] < 0x80 {
 			data = data[1:]
@@ -228,7 +239,16 @@ func skipDocPositions(data []byte) []byte {
 }
 
 func decodeDocPositions(data []byte, pos []int32) ([]int32, []byte) {
+	return decodeDocPositionsBounded(data, pos, math.MaxInt)
+}
+
+func decodeDocPositionsBounded(data []byte, pos []int32, maxTokens int) ([]int32, []byte) {
 	pc, data := docPositionCount(data)
+	if pc > maxTokens {
+		// A term cannot occur more often than the segment's longest document
+		// has tokens. Skip an impossible list without growing position scratch.
+		return pos[:0], skipDocPositionGaps(pc, data)
+	}
 	if cap(pos) < pc {
 		// Successive documents can have slightly larger position counts.
 		// Grow geometrically without copying the previous document's data.
@@ -364,6 +384,7 @@ type Segment struct {
 	pkOffsets []int32 // loaded-side: ord -> offset of pk's length prefix in pkRaw
 	pkRaw     []byte  // loaded-side: the docmap bytes (view; pks live here len-prefixed)
 	docLen    []int32 // ord -> document length (token count), for BM25
+	maxDocLen int32   // derived at build/load, never serialized
 
 	// INCLUDE columns: actual per-doc scalar values stored in the docmap (ord-aligned),
 	// used for in-index prefiltering and covering projection so a covered query needs no
@@ -421,6 +442,19 @@ type Segment struct {
 	heapBytes int64
 	// release drops the hold that keeps the index file mmapData maps in the index-file cache.
 	release func()
+}
+
+// maxDocLenOrScan also supports segments constructed directly in tests.
+// Never populate the field here: query workers share immutable segments.
+func (s *Segment) maxDocLenOrScan() int32 {
+	if s.maxDocLen != 0 {
+		return s.maxDocLen
+	}
+	var longest int32
+	for _, n := range s.docLen {
+		longest = max(longest, n)
+	}
+	return longest
 }
 
 // numDocs is the segment's document count, valid for both a build-side segment (== len(pks))
