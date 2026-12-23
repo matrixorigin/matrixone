@@ -170,3 +170,44 @@ func TestMergeRecursiveRoundFitsAfterRelease(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 	require.Zero(t, source.CurrNB())
 }
+
+// When the previous round cannot be freed because the operator lost its
+// memory reservation, the next round stops with that error, and the cached
+// round is still freed when the operator is freed.
+func TestMergeRecursiveStopsWhenRoundReleaseFails(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return int64(1 << 30), nil })
+	source := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(source) })
+	input := make([]*batch.Batch, 0, 4)
+	for round := range 2 {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = testutil.NewInt64Vector(3, types.T_int64.ToType(), source, false, nil, []int64{int64(round), 1, 2})
+		bat.SetRowCount(3)
+		marker := batch.NewWithSize(1)
+		marker.Vecs[0] = vector.NewVec(types.T_int64.ToType(), source)
+		marker.SetLast()
+		input = append(input, bat, marker)
+	}
+
+	arg := &MergeRecursive{}
+	arg.AppendChild(colexec.NewMockOperator().WithBatchs(input))
+	require.NoError(t, arg.Prepare(proc))
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])[0])
+	result, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.True(t, result.Batch.Last())
+
+	arg.ctr.memory.Release()
+	result, err = arg.Call(proc)
+	require.ErrorIs(t, err, process.ErrCTEMemoryReservationInactive)
+	require.Equal(t, vm.ExecStop, result.Status)
+
+	arg.Free(proc, false, nil)
+	colexec.FreeMockChildren(arg)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+	require.Zero(t, source.CurrNB())
+}
