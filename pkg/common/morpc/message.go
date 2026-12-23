@@ -37,9 +37,13 @@ func (m RPCMessage) Timeout() bool {
 
 // GetTimeoutFromContext returns the timeout duration from context.
 func (m RPCMessage) GetTimeoutFromContext() (time.Duration, error) {
+	return m.getTimeoutFromContext(time.Now())
+}
+
+func (m RPCMessage) getTimeoutFromContext(now time.Time) (time.Duration, error) {
 	if m.internal {
 		if deadline, ok := m.Ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
+			remaining := deadline.Sub(now)
 			if remaining <= 0 {
 				return 0, m.Ctx.Err()
 			}
@@ -57,7 +61,6 @@ func (m RPCMessage) GetTimeoutFromContext() (time.Duration, error) {
 	if !ok {
 		return 0, moerr.NewInvalidInputNoCtx("timeout deadline not set")
 	}
-	now := time.Now()
 	if now.After(d) {
 		return 0, moerr.NewInvalidInputNoCtx("timeout has invalid deadline")
 	}
