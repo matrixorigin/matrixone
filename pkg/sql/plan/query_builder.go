@@ -12656,6 +12656,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 			pkPos, pkTyp := getPkPos(tableDef, false)
 			if pkPos >= 0 {
 				lockTarget := &plan.LockTarget{
+					ForShare:           mode == lockpb.LockMode_Shared,
 					RequireExactRows:   builder.requiresExactLockingReadRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName(), mode),
 					Mode:               mode,
 					TableId:            tableDef.TblId,
