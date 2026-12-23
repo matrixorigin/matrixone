@@ -23,6 +23,10 @@ def ident(name):
     return "`" + name.replace("`", "``") + "`"
 
 
+class IncompleteInventory(RuntimeError):
+    """At least one visible table was not inspected."""
+
+
 def inventory(conn, database):
     query = """SELECT table_schema, table_name FROM information_schema.tables
                WHERE table_type = 'BASE TABLE' AND table_schema NOT IN
@@ -35,18 +39,37 @@ def inventory(conn, database):
     with conn.cursor() as cur:
         cur.execute(query + " ORDER BY table_schema, table_name", args)
         tables = cur.fetchall()
-        if database is not None and not tables:
-            raise RuntimeError("No visible base tables in the requested database")
+        if not tables:
+            raise IncompleteInventory("No visible base tables in the requested scope")
+        skipped = 0
         for schema, table in tables:
             # 4.2.9 lacks CHECK_CONSTRAINTS and generation_expression may be
             # truncated. SHOW CREATE also retains composite index key order.
-            cur.execute("SHOW CREATE TABLE " + ident(schema) + "." + ident(table))
-            ddl = cur.fetchone()[1]
+            name = ident(schema) + "." + ident(table)
+            try:
+                cur.execute("SHOW CREATE TABLE " + name)
+                row = cur.fetchone()
+            except pymysql.MySQLError as exc:
+                # A legacy ANY column can make SHOW CREATE fail with 1105.
+                # Do not retry the remaining tables on a lost connection.
+                code = exc.args[0] if exc.args else None
+                if not conn.open or code in (2006, 2013, 2055):
+                    raise
+                print(f"Skipped {name} (SHOW CREATE error {code})", file=sys.stderr)
+                skipped += 1
+                continue
+            if not row or len(row) < 2 or not row[1]:
+                print(f"Skipped {name} (missing DDL)", file=sys.stderr)
+                skipped += 1
+                continue
+            ddl = row[1]
             if not re.search(r"\b(?:generated\s+always|check\s*\()", ddl, re.I):
                 continue
             # Include all definitions on the table to retain transitive
             # dependencies and JSON comparisons without a literal [].
             yield {"schema": schema, "table": table, "ddl": ddl}
+        if skipped:
+            raise IncompleteInventory(f"Skipped {skipped} of {len(tables)} tables")
 
 
 def main():
@@ -67,4 +90,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (IncompleteInventory, pymysql.MySQLError) as exc:
+        sys.exit(f"Incomplete inventory. {exc}")
