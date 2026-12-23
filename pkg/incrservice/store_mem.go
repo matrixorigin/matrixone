@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -69,6 +70,7 @@ func (s *memStore) Create(
 
 	caches := m[tableID]
 	for _, col := range cols {
+		col.ColName = sqlcompat.ToLower(col.ColName)
 		has := false
 		for _, cache := range caches {
 			if cache.ColName == col.ColName {
@@ -77,6 +79,7 @@ func (s *memStore) Create(
 			}
 		}
 		if !has {
+			col.epoch = 0
 			caches = append(caches, col)
 		}
 	}
@@ -184,8 +187,11 @@ func (s *memStore) GetColumns(
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.uncommitted[txnKey]
+		if private := s.uncommitted[txnKey]; private[tableID] != nil {
+			m = private
+		}
 	}
+	// As in the SQL store, callers can adjust their snapshot independently.
 	return append([]AutoColumn(nil), m[tableID]...), nil
 }
 
@@ -224,6 +230,9 @@ func (s *memStore) allocate(
 	}
 	s.Lock()
 	defer s.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, 0, timestamp.Timestamp{}, err
+	}
 	m := s.caches
 	if txnOp != nil {
 		m = s.uncommitted[txnKey]
@@ -234,9 +243,10 @@ func (s *memStore) allocate(
 		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
+	key = sqlcompat.ToLower(key)
 	var c *AutoColumn
 	for i := range cols {
-		if cols[i].ColName == key {
+		if sameColumnName(cols[i].ColName, key) {
 			c = &cols[i]
 		}
 	}
@@ -244,6 +254,11 @@ func (s *memStore) allocate(
 		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
+	// ForceSetOffset publishes the reset epoch and offset under this lock.
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok && txnOp == nil &&
+		c.epoch != 0 && c.epoch != view.epoch {
+		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	curr := c.Offset
 	next, err := plan(curr, c.Step)
 	if err != nil {
@@ -267,6 +282,9 @@ func (s *memStore) UpdateMinValue(
 	}
 	s.Lock()
 	defer s.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m := s.caches
 	if txnOp != nil {
 		m = s.uncommitted[txnKey]
@@ -277,9 +295,10 @@ func (s *memStore) UpdateMinValue(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
+	col = sqlcompat.ToLower(col)
 	var c *AutoColumn
 	for i := range cols {
-		if cols[i].ColName == col {
+		if sameColumnName(cols[i].ColName, col) {
 			c = &cols[i]
 		}
 	}
@@ -287,6 +306,10 @@ func (s *memStore) UpdateMinValue(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok && txnOp == nil &&
+		c.epoch != 0 && c.epoch != view.epoch {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	if c.Offset < minValue {
 		c.Offset = minValue
 	}
@@ -317,8 +340,9 @@ func (s *memStore) SetOffset(
 	if !ok {
 		return moerr.NewInternalErrorf(ctx, "incrservice: table %d not found in memStore", tableID)
 	}
+	colName = sqlcompat.ToLower(colName)
 	for i := range cols {
-		if cols[i].ColName == colName {
+		if sameColumnName(cols[i].ColName, colName) {
 			if cols[i].Offset < offset {
 				cols[i].Offset = offset
 			}
@@ -355,13 +379,68 @@ func (s *memStore) ForceSetOffset(
 	if !ok {
 		return moerr.NewInternalErrorf(ctx, "incrservice: table %d not found in memStore", tableID)
 	}
+	colName = sqlcompat.ToLower(colName)
+	matched := 0
 	for i := range cols {
-		if cols[i].ColName == colName {
+		if sameColumnName(cols[i].sqlName(), colName) {
+			matched++
 			cols[i].Offset = offset
-			return nil
+			if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+				for j := range cols {
+					cols[j].epoch = view.epoch
+				}
+			}
 		}
 	}
+	if matched == 1 {
+		return nil
+	}
+	if matched > 1 {
+		return moerr.NewInternalErrorf(ctx, "incrservice: duplicate AUTO_INCREMENT column %s for table %d", colName, tableID)
+	}
 	return moerr.NewInternalErrorf(ctx, "incrservice: column %s not found for table %d in memStore", colName, tableID)
+}
+
+func (s *memStore) RenameColumn(
+	ctx context.Context,
+	tableID uint64,
+	oldName, newName string,
+	colIndex int,
+	txnOp client.TxnOperator) error {
+	txnKey, err := s.prepareTxnMap(ctx, txnOp, tableID, false)
+	if err != nil {
+		return err
+	}
+	s.Lock()
+	defer s.Unlock()
+	m := s.caches
+	if txnOp != nil {
+		var err error
+		m, err = s.getOrCloneTxnTableLocked(ctx, tableID, txnKey)
+		if err != nil {
+			return err
+		}
+	}
+	cols, ok := m[tableID]
+	if !ok {
+		return moerr.NewInternalErrorf(ctx, "incrservice: table %d not found in memStore", tableID)
+	}
+	oldName = sqlcompat.ToLower(oldName)
+	newName = sqlcompat.ToLower(newName)
+	op := renameColumnOp{oldName: oldName, newName: newName, colIndex: colIndex}
+	if !op.resolveKeys(cols, true) {
+		return moerr.NewInternalErrorf(ctx, "incrservice: cannot rename column %s at index %d for table %d", oldName, colIndex, tableID)
+	}
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+		for i := range cols {
+			cols[i].epoch = view.epoch
+		}
+	}
+	return nil
+}
+
+func sameColumnName(left, right string) bool {
+	return sqlcompat.ToLower(left) == sqlcompat.ToLower(right)
 }
 
 func (s *memStore) Delete(
@@ -398,5 +477,8 @@ func getNext(curr uint64, count, step int) uint64 {
 
 // [from, to)
 func getNextRange(curr uint64, next uint64, step int) (uint64, uint64) {
+	if curr == math.MaxUint64 && next == math.MaxUint64 {
+		return math.MaxUint64, math.MaxUint64
+	}
 	return curr + uint64(step), next + uint64(step)
 }

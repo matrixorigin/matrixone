@@ -1559,3 +1559,56 @@ func TestRealWritePrepareLeavesSnapshotSuccessor(t *testing.T) {
 	require.NoError(t, err)
 	commit(drop)
 }
+
+func TestReviewIntermediateAutoIncrementEpoch(t *testing.T) {
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Extra.AutoIncrEpoch = 7
+	entry := catalog.MockTableEntryWithDB(nil, 42)
+	entry.CreateWithTSLocked(types.BuildTS(1, 0), &catalog.TableMVCCNode{Schema: schema, TombstoneSchema: catalog.GetTombstoneSchema(schema)})
+	op := txnbase.NewTxn(nil, nil, []byte("alter-twice"), types.BuildTS(2, 0), types.TS{})
+	tbl, err := newTxnTable(&txnStore{txn: op}, entry)
+	require.NoError(t, err)
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(7))
+	require.NoError(t, tbl.AlterTable(t.Context(), apipb.NewUpdateAutoIncrementReq(0, 42, 499, 8)))
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(8))
+	require.NoError(t, tbl.AlterTable(t.Context(), apipb.NewUpdateAutoIncrementReq(0, 42, 699, 9)))
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(9))
+	op.Lock()
+	err = op.ToPreparingLocked(types.BuildTS(3, 0))
+	op.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, tbl.validateAutoIncrEpoch())
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(6))
+	require.True(t, moerr.IsMoErrCode(tbl.validateAutoIncrEpoch(), moerr.ErrTxnNeedRetryWithDefChanged))
+}
+
+func TestReviewIntermediateRenameAutoIncrementEpoch(t *testing.T) {
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Extra.AutoIncrEpoch = 7
+	auto := schema.ColDefs[0]
+	auto.AutoIncrement = true
+	originalName := auto.Name
+	entry := catalog.MockTableEntryWithDB(nil, 42)
+	entry.CreateWithTSLocked(types.BuildTS(1, 0), &catalog.TableMVCCNode{Schema: schema, TombstoneSchema: catalog.GetTombstoneSchema(schema)})
+	op := txnbase.NewTxn(nil, nil, []byte("rename-twice"), types.BuildTS(2, 0), types.TS{})
+	tbl, err := newTxnTable(&txnStore{txn: op}, entry)
+	require.NoError(t, err)
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(7))
+
+	// Reusing the transaction's MVCC node must not hide an epoch transition:
+	// the old schema and new schema can be the same pointer after mutation.
+	require.NoError(t, tbl.AlterTable(t.Context(), apipb.NewUpdateCommentReq(0, 42, "comment")))
+	require.NoError(t, tbl.AlterTable(t.Context(), apipb.NewRenameColumnReq(0, 42, originalName, "renamed", uint32(auto.SeqNum))))
+	require.True(t, tbl.autoIncrementAlter)
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(8))
+	require.NoError(t, tbl.AlterTable(t.Context(), apipb.NewRenameColumnReq(0, 42, "renamed", originalName, uint32(auto.SeqNum))))
+	require.NoError(t, tbl.setExpectedAutoIncrEpoch(9))
+
+	op.Lock()
+	err = op.ToPreparingLocked(types.BuildTS(3, 0))
+	op.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, tbl.validateAutoIncrEpoch())
+	require.Contains(t, tbl.localAutoIncrEpochs, uint32(8))
+	require.Contains(t, tbl.localAutoIncrEpochs, uint32(9))
+}

@@ -1914,6 +1914,7 @@ message AlterTable {
       AlterReplaceDef alter_replace_def = 11;
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
+      AlterTableAutoIncrement alter_auto_increment = 14;
       string disable_check = 15;
     }
   }
@@ -2232,4 +2233,8 @@ message ResultColumnOrigin {
   int32 type_id = 5;
   uint32 enum_collation = 6;
   bool multiple_key = 7;
+}
+
+message AlterTableAutoIncrement {
+  uint64 new_offset = 1;
 }
