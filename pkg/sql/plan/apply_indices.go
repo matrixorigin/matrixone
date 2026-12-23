@@ -2609,7 +2609,8 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID in
 	originalFilters := node.FilterList
 	// Search prefilters invoke the early planner on copies of the scan.
 	// Their access path must not depend on a generated JSON probe.
-	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && len(builder.projectSpecialGuards) == 0 {
+	_, membership := builder.vectorMembershipScans[nodeID]
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && !membership {
 		builder.addGeneratedJSONIndexFilters(node)
 	}
 	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {

@@ -114,47 +114,77 @@ func TestGeneratedJSONIndexSearchMembership(t *testing.T) {
 	}
 
 	const base = "select id from fi where json_extract(doc,'$.user.id')=42"
-	for _, tc := range []struct {
-		name, suffix             string
-		wantProbes, wantSearches int
-	}{
-		{"ordinary", "", 1, 0},
-		{"hnsw", " order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'", 0, 1},
-		{"fulltext2", " and match(title,body) against('needle')", 0, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p, err := issue32437Build(t, ctx, base+tc.suffix)
-			require.NoError(t, err)
-			q := p.GetQuery()
-			var probes, searches, scans, residuals int
-			var visit func(int32)
-			visit = func(id int32) {
-				n := q.Nodes[id]
-				if n.IndexSearchScan != nil {
-					searches++
-				}
-				if n.NodeType == pb.Node_TABLE_SCAN {
-					switch n.TableDef.Name {
-					case jx:
-						probes++
-					case table.Name:
-						scans++
-						for _, f := range n.FilterList {
-							if findExprFunctionExpr(f, "json_extract") != nil {
-								residuals++
-							}
+	checkBranch := func(t *testing.T, q *pb.Query, root int32, search bool) {
+		t.Helper()
+		var probes, searches, scans, residuals int
+		var visit func(int32)
+		visit = func(id int32) {
+			n := q.Nodes[id]
+			if n.IndexSearchScan != nil {
+				searches++
+			}
+			if n.NodeType == pb.Node_TABLE_SCAN {
+				switch n.TableDef.Name {
+				case jx:
+					require.NotEmpty(t, n.FilterList)
+					probes++
+				case table.Name:
+					scans++
+					for _, f := range n.FilterList {
+						if findExprFunctionExpr(f, "json_extract") != nil {
+							residuals++
 						}
 					}
 				}
-				for _, child := range n.Children {
-					visit(child)
-				}
 			}
-			visit(q.Steps[0])
-			require.Equal(t, tc.wantSearches, searches)
-			require.Equal(t, 1+tc.wantSearches, scans)
-			require.Positive(t, residuals)
-			require.Equal(t, tc.wantProbes, probes)
+			for _, child := range n.Children {
+				visit(child)
+			}
+		}
+		visit(root)
+		require.Positive(t, residuals)
+		if search {
+			require.Equal(t, 1, searches)
+			require.Equal(t, 2, scans)
+			require.Zero(t, probes)
+		} else {
+			require.Zero(t, searches)
+			require.Equal(t, 1, scans)
+			require.Equal(t, 1, probes)
+		}
+	}
+	for _, tc := range []struct{ name, suffix string }{
+		{"ordinary", ""},
+		{"hnsw", " order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'"},
+		{"fulltext2", " and match(title,body) against('needle')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := base + tc.suffix
+			p, err := issue32437Build(t, ctx, query)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			checkBranch(t, q, q.Steps[0], tc.suffix != "")
+			if tc.suffix == "" {
+				return
+			}
+			for pos, sql := range []string{
+				"(" + query + ") union all (" + base + ")",
+				"(" + base + ") union all (" + query + ")",
+			} {
+				t.Run([]string{"search_first", "search_last"}[pos], func(t *testing.T) {
+					p, err := issue32437Build(t, ctx, sql)
+					require.NoError(t, err)
+					q := p.GetQuery()
+					union := q.Nodes[q.Steps[0]]
+					for len(union.Children) == 1 {
+						union = q.Nodes[union.Children[0]]
+					}
+					require.Equal(t, pb.Node_UNION_ALL, union.NodeType)
+					require.Len(t, union.Children, 2)
+					checkBranch(t, q, union.Children[pos], true)
+					checkBranch(t, q, union.Children[1-pos], false)
+				})
+			}
 		})
 	}
 }

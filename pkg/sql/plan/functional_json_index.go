@@ -312,13 +312,6 @@ func (builder *QueryBuilder) addGeneratedJSONIndexFilters(node *Node) {
 			!functionalJSONExtractChainEligible(cast.Args[0], table.Cols) {
 			continue
 		}
-		// Early vector rewrites can leave a membership subtree for the late
-		// index pass. Its scans have fresh IDs and may belong to other tables.
-		for _, n := range builder.qry.Nodes {
-			if n.GetIndexSearchScan() != nil {
-				return
-			}
-		}
 		persisted := DeepCopyExpr(cast.Args[0])
 		if !normalizeFunctionalExpression(persisted, 0) {
 			continue

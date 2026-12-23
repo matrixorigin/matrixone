@@ -524,6 +524,8 @@ type QueryBuilder struct {
 	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
 	// candidates; a secondary index on such a scan may only replace it (index-only).
 	vectorRowFetchScans map[int32]struct{}
+	// Vector PRE producers survive the reset of the early project guards.
+	vectorMembershipScans map[int32]struct{}
 	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
 	indexOnlyAccess      bool
 	updateTargetScans    map[int32]struct{}
