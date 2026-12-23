@@ -163,6 +163,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "-0.0313", standalone)
 			require.Equal(t, "-0.031250", rounded)
 			require.Equal(t, "-0.062500", exact)
+			var neg, pos, twice string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(-(1/32) as decimal(24,6)), cast(+(1/32) as decimal(24,6)), cast(-(-(1/32)) as decimal(24,6))").Scan(&neg, &pos, &twice))
+			require.Equal(t, rounded, neg)
+			require.Equal(t, "0.031250", pos)
+			require.Equal(t, pos, twice)
 			require.Equal(t, "0.666666666000", padded)
 		})
 		t.Run("precision limits", func(t *testing.T) {
@@ -518,6 +523,19 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "select group_concat(concat(character_set_name, ':', collation_name) order by ordinal_position) from information_schema.columns where table_schema='prefix_headers' and table_name='mixed'").Scan(&metadata))
 		require.Equal(t, "latin1:latin1_swedish_ci,utf8:utf8_general_ci", metadata)
 
+		for i, tc := range []struct{ suffix, want string }{
+			{" -- WITH LOCAL CHECK OPTION\n;", "NONE"},
+			{" WITH /*policy*/ LOCAL CHECK OPTION", "LOCAL"},
+			{" # WITH CHECK OPTION\n;", "NONE"},
+		} {
+			name := fmt.Sprintf("comment%d", i)
+			body := "SELECT i FROM demo_index_plain WHERE '/*text*/'='/*text*/'"
+			exec("CREATE VIEW " + name + " AS " + body + tc.suffix)
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, tc.want, option)
+			require.Equal(t, body, def)
+		}
 		exec("create table string_filter(i int, code varchar(20))")
 		for j, gap := range []string{"", " "} {
 			name := fmt.Sprintf("literal%d", j)

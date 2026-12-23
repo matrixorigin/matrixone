@@ -460,9 +460,9 @@ var (
 		"SELECT 'def' AS `TABLE_CATALOG`," +
 		"tbl.reldatabase AS `TABLE_SCHEMA`," +
 		"tbl.relname AS `TABLE_NAME`," +
-		"regexp_replace(nullif(tbl.rel_createsql, ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '$1$2') AS `VIEW_DEFINITION`," +
-		"case when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckBoundary + "with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
-		"when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckPattern + "') then 'CASCADED' else 'NONE' end AS `CHECK_OPTION`," +
+		"regexp_replace(nullif(_mo_view_sql(tbl.rel_createsql), ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '$1$2') AS `VIEW_DEFINITION`," +
+		"case when regexp_like(_mo_view_sql(tbl.rel_createsql), '(?i)" + viewCheckBoundary + "with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
+		"when regexp_like(_mo_view_sql(tbl.rel_createsql), '(?i)" + viewCheckPattern + "') then 'CASCADED' else 'NONE' end AS `CHECK_OPTION`," +
 		"'YES' AS `IS_UPDATABLE`," +
 		"usr.user_name + '@' + usr.user_host AS `DEFINER`," +
 		"'DEFINER' AS `SECURITY_TYPE`," +
