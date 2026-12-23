@@ -49,6 +49,8 @@ func TestInstantAddCopyFallbackError(t *testing.T) {
 
 	require.True(t, IsInstantAddCopyFallback(ErrInstantAddCopyFallback))
 	require.Same(t, ErrInstantAddCopyFallback, NewInstantAddCopyFallback(""))
+	require.NoError(t, errors.Unwrap(ErrInstantAddCopyFallback))
+	require.EqualError(t, ErrInstantAddCopyFallback, "instant add column requires whole-transaction copy fallback")
 
 	annotated := NewInstantAddCopyFallback("concurrent publication")
 	require.True(t, IsInstantAddCopyFallback(annotated))

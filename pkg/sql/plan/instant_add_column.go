@@ -91,7 +91,7 @@ func ForceCopyAddColumnRequested(ctx context.Context) bool {
 //     RollbackLastStatement retry; it must propagate out to frontend so T1
 //     performs a full transaction rollback and releases all locks.
 //   - pkg/frontend MUST NEVER leak this raw internal sentinel to SQL clients.
-var ErrInstantAddCopyFallback = errors.New("instant add column requires whole-transaction copy fallback")
+var ErrInstantAddCopyFallback error = &instantAddCopyFallbackError{}
 
 type instantAddCopyFallbackError struct {
 	reason string
@@ -99,12 +99,15 @@ type instantAddCopyFallbackError struct {
 
 func (e *instantAddCopyFallbackError) Error() string {
 	if e.reason == "" {
-		return ErrInstantAddCopyFallback.Error()
+		return "instant add column requires whole-transaction copy fallback"
 	}
 	return fmt.Sprintf("%s: %s", ErrInstantAddCopyFallback.Error(), e.reason)
 }
 
 func (e *instantAddCopyFallbackError) Unwrap() error {
+	if e.reason == "" {
+		return nil
+	}
 	return ErrInstantAddCopyFallback
 }
 
