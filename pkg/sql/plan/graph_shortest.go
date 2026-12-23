@@ -211,7 +211,11 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
-	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
+	budget := p.builder.graphBudget
+	if err := budget.charge(ctx, &budget.nodes, s.nodes(), "plan node"); err != nil {
+		return nil, err
+	}
+	if err := budget.charge(ctx, &budget.searchColumns, s.stepColumns(), "search column"); err != nil {
 		return nil, err
 	}
 	startAlias := p.startAlias()
@@ -561,25 +565,29 @@ func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, star
 		most:   int(hop.Quantifier.Max),
 	}
 	budget := p.builder.graphBudget
+	// leaving holds the steps of the hop by the table they leave, in edge order,
+	// so that each is inspected once, however many tables are reached.
+	leaving := make(map[*GraphElementTable][]graphSearchStep)
+	for _, edge := range p.positions[p.offsets[path]+1].edges {
+		for _, reverse := range [...]bool{false, true} {
+			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
+				continue
+			}
+			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
+				return nil, err
+			}
+			step := graphSearchStep{edge: edge, reverse: reverse}
+			from, _ := step.endpoints()
+			leaving[from.vertex] = append(leaving[from.vertex], step)
+		}
+	}
 	for i := 0; i < len(s.tables); i++ {
-		for _, edge := range p.positions[p.offsets[path]+1].edges {
-			for _, reverse := range [...]bool{false, true} {
-				if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
-					continue
-				}
-				if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
-					return nil, err
-				}
-				step := graphSearchStep{edge: edge, reverse: reverse}
-				from, to := step.endpoints()
-				if from.vertex != s.tables[i] {
-					continue
-				}
-				s.steps = append(s.steps, step)
-				if _, seen := s.number[to.vertex]; !seen {
-					s.number[to.vertex] = len(s.tables)
-					s.tables = append(s.tables, to.vertex)
-				}
+		for _, step := range leaving[s.tables[i]] {
+			s.steps = append(s.steps, step)
+			_, to := step.endpoints()
+			if _, seen := s.number[to.vertex]; !seen {
+				s.number[to.vertex] = len(s.tables)
+				s.tables = append(s.tables, to.vertex)
 			}
 		}
 	}
@@ -618,6 +626,20 @@ func (s *graphSearch) nodes() int {
 		}
 	}
 	return nodes
+}
+
+// stepColumns is the number of key columns in the select lists of all steps:
+// each has those of the start and of every table of the search. It grows with
+// the product of steps and tables, which nodes does not count. A step counts
+// as MaxKeyParts columns for each table at most, however wide the keys are, so
+// that the budget allows every search that graphCandidateBudget allows when
+// every table inspects every edge.
+func (s *graphSearch) stepColumns() int {
+	columns := len(s.start.key)
+	for _, table := range s.tables {
+		columns += len(table.key)
+	}
+	return len(s.steps) * min(columns, MaxKeyParts*len(s.tables))
 }
 
 // keepsKeys reports whether the key of every vertex the step arrives at keeps
@@ -720,6 +742,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	// The scans of the anchor, where a moved start condition is bound, take
 	// the names startAlias chose; the recursive members bind no user subquery.
 	follow := func(tables tree.TableExpr, step graphSearchStep, alias, edgeAlias, arrivalAlias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
 		same, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, from.vertex, step.edge, from)
