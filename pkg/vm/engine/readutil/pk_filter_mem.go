@@ -17,6 +17,8 @@ package readutil
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -76,7 +78,8 @@ type MemPKFilter struct {
 	TS        types.TS
 
 	exact struct {
-		hit bool
+		expanded bool // one logical point encoded as the two adjacent signed zeros
+		hit      bool
 	}
 
 	FilterHint engine.FilterHint
@@ -226,6 +229,7 @@ func NewMemPKFilter(
 		return
 	}
 	filter.SetFullData(op, isVec, packed...)
+	filter.exact.expanded = basePKFilter.Op == function.EQUAL && op == function.BETWEEN
 
 	return
 }
@@ -265,6 +269,52 @@ func (s *SharedMemPKFilter) reader(
 	return filter, nil
 }
 
+// Packed keys order -0 immediately before +0, while SQL treats them as
+// equal. Expand only read probes. The stored keys must remain distinct.
+func encodeFloatProbe[T float32 | float64](f BasePKFilter, packer *types.Packer) (op int, packed [][]byte, isVec bool, ok bool) {
+	negZero := T(math.Copysign(0, -1))
+	if f.Op == function.IN {
+		pos, peer := missingFloatZero[T](f.Vec)
+		if pos < 0 {
+			return f.Op, EncodePrimaryKeyVector(f.Vec, packer), true, true
+		}
+		keys := encodePrimaryKeyVector(f.Vec, packer, 1)
+		return f.Op, slices.Insert(keys, pos, EncodePrimaryKey(peer, packer)), true, true
+	}
+
+	lo := types.DecodeFixed[T](f.LB)
+	if lo == 0 {
+		switch f.Op {
+		case function.EQUAL:
+			// A single exact probe could stop the reader after the first hit.
+			return function.BETWEEN, [][]byte{
+				EncodePrimaryKey(negZero, packer), EncodePrimaryKey(T(0), packer),
+			}, false, true
+		case function.GREAT_EQUAL, function.LESS_THAN, function.BETWEEN, RangeRightOpen:
+			// LB also carries one-sided upper bounds. Include both signs
+			// for >= 0 and exclude both for < 0.
+			lo = negZero
+		default:
+			lo = 0
+		}
+	}
+	switch f.Op {
+	case function.EQUAL, function.LESS_EQUAL, function.LESS_THAN, function.GREAT_EQUAL, function.GREAT_THAN:
+		return f.Op, [][]byte{EncodePrimaryKey(lo, packer)}, false, true
+	case function.BETWEEN, RangeLeftOpen, RangeRightOpen, RangeBothOpen:
+	default:
+		return 0, nil, false, false
+	}
+	hi := types.DecodeFixed[T](f.UB)
+	if hi == 0 {
+		hi = 0
+		if f.Op == RangeRightOpen || f.Op == RangeBothOpen {
+			hi = negZero
+		}
+	}
+	return f.Op, [][]byte{EncodePrimaryKey(lo, packer), EncodePrimaryKey(hi, packer)}, false, true
+}
+
 // encodeMemSortKeySpecs packs a base sort-key filter into the encoded-key
 // domain shared by the in-memory replay indexes. ok is false when the filter
 // shape is not representable; callers fail open to full row iteration.
@@ -272,9 +322,15 @@ func encodeMemSortKeySpecs(
 	basePKFilter BasePKFilter,
 	packer *types.Packer,
 ) (op int, packed [][]byte, isVec bool, ok bool) {
+	// typeswitch:partial bf16/float16/float8/float4 are rejected as primary and cluster keys
+	switch basePKFilter.Oid {
+	case types.T_float32:
+		return encodeFloatProbe[float32](basePKFilter, packer)
+	case types.T_float64:
+		return encodeFloatProbe[float64](basePKFilter, packer)
+	}
 	var lbVal, ubVal any
 	if basePKFilter.Op != function.IN && basePKFilter.Op != function.PREFIX_IN {
-		// typeswitch:partial bf16/float16/float8/float4 are rejected as primary and cluster keys
 		switch basePKFilter.Oid {
 		case types.T_bool:
 			lbVal = types.DecodeBool(basePKFilter.LB)
@@ -305,16 +361,6 @@ func encodeMemSortKeySpecs(
 			lbVal = types.DecodeInt64(basePKFilter.LB)
 			if len(basePKFilter.UB) > 0 {
 				ubVal = types.DecodeInt64(basePKFilter.UB)
-			}
-		case types.T_float32:
-			lbVal = types.DecodeFloat32(basePKFilter.LB)
-			if len(basePKFilter.UB) > 0 {
-				ubVal = types.DecodeFloat32(basePKFilter.UB)
-			}
-		case types.T_float64:
-			lbVal = types.DecodeFloat64(basePKFilter.LB)
-			if len(basePKFilter.UB) > 0 {
-				ubVal = types.DecodeFloat64(basePKFilter.UB)
 			}
 		case types.T_uint8:
 			lbVal = types.DecodeUint8(basePKFilter.LB)
@@ -527,6 +573,8 @@ func (f *MemPKFilter) SetFullData(op int, isVec bool, val ...[]byte) {
 	f.packed = append(f.packed[:0], val...)
 	f.op = op
 	f.isVec = isVec
+	f.exact.expanded = false
+	f.exact.hit = false
 	f.isValid = true
 	f.lookup = nil
 	f.prefixes = nil
@@ -712,17 +760,16 @@ func (f *MemPKFilter) HasMemberFilter() bool {
 	return f.HasBF && f.BFSeqNum != -1
 }
 
-// ExactPointKey returns the single encoded key when this filter is a valid
-// exact single-key point probe (EQUAL with no disjuncts). Callers use it to
-// answer batches through per-batch key indexes instead of filtering every row.
-func (f *MemPKFilter) ExactPointKey() ([]byte, bool) {
+// PointKeys returns all physical keys for one equality probe. Unlike Exact,
+// it does not imply that a reader can stop after the first match.
+func (f *MemPKFilter) PointKeys() [][]byte {
 	if !f.isValid || len(f.disjuncts) > 0 {
-		return nil, false
+		return nil
 	}
-	if f.op != function.EQUAL || len(f.packed) != 1 {
-		return nil, false
+	if exact, _ := f.Exact(); exact || f.exact.expanded {
+		return f.packed
 	}
-	return f.packed[0], true
+	return nil
 }
 
 // MayMatchKeyRange reports whether any canonical-encoded primary key in the

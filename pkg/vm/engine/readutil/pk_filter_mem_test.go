@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -956,4 +957,113 @@ func TestSharedMemPKFilter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, one.Keys(), two.Keys())
 	require.NotSame(t, &one.Keys()[0], &two.Keys()[0])
+}
+
+func TestMemPKFilterSignedZero(t *testing.T) {
+	checkSignedZeroFilter[float32](t, types.T_float32)
+	checkSignedZeroFilter[float64](t, types.T_float64)
+}
+
+func checkSignedZeroFilter[T float32 | float64](t *testing.T, oid types.T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	pool := newTestPackerPool()
+	table := &plan.TableDef{
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
+		Cols: []*plan.ColDef{{Name: "id", Typ: oid.ToType().PlanType()}},
+	}
+	neg := T(math.Copysign(0, -1))
+	rows := vector.NewVec(oid.ToType(), mp)
+	defer rows.Free(mp)
+	require.NoError(t, vector.AppendFixedList(rows, []T{-1, neg, 0, 1}, nil, mp))
+	check := func(base BasePKFilter, want []int) {
+		t.Helper()
+		base.Valid, base.Oid = true, oid
+		f, err := NewMemPKFilter(table, types.MaxTs().ToTimestamp(), pool, base, engine.FilterHint{})
+		require.NoError(t, err)
+		require.True(t, f.Valid())
+		skip := objectio.GetReusableBitmap()
+		defer skip.Release()
+		f.FilterVector(rows, packer, &skip)
+		var got []int
+		for i := 0; i < rows.Length(); i++ {
+			if !skip.Contains(uint64(i)) {
+				got = append(got, i)
+			}
+		}
+		require.Equal(t, want, got, "type %v op %d", oid, base.Op)
+		if base.Op == function.EQUAL {
+			require.Len(t, f.PointKeys(), len(want))
+			require.Equal(t, len(want) == 1, f.RecordExactHit())
+		}
+	}
+	check(BasePKFilter{Op: function.EQUAL, LB: types.EncodeFixed(T(1))}, []int{3})
+	for _, z := range []T{0, neg} {
+		bound := types.EncodeFixed(z)
+		check(BasePKFilter{Op: function.EQUAL, LB: bound}, []int{1, 2})
+		check(BasePKFilter{Op: function.LESS_THAN, LB: bound}, []int{0})
+		check(BasePKFilter{Op: function.LESS_EQUAL, LB: bound}, []int{0, 1, 2})
+		check(BasePKFilter{Op: function.GREAT_THAN, LB: bound}, []int{3})
+		check(BasePKFilter{Op: function.GREAT_EQUAL, LB: bound}, []int{1, 2, 3})
+		check(BasePKFilter{Op: function.BETWEEN, LB: bound, UB: bound}, []int{1, 2})
+		check(BasePKFilter{Op: RangeLeftOpen, LB: bound, UB: types.EncodeFixed(T(1))}, []int{3})
+		check(BasePKFilter{Op: RangeRightOpen, LB: types.EncodeFixed(T(-1)), UB: bound}, []int{0})
+		in := vector.NewVec(oid.ToType(), mp)
+		defer in.Free(mp)
+		require.NoError(t, vector.AppendFixedList(in, []T{z, 1}, nil, mp))
+		check(BasePKFilter{Op: function.IN, Vec: in}, []int{1, 2, 3})
+		require.Equal(t, 2, in.Length())
+		require.NoError(t, vector.AppendFixed(in, -z, false, mp))
+		check(BasePKFilter{Op: function.IN, Vec: in}, []int{1, 2, 3})
+	}
+}
+
+func TestFloatPKBloomSignedZero(t *testing.T) {
+	checkZeroBloom[float32](t, types.T_float32)
+	checkZeroBloom[float64](t, types.T_float64)
+}
+
+func checkZeroBloom[T float32 | float64](t *testing.T, oid types.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := oid.ToType().PlanType()
+	table := &plan.TableDef{
+		Cols:          []*plan.ColDef{{Name: "id", Primary: true, Typ: typ}},
+		Name2ColIndex: map[string]int32{"id": 0},
+		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id"},
+	}
+	col := NewColumnExpr(0, typ, "id")
+	for _, z := range []T{0, T(math.Copysign(0, -1))} {
+		// Only the opposite sign exists in this block.
+		rows := vector.NewVec(oid.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(rows, -z, false, mp))
+		bf, err := index.NewBloomFilter(rows, nil, nil, nil)
+		rows.Free(mp)
+		require.NoError(t, err)
+		data, err := bf.Marshal()
+		require.NoError(t, err)
+		hdr := objectio.BuildBlockIndex(1)
+		hdr.SetBlockCount(1)
+		hdr.SetBlockMetaPos(0, uint32(len(hdr)), uint32(len(data)))
+		bloom := objectio.BloomFilter(append(hdr, data...))
+		block := objectio.BuildMetaData(1, 1).GetBlockMeta(0)
+		zm := index.NewZM(oid, 0)
+		index.UpdateZM(zm, types.EncodeFixed(-z))
+		block.MustGetColumn(0).SetZoneMap(zm)
+		literal := &plan.Expr{Typ: typ, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: types.EncodeFixed(z)}}}
+		for _, expr := range []*plan.Expr{
+			foldedFunction("=", []*plan.Expr{col, literal}),
+			MakeInExprForTest(col, []T{z, 1}, oid, mp),
+		} {
+			_, _, _, probe, _, ok, _ := CompileFilterExpr(expr, table, nil)
+			require.True(t, ok)
+			stop, keep, err := probe(0, block, bloom)
+			require.NoError(t, err)
+			require.False(t, stop)
+			require.True(t, keep)
+		}
+	}
 }
