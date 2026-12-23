@@ -308,6 +308,7 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 	conds = append(conds, deduceInequalityTransitivity(conds)...)
 	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
+	builder.attachUniqueDerivedDimensions(vertices, conds)
 	builder.deferUnselectiveDimensions(vertices, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))
