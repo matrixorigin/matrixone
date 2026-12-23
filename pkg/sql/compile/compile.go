@@ -798,6 +798,9 @@ func (c *Compile) run(s *Scope) error {
 // isRetryErr if the error is ErrTxnNeedRetry and the transaction is RC isolation, we need to retry t
 // he statement
 func (c *Compile) isRetryErr(err error) bool {
+	if plan2.IsInstantAddCopyFallback(err) {
+		return false
+	}
 	return (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
 		moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) &&
 		c.proc.GetTxnOperator().Txn().IsRCIsolation()

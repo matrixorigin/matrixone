@@ -1,0 +1,95 @@
+drop database if exists meow_ddl_diagnostics;
+create database meow_ddl_diagnostics;
+use meow_ddl_diagnostics;
+create table create_char_over (id int primary key, CoDe char(256));
+Column length too big for column 'CoDe' (max = 255); use BLOB or TEXT instead
+create table create_binary_over (id int primary key, Digest binary(300));
+Column length too big for column 'Digest' (max = 255); use BLOB or TEXT instead
+create table declaration_boundaries (Code char(255), Digest binary(255), Note varchar(255), Payload varbinary(255));
+create table alter_target (id int primary key, OldName char(10), Keep varchar(20));
+show create table alter_target;
+➤ Table[12,12,0]  ¦  Create Table[12,143,0]  𝄀
+alter_target  ¦  CREATE TABLE `alter_target` (
+  `id` int NOT NULL,
+  `OldName` char(10) DEFAULT NULL,
+  `Keep` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+)
+alter table alter_target add column NoteChar char(256);
+Column length too big for column 'NoteChar' (max = 255); use BLOB or TEXT instead
+alter table alter_target add column NoteBinary binary(300);
+Column length too big for column 'NoteBinary' (max = 255); use BLOB or TEXT instead
+alter table alter_target modify column OldName char(256);
+Column length too big for column 'OldName' (max = 255); use BLOB or TEXT instead
+alter table alter_target modify column OldName binary(300);
+Column length too big for column 'OldName' (max = 255); use BLOB or TEXT instead
+alter table alter_target change column OldName NewChar char(256);
+Column length too big for column 'NewChar' (max = 255); use BLOB or TEXT instead
+alter table alter_target change column OldName NewBinary binary(300);
+Column length too big for column 'NewBinary' (max = 255); use BLOB or TEXT instead
+show create table alter_target;
+➤ Table[12,12,0]  ¦  Create Table[12,143,0]  𝄀
+alter_target  ¦  CREATE TABLE `alter_target` (
+  `id` int NOT NULL,
+  `OldName` char(10) DEFAULT NULL,
+  `Keep` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+)
+alter table alter_target add column AddedChar char(255);
+alter table alter_target add column AddedBinary binary(255);
+alter table alter_target modify column OldName char(255);
+alter table alter_target change column OldName RenamedBinary binary(255);
+select cast('abc' as char(256));
+Data truncation: data out of range: data type char,  typeLen is over the MaxCharLen: 255
+create table varchar_over_unchanged (VarcharOver varchar(65536));
+Column length too big for column 'VarcharOver' (max = 16383); use BLOB or TEXT instead
+create table varbinary_over_unchanged (VarbinaryOver varbinary(65536));
+Data truncation: data out of range: data type varbinary,  typeLen is over the MaxVarcharLen: 65535
+create table index_target (a int primary key, b int, MixedCase varchar(16));
+show create table index_target;
+➤ Table[12,12,0]  ¦  Create Table[12,135,0]  𝄀
+index_target  ¦  CREATE TABLE `index_target` (
+  `a` int NOT NULL,
+  `b` int DEFAULT NULL,
+  `MixedCase` varchar(16) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+)
+create table inline_regular (a int, b int, key (MissingRegular));
+Key column 'MissingRegular' doesn't exist in table
+create table inline_unique (a int, b int, unique key uk (MissingUnique));
+Key column 'MissingUnique' doesn't exist in table
+create table inline_regular_later (a int, b int, key (a, MissingLater));
+Key column 'MissingLater' doesn't exist in table
+create table inline_unique_later (a int, b int, unique key (a, MiXeDUniqueLater));
+Key column 'MiXeDUniqueLater' doesn't exist in table
+select count(*) from information_schema.tables where table_schema = 'meow_ddl_diagnostics' and table_name like 'inline_%';
+➤ count(*)[-5,64,0]  𝄀
+0
+create index idx_missing on index_target (MissingCreate);
+Key column 'MissingCreate' doesn't exist in table
+create unique index idx_missing_unique on index_target (MissingCreateUnique);
+Key column 'MissingCreateUnique' doesn't exist in table
+create index idx_missing_later on index_target (a, MiXeDCreateLater);
+Key column 'MiXeDCreateLater' doesn't exist in table
+alter table index_target add index idx_alter_missing (MissingAlter);
+Key column 'MissingAlter' doesn't exist in table
+alter table index_target add unique index idx_alter_unique_missing (MissingAlterUnique);
+Key column 'MissingAlterUnique' doesn't exist in table
+alter table index_target add index idx_alter_later (b, MiXeDAlterLater);
+Key column 'MiXeDAlterLater' doesn't exist in table
+show create table index_target;
+➤ Table[12,12,0]  ¦  Create Table[12,135,0]  𝄀
+index_target  ¦  CREATE TABLE `index_target` (
+  `a` int NOT NULL,
+  `b` int DEFAULT NULL,
+  `MixedCase` varchar(16) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+)
+create table inline_valid (a int, b int, key(a), unique key(b));
+create index idx_valid on index_target (a, b);
+create unique index idx_valid_unique on index_target (MixedCase);
+alter table index_target add index idx_alter_valid (b);
+drop database meow_ddl_diagnostics;
+select count(*) from information_schema.schemata where schema_name = 'meow_ddl_diagnostics';
+➤ count(*)[-5,64,0]  𝄀
+0
