@@ -602,6 +602,14 @@ func TestBootstrapReconcilesUncertainTxnWithoutReplay(t *testing.T) {
 							fmt.Sprintf("show tables from %s", bootstrappedCheckerDB),
 							gomock.Any(),
 						).Return(newBootstrapStringResult(allBootstrappedCheckerTables()...), nil),
+						// Verify the catalog admission read separately. It must never replay initialization.
+						exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+							func(_ context.Context, check func(executor.TxnExecutor) error, _ executor.Options) error {
+								return check(executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+									require.Contains(t, sql, "relname = 'mo_version'")
+									return executor.Result{}, nil
+								}, nil))
+							}),
 					)
 
 					b := NewService(
@@ -1179,4 +1187,76 @@ func (h *testVersionHandle) HandleTenantUpgrade(ctx context.Context, tenantID in
 
 func (h *testVersionHandle) HandleCreateFrameworkDeps(txn executor.TxnExecutor) error {
 	return nil
+}
+
+func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
+	runtime.RunTest("", func(_ runtime.Runtime) {
+		pool := mpool.MustNewZero()
+		defer func() { require.Zero(t, pool.CurrNB()) }()
+		var latest versions.Version
+		var older []versions.Version
+		checks := 0
+		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+			switch {
+			case sql == "show databases":
+				return newBootstrapStringResult(bootstrappedCheckerDB), nil
+			case sql == "show tables from "+bootstrappedCheckerDB:
+				return newBootstrapStringResult(allBootstrappedCheckerTables()...), nil
+			case strings.Contains(sql, "relname = 'mo_version'"):
+				return newBootstrapStringResult("mo_version"), nil
+			case strings.HasPrefix(sql, "select a.account_id"):
+				checks++
+				if checks == 1 {
+					return executor.Result{}, errors.Join(moerr.NewTxnNeedRetry(t.Context()), errors.New("rollback"))
+				}
+				return executor.Result{}, nil
+			case strings.Contains(sql, "from mo_version order by"):
+				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType(), types.T_uint32.ToType(), types.T_int32.ToType()}, pool)
+				rows := []versions.Version{latest}
+				if !strings.Contains(sql, "limit 1") {
+					rows = append(rows, older...)
+				}
+				for _, v := range rows {
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(res, 0, []string{v.Version}))
+					require.NoError(t, executor.AppendFixedRows(res, 1, []uint32{v.VersionOffset}))
+					require.NoError(t, executor.AppendFixedRows(res, 2, []int32{v.State}))
+				}
+				return res.GetResult(), nil
+			default:
+				return executor.Result{}, fmt.Errorf("unexpected SQL %s", sql)
+			}
+		})
+		svc := NewService("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, WithStartupTenantRepair(false))
+		defer svc.Close()
+		latest = versions.Version{Version: svc.GetFinalVersion(), VersionOffset: uint32(svc.GetFinalVersionOffset()), State: versions.StateReady}
+		require.NoError(t, svc.Bootstrap(t.Context()))
+		require.Equal(t, 2, checks)
+		latest.VersionOffset++
+		err := svc.Bootstrap(t.Context())
+		require.ErrorContains(t, err, "newer catalog")
+		// A rollback error joined to the terminal error cannot turn it into a retry.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, retryRun(ctx, nil, "check", func(context.Context) error { return errors.Join(err, errors.New("rollback")) }), err)
+		// With automatic upgrades disabled only the synchronous gate runs.
+		// An interrupted later upgrade must not mask an incompatible Ready row.
+		newer := latest
+		latest.State = versions.StateCreated
+		latest.VersionOffset++
+		older = []versions.Version{newer}
+		require.ErrorContains(t, svc.Bootstrap(t.Context()), "newer catalog")
+
+		// A supported upgrade can resume, but an older creation timestamp
+		// does not make a higher completed version safe. Compare numerically.
+		latest.VersionOffset = uint32(svc.GetFinalVersionOffset())
+		older[0].VersionOffset = 5
+		require.NoError(t, svc.Bootstrap(t.Context()))
+		older = append(older, versions.Version{Version: "4.0.10", State: versions.StateReady})
+		require.ErrorContains(t, svc.Bootstrap(t.Context()), "4.0.10")
+		older = nil
+		latest = versions.Version{Version: "4.0.5", VersionOffset: newer.VersionOffset, State: versions.StateReady}
+		require.NoError(t, svc.Bootstrap(t.Context()))
+		require.Equal(t, 2, checks)
+	})
 }
