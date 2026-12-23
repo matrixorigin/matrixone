@@ -102,6 +102,32 @@ execute p using @a, @a, @a;
 3  ¦  1.5  ¦  1  ¦  0.6666666666666666  𝄀
 4  ¦  null  ¦  null  ¦  null
 deallocate prepare p;
+create table w (id int primary key, e enum('a','b','c','d','e','f','g','h','i','j','k','l','m','n'));
+insert into w values (7, 'g'), (14, 'n');
+select id, e div 0.07, id div 0.07 from w order by id;
+➤ id[4,32,0]  ¦  e div 0.07[-5,64,0]  ¦  id div 0.07[-5,64,0]  𝄀
+7  ¦  100  ¦  100  𝄀
+14  ¦  200  ¦  200
+prepare p from 'select id, e div ?, id div ?, (e div ?) + 1, ? div e from w order by id';
+set @a = 0.07;
+execute p using @a, @a, @a, @a;
+➤ id[4,32,0]  ¦  w.e div ?[-5,64,0]  ¦  w.id div ?[-5,64,0]  ¦  w.e div ? + 1[-5,21,0]  ¦  ? div w.e[-5,64,0]  𝄀
+7  ¦  100  ¦  100  ¦  101  ¦  0  𝄀
+14  ¦  200  ¦  200  ¦  201  ¦  0
+set @a = 3;
+execute p using @a, @a, @a, @a;
+➤ id[4,32,0]  ¦  w.e div ?[-5,64,0]  ¦  w.id div ?[-5,64,0]  ¦  w.e div ? + 1[-5,21,0]  ¦  ? div w.e[-5,64,0]  𝄀
+7  ¦  2  ¦  2  ¦  3  ¦  0  𝄀
+14  ¦  4  ¦  4  ¦  5  ¦  0
+deallocate prepare p;
+create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
+insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
+insert into m (id, e) values (3, '2');
+constraint violation: Check constraint 'm_chk_1' is violated
+select id, q, w, z, dt div e, tm div e, e div tm from m order by id;
+➤ id[4,32,0]  ¦  q[8,53,31]  ¦  w[-5,64,0]  ¦  z[-5,64,0]  ¦  dt div e[-5,64,0]  ¦  tm div e[-5,64,0]  ¦  e div tm[-5,64,0]  𝄀
+1  ¦  0.5  ¦  0  ¦  18446744073709551614  ¦  20240102  ¦  102030  ¦  0  𝄀
+2  ¦  1.0  ¦  1  ¦  18446744073709551613  ¦  10000510  ¦  4  ¦  0
 create table c as select id, e / 2 as q, e div 2 as w, ~e as z from t;
 show columns from c;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
