@@ -431,3 +431,46 @@ func TestGraphShortestSearchIsBoundOnce(t *testing.T) {
 		require.Greater(t, countNodes(q, pb.Node_UNION_ALL), 1, quantifier)
 	}
 }
+
+// graphChain registers a graph whose vertex tables v0 to v<n-1> are joined in a
+// chain by the edge tables e0 to e<n-2>, all with the label next.
+func graphChain(t *testing.T, n int) *MockCompilerContext {
+	var ddls, vertices, edges []string
+	for i := 0; i < n; i++ {
+		ddls = append(ddls, fmt.Sprintf("create table v%d (id bigint primary key)", i))
+		vertices = append(vertices, fmt.Sprintf("v%d as v%d key (id) label v%d properties (id)", i, i, i))
+	}
+	for i := 0; i < n-1; i++ {
+		ddls = append(ddls, fmt.Sprintf("create table e%d (id bigint primary key, src bigint, dst bigint)", i))
+		edges = append(edges, fmt.Sprintf("e%d as e%d key (id) source key (src) references v%d (id) destination key (dst) references v%d (id) label next properties (id)", i, i, i, i+1))
+	}
+	compiler := newGraphTestCompiler(t, ddls...)
+	registerGraph(t, compiler, fmt.Sprintf("create property graph chain vertex tables (%s) edge tables (%s)",
+		strings.Join(vertices, ", "), strings.Join(edges, ", ")))
+	return compiler
+}
+
+// A search inspects every edge of its hop once, however many tables it reaches
+// (#35668). Inspecting them again for each of the 65 tables of a chain would
+// take 65 * 64 inspections, more than a statement may make.
+func TestGraphShortestInspectsEachEdgeOnce(t *testing.T) {
+	compiler := graphChain(t, 65)
+	p, err := buildGraphPlan(t, compiler, "select * from graph_table(chain match any shortest (a is v0)-[is next]->{1,1}(b) columns (a.id as a, b.id as b)) t")
+	require.NoError(t, err)
+	// The branches of all end tables read one search.
+	require.Equal(t, 1, countNodes(p.GetQuery(), pb.Node_RECURSIVE_CTE))
+
+	// The search from the first table reaches all tables, and the one from the
+	// last table only its start. Both inspect 66 tables for the labels, the start
+	// table and the 64 edges.
+	for _, start := range []string{"v0", "v64"} {
+		g := firstGraphTable(t, parseGraphStatement(t, compiler,
+			"select * from graph_table(chain match any shortest (a is "+start+")-[is next]->*(b is v64) columns (a.id as a)) t"))
+		budget := newGraphPlanBudget()
+		b := NewQueryBuilder(pb.Query_SELECT, compiler, false, true)
+		b.graphBudget = &budget
+		_, err := b.bindGraphTable(g, NewBindContext(b, nil))
+		require.NoError(t, err, start)
+		require.Equal(t, 66+1+64, graphCandidateBudget-budget.extensions, start)
+	}
+}

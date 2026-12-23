@@ -554,25 +554,29 @@ func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, star
 		most:   int(hop.Quantifier.Max),
 	}
 	budget := p.builder.graphBudget
+	// leaving holds the steps of the hop by the table they leave, in edge order,
+	// so that each is inspected once, however many tables are reached.
+	leaving := make(map[*GraphElementTable][]graphSearchStep)
+	for _, edge := range p.positions[p.offsets[path]+1].edges {
+		for _, reverse := range [...]bool{false, true} {
+			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
+				continue
+			}
+			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
+				return nil, err
+			}
+			step := graphSearchStep{edge: edge, reverse: reverse}
+			from, _ := step.endpoints()
+			leaving[from.vertex] = append(leaving[from.vertex], step)
+		}
+	}
 	for i := 0; i < len(s.tables); i++ {
-		for _, edge := range p.positions[p.offsets[path]+1].edges {
-			for _, reverse := range [...]bool{false, true} {
-				if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
-					continue
-				}
-				if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
-					return nil, err
-				}
-				step := graphSearchStep{edge: edge, reverse: reverse}
-				from, to := step.endpoints()
-				if from.vertex != s.tables[i] {
-					continue
-				}
-				s.steps = append(s.steps, step)
-				if _, seen := s.number[to.vertex]; !seen {
-					s.number[to.vertex] = len(s.tables)
-					s.tables = append(s.tables, to.vertex)
-				}
+		for _, step := range leaving[s.tables[i]] {
+			s.steps = append(s.steps, step)
+			_, to := step.endpoints()
+			if _, seen := s.number[to.vertex]; !seen {
+				s.number[to.vertex] = len(s.tables)
+				s.tables = append(s.tables, to.vertex)
 			}
 		}
 	}
