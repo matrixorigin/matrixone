@@ -59,7 +59,7 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		}
 		tableDef := relation.GetTableDef(proc.Ctx)
 		// SHOW CREATE supplies the visible allocator column name explicitly.
-		// Unlike the legacy two-argument form, this must not reserve a range.
+		// Use the epoch-aware metadata read without reserving a range.
 		if wantedColumn != nil {
 			column, isNull := wantedColumn.GetStrValue(i)
 			if isNull || !hasVisibleAutoIncrColumn(tableDef, string(column)) {
@@ -68,8 +68,8 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 				}
 				continue
 			}
-			value, err := incrservice.GetAutoIncrementService(proc.GetService()).PeekCurrentValue(
-				proc.Ctx, relation.GetTableID(proc.Ctx), tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator(), string(column))
+			value, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValue(
+				incrservice.WithAutoIncrementEpoch(proc.Ctx, tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator()), relation.GetTableID(proc.Ctx), string(column))
 			if err != nil {
 				return err
 			}
@@ -82,7 +82,7 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		if autoIncrCol >= 0 {
 			tableID := relation.GetTableID(proc.Ctx)
 			autoIncrement, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValueByIndex(
-				proc.Ctx,
+				incrservice.WithAutoIncrementEpoch(proc.Ctx, tableDef.AutoIncrEpoch, proc.GetTxnOperator()),
 				tableID,
 				autoIncrCol,
 			)

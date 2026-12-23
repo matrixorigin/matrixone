@@ -170,11 +170,39 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
+func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
+	for _, col := range tableDef.Cols {
+		if col.Typ.AutoIncr && !col.Hidden {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate the requested next value before converting it to the predecessor
+// offset. An effective offset computed from stored rows may still equal max.
+func validateAlterAutoIncrementValue(ctx context.Context, def *TableDef, value uint64) error {
+	for _, col := range incrservice.GetUserAutoColumnFromDef(def) {
+		if err := incrservice.ValidateAutoColumnOffset(ctx, types.T(def.Cols[col.ColIndex].Typ.Id), value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func autoIncrementValueToOffset(value uint64) uint64 {
 	if value > 0 {
 		return value - 1
 	}
 	return 0
+}
+
+func alterAutoIncrementAction(value uint64) *plan.AlterTable_Action {
+	return &plan.AlterTable_Action{
+		Action: &plan.AlterTable_Action_AlterAutoIncrement{
+			AlterAutoIncrement: &plan.AlterTableAutoIncrement{NewOffset: autoIncrementValueToOffset(value)},
+		},
+	}
 }
 
 // BuildAlterTableCopy finalizes the COPY projection and index policy. The
@@ -484,28 +512,34 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			return nil, err
 		}
 	}
-	if autoIncrement != nil {
-		if !slices.ContainsFunc(copyTableDef.Cols, func(col *ColDef) bool {
-			return col.Typ.AutoIncr && !col.Hidden
-		}) {
-			return nil, moerr.NewInvalidInputf(ctx, "Table '%s' does not have an AUTO_INCREMENT column", tableDef.Name)
-		}
-		for _, col := range incrservice.GetUserAutoColumnFromDef(copyTableDef) {
-			if err := incrservice.ValidateAutoColumnOffset(ctx, types.T(copyTableDef.Cols[col.ColIndex].Typ.Id), autoIncrement.Value); err != nil {
-				return nil, err
-			}
+	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
+		if err := validateAlterAutoIncrementValue(ctx, copyTableDef, autoIncrement.Value); err != nil {
+			return nil, err
 		}
 		copyTableDef.AutoIncrOffset = autoIncrementValueToOffset(autoIncrement.Value)
+		alterTablePlan.Actions = append(alterTablePlan.Actions, alterAutoIncrementAction(autoIncrement.Value))
 	}
 
 	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
 		return nil, err
 	}
 
+	// COPY must seed the replacement before INSERT ... SELECT backfills any
+	// newly added AUTO_INCREMENT column. The typed action still reconciles the
+	// durable predecessor after the copy, while this option controls generation
+	// during the copy itself. Emit it structurally in table_option_list_opt
+	// before PARTITION BY / CLUSTER BY so comments and Unicode identifiers can
+	// never corrupt the rendered DDL.
+	var copyAutoIncrement uint64
+	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) &&
+		autoIncrementValueToOffset(autoIncrement.Value) < math.MaxUint64 {
+		copyAutoIncrement = autoIncrementValueToOffset(autoIncrement.Value) + 1
+	}
+
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
-	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
-		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true,
+	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithAutoIncrement(
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true, copyAutoIncrement,
 	)
 	if createTmpStmt != nil {
 		defer createTmpStmt.Free()
@@ -996,10 +1030,28 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
+		// An ignored option alone must not cause a rebuild, even with a COPY hint.
+		if !tableHasAutoIncrementColumn(tableDef) && onlyAutoIncrementOptions(stmt.Options) {
+			return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
+		}
 		return BuildAlterTableCopy(stmt, ctx, nil)
 	} else {
 		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
 	}
+}
+
+func onlyAutoIncrementOptions(options []tree.AlterTableOption) bool {
+	reset := false
+	for _, opt := range options {
+		switch opt.(type) {
+		case *tree.TableOptionAutoIncrement:
+			reset = true
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+		default:
+			return false
+		}
+	}
+	return reset
 }
 
 // CHECK SQL is persisted with the original column names. Reject changes that
@@ -1082,11 +1134,9 @@ func ResolveAlterTableAlgorithm(
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_INPLACE
 	requiresCopy := false
-	// The 4.2-dev plan schema has no INPLACE action carrying an
-	// AUTO_INCREMENT offset. Keep the upstream standalone INPLACE selection,
-	// while sending a compound AUTO_INCREMENT change through COPY, whose
-	// replacement reconciliation already publishes the requested allocator
-	// offset.
+	// Keep compound AUTO_INCREMENT changes on the COPY path when an allocator
+	// exists, including CHECK re-enforcement and an explicit allocator reset.
+	// A reset option on a table without an auto-increment column is a no-op.
 	nonHintOptions := 0
 	for _, spec := range validAlterSpecs {
 		switch spec.(type) {
@@ -1097,6 +1147,12 @@ func ResolveAlterTableAlgorithm(
 		}
 	}
 
+	// INPLACE still addresses allocator rows by the old column name.
+	// COPY seeds a replacement row under the final name after copying data.
+	reset := slices.ContainsFunc(validAlterSpecs, func(opt tree.AlterTableOption) bool {
+		_, ok := opt.(*tree.TableOptionAutoIncrement)
+		return ok
+	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
 	for _, spec := range validAlterSpecs {
 		switch option := spec.(type) {
@@ -1160,6 +1216,12 @@ func ResolveAlterTableAlgorithm(
 			if option.OldColumnName.ColName() == option.NewColumnName.ColName() {
 				break
 			}
+			if reset && tableDef != nil {
+				if col := FindColumn(tableDef.Cols, option.OldColumnName.ColName()); col != nil && col.Typ.AutoIncr && !col.Hidden {
+					requiresCopy = true
+					break
+				}
+			}
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err
@@ -1172,7 +1234,7 @@ func ResolveAlterTableAlgorithm(
 		case *tree.AlterTableOrderByColumnClause:
 			requiresCopy = true
 		case *tree.TableOptionAutoIncrement:
-			if nonHintOptions > 1 {
+			if nonHintOptions > 1 && (tableDef == nil || tableHasAutoIncrementColumn(tableDef)) {
 				requiresCopy = true
 			}
 		default:

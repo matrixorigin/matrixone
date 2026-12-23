@@ -197,12 +197,6 @@ func (m *MockAutoIncrementService) CurrentValue(
 	return 0, nil
 }
 
-func (m *MockAutoIncrementService) PeekCurrentValue(
-	ctx context.Context, tableID uint64, _ uint32, _ client.TxnOperator, col string,
-) (uint64, error) {
-	return m.CurrentValue(ctx, tableID, col)
-}
-
 // CurrentValueByIndex returns the counter for the caller's column ordinal.
 func (m *MockAutoIncrementService) CurrentValueByIndex(
 	ctx context.Context,
