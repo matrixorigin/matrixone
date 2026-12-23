@@ -46,6 +46,40 @@ select id, b + 0 as col_num from bt order by id;
 2  ¦  0  𝄀
 3  ¦  128
 drop table bt;
+select if(cast('true' as json), 1, 0) as if_json, case when cast('true' as json) then 1 else 0 end as case_json;
+➤ if_json[-5,64,0]  ¦  case_json[-5,64,0]  𝄀
+1  ¦  1
+select case when cast('true' as json) then 1 else 0 end as case_json;
+➤ case_json[-5,64,0]  𝄀
+1
+select case when cast('0' as json) then 1 else 0 end as case_zero, case when cast('1' as json) then 1 else 0 end as case_one, case when cast('false' as json) then 1 else 0 end as case_false;
+➤ case_zero[-5,64,0]  ¦  case_one[-5,64,0]  ¦  case_false[-5,64,0]  𝄀
+0  ¦  1  ¦  0
+select case when cast('"a"' as json) then 1 else 0 end as case_text, case when cast('"true"' as json) then 1 else 0 end as case_quoted, case when cast('"2tail"' as json) then 1 else 0 end as case_prefix;
+➤ case_text[-5,64,0]  ¦  case_quoted[-5,64,0]  ¦  case_prefix[-5,64,0]  𝄀
+0  ¦  0  ¦  1
+select case when cast('null' as json) then 1 else 0 end as case_json_null, case when cast(null as json) then 1 else 0 end as case_sql_null;
+➤ case_json_null[-5,64,0]  ¦  case_sql_null[-5,64,0]  𝄀
+0  ¦  0
+select case when cast('0' as json) then 2 when cast('true' as json) then 1 end as later_arm;
+➤ later_arm[-5,64,0]  𝄀
+1
+prepare bool_literal from 'select case when cast(''true'' as json) then 1 else 0 end as case_json';
+execute bool_literal;
+➤ case_json[-5,64,0]  𝄀
+1
+execute bool_literal;
+➤ case_json[-5,64,0]  𝄀
+1
+deallocate prepare bool_literal;
+prepare bool_false from 'select if(cast(''false'' as json), 1, 0) as if_json, case when cast(''false'' as json) then 1 else 0 end as case_json';
+execute bool_false;
+➤ if_json[-5,64,0]  ¦  case_json[-5,64,0]  𝄀
+0  ¦  0
+execute bool_false;
+➤ if_json[-5,64,0]  ¦  case_json[-5,64,0]  𝄀
+0  ¦  0
+deallocate prepare bool_false;
 create table j (id int primary key, j json);
 insert into j values (1, '0'), (2, '1'), (3, 'true'), (4, 'false'), (5, '"1"'), (6, 'null');
 insert into j (id) values (7);

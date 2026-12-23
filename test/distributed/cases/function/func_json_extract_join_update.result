@@ -15,6 +15,14 @@ from docs where id < 4 order by id;
 1  ¦  0  ¦  1  ¦  ready  𝄀
 2  ¦  1  ¦  null  ¦  missing-a  𝄀
 3  ¦  1  ¦  null  ¦  null
+select id, case when id < 4 then concat(json_unquote(json_extract(doc, '$.a')), '|', json_unquote(json_extract(doc, '$.b'))) end as v from docs order by id;
+➤ id[4,32,0]  ¦  v[12,65535,0]  𝄀
+1  ¦  null|ready  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select id, case when id = 4 then concat(json_unquote(json_extract(doc, '$.a')), '|', json_unquote(json_extract(doc, '$.b'))) end as v from docs order by id;
+invalid input: json text {bad
 update tasks t join docs d on t.id = d.id
 set t.a = case when d.id < 4 then json_unquote(json_extract(d.doc, '$.a')) else t.a end,
 t.b = case when d.id < 4 then json_unquote(json_extract(d.doc, '$.b')) else t.b end;

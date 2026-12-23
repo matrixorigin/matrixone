@@ -761,7 +761,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: BINARY,
 		class:      plan.Function_STRICT,
 		layout:     CAST_EXPRESSION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    binaryTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -769,6 +769,16 @@ var supportedStringBuiltIns = []FuncNew{
 				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_binary.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return BinaryLegacy
+				},
+			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return binaryStringResultType(declaredStringByteBound(parameters[0]))
 				},
 				newOp: func() executeLogicOfOverload {
 					return Binary

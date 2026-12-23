@@ -38,6 +38,25 @@ func V42TableDumpBinding(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(v42TableDumpBindingKey{}) != nil
 }
 
+type legacyBinaryContextKey struct{}
+
+// WithLegacyBinaryForTableDump selects the released unary BINARY overload only
+// while verifying a persisted SQL origin in DUMP/LOAD. Fresh DDL and ordinary
+// query binding always use the current overload.
+func WithLegacyBinaryForTableDump(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyBinaryContextKey{}, true)
+}
+
+// LegacyBinaryForTableDump reports whether this candidate is reconstructing a
+// released unary BINARY expression for DUMP/LOAD verification.
+func LegacyBinaryForTableDump(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	legacy, _ := ctx.Value(legacyBinaryContextKey{}).(bool)
+	return legacy
+}
+
 // WithLegacyPowerForTableDump selects the released POW and decimal literal
 // bindings only while verifying an expression's SQL origin in DUMP/LOAD.
 func WithLegacyPowerForTableDump(ctx context.Context) context.Context {

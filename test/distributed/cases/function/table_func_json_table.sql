@@ -106,6 +106,15 @@ execute jt_charset_stmt using @jt_doc;
 set @jt_doc='["😀"]';
 execute jt_charset_stmt using @jt_doc;
 deallocate prepare jt_charset_stmt;
+-- Pruned JSON_TABLE columns must retain diagnostics and policy actions.
+select jt.n from json_table('[{"waste":"ab","number":1},{"waste":"中","number":2}]', '$[*]' columns(s varchar(2) path '$.waste',t text path '$.waste',i bigint path '$.number',f double path '$.number',n for ordinality)) jt order by jt.n;
+show warnings;
+select jt.n from json_table('[1.25,2.75]', '$[*]' columns(v decimal(3,1) path '$',n for ordinality)) jt limit 1;
+show warnings;
+select jt.n from json_table('["a","ab"]', '$[*]' columns(v varchar(1) path '$' null on error,n for ordinality)) jt;
+select jt.n from json_table('[1,1.25]', '$[*]' columns(v bigint path '$' null on error,n for ordinality)) jt;
+select jt.n from json_table('[{}]', '$[*]' columns(v bigint path '$.v' error on empty,n for ordinality)) jt;
+select jt.n from json_table('["bad"]', '$[*]' columns(v bigint path '$' error on error,n for ordinality)) jt;
 -- Successful early LIMIT retains exactly one local column truncation warning.
 select jt.v from json_table('[1.25,2.75]', '$[*]' columns(v decimal(3,1) path '$')) jt limit 1;
 show count(*) warnings;
