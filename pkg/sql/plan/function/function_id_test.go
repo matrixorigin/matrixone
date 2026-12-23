@@ -941,7 +941,8 @@ var predefinedFunids = map[int]int{
 	JQ_UDF:                   661,
 	UDA:                      662,
 	NATIVE_UDF:               663,
-	FUNCTION_END_NUMBER:      664,
+	MO_ENUM_IGNORE_FILL:      664,
+	FUNCTION_END_NUMBER:      665,
 }
 
 func Test_funids(t *testing.T) {

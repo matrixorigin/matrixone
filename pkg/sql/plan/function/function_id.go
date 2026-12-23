@@ -997,8 +997,13 @@ const (
 	// UDA runs a CREATE AGGREGATE aggregate; see UdaFunctionName.
 	UDA = 662
 	// NATIVE_UDF evaluates a CREATE FUNCTION ... LANGUAGE C or LIB call.
-	NATIVE_UDF          = 663
-	FUNCTION_END_NUMBER = 664
+	NATIVE_UDF = 663
+	// MO_ENUM_IGNORE_FILL returns a stored ENUM value, or the fill value
+	// where it is NULL. Plan-internal: it has no SQL name, so it cannot be
+	// called from SQL or shadow a user function; only the INSERT IGNORE fill
+	// rewrite builds it, through EnumIgnoreFillOverloadID.
+	MO_ENUM_IGNORE_FILL = 664
+	FUNCTION_END_NUMBER = 665
 )
 
 // functionIdRegister is what function we have registered already.
