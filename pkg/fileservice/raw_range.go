@@ -69,19 +69,25 @@ func (d *diskObjectStorage) checkRawRanges(ctx context.Context, v *IOVector, fil
 }
 
 func compareRange(ctx context.Context, source *os.File, e *IOEntry, file string) error {
+	// A partial hit can retain a caller's larger destination. Only the
+	// requested bytes belong to this read, even when the file continues.
+	data := e.Data
+	if e.Size >= 0 && e.Size < int64(len(data)) {
+		data = data[:e.Size]
+	}
 	var scratch [8192]byte
-	for pos := 0; pos < len(e.Data); {
+	for pos := 0; pos < len(data); {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := min(len(scratch), len(e.Data)-pos)
+		n := min(len(scratch), len(data)-pos)
 		if _, err := source.ReadAt(scratch[:n], e.Offset+int64(pos)); err != nil {
 			if err == io.EOF {
 				return moerr.NewUnexpectedEOFNoCtx(file)
 			}
 			return err
 		}
-		piece := e.Data[pos : pos+n]
+		piece := data[pos : pos+n]
 		if !bytes.Equal(piece, scratch[:n]) {
 			copy(piece, scratch[:n])
 			e.fromCache = nil

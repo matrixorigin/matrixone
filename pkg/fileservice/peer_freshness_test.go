@@ -147,3 +147,46 @@ func TestPeerReplacementAcrossPrefetchUnits(t *testing.T) {
 	require.Equal(t, replacement[unit-4:unit+4], got)
 	require.Equal(t, replacement[:8], readRangeOf(t, reader, 0, 0, 8))
 }
+
+func TestPeerPartialHitWithOversizedBuffer(t *testing.T) {
+	const unit = 4096
+	for _, tc := range []struct {
+		name              string
+		fileSize, bufSize int
+		replace           bool
+	}{
+		{"unchanged", 2 * unit, 16, false},
+		{"past_eof", 2 * unit, 2 * unit, false},
+		{"replaced", 2 * unit, 16, true},
+		{"replaced_past_eof", 2 * unit, 2 * unit, true},
+		{"ends_at_eof", unit + 4, 16, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, storage, data := newPrefetchRangeFS(t, unit, tc.fileSize)
+			require.Equal(t, data[:8], readRangeOf(t, reader, 0, 0, 8))
+			require.EqualValues(t, unit, storage.bytes.Load())
+
+			ctx := t.Context()
+			if tc.replace {
+				writer, _ := peerFreshnessFS(t, reader.rawStorage.(*diskObjectStorage).path, "")
+				data = bytes.Repeat([]byte("Z"), len(data))
+				require.NoError(t, writer.Delete(ctx, "object"))
+				require.NoError(t, writer.Write(ctx, IOVector{
+					FilePath: "object", Entries: []IOEntry{{Data: data, Size: int64(len(data))}},
+				}))
+			}
+
+			// Only the first four bytes of the requested range are cached.
+			buf := bytes.Repeat([]byte{0xa5}, tc.bufSize)
+			v := IOVector{
+				FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{{Offset: unit - 4, Size: 8, Data: buf}},
+			}
+			defer v.Release()
+			require.NoError(t, reader.Read(ctx, &v))
+			require.True(t, v.Entries[0].reusedRange)
+			require.Equal(t, data[unit-4:unit+4], buf[:8])
+			require.Equal(t, bytes.Repeat([]byte{0xa5}, tc.bufSize-8), buf[8:])
+		})
+	}
+}
