@@ -155,8 +155,11 @@ func TestLoopPipelinesPublishTheirEndBeforeTheyWait(t *testing.T) {
 		process.PipelineSignalSendTimeout = oldSignalSendTimeout
 	})
 
-	top := process.NewTopProcess(context.Background(), mpool.MustNewZeroNoFixed(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	top := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	top.BuildPipelineContext(context.Background())
+	t.Cleanup(func() { top.Cancel(nil) })
 	newProc := func(inputs int) *process.Process {
 		proc := top.NewNoContextChildProc(inputs)
 		proc.BuildPipelineContext(top.Ctx)
