@@ -75,6 +75,6 @@ execute s using @k;
 3  ¦  7  𝄀
 3  ¦  8
 deallocate prepare s;
-select count(*) from graph_table(g match any shortest (a is A)-[]->+(b) where b.id + 9223372036854775807 > 0 columns (a.id as a, b.id as b)) t;
-Data truncation: data out of range: data type int64, (4 + 9223372036854775807)
+select count(*) from graph_table(g match any shortest (a is A)-[]->+(b) where b.id + 9223372036854775800 > 0 columns (a.id as a, b.id as b)) t;
+Data truncation: data out of range: data type int64, (8 + 9223372036854775800)
 drop database pgq_shared_search;

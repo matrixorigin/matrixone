@@ -29,5 +29,5 @@ set @k = 8;
 execute s using @k;
 deallocate prepare s;
 -- an error in one branch fails the query
-select count(*) from graph_table(g match any shortest (a is A)-[]->+(b) where b.id + 9223372036854775807 > 0 columns (a.id as a, b.id as b)) t;
+select count(*) from graph_table(g match any shortest (a is A)-[]->+(b) where b.id + 9223372036854775800 > 0 columns (a.id as a, b.id as b)) t;
 drop database pgq_shared_search;
