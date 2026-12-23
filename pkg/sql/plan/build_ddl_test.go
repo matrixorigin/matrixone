@@ -2238,6 +2238,38 @@ func TestMaterializedViewRefreshSQLPreservesBinaryHex(t *testing.T) {
 	}
 }
 
+func TestMaterializedViewPublicDDLReplaysBinaryHex(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
+	}
+	for _, tc := range []struct {
+		name, literal string
+		binary        bool
+	}{
+		{name: "binary", literal: "_binary 0x31", binary: true},
+		{name: "numeric", literal: "0x31"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "mv_public_" + tc.name
+			plan, err := runOneStmt(mock, t, "create materialized view "+name+" refresh complete on demand as select n_nationkey id, inet_ntoa("+tc.literal+") ip from nation")
+			require.NoError(t, err)
+			publicDDL := tableDefCreateSQL(plan.GetDdl().GetCreateView().GetTableDef())
+			if tc.binary {
+				require.Contains(t, publicDDL, "_binary 0x31")
+			} else {
+				require.NotContains(t, publicDDL, "_binary 0x31")
+			}
+			replayDDL := strings.Replace(publicDDL, name, name+"_replay", 1)
+			replayed, err := runOneStmt(mock, t, replayDDL)
+			require.NoError(t, err)
+			require.Equal(t, strings.Replace(publicDDL, name, name+"_replay", 1),
+				tableDefCreateSQL(replayed.GetDdl().GetCreateView().GetTableDef()))
+		})
+	}
+}
+
 func TestBuildMaterializedViewRefreshModes(t *testing.T) {
 	property := func(def *plan.TableDef, key string) string {
 		d, err := mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)

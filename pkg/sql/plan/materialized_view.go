@@ -204,7 +204,7 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 	}
 	// Capture public DDL and refresh SQL with the same source databases.
 	// SHOW CREATE must never expose the refresh-only state projections.
-	d.CreateSQL = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+	d.CreateSQL = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveBinaryHexLiterals())
 	d.RefreshSQL = materializedViewRefreshSQL(stmt.AsSource)
 	if resolveDivPrecisionIncrement(ctx) != function.DefaultDivPrecisionIncrement {
 		division := false
