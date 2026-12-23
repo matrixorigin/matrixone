@@ -197,6 +197,13 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 		groups = 1
 		for _, key := range keys {
 			ndv := getExprNdv(key, builder)
+			if fact.NodeType == plan.Node_UNION_ALL {
+				units, d := builder.guardedFactKey(fact, key.GetCol().ColPos, make(map[int32]bool))
+				if units == 0 {
+					return 0, false
+				}
+				ndv = d
+			}
 			if !(ndv >= 1) || math.IsInf(ndv, 0) {
 				return 0, false
 			}

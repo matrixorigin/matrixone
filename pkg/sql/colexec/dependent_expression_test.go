@@ -106,7 +106,7 @@ func (i *dependentTestInvocation) Close(error) error {
 }
 
 func TestDependentExpressionDemandAndResume(t *testing.T) {
-	for _, name := range []string{"case", "iff", "coalesce"} {
+	for _, name := range []string{"case", "case JSON", "iff", "coalesce"} {
 		t.Run(name, func(t *testing.T) {
 			proc, allocation, _ := dependentTestAllocation(t)
 			bad := dependentCall(99)
@@ -115,6 +115,9 @@ func TestDependentExpressionDemandAndResume(t *testing.T) {
 				null := dependentInt(0)
 				null.GetLit().Isnull = true
 				expr = dependentFunction(t, proc, name, null, dependentCall(7), bad)
+			} else if name == "case JSON" {
+				condition := bindTestCast(t, proc, 1, dictEvalStr("false"), types.T_json.ToType())
+				expr = dependentFunction(t, proc, "case", condition, bad, dependentCall(7))
 			} else {
 				expr = dependentFunction(t, proc, name, dependentBool(false), bad, dependentCall(7))
 			}

@@ -3176,3 +3176,53 @@ func TestGlobalStatsStartupPanicReleasesFenceAndJoins(t *testing.T) {
 	}
 	owner.Close()
 }
+
+// A merge leaves the objects it replaced in the object index. A table of 3
+// visible objects that replaced 144 is not sampled, while a table of 101
+// visible objects is (#35733).
+func TestAutoSamplingCountsVisibleObjects(t *testing.T) {
+	ctx := context.Background()
+	newState := func(replaced, live int) *logtailreplay.PartitionState {
+		state := logtailreplay.NewPartitionState("", false, 42, false)
+		add := func(created, deleted types.TS) {
+			id := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+			require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
+			require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+				ObjectStats: *stats, CreateTime: created, DeleteTime: deleted,
+			}, false))
+		}
+		for range replaced {
+			add(types.BuildTS(5, 0), types.BuildTS(15, 0))
+		}
+		for range live {
+			add(types.BuildTS(15, 0), types.TS{})
+		}
+		return state
+	}
+	ratio := func(state *logtailreplay.PartitionState, at types.TS) float64 {
+		return autoSamplingRatio(&updateStatsRequest{
+			partitionState:  state,
+			ts:              at,
+			approxObjectNum: int64(state.ApproxDataObjectsNum()),
+		})
+	}
+
+	merged := newState(144, 3)
+	require.Equal(t, 147, merged.ApproxDataObjectsNum())
+	require.Equal(t, 1.0, ratio(merged, types.BuildTS(20, 0)))
+	// Before the merge the 144 replaced objects were visible.
+	require.Less(t, ratio(merged, types.BuildTS(10, 0)), 1.0)
+
+	large := newState(0, SamplingThreshold+1)
+	require.Less(t, ratio(large, types.BuildTS(20, 0)), 1.0)
+	atLimit := newState(10, SamplingThreshold)
+	require.Equal(t, 1.0, ratio(atLimit, types.BuildTS(20, 0)))
+
+	few, err := merged.VisibleDataObjectsAtMost(types.BuildTS(20, 0), 3)
+	require.NoError(t, err)
+	require.True(t, few)
+	few, err = merged.VisibleDataObjectsAtMost(types.BuildTS(20, 0), 2)
+	require.NoError(t, err)
+	require.False(t, few)
+}
