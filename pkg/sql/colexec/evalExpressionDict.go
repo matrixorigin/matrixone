@@ -61,7 +61,7 @@ func (d *dictEval) free(mp *mpool.MPool) {
 // with row-scoped diagnostics) is never evaluated this way.
 func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCount int) (*vector.Vector, bool, error) {
 	if expr.volatile || expr.timeDependent || expr.rowScopedDiagnostics || expr.allocatesResult ||
-		expr.outputFn != nil || expr.textRows != nil || expr.jsonProjection != nil ||
+		expr.outputFn != nil || expr.textRows != nil ||
 		expr.hasScalarIntegerArgumentSource() || expr.hasScalarDiagnosticValue() {
 		return nil, false, nil
 	}
