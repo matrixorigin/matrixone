@@ -163,28 +163,37 @@ select id from g where up = 'green+' order by id;
 ➤ id[4,32,0]  𝄀
 1  𝄀
 2
-create table co (id int primary key, e enum('red','green'), u enum('red','green') collate utf8mb4_unicode_ci, b enum('red','green') collate utf8mb4_bin, v varchar(40), w varchar(40) collate utf8mb4_unicode_ci, n int);
+create table co (id int primary key, e enum('red','green'), u enum('red','green') collate utf8mb4_unicode_ci, b enum('red','green') collate utf8mb4_bin, v varchar(60), w varchar(60) collate utf8mb4_unicode_ci, n int);
 insert into co values (1,'green','green','green','keep','keep',5);
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = ifnull(v, u), w = ifnull(w, e);
+insert into co(id,u) values (1,'red') on duplicate key update v = if(n = 5, schema(), concat(u, '!')), w = if(n = 5, concat(database()), u);
 select v, w from co;
-➤ v[12,40,0]  ¦  w[12,40,0]  𝄀
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+on_duplicate_key_enum_set  ¦  on_duplicate_key_enum_set
+insert into co(id,u) values (1,'red') on duplicate key update v = if(n = 5, version() is not null, u), w = if(left(u, 1) = current_user(), 'y', 'n');
+select v, w from co;
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+1  ¦  n
+insert into co(id,u) values (1,'red') on duplicate key update v = concat(user(), u) = concat(user(), 2), w = find_in_set(u, database());
+select v, w from co;
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+1  ¦  0
+update co set v = 'keep', w = 'keep';
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = ifnull(v, u), w = ifnull(w, e);
+select v, w from co;
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
 keep  ¦  keep
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = if(n = 1, v, u), w = if(n = 1, w, e);
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = if(n = 5, v, u), w = if(n = 5, w, e);
 select v, w from co;
-➤ v[12,40,0]  ¦  w[12,40,0]  𝄀
-green  ¦  green
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(u, n), w = if(n = 5, concat(n, '!'), u);
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+keep  ¦  keep
+insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = u, w = values(b);
 select v, w from co;
-➤ v[12,40,0]  ¦  w[12,40,0]  𝄀
-green5  ¦  5!
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(find_in_set(u, 'GREEN'), u = 'GREEN', concat(u) like 'GREEN'), w = concat(find_in_set(b, 'GREEN'), b = 'GREEN', concat(b) like 'GREEN');
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+green  ¦  red
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = concat(e, '-', database()), w = concat(u, n);
 select v, w from co;
-➤ v[12,40,0]  ¦  w[12,40,0]  𝄀
-111  ¦  000
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(e, u), w = u;
-select v, w from co;
-➤ v[12,40,0]  ¦  w[12,40,0]  𝄀
-22  ¦  green
+➤ v[12,60,0]  ¦  w[12,60,0]  𝄀
+green-on_duplicate_key_enum_set  ¦  25
 create table pk (e enum('red','green') primary key, v varchar(20));
 insert into pk values ('green','a');
 insert into pk values ('green','b') on duplicate key update e = values(e), v = concat(e, v, values(v));

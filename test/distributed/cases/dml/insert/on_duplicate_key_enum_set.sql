@@ -111,20 +111,24 @@ select id from g where v = 'red=green=red+';
 select id from g where e = 'green' order by id;
 select id from g where up = 'green+' order by id;
 
--- the label next to text with another collation: the text column decides,
--- and against string literals the ENUM column decides
-create table co (id int primary key, e enum('red','green'), u enum('red','green') collate utf8mb4_unicode_ci, b enum('red','green') collate utf8mb4_bin, v varchar(40), w varchar(40) collate utf8mb4_unicode_ci, n int);
+-- other collations: a column alone is its label, and in all other expressions
+-- ENUM columns are numbers, which cannot conflict with other text
+create table co (id int primary key, e enum('red','green'), u enum('red','green') collate utf8mb4_unicode_ci, b enum('red','green') collate utf8mb4_bin, v varchar(60), w varchar(60) collate utf8mb4_unicode_ci, n int);
 insert into co values (1,'green','green','green','keep','keep',5);
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = ifnull(v, u), w = ifnull(w, e);
+insert into co(id,u) values (1,'red') on duplicate key update v = if(n = 5, schema(), concat(u, '!')), w = if(n = 5, concat(database()), u);
 select v, w from co;
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = if(n = 1, v, u), w = if(n = 1, w, e);
+insert into co(id,u) values (1,'red') on duplicate key update v = if(n = 5, version() is not null, u), w = if(left(u, 1) = current_user(), 'y', 'n');
 select v, w from co;
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(u, n), w = if(n = 5, concat(n, '!'), u);
+insert into co(id,u) values (1,'red') on duplicate key update v = concat(user(), u) = concat(user(), 2), w = find_in_set(u, database());
 select v, w from co;
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(find_in_set(u, 'GREEN'), u = 'GREEN', concat(u) like 'GREEN'), w = concat(find_in_set(b, 'GREEN'), b = 'GREEN', concat(b) like 'GREEN');
+update co set v = 'keep', w = 'keep';
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = ifnull(v, u), w = ifnull(w, e);
 select v, w from co;
--- ENUM columns with different collations in one assignment are numbers
-insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = concat(e, u), w = u;
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = if(n = 5, v, u), w = if(n = 5, w, e);
+select v, w from co;
+insert into co(id,e,u,b) values (1,'red','red','red') on duplicate key update v = u, w = values(b);
+select v, w from co;
+insert into co(id,e,u) values (1,'red','red') on duplicate key update v = concat(e, '-', database()), w = concat(u, n);
 select v, w from co;
 
 -- an ENUM primary key

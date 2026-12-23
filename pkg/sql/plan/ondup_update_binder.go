@@ -286,7 +286,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 		}
 	}
 
-	if b.hasEnumOrSet {
+	if b.readsOperands {
 		b.readOperandLabels(astExpr)
 	}
 	return b.baseBindExpr(astExpr, depth, isRoot)
@@ -295,9 +295,12 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
 	if b.hasEnumOrSet {
 		b.assignsEnumOrSet = isEnumOrSetPlanType(&target)
-		b.inspectColumns(astExpr)
-		if isTextPlanType(&target) {
-			b.readLabels(readsText, astExpr)
+		// A label brings a collation into the expression that the number does not
+		// have. A column alone meets no other text.
+		column, _ := bareColumn(astExpr)
+		b.readsOperands = column == nil && b.hasDefaultCollations(astExpr)
+		if isTextPlanType(&target) && (column != nil || b.readsOperands) {
+			b.readLabels(astExpr)
 		}
 	}
 	if !useNumericAssignmentContext(target, b.builder.isInsertIgnore) {
@@ -447,29 +450,11 @@ func (b *OndupUpdateBinder) makeColRef(targetIdx, colPos int, depth int32, ref *
 			Depth:  depth,
 		}}
 	}
-	read := b.columnReads[ref]
-	if read == readsNumber {
-		return expr, nil
+	if b.readsLabel[ref] {
+		return makeEnumOrSetDisplayValue(b.GetContext(), expr)
 	}
-	label, err := makeEnumOrSetDisplayValue(b.GetContext(), expr)
-	if err == nil && read == readsText && label.Typ.CollationCoercibilitySet {
-		// The number has no collation. The label keeps its own one against string
-		// literals, but gives way to the collation of any text column, so that it
-		// can take the place of the number without an illegal mix of collations.
-		label.Typ.CollationCoercibility = 3
-	}
-	return label, err
+	return expr, nil
 }
-
-// odkuColumnRead tells how an ENUM or SET column is read.
-type odkuColumnRead uint8
-
-const (
-	readsNumber odkuColumnRead = iota
-	readsText
-	// readsComparedLabel keeps the collation of the column, as SELECT does.
-	readsComparedLabel
-)
 
 // labelFunction is a function that takes text in its first arguments.
 type labelFunction struct {
@@ -500,6 +485,19 @@ var labelFunctions = map[string]labelFunction{
 	"find_in_set":      {arguments: 2, returnsNumber: true},
 }
 
+// plainFunctions are the other functions whose result is a number, a time, one
+// of their arguments, or text with the default collation.
+var plainFunctions = map[string]bool{
+	"if": true, "iff": true, "ifnull": true, "coalesce": true, "nullif": true, "isnull": true,
+	"greatest": true, "least": true, "strcmp": true, "field": true, "locate": true, "instr": true, "position": true,
+	"abs": true, "sign": true, "mod": true, "round": true, "truncate": true, "floor": true, "ceil": true, "ceiling": true,
+	"power": true, "pow": true, "sqrt": true, "bit_count": true,
+	"now": true, "current_timestamp": true, "curdate": true, "current_date": true,
+	"date": true, "year": true, "month": true, "day": true, "last_day": true, "date_format": true,
+	"date_add": true, "date_sub": true, "adddate": true, "subdate": true, "timestampadd": true,
+	"user": true, "current_user": true, "database": true, "schema": true, "version": true,
+}
+
 func findLabelFunction(expr *tree.FuncExpr) (labelFunction, bool) {
 	name := numericAstFunctionName(expr)
 	if expr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(name) {
@@ -522,21 +520,21 @@ func (b *OndupUpdateBinder) readOperandLabels(expr tree.Expr) {
 	switch e := expr.(type) {
 	case *tree.FuncExpr:
 		if function, ok := findLabelFunction(e); ok && !b.assignsEnumOrSet {
-			b.readLabels(readsText, e.Exprs[:min(function.arguments, len(e.Exprs))]...)
+			b.readLabels(e.Exprs[:min(function.arguments, len(e.Exprs))]...)
 		}
 	case *tree.ComparisonExpr:
 		switch e.Op {
 		case tree.EQUAL, tree.NOT_EQUAL:
 			if column, _ := bareColumn(e.Left); column != nil && isStringLiteral(e.Right) {
-				b.readLabels(readsComparedLabel, e.Left)
+				b.readLabels(e.Left)
 			} else if column, _ := bareColumn(e.Right); column != nil && isStringLiteral(e.Left) {
-				b.readLabels(readsComparedLabel, e.Right)
+				b.readLabels(e.Right)
 			}
 		case tree.IN:
 			list, ok := unwrapParenExpr(e.Right).(*tree.Tuple)
 			column, _ := bareColumn(e.Left)
 			if ok && column != nil && !slices.ContainsFunc(list.Exprs, func(item tree.Expr) bool { return !isStringLiteral(item) }) {
-				b.readLabels(readsComparedLabel, e.Left)
+				b.readLabels(e.Left)
 			}
 		}
 	}
@@ -557,64 +555,131 @@ func bareColumn(expr tree.Expr) (column *tree.UnresolvedName, isValues bool) {
 	return column, isValues
 }
 
-// inspectColumns looks for ENUM columns with different collations, and keeps
-// the numbers of the columns that NULLIF and CASE e WHEN compare. The base
-// binder turns both into comparisons that share the column with other
+// hasDefaultCollations reports whether all text in exprs has the default
+// collation, so that a label cannot conflict with it. It knows only some
+// expressions and reports false for all others, such as subqueries, variables,
+// COLLATE and user-defined functions.
+//
+// It also keeps the numbers of the columns that NULLIF and CASE e WHEN compare.
+// The base binder turns both into comparisons that share the column with other
 // comparisons or with the result.
-func (b *OndupUpdateBinder) inspectColumns(astExpr tree.Expr) {
-	b.mixesCollations = false
-	var enum *Type
-	walkGroupingSetOrderByExpr(astExpr, func(expr tree.Expr) bool {
+func (b *OndupUpdateBinder) hasDefaultCollations(exprs ...tree.Expr) bool {
+	for _, expr := range exprs {
 		if column, isValues := bareColumn(expr); column != nil {
-			if typ := b.columnType(column, isValues); typ != nil && isEnumPlanType(typ) {
-				b.mixesCollations = b.mixesCollations || enum != nil && enum.EnumCollation != typ.EnumCollation
-				enum = typ
+			if typ := b.columnType(column, isValues); typ == nil || !hasDefaultCollation(typ) {
+				return false
 			}
+			continue
+		}
+		ok := true
+		switch e := unwrapParenExpr(expr).(type) {
+		case nil, *tree.ParamExpr, *tree.TimeUnitExpr:
+		case *tree.NumVal:
+			switch e.ValType {
+			case tree.P_char, tree.P_null, tree.P_bool, tree.P_int64, tree.P_uint64, tree.P_decimal, tree.P_float64:
+			default:
+				return false
+			}
+		case *tree.UnaryExpr:
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.BinaryExpr:
+			ok = b.hasDefaultCollations(e.Left, e.Right)
+		case *tree.ComparisonExpr:
+			ok = b.hasDefaultCollations(e.Left, e.Right, e.Escape)
+		case *tree.RangeCond:
+			ok = b.hasDefaultCollations(e.Left, e.From, e.To)
+		case *tree.AndExpr:
+			ok = b.hasDefaultCollations(e.Left, e.Right)
+		case *tree.OrExpr:
+			ok = b.hasDefaultCollations(e.Left, e.Right)
+		case *tree.XorExpr:
+			ok = b.hasDefaultCollations(e.Left, e.Right)
+		case *tree.NotExpr:
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.IsNullExpr:
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.IsNotNullExpr:
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.IntervalExpr:
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.Tuple:
+			ok = b.hasDefaultCollations(e.Exprs...)
+		case *tree.CastExpr:
+			target, isType := e.Type.(*tree.T)
+			if !isType || target.InternalType.CastCharsetSpecified {
+				return false
+			}
+			typ, err := getTypeFromAst(b.GetContext(), target)
+			if err != nil || !hasDefaultCollation(&typ) {
+				return false
+			}
+			ok = b.hasDefaultCollations(e.Expr)
+		case *tree.CaseExpr:
+			for _, when := range e.Whens {
+				if e.Expr != nil {
+					b.keepNumbers(when.Cond)
+				}
+				ok = ok && b.hasDefaultCollations(when.Cond, when.Val)
+			}
+			if e.Expr != nil {
+				b.keepNumbers(e.Expr)
+			}
+			ok = ok && b.hasDefaultCollations(e.Expr, e.Else)
+		case *tree.FuncExpr:
+			name := numericAstFunctionName(e)
+			if _, takesText := findLabelFunction(e); !takesText && !plainFunctions[name] {
+				return false
+			}
+			if name == "nullif" {
+				b.keepNumbers(e.Exprs...)
+			}
+			ok = b.hasDefaultCollations(e.Exprs...)
+		default:
 			return false
 		}
-		var operands []tree.Expr
-		switch e := expr.(type) {
-		case *tree.FuncExpr:
-			if numericAstFunctionName(e) == "nullif" {
-				operands = e.Exprs
-			}
-		case *tree.CaseExpr:
-			if e.Expr != nil {
-				operands = append(operands, e.Expr)
-				for _, when := range e.Whens {
-					operands = append(operands, when.Cond)
-				}
-			}
+		if !ok {
+			return false
 		}
-		for _, operand := range operands {
-			if column, _ := bareColumn(operand); column != nil {
-				b.setColumnRead(column, readsNumber)
-			}
-		}
-		return true
-	})
+	}
+	return true
 }
 
-// setColumnRead decides how a column is read. The first decision stays.
-func (b *OndupUpdateBinder) setColumnRead(column *tree.UnresolvedName, read odkuColumnRead) {
-	if b.columnReads == nil {
-		b.columnReads = make(map[*tree.UnresolvedName]odkuColumnRead)
+func hasDefaultCollation(typ *Type) bool {
+	switch {
+	case isEnumPlanType(typ):
+		return typ.EnumCollation == uint32(types.CharsetUTF8) || typ.EnumCollation == uint32(types.CharsetLegacy)
+	case isTextPlanType(typ):
+		return typ.Charset == uint32(types.CharsetUTF8) || typ.Charset == uint32(types.CharsetLegacy)
 	}
-	if _, decided := b.columnReads[column]; !decided {
-		b.columnReads[column] = read
+	// The label of a SET column always has the default collation.
+	return isSetPlanType(typ) || typ.Id == int32(types.T_bool) || makeTypeByPlan2Type(*typ).IsNumericOrTemporal()
+}
+
+func (b *OndupUpdateBinder) keepNumbers(operands ...tree.Expr) {
+	for _, operand := range operands {
+		if column, _ := bareColumn(operand); column != nil {
+			b.setReadsLabel(column, false)
+		}
+	}
+}
+
+// setReadsLabel decides how a column is read. The first decision stays.
+func (b *OndupUpdateBinder) setReadsLabel(column *tree.UnresolvedName, label bool) {
+	if b.readsLabel == nil {
+		b.readsLabel = make(map[*tree.UnresolvedName]bool)
+	}
+	if _, decided := b.readsLabel[column]; !decided {
+		b.readsLabel[column] = label
 	}
 }
 
 // readLabels makes each operand that is surely text read the labels of its ENUM
 // and SET columns. Every other operand keeps the stored number.
-func (b *OndupUpdateBinder) readLabels(read odkuColumnRead, operands ...tree.Expr) {
-	if read == readsText && b.mixesCollations {
-		return
-	}
+func (b *OndupUpdateBinder) readLabels(operands ...tree.Expr) {
 	for _, operand := range operands {
 		if columns, ok := b.labelColumns(operand, nil); ok {
 			for _, column := range columns {
-				b.setColumnRead(column, read)
+				b.setReadsLabel(column, true)
 			}
 		}
 	}

@@ -1572,12 +1572,12 @@ type OndupUpdateBinder struct {
 	targetTableName     string
 	lowerCaseTableNames int64
 	// Whether the table has an ENUM or SET column, whether the assigned column is
-	// one, whether the assigned expression has ENUM columns with different
-	// collations, and how a column is read if it is not simply the number.
+	// one, whether labels can be read inside the assigned expression, and for some
+	// columns whether the label is read instead of the number.
 	hasEnumOrSet     bool
 	assignsEnumOrSet bool
-	mixesCollations  bool
-	columnReads      map[*tree.UnresolvedName]odkuColumnRead
+	readsOperands    bool
+	readsLabel       map[*tree.UnresolvedName]bool
 }
 
 type TableBinder struct {
