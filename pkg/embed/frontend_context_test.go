@@ -99,6 +99,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "-0.0313", standalone)
 			require.Equal(t, "-0.031250", rounded)
 			require.Equal(t, "-0.062500", exact)
+			var neg, pos, twice string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(-(1/32) as decimal(24,6)), cast(+(1/32) as decimal(24,6)), cast(-(-(1/32)) as decimal(24,6))").Scan(&neg, &pos, &twice))
+			require.Equal(t, rounded, neg)
+			require.Equal(t, "0.031250", pos)
+			require.Equal(t, pos, twice)
 			require.Equal(t, "0.666666666000", padded)
 		})
 		t.Run("precision limits", func(t *testing.T) {

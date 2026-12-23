@@ -205,8 +205,8 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		parentParamType := b.numericParamType
 		b.numericParamType = nil
-		div, _ := unwrapParenExpr(exprImpl.Expr).(*tree.BinaryExpr)
-		if div != nil && div.Op == tree.DIV && types.T(typ.Id).IsDecimal() && isIntegerLiteralDivision(div) {
+		div := decimalLiteralDivision(exprImpl.Expr)
+		if div != nil && types.T(typ.Id).IsDecimal() {
 			expr, err = b.bindDivision(div, depth, &typ)
 		} else if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
 			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
@@ -977,10 +977,45 @@ func quotedDecimalOperand(expr tree.Expr) (*Expr, bool) {
 	return makePlan2Float64ConstExprWithType(f), true
 }
 
-func isIntegerLiteralDivision(div *tree.BinaryExpr) bool {
+// Move transparent signs onto a literal numerator without mutating the AST.
+// Zero divisors and non-literals retain the normal unary binding path.
+func decimalLiteralDivision(expr tree.Expr) *tree.BinaryExpr {
+	var minus *tree.UnaryExpr
+	for {
+		expr = unwrapParenExpr(expr)
+		u, ok := expr.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch u.Op {
+		case tree.UNARY_MINUS:
+			if minus == nil {
+				minus = u
+			} else {
+				minus = nil
+			}
+		case tree.UNARY_PLUS:
+		default:
+			return nil
+		}
+		expr = u.Expr
+	}
+	div, ok := expr.(*tree.BinaryExpr)
+	if !ok || div.Op != tree.DIV {
+		return nil
+	}
 	_, _, left := integerLiteralMagnitude(div.Left)
-	_, _, right := integerLiteralMagnitude(div.Right)
-	return left && right
+	d, _, right := integerLiteralMagnitude(div.Right)
+	if !left || !right || d.B0_63 == 0 {
+		return nil
+	}
+	if minus == nil {
+		return div
+	}
+	copyDiv, sign := *div, *minus
+	sign.Expr = div.Left
+	copyDiv.Left = &sign
+	return &copyDiv
 }
 
 func (b *baseBinder) bindDivision(astExpr *tree.BinaryExpr, depth int32, castType *Type) (*Expr, error) {
