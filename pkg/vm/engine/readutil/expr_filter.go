@@ -285,7 +285,9 @@ func compileScalarComparisonFilter(
 		}
 	}
 	rawEqual := !mixed && binary && op == types.ComparisonEqual
+	var zeroPeer []byte
 	if rawEqual && isPK {
+		zeroPeer = bloomZeroPeer(columnType.Oid, vals[0], nil)
 		loadOp = loadMetadataAndBFOpFactory(fs)
 	} else {
 		loadOp = loadMetadataOnlyOpFactory(fs)
@@ -338,6 +340,9 @@ func compileScalarComparisonFilter(
 					return false, false, err
 				}
 				exists, err := bloom.MayContainsKey(vals[0])
+				if err == nil && !exists && zeroPeer != nil {
+					exists, err = bloom.MayContainsKey(zeroPeer)
+				}
 				return false, exists, err
 			}
 			return false, true, nil
@@ -1291,7 +1296,9 @@ func compileFilterExprWithProof(
 					return index.AnyInVector(obj.SortKeyZoneMap(), vec, columnType).MayMatch(), nil
 				}
 			}
+			var zeroPeer []byte
 			if isPK {
+				zeroPeer = bloomZeroPeer(columnType, nil, vec)
 				loadOp = loadMetadataAndBFOpFactory(fs)
 			} else {
 				loadOp = loadMetadataOnlyOpFactory(fs)
@@ -1354,7 +1361,11 @@ func compileFilterExprWithProof(
 						return false, false, err
 					}
 					lowerBound, upperBound := zm.SubVecIn(vec)
-					if exist := blkBfIdx.MayContainsAny(vec, lowerBound, upperBound); !exist {
+					if !blkBfIdx.MayContainsAny(vec, lowerBound, upperBound) {
+						if zeroPeer != nil {
+							hit, err := blkBfIdx.MayContainsKey(zeroPeer)
+							return false, hit, err
+						}
 						return false, false, nil
 					}
 				}
@@ -1415,4 +1426,31 @@ func exprUsesUnicodeCollationColumn(expr *plan.Expr, tableDef *plan.TableDef) bo
 		}
 	}
 	return false
+}
+
+// Bloom filters hash the original scalar bytes. On a miss, probe the other
+// zero representation before discarding the block. Compute it once per predicate.
+func bloomZeroPeer(oid types.T, raw []byte, vec *vector.Vector) []byte {
+	if vec != nil && vec.GetType().Oid != oid {
+		return nil
+	}
+	// typeswitch:partial only FLOAT and DOUBLE can be floating primary keys
+	switch oid {
+	case types.T_float32:
+		return bloomFloatZeroPeer[float32](raw, vec)
+	case types.T_float64:
+		return bloomFloatZeroPeer[float64](raw, vec)
+	}
+	return nil
+}
+
+func bloomFloatZeroPeer[T float32 | float64](raw []byte, vec *vector.Vector) []byte {
+	if vec != nil {
+		if pos, peer := missingFloatZero[T](vec); pos >= 0 {
+			return types.EncodeFixed(peer)
+		}
+	} else if v := types.DecodeFixed[T](raw); v == 0 {
+		return types.EncodeFixed(-v)
+	}
+	return nil
 }

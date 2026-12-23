@@ -3934,6 +3934,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 			break
 		}
 		leftBuildRows := leftChild.Stats.Outcnt
+		if rows, ok := builder.filteredGroupBuildRows[node]; ok && node.JoinType == plan.Node_LEFT {
+			leftBuildRows = min(rows, leftBuildRows)
+		}
 		if node.JoinType == plan.Node_ANTI && leftChild.NodeType == plan.Node_JOIN && leftChild.JoinType == plan.Node_INNER {
 			if selectivity, known := builder.getJoinActiveDomainSelectivity(leftChild.NodeId); known {
 				// The legacy INNER estimate can apply a dimension's historical
@@ -3962,7 +3965,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		// right-sided choice, on the estimates of the current pass; it never
 		// makes one.
 		if node.IsRightJoin {
-			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows {
+			// A build-only reduction is not fan-out. Look for an increase
+			// over both the original estimate and the costed build rows.
+			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > max(leftChild.Stats.Outcnt, leftBuildRows) {
 				rightCeiling := builder.fanoutCeilingRows(node.Children[1])
 				if leftFanout*1.2 >= rightCeiling && builder.needsMoreBuildMemory(node, leftFanout*1.2, rightCeiling) {
 					node.IsRightJoin = false
