@@ -1022,14 +1022,27 @@ The system uses `AtomicBatch` to ensure atomicity:
 
 ### Basic Example: Replicate a Single Table
 
-Before you create a CDC task, make sure point-in-time recovery (PITR) covers
-every source mapping for at least **2 hours** by default. If the source table
-`mydb.orders` exists but lacks that coverage, run the following statement in
-the source account.
+By default, each source mapping needs at least **2 hours** of point-in-time
+recovery (PITR) coverage. If you set `Frequency`, check the
+[PITR prerequisite](#pitr-prerequisite) for the required retention period.
+
+For the existing source table `mydb.orders`, check the active policies first.
+
+- If a table, database, account, or cluster policy already covers the table
+  for long enough, skip `CREATE PITR`.
+- If the table policy is too short and no broader policy provides enough
+  coverage, ask your administrator to provide the required retention for
+  the database, account, or cluster. You cannot create a second active
+  policy for the same table or extend its range with `ALTER PITR`.
+- If coverage is insufficient and the table has no active table-level policy,
+  create one in the source account with an unused name. This example uses
+  3 hours of retention for the default task settings.
 
 ```sql
 create pitr cdc_orders for table mydb orders range 3 'h';
 ```
+
+Once PITR covers the table, create the CDC task.
 
 ```sql
 -- Create a CDC task to replicate one table
@@ -1075,9 +1088,11 @@ drop cdc task task1;
 ### PITR Prerequisite
 
 `CREATE CDC` fails unless active PITR policies cover every source mapping for
-at least **2 hours** by default. A database-wide mapping requires database,
-account, or cluster coverage. An account-wide mapping requires account or
-cluster coverage. See the [Quick Start](#quick-start) for a single-table example.
+at least **2 hours** by default. A single table can use a table-level policy
+or inherit coverage from its database, account, or cluster. A database-wide
+mapping requires database, account, or cluster coverage. An account-wide
+mapping requires account or cluster coverage. See the [Quick Start](#quick-start)
+to check whether you need a new table policy.
 
 If you set `Frequency`, round the interval up to whole hours and add one hour.
 Use the larger of that value and 2 hours. For example, `'Frequency'='90m'`
