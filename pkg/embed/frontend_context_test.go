@@ -60,6 +60,17 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
 			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
 		}
+		exec("create table string_filter(i int, code varchar(20))")
+		for j, gap := range []string{"", " "} {
+			name := fmt.Sprintf("literal%d", j)
+			body := "SELECT i FROM string_filter WHERE code='active'"
+			exec("CREATE VIEW " + name + " AS " + body + gap + "WITH LOCAL CHECK OPTION")
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, "LOCAL", option, name)
+			require.Equal(t, body, def, name)
+		}
+
 		exec("set sql_mode='ANSI_QUOTES'")
 		for i, quote := range []string{"\x60", `"`} {
 			for j, gap := range []string{"", " "} {
