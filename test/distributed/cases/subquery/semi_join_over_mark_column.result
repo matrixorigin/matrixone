@@ -1,0 +1,45 @@
+drop database if exists semi_mark_35909;
+create database semi_mark_35909;
+use semi_mark_35909;
+create table o (id bigint primary key, k bigint);
+insert into o select result, result % 100 from generate_series(1, 200000) g;
+create table a (id bigint primary key, n bigint);
+insert into a select result * 2, result % 1000 from generate_series(1, 100000) g;
+create table t (id bigint primary key, flag bool, n bigint);
+insert into t select result, result % 2 = 0, result % 50 from generate_series(1, 200000) g;
+analyze table o;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_mark_35909.o  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  12800000  ¦  OK  ¦  q=1/1
+analyze table a;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_mark_35909.a  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  100000  ¦  1  ¦  100000  ¦  14  ¦  6400000  ¦  OK  ¦  q=1/1
+analyze table t;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_mark_35909.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  17800000  ¦  OK  ¦  q=1/1
+select count(*) from (select o.id as k, (o.id in (select a.id from a)) as m from o) d
+where (d.k, d.m) in (select t.id, t.flag from t where t.n = 5);
+➤ count(*)[-5,64,0]  𝄀
+4000
+select count(*) from (select o.id as k, exists (select 1 from a where a.id = o.id) as m from o) d
+where (d.k, d.m) in (select t.id, t.flag from t where t.n = 5);
+➤ count(*)[-5,64,0]  𝄀
+4000
+select count(*) from (select o.id as k, (o.id in (select a.id from a)) as m from o) d
+where (d.k, d.m) not in (select t.id, t.flag from t where t.n = 5);
+➤ count(*)[-5,64,0]  𝄀
+196000
+select count(*) from (select o.id as k, (o.id in (select a.id from a)) as m from o) d
+where (d.k, d.m) in (select t.id, t.flag from t);
+➤ count(*)[-5,64,0]  𝄀
+200000
+set optimizer_hints = 'pushDownSemiAntiJoins=1';
+select count(*) from (select o.id as k, (o.id in (select a.id from a)) as m from o) d
+where (d.k, d.m) in (select t.id, t.flag from t where t.n = 5);
+➤ count(*)[-5,64,0]  𝄀
+4000
+select count(*) from (select o.id as k, exists (select 1 from a where a.id = o.id) as m from o) d
+where (d.k, d.m) in (select t.id, t.flag from t where t.n = 5);
+➤ count(*)[-5,64,0]  𝄀
+4000
+set optimizer_hints = '';
+drop database semi_mark_35909;
