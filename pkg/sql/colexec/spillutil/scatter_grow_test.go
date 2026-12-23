@@ -58,6 +58,7 @@ func newScatterGrowCase(t *testing.T, rowIDs bool) *scatterGrowCase {
 		state:   testSpillAllocationAccount{registry: registry, account: account, allocation: allocation, generation: generation},
 		writers: engine.makeBucketWriters(strings.ReplaceAll(t.Name(), "/", "_")),
 	}
+	t.Cleanup(c.close)
 	require.NoError(t, c.scatter(4, process.NewAnalyzer(0, false, false, "test")))
 	require.Equal(t, 4, cap(engine.scatterHashValues))
 	require.Equal(t, 4, cap(engine.scatterBucketRowIds))
@@ -107,7 +108,8 @@ func TestScatterGrowRefusalKeepsOwnedSlice(t *testing.T) {
 			require.NoError(t, c.budget.UpdateAggregateCap(1))
 			require.Error(t, c.scatter(64, process.NewAnalyzer(0, false, false, "test")))
 			require.NoError(t, c.budget.UpdateAggregateCap(1<<30))
-			c.close()
+			// The cleanup registered by newScatterGrowCase checks that no
+			// byte stays charged.
 		})
 	}
 }
@@ -125,31 +127,35 @@ func TestScatterGrowRefusalSweepLeavesNothingCharged(t *testing.T) {
 		margins = append(margins, m)
 	}
 	for _, rowIDs := range []bool{false, true} {
-		retried, succeeded := 0, 0
-		for _, margin := range margins {
-			t.Run(fmt.Sprintf("rowids=%t/margin=%d", rowIDs, margin), func(t *testing.T) {
-				c := newScatterGrowCase(t, rowIDs)
-				require.NoError(t, c.budget.UpdateAggregateCap(c.generation.Used()+margin))
-				analyzer := process.NewAnalyzer(0, false, false, "test")
-				err := c.scatter(64, analyzer)
-				reduced := analyzer.GetOpStats().ExtraStats["JoinSpillInputReductions"] > 0
-				require.NoError(t, c.budget.UpdateAggregateCap(1<<30))
-				if err == nil {
-					require.NoError(t, c.engine.flushScatterBuffers(c.proc, c.writers, analyzer))
-					var rows int64
-					for i := range c.writers {
-						rows += c.writers[i].Rows
+		t.Run(fmt.Sprintf("rowids=%t", rowIDs), func(t *testing.T) {
+			retried, succeeded, ran := 0, 0, 0
+			for _, margin := range margins {
+				t.Run(fmt.Sprintf("margin=%d", margin), func(t *testing.T) {
+					ran++
+					c := newScatterGrowCase(t, rowIDs)
+					require.NoError(t, c.budget.UpdateAggregateCap(c.generation.Used()+margin))
+					analyzer := process.NewAnalyzer(0, false, false, "test")
+					err := c.scatter(64, analyzer)
+					reduced := analyzer.GetOpStats().ExtraStats["JoinSpillInputReductions"] > 0
+					require.NoError(t, c.budget.UpdateAggregateCap(1<<30))
+					if err == nil {
+						require.NoError(t, c.engine.flushScatterBuffers(c.proc, c.writers, analyzer))
+						var rows int64
+						for i := range c.writers {
+							rows += c.writers[i].Rows
+						}
+						require.Equal(t, int64(4+64), rows)
+						succeeded++
+						if reduced {
+							retried++
+						}
 					}
-					require.Equal(t, int64(4+64), rows)
-					succeeded++
-					if reduced {
-						retried++
-					}
-				}
-				c.close()
-			})
-		}
-		require.Positive(t, retried, "rowids=%t: no cut succeeded after a refused grow", rowIDs)
-		require.Positive(t, succeeded, "rowids=%t", rowIDs)
+				})
+			}
+			if ran == len(margins) {
+				require.Positive(t, retried, "no cut succeeded after a refused grow")
+				require.Positive(t, succeeded)
+			}
+		})
 	}
 }
