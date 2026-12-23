@@ -130,6 +130,11 @@ def simplified_table(name, columns, primary_key=None, **kwargs):
             raise TypeError('Column types must be strings or SQLAlchemy types')
         is_primary = column_name in keys or inline_primary
         definitions.append(Column(column_name, dtype, primary_key=is_primary, **options))
+    if keys:
+        # Column flags alone make SQLAlchemy use the table's column order.
+        ordered = keys + [col.name for col in definitions if col.primary_key and col.name not in keys]
+        if len(ordered) > 1:
+            definitions.append(PrimaryKeyConstraint(*ordered))
     metadata = kwargs.pop('metadata', None) or MetaData()
     return Table(name, metadata, *definitions, **kwargs)
 
