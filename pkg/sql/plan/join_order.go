@@ -269,6 +269,7 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 		fmt.Sprintf("determineJoinOrder:middle (nodeID: %d, leaves: %d, conds: %d)", nodeID, len(leaves), len(conds)))
 	newConds := deduceNewOnList(conds)
 	conds = append(conds, newConds...)
+	conds = append(conds, deduceInequalityTransitivity(conds)...)
 	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
 	builder.deferUnselectiveDimensions(vertices, conds)
