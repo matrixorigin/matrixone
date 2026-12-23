@@ -28,12 +28,15 @@ const (
 	graphCandidateBudget = 4096 // candidate inspections during enumeration
 	graphBranchBudget    = 256  // completed assignments, one UNION ALL branch each
 	graphNodeBudget      = 8192 // graph-generated relational plan nodes
+	// Key columns in the select lists of all steps of the path searches. Each
+	// step has the key columns of every table its search reaches.
+	graphSearchColumnBudget = graphCandidateBudget * MaxKeyParts
 )
 
-type graphPlanBudget struct{ extensions, branches, nodes int }
+type graphPlanBudget struct{ extensions, branches, nodes, searchColumns int }
 
 func newGraphPlanBudget() graphPlanBudget {
-	return graphPlanBudget{extensions: graphCandidateBudget, branches: graphBranchBudget, nodes: graphNodeBudget}
+	return graphPlanBudget{extensions: graphCandidateBudget, branches: graphBranchBudget, nodes: graphNodeBudget, searchColumns: graphSearchColumnBudget}
 }
 
 // charge reserves cost units from one budget before the work is done. It also
@@ -110,7 +113,14 @@ type graphPatternPlanner struct {
 	// relations holds, in lower case, the table names the GRAPH_TABLE reads
 	// and the names of the CTEs made so far, which a new CTE must not take.
 	relations map[string]bool
-	exprs     *graphExprPlan
+	// aliases holds, in lower case, the table aliases and CTE names that the
+	// subqueries of the GRAPH_TABLE declare, and the qualifiers of its names.
+	aliases map[string]bool
+	// start is the alias of the scan of the start vertex in the searches, and
+	// startEdge and startArrival those of the scans of the first edge and the
+	// vertex it reaches, which the anchor of a search joins to it.
+	start, startEdge, startArrival string
+	exprs                          *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during

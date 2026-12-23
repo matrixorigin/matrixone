@@ -16,6 +16,7 @@ package plan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -258,6 +259,10 @@ func predicateUsesGroupKeys(pred *plan.Expr, keys []*plan.Expr) bool {
 // reaggregation. Each outer occurrence has a native row identity, so removing
 // the payload cannot merge duplicates. Compute positions before the join adds
 // demand for its own predicate columns.
+//
+// The same identity determines every column that stays, so the aggregate
+// hashes only the row ID: the payload, which can hold long strings, is carried
+// but not hashed and compared.
 func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32]int) ([]int32, int32) {
 	size := int32(len(n.GroupBy))
 	aliases, synthetic := builder.scalarReaggAliases[n.NodeId]
@@ -265,7 +270,18 @@ func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32
 		return nil, size
 	}
 	marker := builder.findPreservedOuterRowIDColRef(n.NodeId)
-	if marker == nil || marker.GetCol().RelPos != n.BindingTags[0] {
+	if marker == nil {
+		return nil, size
+	}
+	if col := marker.GetCol(); col.RelPos != n.BindingTags[0] {
+		// Over a CTE the row ID keeps the binding of its scan, at the same
+		// position in the group key. It still identifies the group, but the
+		// aliases do not follow that binding, so no column is dropped.
+		if col.ColPos >= 0 && col.ColPos < size && n.GroupBy[col.ColPos].GetCol() != nil &&
+			n.GroupBy[col.ColPos].GetCol().RelPos == col.RelPos && n.GroupBy[col.ColPos].GetCol().ColPos == col.ColPos &&
+			!fixedWidthHashKey(n) {
+			hashOnRowID(n, col.ColPos, size)
+		}
 		return nil, size
 	}
 	positions := make([]int32, size)
@@ -302,19 +318,53 @@ func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32
 		positions[i] = next
 		next++
 	}
+	rowID, keepKey := positions[marker.GetCol().ColPos], fixedWidthHashKey(n)
+	if !keepKey {
+		hashOnRowID(n, rowID, next)
+	}
 	if next == size {
 		return nil, size
 	}
-	if int32(len(n.GroupByHashKey)) == next {
-		n.GroupByHashKey = nil // All remaining columns are keys.
-	}
-	for i, pos := range n.GroupByHashKey {
-		n.GroupByHashKey[i] = positions[pos]
+	if keepKey {
+		if int32(len(n.GroupByHashKey)) == next {
+			n.GroupByHashKey = nil // All remaining columns are keys.
+		}
+		for i, pos := range n.GroupByHashKey {
+			n.GroupByHashKey[i] = positions[pos]
+		}
 	}
 	if hash.GetShuffle() {
 		hash.ShuffleColIdx = positions[hash.ShuffleColIdx]
 	}
 	return positions, next
+}
+
+// fixedWidthHashKey reports whether a hash key chosen before, by the
+// distribution pass or from a primary key, has only fixed-width columns. Such a
+// key, for example an integer primary key, hashes as fast as the row ID or
+// faster, so it stays. Without one, every group column is hashed, the row ID
+// among them.
+func fixedWidthHashKey(n *plan.Node) bool {
+	if len(n.GroupByHashKey) == 0 {
+		return false
+	}
+	for _, pos := range n.GroupByHashKey {
+		if pos < 0 || int(pos) >= len(n.GroupBy) || !types.T(n.GroupBy[pos].Typ.Id).IsFixedLen() {
+			return false
+		}
+	}
+	return true
+}
+
+// hashOnRowID makes the row ID at position rowID the only hash key of a
+// synthetic reaggregation that keeps count group columns, unless it is the only
+// one. The row ID determines every other group column, a hash key chosen before
+// included.
+func hashOnRowID(n *plan.Node, rowID, count int32) {
+	n.GroupByHashKey = nil
+	if count > 1 {
+		n.GroupByHashKey = []int32{rowID}
+	}
 }
 
 // existentialAggregateNeedsDependent checks the filter-to-root paths used by

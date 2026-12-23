@@ -78,7 +78,7 @@ class TestAsyncResultSet(unittest.TestCase):
 
         # Test iteration
         row_list = list(result)
-        self.assertEqual(len(row_list), 2)
+        self.assertEqual(row_list, rows[1:])
 
 
 class TestAsyncClientBasic(unittest.IsolatedAsyncioTestCase):

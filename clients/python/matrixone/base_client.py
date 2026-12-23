@@ -16,15 +16,75 @@
 Base client functionality for MatrixOne clients
 """
 
-# No imports needed for this module
+import operator
+from functools import cached_property
+from typing import Any, List, Optional, Tuple
 
 
-def insert_row_values(row, columns):
-    """One batch policy: first-row columns, missing NULL, no extra fields."""
+def insert_row_values(row, columns, *, allow_missing=False):
+    """Align rows by name. Only chained builder values allow implicit NULL."""
     unexpected = set(row) - set(columns)
     if unexpected:
         raise ValueError('unexpected INSERT columns: ' + ', '.join(sorted(unexpected)))
+    if not allow_missing:
+        missing = set(columns) - set(row)
+        if missing:
+            raise ValueError('missing INSERT columns: ' + ', '.join(sorted(missing)))
     return [row.get(column) for column in columns]
+
+
+class BufferedResult:
+    """One forward-only cursor over buffered rows for both client types."""
+
+    def __init__(self, columns: List[str], rows: List[Tuple[Any, ...]], affected_rows: int = 0):
+        self.columns = columns
+        self.rows = rows
+        self.affected_rows = affected_rows
+        self._cursor = 0  # Track current position in result set
+
+    def fetchall(self) -> List[Tuple[Any, ...]]:
+        """Fetch all remaining rows"""
+        remaining_rows = self.rows[self._cursor :]
+        self._cursor = len(self.rows)
+        return remaining_rows
+
+    def fetchone(self) -> Optional[Tuple[Any, ...]]:
+        """Fetch one row"""
+        return next(self, None)
+
+    def fetchmany(self, size: int = 1) -> List[Tuple[Any, ...]]:
+        """Fetch many rows"""
+        size = operator.index(size)
+        if size < 0:
+            raise ValueError('size must be non-negative')
+        start = self._cursor
+        end = min(start + size, len(self.rows))
+        rows = self.rows[start:end]
+        self._cursor = end
+        return rows
+
+    def scalar(self) -> Any:
+        """Get scalar value (first column of first row)"""
+        if self.rows and self.columns:
+            return self.rows[0][0]
+        return None
+
+    def keys(self):
+        """Get column names"""
+        return iter(self.columns)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._cursor >= len(self.rows):
+            raise StopIteration
+        row = self.rows[self._cursor]
+        self._cursor += 1
+        return row
+
+    def __len__(self):
+        return len(self.rows)
 
 
 class BaseMatrixOneClient:
@@ -61,6 +121,16 @@ class BaseMatrixOneClient:
     Note: This is an internal base class. Use Client or AsyncClient for
     actual database operations.
     """
+
+    @cached_property
+    def Base(self):
+        """Per-client declarative base used by create_all() and drop_all()."""
+        from .orm import declarative_base
+
+        return declarative_base()
+
+    def _schema_metadata(self, base_class):
+        return (self.Base if base_class is None else base_class).metadata
 
     def set_query_observer(self, observer=None):
         """Set a synchronous, optional callback receiving immutable QueryEvent.

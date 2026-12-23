@@ -35,6 +35,31 @@ from small_lookup s
 order by s.id;
 
 -- @case
+-- @desc: a value computed from the inner row keeps the scan as the RF probe
+-- @label:bvt
+explain select s.id, (select coalesce(b.v, 7) from big_pk b where b.id = s.lookup_id) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
+-- @desc: a GEOMETRY value keeps the scan as the RF probe
+-- @label:bvt
+explain select s.id, st_astext((select st_point(b.v, 2) from big_pk b where b.id = s.lookup_id)) as scalar_v
+from small_lookup s
+order by s.id;
+select s.id, st_astext((select st_point(b.v, 2) from big_pk b where b.id = s.lookup_id)) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
+-- @desc: the order of the join conditions does not cost the RF
+-- @label:bvt
+explain select s.id, (select b.v from big_pk b
+              where coalesce(b.v, 0) > s.min_v and b.id = s.lookup_id) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
 -- @desc: leading cluster-key RF prunes ranges while a non-PK row filter preserves exact semantics
 -- @label:bvt
 create table big_cluster(id bigint, cluster_key bigint, v bigint) cluster by(cluster_key);

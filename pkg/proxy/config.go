@@ -105,6 +105,12 @@ type Config struct {
 	// Connections above the avg*(1+tolerance) will be migrated to
 	// other CN servers. This value should be less than 1.
 	RebalanceTolerance float64 `toml:"rebalance-tolerance" user_setting:"advanced"`
+	// LoadAware breaks ties by proxy-wide connection counts and enables
+	// pool balancing for active, non-cached sessions.
+	// A missing setting enables both by default.
+	LoadAware *bool `toml:"load-aware" user_setting:"advanced"`
+	// ResourceAware uses CN heartbeat pressure when LoadAware is enabled.
+	ResourceAware *bool `toml:"resource-aware" user_setting:"advanced"`
 	// RebalancePolicy indicates that the rebalance policy, which could be active or
 	// passive currently. Active means that the connection transfer will be more proactive
 	// to make sure the sessions are balanced in all CN servers. Default value is "active".
@@ -259,8 +265,22 @@ func WithTest() Option {
 	}
 }
 
+func (c Config) loadAwareEnabled() bool {
+	return c.LoadAware == nil || *c.LoadAware
+}
+
+func (c Config) resourceAwareEnabled() bool {
+	return c.loadAwareEnabled() && (c.ResourceAware == nil || *c.ResourceAware)
+}
+
 // FillDefault fill the default config values of proxy server.
 func (c *Config) FillDefault() {
+	if c.ResourceAware == nil {
+		c.ResourceAware = new(true)
+	}
+	if c.LoadAware == nil {
+		c.LoadAware = new(true)
+	}
 	if c.ListenAddress == "" {
 		c.ListenAddress = defaultListenAddress
 	}
@@ -379,6 +399,16 @@ func (c *Config) Validate() error {
 }
 
 func dumpProxyConfig(cfg Config) (map[string]*logservicepb.ConfigItem, error) {
-	defCfg := Config{}
-	return util.DumpConfig(cfg, defCfg)
+	cfg.LoadAware = new(cfg.loadAwareEnabled())
+	cfg.ResourceAware = new(cfg.resourceAwareEnabled())
+	items, err := util.DumpConfig(cfg, Config{LoadAware: new(true), ResourceAware: new(true)})
+	// DumpConfig appends the pointed-to type. Keep the public scalar key stable.
+	for _, key := range []string{"config.loadaware", "config.resourceaware"} {
+		if item := items[key+".bool"]; item != nil {
+			delete(items, item.Name)
+			item.Name = key
+			items[key] = item
+		}
+	}
+	return items, err
 }
