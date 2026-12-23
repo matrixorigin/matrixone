@@ -19,6 +19,7 @@ import (
 	"io"
 	"iter"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,6 +28,7 @@ import (
 type objectStorageSemaphore struct {
 	upstream  ObjectStorage
 	semaphore chan struct{}
+	active    *atomic.Int64 // shared with sparse reads, never blocks ordinary operations
 }
 
 func newObjectStorageSemaphore(
@@ -42,6 +44,9 @@ func newObjectStorageSemaphore(
 func (o *objectStorageSemaphore) acquireContext(ctx context.Context) error {
 	select {
 	case o.semaphore <- struct{}{}:
+		if o.active != nil {
+			o.active.Add(1)
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -50,6 +55,9 @@ func (o *objectStorageSemaphore) acquireContext(ctx context.Context) error {
 
 func (o *objectStorageSemaphore) release() {
 	<-o.semaphore
+	if o.active != nil {
+		o.active.Add(-1)
+	}
 }
 
 var _ ObjectStorage = new(objectStorageSemaphore)

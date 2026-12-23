@@ -37,6 +37,7 @@ type publicationReadStorage struct {
 	opens      atomic.Int64
 	closes     atomic.Int64
 	beforeRead func(context.Context, *int64) error
+	afterClose func()
 }
 
 type publicationVectorCache struct {
@@ -81,13 +82,21 @@ func (s *publicationReadStorage) Read(ctx context.Context, key string, min, max 
 		return nil, err
 	}
 	s.opens.Add(1)
+	afterClose := s.afterClose
 	return &readCloser{
 		r: readerFunc(func(p []byte) (int, error) {
 			n, err := r.Read(p)
 			s.bytes.Add(int64(n))
 			return n, err
 		}),
-		closeFunc: func() error { s.closes.Add(1); return r.Close() },
+		closeFunc: func() error {
+			err := r.Close()
+			s.closes.Add(1)
+			if afterClose != nil {
+				afterClose()
+			}
+			return err
+		},
 	}, nil
 }
 
@@ -168,6 +177,8 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				}))
 			}
 			leaderBytes := storage.bytes.Load()
+			leaderClosed := make(chan struct{})
+			storage.afterClose = sync.OnceFunc(func() { close(leaderClosed) })
 			started := make(chan struct{})
 			release := make(chan struct{})
 			unblock = sync.OnceFunc(func() { close(release) })
@@ -188,6 +199,7 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				return fs.Read(ctx, leader)
 			}))
 			waitPendingPublicationSignal(t, "cache finalizer start", started, unblock)
+			storage.afterClose = nil
 			require.Equal(t, data[1024:1028], leader.Entries[0].Data)
 			require.Equal(t, int64(len(data)), storage.bytes.Load()-leaderBytes)
 			require.False(t, fs.ioMerger.IsMerging(fs.readMergeKey(leader)))
@@ -271,6 +283,9 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 					require.Len(t, vectorCache.last.Entries, 2)
 				}
 			}
+			// The finalizer can start before the fill goroutine runs its deferred
+			// Close. Keep publication blocked while checking reader lifetimes.
+			waitPendingPublicationSignal(t, "leader reader close", leaderClosed, unblock)
 			require.Equal(t, storage.opens.Load(), storage.closes.Load())
 			require.False(t, fs.ioMerger.IsMerging(fs.readMergeKey(follower)))
 			require.NoFileExists(t, diskPath)
