@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/odkueval"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	resultutil "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -99,9 +100,8 @@ func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 			}
 			require.NoError(t, vector.SetFixedAtNoTypeCheck(input.Vecs[9], 9, types.Rowid{0: 9}))
 			child.WithBatchs([]*batch.Batch{input})
-			arg.CountMatchedNoops = true
-			var published []uint64
-			arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+			var published []resultutil.ODKURows
+			arg.PublishODKURows = func(n resultutil.ODKURows) error { published = append(published, n); return nil }
 			require.NoError(t, arg.Prepare(proc))
 			out, err := arg.Call(proc)
 			require.NoError(t, err)
@@ -121,7 +121,7 @@ func TestODKUDirectRunsPreserveOwnerOrder(t *testing.T) {
 			out, err = arg.Call(proc)
 			require.NoError(t, err)
 			require.Nil(t, out.Batch)
-			require.Equal(t, []uint64{15}, published) // 3 inserts, 5 changes, 2 matched no-ops.
+			require.Equal(t, []resultutil.ODKURows{{Records: 10, Changed: 5, Unchanged: 2}}, published)
 		})
 	}
 }
@@ -148,7 +148,7 @@ func TestODKUMixedImagesAcrossBatches(t *testing.T) {
 	mixed.Vecs[8].GetGrouping().Add(1)
 	child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, prefix), mixed})
 	var affected uint64
-	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	arg.PublishODKURows = func(n resultutil.ODKURows) error { affected = n.Affected(false); return nil }
 	require.NoError(t, arg.Prepare(proc))
 	out, err := arg.Call(proc)
 	require.NoError(t, err)
@@ -200,7 +200,7 @@ func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
 		}
 		child.WithBatchs([]*batch.Batch{first, second})
 		var published []uint64
-		arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+		arg.PublishODKURows = func(n resultutil.ODKURows) error { published = append(published, n.Affected(false)); return nil }
 		require.NoError(t, arg.Prepare(proc))
 		out, err := arg.Call(proc)
 		if fail {
@@ -278,7 +278,7 @@ func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 					counter := &countedNoopColumn{ExpressionExecutor: arg.ctr.actions.assignments[0]}
 					arg.ctr.actions.assignments[0] = counter
 					published, publications := uint64(0), 0
-					arg.PublishAffectedRows = func(n uint64) error { published = n; publications++; return nil }
+					arg.PublishODKURows = func(n resultutil.ODKURows) error { published = n.Affected(false); publications++; return nil }
 					var encoded bytes.Buffer
 					for {
 						out, err := arg.Call(proc)
@@ -438,7 +438,7 @@ func TestODKUDirectNoopPublicationFailureAndCancellation(t *testing.T) {
 					require.NoError(t, err, "an unchanged snapshot needs no retained allocation")
 					require.Equal(t, int64(1), arg.ctr.lastOrdinal)
 					require.Zero(t, arg.ctr.actionRows.images.RowCount())
-					require.Zero(t, a.logicalAffected)
+					require.Zero(t, a.actionCounts.Affected(false))
 					return
 				} else if terminal == "native check" {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
@@ -455,7 +455,7 @@ func TestODKUDirectNoopPublicationFailureAndCancellation(t *testing.T) {
 					require.Equal(t, int64(1), arg.ctr.lastOrdinal)
 					require.Equal(t, int64(1), vector.GetFixedAtNoTypeCheck[int64](arg.ctr.actionRows.images.Vecs[3], 0))
 				}
-				require.Zero(t, a.logicalAffected)
+				require.Zero(t, a.actionCounts.Affected(false))
 			})
 		}
 	}
@@ -482,7 +482,7 @@ func TestODKUDuplicateRunsRHSWithInvalidInsertImage(t *testing.T) {
 	require.Equal(t, 1, counter.calls)
 	require.Equal(t, int64(1), arg.ctr.lastOrdinal)
 	require.Equal(t, int64(1), vector.GetFixedAtNoTypeCheck[int64](arg.ctr.actionRows.images.Vecs[3], 0))
-	require.Zero(t, a.logicalAffected)
+	require.Zero(t, a.actionCounts.Affected(false))
 }
 
 func TestODKUDirectNoopProbeDeclinesBeforeRHS(t *testing.T) {
@@ -511,10 +511,10 @@ func TestODKUDirectNoopProbeDeclinesBeforeRHS(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, done)
 			require.Zero(t, counter.calls)
-			before := a.logicalAffected
+			before := a.actionCounts.Affected(false)
 			require.NoError(t, arg.applyODKUAction(proc))
 			require.Equal(t, 1, counter.calls)
-			require.Equal(t, before+2, a.logicalAffected, "NaN with identical bits is SQL-unequal")
+			require.Equal(t, before+2, a.actionCounts.Affected(false), "NaN with identical bits is SQL-unequal")
 			require.Equal(t, int64(2), arg.ctr.lastOrdinal)
 		})
 	}

@@ -136,6 +136,27 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 	return target, ok
 }
 
+func nullSafeEqualityTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	// UPDATE compares the stored WKB, so both operands must use the same
+	// coordinate width. Ordinary spatial comparisons have separate semantics.
+	if len(inputs) == 2 {
+		g, other := inputs[0], inputs[1]
+		if g.Oid == types.T_any {
+			g, other = other, g
+		}
+		if g.Oid == types.T_geometry || g.Oid == types.T_geometry32 {
+			if other.Oid == types.T_any {
+				// Give a literal NULL its peer's WKB width and SRID metadata.
+				return newCheckResultWithCast(0, []types.Type{g, g})
+			}
+			if other.Oid == g.Oid {
+				return newCheckResultWithSuccess(0)
+			}
+		}
+	}
+	return equalityTypeCheck(overloads, inputs)
+}
+
 // equalityTypeCheck keeps equality and null-safe equality in a common physical
 // domain. Raising only scale can overflow the old coefficient representation.
 func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
@@ -193,7 +214,7 @@ var supportedOperators = []FuncNew{
 		functionId: NULL_SAFE_EQUAL,
 		class:      plan.Function_PRODUCE_NO_NULL,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    equalityTypeCheck,
+		checkFn:    nullSafeEqualityTypeCheck,
 
 		Overloads: []overload{
 			{
