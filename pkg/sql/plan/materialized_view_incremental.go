@@ -186,6 +186,14 @@ func buildMaterializedViewIncrementalBranchPlan(
 		// branch state to the already-bound target columns rather than a later
 		// branch's incidental alias.
 		outputName := outputCols[i].Name
+		if selectDistinct {
+			// SELECT DISTINCT creates one group per projection, in projection
+			// order. Bind by position: equivalent expressions, such as two
+			// spellings of one binary literal after canonical formatting, are
+			// still separate outputs.
+			spec.Groups[i].OutputColumn = outputName
+			continue
+		}
 		if groupIdx, found := groupBySQL[materializedViewIncrementalExprSQL(selectExpr.Expr)]; found {
 			if spec.Groups[groupIdx].OutputColumn != "" {
 				return nil, nil, ""

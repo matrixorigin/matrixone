@@ -74,6 +74,24 @@ select count(*)=3 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as
 drop materialized view backslash_binary_replay;
 drop materialized view backslash_binary;
 
+-- Public DDL formats equal binary literals identically. A FAST DISTINCT view
+-- must replay with one output per projection and keep maintaining both.
+create materialized view distinct_literals refresh fast on change as
+select distinct id k, _binary 'A' x, _binary 0x41 y from hex_src;
+-- @wait_expect(2, 30)
+select count(*)=3 and min(hex(x))='41' and min(hex(y))='41' as distinct_initial from distinct_literals;
+show create view distinct_literals;
+create materialized view `distinct_literals_replay` refresh fast on change as select distinct `id` as `k`, _binary 0x41 as `x`, _binary 0x41 as `y` from `mv_binary_literal`.`hex_src`;
+-- @wait_expect(2, 30)
+select count(*)=3 and min(hex(x))='41' and min(hex(y))='41' as distinct_replay_initial from distinct_literals_replay;
+insert into hex_src values (4);
+-- @wait_expect(2, 30)
+select count(*)=4 and max(hex(x))='41' and max(hex(y))='41' as distinct_maintained from distinct_literals;
+-- @wait_expect(2, 30)
+select count(*)=4 and max(hex(x))='41' and max(hex(y))='41' as distinct_replay_maintained from distinct_literals_replay;
+drop materialized view distinct_literals_replay;
+drop materialized view distinct_literals;
+
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

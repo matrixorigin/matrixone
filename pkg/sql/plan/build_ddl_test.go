@@ -2722,6 +2722,60 @@ func TestMaterializedViewIncrementalSpecRequiresCompleteSemantics(t *testing.T) 
 	}
 }
 
+// Public DDL formats equal binary literals identically. A FAST SELECT DISTINCT
+// view must still replay with one output per projection.
+func TestMaterializedViewDistinctEquivalentLiteralsReplay(t *testing.T) {
+	visibleColumns := func(def *plan.TableDef) []string {
+		var names []string
+		for _, col := range def.Cols {
+			if !col.Hidden {
+				names = append(names, col.Name)
+			}
+		}
+		return names
+	}
+	incrementalOutputs := func(t *testing.T, definition *mvdefinition.Definition) []string {
+		require.NotEmpty(t, definition.Incremental)
+		desc, err := mvdefinition.DecodeIncremental(definition.Incremental)
+		require.NoError(t, err)
+		outputs := make([]string, len(desc.Groups))
+		for i, group := range desc.Groups {
+			outputs[i] = group.OutputColumn
+		}
+		return outputs
+	}
+	for _, tc := range []struct{ name, second string }{
+		{name: "equivalent", second: "_binary 0x41"},
+		{name: "distinct_value", second: "_binary 0x42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, def := range mock.ctxt.tables {
+				def.DbName = "tpch"
+				def.DbId = 1
+			}
+			name := "mv_distinct_" + tc.name
+			created, err := runOneStmt(mock, t, "create materialized view "+name+
+				" refresh fast on change as select distinct n_nationkey k, _binary 'A' x, "+tc.second+" y from nation")
+			require.NoError(t, err)
+			createdDef := created.GetDdl().GetCreateView().GetTableDef()
+			definition, err := mvdefinition.Decode(mvdefinition.PropertyValue(createdDef, mvdefinition.Property), false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"k", "x", "y"}, incrementalOutputs(t, definition))
+
+			replayName := name + "_replay"
+			replayDDL := strings.Replace(definition.CreateSQL, name, replayName, 1)
+			replayed, err := runOneStmt(mock, t, replayDDL)
+			require.NoError(t, err, replayDDL)
+			replayedDef := replayed.GetDdl().GetCreateView().GetTableDef()
+			replayedDefinition, err := mvdefinition.Decode(mvdefinition.PropertyValue(replayedDef, mvdefinition.Property), false)
+			require.NoError(t, err)
+			require.Equal(t, visibleColumns(createdDef), visibleColumns(replayedDef))
+			require.Equal(t, []string{"k", "x", "y"}, incrementalOutputs(t, replayedDefinition))
+		})
+	}
+}
+
 func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"select distinct service, 42 tag from events", 1)
