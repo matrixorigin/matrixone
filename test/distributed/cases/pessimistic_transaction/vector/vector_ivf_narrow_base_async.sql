@@ -11,14 +11,17 @@
 -- CDC consumer could never apply the delta.
 --
 -- Each index is built and maintained entirely by the CDC consumer (first iteration runs
--- the InitSQL build, later inserts/updates ride the delta path). Shared sleep(30) windows
--- let the 10s-tick consumer settle for all four indexes at once.
+-- the InitSQL build, later inserts/updates ride the delta path). Wait for each snapshot
+-- and subsequent DML commit before checking the ordered results.
 --
 -- Two well-separated clusters [1..5]/[50..54] and cluster-center query points keep every
 -- top-k distance distinct (no ties) so the result is deterministic for every narrow type;
 -- integer values 1..55 are exact in bf16/f16 and in int8/uint8 range, so the narrow base
 -- stores them without ambiguity. Queries are `ORDER BY l2_distance LIMIT k` with no
 -- secondary sort key so the ivfflat index pushdown (ivf_search) actually fires.
+drop database if exists ivf_narrow_base_async;
+create database ivf_narrow_base_async;
+use ivf_narrow_base_async;
 SET probe_limit=10;
 
 create table nbf(a int primary key, v vecbf16(4));
@@ -38,7 +41,14 @@ insert into nu8 values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,5
 create index xu8 using ivfflat on nu8(v) lists=2 op_type 'vector_l2_ops' ASYNC;
 
 -- 1) initial async build (CDC reindex InitSQL). Low cluster -> 1,2,3 ; high -> 6,5,4.
-select sleep(30);
+-- InitSQL can finish before the first nonempty snapshot watermark is published.
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and cast(substring_index(l.watermark, '-', 1) as unsigned) > 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nbf order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
@@ -51,11 +61,32 @@ select a from nu8 order by l2_distance(v,'[54,54,54,54]') limit 3;
 -- 2) incremental rows ride the CDC delta path through the narrow-base extract +
 --    serialize. Row 7=[2,2,2,2] joins the low cluster (now 1,7,2) and row 8=[53,53,53,53]
 --    the high cluster (now 6,8,5) -- their appearance proves the delta path indexed them.
+set @before_dml = (select watermark from change_watermark() w);
 insert into nbf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nhf values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into ni8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
 insert into nu8 values (7,'[2,2,2,2]'),(8,'[53,53,53,53]');
-select sleep(30);
+set @after_dml = (select watermark from change_watermark() w);
+set @nbf_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nbf', @before_dml, @after_dml) c where change_type = 'insert' and a = 7);
+set @nhf_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nhf', @before_dml, @after_dml) c where change_type = 'insert' and a = 7);
+set @ni8_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'ni8', @before_dml, @after_dml) c where change_type = 'insert' and a = 7);
+set @nu8_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nu8', @before_dml, @after_dml) c where change_type = 'insert' and a = 7);
+-- A visible index write can leave its job Running if the completion update matched zero rows.
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select relname from (
+select t.relname, l.watermark, case
+when t.relname = 'nbf' and l.job_name = 'index_xbf' then @nbf_commit
+when t.relname = 'nhf' and l.job_name = 'index_xhf' then @nhf_commit
+when t.relname = 'ni8' and l.job_name = 'index_xi8' then @ni8_commit
+when t.relname = 'nu8' and l.job_name = 'index_xu8' then @nu8_commit
+end as target_ts
+from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+) jobs where (cast(substring_index(watermark, '-', 1) as unsigned), cast(substring_index(watermark, '-', -1) as unsigned))
+>= (cast(substring_index(target_ts, '-', 1) as unsigned), cast(substring_index(target_ts, '-', -1) as unsigned))
+order by relname;
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nbf order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
@@ -69,11 +100,31 @@ select a from nu8 order by l2_distance(v,'[54,54,54,54]') limit 3;
 --    must re-extract + re-bucket the narrow vector. Query the LOW cluster center [1,1,1,1]:
 --    row 1 has LEFT it, so the top-3 is now 7,2,3 (row 1 absent) -- proving the delta UPDATE
 --    moved it.
+set @before_dml = (select watermark from change_watermark() w);
 update nbf set v = '[55,55,55,55]' where a = 1;
 update nhf set v = '[55,55,55,55]' where a = 1;
 update ni8 set v = '[55,55,55,55]' where a = 1;
 update nu8 set v = '[55,55,55,55]' where a = 1;
-select sleep(30);
+set @after_dml = (select watermark from change_watermark() w);
+set @nbf_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nbf', @before_dml, @after_dml) c where change_type = 'insert' and a = 1);
+set @nhf_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nhf', @before_dml, @after_dml) c where change_type = 'insert' and a = 1);
+set @ni8_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'ni8', @before_dml, @after_dml) c where change_type = 'insert' and a = 1);
+set @nu8_commit = (select commit_ts from table_changes('ivf_narrow_base_async', 'nu8', @before_dml, @after_dml) c where change_type = 'insert' and a = 1);
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select relname from (
+select t.relname, l.watermark, case
+when t.relname = 'nbf' and l.job_name = 'index_xbf' then @nbf_commit
+when t.relname = 'nhf' and l.job_name = 'index_xhf' then @nhf_commit
+when t.relname = 'ni8' and l.job_name = 'index_xi8' then @ni8_commit
+when t.relname = 'nu8' and l.job_name = 'index_xu8' then @nu8_commit
+end as target_ts
+from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+) jobs where (cast(substring_index(watermark, '-', 1) as unsigned), cast(substring_index(watermark, '-', -1) as unsigned))
+>= (cast(substring_index(target_ts, '-', 1) as unsigned), cast(substring_index(target_ts, '-', -1) as unsigned))
+order by relname;
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from ni8 order by l2_distance(v,'[1,1,1,1]') limit 3;
@@ -83,3 +134,4 @@ drop table nbf;
 drop table nhf;
 drop table ni8;
 drop table nu8;
+drop database ivf_narrow_base_async;
