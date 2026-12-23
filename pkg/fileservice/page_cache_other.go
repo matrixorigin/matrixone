@@ -20,3 +20,10 @@ import "os"
 
 func fadviseDontNeed(_ *os.File, _ int64, _ int64) {
 }
+
+func stagedFile(_ string) os.FileInfo {
+	return nil
+}
+
+func fadviseDontNeedPublished(_ string, _ os.FileInfo, _ int64, _ int64) {
+}
