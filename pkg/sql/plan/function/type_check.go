@@ -801,6 +801,17 @@ func logicalContextTypeMatch(overloads []overload, inputs []types.Type, acceptBi
 	return newCheckResultWithCast(matched.idx, finalTypes)
 }
 
+// binaryTypeMatch keeps encoded overload 0 for persisted release expressions.
+// Fresh name binding selects overload 1 and retains each source string's byte
+// domain instead of coercing wide BLOB values through VARCHAR first.
+func binaryTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	matched := stringDomainFixedTypeMatch(overloads[1:], inputs)
+	if matched.status == succeedMatched || matched.status == succeedWithCast {
+		matched.idx++
+	}
+	return matched
+}
+
 // stringDomainFixedTypeMatch keeps every MySQL string input in its original
 // OID/width/charset while applying the ordinary fixed matcher to control
 // arguments. Varlena string executors can consume every string family; casting
@@ -1786,6 +1797,7 @@ func initFixed1() {
 		{types.T_float64, types.T_uint32, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_uint64, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_float32, types.T_float64, types.T_float64},
+		{types.T_float64, types.T_time, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal64, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal128, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal256, types.T_float64, types.T_float64},
@@ -1897,6 +1909,7 @@ func initFixed1() {
 		{types.T_time, types.T_uint16, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_uint32, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_uint64, types.T_decimal64, types.T_decimal64},
+		{types.T_time, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_time, types.T_decimal64, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		{types.T_time, types.T_char, types.T_time, types.T_time},

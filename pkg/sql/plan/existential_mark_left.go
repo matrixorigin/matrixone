@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"maps"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -53,8 +55,32 @@ func (builder *QueryBuilder) rewriteSmallOuterExistentialMarks(rootID int32) boo
 	if len(marks) == 0 {
 		return false
 	}
-	builder.replaceColumnsInTree(rootID, marks)
+	builder.replaceExistentialMarks(rootID, marks)
 	return true
+}
+
+// replaceExistentialMarks replaces the marks in the subtree of nodeID. A scalar
+// reaggregation groups by the marks of its input and outputs them under their
+// own references (scalarReaggAliases), so nothing above it changes. It returns
+// the marks that the subtree outputs that way.
+func (builder *QueryBuilder) replaceExistentialMarks(nodeID int32, marks map[[2]int32]*plan.Expr) map[[2]int32]bool {
+	node := builder.qry.Nodes[nodeID]
+	kept := make(map[[2]int32]bool)
+	for _, child := range node.Children {
+		maps.Copy(kept, builder.replaceExistentialMarks(child, marks))
+	}
+	visible := marks
+	if len(kept) != 0 {
+		visible = maps.Clone(marks)
+		maps.DeleteFunc(visible, func(ref [2]int32, _ *plan.Expr) bool { return kept[ref] })
+	}
+	replaceColumnsForNode(node, visible)
+	for _, alias := range builder.scalarReaggAliases[nodeID] {
+		if marks[alias.ref] != nil {
+			kept[alias.ref] = true
+		}
+	}
+	return kept
 }
 
 func (builder *QueryBuilder) collectSmallOuterExistentialMarks(nodeID int32, marks map[[2]int32]*plan.Expr) {
@@ -222,13 +248,4 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 	node.BindingTags = nil
 	node.MarkExistenceOnly = false
 	return markTag, markExpr
-}
-
-// replaceColumnsInTree substitutes columns in every node of a plan tree.
-func (builder *QueryBuilder) replaceColumnsInTree(nodeID int32, columns map[[2]int32]*plan.Expr) {
-	node := builder.qry.Nodes[nodeID]
-	for _, child := range node.Children {
-		builder.replaceColumnsInTree(child, columns)
-	}
-	replaceColumnsForNode(node, columns)
 }

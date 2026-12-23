@@ -180,7 +180,7 @@ func scanTypeSwitches(t *testing.T, root string, families map[string][]string) (
 	for name := range typeSwitchPredicateFamilies {
 		candidates = append(candidates, []byte(name))
 	}
-	err := filepath.Walk(filepath.Join(root, "pkg"), func(path string, info os.FileInfo, err error) error {
+	err := filepath.WalkDir(filepath.Join(root, "pkg"), func(path string, info os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

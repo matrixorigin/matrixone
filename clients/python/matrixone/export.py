@@ -260,13 +260,7 @@ def _build_csv_export_sql(
 
     sql_parts.extend(options)
 
-    # Note: HEADER option not yet supported in MatrixOne
-    if header:
-        warnings.warn(
-            "header=True is not yet supported by MatrixOne's INTO OUTFILE. "
-            "Headers will not be included in the output.",
-            UserWarning,
-        )
+    sql_parts.append("HEADER 'true'" if header else "HEADER 'false'")
 
     return query_sql + '\n' + ' '.join(sql_parts)
 
@@ -350,7 +344,7 @@ class ExportManager:
             sep: Field separator/delimiter (default: ',')
             quotechar: Character to quote fields containing special characters
             lineterminator: Line terminator (default: '\\n')
-            header: Include column headers (not yet supported by MatrixOne)
+            header: Include column headers
             **kwargs: Reserved for future options
 
         Returns:
@@ -392,7 +386,6 @@ class ExportManager:
             - Requires server support for explicit OUTFILE FORMAT, also used by to_jsonl().
             - sep and quotechar can be used together
             - path/sep/quotechar/lineterminator must not contain NUL or backslashes; use actual tabs for TSV
-            - header=True is not yet supported by MatrixOne
         """
         # Build SQL
         _validate_csv_params(sep, quotechar, lineterminator)
@@ -487,7 +480,7 @@ class ExportManager:
             sep: Field separator/delimiter (default: ',')
             quotechar: Character to quote fields containing special characters
             lineterminator: Line terminator (default: '\\n')
-            header: Include column headers (not yet supported by MatrixOne)
+            header: Include column headers
             **kwargs: Reserved for future options
 
         Returns:
@@ -692,7 +685,7 @@ class AsyncExportManager:
             sep: Field separator/delimiter (default: ',')
             quotechar: Character to quote fields containing special characters
             lineterminator: Line terminator (default: '\\n')
-            header: Include column headers (not yet supported by MatrixOne)
+            header: Include column headers
             **kwargs: Reserved for future options
 
         Returns:

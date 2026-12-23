@@ -128,7 +128,10 @@ type LocalDisttaeDataSource struct {
 	rc struct {
 		prefetchDisabled bool
 		// fewBlocks disables the whole-object prefetch of a scan of fewer than 4 blocks.
-		fewBlocks           bool
+		fewBlocks bool
+		// singleBlockScan disables object-level column prefetch when the full scan
+		// reliably selects only one persisted block.
+		singleBlockScan     bool
 		batchPrefetchCursor int
 		prefetch            readutil.ScanPrefetch
 		WorkspaceLocked     bool
@@ -214,6 +217,18 @@ func (ls *LocalDisttaeDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
 	// original block order can read whole objects that the scan will skip.
 	ls.rc.fewBlocks = ls.rangeSlice.Len() < 4
 	ls.rc.prefetchDisabled = len(orderby) > 0 && ls.Limit == 0
+}
+
+func (ls *LocalDisttaeDataSource) SetSingleBlockScan(single bool) {
+	ls.rc.singleBlockScan = single
+}
+
+func (ls *LocalDisttaeDataSource) BoundedColumnPrefetch(ctx context.Context) bool {
+	return ls.rc.singleBlockScan && len(ls.OrderBy) == 0 && !ls.rc.prefetchDisabled && !readutil.IsPartialScanScope(ctx)
+}
+
+func (ls *LocalDisttaeDataSource) PrefetchInitializedForTest() bool {
+	return ls.rc.prefetch.InitializedForTest()
 }
 
 func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
@@ -527,7 +542,7 @@ func (ls *LocalDisttaeDataSource) Next(
 			}
 
 			info = ls.rangeSlice.Get(ls.rangesCursor)
-			if !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+			if ls.columnPrefetchAllowed(ctx) {
 				ls.rc.prefetch.Reach(ctx, ls.fs, info, seqNums)
 			}
 			ls.rangesCursor++
@@ -1885,13 +1900,21 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []u
 		ctx, policy, seqNums, ls.rangeSlice, n, ls.rangesCursor, ls.rangesCursor, begin, end)
 }
 
+func (ls *LocalDisttaeDataSource) columnPrefetchAllowed(ctx context.Context) bool {
+	return !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && !ls.rc.singleBlockScan &&
+		fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch)
+}
+
 // prefetchPolicy returns the scan's file service policy, and false when the
 // scan prefetches nothing.
 func (ls *LocalDisttaeDataSource) prefetchPolicy(ctx context.Context) (fileservice.Policy, bool) {
+	if ls.rc.prefetchDisabled {
+		return 0, false
+	}
 	policy := fileservice.GetFileServicePolicy(ctx)
 	columns := policy.Any(fileservice.ColumnPrefetch)
-	// An ordered scan prefetches no columns.
-	if ls.rc.prefetchDisabled || columns && len(ls.OrderBy) > 0 || ls.rc.fewBlocks && !columns {
+	// An ordered scan or confirmed single-block point scan prefetches no object columns.
+	if columns && (len(ls.OrderBy) > 0 || ls.rc.singleBlockScan) || ls.rc.fewBlocks && !columns {
 		return policy, false
 	}
 	return policy, true
