@@ -193,6 +193,113 @@ func addLoadAwareTestSession(t *testing.T, r *rebalancer, node string, hash Labe
 	r.connManager.connect(cn, tu)
 }
 
+type loadAwareTestGroup struct {
+	node     string
+	hash     LabelHash
+	count    int
+	requests uint64
+}
+
+func TestLoadAwareTiedSources(t *testing.T) {
+	for _, eligible := range []string{"a", "b"} {
+		blocked := "a"
+		if eligible == "a" {
+			blocked = "b"
+		}
+		t.Run("active eligible "+eligible, func(t *testing.T) {
+			// Both sources have two active sessions. Only eligible can move
+			// to c: g1 is at its limit there, but g2 has room.
+			testLoadAwareTiedSources(t, true, eligible, []loadAwareTestGroup{
+				{blocked, "g1", 2, 10}, {blocked, "g2", 2, 0},
+				{eligible, "g2", 2, 10}, {eligible, "g2", 2, 0},
+				{"c", "g1", 2, 0}, {"c", "g2", 2, 0},
+			})
+		})
+		t.Run("idle eligible "+eligible, func(t *testing.T) {
+			// Both sources have two connections, but blocked's occasional
+			// requests qualify for neither active nor idle migration.
+			testLoadAwareTiedSources(t, false, eligible, []loadAwareTestGroup{
+				{blocked, "g", 2, 1}, {eligible, "g", 2, 0},
+			})
+		})
+	}
+	t.Run("active source UUID tie", func(t *testing.T) {
+		testLoadAwareTiedSources(t, true, "a", []loadAwareTestGroup{
+			{"a", "g", 2, 10}, {"b", "g", 2, 10},
+		})
+	})
+	t.Run("idle source UUID tie", func(t *testing.T) {
+		testLoadAwareTiedSources(t, false, "a", []loadAwareTestGroup{
+			{"a", "g", 2, 0}, {"b", "g", 2, 0},
+		})
+	})
+	t.Run("no feasible active source", func(t *testing.T) {
+		testLoadAwareTiedSources(t, true, "", []loadAwareTestGroup{
+			{"a", "g1", 2, 10}, {"b", "g2", 2, 10},
+			{"a", "g3", 2, 0}, {"b", "g3", 2, 0},
+			{"c", "g1", 2, 0}, {"c", "g2", 2, 0},
+		})
+	})
+	t.Run("no idle source", func(t *testing.T) {
+		testLoadAwareTiedSources(t, false, "", []loadAwareTestGroup{
+			{"a", "g", 2, 1}, {"b", "g", 2, 1},
+		})
+	})
+}
+
+func testLoadAwareTiedSources(t *testing.T, active bool, source string, groups []loadAwareTestGroup) {
+	m := newConnManager()
+	q := make(chan transferRequest, 8)
+	r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
+	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+	withLoadBalancing(nil)(r)
+	ids := []string{"a", "b", "c"}
+	id := poolKey(ids)
+	p := newPoolLoad(ids)
+	for _, g := range groups {
+		for range g.count {
+			addLoadAwareTestSession(t, r, g.node, g.hash, g.requests)
+		}
+	}
+	for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+		p.add(s, 2)
+	}
+	history := r.balancePool(id, p, poolHistory{}, 2)
+	for _, s := range p.sessions {
+		require.Nil(t, s.t.activeMove.Load(), "active moves require two observations")
+	}
+	if active && source != "" {
+		require.Equal(t, source, history.hot)
+		require.Equal(t, "c", history.cold)
+		require.Empty(t, q)
+		history = r.balancePool(id, p, history, 2)
+		require.False(t, history.cooldown.IsZero())
+		require.Equal(t, history, r.balancePool(id, p, history, 2))
+		moved := 0
+		for _, s := range p.sessions {
+			if plan := s.t.claimActiveMove(); plan != nil {
+				require.Equal(t, source, plan.source)
+				require.Equal(t, "c", plan.target)
+				require.True(t, s.t.validMove(plan))
+				moved++
+			}
+		}
+		require.Equal(t, 1, moved)
+		require.Empty(t, q)
+		return
+	}
+	require.Empty(t, history)
+	if source == "" {
+		require.Empty(t, q)
+		return
+	}
+	require.Len(t, q, 1)
+	move := (<-q).move
+	require.Equal(t, source, move.source)
+	require.Equal(t, "c", move.target)
+	require.False(t, move.active)
+}
+
 func TestLoadAwareNoBorrowedReservation(t *testing.T) {
 	m := newConnManager()
 	m.pending = make(map[string]int)

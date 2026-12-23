@@ -190,45 +190,53 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-func hottest(counts map[string]int) (hot string) {
-	for id, n := range counts {
-		if hot == "" || n > counts[hot] || n == counts[hot] && id < hot {
-			hot = id
-		}
-	}
-	return
-}
-
-// Rank destinations that can receive at least one selected source session.
-// The idle path also preserves per-label count balance.
-func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, source string, minRequests uint64, active bool) string {
+// Consider only the busiest sources, but break ties among sources that have
+// a feasible destination. Group their candidate sessions in one pass.
+func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, active bool) (string, string) {
 	counts := p.total
 	if active {
 		counts = p.active
 	}
-	if counts[source] < 2 {
-		return ""
+	peak, floor := 0, len(p.sessions)
+	for _, n := range counts {
+		peak = max(peak, n)
+		floor = min(floor, n)
+	}
+	if peak-floor < 2 {
+		return "", ""
 	}
 
+	groupsBySource := make(map[string]map[LabelHash]struct{})
+	var sources []string
+	for _, s := range p.sessions {
+		if counts[s.source] != peak || (active && s.requests < minRequests) || (!active && s.requests != 0) {
+			continue
+		}
+		groups := groupsBySource[s.source]
+		if groups == nil {
+			groups = make(map[LabelHash]struct{})
+			groupsBySource[s.source] = groups
+			sources = append(sources, s.source)
+		}
+		groups[s.hash] = struct{}{}
+	}
+	sort.Strings(sources)
+	for _, source := range sources {
+		if target := r.loadDestination(p, limits, counts, source, groupsBySource[source], active); target != "" {
+			return source, target
+		}
+	}
+	return "", ""
+}
+
+// Rank destinations that can receive at least one selected source session.
+// The idle path also preserves per-label count balance.
+func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool) string {
 	health := r.health.Load()
-	var groups map[LabelHash]struct{}
 	var target string
 	for id, n := range counts {
 		if counts[source]-n < 2 || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
 			continue
-		}
-		// Build the source groups only when a destination could improve the
-		// balance. Balanced pools need no additional session scan.
-		if groups == nil {
-			groups = make(map[LabelHash]struct{})
-			for _, s := range p.sessions {
-				if s.source == source && (active && s.requests >= minRequests || !active && s.requests == 0) {
-					groups[s.hash] = struct{}{}
-				}
-			}
-			if len(groups) == 0 {
-				return ""
-			}
 		}
 		for h := range groups {
 			g := p.groups[h]
@@ -262,8 +270,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot := hottest(p.active)
-	cold := r.loadDestination(p, limits, hot, minRequests, true)
+	hot, cold := r.loadPair(p, limits, minRequests, true)
 	if cold != "" {
 		if prev.hot != hot || prev.cold != cold {
 			return poolHistory{hot: hot, cold: cold}
@@ -279,8 +286,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot = hottest(p.total)
-	cold = r.loadDestination(p, limits, hot, minRequests, false)
+	hot, cold = r.loadPair(p, limits, minRequests, false)
 	if cold == "" {
 		return poolHistory{}
 	}
