@@ -503,5 +503,22 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
 			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
 		}
+		exec("create table mixed(a varchar(20), b varchar(20) collate utf8_general_ci) default charset=latin1")
+		var metadata string
+		require.NoError(t, db.QueryRowContext(ctx, "select group_concat(concat(character_set_name, ':', collation_name) order by ordinal_position) from information_schema.columns where table_schema='prefix_headers' and table_name='mixed'").Scan(&metadata))
+		require.Equal(t, "latin1:latin1_swedish_ci,utf8:utf8_general_ci", metadata)
+
+		exec("set sql_mode='ANSI_QUOTES'")
+		for i, quote := range []string{"\x60", `"`} {
+			for j, gap := range []string{"", " "} {
+				name := fmt.Sprintf("quoted%d%d", i, j)
+				body := "SELECT i AS k FROM " + quote + "demo_index_plain" + quote
+				exec("CREATE VIEW " + quote + name + quote + gap + "AS " + body + gap + "WITH LOCAL CHECK OPTION")
+				var def, option string
+				require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+				require.Equal(t, "LOCAL", option, name)
+				require.Equal(t, body, def, name)
+			}
+		}
 	})
 }
