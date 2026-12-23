@@ -68,6 +68,7 @@ type container struct {
 	domainEmpty               bool
 	// selection is the scan's selected-output machinery (selection.go).
 	selection selectionState
+	having    groupHavingState
 }
 
 type TableScan struct {
@@ -92,6 +93,8 @@ type TableScan struct {
 	// DictOutput keeps dictionary-coded columns coded in the batches the
 	// scan returns: set when its consumer reads DICT vectors natively.
 	DictOutput bool
+	// GroupHaving drops the rows of groups that fail the HAVING above.
+	GroupHaving *GroupHaving
 
 	vm.OperatorBase
 	colexec.Projection
@@ -228,6 +231,7 @@ func (tableScan *TableScan) Release() {
 func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	tableScan.ctr.readerStartupMeasured = false
 	tableScan.releaseLocalDomains()
+	tableScan.resetGroupHaving()
 	allocSize := int64(0)
 	allocSize += int64(tableScan.ctr.maxAllocSize)
 	if tableScan.ProjectList != nil {
@@ -286,6 +290,7 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.columnUsesReady = false
 
 	tableScan.releaseLocalDomains()
+	tableScan.ctr.having.free()
 	tableScan.ctr.selection.free(tableScan.mp(proc))
 	if tableScan.ctr.buf != nil {
 		// The output vectors were created with the scan's output pool.

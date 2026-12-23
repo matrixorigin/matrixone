@@ -78,6 +78,12 @@ func (b *BlockInfo) IsSorted() bool {
 	return b.ObjectFlags&ObjectFlag_Sorted != 0
 }
 
+// HasKeyRuns reports whether the scan that listed this block found that no
+// other object holds a key from inside the key range of the block's object.
+func (b *BlockInfo) HasKeyRuns() bool {
+	return b.ObjectFlags&ObjectFlag_KeyRuns != 0
+}
+
 func (b *BlockInfo) IsCNCreated() bool {
 	return b.ObjectFlags&ObjectFlag_CNCreated != 0
 }

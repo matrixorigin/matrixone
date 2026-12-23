@@ -307,6 +307,15 @@ type reader struct {
 	// every core would otherwise contend on for each read; see
 	// perfcounter.Batch. Close flushes it.
 	counters perfcounter.Batch
+
+	// keyRuns belongs to the last batch: see engine.KeyRunReader.
+	keyRuns bool
+}
+
+var _ engine.KeyRunReader = (*reader)(nil)
+
+func (r *reader) LastReadHasKeyRuns() bool {
+	return r.keyRuns
 }
 
 type mergeReader struct {
@@ -774,6 +783,7 @@ func (r *reader) read(
 	// borrowed columns aliased.
 	outBatch.CleanOnlyData()
 	readerFilter.ReleasePins()
+	r.keyRuns = false
 
 	var dataState engine.DataState
 	var blkInfo *objectio.BlockInfo
@@ -1059,6 +1069,8 @@ func (r *reader) read(
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
 		outBatch.GetVector(int32(r.columns.indexOfFirstSortedColumn)).SetSorted(true)
 	}
+	// Row filters and deletes only remove rows, so the claim survives them.
+	r.keyRuns = blkInfo.HasKeyRuns() && r.orderByLimit == nil
 
 	if readerFilter != nil && !lateMaterialized && !outBatch.IsEmpty() {
 		if _, err = readerFilter.Apply(outBatch, nil); err != nil {

@@ -265,6 +265,14 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 		}
+		if tableScan.GroupHaving != nil {
+			if err = tableScan.applyGroupHaving(proc); err != nil {
+				return vm.CancelResult, err
+			}
+			if tableScan.ctr.buf.IsEmpty() {
+				continue
+			}
+		}
 		break
 	}
 
