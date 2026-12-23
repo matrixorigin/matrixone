@@ -33,24 +33,12 @@ select id, e / d, d / e, e div d, d div e from t order by id;
 2  ¦  2.0  ¦  0.5  ¦  2  ¦  0  𝄀
 3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
 4  ¦  null  ¦  null  ¦  null  ¦  null
-select id, e / f, f / e, e div f, f div e from t order by id;
-➤ id[4,32,0]  ¦  e / f[8,53,31]  ¦  f / e[8,53,31]  ¦  e div f[-5,64,0]  ¦  f div e[-5,64,0]  𝄀
-1  ¦  2.0  ¦  0.5  ¦  2  ¦  0  𝄀
-2  ¦  1.0  ¦  1.0  ¦  1  ¦  1  𝄀
-3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
-4  ¦  null  ¦  null  ¦  null  ¦  null
-select id, e / g, g / e, e div g, g div e from t order by id;
-➤ id[4,32,0]  ¦  e / g[8,53,31]  ¦  g / e[8,53,31]  ¦  e div g[-5,64,0]  ¦  g div e[-5,64,0]  𝄀
-1  ¦  4.0  ¦  0.25  ¦  4  ¦  0  𝄀
-2  ¦  0.5  ¦  2.0  ¦  0  ¦  2  𝄀
-3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
-4  ¦  null  ¦  null  ¦  null  ¦  null
-select id, e / v, v / e, e div v, v div e from t order by id;
-➤ id[4,32,0]  ¦  e / v[8,53,31]  ¦  v / e[8,53,31]  ¦  e div v[-5,64,0]  ¦  v div e[-5,64,0]  𝄀
-1  ¦  0.25  ¦  4.0  ¦  0  ¦  4  𝄀
-2  ¦  0.8  ¦  1.25  ¦  0  ¦  1  𝄀
-3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
-4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / f, f / e, e / g, g / e, e / v, v / e from t order by id;
+➤ id[4,32,0]  ¦  e / f[8,53,31]  ¦  f / e[8,53,31]  ¦  e / g[8,53,31]  ¦  g / e[8,53,31]  ¦  e / v[8,53,31]  ¦  v / e[8,53,31]  𝄀
+1  ¦  2.0  ¦  0.5  ¦  4.0  ¦  0.25  ¦  0.25  ¦  4.0  𝄀
+2  ¦  1.0  ¦  1.0  ¦  0.5  ¦  2.0  ¦  0.8  ¦  1.25  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0.0  ¦  null  ¦  0.0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
 select id, e / bt, bt / e, e div bt, bt div e from t order by id;
 ➤ id[4,32,0]  ¦  e / bt[8,53,31]  ¦  bt / e[8,53,31]  ¦  e div bt[-5,64,0]  ¦  bt div e[-5,64,0]  𝄀
 1  ¦  0.14285714285714285  ¦  7.0  ¦  0  ¦  7  𝄀
@@ -120,6 +108,107 @@ execute p using @a, @a, @a, @a;
 7  ¦  2  ¦  2  ¦  3  ¦  0  𝄀
 14  ¦  4  ¦  4  ¦  5  ¦  0
 deallocate prepare p;
+create table x (id int primary key, e enum('a','b','c'), u bigint unsigned, u4 int unsigned, bt bit(64));
+insert into x values (1, 'a', 9223372036854775807, 4294967295, 9223372036854775807), (2, 'a', 9223372036854775808, 0, 9223372036854775808), (3, 'a', 18446744073709551615, 1, 18446744073709551615), (4, 'b', 18446744073709551615, 2, 18446744073709551615), (5, 'c', 1, 3, 1), (6, null, 1, 1, 1), (7, 'c', null, null, null), (8, 'c', 0, 0, 0);
+select id, u div e, e div u, u4 div e, e div u4, bt div e, e div bt from x order by id;
+➤ id[4,32,0]  ¦  u div e[-5,64,0]  ¦  e div u[-5,64,0]  ¦  u4 div e[-5,64,0]  ¦  e div u4[-5,64,0]  ¦  bt div e[-5,64,0]  ¦  e div bt[-5,64,0]  𝄀
+1  ¦  9223372036854775807  ¦  0  ¦  4294967295  ¦  0  ¦  9223372036854775807  ¦  0  𝄀
+2  ¦  9223372036854775808  ¦  0  ¦  0  ¦  null  ¦  9223372036854775808  ¦  0  𝄀
+3  ¦  18446744073709551615  ¦  0  ¦  1  ¦  1  ¦  18446744073709551615  ¦  0  𝄀
+4  ¦  9223372036854775807  ¦  0  ¦  1  ¦  1  ¦  9223372036854775807  ¦  0  𝄀
+5  ¦  0  ¦  3  ¦  1  ¦  1  ¦  0  ¦  3  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+7  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+8  ¦  0  ¦  null  ¦  0  ¦  null  ¦  0  ¦  null
+select id from x where u div e > 9223372036854775807 order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3
+set @old_mode = @@sql_mode;
+set sql_mode = '';
+insert into x values (9, 'no member', 5, 5, 5);
+set sql_mode = @old_mode;
+select id, e + 0, u div e, e div u, bt div e, e div bt from x where id > 5 order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  u div e[-5,64,0]  ¦  e div u[-5,64,0]  ¦  bt div e[-5,64,0]  ¦  e div bt[-5,64,0]  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+7  ¦  3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+8  ¦  3  ¦  0  ¦  null  ¦  0  ¦  null  𝄀
+9  ¦  0  ¦  null  ¦  0  ¦  null  ¦  0
+create table xz (q bigint unsigned);
+insert into xz select e div u from x where id = 8;
+Data truncation: division by zero
+insert into xz select u div e from x where id = 9;
+Data truncation: division by zero
+select count(*) from xz;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table xd as select u div e as q from x where id < 6;
+show columns from xd;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+q  ¦  bigint unsigned  ¦  YES  ¦    ¦  null  ¦    ¦  
+select (u div e) - 5 from x where id = 5;
+Data truncation: data out of range: data type BIGINT UNSIGNED, (mixed signed/unsigned - result -5)
+prepare p from 'select id, ? div e from x where id < 3 order by id';
+set @a = 18446744073709551615;
+execute p using @a;
+➤ id[4,32,0]  ¦  ? div x.e[-5,64,0]  𝄀
+1  ¦  18446744073709551615  𝄀
+2  ¦  18446744073709551615
+deallocate prepare p;
+create table y (e enum('a','b','c','d','e','f','g'), v varchar(10), c char(10), tx text, f float, g double, j json, d decimal(5,2));
+insert into y values ('g', '0.07', '0.07', '0.07', 0.07, 0.07, '0.07', 0.07);
+select e div d, d div e from y;
+➤ e div d[-5,64,0]  ¦  d div e[-5,64,0]  𝄀
+100  ¦  0
+select e div v from y;
+invalid argument operator div, bad value [ENUM VARCHAR]
+select v div e from y;
+invalid argument operator div, bad value [VARCHAR ENUM]
+select e div c from y;
+invalid argument operator div, bad value [ENUM CHAR]
+select e div tx from y;
+invalid argument operator div, bad value [ENUM TEXT]
+select e div f from y;
+invalid argument operator div, bad value [ENUM FLOAT]
+select e div g from y;
+invalid argument operator div, bad value [ENUM DOUBLE]
+select g div e from y;
+invalid argument operator div, bad value [DOUBLE ENUM]
+select e div j from y;
+invalid argument operator div, bad value [ENUM JSON]
+select e div '0.07' from y;
+invalid argument operator div, bad value [ENUM VARCHAR]
+select e div 0.07e0 from y;
+invalid argument operator div, bad value [ENUM DOUBLE]
+prepare p from 'select e div ? from y';
+set @a = '0.07';
+execute p using @a;
+➤ y.e div ?[-5,64,0]  𝄀
+100
+set @a = 0.07e0;
+execute p using @a;
+invalid argument operator div, bad value [ENUM DOUBLE]
+set @a = 0.07;
+execute p using @a;
+➤ y.e div ?[-5,64,0]  𝄀
+100
+deallocate prepare p;
+prepare p from 'select ? div e, (e div ?) + 1 from y';
+set @a = '7';
+execute p using @a, @a;
+invalid argument operator div, bad value [DOUBLE ENUM]
+set @a = 7;
+execute p using @a, @a;
+➤ ? div y.e[-5,64,0]  ¦  y.e div ? + 1[-5,21,0]  𝄀
+1  ¦  2
+deallocate prepare p;
+set @a = 0.07;
+select e div @a from y;
+➤ e div @a[-5,64,0]  𝄀
+100
+set @a = '0.07';
+select e div @a from y;
+invalid argument operator div, bad value [ENUM DOUBLE]
 create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
 insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
 insert into m (id, e) values (3, '2');
@@ -128,6 +217,9 @@ select id, q, w, z, dt div e, tm div e, e div tm from m order by id;
 ➤ id[4,32,0]  ¦  q[8,53,31]  ¦  w[-5,64,0]  ¦  z[-5,64,0]  ¦  dt div e[-5,64,0]  ¦  tm div e[-5,64,0]  ¦  e div tm[-5,64,0]  𝄀
 1  ¦  0.5  ¦  0  ¦  18446744073709551614  ¦  20240102  ¦  102030  ¦  0  𝄀
 2  ¦  1.0  ¦  1  ¦  18446744073709551613  ¦  10000510  ¦  4  ¦  0
+select e div cast('00:00:00.07' as time(2)), e div cast('2024-01-02 00:00:00.07' as datetime(2)) from y;
+➤ e div cast(00:00:00.07 as time(2))[-5,64,0]  ¦  e div cast(2024-01-02 00:00:00.07 as datetime(2))[-5,64,0]  𝄀
+100  ¦  0
 create table c as select id, e / 2 as q, e div 2 as w, ~e as z from t;
 show columns from c;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀

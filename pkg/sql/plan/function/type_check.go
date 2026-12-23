@@ -234,31 +234,21 @@ func temporalArithmeticUsesFloat(left, right types.Type) bool {
 		(right.Oid.IsDateRelate() && (left.Oid.IsFloat() || left.Oid.IsMySQLString()))
 }
 
-// enumOperandsAs makes check read an ENUM operand as its member number of type
-// target. An operand next to it that check cannot pair with target is read as
+// enumAsDouble makes check read an ENUM operand as its member number of type
+// DOUBLE. If check cannot pair the other operand with DOUBLE, it is read as
 // BIGINT UNSIGNED if it is BIT and as DOUBLE if it is FLOAT.
-func enumOperandsAs(
-	target types.T,
+func enumAsDouble(
 	check func([]overload, []types.Type) checkResult,
 ) func([]overload, []types.Type) checkResult {
-	replace := func(inputs []types.Type, from, to types.T) []types.Type {
-		inputs = slices.Clone(inputs)
-		for i := range inputs {
-			if inputs[i].Oid == from {
-				inputs[i] = to.ToType()
-			}
-		}
-		return inputs
-	}
 	return func(overloads []overload, inputs []types.Type) checkResult {
-		if !slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid == types.T_enum }) {
+		if !hasOperandType(inputs, types.T_enum) {
 			return check(overloads, inputs)
 		}
-		inputs = replace(inputs, types.T_enum, target)
+		inputs = replaceOperandType(inputs, types.T_enum, types.T_float64.ToType())
 		result := check(overloads, inputs)
 		if result.status == failedFunctionParametersWrong {
-			inputs = replace(inputs, types.T_bit, types.T_uint64)
-			inputs = replace(inputs, types.T_float32, types.T_float64)
+			inputs = replaceOperandType(inputs, types.T_bit, types.T_uint64.ToType())
+			inputs = replaceOperandType(inputs, types.T_float32, types.T_float64.ToType())
 			result = check(overloads, inputs)
 		}
 		if result.status == succeedMatched {
@@ -266,6 +256,51 @@ func enumOperandsAs(
 		}
 		return result
 	}
+}
+
+// enumAsExactInteger makes the check of DIV read an ENUM operand as its member
+// number, in exact arithmetic only. Next to an unsigned operand the number is a
+// DECIMAL, which selects the overload with a BIGINT UNSIGNED result; otherwise
+// it is a BIGINT. An operand that DIV would divide as DOUBLE is refused, since
+// the truncated quotient can be wrong: 7 DIV '0.07' would be 99.
+func enumAsExactInteger(
+	check func([]overload, []types.Type) checkResult,
+) func([]overload, []types.Type) checkResult {
+	return func(overloads []overload, inputs []types.Type) checkResult {
+		if !hasOperandType(inputs, types.T_enum) {
+			return check(overloads, inputs)
+		}
+		inputs = replaceOperandType(inputs, types.T_bit, types.T_uint64.ToType())
+		inputs = replaceOperandType(inputs, types.T_year, types.T_int64.ToType())
+		number := types.T_int64.ToType()
+		if slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid.IsUnsignedInt() }) {
+			number = types.New(types.T_decimal64, 5, 0) // at most 65535
+		}
+		inputs = replaceOperandType(inputs, types.T_enum, number)
+		result := check(overloads, inputs)
+		if result.status == succeedMatched {
+			result = newCheckResultWithCast(result.idx, inputs)
+		}
+		if slices.ContainsFunc(result.finalType, func(t types.Type) bool { return t.Oid.IsFloat() }) {
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		}
+		return result
+	}
+}
+
+func hasOperandType(inputs []types.Type, oid types.T) bool {
+	return slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid == oid })
+}
+
+// replaceOperandType returns a copy of inputs with each type from replaced by to.
+func replaceOperandType(inputs []types.Type, from types.T, to types.Type) []types.Type {
+	inputs = slices.Clone(inputs)
+	for i := range inputs {
+		if inputs[i].Oid == from {
+			inputs[i] = to
+		}
+	}
+	return inputs
 }
 
 // a fixed type cast rule for

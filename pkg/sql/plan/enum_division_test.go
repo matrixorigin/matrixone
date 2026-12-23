@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -23,8 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An ENUM operand of /, DIV and ~ is its member number, whatever the other
-// operand is.
+// An ENUM operand of /, DIV and ~ is its member number. DIV is unsigned next to
+// an unsigned operand, and refuses an operand that it would divide as DOUBLE.
 func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	others := map[string]planpb.Type{
@@ -37,7 +39,9 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 		"float":      {Id: int32(types.T_float32)}, "double": {Id: int32(types.T_float64)},
 		"varchar": {Id: int32(types.T_varchar), Width: 20}, "text": {Id: int32(types.T_text)},
 		"bit": {Id: int32(types.T_bit), Width: 8}, "bool": {Id: int32(types.T_bool)}, "year": {Id: int32(types.T_year)},
-		"date": {Id: int32(types.T_date)}, "json": {Id: int32(types.T_json)},
+		"date": {Id: int32(types.T_date)}, "time": {Id: int32(types.T_time), Scale: 2},
+		"datetime": {Id: int32(types.T_datetime), Scale: 6}, "timestamp": {Id: int32(types.T_timestamp), Scale: 6},
+		"json": {Id: int32(types.T_json)},
 	}
 	bind := func(t *testing.T, other planpb.Type, expr string) (*planpb.Expr, error) {
 		mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -53,13 +57,20 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 		"n_name / n_comment": types.T_float64, "n_comment / n_name": types.T_float64,
 		"n_name div n_comment": types.T_int64, "n_comment div n_name": types.T_int64,
 	}
+	unsigned := []string{"utinyint", "uint", "ubigint", "bit"}
+	inexact := []string{"float", "double", "varchar", "text", "json"}
 	for name, other := range others {
 		for expr, oid := range want {
-			if name == "bit" && expr == "n_comment div n_name" {
-				oid = types.T_uint64 // BIT DIV anything is unsigned
+			isDiv := strings.Contains(expr, "div")
+			if isDiv && slices.Contains(unsigned, name) {
+				oid = types.T_uint64
 			}
 			t.Run(name+"/"+expr, func(t *testing.T) {
 				got, err := bind(t, other, expr)
+				if isDiv && slices.Contains(inexact, name) {
+					require.ErrorContains(t, err, "invalid argument operator div")
+					return
+				}
 				require.NoError(t, err)
 				require.Equal(t, oid, types.T(got.Typ.Id))
 				require.False(t, containsEnumOrSetDisplayValue(got))
@@ -77,18 +88,27 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 		require.Equal(t, oid, types.T(got.Typ.Id), expr)
 		require.False(t, containsEnumOrSetDisplayValue(got), expr)
 	}
+	for _, expr := range []string{"n_name div '0.07'", "'0.07' div n_name", "n_name div 0.07e0"} {
+		_, err := bind(t, enum, expr)
+		require.ErrorContains(t, err, "invalid argument operator div", expr)
+	}
 }
 
 // A prepared DIV next to an ENUM uses the types of a DIV next to a BIGINT, so
-// that a DECIMAL parameter stays exact.
+// that a DECIMAL parameter stays exact. A value that DIV would divide as DOUBLE
+// is refused.
 func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
-	argTypes := func(t *testing.T, column planpb.Type, expr string, param ParamValue) []types.T {
+	fill := func(t *testing.T, column planpb.Type, expr string, param ParamValue) (*Plan, error) {
 		mock := NewMockOptimizer(false, newPlanTestProcess(t))
 		mock.ctxt.tables["nation"].Cols[1].Typ = column
 		prepared, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
 		require.NoError(t, err)
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{param})
+		return filled, err
+	}
+	argTypes := func(t *testing.T, column planpb.Type, expr string, param ParamValue) []types.T {
+		filled, err := fill(t, column, expr, param)
 		require.NoError(t, err)
 		div := findPlanFunctionExpr(filled, "div")
 		require.NotNil(t, div)
@@ -98,13 +118,24 @@ func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
 	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	bigint := planpb.Type{Id: int32(types.T_int64)}
 	for name, param := range map[string]ParamValue{
-		"decimal": {Value: "0.07", SourceType: decimalParamType("0.07"), HasSourceType: true},
-		"integer": sqlIntParam(3),
-		"double":  {Value: "0.5", SourceType: types.T_float64.ToType(), HasSourceType: true},
-		"string":  {Value: "2", SourceType: types.T_varchar.ToType(), HasSourceType: true},
+		"decimal":  {Value: "0.07", SourceType: decimalParamType("0.07"), HasSourceType: true},
+		"integer":  sqlIntParam(3),
+		"unsigned": {Value: "18446744073709551615", SourceType: types.T_uint64.ToType(), HasSourceType: true},
+		"double":   {Value: "0.5", SourceType: types.T_float64.ToType(), HasSourceType: true},
+		"string":   {Value: "2", SourceType: types.T_varchar.ToType(), HasSourceType: true},
 	} {
 		for _, expr := range []string{"n_name div ?", "? div n_name", "(n_name div ?) + 1", "1 - (? div (n_name))"} {
 			t.Run(name+"/"+expr, func(t *testing.T) {
+				if name == "double" || name == "string" {
+					_, err := fill(t, enum, expr, param)
+					require.ErrorContains(t, err, "invalid argument operator div")
+					return
+				}
+				if name == "unsigned" {
+					require.Equal(t, []types.T{types.T_decimal256, types.T_decimal256, types.T_uint64},
+						argTypes(t, enum, expr, param))
+					return
+				}
 				want := argTypes(t, bigint, expr, param)
 				require.Equal(t, want, argTypes(t, enum, expr, param))
 				if name == "decimal" {
