@@ -1390,8 +1390,9 @@ func (e *Engine) BuildBlockReaders(
 		// CombinedRelData is a partition-to-range mapping, not a splittable
 		// block list. Keep each child's shipped tombstones and the caller's
 		// snapshot on the remote reader path, without a local relation reader.
-		return buildPartitionBlockReaders(ctx, combined.tables, num, func(data engine.RelData) ([]engine.Reader, error) {
-			return e.BuildBlockReaders(ctx, proc, ts, expr, def, data, num, hint)
+		childCtx := combinedPartitionScanCtx(ctx, combined.tables)
+		return buildPartitionBlockReaders(childCtx, combined.tables, num, func(data engine.RelData) ([]engine.Reader, error) {
+			return e.BuildBlockReaders(childCtx, proc, ts, expr, def, data, num, hint)
 		})
 	}
 	blkCnt := relData.DataCnt()
@@ -1426,6 +1427,7 @@ func (e *Engine) BuildBlockReaders(
 		defer mainFilter.Free()
 	}
 
+	singleBlock := !readutil.IsPartialScanScope(ctx) && readutil.HasSinglePersistedBlock(relData)
 	shards := relData.Split(newNum)
 	var sharedFilter readutil.SharedMemPKFilter
 	for i := 0; i < newNum; i++ {
@@ -1436,6 +1438,7 @@ func (e *Engine) BuildBlockReaders(
 			readerHint.BF = readerFilter
 		}
 		ds := readutil.NewRemoteDataSource(ctx, fs, ts, shards[i])
+		ds.SetSingleBlockScan(singleBlock)
 		rd, err := readutil.NewReaderWithSharedFilter(
 			ctx,
 			proc.Mp(),

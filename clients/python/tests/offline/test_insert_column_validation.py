@@ -43,3 +43,23 @@ def test_insert_reordered_and_missing_columns_preserve_existing_null_behavior():
             (2, 'second'),
             (3, None),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_public_batch_rejects_incomplete_rows_before_execution(asynchronous):
+    from unittest.mock import AsyncMock, Mock
+    from matrixone import AsyncClient, Client
+
+    client = AsyncClient() if asynchronous else Client()
+    client.execute = AsyncMock() if asynchronous else Mock()
+    for row, error in [({'id': 2}, 'missing'), ({'id': 2, 'name': None, 'other': 3}, 'unexpected')]:
+        with pytest.raises(ValueError, match=error + ' INSERT columns'):
+            result = client.batch_insert('items', [{'id': 1, 'name': 'first'}, row])
+            if asynchronous:
+                await result
+    client.execute.assert_not_called()
+    result = client.batch_insert('items', [{'id': 1, 'name': 'first'}, {'name': None, 'id': 2}])
+    if asynchronous:
+        await result
+    assert '(2, NULL)' in client.execute.call_args.args[0]

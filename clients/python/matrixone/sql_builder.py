@@ -157,7 +157,7 @@ class MatrixOneSQLBuilder:
 
         from .base_client import insert_row_values
 
-        values_row = insert_row_values(kwargs, self._insert_columns)
+        values_row = insert_row_values(kwargs, self._insert_columns, allow_missing=True)
 
         self._insert_values.append(values_row)
         return self
