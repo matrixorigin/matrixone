@@ -15,8 +15,10 @@
 package sqlintegration
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -174,5 +176,136 @@ func TestMCAPSQL(t *testing.T) {
 		fail("execute one_match", "the file does not exist")
 		count("select count(*) from matched_only", 3)
 		exec("deallocate prepare one_match")
+	})
+}
+
+// repeatMCAPMessages expands the independent direct fixture's data-section
+// Message records without changing their channel IDs or values. Rebuild the
+// terminators with optional CRCs and summary absent.
+func repeatMCAPMessages(t *testing.T, recording []byte, repeats int) []byte {
+	t.Helper()
+	offset := 8 // leading magic
+	firstMessage := -1
+	for {
+		require.LessOrEqual(t, offset+9, len(recording))
+		opcode := recording[offset]
+		if opcode == 0x0f { // DataEnd
+			break
+		}
+		if opcode == 0x05 && firstMessage < 0 {
+			firstMessage = offset
+		}
+		if firstMessage >= 0 {
+			require.Equal(t, byte(0x05), opcode, "direct fixture must declare all channels before the messages")
+		}
+		size := binary.LittleEndian.Uint64(recording[offset+1 : offset+9])
+		require.LessOrEqual(t, size, uint64(len(recording)-offset-9))
+		offset += 9 + int(size)
+	}
+	require.Greater(t, firstMessage, 8)
+	result := append([]byte(nil), recording[:firstMessage]...)
+	for i := 0; i < repeats; i++ {
+		result = append(result, recording[firstMessage:offset]...)
+	}
+	result = binary.LittleEndian.AppendUint64(append(result, 0x0f), 4)
+	result = append(result, make([]byte, 4)...)
+	result = binary.LittleEndian.AppendUint64(append(result, 0x02), 20)
+	result = append(result, make([]byte, 20)...)
+	return append(result, recording[:8]...)
+}
+
+func TestMCAPSQLAdversarial(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists mcap_qa")
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(query string) sql.Result {
+			t.Helper()
+			result, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+			return result
+		}
+		count := func(query string, expected int) {
+			t.Helper()
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n), query)
+			require.Equal(t, expected, n, query)
+		}
+		dir := t.TempDir()
+		direct, err := os.ReadFile(filepath.Join("..", "..", "sql", "colexec", "external", "testdata", "mcap", "direct.mcap"))
+		require.NoError(t, err)
+		path := filepath.Join(dir, "direct.mcap")
+		require.NoError(t, os.WriteFile(path, direct, 0600))
+		load := func(path string) string {
+			return fmt.Sprintf("load data infile {'filepath'='%s','format'='mcap','allow_missing'='true'}", path)
+		}
+		exec("create database mcap_qa")
+		exec("use mcap_qa")
+		exec("create table speed_rows(speed int not null,s varchar(10),j json,mcap_sequence int unsigned,b bool,missing int,k int default 42,constraint qa_speed_check check(speed<19))")
+		exec("create table camera_rows(missing int,mcap_data varbinary(3))")
+		// Explicit list order reverses the destination and message orders.
+		routes := " into table camera_rows from '/camera' (mcap_data,missing), into table speed_rows from '/speed' (missing,b,mcap_sequence,j,s,speed)"
+		checkValues := func(repeats int) {
+			t.Helper()
+			count("select count(*) from speed_rows where speed=17 and mcap_sequence=4294967295 and hex(s)='5C4E' and json_type(j)='STRING' and json_unquote(j)='null' and b=true and missing is null and k=42", repeats)
+			count("select count(*) from speed_rows where speed=18 and mcap_sequence=0 and s='' and s is not null and json_type(j)='ARRAY' and b=false and missing is null and k=42", repeats)
+			count("select count(*) from speed_rows", 2*repeats)
+			count("select count(*) from camera_rows where hex(mcap_data)='00FF30' and missing is null", repeats)
+			count("select count(*) from camera_rows where mcap_data is not null and length(mcap_data)=0 and missing is null", repeats)
+			count("select count(*) from camera_rows", 2*repeats)
+		}
+		exec(load(path) + routes)
+		checkValues(1)
+
+		// A mapped malformed JSON channel is readable as raw bytes, but
+		// must fail when a destination requests decoded fields.
+		exec("create table raw_rows(mcap_data blob)")
+		exec("create table decoded_rows(malformed int)")
+		exec(load(path) + " into table raw_rows from '/unselected'")
+		count("select count(*) from raw_rows where hex(mcap_data)='7B226D616C666F726D6564223A'", 1)
+		_, err = conn.ExecContext(ctx, load(path)+routes+", into table decoded_rows from '/unselected'")
+		require.ErrorContains(t, err, "JSON decode")
+		count("select count(*) from decoded_rows", 0)
+		checkValues(1)
+
+		// Publish several complete batches before a final-magic error. The
+		// same prepared statement, repaired input, and fresh attempt must
+		// load all rows exactly once.
+		const repeats = 700
+		bulkPath := filepath.Join(dir, "bulk.mcap")
+		bulk := repeatMCAPMessages(t, direct, repeats)
+		invalid := append([]byte(nil), bulk...)
+		invalid[len(invalid)-1] ^= 1
+		require.NoError(t, os.WriteFile(bulkPath, invalid, 0600))
+		statement := load(bulkPath) + routes
+		exec("prepare qa_bulk from '" + strings.ReplaceAll(statement, "'", "''") + "'")
+		_, err = conn.ExecContext(ctx, "execute qa_bulk")
+		require.ErrorContains(t, err, "final magic")
+		checkValues(1)
+		// Valid input with a constraint violation in the final batch must
+		// also roll back the other target's writes.
+		rejected := append([]byte(nil), bulk...)
+		lastSpeed := bytes.LastIndex(rejected, []byte(`"speed":18`))
+		require.Greater(t, lastSpeed, len(bulk)/2)
+		copy(rejected[lastSpeed:], []byte(`"speed":19`))
+		require.NoError(t, os.WriteFile(bulkPath, rejected, 0600))
+		_, err = conn.ExecContext(ctx, "execute qa_bulk")
+		require.ErrorContains(t, err, "qa_speed_check")
+		checkValues(1)
+		require.NoError(t, os.WriteFile(bulkPath, bulk, 0600))
+		result := exec("execute qa_bulk")
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 4*repeats, affected)
+		checkValues(repeats + 1)
+		exec("deallocate prepare qa_bulk")
 	})
 }

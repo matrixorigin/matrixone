@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -34,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -310,6 +312,121 @@ func TestMCAPFinalFullBatchChecksMissing(t *testing.T) {
 	require.ErrorContains(t, err, "missing topic")
 	require.Nil(t, res.Batch)
 	require.Equal(t, 1, fs.streams[0].closes)
+}
+
+func TestMCAPBackpressuredDispatchTerminates(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		testMCAPBackpressuredDispatchTerminates(t, context.Canceled)
+	})
+	t.Run("target error", func(t *testing.T) {
+		testMCAPBackpressuredDispatchTerminates(t, errors.New("target write failed"))
+	})
+}
+
+func testMCAPBackpressuredDispatchTerminates(t *testing.T, cause error) {
+	t.Helper()
+	path := "mcap-probe:rows.mcap"
+	records := [][]byte{mcapTestChannel(1, 0, "/a", "json"), mcapTestChannel(2, 0, "/b", "json")}
+	for i := 0; i < 5*mcapBatchRows; i++ {
+		records = append(records, mcapTestMessage(uint16(1+i%2), `{"x":`+strconv.Itoa(i)+`}`))
+	}
+	file := mcapTestFile(records...)
+	desc := &tree.MCAPLoadDescriptor{
+		Topics: []string{"/a", "/b"}, RouteColumn: "route",
+		Slots: map[string]tree.MCAPSlot{"a": {Route: 0, Field: "x"}, "b": {Route: 1, Field: "x"}},
+	}
+	cols := []*plan.ColDef{mcapColumn("route", types.T_int32, 0), mcapColumn("a", types.T_int32, 0), mcapColumn("b", types.T_int32, 0)}
+	op, proc, fs := mcapTestOperator(t, []string{path}, map[string][]byte{path: file}, "", desc, cols, mcapAttrs(cols, 0, 1, 2))
+	originalCtx := proc.Ctx
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(originalCtx)
+		defer cancel(context.Canceled)
+		proc.Ctx = ctx
+		defer func() { proc.Ctx = originalCtx }()
+		d := dispatch.NewArgument()
+		defer d.Release()
+		d.FuncId = dispatch.SendToAllLocalFunc
+		d.IsSink = true
+		fast, slow := process.NewPipelineEdge(2, 0), process.NewPipelineEdge(2, 0)
+		d.LocalRegs = []*process.WaitRegister{fast, slow}
+		d.AppendChild(op)
+		fastReceiver := process.InitPipelineSignalReceiver(ctx, []*process.WaitRegister{fast})
+		slowReceiver := process.InitPipelineSignalReceiver(ctx, []*process.WaitRegister{slow})
+		var done chan error
+		reset := false
+		defer func() {
+			cancel(context.Canceled)
+			if done != nil {
+				<-done
+			}
+			if !reset {
+				d.Reset(proc, true, context.Canceled)
+				fastReceiver.WaitingEndWithTimeout(time.Second)
+				slowReceiver.WaitingEndWithTimeout(time.Second)
+				op.Reset(proc, true, context.Canceled)
+			}
+			d.Free(proc, true, context.Canceled)
+		}()
+		require.NoError(t, op.Prepare(proc))
+		require.NoError(t, d.Prepare(proc))
+		for i := 0; i < 2; i++ {
+			_, err := d.Call(proc)
+			require.NoError(t, err)
+			bat, err := fastReceiver.GetNextBatch(nil)
+			require.NoError(t, err)
+			require.Equal(t, mcapBatchRows, bat.RowCount())
+			require.Equal(t, int32(i*mcapBatchRows), vector.GetFixedAtWithTypeCheck[int32](bat.Vecs[1], 0))
+			require.True(t, bat.Vecs[2].IsNull(0))
+		}
+		// No consumer drains the slow edge. The third actual MCAP batch
+		// reaches dispatch but cannot be delivered while that edge is full.
+		require.Len(t, slow.Ch2, cap(slow.Ch2))
+		done = make(chan error, 1)
+		go func() { _, err := d.Call(proc); done <- err }()
+		synctest.Wait()
+		require.Len(t, done, 0)
+		require.Len(t, fs.streams, 1)
+		require.Zero(t, fs.streams[0].closes)
+		require.Less(t, fs.streams[0].read, len(file))
+		// A failed target scope cancels every root step with its causal
+		// error (compile.Scope.cancelStepsOnError). Caller cancellation
+		// uses the same interruption path with context.Canceled.
+		cancel(cause)
+		err := <-done
+		done = nil
+		require.ErrorIs(t, err, cause)
+		d.Reset(proc, true, err)
+		for _, edge := range d.LocalRegs {
+			require.ErrorIs(t, edge.Err(), cause)
+			select {
+			case <-edge.Done():
+			default:
+				t.Fatal("dispatch edge did not become terminal")
+			}
+		}
+		require.True(t, fastReceiver.WaitingEndWithTimeout(time.Second))
+		require.True(t, slowReceiver.WaitingEndWithTimeout(time.Second))
+		op.Reset(proc, true, err)
+		reset = true
+		require.Equal(t, 1, fs.streams[0].closes)
+	})
+	// Retrying a new generation starts at the beginning of the source.
+	require.NoError(t, op.Prepare(proc))
+	rows := 0
+	for {
+		result, err := op.Call(proc)
+		require.NoError(t, err)
+		if result.Status == vm.ExecStop {
+			break
+		}
+		rows += result.Batch.RowCount()
+	}
+	require.Equal(t, 5*mcapBatchRows, rows)
+	require.Len(t, fs.streams, 2)
+	require.Equal(t, len(file), fs.streams[1].read)
+	require.Equal(t, 1, fs.streams[1].closes)
+	op.Free(proc, false, nil)
+	require.Zero(t, proc.Mp().CurrNB())
 }
 
 func TestMCAPCursorRejectsInvalidFraming(t *testing.T) {
