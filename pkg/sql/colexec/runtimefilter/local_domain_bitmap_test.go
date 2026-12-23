@@ -16,11 +16,11 @@ package runtimefilter
 import (
 	"context"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -457,5 +457,5 @@ func BenchmarkLocalDomainProbeBusyFlag(b *testing.B) {
 // The per-worker state fits the 256 bytes that a domain reserves for it beside
 // the mask and the row list: table_scan checks its own part.
 func TestLocalDomainProbeSize(t *testing.T) {
-	require.EqualValues(t, 64, unsafe.Sizeof(LocalDomainProbe{}))
+	require.EqualValues(t, 64, reflect.TypeFor[LocalDomainProbe]().Size())
 }
