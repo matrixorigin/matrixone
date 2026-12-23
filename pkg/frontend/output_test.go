@@ -630,4 +630,15 @@ func TestLegacyNullColumnOutput(t *testing.T) {
 	vec.GetNulls().Add(0)
 	vec.GetNulls().Add(1)
 	require.NoError(t, convertVectorToSlice(context.Background(), nil, vec, 0, nil))
+
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(2)
+	require.NoError(t, convertBatchToSlices(t.Context(), nil, bat, nil))
+	for _, rows := range []int{1, 3} {
+		bat.SetRowCount(rows)
+		require.ErrorContains(t, convertBatchToSlices(t.Context(), nil, bat, nil), "ANY column 0 has 2 rows")
+	}
+	vec.CleanOnlyData()
+	require.ErrorContains(t, convertBatchToSlices(t.Context(), nil, bat, nil), "ANY column 0 has 0 rows")
 }

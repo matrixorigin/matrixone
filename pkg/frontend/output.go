@@ -777,6 +777,12 @@ func convertBatchToSlices(ctx context.Context, ses FeSession, dataSet *batch.Bat
 			continue
 		}
 
+		// An empty ANY vector is valid as a scratch destination. For output
+		// its NULL bitmap must cover the entire batch, including the last row.
+		if vec.GetType().Oid == types.T_any && vec.Length() != dataSet.RowCount() {
+			return moerr.NewInternalErrorf(ctx, "ANY column %d has %d rows, expected %d", i, vec.Length(), dataSet.RowCount())
+		}
+
 		err := convertVectorToSlice(ctx, ses, vec, i, colSlices)
 		if err != nil {
 			return err
