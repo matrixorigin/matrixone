@@ -23,19 +23,33 @@ restore account protected_b {snapshot='managed_snap'};
 -- @session
 
 -- @session:id=3&user=protected_a:adm&password=111
-drop pitr if exists local_policy;
-create pitr local_policy for account range 1 'h';
-drop snapshot if exists local_snap;
+-- Both creators use the same names. Only the tenant's copies are mutable here.
+drop pitr if exists managed_policy;
+create pitr managed_policy for account range 1 'h';
+drop snapshot if exists managed_snap;
 insert into protected_db.t values (2);
-create snapshot local_snap for account;
+create snapshot managed_snap for account;
 -- @ignore:1,2
 show pitr;
 -- @ignore:1
 show snapshots;
+alter pitr managed_policy range 3 'h';
 -- @ignore:1,2
 show pitr where pitr_name = 'managed_policy';
+-- @ignore:1,2
+show pitr where creator_account = 'sys';
+-- @ignore:1
+show snapshots where snapshot_name = 'managed_snap' and creator_account = 'protected_a';
+insert into protected_db.t values (3);
+-- The local snapshot wins until the tenant drops it.
+restore account protected_a {snapshot='managed_snap'};
+select id from protected_db.t order by id;
+drop snapshot managed_snap;
+drop pitr managed_policy;
 -- @ignore:1
 show snapshots where snapshot_name = 'managed_snap';
+-- @ignore:1,2
+show pitr where pitr_name = 'managed_policy';
 drop snapshot managed_snap;
 drop pitr managed_policy;
 alter pitr managed_policy range 3 'h';
@@ -43,8 +57,6 @@ restore account protected_a {snapshot='ccpr_hidden'};
 select id from protected_db.t order by id;
 restore account protected_a {snapshot='managed_snap'};
 select id from protected_db.t order by id;
-drop snapshot local_snap;
-drop pitr local_policy;
 drop database protected_db;
 -- @session
 

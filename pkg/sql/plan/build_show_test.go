@@ -1043,6 +1043,8 @@ func TestTenantProtectionShowSources(t *testing.T) {
 		localScans  int
 	}{
 		{"show snapshots", catalog.MO_SNAPSHOTS, 1},
+		{"show snapshots where creator_account = 'sys'", catalog.MO_SNAPSHOTS, 1},
+		{"show pitr where creator_account = 'protected_a'", catalog.MO_PITR, 0},
 		{"show snapshots where snapshot_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_SNAPSHOTS, 2},
 		{"show pitr where pitr_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_PITR, 1},
 	} {

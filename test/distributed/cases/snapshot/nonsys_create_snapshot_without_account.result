@@ -246,8 +246,8 @@ aff01  ¦  CREATE TABLE `aff01` (
 drop snapshot if exists sp04;
 create snapshot sp04 for account;
 show snapshots where snapshot_name = 'sp04';
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp04  ¦  2026-10-10 18:17:18.996710999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp04  ¦  2026-10-10 18:17:18.996710999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 select count(*) from mo_catalog.mo_tables{snapshot = 'sp04'} where reldatabase = 'test03';
 ➤ count(*)[-5,64,0]  𝄀
 2
@@ -521,9 +521,9 @@ insert into table02 values(134, 'database');
 drop snapshot if exists sp08;
 create snapshot sp08 for account;
 show snapshots;
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp08  ¦  2026-10-10 18:17:20.754738999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp07  ¦  2026-10-10 18:17:20.724721999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp08  ¦  2026-10-10 18:17:20.754738999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp07  ¦  2026-10-10 18:17:20.724721999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 restore account acc01{snapshot="sp08"};
 select * from table02;
 ➤ col1[4,32,0]  ¦  col2[12,20,0]  𝄀
@@ -568,9 +568,9 @@ insert into table02 values(134, 'database');
 drop snapshot if exists sp10;
 create snapshot sp10 for account;
 show snapshots;
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp10  ¦  2026-10-10 18:17:22.572807999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp09  ¦  2026-10-10 18:17:22.489025999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp10  ¦  2026-10-10 18:17:22.572807999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp09  ¦  2026-10-10 18:17:22.489025999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 restore account acc01{snapshot="sp09"};
 select * from table02;
 ➤ col1[4,32,0]  ¦  col2[12,20,0]  𝄀
@@ -866,12 +866,12 @@ tm2  ¦  CREATE TABLE `tm2` (
   PRIMARY KEY (`a`)
 )
 show snapshots;
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp15  ¦  2026-10-10 18:17:23.754787999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp14  ¦  2026-10-10 18:17:23.674850999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp13  ¦  2026-10-10 18:17:23.622842999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp12  ¦  2026-10-10 18:17:23.594726999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp11  ¦  2026-10-10 18:17:23.562869999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp15  ¦  2026-10-10 18:17:23.754787999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp14  ¦  2026-10-10 18:17:23.674850999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp13  ¦  2026-10-10 18:17:23.622842999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp12  ¦  2026-10-10 18:17:23.594726999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp11  ¦  2026-10-10 18:17:23.562869999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 drop database db03;
 drop snapshot sp15;
 drop snapshot sp14;
@@ -1073,9 +1073,9 @@ table01  ¦  CREATE TABLE `table01` (
   `col2` enum('a','b','c') DEFAULT NULL
 )
 show snapshots;
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp15  ¦  2026-10-10 18:17:25.180685999  ¦  account  ¦  acc01  ¦    ¦    𝄀
-sp14  ¦  2026-10-10 18:17:24.944914999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp15  ¦  2026-10-10 18:17:25.180685999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01  𝄀
+sp14  ¦  2026-10-10 18:17:24.944914999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 drop snapshot sp14;
 drop snapshot sp15;
 drop database db07;
@@ -1187,8 +1187,8 @@ select * from index03;
 9001  ¦  1980-12-17  ¦  SMITH  ¦  CLERK  ¦  F  ¦  2008-12-17  𝄀
 9002  ¦  1981-02-20  ¦  ALLEN  ¦  SALESMAN  ¦  F  ¦  2008-02-20
 show snapshots;
-➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
-sp16  ¦  2026-10-10 18:17:25.592686999  ¦  account  ¦  acc01
+➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  ¦  CREATOR_ACCOUNT[12,65535,0]  𝄀
+sp16  ¦  2026-10-10 18:17:25.592686999  ¦  account  ¦  acc01  ¦    ¦    ¦  acc01
 drop database db09;
 drop database db10;
 drop snapshot sp16;

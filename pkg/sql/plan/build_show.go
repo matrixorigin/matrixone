@@ -1443,30 +1443,36 @@ func buildShowSnapShots(stmt *tree.ShowSnapShots, ctx CompilerContext) (*Plan, e
 
 	// The two physical catalogs share this filter. Branch protection and
 	// CCPR snapshots are internal even when they cover the current account.
-	base := fmt.Sprintf("SELECT sname, ts, level, account_name, database_name, table_name FROM %s.mo_snapshots WHERE sname NOT LIKE 'ccpr_%%' AND kind != '%s'",
+	from := fmt.Sprintf(" FROM %s.mo_snapshots WHERE sname NOT LIKE 'ccpr_%%' AND kind != '%s'",
 		MO_CATALOG_DB_NAME, databranchutils.BranchSnapshotKind)
 	const projection = "SELECT sname as `SNAPSHOT_NAME`, CAST_NANO_TO_TIMESTAMP(ts) as `TIMESTAMP`, level as `SNAPSHOT_LEVEL`, account_name as `ACCOUNT_NAME`, database_name as `DATABASE_NAME`, table_name as `TABLE_NAME`"
 	if accountID == catalog.System_Account {
-		sql := projection + " FROM (" + base + ") snaps ORDER BY ts DESC"
+		sql := projection + from + " ORDER BY ts DESC"
 		if stmt.Where != nil {
 			return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, plan.DataDefinition_SHOW_TARGET)
 		}
 		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_TARGET)
 	}
 
+	// ACCOUNT_NAME identifies the target, while the physical catalog
+	// identifies the creator. Keep both even when snapshot names match.
+	const columns = "SELECT sname, ts, level, account_name, database_name, table_name, "
+	account := sqlquote.String(ctx.GetAccountName())
+	local := columns + account + " AS creator_account" + from
+	managed := columns + "'sys' AS creator_account" + from
 	// A recreated account cannot inherit a previous incarnation's snapshots.
-	managed := base + fmt.Sprintf(" AND level = 'account' AND obj_id = %d AND account_name = %s", accountID, sqlquote.String(ctx.GetAccountName()))
+	managed += fmt.Sprintf(" AND level = 'account' AND obj_id = %d AND account_name = %s", accountID, account)
 	sysRows, err := getRewriteSQLStmt(ctx, managed)
 	if err != nil {
 		return nil, err
 	}
 	defer sysRows.Free()
-	localRows, err := getRewriteSQLStmt(ctx, base)
+	localRows, err := getRewriteSQLStmt(ctx, local)
 	if err != nil {
 		return nil, err
 	}
 	defer localRows.Free()
-	outer, err := getRewriteSQLStmt(ctx, projection+" ORDER BY ts DESC")
+	outer, err := getRewriteSQLStmt(ctx, projection+", creator_account AS `CREATOR_ACCOUNT` ORDER BY ts DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -1483,9 +1489,12 @@ func buildShowPitr(stmt *tree.ShowPitr, ctx CompilerContext) (*Plan, error) {
 	}
 
 	visible := fmt.Sprintf("create_account = %d", curAccountId)
+	creator := ""
 	if curAccountId != catalog.System_Account {
+		account := sqlquote.String(ctx.GetAccountName())
+		creator = fmt.Sprintf(", IF(create_account = %d, 'sys', %s) AS `CREATOR_ACCOUNT`", catalog.System_Account, account)
 		visible += fmt.Sprintf(" OR (create_account = %d AND level = 'account' AND account_id = %d AND obj_id = %d AND account_name = %s)",
-			catalog.System_Account, curAccountId, curAccountId, sqlquote.String(ctx.GetAccountName()))
+			catalog.System_Account, curAccountId, curAccountId, account)
 	}
 	sql := fmt.Sprintf(
 		"SELECT "+
@@ -1497,12 +1506,12 @@ func buildShowPitr(stmt *tree.ShowPitr, ctx CompilerContext) (*Plan, error) {
 			"		IF(database_name = '', '*', database_name) as `DATABASE_NAME`, "+
 			"		IF(table_name = '', '*', table_name) as `TABLE_NAME`, "+
 			"		pitr_length as `PITR_LENGTH`, "+
-			"		pitr_unit  as `PITR_UNIT` FROM %s.mo_pitr "+
+			"		pitr_unit  as `PITR_UNIT`%s FROM %s.mo_pitr "+
 			"where "+
 			"	(%s) and pitr_name != '%s' "+
 			"ORDER BY "+
 			"	create_time DESC",
-		MO_CATALOG_DB_NAME, visible, SYSMOCATALOGPITR)
+		creator, MO_CATALOG_DB_NAME, visible, SYSMOCATALOGPITR)
 
 	if curAccountId == catalog.System_Account {
 		if stmt.Where != nil {
