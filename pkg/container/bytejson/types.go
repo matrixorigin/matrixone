@@ -267,8 +267,8 @@ func CompareByteJson(left, right ByteJson) int {
 				if cmp != 0 {
 					return cmp
 				}
-				cmp = leftCnt - rightCnt
 			}
+			return leftCnt - rightCnt
 		case TpCodeObject:
 			leftCnt := left.GetElemCnt()
 			rightCnt := right.GetElemCnt()

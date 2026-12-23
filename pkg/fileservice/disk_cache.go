@@ -975,7 +975,6 @@ func (d *DiskCache) finalizeFile(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fadviseDontNeed(f, 0, 0)
 
 	stat, err := f.Stat()
 	if err != nil {
@@ -1000,6 +999,7 @@ func (d *DiskCache) finalizeFile(
 	if err := os.Rename(tempPath, diskPath); err != nil {
 		return err
 	}
+	fadviseDontNeedPublished(diskPath, stat, 0, 0)
 	logutil.Debug("disk cache file written",
 		zap.Any("path", diskPath),
 	)

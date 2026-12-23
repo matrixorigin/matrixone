@@ -47,20 +47,26 @@ func TestJsonDepthRegistrationAndTypeCheck(t *testing.T) {
 		}
 	}
 
-	for _, typ := range []types.Type{
-		types.T_bool.ToType(),
-		types.T_int64.ToType(),
-		types.T_float64.ToType(),
-		types.T_binary.ToType(),
-		types.T_varbinary.ToType(),
-		types.T_blob.ToType(),
-		types.T_date.ToType(),
-		types.T_geometry.ToType(),
-		types.T_array_float32.ToType(),
-		{Oid: types.T_varchar, Size: 24, Width: 16, Charset: types.CharsetBinary},
+	for _, tc := range []struct {
+		typ  types.Type
+		code uint16
+	}{
+		{types.T_bool.ToType(), 3146},
+		{types.T_int64.ToType(), 3146},
+		{types.T_float64.ToType(), 3146},
+		{types.T_binary.ToType(), 3144},
+		{types.T_varbinary.ToType(), 3144},
+		{types.T_blob.ToType(), 3144},
+		{types.T_date.ToType(), 3146},
+		{types.T_geometry.ToType(), 3146},
+		{types.T_array_float32.ToType(), 3146},
+		{types.Type{Oid: types.T_varchar, Size: 24, Width: 16, Charset: types.CharsetBinary}, 3144},
 	} {
-		_, err := GetFunctionByName(ctx, "json_depth", []types.Type{typ})
-		require.Error(t, err, typ)
+		_, err := GetFunctionByName(ctx, "json_depth", []types.Type{tc.typ})
+		var invalid *moerr.Error
+		require.ErrorAs(t, err, &invalid, tc.typ)
+		require.Equal(t, tc.code, invalid.MySQLCode(), tc.typ)
+		require.Equal(t, "22032", invalid.SqlState(), tc.typ)
 	}
 	_, err := GetFunctionByName(ctx, "json_depth", nil)
 	require.Error(t, err)
@@ -145,7 +151,10 @@ func TestJsonDepthRejectsMalformedTypeAndBinaryDomain(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.Error(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
+	var invalid *moerr.Error
+	require.ErrorAs(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil), &invalid)
+	require.EqualValues(t, 3144, invalid.MySQLCode())
+	require.Equal(t, "22032", invalid.SqlState())
 }
 
 func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
@@ -179,7 +188,16 @@ func TestJsonDepthPreparedProvenanceAndSelectList(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.Error(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
+	var invalid *moerr.Error
+	require.ErrorAs(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil), &invalid)
+	require.EqualValues(t, 3146, invalid.MySQLCode())
+	require.Equal(t, "22032", invalid.SqlState())
+
+	input.SetPrepareParamKind(vector.PrepareParamBinaryString)
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.ErrorAs(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil), &invalid)
+	require.EqualValues(t, 3144, invalid.MySQLCode())
+	require.Equal(t, "22032", invalid.SqlState())
 
 	input.ResetWithSameType()
 	require.NoError(t, vector.AppendBytes(input, []byte(`1`), false, proc.Mp()))
