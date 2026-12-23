@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -104,7 +103,7 @@ func (r *FilterRetry) Postpone(
 	child.Ctx = proc.Ctx
 	child.WarningSink = probe
 	if _, again := executor.Eval(child, []*batch.Batch{bat}, mask); !isRowValueError(again) || probe.Warned() ||
-		failsWithoutRow(child, executor, bat) {
+		fixedPartFails(child, exprs[i-first]) {
 		return false
 	}
 	r.failedAt[i], r.failed = rows, true
@@ -113,20 +112,26 @@ func (r *FilterRetry) Postpone(
 	return true
 }
 
-// failsWithoutRow reports whether the filter fails even if all columns are NULL.
-// The error is then about a fixed part of the filter, such as an overflow
-// between literals or an invalid pattern, and no other filter can prevent it.
-func failsWithoutRow(proc *process.Process, executor ExpressionExecutor, bat *batch.Batch) bool {
-	nulls := batch.NewWithSize(len(bat.Vecs))
-	for i, vec := range bat.Vecs {
-		if vec != nil {
-			nulls.Vecs[i] = vector.NewConstNull(*vec.GetType(), 1, proc.Mp())
+// fixedPartFails reports whether a part of expr that reads no column fails, such
+// as an overflow between literals. Such an error is not about a row, so no other
+// filter can prevent it.
+func fixedPartFails(proc *process.Process, expr *plan.Expr) bool {
+	var args []*plan.Expr
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_List:
+		args = e.List.GetList()
+	case *plan.Expr_F:
+		if reads, _ := canEvaluateAgain(expr); !reads {
+			_, free, err := GetReadonlyResultFromNoColumnExpression(proc, expr)
+			if err != nil {
+				return true
+			}
+			free()
+			return false
 		}
+		args = e.F.Args
 	}
-	nulls.SetRowCount(1)
-	defer nulls.Clean(proc.Mp())
-	_, err := executor.Eval(proc, []*batch.Batch{nulls}, nil)
-	return err != nil
+	return slices.ContainsFunc(args, func(arg *plan.Expr) bool { return fixedPartFails(proc, arg) })
 }
 
 // isRowValueError reports whether err is about a value in a row, which another

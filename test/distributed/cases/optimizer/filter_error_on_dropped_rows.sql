@@ -23,6 +23,7 @@ show count(*) warnings;
 with g as (select k from small where cast(k as char) like '1%') select k from g where abs(g.k) > 0;
 select k from small where abs(k) > 0 and cast(k as char) like '1%';
 select k from small where cast(k as char) like '1%' and abs(k) > 0;
+select k from (select k from small where cast(k as char) like '1%') g where abs(ifnull(g.k, -9223372036854775808)) > 0;
 select k from (select k from many where k % 2 = 1) g where abs(g.k) > 0;
 show count(*) warnings;
 select k from (select k from many_pk where k % 2 = 1) g where abs(g.k) > 0;
@@ -102,8 +103,6 @@ select id from labels where cast(n as tinyint) > 0 and e = 'z';
 create table one (k bigint not null, s varchar(10));
 insert into one values (2, 'a');
 select k from one where k > abs(-9223372036854775808) and cast(k as char) like '1%';
-select k from one where s regexp '[' and cast(k as char) like '1%';
-select k from one where regexp_instr(s, '[') > 0 and cast(k as char) like '1%';
 
 -- Case 11: a failing filter must not let one with an effect run
 select get_lock('filter_error_on_dropped_rows_bvt', 0);

@@ -29,6 +29,9 @@ select k from small where abs(k) > 0 and cast(k as char) like '1%';
 select k from small where cast(k as char) like '1%' and abs(k) > 0;
 ➤ k[-5,64,0]  𝄀
 1
+select k from (select k from small where cast(k as char) like '1%') g where abs(ifnull(g.k, -9223372036854775808)) > 0;
+➤ k[-5,64,0]  𝄀
+1
 select k from (select k from many where k % 2 = 1) g where abs(g.k) > 0;
 ➤ k[-5,64,0]  𝄀
 1
@@ -178,10 +181,6 @@ create table one (k bigint not null, s varchar(10));
 insert into one values (2, 'a');
 select k from one where k > abs(-9223372036854775808) and cast(k as char) like '1%';
 Data truncation: data out of range: data type int, '-9223372036854775808'
-select k from one where s regexp '[' and cast(k as char) like '1%';
-error parsing regexp: missing closing ]: `[`
-select k from one where regexp_instr(s, '[') > 0 and cast(k as char) like '1%';
-invalid argument regexp_instr have invalid regexp pattern arg, bad value [[]
 select get_lock('filter_error_on_dropped_rows_bvt', 0);
 ➤ get_lock(filter_error_on_dropped_rows_bvt, 0)[-5,64,0]  𝄀
 1

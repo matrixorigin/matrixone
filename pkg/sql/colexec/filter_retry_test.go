@@ -16,6 +16,7 @@ package colexec
 
 import (
 	"cmp"
+	"math"
 	"regexp"
 	"testing"
 
@@ -31,20 +32,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// failingExecutor is a filter that fails with err and may warn. If it is not
-// fixed, it accepts a row of NULLs.
+// failingExecutor is a filter that fails with err and may warn.
 type failingExecutor struct {
 	ExpressionExecutor
 	err   error
 	warns bool
-	fixed bool
 	calls int
 }
 
-func (e *failingExecutor) Eval(proc *process.Process, bats []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
-	if !e.fixed && bats[0].Vecs[0].IsConstNull() {
-		return nil, nil
-	}
+func (e *failingExecutor) Eval(proc *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	e.calls++
 	if e.warns {
 		proc.GetWarningSink().(interface{ AppendWarningCount(uint64) }).AppendWarningCount(1)
@@ -71,8 +67,7 @@ func TestFilterRetry(t *testing.T) {
 	column := &plan.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
 	rowError := moerr.NewOutOfRangeNoCtx("int", "")
 	rows := func(n int) *batch.Batch {
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		bat := batch.NewWithSize(0)
 		bat.SetRowCount(n)
 		return bat
 	}
@@ -125,31 +120,32 @@ func TestFilterRetry(t *testing.T) {
 		require.Equal(t, 4, r.failedAt[0])
 	})
 	t.Run("not postponed", func(t *testing.T) {
-		literal := &plan.Expr{Typ: column.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}}
+		literal := func(v int64) *plan.Expr {
+			return &plan.Expr{Typ: column.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}}}
+		}
 		volatile := retryTestCall(t, proc, "+", column, column)
 		volatile.GetF().Args = []*plan.Expr{column, retryTestCall(t, proc, "rand")}
 		for name, tc := range map[string]struct {
-			err   error
-			expr  *plan.Expr
-			next  *plan.Expr
-			warn  bool
-			fixed bool
+			err  error
+			expr *plan.Expr
+			next *plan.Expr
+			warn bool
 		}{
 			"interrupted":                {err: moerr.NewQueryInterrupted(proc.Ctx), expr: column},
 			"out of memory":              {err: moerr.NewOOMNoCtx(), expr: column},
 			"internal":                   {err: moerr.NewInternalErrorNoCtx("x"), expr: column},
 			"cancelled":                  {err: proc.Ctx.Err(), expr: column},
-			"no column":                  {err: rowError, expr: literal},
+			"no column":                  {err: rowError, expr: literal(1)},
 			"volatile function":          {err: rowError, expr: volatile},
 			"no expression":              {err: rowError},
 			"the next one has an effect": {err: rowError, expr: column, next: volatile},
-			"a fixed part fails":         {err: rowError, expr: column, fixed: true},
+			"a fixed part fails":         {err: rowError, expr: retryTestCall(t, proc, "+", column, retryTestCall(t, proc, "+", literal(math.MaxInt64), literal(1)))},
 			"it warned":                  {err: rowError, expr: column, warn: true},
 		} {
 			var r FilterRetry
 			order := r.Begin(2)
 			require.False(t, r.Postpone(proc, 0, tc.err, []*plan.Expr{tc.expr, cmp.Or(tc.next, column)}, 0,
-				&failingExecutor{err: tc.err, warns: tc.warn, fixed: tc.fixed}, rows(1), nil), name)
+				&failingExecutor{err: tc.err, warns: tc.warn}, rows(1), nil), name)
 			require.Equal(t, []int{0, 1}, order, name)
 		}
 	})
