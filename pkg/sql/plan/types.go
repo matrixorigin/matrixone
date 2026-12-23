@@ -475,6 +475,7 @@ type QueryBuilder struct {
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
 	discardedExistenceAggs  map[[2]int32]bool
+	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}

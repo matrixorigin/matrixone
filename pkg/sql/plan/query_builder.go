@@ -4674,6 +4674,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
+	if standaloneSelect {
+		builder.removeInSubquerySorts()
+	}
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
