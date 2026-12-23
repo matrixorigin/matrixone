@@ -6686,11 +6686,11 @@ func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr
 		if sub := arg.GetSub(); sub != nil && b.builder != nil && b.builder.scalarRootZeroNeedsDependent(sub) {
 			continue
 		}
-		// A join would check cardinality even for rows that skip this call.
-		// Keep such subqueries inside the selected expression, as for ON.
-		if b.conditionalSQLUDFCall && hasSubquery(arg) {
+		// A join would check cardinality even for rows that skip this call
+		// or a conditional branch inside the argument itself.
+		if hasSubquery(arg) {
 			var err error
-			arg, err = b.builder.bindDependentJoinCondition(arg)
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
 			if err != nil {
 				return nil, err
 			}

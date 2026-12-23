@@ -2762,6 +2762,15 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 		{"exists referenced", "select exists(select f_identity(" + arg + ") from nation)", "discarded"},
 		{"false arm", "select if(false, f_discard(" + arg + "), 42)", "conditional"},
 		{"selected arm", "select if(true, f_discard(" + arg + "), 42)", "conditional"},
+		{"iff false arm", "select iff(false, f_discard(" + arg + "), 42)", "conditional"},
+		{"iff selected arm", "select iff(true, f_discard(" + arg + "), 42)", "conditional"},
+		{"conditional omitted argument", "select f_discard(if(false, " + arg + ", 42))", "conditional"},
+		{"iff omitted argument", "select f_discard(iff(true, " + arg + ", 42))", "conditional"},
+		{"case omitted argument", "select f_discard(case when false then " + arg + " else 42 end)", "conditional"},
+		{"demanded condition in omitted argument", "select f_discard(if(" + arg + " = 1, 42, 0))", "direct"},
+		{"ifnull demanded source", "select f_discard(ifnull(" + arg + ", 42))", "direct"},
+		{"ifnull conditional source", "select f_discard(ifnull(if(false, " + arg + ", 42), 0))", "conditional"},
+		{"ifnull conditional fallback", "select f_discard(ifnull(42, " + arg + "))", "conditional"},
 		{"later arm", "select case when true then 42 when false then 0 else f_discard(" + arg + ") end", "conditional"},
 		{"exists predicate", "select exists(select 1 from nation where f_discard(" + arg + ") = 1)", "direct"},
 	} {
@@ -2780,6 +2789,7 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 				require.NoError(t, q.ValidateCorrelation())
 			} else {
 				require.Equal(t, tc.demand == "direct", queryHasReachableTable(q, "region"))
+				require.Empty(t, q.GetCorrelation().GetPrograms())
 			}
 		})
 	}
