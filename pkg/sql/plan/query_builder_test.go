@@ -6928,6 +6928,133 @@ func TestGroupConcatGroupingSetMixedStorageVolatileAlias(t *testing.T) {
 	}
 }
 
+func TestGroupConcatGroupingSetQualifiedVolatileAlias(t *testing.T) {
+	const value = "LENGTH(GROUP_CONCAT(v)) + RAND() AS g"
+	for _, tc := range []struct {
+		name, sql string
+		headings  []string
+		cols      []int32
+	}{
+		{"rollup", "SELECT k, " + value + " FROM t GROUP BY k WITH ROLLUP ORDER BY ABS(t.k) + 100 * ABS(g) DESC", []string{"k", "g"}, []int32{0, 1}},
+		{"grouping sets", "SELECT k, " + value + " FROM t GROUP BY GROUPING SETS ((k), ()) ORDER BY ABS(t.k) + 100 * ABS(g)", []string{"k", "g"}, []int32{0, 1}},
+		{"cube", "SELECT k, " + value + " FROM t GROUP BY CUBE(k) ORDER BY ABS(t.k) + 100 * ABS(g)", []string{"k", "g"}, []int32{0, 1}},
+		{"table alias", "SELECT k, " + value + " FROM t AS s GROUP BY k WITH ROLLUP ORDER BY ABS(s.k) + 100 * ABS(g)", []string{"k", "g"}, []int32{0, 1}},
+		{"renamed projection", "SELECT k AS k_out, " + value + " FROM t GROUP BY k WITH ROLLUP ORDER BY ABS(t.k) + 100 * ABS(g)", []string{"k_out", "g"}, []int32{0, 1}},
+		{"database qualified", "SELECT k, " + value + " FROM d.t GROUP BY k WITH ROLLUP ORDER BY ABS(d.t.k) + 100 * ABS(g)", []string{"k", "g"}, []int32{0, 1}},
+		{"independent group slots table qualified", "SELECT d.t.k AS k_db, t.k AS k_out, " + value + " FROM d.t GROUP BY GROUPING SETS ((1), (2)) ORDER BY ABS(t.k) + 100 * ABS(g)", []string{"k_db", "k_out", "g"}, []int32{1, 2}},
+		{"independent group slots database qualified", "SELECT d.t.k AS k_db, t.k AS k_out, " + value + " FROM d.t GROUP BY GROUPING SETS ((1), (2)) ORDER BY ABS(d.t.k) + 100 * ABS(g)", []string{"k_db", "k_out", "g"}, []int32{0, 2}},
+		{"self join first", "SELECT t1.k AS k, t2.k AS k2, LENGTH(GROUP_CONCAT(t1.v)) + RAND() AS g FROM t AS t1, t AS t2 GROUP BY GROUPING SETS ((t1.k, t2.k), ()) ORDER BY ABS(t1.k) + 100 * ABS(g)", []string{"k", "k2", "g"}, []int32{0, 2}},
+		{"self join second", "SELECT t1.k AS k, t2.k AS k2, LENGTH(GROUP_CONCAT(t1.v)) + RAND() AS g FROM t AS t1, t AS t2 GROUP BY GROUPING SETS ((t1.k, t2.k), ()) ORDER BY ABS(t2.k) + 100 * ABS(g)", []string{"k", "k2", "g"}, []int32{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			mock.ctxt.dbs["d"] = true
+			mock.ctxt.objects["t"].SchemaName = "d"
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			require.Equal(t, tc.headings, p.GetQuery().Headings)
+			requireQualifiedGroupingSetVolatileSort(t, p.GetQuery(), tc.cols)
+		})
+	}
+	for _, groupBy := range []string{"GROUP BY k WITH ROLLUP", "GROUP BY GROUPING SETS ((k), ())", "GROUP BY CUBE(k)"} {
+		t.Run("DISTINCT/"+groupBy, func(t *testing.T) {
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT k AS k_out, "+value+" FROM t "+groupBy+" ORDER BY ABS(t.k) + 100 * ABS(g)")
+			require.NoError(t, err)
+			require.True(t, hasAggAboveUnionAll(p))
+			requireQualifiedGroupingSetVolatileSort(t, p.GetQuery(), []int32{0, 1})
+
+			_, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT "+value+" FROM t "+groupBy+" ORDER BY ABS(t.k) + 100 * ABS(g)")
+			require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+		})
+	}
+
+	t.Run("qualified aggregate alias sibling keeps branch key", func(t *testing.T) {
+		p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT k, GROUP_CONCAT(v) AS g, ABS(t.k) + LENGTH(GROUP_CONCAT(v)) AS h "+
+				"FROM t GROUP BY k WITH ROLLUP ORDER BY ABS(t.k) + LENGTH(g)")
+		require.NoError(t, err)
+		requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 2)
+		require.EqualValues(t, 3, firstSortColPos(t, p))
+	})
+	t.Run("unprojected qualified group", func(t *testing.T) {
+		p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT t1.k AS k, LENGTH(GROUP_CONCAT(t1.v)) + RAND() AS g FROM t AS t1, t AS t2 "+
+				"GROUP BY GROUPING SETS ((t1.k, t2.k), ()) ORDER BY ABS(t2.k) + 100 * ABS(g)")
+		require.NoError(t, err)
+		query := p.GetQuery()
+		requireGroupConcatGroupingSetCalls(t, query, 1)
+		sorts := collectReachableSortNodes(query)
+		require.Len(t, sorts, 1)
+		require.Len(t, sorts[0].OrderBy, 1)
+		require.NotNil(t, sorts[0].OrderBy[0].Expr.GetCol())
+		require.EqualValues(t, 2, sorts[0].OrderBy[0].Expr.GetCol().ColPos)
+	})
+	t.Run("shadowed qualifier", func(t *testing.T) {
+		_, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT s.k, "+value+" FROM t AS s GROUP BY s.k WITH ROLLUP ORDER BY ABS(t.k) + 100 * ABS(g)")
+		require.ErrorContains(t, err, "missing FROM-clause entry")
+	})
+	t.Run("ambiguous source", func(t *testing.T) {
+		_, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+			"SELECT t1.k, LENGTH(GROUP_CONCAT(t1.v)) + RAND() AS g FROM t AS t1, t AS t2 "+
+				"GROUP BY t1.k WITH ROLLUP ORDER BY ABS(t1.k) + ABS(k) + 100 * ABS(g)")
+		require.ErrorContains(t, err, "ambiguous")
+	})
+}
+
+func requireQualifiedGroupingSetVolatileSort(t *testing.T, query *plan.Query, wantCols []int32) {
+	t.Helper()
+	requireGroupConcatGroupingSetCalls(t, query, 1)
+	branches := 0
+	for _, node := range query.Nodes {
+		if node.NodeType != plan.Node_UNION_ALL {
+			continue
+		}
+		for _, child := range node.Children {
+			calls := 0
+			// DISTINCT may insert normalization and deduplication between
+			// the UNION input and the projection that evaluates RAND.
+			visited := make(map[int32]bool)
+			var countRand func(int32)
+			countRand = func(id int32) {
+				if visited[id] {
+					return
+				}
+				visited[id] = true
+				node := query.Nodes[id]
+				for _, project := range node.ProjectList {
+					require.NoError(t, visitPlanExprTree(project, func(expr *plan.Expr) error {
+						if expr.GetF().GetFunc().GetObjName() == "rand" {
+							calls++
+						}
+						return nil
+					}))
+				}
+				for _, input := range node.Children {
+					countRand(input)
+				}
+			}
+			countRand(child)
+			require.Equal(t, 1, calls, "RAND evaluations in grouping branch")
+			branches++
+		}
+	}
+	require.Equal(t, 2, branches)
+	key := groupingSetDerivedSortKey(t, query, 0)
+	require.Equal(t, "+", key.GetF().GetFunc().GetObjName())
+	var cols []int32
+	require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
+		require.NotEqual(t, "rand", expr.GetF().GetFunc().GetObjName())
+		if col := expr.GetCol(); col != nil {
+			cols = append(cols, col.ColPos)
+		}
+		return nil
+	}))
+	require.Equal(t, wantCols, cols)
+}
+
 // Ignore duplicate-elimination aggregates when counting grouping branches.
 func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBranch int) {
 	t.Helper()

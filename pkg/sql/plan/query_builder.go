@@ -3655,10 +3655,10 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		if !ok {
 			slt = &tree.Select{Select: sltStmt}
 		}
-		var bindStorageOrders func(*ProjectionBinder, int) (map[int32]int32, error)
+		var branchOrders *groupingSetBranchOrders
 		if groupingOrderResolve != nil {
-			bindStorageOrders = func(binder *ProjectionBinder, width int) (map[int32]int32, error) {
-				visible := width - initialHiddenResultLen
+			branchOrders = &groupingSetBranchOrders{hiddenCount: initialHiddenResultLen}
+			branchOrders.prepare = func(binder *ProjectionBinder, visible int) map[int]bool {
 				if idx == 0 {
 					storageOrders = builder.groupingSetStorageOrders(binder.ctx, astOrderBy, groupingOrderResolve, visible, distinct)
 					if !distinct {
@@ -3670,6 +3670,21 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 						}
 					}
 				}
+				// Reserve the original hidden positions without binding a
+				// duplicate scalar expression or its qualified operands.
+				var skip map[int]bool
+				for _, order := range storageOrders {
+					if order.existing && order.materialized {
+						if skip == nil {
+							skip = make(map[int]bool)
+						}
+						skip[visible+groupingOrderResolve.hiddenIdx[order.index]] = true
+					}
+				}
+				return skip
+			}
+			branchOrders.bind = func(binder *ProjectionBinder, width int) (map[int32]int32, error) {
+				visible := width - initialHiddenResultLen
 				if len(storageOrders) == 0 {
 					return nil, nil
 				}
@@ -3695,7 +3710,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				return payloads, err
 			}
 		}
-		nodeID, err = builder.bindSelectWithGroupingOrder(slt, subCtx, isRoot, bindStorageOrders)
+		nodeID, err = builder.bindSelectWithGroupingOrder(slt, subCtx, isRoot, branchOrders)
 		builder.isForUpdate = savedIsForUpdate
 		if err != nil {
 			return 0, err
@@ -4112,7 +4127,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			switch {
 			case storageOrder != nil && storageOrder.rawExpr != nil &&
 				(storageOrder.materialized || groupingOrderResolve.bindDistinct[oi]):
-				// Bind the mixed key to materialized values, including raw shadows.
+				// Bind the scalar key to materialized values, including any raw shadows.
 				// GROUPING and direct aggregate operands retain their visible slots;
 				// a volatile visible alias is evaluated only in its branch.
 				branchCtx := subCtxList[0]
@@ -4922,7 +4937,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	stmt *tree.Select, ctx *BindContext, isRoot bool,
-	bindStorageOrders func(*ProjectionBinder, int) (map[int32]int32, error),
+	branchOrders *groupingSetBranchOrders,
 ) (nodeID int32, err error) {
 	if scope := builder.showMetadata; scope != nil && stmt == scope.base {
 		first := len(builder.qry.Nodes)
@@ -5226,12 +5241,12 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	// bind SELECT clause (Projection List)
 	projectionBinder = NewProjectionBinder(builder, ctx, havingBinder)
-	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
+	if resultLen, notCacheable, err = builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, branchOrders); err != nil {
 		return
 	}
 	var groupingPayloads map[int32]int32
-	if bindStorageOrders != nil {
-		groupingPayloads, err = bindStorageOrders(projectionBinder, resultLen)
+	if branchOrders != nil {
+		groupingPayloads, err = branchOrders.bind(projectionBinder, resultLen)
 		if err != nil {
 			return
 		}
@@ -7950,7 +7965,26 @@ func (builder *QueryBuilder) bindProjection(
 	selectList tree.SelectExprs,
 	notCacheable bool,
 ) (resultLen int, newNotCacheable bool, err error) {
-	if err = bindProjectionList(ctx, projectionBinder, selectList); err != nil {
+	return builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, nil)
+}
+
+// groupingSetBranchOrders classifies the sort dependencies once the visible
+// projections are bound, then adds any needed storage payloads after binding
+// the remaining hidden keys.
+type groupingSetBranchOrders struct {
+	hiddenCount int
+	prepare     func(*ProjectionBinder, int) map[int]bool
+	bind        func(*ProjectionBinder, int) (map[int32]int32, error)
+}
+
+func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
+	ctx *BindContext,
+	projectionBinder *ProjectionBinder,
+	selectList tree.SelectExprs,
+	notCacheable bool,
+	branchOrders *groupingSetBranchOrders,
+) (resultLen int, newNotCacheable bool, err error) {
+	if err = bindProjectionList(ctx, projectionBinder, selectList, branchOrders); err != nil {
 		return
 	}
 
@@ -7979,6 +8013,9 @@ func (builder *QueryBuilder) bindProjection(
 		}
 	}
 
+	if branchOrders != nil && branchOrders.hiddenCount == 0 {
+		branchOrders.prepare(projectionBinder, resultLen)
+	}
 	newNotCacheable = notCacheable
 	return
 }
@@ -8182,6 +8219,9 @@ type groupingSetOrderResolution struct {
 	// hiddenIdx[i] >= 0: ORDER BY entry i references the k-th appended hidden
 	// grouping sort key, resolved to ColPos = resultLen + k. -1 otherwise.
 	hiddenIdx []int
+	// forceHidden[i] preserves a direct aggregate alias's own hidden key
+	// when alias expansion matches a structurally identical sibling.
+	forceHidden []bool
 	// bindVisible[i] is true when a non-DISTINCT ORDER BY expression exactly
 	// matches a selected expression. It must be rebound against a generated
 	// branch so star expansion and source relation identity resolve to the
@@ -8336,6 +8376,7 @@ func prepareGroupingSetOrderByProjects(
 	// the visible column count; that check lives in buildUnionWithResultLen.
 	resolve := &groupingSetOrderResolution{
 		hiddenIdx:    make([]int, len(astOrderBy)),
+		forceHidden:  make([]bool, len(astOrderBy)),
 		bindVisible:  make([]bool, len(astOrderBy)),
 		visibleExpr:  make([]tree.Expr, len(astOrderBy)),
 		bindDistinct: make([]bool, len(astOrderBy)),
@@ -8420,6 +8461,7 @@ func prepareGroupingSetOrderByProjects(
 			if !forceHidden && !groupingSetOrderNeedsHiddenProject(selectList, order.Expr) {
 				continue
 			}
+			resolve.forceHidden[i] = forceHidden
 		}
 
 		hiddenExpr, err := qualifyGroupingOrderExpr(builder, selectList, order.Expr, true)
@@ -8580,7 +8622,7 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 }
 
 // groupingSetStorageOrder records a scalar key whose selected operands need
-// their special-type numeric representation before the grouping-set UNION.
+// special-type storage or whose computed alias must be read after projection.
 type groupingSetStorageOrder struct {
 	index        int
 	columns      []int32
@@ -8626,10 +8668,12 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			special[int32(i)] = true
 		}
 	}
-	if len(special) == 0 {
-		return nil
-	}
-	operandBinder := newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
+	// Hidden branch projections are not bound yet. Only visible fields
+	// can participate in source-identity matching.
+	fields := ctx.projectByAst
+	ctx.projectByAst = fields[:min(visible, len(fields))]
+	defer func() { ctx.projectByAst = fields }()
+	var operandBinder *distinctOrderBinder
 	var result []groupingSetStorageOrder
 	for i, order := range orders {
 		switch unwrapParenExpr(order.Expr).(type) {
@@ -8638,6 +8682,13 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		}
 		if resolve.bindVisible[i] {
 			continue
+		}
+		existing := resolve.hiddenIdx[i] >= 0
+		if len(special) == 0 && (distinct || !existing) {
+			continue
+		}
+		if operandBinder == nil {
+			operandBinder = newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
 		}
 		expr := cloneTreeExpr(order.Expr)
 		type operand struct {
@@ -8654,7 +8705,7 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		materialized := false
 		walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
 			switch node := node.(type) {
-			case *tree.Subquery:
+			case *tree.Subquery, *tree.FullTextMatchExpr:
 				available = false
 			case *tree.FuncExpr:
 				name := sqlcompat.ToLower(windowFuncAstName(node))
@@ -8703,7 +8754,13 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			}
 			return available
 		})
-		if !available || len(referenced) == 0 {
+		// A qualified operand may have forced a hidden branch key before
+		// its source binding was known. Once every operand resolves to a
+		// visible slot, keep computed aliases materialized even when none
+		// of the operands requires special-type storage. Preserve keys
+		// explicitly reserved to retain a direct aggregate alias's identity.
+		reuseMaterialized := existing && materialized && !resolve.forceHidden[i]
+		if !available || (len(referenced) == 0 && !reuseMaterialized) {
 			continue
 		}
 		probe := &groupingSetStorageProbe{
@@ -8715,8 +8772,8 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 		if err != nil {
 			// If the scalar cannot be classified without its query scope,
 			// preserve the originating branch's binding semantics.
-			if !distinct {
-				result = append(result, groupingSetStorageOrder{index: i, columns: referenced, existing: resolve.hiddenIdx[i] >= 0})
+			if !distinct && len(referenced) > 0 {
+				result = append(result, groupingSetStorageOrder{index: i, columns: referenced, existing: existing})
 			}
 			continue
 		}
@@ -8760,8 +8817,8 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 			}
 		}
 		visit(bound)
-		if len(columns) > 0 {
-			result = append(result, groupingSetStorageOrder{index: i, columns: columns, existing: resolve.hiddenIdx[i] >= 0, materialized: materialized, rawExpr: expr})
+		if len(columns) > 0 || reuseMaterialized {
+			result = append(result, groupingSetStorageOrder{index: i, columns: columns, existing: existing, materialized: materialized, rawExpr: expr})
 		}
 	}
 	return result
@@ -8870,19 +8927,6 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 	ctx.groupByAst = maps.Clone(ctx.groupByAst)
 	for _, order := range storageOrders {
 		if order.materialized {
-			if order.existing {
-				// The earlier AST rewrite reserved a hidden branch column.
-				// Keep its position stable but discard the duplicated key.
-				pos := int32(visible + resolve.hiddenIdx[order.index])
-				oldKey, err := projectExprKey(ctx.projects[pos])
-				if err != nil {
-					return err
-				}
-				if ctx.projectByExpr[oldKey] == pos {
-					delete(ctx.projectByExpr, oldKey)
-				}
-				ctx.projects[pos] = makePlan2Int64ConstExprWithType(0)
-			}
 			continue
 		}
 		// Grouping may retain a display value. Keep its original storage
@@ -10233,7 +10277,9 @@ func validNameConstNameLiteral(name *tree.NumVal) bool {
 func bindProjectionList(
 	ctx *BindContext,
 	projectionBinder *ProjectionBinder,
-	selectList tree.SelectExprs) error {
+	selectList tree.SelectExprs,
+	branchOrders *groupingSetBranchOrders,
+) error {
 	ctx.binder = projectionBinder
 	bindExpr := func(ast tree.Expr, pos int) (*plan.Expr, error) {
 		if ctx.repeatedUpdateAssignments != nil {
@@ -10260,8 +10306,17 @@ func bindProjectionList(
 		ctx.projects = append(ctx.projects, sampleList...)
 	}
 
+	var skipHidden map[int]bool
 	for i := range selectList[sampleRangeRight:] {
 		projectIdx := sampleRangeRight + i
+		if branchOrders != nil && branchOrders.hiddenCount > 0 &&
+			projectIdx == len(selectList)-branchOrders.hiddenCount {
+			skipHidden = branchOrders.prepare(projectionBinder, projectIdx)
+		}
+		if skipHidden[projectIdx] {
+			ctx.projects = append(ctx.projects, makePlan2Int64ConstExprWithType(0))
+			continue
+		}
 		expr, err := bindExpr(selectList[projectIdx].Expr, projectIdx)
 		if err != nil {
 			return err
