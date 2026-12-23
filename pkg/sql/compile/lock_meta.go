@@ -208,7 +208,8 @@ func (l *LockMeta) lockMetaRows(e engine.Engine, proc *process.Process, rel engi
 		return err
 	}
 	service := proc.GetLockService()
-	if exactRows || keys.Length() < 2 || service == nil || !service.GetConfig().EnableRemoteLocalProxy {
+	if exactRows || keys.Length() < 2 || service == nil || !service.GetConfig().EnableRemoteLocalProxy ||
+		lockop.BypassLocalProxy(proc.GetTxnOperator(), false) {
 		return lockKeys(keys)
 	}
 	// The shared-lock proxy accepts one row per request. These metadata
