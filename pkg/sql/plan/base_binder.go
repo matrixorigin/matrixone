@@ -2876,6 +2876,21 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		}
 		return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
 	}
+	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
+	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
+	// would turn it into text before overload selection.
+	if strings.EqualFold(funcName, "format") {
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		case *ReplaceValueBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		}
+	}
 	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
 	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
@@ -4832,6 +4847,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if name == "format" && ctx.Value(legacyFormatBindingKey{}) != nil && (len(argsType) == 2 || len(argsType) == 3) {
+		// ALTER may rebind an unchanged schema expression against new
+		// column types. Keep the evaluator that produced its stored keys.
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)-2))
 	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {

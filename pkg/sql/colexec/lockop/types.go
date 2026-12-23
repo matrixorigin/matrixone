@@ -50,6 +50,7 @@ type FetchLockRowsFunc func(
 
 // LockOptions lock operation options
 type LockOptions struct {
+	catalogNameLock          bool
 	skipLocked               bool
 	requireExactRows         bool
 	maxCountPerLock          int
