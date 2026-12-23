@@ -1104,9 +1104,10 @@ type BindContext struct {
 	integerPrecisionTransparentBoundary bool
 	integerPrecision                    *integerPrecisionBuilder
 	// The current subquery directly forwards BIT_COUNT's scalar source.
-	bitCountScalarForward bool
-	existentialBlock      uint64
-	subqueryNestingDepth  uint32
+	bitCountScalarForward   bool
+	existentialBlock        uint64
+	discardSQLUDFProjection bool
+	subqueryNestingDepth    uint32
 
 	binder Binder
 
@@ -1490,6 +1491,7 @@ type baseBinder struct {
 	// default/assignment target must not pre-convert their numeric literals.
 	integerArgumentSourceContext     bool
 	preparedFieldArgumentContext     bool
+	conditionalSQLUDFCall            bool
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool

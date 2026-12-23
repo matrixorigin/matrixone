@@ -1392,13 +1392,22 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
 	zeroScalarValidationSpecial := b.builder.zeroScalarValidationSpecialGeneration
+	// Only the direct SELECT list of EXISTS can discard a call. A DISTINCT
+	// with OFFSET can consume its values to determine whether a row survives.
+	bindExists := func(sel *tree.Select) {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && astExpr.Exists {
+			subCtx.discardSQLUDFProjection = !clause.Distinct || sel.Limit == nil || sel.Limit.Offset == nil
+		}
+	}
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
+		bindExists(subquery.Select)
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
 		if err != nil {
 			return nil, err
 		}
 	case *tree.Select:
+		bindExists(subquery)
 		nodeID, err = b.builder.bindSelect(subquery, subCtx, false)
 		if err != nil {
 			return nil, err
@@ -5140,7 +5149,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 					}
 				}
 			} else {
+				previous := b.conditionalSQLUDFCall
+				if idx > 0 && conditionallyEvaluatesScalarArgument(&plan.ObjectRef{ObjName: name}) {
+					b.conditionalSQLUDFCall = true
+				}
 				expr, err = b.impl.BindExpr(arg, depth, false)
+				b.conditionalSQLUDFCall = previous
 			}
 			b.suppressDefaultValueBindType = previousSuppressDefaultValueBindType
 			b.inetNtoaNumericLiteralContext = previousInetNtoaNumericLiteralContext
@@ -6475,6 +6489,13 @@ func bindFuncExprImplUdf(
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 			}
 		}
+		// The body may never reference an argument, or a later rewrite may
+		// remove the entire call. Preserve its sources before either happens.
+		if b.builder != nil {
+			if err := b.builder.retainSQLUDFSources(boundArgs); err != nil {
+				return nil, err
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -6512,11 +6533,12 @@ func bindFuncExprImplUdf(
 				return bound(expr)
 			}
 		}
-		if requiresUDFSourceValidation {
+		var unused []*plan.Expr
+		if requiresUDFSourceValidation || len(udfArgs) < len(boundArgs) {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
 				used[arg] = struct{}{}
-				if !queryBody {
+				if !requiresUDFSourceValidation || !queryBody {
 					continue
 				}
 				needsRemap, err := udfArgumentNeedsZeroScalarRemap(b.builder, arg)
@@ -6527,13 +6549,12 @@ func bindFuncExprImplUdf(
 					return nil, moerr.NewNYI(b.GetContext(), "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 				}
 			}
-			var unused []*plan.Expr
 			for _, arg := range boundArgs {
 				if _, ok := used[arg]; !ok {
 					unused = append(unused, arg)
 				}
 			}
-			if len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
+			if requiresUDFSourceValidation && len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
 				sources, err := collectUDFArgumentAuthorizationSources(b.builder, unused, nil)
 				if err != nil {
 					return nil, err
@@ -6548,6 +6569,25 @@ func bindFuncExprImplUdf(
 					b.builder.zeroScalarRetentionGeneration++
 				}
 			}
+		}
+		finishSQLCall := func(expr *plan.Expr) (*plan.Expr, error) {
+			result, err := validateBoundResult(expr)
+			if err != nil {
+				return nil, err
+			}
+			_, project := b.impl.(*ProjectionBinder)
+			if project && b.ctx != nil && b.ctx.discardSQLUDFProjection {
+				// Keep diagnostics and dependencies, but don't let flattening
+				// turn the discarded call's subqueries into executable joins.
+				if err := b.builder.retainSQLUDFSources([]*plan.Expr{result}); err != nil {
+					return nil, err
+				}
+				null := makePlan2NullConstExprWithType()
+				null.Typ = result.Typ
+				null.Typ.NotNullable = false
+				return null, nil
+			}
+			return b.evaluateUnusedSQLUDFArgs(unused, result)
 		}
 		if valueBinder, ok := b.impl.(*DefaultBinder); ok && valueBinder.allowSubquery &&
 			b.builder != nil && b.builder.valuesSubqueryBinding.rows != nil {
@@ -6576,7 +6616,7 @@ func bindFuncExprImplUdf(
 			if err != nil {
 				return nil, err
 			}
-			return validateBoundResult(expr)
+			return finishSQLCall(expr)
 		}
 		query := substmts[0]
 		if valueQuery != nil {
@@ -6587,7 +6627,7 @@ func bindFuncExprImplUdf(
 				if err != nil {
 					return nil, err
 				}
-				return validateBoundResult(expr)
+				return finishSQLCall(expr)
 			}
 			query = valueQuery
 		}
@@ -6595,7 +6635,7 @@ func bindFuncExprImplUdf(
 		if err != nil {
 			return nil, err
 		}
-		return validateBoundResult(expr)
+		return finishSQLCall(expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
@@ -6611,6 +6651,65 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+func (builder *QueryBuilder) retainSQLUDFSources(args []*plan.Expr) error {
+	for _, arg := range args {
+		if !hasSubquery(arg) && arg.GetDependent() == nil {
+			continue
+		}
+		sources, err := collectUDFArgumentAuthorizationSources(builder, args, nil)
+		if err != nil {
+			return err
+		}
+		return builder.retainZeroScalarAuthorizationSources(sources)
+	}
+	return nil
+}
+
+// Use a searched CASE with a total, non-null condition for each omitted
+// argument. IS NULL always returns a boolean, even for a NULL input. Its
+// IS NOT NULL test therefore demands the input without changing the body
+// value, duplicating the body or casting unrelated argument types together.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	var guard *plan.Expr
+	for _, arg := range args {
+		if arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		if sub := arg.GetSub(); sub != nil && b.builder != nil && b.builder.scalarRootZeroNeedsDependent(sub) {
+			continue
+		}
+		// A join would check cardinality even for rows that skip this call.
+		// Keep such subqueries inside the selected expression, as for ON.
+		if b.conditionalSQLUDFCall && hasSubquery(arg) {
+			var err error
+			arg, err = b.builder.bindDependentJoinCondition(arg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	return BindFuncExprImplByPlanExpr(b.GetContext(), "case", []*plan.Expr{guard, body})
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is

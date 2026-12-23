@@ -2747,3 +2747,40 @@ func TestSQLUDFFoldedZeroScalarRetainsValidationSources(t *testing.T) {
 		require.False(t, queryHasReachableTable(query, "region"))
 	})
 }
+
+func TestSQLUDFArgumentDemand(t *testing.T) {
+	const arg = "(select r_regionkey from region)"
+	for _, tc := range []struct {
+		name, sql string
+		demand    string
+	}{
+		{"expression", "select f_keep_second(" + arg + ", 1)", "direct"},
+		{"query", "select f_constant_query(" + arg + ")", "direct"},
+		{"nested", "select f_discard(f_identity(" + arg + "))", "direct"},
+		{"exists", "select exists(select f_keep_second(" + arg + ", 1) from nation)", "discarded"},
+		{"exists query", "select exists(select f_constant_query(" + arg + ") from nation)", "discarded"},
+		{"exists referenced", "select exists(select f_identity(" + arg + ") from nation)", "discarded"},
+		{"false arm", "select if(false, f_discard(" + arg + "), 42)", "conditional"},
+		{"selected arm", "select if(true, f_discard(" + arg + "), 42)", "conditional"},
+		{"later arm", "select case when true then 42 when false then 0 else f_discard(" + arg + ") end", "conditional"},
+		{"exists predicate", "select exists(select 1 from nation where f_discard(" + arg + ") = 1)", "direct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			require.True(t, hasExistsPrivilegeCarrier(q, "region"))
+			if tc.demand == "conditional" {
+				// The program remains available for selected rows. The SQL tests
+				// distinguish selected and skipped invocations at execution.
+				require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+				require.NoError(t, q.ValidateCorrelation())
+			} else {
+				require.Equal(t, tc.demand == "direct", queryHasReachableTable(q, "region"))
+			}
+		})
+	}
+}
