@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
@@ -44,9 +45,18 @@ func executeStatusStmtInBack(backSes *backSession,
 
 	runBegin := time.Now()
 	if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
+		if intoVars > 0 && execCtx.runResult != nil {
+			execCtx.runResult.AffectRows = 0
+		}
 		return
 	}
 	if intoVars > 0 {
+		if execCtx.runResult == nil {
+			execCtx.runResult = &util.RunResult{}
+		}
+		// The engine result is not authoritative for SELECT ... INTO. Clear
+		// it until the collector has validated and applied the captured row.
+		execCtx.runResult.AffectRows = 0
 		if execCtx.selectInto == nil {
 			return moerr.NewInternalError(execCtx.reqCtx, "SELECT INTO user-variable collector is not initialized")
 		}
@@ -57,6 +67,7 @@ func executeStatusStmtInBack(backSes *backSession,
 		if err = execCtx.selectInto.apply(execCtx.reqCtx, backSes, execCtx.sqlOfStmt, resultIsBin); err != nil {
 			return
 		}
+		execCtx.runResult.AffectRows = execCtx.selectInto.rowCount
 		if st, ok := execCtx.stmt.(*tree.Select); ok {
 			appendSelectIntoDeprecatedWarning(backSes, st.DeprecatedInto)
 		}
