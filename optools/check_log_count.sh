@@ -146,11 +146,15 @@ fi
 
 show_env
 check_mo_service_alive
-get_log_count
-check_log_count
-show_log_info
-ret=$?
-if [ "$ret" != "0" ]; then
-    echo_proxy "log messages spitting out per second > threshold(val: $count_threshold): NOT ok!!!"
+if ! get_log_count; then
+    echo_proxy "failed to query log message counts" >&2
     exit 1
 fi
+if check_log_count; then
+    exit 0
+fi
+
+# Caller details are diagnostic; they must not overwrite the failed check.
+show_log_info
+echo_proxy "log messages spitting out per second > threshold(val: $count_threshold): NOT ok!!!"
+exit 1
