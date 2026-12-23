@@ -261,9 +261,16 @@ select issue_32869_constant_expr((select o.a from inner_rows i where i.d > o.a l
        issue_32869_constant_mixed((select o.a from inner_rows i where i.d > o.a limit 0), 13) as mixed_value
 from outer_rows o where o.a = 11;
 create function issue_32869_hex(x int) returns varchar(1) language sql as 'X''31''';
-prepare issue_32869_set_hex from 'set @hex_answer = issue_32869_hex((select d from inner_rows)), @scalar_answer = (select X''31'')';
+-- A demanded call must evaluate even an omitted scalar argument (#34196).
+prepare issue_32869_set_hex_error from 'set @hex_answer = issue_32869_hex((select d from inner_rows)), @scalar_answer = (select X''31'')';
+-- @regex("Subquery returns more than 1 row", true)
+execute issue_32869_set_hex_error;
+deallocate prepare issue_32869_set_hex_error;
+-- Preserve the leaf binary-literal versus computed scalar distinction.
+prepare issue_32869_set_hex from 'set @hex_answer = issue_32869_hex(4), @scalar_answer = (select X''31''), @computed_hex = issue_32869_hex((select d from inner_rows where d = 4))';
 execute issue_32869_set_hex;
-select @hex_answer + 0 as hex_value, @scalar_answer + 0 as scalar_value;
+-- @metacmp(true)
+select @hex_answer + 0 as hex_value, @scalar_answer + 0 as scalar_value, hex(@computed_hex) as computed_bytes;
 deallocate prepare issue_32869_set_hex;
 prepare issue_32869_set_lazy from 'set @answer = case when exists(select 1 from outer_rows) then 7 else (select (select o.a from inner_rows i where i.d > o.a limit 0) from outer_rows o) end';
 execute issue_32869_set_lazy;
