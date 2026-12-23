@@ -987,10 +987,7 @@ const (
 	// Shared with the corresponding 4.2-dev prefix_in correction.
 	PREFIX_IN_ROW = 655
 
-	STATEMENT_DIGEST_TEXT = 657
-
-	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-
+	// IDs 656..658 are allocated on 4.2-dev.
 	MO_LOGTAIL_APPLIED_TIME = 659
 	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
 	STARLARK_UDF = 660
@@ -1005,7 +1002,11 @@ const (
 	// called from SQL or shadow a user function; only the INSERT IGNORE fill
 	// rewrite builds it, through EnumIgnoreFillOverloadID.
 	MO_ENUM_IGNORE_FILL = 664
-	FUNCTION_END_NUMBER = 665
+
+	STATEMENT_DIGEST_TEXT = 665
+
+	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
+	FUNCTION_END_NUMBER = 666
 )
 
 // functionIdRegister is what function we have registered already.

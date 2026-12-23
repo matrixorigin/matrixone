@@ -39,17 +39,23 @@ func TestStatementDigestFunctions(t *testing.T) {
 		return nil, nil
 	})
 
-	t.Run("const valid input", func(t *testing.T) {
-		inVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("SELECT a FROM t WHERE b = 42"), 1, mp)
+	t.Run("bind and execute by encoded ID", func(t *testing.T) {
+		arg := types.T_varchar.ToType()
+		bound, err := GetFunctionByName(t.Context(), "statement_digest_text", []types.Type{arg})
+		require.NoError(t, err)
+		// Bound expressions carry the numeric ID. 4.2-dev uses 657/0 for _collation_utf8_bin_key(VARCHAR).
+		id := EncodeOverloadID(664, 0)
+		require.Equal(t, id, bound.GetEncodedOverloadID())
+
+		inVec, err := vector.NewConstBytes(arg, []byte("SELECT a FROM t WHERE b = 42"), 1, mp)
 		require.NoError(t, err)
 		defer inVec.Free(mp)
 
-		wrapper := vector.NewFunctionResultWrapper(types.T_text.ToType(), mp)
-		defer wrapper.Free()
-		require.NoError(t, wrapper.PreExtendAndReset(1))
-		require.NoError(t, StatementDigestText([]*vector.Vector{inVec}, wrapper, proc, 1))
-		gotText := wrapper.GetResultVector().GetStringAt(0)
-		require.Equal(t, "SELECT `a` FROM `t` WHERE `b` = ?", gotText)
+		out, err := RunFunctionDirectly(proc, id, []*vector.Vector{inVec}, 1)
+		require.NoError(t, err)
+		defer out.Free(mp)
+		require.Equal(t, types.T_text, out.GetType().Oid)
+		require.Equal(t, "SELECT `a` FROM `t` WHERE `b` = ?", out.GetStringAt(0))
 	})
 
 	t.Run("const valid input multi-row batch", func(t *testing.T) {
