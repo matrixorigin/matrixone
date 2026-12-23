@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -175,4 +176,34 @@ func prepareMCAPLoadOptions(ctx context.Context, stmt *tree.Load) (*tree.ExternP
 	param.CompressType = tree.NOCOMPRESS
 	param.Tail = &tree.TailParameter{}
 	return &param, nil
+}
+
+// ValidateMCAPReaderOptions rechecks raw option admission at reader setup.
+func ValidateMCAPReaderOptions(ctx context.Context, param *tree.ExternParam) error {
+	return validateMCAPOptions(ctx, param)
+}
+
+// ValidateMCAPColumn is shared by the binder and reader setup. The caller
+// supplies the destination field name (not a generated scan slot name).
+func ValidateMCAPColumn(ctx context.Context, field string, typ Type) error {
+	id := types.T(typ.Id)
+	valid := false
+	if int32(id) == typ.Id {
+		switch field {
+		case "mcap_log_time", "mcap_publish_time":
+			valid = id == types.T_int64 || id == types.T_uint64
+		case "mcap_sequence":
+			valid = (id == types.T_uint32 && typ.Width != 24) || id == types.T_int64 || id == types.T_uint64
+		case "mcap_data":
+			valid = id == types.T_varbinary || id == types.T_blob
+		default:
+			valid = id.IsInteger() || id.IsFloat() || id.IsDecimal() || id.IsRune() ||
+				id == types.T_bool || id == types.T_char || id == types.T_varchar || id == types.T_text || id == types.T_json
+		}
+	}
+	if !valid {
+		return moerr.NewInvalidInput(ctx, "unsupported MCAP column role or type")
+	}
+	_, err := types.TypeFromPlan(typ)
+	return err
 }
