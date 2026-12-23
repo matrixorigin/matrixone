@@ -236,6 +236,12 @@ func getDeclaredColumnTypeFromAst(
 	}
 	typ, err := getTypeFromAst(ctx, parseType)
 	if err != nil {
+		if !internal && astType != nil && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			family := strings.ToLower(astType.InternalType.FamilyString)
+			if (family == "char" || family == "binary") && astType.InternalType.DisplayWith > types.MaxCharLen {
+				return plan.Type{}, moerr.NewTooBigFieldLength(ctx, column.Name.ColNameOrigin(), types.MaxCharLen)
+			}
+		}
 		return plan.Type{}, err
 	}
 	// Reconstructed DDL already has a target schema. When its domain matches,
