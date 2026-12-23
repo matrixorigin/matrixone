@@ -172,7 +172,7 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 
 func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	if fn, ok := astExpr.(*tree.FuncExpr); ok && b.groupingOrder &&
-		fn.FuncName != nil && fn.FuncName.Compare() == "grouping" {
+		fn.WindowSpec == nil && strings.EqualFold(windowFuncAstName(fn), "grouping") {
 		pos, err := b.directGroupingOrderOperandPosition(fn)
 		if err != nil {
 			return nil, err
@@ -317,9 +317,33 @@ func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
 
 // directGroupingOrderOperandPosition resolves an already selected call without
 // visiting its arguments as independent DISTINCT operands. The full AST
-// identifies the aggregate options or GROUPING argument provenance.
+// identifies the aggregate options or GROUPING argument provenance, so a
+// GROUPING() call can never match a constant projection such as 0 or 1.
 func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.FuncExpr) (int32, error) {
-	qualified, err := b.ctx.qualifyColumnNames(cloneTreeExpr(astExpr), NoAlias)
+	expandAlias := NoAlias
+	if b.aliasFirst && !strings.EqualFold(windowFuncAstName(astExpr), "grouping") {
+		var ambiguousErr error
+		walkGroupingSetOrderByExpr(astExpr, func(node tree.Expr) bool {
+			if _, ok := node.(*tree.Subquery); ok {
+				return false
+			}
+			name, ok := node.(*tree.UnresolvedName)
+			if !ok || name.Star || name.NumParts != 1 {
+				return true
+			}
+			col := name.ColName()
+			if b.ctx.aliasFrequency[col] > 1 {
+				ambiguousErr = moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", col)
+				return false
+			}
+			return true
+		})
+		if ambiguousErr != nil {
+			return 0, ambiguousErr
+		}
+		expandAlias = AliasBeforeColumn
+	}
+	qualified, err := b.ctx.qualifyColumnNames(cloneTreeExpr(astExpr), expandAlias)
 	if err != nil {
 		return 0, err
 	}
@@ -332,7 +356,8 @@ func (b *distinctOrderBinder) directGroupingOrderOperandPosition(astExpr *tree.F
 }
 
 func (b *distinctOrderBinder) BindAggFunc(name string, astExpr *tree.FuncExpr, _ int32, _ bool) (*plan.Expr, error) {
-	if b.ctx.normalizeGroupingSetDistinct && (name == NameGroupConcat || b.groupingOrder) {
+	if (b.ctx.normalizeGroupingSetDistinct && (name == NameGroupConcat || b.groupingOrder)) ||
+		(b.groupingOrder && name != NameGroupConcat) {
 		pos, err := b.directGroupingOrderOperandPosition(astExpr)
 		if err != nil {
 			return nil, err

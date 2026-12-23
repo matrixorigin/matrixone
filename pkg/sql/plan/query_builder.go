@@ -4131,9 +4131,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				// GROUPING and direct aggregate operands retain their visible slots;
 				// a volatile visible alias is evaluated only in its branch.
 				branchCtx := subCtxList[0]
+				branchFields := branchCtx.projectByAst
+				branchCtx.projectByAst = branchFields[:min(resultLen, len(branchFields))]
 				binder := newMaterializedOrderBinder(NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx)), !distinct)
-				binder.groupingOrder = distinct
+				binder.groupingOrder = true
 				branchExpr, bindErr := binder.BindExpr(storageOrder.rawExpr, 0, true)
+				branchCtx.projectByAst = branchFields
 				if bindErr != nil {
 					if bindErr == errDistinctOrderNotProjected {
 						return 0, moerr.NewSyntaxError(builder.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
@@ -8709,10 +8712,22 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 				available = false
 			case *tree.FuncExpr:
 				name := sqlcompat.ToLower(windowFuncAstName(node))
-				if node.WindowSpec == nil && distinct && (name == "grouping" || name == NameGroupConcat ||
-					(resolve.bindDistinct[i] && function.GetFunctionIsAggregateByName(name))) {
+				allowProjectedCall := false
+				if node.WindowSpec == nil {
+					if distinct {
+						allowProjectedCall = name == "grouping" || name == NameGroupConcat ||
+							(resolve.bindDistinct[i] && function.GetFunctionIsAggregateByName(name))
+					} else {
+						// Non-DISTINCT materialized orders can reuse directly
+						// projected GROUPING() and deduplicated aggregates,
+						// while keeping fresh GROUP_CONCAT calls independent.
+						allowProjectedCall = name == "grouping" ||
+							(ctx.timeTag == 0 && function.GetFunctionIsAggregateByName(name) && name != NameGroupConcat)
+					}
+				}
+				if allowProjectedCall {
 					pos, err := operandBinder.directGroupingOrderOperandPosition(node)
-					if err != nil || pos < 0 || int(pos) >= visible {
+					if err != nil || pos < 0 || int(pos) >= visible || (!distinct && special[pos]) {
 						available = false
 						return false
 					}
@@ -8735,7 +8750,8 @@ func (builder *QueryBuilder) groupingSetStorageOrders(
 				}
 				if !distinct && node.NumParts == 1 {
 					if alias := ctx.aliasMap[node.ColName()]; alias != nil && alias.idx == pos {
-						if _, direct := unwrapParenExpr(alias.astExpr).(*tree.UnresolvedName); !direct {
+						if _, direct := unwrapParenExpr(alias.astExpr).(*tree.UnresolvedName); !direct &&
+							(ctx.projects[pos].GetLit() == nil || scalarResultMayChangeWhenRepeated(ctx.projects[pos])) {
 							materialized = true
 						}
 					}
@@ -8950,9 +8966,29 @@ func (builder *QueryBuilder) bindGroupingSetStorageOrders(
 				ctx.groupByAst[ast] = rawPos
 			}
 		}
-		qualified, err := ctx.qualifyColumnNames(cloneTreeExpr(orders[order.index].Expr), AliasBeforeColumn)
+		orderExpr := cloneTreeExpr(orders[order.index].Expr)
+		protectedNames := protectGroupingFunctionArguments(orderExpr)
+		qualified, err := ctx.qualifyColumnNames(orderExpr, AliasBeforeColumn)
+		restoreProtectedGroupingFunctionArguments(protectedNames)
 		if err != nil {
 			return err
+		}
+		var groupArgErr error
+		walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
+			fn, ok := expr.(*tree.FuncExpr)
+			if !ok || fn.WindowSpec != nil || !strings.EqualFold(windowFuncAstName(fn), "grouping") {
+				return true
+			}
+			for i := range fn.Exprs {
+				fn.Exprs[i], groupArgErr = ctx.qualifyColumnNames(fn.Exprs[i], NoAlias)
+				if groupArgErr != nil {
+					return false
+				}
+			}
+			return false
+		})
+		if groupArgErr != nil {
+			return groupArgErr
 		}
 		key, err := binder.BindExpr(qualified, 0, true)
 		if err != nil {
