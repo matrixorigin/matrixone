@@ -129,7 +129,8 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 				want = append(want, [2]int64{k, values[i]})
 			}
 		}
-		scan.ctr.having.skip = 0
+		// Look at every batch, whatever the last one dropped.
+		scan.ctr.having.skip, scan.ctr.having.active = 0, true
 		scan.setHavingInput(t, proc, keys, values, -1)
 		require.NoError(t, scan.applyGroupHaving(proc))
 		require.Equal(t, want, scan.havingRows())
@@ -166,34 +167,62 @@ func TestGroupHavingLeavesUnprovenBatches(t *testing.T) {
 	}
 }
 
-// Batches that lose nothing make the step pause for longer and longer; one that
-// loses rows ends the pauses.
+// Batches that lose too little make the step pause for longer and longer, at
+// the cost of a short trial; one that loses enough ends the pauses.
 func TestGroupHavingPausesWithoutGain(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
 	scan := newHavingScan(t, proc, 90)
-	keys := []int64{1, 2, 3, 4}
-	apply := func(value int64) {
-		scan.setHavingInput(t, proc, keys, []int64{value, value, value, value}, -1)
+	const rows, batches = 4096, 1000
+	keys, values := make([]int64, rows), make([]int64, rows)
+	// drop of ten groups fail HAVING.
+	apply := func(drop int) (dropped int) {
+		for i := range keys {
+			keys[i], values[i] = int64(i/2), 99
+			if i/2%10 < drop {
+				values[i] = 0
+			}
+		}
+		scan.setHavingInput(t, proc, keys, values, -1)
 		require.NoError(t, scan.applyGroupHaving(proc))
+		return rows - scan.ctr.buf.RowCount()
 	}
-	for range 2000 {
-		apply(99)
+	for _, drop := range []int{0, 1, 4} {
+		scan.resetGroupHaving()
+		for range batches {
+			require.Zero(t, apply(drop))
+		}
+		require.Positive(t, scan.ctr.having.tested)
+		require.LessOrEqual(t, scan.ctr.having.tested, int64(10*groupHavingTrialRows))
+		require.Equal(t, groupHavingMaxPause, scan.ctr.having.pause)
 	}
-	tests := scan.ctr.having.tested / int64(len(keys))
-	require.Less(t, tests, int64(16))
-	require.Equal(t, 1<<groupHavingMaxBackoff, 1<<scan.ctr.having.backoff)
-	for range 1<<groupHavingMaxBackoff + 1 {
-		apply(0)
+	for range groupHavingMaxPause {
+		apply(9)
 	}
-	require.Equal(t, 2, scan.ctr.buf.RowCount())
-	require.Zero(t, scan.ctr.having.backoff)
-	apply(0)
-	require.Equal(t, 2, scan.ctr.buf.RowCount())
+	require.Positive(t, apply(9))
+	require.True(t, scan.ctr.having.active)
+	require.Zero(t, scan.ctr.having.pause)
+	// One batch that drops too little still loses its rows, then the step rests.
+	require.Positive(t, apply(1))
+	require.Zero(t, apply(9))
 
+	// The next execution starts afresh.
 	scan.resetGroupHaving()
-	apply(0)
-	require.Equal(t, 2, scan.ctr.buf.RowCount())
+	require.Positive(t, apply(9))
+}
+
+// Groups longer than the trial are decided on the whole batch.
+func TestGroupHavingTrialWithLongGroups(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	scan := newHavingScan(t, proc, 90)
+	keys, values := make([]int64, 8192), make([]int64, 8192)
+	for i := range keys {
+		keys[i] = int64(i / 700)
+	}
+	scan.setHavingInput(t, proc, keys, values, -1)
+	require.NoError(t, scan.applyGroupHaving(proc))
+	require.Equal(t, 700+8192%700, scan.ctr.buf.RowCount())
 }
 
 // A group whose aggregate cannot be computed must reach the aggregation, which

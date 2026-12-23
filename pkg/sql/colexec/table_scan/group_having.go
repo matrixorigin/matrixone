@@ -37,10 +37,15 @@ type GroupHaving struct {
 }
 
 const (
-	// A test that drops less than a tenth of its rows costs more than it saves.
-	groupHavingMinDrop = 10
-	// After such tests the scan skips 2, 4, ... batches, at most 256.
-	groupHavingMaxBackoff = 8
+	// The step costs a bit less than half of what the aggregation costs per
+	// row, so it runs only while it drops at least half of the rows.
+	groupHavingMinDrop = 2
+	// It starts with a trial of this many rows.
+	groupHavingTrialRows = 1024
+	// After a trial or a batch that drops too little, the scan passes this many
+	// batches without a look, then twice as many, and so on.
+	groupHavingFirstPause = 16
+	groupHavingMaxPause   = 256
 )
 
 type groupHavingState struct {
@@ -52,8 +57,9 @@ type groupHavingState struct {
 	rows    []int64  // rows to keep
 	input   *batch.Batch
 	off     bool // failed once: leave the error, if it is one, to the aggregation
-	skip    int  // batches to pass without a test
-	backoff int
+	active  bool // the last trial or batch dropped enough
+	skip    int  // batches to pass without a look
+	pause   int  // length of the last pause
 	tested  int64
 	dropped int64
 }
@@ -74,49 +80,70 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	}
 	bat := tableScan.ctr.buf
 	count := bat.RowCount()
-	keep, err := tableScan.selectGroupHaving(proc, bat)
+	if !s.active {
+		inner, dropped, err := tableScan.selectGroupHaving(proc, bat, min(count, groupHavingTrialRows))
+		if err != nil {
+			s.giveUp()
+			return nil
+		}
+		// Without a complete group in the trial only the batch can tell.
+		if inner > 0 && dropped*groupHavingMinDrop < inner {
+			s.rest()
+			return nil
+		}
+	}
+	_, dropped, err := tableScan.selectGroupHaving(proc, bat, count)
 	if err != nil {
-		// The aggregation may never compute this group, for example under a
-		// LIMIT. If it does, it meets the same error.
-		s.off = true
-		s.free()
+		s.giveUp()
 		return nil
 	}
-	s.tested += int64(count)
-	s.dropped += int64(count - keep)
-	if (count-keep)*groupHavingMinDrop < count {
-		s.backoff = min(s.backoff+1, groupHavingMaxBackoff)
-		s.skip = 1 << s.backoff
+	s.dropped += int64(dropped)
+	if dropped*groupHavingMinDrop < count {
+		s.rest()
 	} else {
-		s.backoff = 0
+		s.active, s.pause = true, 0
 	}
-	if keep == count {
+	if dropped == 0 {
 		return nil
 	}
 	return shrinkPopulatedVecs(bat, s.rows, tableScan.mp(proc))
 }
 
-// selectGroupHaving returns how many rows to keep; if not all, s.rows lists
-// them. The groups of the first and the last row may continue in other blocks,
-// so they always stay.
-func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.Batch) (int, error) {
+// giveUp ends the step after an error. The aggregation may never compute this
+// group, for example under a LIMIT. If it does, it meets the same error.
+func (s *groupHavingState) giveUp() {
+	s.off = true
+	s.free()
+}
+
+func (s *groupHavingState) rest() {
+	s.active = false
+	s.pause = min(max(2*s.pause, groupHavingFirstPause), groupHavingMaxPause)
+	s.skip = s.pause
+}
+
+// selectGroupHaving looks at the first count rows of the batch. It returns how
+// many of them belong to groups that are complete in these rows, and how many
+// of those fail HAVING; s.rows lists all others. The groups of the first and
+// the last row may continue elsewhere, so they always stay.
+func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.Batch, count int) (inner, dropped int, err error) {
 	s, spec := &tableScan.ctr.having, tableScan.GroupHaving
-	count := bat.RowCount()
 	key := bat.Vecs[spec.Key]
-	if count < 3 || key.IsConst() || key.Length() != count || key.GetNulls().Any() || !s.findRuns(key) {
-		return count, nil
+	if count < 3 || key.IsConst() || key.Length() != bat.RowCount() || key.GetNulls().Any() || !s.findRuns(key, count) {
+		return 0, 0, nil
 	}
+	s.tested += int64(count)
 	runs := len(s.starts)
 	if runs < 3 {
-		return count, nil
+		return 0, 0, nil
 	}
 	if s.having == nil {
-		if err := s.prepare(proc, spec); err != nil {
-			return 0, err
+		if err = s.prepare(proc, spec); err != nil {
+			return 0, 0, err
 		}
 	}
-	if err := s.evaluate(proc, spec, bat, runs); err != nil {
-		return 0, err
+	if err = s.evaluate(proc, spec, bat, runs); err != nil {
+		return 0, 0, err
 	}
 	s.rows = s.rows[:0]
 	for run := range runs {
@@ -131,7 +158,7 @@ func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.
 			s.rows = append(s.rows, int64(row))
 		}
 	}
-	return len(s.rows), nil
+	return s.starts[runs-1] - s.starts[1], count - len(s.rows), nil
 }
 
 func (s *groupHavingState) prepare(proc *process.Process, spec *GroupHaving) (err error) {
@@ -239,32 +266,32 @@ func (s *groupHavingState) aggregate(proc *process.Process, spec *GroupHaving, i
 	return res[0], nil
 }
 
-// findRuns numbers the runs of equal keys. It returns false if the keys are not
+// findRuns numbers the runs of equal keys in the first count rows. It returns false if the keys are not
 // in order.
-func (s *groupHavingState) findRuns(key *vector.Vector) bool {
+func (s *groupHavingState) findRuns(key *vector.Vector, count int) bool {
 	switch key.GetType().Oid {
 	case types.T_int8:
-		return findKeyRuns[int8](s, key)
+		return findKeyRuns[int8](s, key, count)
 	case types.T_int16:
-		return findKeyRuns[int16](s, key)
+		return findKeyRuns[int16](s, key, count)
 	case types.T_int32:
-		return findKeyRuns[int32](s, key)
+		return findKeyRuns[int32](s, key, count)
 	case types.T_int64:
-		return findKeyRuns[int64](s, key)
+		return findKeyRuns[int64](s, key, count)
 	case types.T_uint8:
-		return findKeyRuns[uint8](s, key)
+		return findKeyRuns[uint8](s, key, count)
 	case types.T_uint16:
-		return findKeyRuns[uint16](s, key)
+		return findKeyRuns[uint16](s, key, count)
 	case types.T_uint32:
-		return findKeyRuns[uint32](s, key)
+		return findKeyRuns[uint32](s, key, count)
 	case types.T_uint64:
-		return findKeyRuns[uint64](s, key)
+		return findKeyRuns[uint64](s, key, count)
 	}
 	return false
 }
 
-func findKeyRuns[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](s *groupHavingState, key *vector.Vector) bool {
-	keys := vector.MustFixedColNoTypeCheck[T](key)
+func findKeyRuns[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](s *groupHavingState, key *vector.Vector, count int) bool {
+	keys := vector.MustFixedColNoTypeCheck[T](key)[:count]
 	if cap(s.groups) < len(keys) {
 		s.groups = make([]uint64, len(keys))
 	}
@@ -298,7 +325,7 @@ func (tableScan *TableScan) resetGroupHaving() {
 	for _, executor := range s.having {
 		executor.ResetForNextQuery()
 	}
-	s.off, s.skip, s.backoff, s.tested, s.dropped = false, 0, 0, 0, 0
+	s.off, s.active, s.skip, s.pause, s.tested, s.dropped = false, false, 0, 0, 0, 0
 }
 
 func (s *groupHavingState) free() {
