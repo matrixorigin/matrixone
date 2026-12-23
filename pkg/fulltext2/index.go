@@ -283,6 +283,7 @@ type globalStats struct {
 	// worker releases its scratch on a cache miss before the DF walk starts.
 
 	parallelPhraseDF bool
+	prefixDFWorkers  int // admitted positional prefix scans with a serial outer walk
 	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
 	phraseDFReserved int
 	phraseDFSlots    int
@@ -541,7 +542,9 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 		return count
 	}
 	workers := 1
-	if gs.parallelPhraseDF {
+	if gs.prefixDFWorkers > 0 && len(slots) > 1 && !exactPhraseSlots(slots) {
+		workers = gs.prefixDFWorkers
+	} else if gs.parallelPhraseDF {
 		if gs.phraseDFReserved == 0 {
 			workers = idx.phraseDFWorkers(slots)
 		} else if len(slots) > 1 && exactPhraseSlots(slots) {

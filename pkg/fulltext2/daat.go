@@ -571,11 +571,25 @@ func (c *daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAl
 }
 
 func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+	if _, mixed := positionalPrefixWorkers(q); mixed {
+		h := newTopKHeap(k, s.N)
+		s.scanBooleanDAATInto(q, algo, allow, gs, h, 0)
+		return heapToResults(s, h)
+	}
 	var top daatTopK
 	s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
 		top.add(k, daatHit{ord: ord, score: score})
 	})
 	return top.results([]*Segment{s})
+}
+
+// Multi-slot prefixes used to feed the dense heap in document order.
+// Its score-only eviction can displace an earlier tie when a better hit
+// arrives. A segment/ordinal tie-break in daatTopK changes that membership.
+func (s *Segment) scanBooleanDAATInto(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
+	s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+		h.Push(segKey(si, ord), -score)
+	})
 }
 
 func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, offer func(int64, float32)) {
@@ -1152,10 +1166,17 @@ func (idx *Index) daatAllow(si int, filter *prefilter) Membership {
 func (idx *Index) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter, gs *globalStats) []Result {
 	var top daatTopK
 	workers := idx.daatWorkers(q)
-	// Positional prefixes reserve one nested DF walk, including when a
-	// single outer worker holds all the other prefix cursors.
-	_, mixed := positionalPrefixWorkers(q)
-	gs.parallelPhraseDF = !mixed
+	if _, mixed := positionalPrefixWorkers(q); mixed {
+		// Keep the dense visit order across segments too. Only the nested
+		// DF pass runs in parallel, after releasing the scan's positions.
+		gs.prefixDFWorkers = workers
+		h := newTopKHeap(k, idx.globalN)
+		for si, seg := range idx.segments {
+			seg.scanBooleanDAATInto(q, algo, idx.daatAllow(si, filter), gs, h, si)
+		}
+		return idx.mergeTopK([]*topKHeap{h}, k)
+	}
+	gs.parallelPhraseDF = true
 	if workers == 1 {
 		for si, seg := range idx.segments {
 			seg.scanBooleanDAAT(q, algo, idx.daatAllow(si, filter), gs, func(ord int64, score float32) {

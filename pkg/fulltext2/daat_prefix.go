@@ -23,7 +23,9 @@ import (
 
 // A mixed phrase keeps one prefix cursor per occurrence, even for repeated
 // terms. Each scan may need one extra union to resolve a duplicate-position
-// anchor. Reserve the same headroom for the serial, nested phrase DF walk.
+// anchor. Reserve one nested DF walk for streaming. Ranked queries reverse
+// the roles: one ordered scan and parallel DF walks. Each DF walk needs
+// at most the widest clause plus one anchor, no more than a full scan.
 func positionalPrefixWorkers(q BoolQuery) (int, bool) {
 	total, widest := 0, 0
 	for _, clauses := range [...][]clause{q.must, q.should, q.mustNot} {

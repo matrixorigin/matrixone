@@ -30,42 +30,90 @@ func prefixBoolean(slots []phraseSlot) BoolQuery {
 	return BoolQuery{must: []clause{{kind: clausePhrase, phrase: slots, weight: 1}}}
 }
 
-// Dense top-k leaves tie order unspecified. Apply the DAAT tie-break to
-// the complete dense set before cutting it at each LIMIT.
+// The dense Index path feeds a single heap in segment order. Taking a
+// per-segment top-k first can evict different tied rows at a finite LIMIT.
+func densePrefixRanked(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo, k int, pf *prefilter) []Result {
+	t.Helper()
+	gs := idx.newGlobalStats()
+	h := newTopKHeap(k, idx.globalN)
+	for si, seg := range idx.segments {
+		allow := andAllow(mkAllow(seg, pf), &livenessMembership{idx: idx, si: si})
+		require.NoError(t, seg.searchBooleanFullInto(q, algo, allow, gs, h, si))
+	}
+	return idx.mergeTopK([]*topKHeap{h}, k)
+}
+
+func TestDAATPrefixLimitTies(t *testing.T) {
+	q := parseDAATTestQuery(t, `+"foo 中"`, ParserNgram, true)
+	docs := []daatTestDoc{
+		{1, "foo 中国人", int64(10)}, {2, "foo 中国人", nil}, {3, "foo 中国人", int64(30)},
+		{4, "foo 中国人 foo 中国人", int64(40)}, {5, "other", nil},
+	}
+	seg := buildDAATTestSegment(t, ParserNgram, docs)
+	for _, gs := range []*globalStats{nil, NewIndex([]*Segment{seg}, nil).newGlobalStats()} {
+		for _, k := range []int{3, 4} {
+			want, err := seg.searchBooleanFull(q, TfIdf, k, nil, gs)
+			require.NoError(t, err)
+			got, err := seg.SearchBoolean(q, TfIdf, k, nil, gs)
+			require.NoError(t, err)
+			require.Equal(t, pkslice(want), pkslice(got))
+			assertDAATResults(t, want, got)
+		}
+	}
+	for _, segs := range [][]*Segment{
+		{seg},
+		{buildDAATTestSegment(t, ParserNgram, docs[:3]), buildDAATTestSegment(t, ParserNgram, docs[3:])},
+	} {
+		idx := NewIndex(segs, nil)
+		want := densePrefixRanked(t, idx, q, TfIdf, 3, nil)
+		// The fourth hit displaces the first heap root, not the last tie.
+		require.Equal(t, []any{int64(4), int64(2), int64(3)}, pkslice(want))
+		for _, threads := range []int{1, 4} {
+			idx.threadsSearch = threads
+			got, err := idx.SearchBoolean(q, TfIdf, 3, nil)
+			require.NoError(t, err)
+			require.Equal(t, pkslice(want), pkslice(got))
+			assertDAATResults(t, want, got)
+		}
+	}
+}
+
 func checkPrefixBoolean(t *testing.T, idx *Index, q BoolQuery, filters ...*prefilter) {
 	t.Helper()
 	require.True(t, isDAATBoolean(q))
 	require.True(t, idx.admitsPrefixCursors(q))
 	require.True(t, positionalPrefixesFit(q, idx.segments, nil))
-	order := map[any]int{}
-	for si, seg := range idx.segments {
-		for d := int64(0); d < seg.N; d++ {
-			if idx.isLive(si, d) {
-				order[seg.pk(d)] = len(order)
+	limits := []int{0, 1, 3, 32, math.MaxInt32}
+	for _, seg := range idx.segments {
+		for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+			for _, pf := range filters {
+				allow := mkAllow(seg, pf)
+				for _, k := range limits {
+					want, err := seg.searchBooleanFull(q, algo, k, allow, nil)
+					require.NoError(t, err)
+					got, err := seg.SearchBoolean(q, algo, k, allow, nil)
+					require.NoError(t, err)
+					assertDAATResults(t, want, got)
+					require.Equal(t, pkslice(want), pkslice(got))
+				}
 			}
 		}
 	}
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 		for _, pf := range filters {
 			all := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, pf)
-			slices.SortStableFunc(all, func(a, b Result) int {
-				if a.Score > b.Score {
-					return -1
-				}
-				if a.Score < b.Score {
-					return 1
-				}
-				return order[a.Pk] - order[b.Pk]
-			})
-			for _, threads := range []int{1, 2, 4, 8} {
-				idx.threadsSearch = threads
-				for _, k := range []int{0, 1, 3, 32, math.MaxInt32} {
+			for _, k := range limits {
+				want := densePrefixRanked(t, idx, q, algo, k, pf)
+				for _, threads := range []int{1, 2, 4, 8} {
+					idx.threadsSearch = threads
 					got, err := idx.SearchBoolean(q, algo, k, pf)
 					require.NoError(t, err)
-					want := all[:min(k, len(all))]
 					assertDAATResults(t, want, got)
 					require.Equal(t, pkslice(want), pkslice(got))
 				}
+			}
+			for _, threads := range []int{1, 2, 4, 8} {
+				idx.threadsSearch = threads
 				seen, emit := collectStream(t)
 				require.NoError(t, idx.streamBoolean(q, algo, pf, newStreamSink(idx, false, pf, emit)))
 				require.Len(t, seen, len(all))
@@ -204,9 +252,13 @@ func TestDAATPrefixRepeatedAndWide(t *testing.T) {
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 		want := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, nil)
 		require.Len(t, want, 2*(n-2)-1)
-		got, err := idx.SearchBoolean(q, algo, math.MaxInt32, nil)
-		require.NoError(t, err)
-		assertDAATResults(t, want, got)
+		for _, k := range []int{3, math.MaxInt32} {
+			ranked := densePrefixRanked(t, idx, q, algo, k, nil)
+			got, err := idx.SearchBoolean(q, algo, k, nil)
+			require.NoError(t, err)
+			assertDAATResults(t, ranked, got)
+			require.Equal(t, pkslice(ranked), pkslice(got))
+		}
 		seen, emit := collectStream(t)
 		require.NoError(t, idx.streamBoolean(q, algo, nil, newStreamSink(idx, false, nil, emit)))
 		require.Len(t, seen, len(want))
