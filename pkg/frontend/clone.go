@@ -376,7 +376,9 @@ func lockDataBranchCloneSource(
 			lock.LockMode_Shared,
 			lock.Sharding_None,
 			fromAccountID,
-			false,
+			// Pin mo_tables to the owner from the first source lock. The
+			// clone later needs exact metadata locks in this same transaction.
+			true,
 		)
 	})
 }
