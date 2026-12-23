@@ -12,31 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package embed
+// Keep the mutation matrix in a separate test binary so its 56 scenarios
+// don't share the race-test timeout with the rest of pkg/embed.
+package clonecommit
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
 	"math/rand"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := embed.CloseBaseClusterTests(); err != nil {
+		fmt.Fprintln(os.Stderr, "close embedded SQL fixture:", err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
 // Small functional sequences exercise clone publication and ordinary DML in
 // the same transaction. The oracle is an independent row model, not another
 // clone or an aggregate that could miss a resurrected/deleted pair of rows.
 // All scenarios reuse the existing cluster; none changes global thresholds.
 func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		var services [2]cnservice.Service
 		var dbs [2]*sql.DB
 		for i := range services {
