@@ -185,6 +185,31 @@ func TestExecuteEnumDivIsExactOrRefused(t *testing.T) {
 	}
 }
 
+// DIV of two ENUM columns is a BIGINT for the expression around it.
+func TestDivOfTwoEnumsKeepsNumericContext(t *testing.T) {
+	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+	bigint := planpb.Type{Id: int32(types.T_int64)}
+	bind := func(t *testing.T, column planpb.Type, expr string) *planpb.Expr {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock.ctxt.tables["nation"].Cols[1].Typ, mock.ctxt.tables["nation"].Cols[3].Typ = column, column
+		stmts, err := mysql.Parse(context.Background(), "select "+expr+" from nation", 1)
+		require.NoError(t, err)
+		text := types.T_varchar.ToType()
+		bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmts[0], []PreparedSourceBinding{{Type: text}},
+			[]any{ParamValue{Value: "0.07", SourceType: text, HasSourceType: true}})
+		require.NoError(t, err)
+		return bound.Plan.GetQuery().Nodes[1].ProjectList[0]
+	}
+	for _, expr := range []string{"n_name div n_comment div ?", "n_name div n_comment + ?", "(n_name div n_comment) * ?"} {
+		want, got := bind(t, bigint, expr), bind(t, enum, expr)
+		require.Equal(t, want.Typ.Id, got.Typ.Id, expr)
+		for i, arg := range want.GetF().Args {
+			require.Equal(t, arg.Typ.Id, got.GetF().Args[i].Typ.Id, expr)
+			require.True(t, types.T(arg.Typ.Id).IsDecimal(), expr)
+		}
+	}
+}
+
 // A prepared plan keeps the type that a user variable has at PREPARE, and a
 // later value could be rounded to it.
 func TestPreparedEnumDivRefusesUserVariable(t *testing.T) {

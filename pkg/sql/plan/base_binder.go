@@ -2057,9 +2057,12 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
 			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
 			// A string value with a whole number is exact as well.
-			if left.enumColumn && isColumnAst(expr.Left) {
+			leftEnum := left.enumColumn && isColumnAst(expr.Left)
+			rightEnum := right.enumColumn && isColumnAst(expr.Right)
+			if leftEnum {
 				left, right = bigint, b.wholeNumberStringAsDecimal(expr.Right, right)
-			} else if right.enumColumn && isColumnAst(expr.Right) {
+			}
+			if rightEnum {
 				left, right = b.wholeNumberStringAsDecimal(expr.Left, left), bigint
 			}
 		}
@@ -3665,7 +3668,7 @@ func (b *baseBinder) rejectPreparedEnumDivVariable(name string, args []*Expr) er
 			continue
 		}
 		variable := false
-		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil })
+		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil && !e.GetV().System })
 		if variable {
 			argTypes := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
 			return moerr.NewInvalidArg(b.GetContext(), "operator div", argTypes)

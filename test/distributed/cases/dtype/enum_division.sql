@@ -96,6 +96,14 @@ select e div @a from y;
 -- a prepared plan keeps the type of a user variable, so DIV does not accept one there
 prepare p from 'select e div @a from y';
 prepare p from 'select @unassigned div e from y';
+-- DIV of two ENUM columns is a number for the expression around it
+create table z (e enum('a','b','c','d','e','f','g'), n enum('x','y'));
+insert into z values ('g', 'x');
+prepare p from 'select e div n div ?, e div n + ?, (e div n) * ? from z';
+set @a = '0.07';
+execute p using @a, @a, @a;
+deallocate prepare p;
+select e div n + @a, (e div n) * @a from z;
 -- temporal operands, generated columns and CHECK
 create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
 insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
