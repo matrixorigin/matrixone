@@ -105,53 +105,64 @@ func TestLoadAwareRegistration(t *testing.T) {
 
 func TestLoadAwareHotSessions(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		full  string
-		empty string
+		name       string
+		total      []int
+		active     []int
+		target     string
+		idleTarget string
 	}{
-		{name: "two CNs", full: "b"},
-		{name: "expansion with full CN first", full: "b", empty: "c"},
-		{name: "expansion with empty CN first", full: "c", empty: "b"},
+		{name: "two CNs", total: []int{4, 4}, active: []int{3, 1}, target: "b"},
+		{name: "expansion with full CN first", total: []int{4, 4, 0}, active: []int{2, 0, 0}, target: "c"},
+		{name: "expansion with empty CN first", total: []int{4, 0, 4}, active: []int{2, 0, 0}, target: "b"},
+		{name: "non-tied with full CN first", total: []int{4, 4, 1}, active: []int{3, 0, 1}, target: "c"},
+		{name: "non-tied with spare CN first", total: []int{4, 1, 4}, active: []int{3, 1, 0}, target: "b"},
+		{name: "prefer lower active count among feasible CNs", total: []int{3, 1, 1}, active: []int{3, 1, 0}, target: "c"},
+		{name: "prefer first UUID among equally feasible CNs", total: []int{3, 1, 1}, active: []int{2, 0, 0}, target: "b"},
+		{name: "gap too small", total: []int{4, 4}, active: []int{2, 1}},
+		{name: "only idle move feasible", total: []int{4, 4, 1}, active: []int{2, 0, 1}, idleTarget: "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testLoadAwareHotSessions(t, tc.full, tc.empty)
+			testLoadAwareHotSessions(t, tc.total, tc.active, tc.target, tc.idleTarget)
 		})
 	}
 }
 
-func testLoadAwareHotSessions(t *testing.T, full, empty string) {
+func testLoadAwareHotSessions(t *testing.T, total, active []int, target, idleTarget string) {
 	m := newConnManager()
 	q := make(chan transferRequest, 1)
 	r := &rebalancer{connManager: m, interval: time.Second, queue: q, tolerance: .3}
 	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
 	withLoadBalancing(nil)(r)
-	ids := []string{full, "a"}
-	active := map[string]int{"a": 3, full: 1}
-	target := full
-	if empty != "" {
-		ids = append(ids, empty)
-		active["a"], active[full] = 2, 0
-		target = empty
-	}
+	ids := []string{"a", "b", "c"}[:len(total)]
 	id := poolKey(ids)
 	p := newPoolLoad(ids)
-	for _, node := range []string{"a", full} {
-		for i := range 4 {
-			cn := &CNServer{uuid: node, hash: "g"}
-			tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
-			tu.mu.started = true
-			tu.mu.sc = &mockServerConn{cn: cn}
-			m.connect(cn, tu)
-			if i < active[node] {
-				tu.completed.Store(10)
+	for n, node := range ids {
+		for i := range total[n] {
+			requests := uint64(0)
+			if i < active[n] {
+				requests = 10
 			}
+			addLoadAwareTestSession(t, r, node, "g", requests)
 		}
 	}
 	for _, s := range m.loadSessions(m.rebalanceCutoff()) {
 		p.add(s, 2)
 	}
 	h := r.balancePool(id, p, poolHistory{}, 2)
-	require.Equal(t, "a", h.hot)
+	if idleTarget != "" {
+		require.Empty(t, h)
+		require.Len(t, q, 1)
+		move := (<-q).move
+		require.Equal(t, idleTarget, move.target)
+		require.False(t, move.active)
+		for _, s := range p.sessions {
+			require.Nil(t, s.t.activeMove.Load())
+		}
+		return
+	}
+	if target != "" {
+		require.Equal(t, "a", h.hot)
+	}
 	require.Equal(t, target, h.cold)
 	h = r.balancePool(id, p, h, 2)
 	r.balancePool(id, p, h, 2)
@@ -164,7 +175,22 @@ func testLoadAwareHotSessions(t *testing.T, full, empty string) {
 			moved++
 		}
 	}
-	require.Equal(t, 1, moved)
+	if target == "" {
+		require.Zero(t, moved)
+		require.Empty(t, q)
+	} else {
+		require.Equal(t, 1, moved)
+		require.Empty(t, q)
+	}
+}
+
+func addLoadAwareTestSession(t *testing.T, r *rebalancer, node string, hash LabelHash, requests uint64) {
+	cn := &CNServer{uuid: node, hash: hash}
+	tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+	tu.mu.started = true
+	tu.mu.sc = &mockServerConn{cn: cn}
+	tu.completed.Store(requests)
+	r.connManager.connect(cn, tu)
 }
 
 func TestLoadAwareNoBorrowedReservation(t *testing.T) {
@@ -192,16 +218,35 @@ func TestLoadAwareDestinationHealth(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("active", func(t *testing.T) {
-				testLoadAwareDestinationHealth(t, tc.unhealthy, tc.healthy, true)
+				testLoadAwareDestination(t, tc.unhealthy, tc.healthy, true, false)
 			})
 			t.Run("idle", func(t *testing.T) {
-				testLoadAwareDestinationHealth(t, tc.unhealthy, tc.healthy, false)
+				testLoadAwareDestination(t, tc.unhealthy, tc.healthy, false, false)
 			})
 		})
 	}
 }
 
-func testLoadAwareDestinationHealth(t *testing.T, unhealthy, healthy string, active bool) {
+func TestLoadAwareDestinationPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		blocked, eligible string
+	}{
+		{name: "high pressure CN first", blocked: "b", eligible: "c"},
+		{name: "low pressure CN first", blocked: "c", eligible: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("active", func(t *testing.T) {
+				testLoadAwareDestination(t, tc.blocked, tc.eligible, true, true)
+			})
+			t.Run("idle", func(t *testing.T) {
+				testLoadAwareDestination(t, tc.blocked, tc.eligible, false, true)
+			})
+		})
+	}
+}
+
+func testLoadAwareDestination(t *testing.T, blocked, eligible string, active, usePressure bool) {
 	m := newConnManager()
 	q := make(chan transferRequest, 1)
 	r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
@@ -209,20 +254,28 @@ func testLoadAwareDestinationHealth(t *testing.T, unhealthy, healthy string, act
 	withLoadBalancing(nil)(r)
 	rt := newRouter(nil, r, m, true, withCNHealthCheckFailThreshold(1),
 		withCNHealthCheckCooldown(time.Minute, time.Minute)).(*router)
-	rt.health.fail(unhealthy)
+	if usePressure {
+		now := time.Now()
+		snapshot := resourceSnapshot{
+			"a":      {advanced: now, cpu: lowPressure, memory: lowPressure},
+			blocked:  {advanced: now, cpu: sustainedPressure, memory: lowPressure},
+			eligible: {advanced: now, cpu: lowPressure, memory: lowPressure},
+		}
+		r.resources = &resourceClient{}
+		r.resources.latest.Store(&snapshot)
+	} else {
+		rt.health.fail(blocked)
+	}
 
-	ids := []string{"a", unhealthy, healthy}
+	ids := []string{"a", blocked, eligible}
 	id := poolKey(ids)
 	p := newPoolLoad(ids)
 	for _, hash := range []LabelHash{"g1", "g2"} {
-		cn := &CNServer{uuid: "a", hash: hash}
-		tu := &tunnel{ctx: t.Context(), cc: &clientConn{}, rebalancePolicy: RebalancePolicyActive}
-		tu.mu.started = true
-		tu.mu.sc = &mockServerConn{cn: cn}
-		m.connect(cn, tu)
+		requests := uint64(0)
 		if active {
-			tu.completed.Store(2)
+			requests = 2
 		}
+		addLoadAwareTestSession(t, r, "a", hash, requests)
 	}
 	for _, s := range m.loadSessions(m.rebalanceCutoff()) {
 		p.add(s, 2)
@@ -230,7 +283,7 @@ func testLoadAwareDestinationHealth(t *testing.T, unhealthy, healthy string, act
 
 	history := r.balancePool(id, p, poolHistory{}, 2)
 	if active {
-		require.Equal(t, healthy, history.cold)
+		require.Equal(t, eligible, history.cold)
 		r.balancePool(id, p, history, 2)
 		var targets []string
 		for _, s := range p.sessions {
@@ -238,9 +291,44 @@ func testLoadAwareDestinationHealth(t *testing.T, unhealthy, healthy string, act
 				targets = append(targets, plan.target)
 			}
 		}
-		require.Equal(t, []string{healthy}, targets)
+		require.Equal(t, []string{eligible}, targets)
 	} else {
 		require.Len(t, q, 1)
-		require.Equal(t, healthy, (<-q).move.target)
+		require.Equal(t, eligible, (<-q).move.target)
+	}
+}
+
+func TestLoadAwareIdleDestinationFairness(t *testing.T) {
+	for _, tc := range []struct {
+		blocked, eligible string
+	}{
+		{blocked: "b", eligible: "c"},
+		{blocked: "c", eligible: "b"},
+	} {
+		t.Run("eligible "+tc.eligible, func(t *testing.T) {
+			m := newConnManager()
+			q := make(chan transferRequest, 1)
+			r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
+			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+			withLoadBalancing(nil)(r)
+			// Only the g2 session on a is idle. Its group is already balanced
+			// between a and blocked, but can move to eligible.
+			addLoadAwareTestSession(t, r, "a", "g1", 1)
+			addLoadAwareTestSession(t, r, "a", "g1", 1)
+			addLoadAwareTestSession(t, r, "a", "g2", 0)
+			addLoadAwareTestSession(t, r, tc.blocked, "g2", 0)
+			addLoadAwareTestSession(t, r, tc.eligible, "g1", 0)
+			ids := []string{"a", tc.blocked, tc.eligible}
+			id := poolKey(ids)
+			p := newPoolLoad(ids)
+			for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+				p.add(s, 2)
+			}
+			r.balancePool(id, p, poolHistory{}, 2)
+			require.Len(t, q, 1)
+			move := (<-q).move
+			require.Equal(t, tc.eligible, move.target)
+			require.Equal(t, LabelHash("g2"), move.hash)
+		})
 	}
 }

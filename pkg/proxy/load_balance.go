@@ -190,40 +190,55 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-func (r *rebalancer) extremes(counts map[string]int) (hot, cold string) {
-	health := r.health.Load()
+func hottest(counts map[string]int) (hot string) {
 	for id, n := range counts {
 		if hot == "" || n > counts[hot] || n == counts[hot] && id < hot {
 			hot = id
-		}
-		if (cold == "" || n < counts[cold] || n == counts[cold] && id < cold) && health.canReuseCachedCN(id) {
-			cold = id
 		}
 	}
 	return
 }
 
-func (r *rebalancer) activeDestination(p *poolLoad, limits map[LabelHash]int, source string, minActive int, minRequests uint64) string {
-	groups := make(map[LabelHash]struct{})
-	for _, s := range p.sessions {
-		if s.source == source && s.requests >= minRequests {
-			groups[s.hash] = struct{}{}
-		}
+// Rank destinations that can receive at least one selected source session.
+// The idle path also preserves per-label count balance.
+func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, source string, minRequests uint64, active bool) string {
+	counts := p.total
+	if active {
+		counts = p.active
+	}
+	if counts[source] < 2 {
+		return ""
 	}
 
-	// Apply the UUID tie-break only to equally cold CNs that can take an
-	// active session without exceeding its label group's limit.
 	health := r.health.Load()
+	var groups map[LabelHash]struct{}
 	var target string
-	for id, n := range p.active {
-		if n != minActive || (target != "" && id >= target) || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
+	for id, n := range counts {
+		if counts[source]-n < 2 || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
 			continue
 		}
-		for h := range groups {
-			if p.groups[h][id] < limits[h] {
-				target = id
-				break
+		// Build the source groups only when a destination could improve the
+		// balance. Balanced pools need no additional session scan.
+		if groups == nil {
+			groups = make(map[LabelHash]struct{})
+			for _, s := range p.sessions {
+				if s.source == source && (active && s.requests >= minRequests || !active && s.requests == 0) {
+					groups[s.hash] = struct{}{}
+				}
 			}
+			if len(groups) == 0 {
+				return ""
+			}
+		}
+		for h := range groups {
+			g := p.groups[h]
+			if g[id] >= limits[h] || !active && g[source] <= g[id] {
+				continue
+			}
+			if target == "" || n < counts[target] || n == counts[target] && id < target {
+				target = id
+			}
+			break
 		}
 	}
 	return target
@@ -247,15 +262,9 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot, cold := r.extremes(p.active)
-	if cold == "" {
-		return poolHistory{}
-	}
-	if p.active[hot]-p.active[cold] >= 2 {
-		cold = r.activeDestination(p, limits, hot, p.active[cold], minRequests)
-		if cold == "" {
-			return poolHistory{}
-		}
+	hot := hottest(p.active)
+	cold := r.loadDestination(p, limits, hot, minRequests, true)
+	if cold != "" {
 		if prev.hot != hot || prev.cold != cold {
 			return poolHistory{hot: hot, cold: cold}
 		}
@@ -270,8 +279,9 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot, cold = r.extremes(p.total)
-	if cold == "" || r.avoidMove(hot, cold) {
+	hot = hottest(p.total)
+	cold = r.loadDestination(p, limits, hot, minRequests, false)
+	if cold == "" {
 		return poolHistory{}
 	}
 	budget := min(maxMoves, (p.total[hot]-p.total[cold])/2)
