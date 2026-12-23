@@ -374,7 +374,7 @@ func initServiceFileServices(
 		return nil, err
 	}
 	if err := clearSpillFiles(ctx, fs); err != nil {
-		logutil.Warn("cannot scan stale spill files", zap.Error(err))
+		return nil, err
 	}
 	if err = initTraceMetric(ctx, st, cfg, stopper, etlFS, nodeUUID); err != nil {
 		return nil, err
