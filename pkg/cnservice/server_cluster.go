@@ -107,7 +107,7 @@ func (s *service) clusterSnapshotContainsSelf(ctx context.Context) (bool, error)
 		clusterservice.NewServiceIDSelector(s.cfg.UUID),
 		func(cn metadata.CNService) bool {
 			found = cn.PipelineServiceAddress == s.pipelineServiceServiceAddr() &&
-				cn.CommitID == version.CommitID
+				cn.CommitID == version.CNCompatibilityID()
 			return false
 		})
 	return found, err
