@@ -22,14 +22,58 @@ import (
 
 	"github.com/fagongzi/util/protoc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// handleFlush flushes a table on the TN, and returns when this CN sees the result, so that
+// the session's next statement does too, for example a DUMP TABLE.
 func handleFlush() handleFunc {
+	flush := handleFlushOnTN()
+	return func(
+		proc *process.Process, service serviceType, parameter string, sender requestSender,
+	) (Result, error) {
+		result, err := flush(proc, service, parameter, sender)
+		if err != nil {
+			return result, err
+		}
+		if err = waitFlushVisible(proc); err != nil {
+			return Result{}, err
+		}
+		return result, nil
+	}
+}
+
+// waitFlushVisible waits until this CN has applied all that the TN committed so far. A flush
+// commits on the TN only: the session does not know its commit timestamp, so its next
+// snapshot can be older. Services too old for the read barrier flush without the wait.
+func waitFlushVisible(proc *process.Process) error {
+	rt := runtime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return nil
+	}
+	value, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
+	if version, ok := value.(int64); !ok || version < defines.MORPCVersion39 {
+		return nil
+	}
+	eng := proc.GetSessionInfo().StorageEngine
+	if entire, ok := eng.(*engine.EntireEngine); ok && entire != nil {
+		eng = entire.Engine
+	}
+	barrier, ok := eng.(engine.LogtailReadBarrier)
+	if !ok {
+		return nil
+	}
+	_, err := barrier.AcquireLogtailReadBarrier(proc.Ctx)
+	return err
+}
+
+func handleFlushOnTN() handleFunc {
 	return GetTNHandlerFunc(
 		api.OpCode_OpFlush,
 		func(_ string) ([]uint64, error) {

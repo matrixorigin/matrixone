@@ -24,9 +24,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -319,4 +321,73 @@ func TestHandleFlushBoundsLongTargetEcho(t *testing.T) {
 	var ft cmd_util.FlushTable
 	require.NoError(t, types.Decode(captured[0].Payload, &ft))
 	assert.Equal(t, uint64(42), ft.TableID)
+}
+
+// flushBarrierEngine records when the read barrier is taken.
+type flushBarrierEngine struct {
+	mockFlushEngine
+	events *[]string
+	err    error
+}
+
+func (e *flushBarrierEngine) AcquireLogtailReadBarrier(context.Context) (timestamp.Timestamp, error) {
+	*e.events = append(*e.events, "barrier")
+	return timestamp.Timestamp{PhysicalTime: 1}, e.err
+}
+
+// A flush returns after this CN sees its result: the read barrier follows the TN's answer.
+func TestHandleFlushWaitsUntilVisible(t *testing.T) {
+	failed := moerr.NewInternalErrorNoCtx("failed")
+	for _, tc := range []struct {
+		name                string
+		version             int64
+		entire              bool
+		sendErr, barrierErr error
+		events              []string
+	}{
+		{name: "visible", version: defines.MORPCVersion39, events: []string{"send", "barrier"}},
+		{name: "wrapped engine", version: defines.MORPCVersion39, entire: true, events: []string{"send", "barrier"}},
+		{name: "flush fails", version: defines.MORPCVersion39, sendErr: failed, events: []string{"send"}},
+		{name: "barrier fails", version: defines.MORPCVersion39, barrierErr: failed, events: []string{"send", "barrier"}},
+		{name: "old service", version: defines.MORPCVersion39 - 1, events: []string{"send"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestRuntime(1)
+			runtime.ServiceRuntime("").SetGlobalVariables(runtime.MOProtocolVersion, tc.version)
+			var events []string
+			var eng engine.Engine = &flushBarrierEngine{events: &events, err: tc.barrierErr}
+			if tc.entire {
+				eng = &engine.EntireEngine{Engine: eng}
+			}
+			var captured []txn.CNOpRequest
+			answer := flushCaptureSender(&captured)
+			send := func(ctx context.Context, proc *process.Process, cr []txn.CNOpRequest) ([]txn.CNOpResponse, error) {
+				events = append(events, "send")
+				if tc.sendErr != nil {
+					return nil, tc.sendErr
+				}
+				return answer(ctx, proc, cr)
+			}
+			result, err := handleFlush()(newFlushTestProc(eng, true), tn, "42", send)
+			require.Equal(t, tc.events, events)
+			if tc.sendErr != nil || tc.barrierErr != nil {
+				require.ErrorIs(t, err, failed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "Flush", result.Method)
+			require.Len(t, result.Data, 1)
+		})
+	}
+}
+
+// An engine without a read barrier still flushes.
+func TestHandleFlushWithoutReadBarrier(t *testing.T) {
+	initTestRuntime(1)
+	runtime.ServiceRuntime("").SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion39)
+	for _, eng := range []engine.Engine{nil, &mockFlushEngine{}, &engine.EntireEngine{Engine: &mockFlushEngine{}}} {
+		captured, err, _ := flushRun(newFlushTestProc(eng, true), "42")
+		require.NoError(t, err)
+		require.Len(t, captured, 1)
+	}
 }
