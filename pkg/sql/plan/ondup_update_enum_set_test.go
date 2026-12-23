@@ -31,12 +31,14 @@ import (
 func TestOndupUpdateEnumSetColumns(t *testing.T) {
 	enum := plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green"}
 	otherEnum := plan.Type{Id: int32(types.T_enum), Enumvalues: "green,red"}
+	unicodeEnum := plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green", EnumCollation: uint32(types.CharsetUTF8MB4UnicodeCI)}
 	set := plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
 	tableDef := &plan.TableDef{Name: "t", Name2ColIndex: map[string]int32{}}
 	for i, col := range []*plan.ColDef{
 		{Name: "e", Typ: enum}, {Name: "s", Typ: set}, {Name: "e2", Typ: otherEnum},
 		{Name: "v", Typ: plan.Type{Id: int32(types.T_varchar), Width: 20}}, {Name: "n", Typ: plan.Type{Id: int32(types.T_int32)}},
 		{Name: "c", Typ: plan.Type{Id: int32(types.T_rune4), Width: 4}},
+		{Name: "u", Typ: unicodeEnum},
 	} {
 		tableDef.Cols = append(tableDef.Cols, col)
 		tableDef.Name2ColIndex[col.Name] = int32(i)
@@ -69,6 +71,11 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"n = s in ('a', 'a,b')", 1},
 		{"e = if(e = 'green', e, values(e))", 1},
 		{"e = if(e in ('green', 'red') and s = 'a', e, values(e))", 2},
+		{"v = if(n = 1, v, u)", 1},
+		{"v = concat(v, u, n)", 1},
+		{"v = if(u = 'green', v, e)", 1},
+		{"v = concat(u, e)", 0},
+		{"v = if(n = 1, values(e), concat(u, '!'))", 0},
 		{"n = e", 0},
 		{"n = e + s", 0},
 		{"n = -values(e)", 0},
@@ -80,6 +87,8 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"v = concat(coalesce(e, length(v)))", 0},
 		{"v = nullif(e, 1)", 0},
 		{"n = nullif(values(e), 'red')", 0},
+		{"v = left('abc', nullif(e, 'red'))", 0},
+		{"v = left('abc', if(n = 1, case e when 'red' then 1 when n then 3 end, 2))", 0},
 		{"v = case e when 'red' then 'x' when n then 'y' end", 0},
 		{"n = case '2' when e then 1 when values(s) then 2 end", 0},
 		{"v = greatest(e, values(e))", 0},
