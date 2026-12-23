@@ -34,6 +34,36 @@ func ReclaimUnusedOffset(
 	persisted uint64,
 	txnOp client.TxnOperator,
 ) (uint64, bool) {
+	return reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache) *columnCache {
+		targetName := sqlcompat.ToLower(colName)
+		var fallback *columnCache
+		for _, col := range table.cols {
+			if col.isInternal {
+				continue
+			}
+			if sqlcompat.ToLower(col.ColName) == targetName {
+				if cache := table.getColumnCache(col.ColName); cache != nil {
+					return cache
+				}
+			}
+			if fallback == nil && col.ColIndex == int(colIndex) {
+				fallback = table.getColumnCache(col.ColName)
+			}
+		}
+		return fallback
+	})
+}
+
+// reclaimOffset pins the source cache for the requested epoch and transaction
+// while the caller selects its column and inspects the unused suffix.
+func reclaimOffset(
+	svc AutoIncrementService,
+	tableID uint64,
+	epoch uint32,
+	persisted uint64,
+	txnOp client.TxnOperator,
+	findColumn func(*tableCache) *columnCache,
+) (uint64, bool) {
 	if persisted == 0 {
 		return 0, true
 	}
@@ -42,46 +72,53 @@ func ReclaimUnusedOffset(
 		return persisted, false
 	}
 
+	var txnID string
+	if txnOp != nil {
+		txnID = string(txnOp.Txn().ID)
+	}
+
 	s.mu.Lock()
 	if s.mu.closed {
 		s.mu.Unlock()
 		return persisted, false
 	}
-	var allowUncommitted bool
+	var (
+		table            *tableCache
+		allowUncommitted bool
+	)
 	if txnOp != nil {
-		txnID := string(txnOp.Txn().ID)
-		if _, hasPrivate := s.mu.private[privateResetKey{txnID: txnID, tableID: tableID}]; hasPrivate {
+		key := privateResetKey{txnID: txnID, tableID: tableID}
+		if private := s.mu.private[key]; private != nil {
+			lazy, ok := private.(*lazyPrivateTableCache)
+			if !ok {
+				s.mu.Unlock()
+				return persisted, false
+			}
+			table = lazy.acquireBuiltForReclaim(epoch)
+			if table == nil {
+				s.mu.Unlock()
+				return persisted, false
+			}
+			// The transaction-specific key proves ownership of this private cache.
+			allowUncommitted = true
+		} else {
+			allowUncommitted = s.ownsCreateLocked(txnID, tableID)
+		}
+	}
+	if table == nil {
+		var ok bool
+		table, ok = s.mu.tables[tableID].(*tableCache)
+		if !ok || table.epoch() != epoch {
 			s.mu.Unlock()
 			return persisted, false
 		}
-		allowUncommitted = s.ownsCreateLocked(txnID, tableID)
+		table.acquire()
 	}
-	table, ok := s.mu.tables[tableID].(*tableCache)
-	if !ok || table.epoch() != epoch {
-		s.mu.Unlock()
-		return persisted, false
-	}
-	table.acquire()
 	s.mu.Unlock()
 	defer table.release()
 
-	targetName := sqlcompat.ToLower(colName)
-	var fallback *columnCache
-	for _, col := range table.cols {
-		if col.isInternal {
-			continue
-		}
-		if sqlcompat.ToLower(col.ColName) == targetName {
-			if cache := table.getColumnCache(col.ColName); cache != nil {
-				return cache.reclaimUnusedOffset(persisted, allowUncommitted)
-			}
-		}
-		if fallback == nil && col.ColIndex == int(colIndex) {
-			fallback = table.getColumnCache(col.ColName)
-		}
-	}
-	if fallback != nil {
-		return fallback.reclaimUnusedOffset(persisted, allowUncommitted)
+	if col := findColumn(table); col != nil {
+		return col.reclaimUnusedOffset(persisted, allowUncommitted)
 	}
 	return persisted, false
 }

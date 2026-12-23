@@ -1324,6 +1324,111 @@ func TestDiscardOffsetResetRetiresPrivateCache(t *testing.T) {
 	})
 }
 
+func TestReclaimPrivateOffsetConcurrentDiscard(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 100}).(*service)
+		defer s.Close()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		const tableID, epoch = 10, 1
+		const persisted = uint64(599)
+		cols := []AutoColumn{{TableID: tableID, ColName: "id", ColIndex: 0, Step: 1}}
+		require.NoError(t, store.Create(ctx, tableID, cols, nil))
+		require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, epoch, op), tableID, "id", 499, op))
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		input := vector.NewVec(types.T_int64.ToType())
+		defer input.Free(mp)
+		require.NoError(t, vector.AppendFixed(input, int64(0), true, mp))
+		ids, err := s.InsertValues(ctx, tableID, epoch, op, []*vector.Vector{input}, 1, 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 500, ids.Last)
+		key := privateResetKey{txnID: string(op.Txn().ID), tableID: tableID}
+		s.mu.Lock()
+		lazy := s.mu.private[key].(*lazyPrivateTableCache)
+		s.mu.Unlock()
+		built := lazy.acquireBuiltCache().(*tableCache)
+		built.release()
+
+		// Block column selection until both readers have pinned the built
+		// cache, then detach the private generation while they are in flight.
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		built.mu.Lock()
+		locked := true
+		defer func() {
+			if locked {
+				built.mu.Unlock()
+			}
+		}()
+		copyResult := make(chan uint64, 1)
+		type reclaimResult struct {
+			offset        uint64
+			authoritative bool
+		}
+		reclaim := make(chan reclaimResult, 1)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			copyResult <- AlterCopyOffset(s, tableID, epoch, 0, persisted, op)
+		}()
+		go func() {
+			defer wg.Done()
+			offset, authoritative := ReclaimUnusedOffset(s, tableID, epoch, "id", 0, persisted, op)
+			reclaim <- reclaimResult{offset, authoritative}
+		}()
+		require.Eventually(t, func() bool {
+			built.lifecycle.Lock()
+			defer built.lifecycle.Unlock()
+			return built.lifecycle.users == 2
+		}, 5*time.Second, time.Millisecond)
+
+		discard := make(chan error, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			discard <- s.DiscardOffsetReset(ctx, tableID, op)
+		}()
+		require.Eventually(t, func() bool {
+			lazy.lifecycle.Lock()
+			defer lazy.lifecycle.Unlock()
+			return lazy.lifecycle.retired
+		}, 5*time.Second, time.Millisecond)
+		built.mu.Unlock()
+		locked = false
+		wg.Wait()
+
+		require.NoError(t, <-discard)
+		require.Contains(t, []uint64{500, persisted}, <-copyResult)
+		got := <-reclaim
+		require.Contains(t, []reclaimResult{{500, true}, {persisted, false}}, got)
+		require.Equal(t, persisted, AlterCopyOffset(s, tableID, epoch, 0, persisted, op))
+		offset, authoritative := ReclaimUnusedOffset(s, tableID, epoch, "id", 0, persisted, op)
+		require.Equal(t, persisted, offset)
+		require.False(t, authoritative)
+
+		func() {
+			lazy.lifecycle.Lock()
+			defer lazy.lifecycle.Unlock()
+			require.Zero(t, lazy.lifecycle.users)
+			require.True(t, lazy.lifecycle.retired)
+			require.True(t, lazy.lifecycle.closed)
+		}()
+		func() {
+			built.lifecycle.Lock()
+			defer built.lifecycle.Unlock()
+			require.Zero(t, built.lifecycle.users)
+			require.True(t, built.lifecycle.retired)
+			require.True(t, built.lifecycle.closed)
+		}()
+		require.NoError(t, op.Rollback(ctx))
+	})
+}
+
 func TestDiscardOffsetResetRestoresSuccessfulStatement(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		for _, insertAfterFirst := range []bool{false, true} {
@@ -2322,7 +2427,7 @@ func TestRenameColumnTransactionalIsolationConcurrencyAndCommit(t *testing.T) {
 						_, _ = s.CurrentValue(ctx, 21, "b")
 						_, _ = s.GetLastAllocateTS(ctx, 21, 0, nil, "id")
 						_, _ = s.GetLastAllocateTS(ctx, 21, 0, nil, "b")
-						_ = AlterCopyOffset(s, 21, 0, 0, 10000)
+						_ = AlterCopyOffset(s, 21, 0, 0, 10000, nil)
 					}
 				}
 			}()
@@ -5438,8 +5543,8 @@ func TestReviewCreatorResetEpoch(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, cols, 1)
 		require.Greater(t, cols[0].Offset, uint64(500))
-		require.Equal(t, cols[0].Offset, AlterCopyOffset(s, 0, 0, 0, cols[0].Offset))
-		require.Equal(t, uint64(500), AlterCopyOffset(s, 0, 1, 0, cols[0].Offset))
+		require.Equal(t, cols[0].Offset, AlterCopyOffset(s, 0, 0, 0, cols[0].Offset, nil))
+		require.Equal(t, uint64(500), AlterCopyOffset(s, 0, 1, 0, cols[0].Offset, nil))
 		require.Equal(t, uint64(501), reviewInsertID[int64](t, ctx, s, nil, 1, types.T_int64))
 	})
 }

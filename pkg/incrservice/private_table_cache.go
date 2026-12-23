@@ -300,6 +300,26 @@ func (c *lazyPrivateTableCache) acquireBuiltCache() incrTableCache {
 	c.mu.Unlock()
 	return cache
 }
+
+// acquireBuiltForReclaim joins only an already-built, live cache from the
+// requested epoch. It never starts or waits for a build; the caller still
+// checks every target column for active or pending allocations.
+func (c *lazyPrivateTableCache) acquireBuiltForReclaim(epoch uint32) *tableCache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.lifecycle.retired || c.lifecycle.closed || c.mu.build != nil || c.mu.refresh ||
+		len(c.mu.cols) == 0 || c.mu.cols[0].epoch != epoch {
+		return nil
+	}
+	cache, ok := c.mu.cache.(*tableCache)
+	if !ok || cache.epoch() != epoch {
+		return nil
+	}
+	cache.acquire()
+	return cache
+}
 func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
 	c.mu.Lock()
 	cache := c.mu.cache

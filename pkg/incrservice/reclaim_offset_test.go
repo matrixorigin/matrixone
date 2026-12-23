@@ -180,6 +180,135 @@ func TestReclaimUnusedOffset(t *testing.T) {
 	})
 }
 
+func TestReclaimUnusedOffsetPrivateReset(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(
+			defines.AttachAccountId(context.Background(), catalog.System_Account),
+			10*time.Second,
+		)
+		defer cancel()
+		store := NewMemStore()
+		svc := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer svc.Close()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		other, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		defer other.Rollback(ctx)
+
+		cols := []AutoColumn{
+			{TableID: 10, ColName: "id", ColIndex: 0, Step: 1},
+			{TableID: 10, ColName: "b", ColIndex: 1, Step: 1},
+		}
+		require.NoError(t, store.Create(ctx, 10, cols, nil))
+		require.NoError(t, svc.SetOffsets(WithAutoIncrementEpoch(ctx, 1, op), 10, []AutoColumnOffset{
+			{ColName: "id", Offset: 499}, {ColName: "b", Offset: 499},
+		}, op))
+		got, authoritative := ReclaimUnusedOffset(svc, 10, 1, "id", 0, 499, op)
+		require.EqualValues(t, 499, got, "an unbuilt private reset has no suffix to reclaim")
+		require.False(t, authoritative)
+
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		input, otherInput := vector.NewVec(types.T_int64.ToType()), vector.NewVec(types.T_int64.ToType())
+		defer input.Free(mp)
+		defer otherInput.Free(mp)
+		require.NoError(t, vector.AppendFixed(input, int64(0), true, mp))
+		require.NoError(t, vector.AppendFixed(otherInput, int64(1), false, mp))
+		ids, err := svc.InsertValues(ctx, 10, 1, op, []*vector.Vector{input, otherInput}, 1, 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 500, ids.Last)
+		persistedCols, err := store.GetColumns(ctx, 10, op)
+		require.NoError(t, err)
+		persisted := persistedCols[0].Offset
+		require.EqualValues(t, 10499, persisted)
+		require.Equal(t, persisted, persistedCols[1].Offset)
+		// A built private reset has equal reservation ends, but slot 0
+		// issued 500 and slot 1 has yet to issue anything.
+		require.EqualValues(t, 500, AlterCopyOffset(svc, 10, 1, 0, persisted, op))
+		require.EqualValues(t, 499, AlterCopyOffset(svc, 10, 1, 1, persisted, op))
+		got, authoritative = ReclaimUnusedOffset(svc, 10, 1, "b", 0, persisted, op)
+		require.EqualValues(t, 499, got)
+		require.False(t, authoritative)
+		require.EqualValues(t, persisted, AlterCopyOffset(svc, 10, 1, 0, persisted, other))
+		require.EqualValues(t, persisted, AlterCopyOffset(svc, 10, 1, 0, persisted, nil))
+
+		reclaim := func(txnOp client.TxnOperator) (uint64, bool) {
+			return ReclaimUnusedOffset(svc, 10, 1, "id", 0, persisted, txnOp)
+		}
+		got, authoritative = reclaim(op)
+		require.EqualValues(t, 500, got)
+		require.True(t, authoritative)
+		for name, txnOp := range map[string]client.TxnOperator{"foreign": other, "nil": nil} {
+			t.Run(name, func(t *testing.T) {
+				got, authoritative := reclaim(txnOp)
+				require.EqualValues(t, persisted, got)
+				require.False(t, authoritative)
+			})
+		}
+		got, authoritative = ReclaimUnusedOffset(svc, 10, 2, "id", 0, persisted, op)
+		require.EqualValues(t, persisted, got)
+		require.False(t, authoritative)
+
+		key := privateResetKey{txnID: string(op.Txn().ID), tableID: 10}
+		lazy := svc.mu.private[key].(*lazyPrivateTableCache)
+		built := lazy.acquireBuiltCache().(*tableCache)
+		defer built.release()
+		cc := built.getColumnCache("id")
+		for _, guard := range []struct {
+			name  string
+			set   func()
+			clear func()
+		}{
+			{"active allocation", func() { cc.allocation = newAllocationAttempt() }, func() { cc.allocation = nil }},
+			{"pending allocation", func() { cc.pending = &pendingAllocation{} }, func() { cc.pending = nil }},
+			{"retired column", func() { cc.retired = true }, func() { cc.retired = false }},
+			{"overflow", func() { cc.overflow = true }, func() { cc.overflow = false }},
+			{"non-unit step", func() { cc.col.Step = 2 }, func() { cc.col.Step = 1 }},
+		} {
+			t.Run(guard.name, func(t *testing.T) {
+				cc.Lock()
+				guard.set()
+				cc.Unlock()
+				got, authoritative := reclaim(op)
+				require.EqualValues(t, persisted, got)
+				require.False(t, authoritative)
+				cc.Lock()
+				guard.clear()
+				cc.Unlock()
+			})
+		}
+		t.Run("retired private wrapper", func(t *testing.T) {
+			lazy.lifecycle.Lock()
+			lazy.lifecycle.retired = true
+			lazy.lifecycle.Unlock()
+			got, authoritative := reclaim(op)
+			require.EqualValues(t, persisted, got)
+			require.False(t, authoritative)
+			lazy.lifecycle.Lock()
+			lazy.lifecycle.retired = false
+			lazy.lifecycle.Unlock()
+		})
+		t.Run("closed service", func(t *testing.T) {
+			svc.mu.Lock()
+			svc.mu.closed = true
+			svc.mu.Unlock()
+			got, authoritative := reclaim(op)
+			require.EqualValues(t, persisted, got)
+			require.False(t, authoritative)
+			svc.mu.Lock()
+			svc.mu.closed = false
+			svc.mu.Unlock()
+		})
+		next, err := cc.current(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 501, next, "all reclaim probes must leave the private source cache intact")
+		require.NoError(t, op.Rollback(ctx))
+		require.NoError(t, other.Rollback(ctx))
+	})
+}
+
 func TestNarrowAutoColumnLimitIssuanceReclaim(t *testing.T) {
 	t.Run("int8", func(t *testing.T) { testNarrowLimitReclaim[int8](t, types.T_int8, math.MaxInt8) })
 	t.Run("uint8", func(t *testing.T) { testNarrowLimitReclaim[uint8](t, types.T_uint8, math.MaxUint8) })

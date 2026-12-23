@@ -2538,7 +2538,7 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 					if name, ok := sourceNames[colIndexes[i]]; ok {
 						offset := offsets[i]
 						if !preserveDurable {
-							offset = incrservice.AlterCopyOffset(svc, source.TblId, source.AutoIncrEpoch, colIndexes[i], offset)
+							offset = incrservice.AlterCopyOffset(svc, source.TblId, source.AutoIncrEpoch, colIndexes[i], offset, c.proc.GetTxnOperator())
 						}
 						sourceOffsets[name] = offset
 					}

@@ -14,33 +14,37 @@
 
 package incrservice
 
-// AlterCopyOffset returns the source high-water mark while COPY ALTER holds
-// the table's DDL lock. The catalog offset includes reservations. Only reclaim
-// a contiguous unused suffix owned by this CN for the same allocator epoch.
-// Never open a cache here: a cold lookup would reserve another range.
-func AlterCopyOffset(svc AutoIncrementService, tableID uint64, epoch uint32, colIndex int32, persisted uint64) uint64 {
-	s, ok := svc.(*service)
-	if !ok || persisted == 0 {
-		return persisted
-	}
-	s.mu.Lock()
-	table, ok := s.mu.tables[tableID].(*tableCache)
-	if !ok || s.mu.closed || table.epoch() != epoch {
-		s.mu.Unlock()
-		return persisted
-	}
-	table.acquire()
-	s.mu.Unlock()
-	defer table.release()
+import "github.com/matrixorigin/matrixone/pkg/txn/client"
 
-	for _, col := range table.cols {
-		if col.ColIndex == int(colIndex) && !col.isInternal {
-			if cache := table.getColumnCache(col.ColName); cache != nil {
-				return cache.alterCopyOffset(persisted)
+// AlterCopyOffset returns the source high-water mark while COPY ALTER holds
+// the table's DDL lock. colIndex identifies the source column before COPY
+// changes its name or position.
+func AlterCopyOffset(
+	svc AutoIncrementService,
+	tableID uint64,
+	epoch uint32,
+	colIndex int32,
+	persisted uint64,
+	txnOp client.TxnOperator,
+) uint64 {
+	offset, _ := reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache) *columnCache {
+		var match *AutoColumn
+		for i := range table.cols {
+			col := &table.cols[i]
+			if col.isInternal || col.ColIndex != int(colIndex) {
+				continue
 			}
+			if match != nil {
+				return nil
+			}
+			match = col
 		}
-	}
-	return persisted
+		if match == nil {
+			return nil
+		}
+		return table.getColumnCache(match.ColName)
+	})
+	return offset
 }
 
 func (col *columnCache) alterCopyOffset(persisted uint64) uint64 {
