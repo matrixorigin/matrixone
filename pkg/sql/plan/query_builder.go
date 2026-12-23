@@ -1930,7 +1930,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		if remapping.preserveRowCount && len(newTableDef.Cols) == 0 {
-			carrier := chooseTableRowCarrier(node.NodeType, node.TableDef.Cols)
+			var carrier int
+			if node.NodeType == plan.Node_EXTERNAL_SCAN &&
+				node.ExternScan.GetType() == int32(plan.ExternType_EXTERNAL_TB) &&
+				node.ExternScan.GetFormat() == tree.MCAP {
+				// Keep row cardinality through the regular scan pipeline
+				// without forcing conversion of an unreferenced message field.
+				carrier = slices.IndexFunc(originalCols, func(col *plan.ColDef) bool {
+					return col.ColId == catalog.ExternalFilePathColId && col.Name == catalog.ExternalFilePath
+				})
+			} else {
+				carrier = chooseTableRowCarrier(node.NodeType, originalCols)
+			}
 			if carrier >= 0 {
 				internalRemapping.addColRef([2]int32{colTag, int32(carrier)})
 				newTableDef.Cols = append(newTableDef.Cols, node.TableDef.Cols[carrier])
@@ -18405,6 +18416,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						return 0, "", err
 					}
 					isMCAP = true
+					externScan.Format = tree.MCAP
 				}
 			}
 			if (externType == plan.ExternType_EXTERNAL_TB && !isMCAP) ||

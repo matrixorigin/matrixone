@@ -518,6 +518,8 @@ func TestMCAPConversionFailures(t *testing.T) {
 		{"object to scalar", `{"x":{"k":1}}`, mcapColumn("x", types.T_int32, 0)},
 		{"integer overflow", `{"x":2147483648}`, mcapColumn("x", types.T_int32, 0)},
 		{"char width", `{"x":"中文字"}`, mcapColumn("x", types.T_varchar, 2)},
+		{"zero char width", `{"x":"a"}`, mcapColumn("x", types.T_char, 0)},
+		{"zero varchar width", `{"x":"a"}`, mcapColumn("x", types.T_varchar, 0)},
 		{"raw width", `123`, mcapColumn("mcap_data", types.T_varbinary, 2)},
 		{"depth", `{"x":` + strings.Repeat("[", mcapJSONDepth) + `0` + strings.Repeat("]", mcapJSONDepth) + `}`, mcapColumn("x", types.T_json, 0)},
 		{"tokens", `{"x":[` + strings.Repeat("0,", mcapJSONTokens) + `0]}`, mcapColumn("x", types.T_json, 0)},
@@ -535,6 +537,29 @@ func TestMCAPConversionFailures(t *testing.T) {
 			require.Zero(t, op.ctr.buf.RowCount())
 			op.Free(proc, true, err)
 			require.Zero(t, proc.Mp().CurrNB())
+		})
+	}
+}
+
+func TestMCAPZeroWidthEmptyAndNull(t *testing.T) {
+	path := "mcap-probe:empty.mcap"
+	files := map[string][]byte{path: mcapTestFile(
+		mcapTestChannel(0, 0, "/a", "json"),
+		mcapTestMessage(0, `{"x":"","y":"text"}`),
+		mcapTestMessage(0, `{"x":null}`),
+	)}
+	for _, oid := range []types.T{types.T_char, types.T_varchar} {
+		t.Run(oid.String(), func(t *testing.T) {
+			cols := []*plan.ColDef{mcapColumn("x", oid, 0), mcapColumn("y", types.T_text, 0)}
+			op, proc, _ := mcapTestOperator(t, []string{path}, files, "/a", nil, cols, mcapAttrs(cols, 0, 1))
+			require.NoError(t, op.Prepare(proc))
+			res, err := op.Call(proc)
+			require.NoError(t, err)
+			require.Equal(t, 2, res.Batch.RowCount())
+			require.False(t, res.Batch.Vecs[0].IsNull(0))
+			require.Empty(t, res.Batch.Vecs[0].GetBytesAt(0))
+			require.True(t, res.Batch.Vecs[0].IsNull(1))
+			require.Equal(t, "text", res.Batch.Vecs[1].GetStringAt(0))
 		})
 	}
 }

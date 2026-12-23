@@ -79,9 +79,35 @@ func TestMCAPSQL(t *testing.T) {
 		count("select count(*) from speeds where speed=18 and mcap_sequence=0 and mcap_publish_time-mcap_log_time=199 and pose is null and s='' and nullable is null and missing is null", 4)
 		exec("create external table direct_speed(speed int) " + source("direct.mcap") + ",'topic'='/speed'}")
 		count("select count(*) from direct_speed", 2)
-		exec("create external table invalid_scalar(s int) " + source("direct.mcap") + ",'topic'='/speed'}")
+		exec("create external table invalid_scalar(s int,mcap_data blob) " + source("direct.mcap") + ",'topic'='/speed'}")
+		count("select count(*) from invalid_scalar", 2)
+		count("select count(*) from (select mcap_data from invalid_scalar) u", 2)
+		count("select count(1) from invalid_scalar", 2)
+		count("select count(*) from invalid_scalar where rand() < 2", 2)
+		count("select count(mcap_data) from invalid_scalar", 2)
+		count("select count(*) from invalid_scalar a cross join invalid_scalar b", 4)
+		func() {
+			rows, err := conn.QueryContext(ctx, "select 7 from invalid_scalar")
+			require.NoError(t, err)
+			defer rows.Close()
+			n := 0
+			for rows.Next() {
+				var value int
+				require.NoError(t, rows.Scan(&value))
+				require.Equal(t, 7, value)
+				n++
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, 2, n)
+		}()
 		var invalid int
 		require.ErrorContains(t, conn.QueryRowContext(ctx, "select s from invalid_scalar").Scan(&invalid), "MCAP")
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select count(s) from invalid_scalar").Scan(&invalid), "MCAP")
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select count(*) from invalid_scalar where s > 0").Scan(&invalid), "MCAP")
+		exec("create external table unselected(s int,mcap_data blob) " + source("direct.mcap") + ",'topic'='/unselected'}")
+		count("select count(*) from unselected", 1)
+		count("select count(*) from unselected where hex(mcap_data)=hex('{\"malformed\":')", 1)
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select s from unselected").Scan(&invalid), "MCAP")
 		exec("create external table camera(mcap_data varbinary(3)) " + source("*.mcap") + ",'topic'='/camera'}")
 		count("select count(*) from camera where hex(mcap_data)='00FF30' and length(mcap_data)=3", 4)
 		count("select count(*) from camera where length(mcap_data)=0 and mcap_data is not null", 4)
@@ -176,6 +202,77 @@ func TestMCAPSQL(t *testing.T) {
 		fail("execute one_match", "the file does not exist")
 		count("select count(*) from matched_only", 3)
 		exec("deallocate prepare one_match")
+
+		// Remove the first (nonempty string) message from the data-only
+		// direct recording. The remaining /speed message has s="" and
+		// nullable absent, so even zero-width columns can ingest it.
+		direct, err := os.ReadFile(filepath.Join(dir, "direct.mcap"))
+		require.NoError(t, err)
+		empty := repeatMCAPMessages(t, direct, 1)
+		for offset := 8; ; {
+			require.LessOrEqual(t, offset+9, len(empty))
+			end := offset + 9 + int(binary.LittleEndian.Uint64(empty[offset+1:offset+9]))
+			require.LessOrEqual(t, end, len(empty))
+			if empty[offset] == 0x05 {
+				require.Contains(t, string(empty[offset+9:end]), `"Speed":17`)
+				empty = append(empty[:offset], empty[end:]...)
+				break
+			}
+			require.NotEqual(t, byte(0x0f), empty[offset])
+			offset = end
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "empty-value.mcap"), empty, 0600))
+		exec("set session sql_mode='STRICT_ALL_TABLES'")
+		exec("create table width_other(mcap_data blob)")
+		exec("insert into width_other values (unhex('AB'))")
+		for _, kind := range []string{"char", "varchar"} {
+			for width := 0; width <= 2; width++ {
+				suffix := fmt.Sprintf("%s%d", kind, width)
+				columnType := fmt.Sprintf("%s(%d)", kind, width)
+				ext, dst, emptyExt := "ext_"+suffix, "dst_"+suffix, "empty_"+suffix
+				schema := "(s " + columnType + ",nullable " + columnType + ")"
+				externalSchema := strings.TrimSuffix(schema, ")") + ",mcap_data blob)"
+				exec("create external table " + ext + externalSchema + " " + source("direct.mcap") + ",'topic'='/speed'}")
+				exec("create table " + dst + schema)
+				directLoad := "load data " + source("direct.mcap") + "} into table " + dst + " from '/speed'"
+				otherRoute := ", into table width_other from '/camera'"
+				count("select count(*) from "+ext, 2)
+				count("select count(*) from (select mcap_data from "+ext+") u", 2)
+				count("select count(*) from "+ext+" where nullable is null", 2)
+				if width < 2 {
+					var value string
+					require.ErrorContains(t, conn.QueryRowContext(ctx, "select hex(s) from "+ext).Scan(&value), "MCAP")
+					require.ErrorContains(t, conn.QueryRowContext(ctx, "select count(s) from "+ext).Scan(&invalid), "MCAP")
+					fail(directLoad, "MCAP")
+					count("select count(*) from "+dst, 0)
+					fail(directLoad+otherRoute, "MCAP")
+					count("select count(*) from "+dst, 0)
+					count("select count(*) from width_other", 1)
+				} else {
+					check := " where hex(s)='5C4E' and nullable is null"
+					count("select count(*) from "+ext+check, 1)
+					exec(directLoad)
+					count("select count(*) from "+dst+check, 1)
+					count("select count(*) from "+dst+" where s='' and s is not null and nullable is null", 1)
+					exec("truncate table " + dst)
+					exec(directLoad + otherRoute)
+					count("select count(*) from "+dst+check, 1)
+					count("select count(*) from width_other", 3)
+					exec("delete from width_other where hex(mcap_data)!='AB'")
+					exec("truncate table " + dst)
+				}
+				exec("create external table " + emptyExt + schema + " " + source("empty-value.mcap") + ",'topic'='/speed'}")
+				checkEmpty := " where s='' and s is not null and nullable is null"
+				count("select count(*) from "+emptyExt+checkEmpty, 1)
+				emptyLoad := "load data " + source("empty-value.mcap") + "} into table " + dst + " from '/speed'"
+				exec(emptyLoad)
+				count("select count(*) from "+dst+checkEmpty, 1)
+				exec(emptyLoad + otherRoute)
+				count("select count(*) from "+dst+checkEmpty, 2)
+				count("select count(*) from width_other", 3)
+				exec("delete from width_other where hex(mcap_data)!='AB'")
+			}
+		}
 	})
 }
 

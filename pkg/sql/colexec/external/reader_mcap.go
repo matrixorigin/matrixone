@@ -380,7 +380,7 @@ func mcapTextValidator(typ types.Type) func(string) error {
 	switch typ.Oid {
 	case types.T_char, types.T_varchar:
 		return func(text string) error {
-			if typ.Width > 0 && utf8.RuneCountInString(text) > int(typ.Width) {
+			if typ.Width >= 0 && utf8.RuneCountInString(text) > int(typ.Width) {
 				return moerr.NewInvalidInputNoCtx("MCAP character width")
 			}
 			return types.ValidateCollationValue(typ, []byte(text))

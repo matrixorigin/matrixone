@@ -233,6 +233,49 @@ func TestMCAPExternalSyntheticColumns(t *testing.T) {
 	}
 }
 
+func TestMCAPExternalRowCountProjection(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, tc := range []struct {
+		name, options string
+	}{
+		{"mcap_external", "'format'='mcap','topic'='/a'"},
+		{"csv_external", "'format'='csv'"},
+	} {
+		mock.ctxt.objects[tc.name] = &ObjectRef{DbName: "tpch", ObjName: tc.name, Obj: 4344}
+		ddl := "create external table " + tc.name + " (id bigint) infile {'filepath'='/not-present/source'," + tc.options + "}"
+		mock.ctxt.tables[tc.name] = externalTableDef(tc.name, durableExternalCreateSQL(t, ddl))
+	}
+	for _, tc := range []struct {
+		query string
+		col   string
+	}{
+		{"select count(*) from mcap_external", catalog.ExternalFilePath},
+		{"select 7 from mcap_external", catalog.ExternalFilePath},
+		{"select count(*) from mcap_external where rand() < 2", catalog.ExternalFilePath},
+		{"select count(*) from mcap_external where id > 0", "id"},
+		{"select count(id) from mcap_external", "id"},
+		{"select id from mcap_external", "id"},
+		{"select count(*) from csv_external", "id"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, tc.query)
+			require.NoError(t, err)
+			var scan *Node
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == plan.Node_EXTERNAL_SCAN {
+					scan = node
+				}
+			}
+			require.NotNil(t, scan)
+			require.Len(t, scan.TableDef.Cols, 1)
+			require.Equal(t, tc.col, scan.TableDef.Cols[0].Name)
+			if tc.col == catalog.ExternalFilePath {
+				require.Equal(t, catalog.ExternalFilePathColId, scan.TableDef.Cols[0].ColId)
+			}
+		})
+	}
+}
+
 func TestMCAPStageMetadataDoesNotPersistResolvedSource(t *testing.T) {
 	p := &tree.ExternParam{ExParamConst: tree.ExParamConst{
 		ScanType: tree.S3, Filepath: "resolved/*.mcap", StageFilepath: "stage://s/*.mcap",
