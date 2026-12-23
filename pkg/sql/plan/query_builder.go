@@ -4679,6 +4679,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
 			builder.eliminateLiteralZeroValueWindow(rootID)
