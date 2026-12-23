@@ -2834,6 +2834,57 @@ func TestMaterializedViewGroupedEquivalentLiteralsReplay(t *testing.T) {
 	require.Error(t, err)
 }
 
+// UNION ALL branches share one state layout. Equivalent literals that format
+// identically on replay must not change a branch's group order.
+func TestMaterializedViewUnionEquivalentLiteralsReplay(t *testing.T) {
+	groupOutputs := func(t *testing.T, definition *mvdefinition.Definition) [][]string {
+		require.NotEmpty(t, definition.Incremental)
+		desc, err := mvdefinition.DecodeIncremental(definition.Incremental)
+		require.NoError(t, err)
+		require.NotEmpty(t, desc.Branches)
+		branches := make([][]string, len(desc.Branches))
+		for i, branch := range desc.Branches {
+			for _, group := range branch.Description.Groups {
+				branches[i] = append(branches[i], group.OutputColumn)
+			}
+		}
+		return branches
+	}
+	branch := func(second, groupBy string) string {
+		return "select n_nationkey k, _binary 'A' x, " + second + " y, count(*) n from nation group by " + groupBy
+	}
+	for _, tc := range []struct{ name, query string }{
+		{name: "mixed", query: branch("_binary 0x41", "n_nationkey, _binary 0x41, _binary 'A'") + " union all " +
+			branch("_binary 0x42", "n_nationkey, _binary 0x42, _binary 'A'")},
+		{name: "both_equivalent", query: branch("_binary 0x41", "n_nationkey, _binary 0x41, _binary 'A'") + " union all " +
+			branch("_binary 0x41", "_binary 'A', n_nationkey, _binary 0x41")},
+		{name: "both_distinct", query: branch("_binary 0x42", "_binary 0x42, n_nationkey, _binary 'A'") + " union all " +
+			branch("_binary 0x43", "n_nationkey, _binary 'A', _binary 0x43")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, def := range mock.ctxt.tables {
+				def.DbName = "tpch"
+				def.DbId = 1
+			}
+			name := "mv_union_" + tc.name
+			created, err := runOneStmt(mock, t, "create materialized view "+name+" refresh fast on change as "+tc.query)
+			require.NoError(t, err)
+			definition, err := mvdefinition.Decode(mvdefinition.PropertyValue(created.GetDdl().GetCreateView().GetTableDef(), mvdefinition.Property), false)
+			require.NoError(t, err)
+			want := [][]string{{"k", "x", "y"}, {"k", "x", "y"}}
+			require.Equal(t, want, groupOutputs(t, definition))
+
+			replayDDL := strings.Replace(definition.CreateSQL, name, name+"_replay", 1)
+			replayed, err := runOneStmt(mock, t, replayDDL)
+			require.NoError(t, err, replayDDL)
+			replayedDefinition, err := mvdefinition.Decode(mvdefinition.PropertyValue(replayed.GetDdl().GetCreateView().GetTableDef(), mvdefinition.Property), false)
+			require.NoError(t, err)
+			require.Equal(t, want, groupOutputs(t, replayedDefinition))
+		})
+	}
+}
+
 func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"select distinct service, 42 tag from events", 1)

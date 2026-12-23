@@ -110,6 +110,26 @@ select count(*)=5 and sum(n)=5 as grouped_replay_maintained from grouped_literal
 drop materialized view grouped_literals_replay;
 drop materialized view grouped_literals;
 
+-- UNION ALL branches share one state layout. Mixing equivalent and distinct
+-- literals must still replay and maintain both branches.
+create materialized view union_literals refresh fast on change as
+select id k, _binary 'A' x, _binary 0x41 y, count(*) n from hex_src group by id, _binary 0x41, _binary 'A'
+union all
+select id k, _binary 'A' x, _binary 0x42 y, count(*) n from hex_src group by id, _binary 0x42, _binary 'A';
+-- @wait_expect(2, 30)
+select count(*)=10 and sum(hex(y)='41')=5 and sum(hex(y)='42')=5 and sum(n)=10 as union_initial from union_literals;
+show create view union_literals;
+create materialized view `union_literals_replay` refresh fast on change as select `id` as `k`, _binary 0x41 as `x`, _binary 0x41 as `y`, count(*) as `n` from `mv_binary_literal`.`hex_src` group by `id`, _binary 0x41, _binary 0x41 union all select `id` as `k`, _binary 0x41 as `x`, _binary 0x42 as `y`, count(*) as `n` from `mv_binary_literal`.`hex_src` group by `id`, _binary 0x42, _binary 0x41;
+-- @wait_expect(2, 30)
+select count(*)=10 and sum(hex(y)='41')=5 and sum(hex(y)='42')=5 and sum(n)=10 as union_replay_initial from union_literals_replay;
+insert into hex_src values (6);
+-- @wait_expect(2, 30)
+select count(*)=12 and sum(n)=12 as union_maintained from union_literals;
+-- @wait_expect(2, 30)
+select count(*)=12 and sum(n)=12 as union_replay_maintained from union_literals_replay;
+drop materialized view union_literals_replay;
+drop materialized view union_literals;
+
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

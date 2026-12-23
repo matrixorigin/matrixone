@@ -284,6 +284,17 @@ func buildMaterializedViewIncrementalBranchPlan(
 	if !selectDistinct && len(spec.Groups) == len(clause.Exprs) {
 		return nil, nil, ""
 	}
+	// GROUP BY order is not part of the result. Store groups in target
+	// projection order so the state layout and group key do not depend on how
+	// equivalent group expressions happened to match. UNION ALL branches
+	// share this layout, and a replayed public DDL must produce it again.
+	outputPosition := make(map[string]int, len(outputCols))
+	for i, output := range outputCols {
+		outputPosition[output.Name] = i
+	}
+	sort.SliceStable(spec.Groups, func(i, j int) bool {
+		return outputPosition[spec.Groups[i].OutputColumn] < outputPosition[spec.Groups[j].OutputColumn]
+	})
 	if spec.Strategy != "direct-delta" {
 		spec.StateTable = stateTable
 	}
