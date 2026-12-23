@@ -248,9 +248,136 @@ func TestProjectionJSONCaseDemandBoundaries(t *testing.T) {
 	}
 }
 
+func jsonProjectionDict(t testing.TB, mp *mpool.MPool, src *vector.Vector, borrowed bool) *vector.Vector {
+	t.Helper()
+	dict := vector.NewVec(*src.GetType(), mp)
+	ok, err := vector.EncodeDict(dict, src, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	if !borrowed {
+		return dict
+	}
+	defer dict.Free(mp)
+	data, err := dict.MarshalBinary()
+	require.NoError(t, err)
+	var ref vector.Vector
+	require.NoError(t, ref.UnmarshalBinary(data))
+	ref.ChargeFlattenTo(mp)
+	require.True(t, ref.IsReadOnly())
+	return &ref
+}
+
+func TestProjectionJSONCaseDict(t *testing.T) {
+	const a, b = `{"a":"A","b":"B"}`, `{"a":"C","b":"D"}`
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		partial       bool
+		firstErr      string
+	}{
+		{"full", a, b, false, ""},
+		{"first-error", "zbad", "abad", false, "abad"},
+		{"inactive-error", "bad", b, true, ""},
+	} {
+		for _, arm := range []string{"then", "else", "nested"} {
+			for _, borrowed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/borrowed=%t", tc.name, arm, borrowed), func(t *testing.T) {
+					checkJSONCaseDict(t, arm, borrowed, tc.first, tc.second, tc.partial, tc.firstErr)
+				})
+			}
+		}
+	}
+}
+
+func checkJSONCaseDict(t *testing.T, arm string, borrowed bool, first, second string, partial bool, firstErr string) {
+	const rows = 256
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	baseline := mp.CurrNB()
+	t.Cleanup(func() { require.Equal(t, baseline, mp.CurrNB()) })
+	input := batch.NewWithSize(2)
+	defer input.Clean(mp)
+	input.SetRowCount(rows)
+	src := vector.NewVec(types.T_text.ToType(), mp)
+	defer src.Free(mp)
+	input.Vecs[1] = vector.NewVec(types.T_bool.ToType(), mp)
+	for i := range rows {
+		doc := first
+		if i%2 != 0 {
+			doc = second
+		}
+		active := !partial || i%2 != 0
+		require.NoError(t, vector.AppendBytes(src, []byte(doc), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[1], active != (arm == "else"), false, mp))
+	}
+	input.Vecs[0] = jsonProjectionDict(t, mp, src, borrowed)
+
+	cond := jsonProjectionTestCol(1, types.T_bool)
+	pair := jsonProjectionTestPair(t, proc)
+	expr := jsonProjectionTestCall(t, proc, "case", types.T_varchar, cond, pair)
+	switch arm {
+	case "else":
+		missing := &plan.Expr{Typ: pair.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+		expr = jsonProjectionTestCall(t, proc, "case", types.T_varchar, cond, missing, pair)
+	case "nested":
+		expr = jsonProjectionTestCall(t, proc, "case", types.T_varchar, cond, expr)
+	}
+
+	// The unbound executor evaluates full masks in dictionary order.
+	ref, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer ref.Free()
+	batches := []*batch.Batch{input}
+	want, wantErr := ref.Eval(proc, batches, nil)
+	// The reference gather can flatten its input for a partial mask.
+	input.Vecs[0].Free(mp)
+	input.Vecs[0] = jsonProjectionDict(t, mp, src, borrowed)
+	var got *vector.Vector
+	var parses *int
+	if borrowed {
+		execs, frame, buildErr := NewProjectionExecutors(proc, []*plan.Expr{expr}, nil)
+		require.NoError(t, buildErr)
+		defer execs[0].Free()
+		parses = CountProjectionJSONParses(t, frame)
+		frame.Begin(input)
+		defer frame.End()
+		got, err = execs[0].Eval(proc, batches, nil)
+	} else {
+		p := Projection{ProjectList: []*plan.Expr{expr}}
+		require.NoError(t, p.PrepareProjection(proc))
+		defer p.FreeProjection(proc)
+		parses = CountProjectionJSONParses(t, p.jsonFrame)
+		var result *batch.Batch
+		result, err = p.EvalProjection(input, proc)
+		if err == nil {
+			got = result.Vecs[0]
+		}
+	}
+	if firstErr != "" {
+		require.ErrorContains(t, wantErr, firstErr)
+		require.EqualError(t, err, wantErr.Error())
+		return
+	}
+	require.NoError(t, wantErr)
+	require.NoError(t, err)
+	require.True(t, input.Vecs[0].IsDict())
+	if partial {
+		require.Equal(t, rows/2, *parses)
+	} else {
+		require.Zero(t, *parses, "a full dictionary must bypass the physical row cache")
+	}
+	for i := range rows {
+		require.Equal(t, partial && i%2 == 0, want.IsNull(uint64(i)))
+		require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)))
+		if !want.IsNull(uint64(i)) {
+			require.Equal(t, want.GetBytesAt(i), got.GetBytesAt(i))
+		}
+	}
+}
+
 func BenchmarkProjectionJSONCaseArm(b *testing.B) {
 	const rows = 4096
-	for _, name := range []string{"case", "plain"} {
+	for _, name := range []string{"case", "plain", "case-dict"} {
 		b.Run(name, func(b *testing.B) {
 			proc := testutil.NewProcess(b)
 			input := batch.NewWithSize(2)
@@ -260,12 +387,21 @@ func BenchmarkProjectionJSONCaseArm(b *testing.B) {
 			input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			padding := strings.Repeat("x", 2048)
 			for i := 1; i <= rows; i++ {
-				doc := fmt.Sprintf(`{"a":"A%d","b":"B%d","pad":"%s"}`, i, i, padding)
+				id := i
+				if name == "case-dict" {
+					id = i%2 + 1
+				}
+				doc := fmt.Sprintf(`{"a":"A%d","b":"B%d","pad":"%s"}`, id, id, padding)
 				require.NoError(b, vector.AppendBytes(input.Vecs[0], []byte(doc), false, proc.Mp()))
 				require.NoError(b, vector.AppendFixed(input.Vecs[1], int64(i), false, proc.Mp()))
 			}
 			expr := jsonProjectionTestPair(b, proc)
-			if name == "case" {
+			if name == "case-dict" {
+				src := input.Vecs[0]
+				input.Vecs[0] = jsonProjectionDict(b, proc.Mp(), src, true)
+				src.Free(proc.Mp())
+			}
+			if name != "plain" {
 				cond := jsonProjectionTestCall(b, proc, ">", types.T_bool, jsonProjectionTestCol(1, types.T_int64), makePlan2Int64ConstExprWithType(0))
 				expr = jsonProjectionTestCall(b, proc, "case", types.T_varchar, cond, expr)
 			}
@@ -275,7 +411,11 @@ func BenchmarkProjectionJSONCaseArm(b *testing.B) {
 			result, err := p.EvalProjection(input, proc)
 			require.NoError(b, err)
 			for row := range rows {
-				require.Equal(b, fmt.Sprintf("A%d|B%d", row+1, row+1), result.Vecs[0].UnsafeGetStringAt(row))
+				id := row + 1
+				if name == "case-dict" {
+					id = id%2 + 1
+				}
+				require.Equal(b, fmt.Sprintf("A%d|B%d", id, id), result.Vecs[0].UnsafeGetStringAt(row))
 			}
 			b.ReportAllocs()
 			for b.Loop() {

@@ -65,11 +65,23 @@ type jsonProjectionGroup struct {
 	paths     []bytejson.Path
 	metadata  []byte
 	attempted bool
+	caseArm   bool
 }
 
 type jsonProjectionBinding struct {
 	group *jsonProjectionGroup
 	slot  int
+}
+
+// A fully selected CASE arm used to evaluate dictionary inputs in code
+// order, once per used entry. Keep that path (and its first error). A
+// partial mask can still share by physical row without reading skipped rows.
+func (expr *FunctionExpressionExecutor) rowJSONProjection(mask *bitmap.Bitmap, rows int) *jsonProjectionBinding {
+	b := expr.jsonProjection
+	if b != nil && b.group.caseArm && expr.parameterResults[0].IsDict() && selectedRowCount(mask, rows) == rows {
+		return nil
+	}
+	return b
 }
 
 // NewProjectionExecutors binds repeated text JSON_EXTRACT leaves in the final
@@ -171,7 +183,7 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 	}
 	var frame *ProjectionJSONFrame
 	var bindings map[*plan.Function]*jsonProjectionBinding
-	for _, candidates := range columns {
+	for demand, candidates := range columns {
 		if len(candidates) < 2 {
 			continue
 		}
@@ -179,7 +191,11 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 			frame = &ProjectionJSONFrame{parse: bytejson.ParseFromByteSliceWithCancellation}
 			bindings = make(map[*plan.Function]*jsonProjectionBinding)
 		}
-		group := &jsonProjectionGroup{frame: frame, paths: make([]bytejson.Path, 0, len(candidates))}
+		group := &jsonProjectionGroup{
+			frame:   frame,
+			paths:   make([]bytejson.Path, 0, len(candidates)),
+			caseArm: demand.caseArm != 0,
+		}
 		for _, c := range candidates {
 			if _, ok := bindings[c.fn]; ok {
 				continue

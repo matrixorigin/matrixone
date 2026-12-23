@@ -2250,7 +2250,8 @@ func (expr *FunctionExpressionExecutor) evalWithParameters(
 	}
 
 	// Bound consumers share the same row demand and use physical row indexes.
-	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
+	bound := expr.rowJSONProjection(selectList, rowCount)
+	if bound != nil && bound.group.frame.input == batches[0] &&
 		expr.parameterResults[0].GetType().Oid != types.T_json {
 		expr.resetResultType(expr.resultVector)
 		if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -2271,7 +2272,7 @@ func (expr *FunctionExpressionExecutor) evalWithParameters(
 		}
 	}
 
-	if rowCount > 0 {
+	if rowCount > 0 && bound == nil {
 		if out, ok, err := expr.evalOnDict(proc, rowCount); err != nil || ok {
 			return out, err
 		}
