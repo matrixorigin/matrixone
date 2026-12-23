@@ -92,7 +92,7 @@ func (f *CbitmapFilter) AddFixedVector(v *vector.Vector) bool {
 // TestFixedVectorInto writes, for each row of an integer vector, 1 to result
 // if its key is in the filter and 0 if it is not or is NULL. It returns false,
 // writing nothing, for any other vector or a short result. Unlike TestVector
-// it neither widens the keys nor allocates.
+// it does not widen the keys.
 func (f *CbitmapFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bool {
 	data, nulls, n, ok := fixedKeys(v)
 	if !ok || len(result) < v.Length() {

@@ -91,5 +91,6 @@ func (hashBuild *HashBuild) offerLocalDomainTable(jm *message.JoinMap, spilled b
 		hashBuild.LocalDomain.DeclineBitmap()
 		return
 	}
-	hashBuild.LocalDomain.OfferTable(jm, int(hashBuild.Conditions[0].GetCol().ColPos))
+	hashBuild.LocalDomain.OfferTable(jm, int(hashBuild.Conditions[0].GetCol().ColPos),
+		int64(hashBuild.ctr.hashmapBuilder.InputBatchRowCount))
 }

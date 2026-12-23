@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -38,6 +39,7 @@ type bitmapDomain struct {
 	mp     *mpool.MPool
 	bloom  *bloomfilter.BlockedFilter
 	tables []*message.JoinMap
+	rows   []int64
 	keys   map[int64]bool
 }
 
@@ -61,7 +63,7 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 		require.NoError(t, err)
 		if len(keys) == 0 {
 			source.Complete(false)
-			d.OfferTable(nil, 0)
+			d.OfferTable(nil, 0, 0)
 			continue
 		}
 		vec := vector.NewVec(types.T_int64.ToType(), b.mp)
@@ -80,6 +82,7 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 		table := message.NewJoinMap(message.GroupSels{}, nil, nil, nil, []*batch.Batch{bat}, b.mp)
 		table.IncRef(1)
 		b.tables = append(b.tables, table)
+		b.rows = append(b.rows, int64(len(keys)))
 	}
 	bloom, _, err := d.Wait(proc.Ctx)
 	require.NoError(t, err)
@@ -89,8 +92,8 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 }
 
 func (b *bitmapDomain) offer() {
-	for _, table := range b.tables {
-		b.OfferTable(table, 0)
+	for i, table := range b.tables {
+		b.OfferTable(table, 0, b.rows[i])
 	}
 }
 
@@ -180,13 +183,18 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 		fills  int64
 		reason LocalDomainFillReason
 	}{
-		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(8 * 2000) }},
+		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(28 * 2000) }}, // 4, and 8 + 2 per worker, of 8 workers
+		{name: "mostly NULL keys", keys: keys, change: func(b *bitmapDomain) {
+			// The fill would read 30 rows per key.
+			b.OfferTable(b.tables[0], 0, 60000)
+			b.AddProbeRows(1 << 20)
+		}},
 		{name: "a table is not published yet", keys: keys, change: func(b *bitmapDomain) { b.AddProbeRows(1 << 20) }},
 		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.AddProbeRows(1 << 20) }},
 		{name: "table freed", keys: keys, fills: 1, reason: LocalDomainFillTableGone,
 			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20); b.tables[0].Free(); b.tables = nil }},
 		{name: "wrong column", keys: keys, fills: 1, reason: LocalDomainFillKeyMismatch,
-			change: func(b *bitmapDomain) { b.OfferTable(b.tables[0], 1); b.AddProbeRows(1 << 20) }},
+			change: func(b *bitmapDomain) { b.OfferTable(b.tables[0], 1, 2000); b.AddProbeRows(1 << 20) }},
 		{name: "key missing in the table", keys: keys, fills: 1, reason: LocalDomainFillKeyMismatch,
 			change: func(b *bitmapDomain) {
 				b.offer()
@@ -444,4 +452,10 @@ func BenchmarkLocalDomainProbeBusyFlag(b *testing.B) {
 			})
 		})
 	}
+}
+
+// The per-worker state fits the 256 bytes that a domain reserves for it beside
+// the mask and the row list: table_scan checks its own part.
+func TestLocalDomainProbeSize(t *testing.T) {
+	require.EqualValues(t, 64, unsafe.Sizeof(LocalDomainProbe{}))
 }

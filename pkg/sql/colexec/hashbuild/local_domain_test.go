@@ -213,7 +213,7 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		require.NoError(t, err)
 		bloom, _, err := domain.Wait(waitContext(t))
 		require.NoError(t, err)
-		domain.AddProbeRows(1000)
+		domain.AddProbeRows(1000) // 3 build rows
 		probe := domain.NewProbe(bloom)
 		vec := testutil.MakeInt64Vector([]int64{4, 5, 6, 7, 900, 901, 1, 2, 3, 0, 0, 0}, nil, tc.proc.Mp())
 		mask := make([]uint8, vec.Length())

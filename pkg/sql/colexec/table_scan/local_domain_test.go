@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -587,4 +588,10 @@ func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
 	require.EqualValues(t, 2*rows, fallback.tested)
 	require.EqualValues(t, rows, preferred.tested)
 	require.EqualValues(t, 2*rows, preferred.bypassed)
+}
+
+// What a scan worker allocates per domain beside its mask and row list, with
+// its slot in the domain's list of probes, fits the 256 bytes reserved for it.
+func TestLocalDomainProbeStateFitsItsReservation(t *testing.T) {
+	require.LessOrEqual(t, unsafe.Sizeof(localDomainProbeState{})+unsafe.Sizeof(runtimefilter.LocalDomainProbe{})+8, uintptr(256))
 }

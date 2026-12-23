@@ -156,7 +156,7 @@ func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes in
 		return nil, 0
 	}
 	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, filterKeys: filterKeys, maxProbeNDV: maxProbeNDV, maxSources: sources,
-		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
+		maxPass: ScanDomainMaxPass, done: make(chan struct{}), bitmap: localDomainBitmap{workers: probes}}, peak
 }
 
 // ScanDomainMaxPass bounds a scan-sourced domain: its probe scan would
