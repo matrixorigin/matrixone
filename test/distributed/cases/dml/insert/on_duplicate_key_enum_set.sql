@@ -27,6 +27,17 @@ select v from t;
 insert into t(id,e,s) values (1,'red','a') on duplicate key update v = concat_ws('/', left(e,2), replace(e,'g','G'), trim(both 'g' from e), substring(s,3)), n = find_in_set('b',s) * 10 + char_length(e);
 select v, n from t;
 
+-- a short text column, also as the other result of IFNULL
+create table sh (id int primary key, e enum('red','blue'), s set('a','b'), c varchar(4), v varchar(20));
+insert into sh values (1,'blue','a,b','x','old');
+insert into sh(id,e,s) values (1,'red','a') on duplicate key update c = e, v = ifnull(s, c);
+select c, v from sh;
+insert into sh(id,e,s) values (1,'red','a') on duplicate key update c = values(s), v = concat(if(id = 1, e, c), '!');
+select c, v from sh;
+-- too long for the column
+insert into sh(id,e,s) values (1,'red','a') on duplicate key update c = concat(e, '!');
+select c from sh;
+
 -- compared with string literals, as in SELECT
 insert into t(id,e,s) values (1,'red','a') on duplicate key update v = if(e = 'green', 'yes', 'no'), n = values(e) <> 'red';
 select v, n from t;

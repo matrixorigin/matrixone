@@ -36,6 +36,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 	for i, col := range []*plan.ColDef{
 		{Name: "e", Typ: enum}, {Name: "s", Typ: set}, {Name: "e2", Typ: otherEnum},
 		{Name: "v", Typ: plan.Type{Id: int32(types.T_varchar), Width: 20}}, {Name: "n", Typ: plan.Type{Id: int32(types.T_int32)}},
+		{Name: "c", Typ: plan.Type{Id: int32(types.T_rune4), Width: 4}},
 	} {
 		tableDef.Cols = append(tableDef.Cols, col)
 		tableDef.Name2ColIndex[col.Name] = int32(i)
@@ -49,7 +50,9 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"v = e", 1},
 		{"v = values(s)", 1},
 		{"v = (e)", 1},
+		{"c = e", 1},
 		{"v = ifnull(e, 'none')", 2},
+		{"v = if(n = 1, e, c)", 1},
 		{"v = coalesce(values(e), v, null, s)", 2},
 		{"v = if(n > 3, e, concat(s, '!'))", 2},
 		{"v = case when n = 1 then e when n = 2 then 'x' end", 1},
@@ -78,6 +81,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"v = nullif(e, 1)", 0},
 		{"n = nullif(values(e), 'red')", 0},
 		{"v = case e when 'red' then 'x' when n then 'y' end", 0},
+		{"n = case '2' when e then 1 when values(s) then 2 end", 0},
 		{"v = greatest(e, values(e))", 0},
 		{"v = mod(e, s)", 0},
 		{"v = date_add('2020-01-01', interval e day)", 0},
@@ -96,6 +100,7 @@ func TestOndupUpdateEnumSetColumns(t *testing.T) {
 		{"e = e2", 0},
 		{"e = coalesce(values(e), e)", 0},
 		{"e = concat(e, '')", 0},
+		{"e = length(e)", 0},
 		{"s = s | 1", 0},
 	} {
 		t.Run(test.assignment, func(t *testing.T) {

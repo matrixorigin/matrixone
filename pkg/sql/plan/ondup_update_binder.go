@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -294,7 +295,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
 	if b.hasEnumOrSet {
 		b.assignsEnumOrSet = isEnumOrSetPlanType(&target)
-		if types.T(target.Id).IsMySQLString() {
+		if isTextPlanType(&target) {
 			b.readLabels(astExpr)
 		}
 	}
@@ -451,30 +452,70 @@ func (b *OndupUpdateBinder) makeColRef(targetIdx, colPos int, depth int32, ref *
 	return expr, nil
 }
 
-// labelArguments lists functions that take text, with the number of leading
-// arguments that do.
-var labelArguments = map[string]int{
-	"concat": math.MaxInt, "concat_ws": math.MaxInt, "replace": math.MaxInt, "trim": math.MaxInt,
-	"upper": 1, "ucase": 1, "lower": 1, "lcase": 1, "ltrim": 1, "rtrim": 1,
-	"left": 1, "right": 1, "substring": 1, "substr": 1, "substring_index": 2,
-	"length": 1, "octet_length": 1, "char_length": 1, "character_length": 1, "find_in_set": 2,
+// labelFunction is a function that takes text in its first arguments.
+type labelFunction struct {
+	arguments     int
+	returnsNumber bool
+}
+
+var labelFunctions = map[string]labelFunction{
+	"concat":           {arguments: math.MaxInt},
+	"concat_ws":        {arguments: math.MaxInt},
+	"replace":          {arguments: math.MaxInt},
+	"trim":             {arguments: math.MaxInt},
+	"ltrim":            {arguments: 1},
+	"rtrim":            {arguments: 1},
+	"upper":            {arguments: 1},
+	"ucase":            {arguments: 1},
+	"lower":            {arguments: 1},
+	"lcase":            {arguments: 1},
+	"left":             {arguments: 1},
+	"right":            {arguments: 1},
+	"substring":        {arguments: 1},
+	"substr":           {arguments: 1},
+	"substring_index":  {arguments: 2},
+	"length":           {arguments: 1, returnsNumber: true},
+	"octet_length":     {arguments: 1, returnsNumber: true},
+	"char_length":      {arguments: 1, returnsNumber: true},
+	"character_length": {arguments: 1, returnsNumber: true},
+	"find_in_set":      {arguments: 2, returnsNumber: true},
+}
+
+func findLabelFunction(expr *tree.FuncExpr) (labelFunction, bool) {
+	name := numericAstFunctionName(expr)
+	if expr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(name) {
+		// SUBSTR (e) with a space calls a user-defined function.
+		return labelFunction{}, false
+	}
+	function, ok := labelFunctions[name]
+	return function, ok
+}
+
+func isTextPlanType(typ *Type) bool {
+	return types.T(typ.Id).IsMySQLString() || types.T(typ.Id).IsRune()
 }
 
 // readOperandLabels marks the operands of expr whose labels are read: text
 // arguments, and a column that is compared with string literals. An ENUM or SET
-// target takes the number of its value, so its text functions are left alone.
+// target stores a number without a check of its range, so the functions in its
+// assignment are left alone.
 func (b *OndupUpdateBinder) readOperandLabels(expr tree.Expr) {
 	switch e := expr.(type) {
 	case *tree.CaseExpr:
 		// CASE e WHEN and NULLIF are bound as comparisons that share the column
 		// with other comparisons or with the result.
-		b.keepNumbers(e.Expr)
+		if e.Expr != nil {
+			b.keepNumbers(e.Expr)
+			for _, when := range e.Whens {
+				b.keepNumbers(when.Cond)
+			}
+		}
 	case *tree.FuncExpr:
 		if numericAstFunctionName(e) == "nullif" {
 			b.keepNumbers(e.Exprs...)
 		}
-		if count, ok := labelArguments[numericAstFunctionName(e)]; ok && !b.assignsEnumOrSet {
-			b.readLabels(e.Exprs[:min(count, len(e.Exprs))]...)
+		if function, ok := findLabelFunction(e); ok && !b.assignsEnumOrSet {
+			b.readLabels(e.Exprs[:min(function.arguments, len(e.Exprs))]...)
 		}
 	case *tree.ComparisonExpr:
 		switch e.Op {
@@ -557,16 +598,14 @@ func (b *OndupUpdateBinder) labelColumns(expr tree.Expr, columns []*tree.Unresol
 			results = append(results, e.Else)
 		}
 	case *tree.FuncExpr:
-		switch name := numericAstFunctionName(e); name {
+		switch numericAstFunctionName(e) {
 		case "ifnull", "coalesce":
 			results = e.Exprs
 		case "if", "iff":
 			results = e.Exprs[min(1, len(e.Exprs)):]
-		case "length", "octet_length", "char_length", "character_length", "find_in_set":
-			return columns, false
 		default:
-			_, ok := labelArguments[name]
-			return columns, ok
+			function, ok := findLabelFunction(e)
+			return columns, ok && !function.returnsNumber
 		}
 	default:
 		return columns, false
@@ -601,7 +640,7 @@ func (b *OndupUpdateBinder) appendLabelColumn(name *tree.UnresolvedName, isValue
 	if isEnumOrSetPlanType(typ) {
 		return append(columns, name), true
 	}
-	return columns, types.T(typ.Id).IsMySQLString()
+	return columns, isTextPlanType(typ)
 }
 
 func (b *OndupUpdateBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
