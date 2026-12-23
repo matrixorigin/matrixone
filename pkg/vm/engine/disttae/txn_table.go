@@ -1692,6 +1692,9 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
 			tbl.tableDef.EnumUnsupportedDefault = tbl.extraInfo.EnumUnsupportedDefault
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
+			for _, name := range tbl.extraInfo.NotEnforcedChecks {
+				tbl.tableDef.SetCheckEnforced(name, false)
+			}
 		}
 	}
 	return tbl.tableDef
@@ -1802,6 +1805,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
 	oldConstraint := tbl.constraint
+	oldExtra := tbl.extraInfo
 	oldAutoIncrOffset := tbl.extraInfo.AutoIncrOffset
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
 	oldTruncateOriginTableID := tbl.extraInfo.TruncateOriginTableId
@@ -1820,6 +1824,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.partition = oldPartInfo
 			case api.AlterKind_UpdateComment:
 				tbl.comment = oldComment
+			case api.AlterKind_UpdateConstraint:
+				tbl.constraint = oldConstraint
+				tbl.extraInfo = oldExtra
 			case api.AlterKind_RenameTable:
 				tbl.tableName = oldTableName
 			case api.AlterKind_ReplaceDef:
@@ -1864,6 +1871,22 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		case api.AlterKind_UpdateConstraint:
 			// do not modify, leave it to marshaling `c`
 			checkCstr = req.GetUpdateCstr().Constraints
+			if checks := req.GetUpdateCstr().Checks; len(checks) > 0 {
+				// The catalog cache may still reference the old schema.
+				extra := *tbl.extraInfo
+				extra.Checks = make([]*plan.CheckDef, len(checks))
+				for i, check := range checks {
+					if check != nil {
+						extra.Checks[i] = proto.Clone(check).(*plan.CheckDef)
+					}
+				}
+				extra.NotEnforcedChecks = slices.Clone(req.GetUpdateCstr().NotEnforcedChecks)
+				tbl.extraInfo = &extra
+			} else if names := req.GetUpdateCstr().NotEnforcedChecks; len(names) > 0 {
+				extra := *tbl.extraInfo
+				extra.NotEnforcedChecks = slices.Clone(names)
+				tbl.extraInfo = &extra
+			}
 			if c == nil {
 				panic("mismatch cstr AlterTable")
 			}

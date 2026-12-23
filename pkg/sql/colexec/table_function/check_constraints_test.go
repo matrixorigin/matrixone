@@ -63,7 +63,7 @@ func TestAppendCheckConstraintRowsDecodesCheckDef(t *testing.T) {
 	appendCheckConstraintRows(&rows, "app", "checks", []*planpb.CheckDef{
 		{Name: "amount_positive", OriginSql: "`amount` > 0"},
 		{Name: "status_valid", OriginSql: "`status` in ('new','done')"},
-	})
+	}, nil)
 
 	require.Equal(t, []checkConstraintRow{
 		{schema: "app", table: "checks", name: "amount_positive", clause: "`amount` > 0", constraintType: "CHECK", enforced: "YES"},
@@ -75,7 +75,7 @@ func TestAppendCheckConstraintRowsHandlesEmptyChecks(t *testing.T) {
 	rows := make([]checkConstraintRow, 0, 1)
 	// Temporary and internal relation filtering is performed by the catalog
 	// predicate in collectCheckConstraintRows; this helper only decodes rows.
-	appendCheckConstraintRows(&rows, "app", "checks", nil)
+	appendCheckConstraintRows(&rows, "app", "checks", nil, nil)
 	require.Empty(t, rows)
 }
 
