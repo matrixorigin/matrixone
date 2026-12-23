@@ -35,13 +35,18 @@ import (
 // query fails, as it does in any order. A failed filter stays behind for the
 // later batches, which likely hold such rows too.
 //
+// If the batch fails after all, its error is the first one (FirstError). Up to
+// there every filter ran in the given order, so the retry changes no error of the
+// first batch that has one.
+//
 // The operator must narrow the batch only after a successful evaluation.
 type FilterRetry struct {
 	order []int
 	// failedAt[i] is the number of rows filter i last failed on in this
 	// batch, or -1.
 	failedAt []int
-	failed   bool
+	// first is the first error of this batch, set once a filter has failed.
+	first error
 }
 
 // Reset restores the given order, for the operator's next execution.
@@ -55,14 +60,21 @@ func (r *FilterRetry) Begin(n int) []int {
 		for i := range n {
 			r.order[i], r.failedAt[i] = i, -1
 		}
-		r.failed = false
-	} else if r.failed {
+	} else if r.first != nil {
 		for i := range r.failedAt {
 			r.failedAt[i] = -1
 		}
-		r.failed = false
 	}
+	r.first = nil
 	return r.order
+}
+
+// FirstError replaces *err, with which the operator ends a batch, by the first
+// error of the batch if a filter was postponed. Begin must have started the batch.
+func (r *FilterRetry) FirstError(err *error) {
+	if *err != nil && r.first != nil {
+		*err = r.first
+	}
 }
 
 // Retried reports whether filter i has failed in this batch.
@@ -70,7 +82,7 @@ func (r *FilterRetry) Retried(i int) bool { return r.failedAt[i] >= 0 }
 
 // Postpone moves the filter at pos, which failed with err on bat's rows (those
 // mask selects), behind the others. It reports whether it did: position pos
-// then holds the next filter to evaluate. If not, err is the query's error.
+// then holds the next filter to evaluate. If not, the batch fails.
 // exprs are the expressions of the filters from first on.
 func (r *FilterRetry) Postpone(
 	proc *process.Process, pos int, err error, exprs []*plan.Expr, first int,
@@ -106,7 +118,10 @@ func (r *FilterRetry) Postpone(
 		fixedPartFails(child, exprs[i-first]) {
 		return false
 	}
-	r.failedAt[i], r.failed = rows, true
+	if r.first == nil {
+		r.first = err
+	}
+	r.failedAt[i] = rows
 	copy(r.order[pos:], r.order[pos+1:])
 	r.order[len(r.order)-1] = i
 	return true

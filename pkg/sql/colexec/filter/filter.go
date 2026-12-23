@@ -103,7 +103,7 @@ func (filter *Filter) Prepare(proc *process.Process) (err error) {
 	return
 }
 
-func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
+func (filter *Filter) Call(proc *process.Process) (_ vm.CallResult, err error) {
 	analyzer := filter.OpAnalyzer
 	if filter.ctr.rejectWithoutInput {
 		filter.ctr.subjectReuseAdmissionDone = true
@@ -144,6 +144,7 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
 	order := filter.ctr.retry.Begin(len(filter.ctr.allExecutors))
+	defer filter.ctr.retry.FirstError(&err)
 	for pos := 0; pos < len(order); pos++ {
 		i := order[pos]
 		if filterBat.IsEmpty() {

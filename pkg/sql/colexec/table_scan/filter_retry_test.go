@@ -16,6 +16,8 @@ package table_scan
 
 import (
 	"math"
+	"math/rand"
+	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -143,4 +145,76 @@ func TestTableScanRetriesFailedFilter(t *testing.T) {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 	}
+}
+
+// Against the plain order, for random filters, in each way a scan evaluates its
+// filters; see TestFilterRetryAgainstPlainOrder in package filter.
+func TestTableScanRetryAgainstPlainOrder(t *testing.T) {
+	proc := testutil.NewProc(t)
+	rnd := rand.New(rand.NewSource(1))
+	outcomes := map[bool]map[bool]int{false: {}, true: {}} // by plain order, operator: failed?
+	for run := range 30000 {
+		chain := &testutil.FilterChain{Filters: 1 + rnd.Intn(4)}
+		scan := &TableScan{FilterExprs: chain.Exprs()}
+		loaded := make([]int, chain.Filters+1)
+		for i := range loaded {
+			loaded[i] = i
+			scan.Attrs = append(scan.Attrs, strconv.Itoa(i))
+			scan.Types = append(scan.Types, types.T_int64.ToType().PlanType())
+		}
+		require.NoError(t, scan.Prepare(proc))
+		scan.ctr.subjectReuseAdmissionDone = true // keep the executors below
+		executors := make([]*testutil.FilterChainExecutor, chain.Filters)
+		for i := range executors {
+			executors[i] = chain.Executor(i)
+			scan.ctr.allFilterExecutors[i] = executors[i]
+		}
+		failed := false
+		for range 3 {
+			rows := chain.NewBatch(rnd)
+			bat, err := chain.Batch(rows, scan.mp(proc))
+			require.NoError(t, err)
+			var res engine.ReaderFilterResult
+			switch run % 3 {
+			case 0:
+				_, err = scan.evalFilter(proc, bat, nil)
+			case 1:
+				res, err = scan.evalFilter(proc, bat, loaded)
+			case 2:
+				res, err = scan.selectPredicateMask(proc, bat, loaded)
+			}
+			var kept []int64
+			switch {
+			case err != nil:
+			case run%3 == 0:
+				if !bat.IsEmpty() {
+					kept = append(kept, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
+				}
+			case res.All:
+				for _, row := range rows {
+					kept = append(kept, row[0])
+				}
+			default:
+				for _, row := range res.RowList(nil) {
+					kept = append(kept, rows[row][0])
+				}
+			}
+			plainFailed, wrong := chain.Check(rows, kept, err, failed)
+			require.NoError(t, wrong, "run %d", run)
+			outcomes[plainFailed][err != nil]++
+			failed = failed || plainFailed
+			bat.Clean(scan.mp(proc))
+			if err != nil {
+				break
+			}
+		}
+		for _, executor := range executors {
+			executor.Free()
+		}
+		scan.Free(proc, false, nil)
+	}
+	require.True(t, outcomes[false][false] > 1000 && outcomes[true][false] > 1000 && outcomes[true][true] > 1000,
+		"no error, repaired and failing batches: %v", outcomes)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

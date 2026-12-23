@@ -109,6 +109,25 @@ func TestFilterRetry(t *testing.T) {
 		require.True(t, postpone(&r, 0, 10))
 		require.False(t, postpone(&r, 1, 10))
 	})
+	t.Run("the first error of a batch", func(t *testing.T) {
+		result := func(r *FilterRetry, err error) error {
+			r.FirstError(&err)
+			return err
+		}
+		later := moerr.NewQueryInterrupted(proc.Ctx)
+		var r FilterRetry
+		r.Begin(2)
+		require.Equal(t, later, result(&r, later), "no filter was postponed")
+		require.True(t, postpone(&r, 0, 10))
+		require.NoError(t, result(&r, nil))
+		require.Equal(t, rowError, result(&r, later))
+		r.Begin(2)
+		require.Equal(t, later, result(&r, later), "another batch")
+		require.True(t, postpone(&r, 0, 10))
+		r.Reset()
+		r.Begin(2)
+		require.Equal(t, later, result(&r, later), "another execution")
+	})
 	t.Run("a mask selects the rows", func(t *testing.T) {
 		mask := &bitmap.Bitmap{}
 		mask.InitWithSize(10, proc.Mp())

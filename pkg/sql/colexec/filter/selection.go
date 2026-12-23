@@ -50,7 +50,7 @@ func (filter *Filter) SetSelectionOutput(allowed bool) { filter.ctr.selection.ou
 // is ANDed into the selection bitmap. The result is the input itself, an
 // empty batch, a selected view (when the parent accepts it) or a compacted
 // copy.
-func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {
+func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (_ *batch.Batch, err error) {
 	analyzer := filter.OpAnalyzer
 	s := &filter.ctr.selection
 	input.PhysicalView(&s.physical)
@@ -79,6 +79,7 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
 	order := filter.ctr.retry.Begin(len(filter.ctr.allExecutors))
+	defer filter.ctr.retry.FirstError(&err)
 	for pos := 0; pos < len(order); pos++ {
 		i := order[pos]
 		if firstInvocation && !filter.OwnsConstantCastWarnings && i >= len(filter.ctr.runtimeExecutors) && !filter.ctr.retry.Retried(i) {

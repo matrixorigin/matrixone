@@ -16,9 +16,11 @@ package filter
 
 import (
 	"math"
+	"math/rand"
 	"strconv"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -151,4 +153,69 @@ func TestAssertFilterIsNotRetried(t *testing.T) {
 	require.Error(t, err)
 	arg.Free(proc, true, err)
 	bat.Clean(proc.Mp())
+}
+
+// Against the plain order, for random filters: a batch without an error keeps
+// the same rows after the same evaluations, and the first batch with one either
+// fails with the same error or loses only rows that another filter drops.
+func TestFilterRetryAgainstPlainOrder(t *testing.T) {
+	proc := testutil.NewProc(t)
+	rnd := rand.New(rand.NewSource(1))
+	outcomes := map[bool]map[bool]int{false: {}, true: {}} // by plain order, operator: failed?
+	for run := range 20000 {
+		selected := run%2 == 1
+		chain := &testutil.FilterChain{Filters: 1 + rnd.Intn(4)}
+		arg := &Filter{FilterExprs: chain.Exprs()}
+		source := colexec.NewMockOperator()
+		arg.AppendChild(source)
+		require.NoError(t, arg.Prepare(proc))
+		arg.SetSelectionOutput(selected)
+		arg.ctr.subjectReuseAdmissionDone = true // keep the executors below
+		executors := make([]*testutil.FilterChainExecutor, chain.Filters)
+		for i := range executors {
+			executors[i] = chain.Executor(i)
+			arg.ctr.allExecutors[i] = executors[i]
+		}
+		failed := false
+		for range 3 {
+			rows := chain.NewBatch(rnd)
+			input, err := chain.Batch(rows, proc.Mp())
+			require.NoError(t, err)
+			var sel bitmap.Bitmap
+			if selected && len(rows) > 1 && rnd.Intn(2) == 0 {
+				// The first row is not one of the batch.
+				sel.InitWithSize(int64(len(rows)), proc.Mp())
+				sel.AddRange(1, uint64(len(rows)))
+				input.SetSelection(&sel)
+				rows = rows[1:]
+			}
+			source.WithBatchs([]*batch.Batch{input})
+			res, err := vm.Exec(arg, proc)
+			var kept []int64
+			if err == nil {
+				for _, row := range rowsOf(res.Batch) {
+					id, err := strconv.ParseInt(row[0], 10, 64)
+					require.NoError(t, err)
+					kept = append(kept, id)
+				}
+			}
+			plainFailed, wrong := chain.Check(rows, kept, err, failed)
+			require.NoError(t, wrong, "run %d", run)
+			outcomes[plainFailed][err != nil]++
+			failed = failed || plainFailed
+			input.Clean(proc.Mp())
+			sel.Free()
+			if err != nil {
+				break
+			}
+		}
+		for _, executor := range executors {
+			executor.Free()
+		}
+		arg.Free(proc, false, nil)
+	}
+	require.True(t, outcomes[false][false] > 1000 && outcomes[true][false] > 1000 && outcomes[true][true] > 1000,
+		"no error, repaired and failing batches: %v", outcomes)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

@@ -38,7 +38,7 @@ func (tableScan *TableScan) selectReaderFilter(proc *process.Process, bat *batch
 // first partial selection is evaluated only over the surviving rows, gathered
 // into a private flat batch, and its result is composed back onto the
 // block's rows with InitDeposit. No row list is built.
-func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
+func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *batch.Batch, loaded []int) (_ engine.ReaderFilterResult, err error) {
 	executors := tableScan.ctr.allFilterExecutors
 	first := !tableScan.ctr.subjectReuseAdmissionDone
 	tableScan.ctr.subjectReuseAdmissionDone = true
@@ -75,6 +75,7 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 	current := input
 	selected := false
 	order := tableScan.ctr.filterRetry.Begin(len(executors))
+	defer tableScan.ctr.filterRetry.FirstError(&err)
 	for at := 0; at < len(order); at++ {
 		i := order[at]
 		if first && i >= len(tableScan.ctr.runtimeFilterExecutors) && !tableScan.ctr.filterRetry.Retried(i) {

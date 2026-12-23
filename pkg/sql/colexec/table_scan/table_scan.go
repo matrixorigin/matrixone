@@ -378,7 +378,7 @@ func (tableScan *TableScan) evalFilter(
 	proc *process.Process,
 	bat *batch.Batch,
 	loadedColumns []int,
-) (engine.ReaderFilterResult, error) {
+) (_ engine.ReaderFilterResult, err error) {
 	firstInvocation := false
 	if !bat.IsEmpty() {
 		firstInvocation = !tableScan.ctr.subjectReuseAdmissionDone
@@ -423,6 +423,7 @@ func (tableScan *TableScan) evalFilter(
 	}
 
 	order := tableScan.ctr.filterRetry.Begin(len(tableScan.ctr.allFilterExecutors))
+	defer tableScan.ctr.filterRetry.FirstError(&err)
 	for at := 0; at < len(order); at++ {
 		i := order[at]
 		if bat.IsEmpty() {
