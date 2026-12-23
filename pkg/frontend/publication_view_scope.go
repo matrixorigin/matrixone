@@ -229,10 +229,9 @@ func publicationScopeWalkViews(
 	pendingViews := make([]string, 0, len(tableNames))
 	for _, name := range tableNames {
 		relation, ok := relations[name]
-		if !ok {
-			// The inherited table list of an ALTER that switches the source
-			// database is checked here; CREATE/ALTER TABLE lists were already
-			// checked against SHOW TABLES.
+		// Source SHOW TABLES includes sequences, but subscriptions cannot
+		// expose them. Check the catalog kind for both new and inherited lists.
+		if !ok || relation.relKind == catalog.SystemSequenceRel {
 			return nil, nil, moerr.NewInternalErrorf(ctx, "table '%s' not exists", name)
 		}
 		explicit[name] = struct{}{}
