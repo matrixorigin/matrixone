@@ -745,9 +745,10 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		rows, bytes uint64
 		next, hi    int // blocks not read yet
 	}
-	// The estimate of integers and DECIMAL64 has room for a buffer that grows, so
-	// their workers keep reusing it. When memory has run out, nothing is reused.
-	freeBlocks := !analyzeNeedsReservation(states[0].typ)
+	// Dates and strings can be scanned by one worker without a reservation, so
+	// they survive a failed allocation, and start every block with an empty batch
+	// to stay within their reservation. Integers and DECIMAL64 return the error.
+	optional := !analyzeNeedsReservation(states[0].typ)
 	parts := make([]part, n)
 	var builds sync.Mutex
 	g, child := errgroup.WithContext(ctx)
@@ -768,9 +769,9 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		g.Go(func() error {
 			var e error
 			var done int
-			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, freeBlocks)
+			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, optional)
 			p.next, p.hi = lo+done, hi
-			if done >= 0 && moerr.IsMoErrCode(e, moerr.ErrMPoolCapacity) {
+			if optional && done >= 0 && moerr.IsMoErrCode(e, moerr.ErrMPoolCapacity) {
 				return nil
 			}
 			return e
@@ -803,9 +804,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		if p.next == p.hi {
 			continue
 		}
-		if !analyzeNeedsReservation(states[0].typ) {
-			held.Release() // one worker scans the rest without a reservation
-		}
+		held.Release() // one worker scans the rest without a reservation
 		logutil.Warn("manual-analyze-parallel-scan-out-of-memory",
 			zap.String("table", tbl.tableName),
 			zap.String("column", states[0].name),

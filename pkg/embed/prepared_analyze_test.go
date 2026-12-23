@@ -104,9 +104,10 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		exec("create table analyze_worker_test.no_rows(d date, s varchar(20))")
 		exec("analyze table analyze_worker_test.no_rows")
 
-		// Workers without memory for a batch: one worker reads what is left.
-		// It must not matter where they stop, and whether one or all of them do.
-		for _, column := range []string{"v", "s"} {
+		// Workers without memory for a batch of dates or strings: one worker
+		// reads what is left. It must not matter where they stop, and whether one
+		// or all of them do.
+		for _, column := range []string{"d", "s"} {
 			serial := columnStats(column, 1)
 			for block := int64(1); block <= 3; block++ {
 				for _, freq := range []string{"1:1::", ":::"} {
@@ -130,47 +131,50 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		exec(`select table_cnt from table_stats('` + table + `','patch','{"ndv_map":{"v":3}}') g`)
 		prior := stats()
 		require.Equal(t, 3, prior[1])
-		func() {
-			if fault.Enable() {
-				defer fault.Disable()
-			}
-			const point = "analyze_parallel_read_error"
-			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", 0, "worker_visibility", false))
-			defer fault.RemoveFaultPoint(ctx, point)
-			_, err = conn.ExecContext(ctx, analyze)
-			require.ErrorContains(t, err, "injected parallel ANALYZE reader failure")
-			// Exercise the same error against an isolated statement/CN ledger,
-			// this time with row sampling and more than one column pass.
-			b := process.MustNewExecutionResourceBudget(32<<20, 32<<20)
-			g, err := b.OpenGeneration(1)
-			require.NoError(t, err)
-			stmt := testutil.NewProcess(t)
-			require.NoError(t, stmt.SetExecutionResourceBudgetForTesting(g))
-			stmt.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(2), nil })
-			err = svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
-				db, err := svc.GetEngine().Database(ctx, "analyze_worker_test", tx.Txn())
-				if err != nil {
-					return err
+		// An integer column also fails when a worker gets no memory for a batch.
+		for kind, message := range []string{"injected parallel ANALYZE reader failure", "injected parallel ANALYZE allocation failure"} {
+			func() {
+				if fault.Enable() {
+					defer fault.Disable()
 				}
-				rel, err := db.Relation(ctx, "worker_visibility", nil)
-				if err != nil {
+				const point = "analyze_parallel_read_error"
+				require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", int64(kind), "worker_visibility", false))
+				defer fault.RemoveFaultPoint(ctx, point)
+				_, err = conn.ExecContext(ctx, analyze)
+				require.ErrorContains(t, err, message)
+				// Exercise the same error against an isolated statement/CN ledger,
+				// this time with row sampling and more than one column pass.
+				b := process.MustNewExecutionResourceBudget(32<<20, 32<<20)
+				g, err := b.OpenGeneration(1)
+				require.NoError(t, err)
+				stmt := testutil.NewProcess(t)
+				require.NoError(t, stmt.SetExecutionResourceBudgetForTesting(g))
+				stmt.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(2), nil })
+				err = svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+					db, err := svc.GetEngine().Database(ctx, "analyze_worker_test", tx.Txn())
+					if err != nil {
+						return err
+					}
+					rel, err := db.Relation(ctx, "worker_visibility", nil)
+					if err != nil {
+						return err
+					}
+					tombstones, err := rel.CollectTombstones(ctx, 0, engine.Policy_CollectAllTombstones)
+					if err != nil {
+						return err
+					}
+					require.True(t, tombstones.HasAnyTombstoneFile(), "exercise persisted delete visibility")
+					_, err = rel.(engine.AnalyzableRelation).AnalyzeTable(ctx, engine.AnalyzeTableRequest{
+						ResourceProcess: stmt, Columns: []string{"v", "id"}, TargetRows: 1000,
+					})
 					return err
-				}
-				tombstones, err := rel.CollectTombstones(ctx, 0, engine.Policy_CollectAllTombstones)
-				if err != nil {
-					return err
-				}
-				require.True(t, tombstones.HasAnyTombstoneFile(), "exercise persisted delete visibility")
-				_, err = rel.(engine.AnalyzableRelation).AnalyzeTable(ctx, engine.AnalyzeTableRequest{
-					ResourceProcess: stmt, Columns: []string{"v", "id"}, TargetRows: 1000,
-				})
-				return err
-			}, executor.Options{})
-			require.ErrorContains(t, err, "injected parallel ANALYZE reader failure")
-			require.Greater(t, g.Peak(), uint64(12<<20))
-			require.Zero(t, g.Used())
-			require.Zero(t, b.AggregateUsed())
-		}()
+				}, executor.Options{})
+				require.ErrorContains(t, err, message)
+				require.Greater(t, g.Peak(), uint64(12<<20))
+				require.Zero(t, g.Used())
+				require.Zero(t, b.AggregateUsed())
+			}()
+		}
 		require.Equal(t, prior, stats())
 		exec(analyze)
 		require.Equal(t, want, stats())

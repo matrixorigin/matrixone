@@ -20,6 +20,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -119,7 +120,6 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 		n, held, err := admitAnalyzeColumn(ctx, typ, workers, workers, blocks, g.ReserveTransientMemory, &analyzeDecisionCache{})
 		require.NoError(t, err)
 		require.Equal(t, workers, n)
-		admitted := g.Used()
 
 		// No worker gets a batch until a block is read again, which only the
 		// coordinator does after all workers have stopped.
@@ -141,11 +141,7 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 				}
 				reads[block]++
 				if reads[block] == 2 {
-					if analyzeNeedsReservation(typ) {
-						assert.Equal(t, admitted, g.Used())
-					} else {
-						assert.Zero(t, g.Used(), "one worker reads the rest without a reservation")
-					}
+					assert.Zero(t, g.Used(), "one worker reads the rest without a reservation")
 					pool.Free(hog)
 					hog = nil
 				}
@@ -162,6 +158,20 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 			r.rows, r.bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data, selected, state, [32]byte{}, nil, nil, freeBlocks)
 		} else {
 			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held)
+		}
+		if exhaust && analyzeNeedsReservation(typ) {
+			// Such a column is not scanned without its reservation.
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), err)
+			for _, n := range reads {
+				require.Equal(t, 1, n)
+			}
+			held.Release()
+			require.Zero(t, g.Used())
+			pool.Free(hog)
+			hog = nil
+			pool.Free(used)
+			require.Zero(t, pool.CurrNB())
+			return r, 0
 		}
 		require.NoError(t, err)
 		require.Len(t, reads, blocks)
@@ -193,6 +203,9 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 	got, _ = scan(2, ample, false, true)
 	require.Equal(t, want, got)
 	got, _ = scan(2, ample, true, true)
+	if analyzeNeedsReservation(typ) {
+		return // the scan has failed, as checked in scan
+	}
 	require.Equal(t, want, got)
 	// One batch of the largest block suffices after a failure.
 	got, _ = scan(2, int(peak), true, true)
