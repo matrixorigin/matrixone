@@ -1,0 +1,13 @@
+drop table if exists json_array_cmp;
+create table json_array_cmp (id int primary key, j json);
+insert into json_array_cmp values (1, '[]'), (2, '[1]'), (3, '[1,2]'), (4, '{"a":[]}'), (5, '{"a":[1]}'), (6, '[null]'), (7, '"x"');
+select cast('[]' as json) = cast('[2]' as json) as eq_empty, cast('[[]]' as json) <> cast('[[1]]' as json) as ne_nested, cast('[1]' as json) < cast('[1,2]' as json) as prefix_lt;
+select id from json_array_cmp where j = cast('[]' as json) order by id;
+select id from json_array_cmp where j <> cast('[]' as json) order by id;
+select id from json_array_cmp where j = cast('{"a":[]}' as json) order by id;
+select id from json_array_cmp where j <> cast('{"a":[]}' as json) order by id;
+select j <=> cast('[2]' as json) as same_value from json_array_cmp where id = 1;
+update json_array_cmp set j = json_array_append(j, '$', 2) where id = 1;
+select row_count();
+select j from json_array_cmp where id = 1;
+drop table json_array_cmp;
