@@ -2,6 +2,7 @@
 SQLAlchemy>=2.0.0,<3.0.0
 PyMySQL>=1.0.0,!=1.2.1,!=1.2.2,<1.3
 aiomysql>=0.2.0
+async-timeout>=5.0.1,<6; python_version < '3.11'
 typing-extensions>=4.0.0
 python-dateutil>=2.8.0
 

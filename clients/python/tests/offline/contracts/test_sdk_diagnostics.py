@@ -84,10 +84,12 @@ def test_show_cdc_fallback_respects_offsets_and_fractional_seconds(clock):
 def test_health_distinguishes_explicit_duration_from_default(clock, option, late, capsys, monkeypatch):
     monkeypatch.setattr(cli_tools, 'PROMPT_TOOLKIT_AVAILABLE', False)
     manager = cdc.CDCManager(None)
-    task = SimpleNamespace(task_name='sync', state='running', err_msg=None, additional_config={'Frequency': '5m'})
+    task = SimpleNamespace(
+        task_id='1', task_name='sync', state='running', err_msg=None, additional_config={'Frequency': '5m'}
+    )
     mark = cdc.CDCWatermarkInfo('1', 'sync', 'db', 'items', '2025-11-06 10:32:00 +0000 UTC', None)
     manager.list = Mock(return_value=[task])
-    manager.list_watermarks = Mock(return_value=[mark])
+    manager._list_watermarks = Mock(return_value=[mark])
     cli_tools.MatrixOneCLI(SimpleNamespace(cdc=manager)).onecmd('cdc_health ' + option)
     out = capsys.readouterr().out
     assert 'failed' not in out.lower()
@@ -109,3 +111,83 @@ def test_cdc_rejects_names_that_cannot_be_managed():
     manager = cdc.BaseCDCManager(None)
     with pytest.raises(ValueError, match='apostrophe'):
         manager._build_create_sql("team's copy", 'source', 'mysql', 'sink', 'db.*')
+
+
+@pytest.mark.asyncio
+async def test_async_cdc_health_matches_sync_with_tenant_fallback(clock):
+    checkpoint = '{\n"db.orders": 2025-11-06 10:30:00 +0000 UTC (Failed, error: sink),\n}'
+    rows = [
+        ('1', 'sync', None, None, 'running', 'failed', checkpoint, None),
+        ('2', 'paused', None, None, 'paused', None, checkpoint, None),
+    ]
+
+    def execute(sql):
+        if sql == 'SHOW CDC ALL':
+            return SimpleNamespace(rows=rows)
+        raise QueryError('permission denied', errno=1044)
+
+    async def run(sql):
+        return execute(sql)
+
+    sync = cdc.CDCManager(SimpleNamespace(execute=execute))
+    manager = cdc.AsyncCDCManager(SimpleNamespace(execute=run))
+    for method in ('list_failing_tasks', 'list_stuck_tasks'):
+        tasks = await getattr(manager, method)()
+        assert tasks == getattr(sync, method)()
+        assert [task.task_name for task in tasks] == ['sync']
+    options = dict(task_name='Sync', default_threshold=dt.timedelta(hours=1))
+    assert await manager.list_late_table_watermarks(**options) == []
+    options['thresholds'] = {'sync.orders': dt.timedelta(minutes=15)}
+    marks = await manager.list_late_table_watermarks(**options)
+    assert marks == sync.list_late_table_watermarks(**options)
+    assert [mark.table for mark in marks] == ['orders']
+
+
+@pytest.mark.asyncio
+async def test_stuck_tasks_ignore_unrelated_checkpoints_but_validate_running_tasks():
+    checkpoint = '{\n  "db.order"items": 2025-11-06 10:30:00 +0000 UTC(Failed, error: sink),\n}'
+    rows = [
+        ('1', 'active', None, None, 'running', None, checkpoint, None),
+        ('2', 'paused', None, None, 'paused', None, 'invalid checkpoint', None),
+    ]
+    calls = []
+
+    def execute(sql):
+        calls.append(sql)
+        if sql == 'SHOW CDC ALL':
+            return SimpleNamespace(rows=rows)
+        raise QueryError('permission denied', errno=1044)
+
+    async def run(sql):
+        return execute(sql)
+
+    sync = cdc.CDCManager(SimpleNamespace(execute=execute))
+    manager = cdc.AsyncCDCManager(SimpleNamespace(execute=run))
+    assert [task.task_name for task in sync.list_stuck_tasks()] == ['active']
+    assert [task.task_name for task in await manager.list_stuck_tasks()] == ['active']
+    assert calls.count('SHOW CDC ALL') == 4
+    assert sync.list_watermarks('active')[0].table == 'order"items'
+    with pytest.raises(ValueError, match='watermark payload'):
+        await manager.list_watermarks()
+    rows[1] = (*rows[1][:4], 'running', *rows[1][5:])
+    with pytest.raises(ValueError, match='watermark payload'):
+        sync.list_stuck_tasks()
+    with pytest.raises(ValueError, match='watermark payload'):
+        await manager.list_stuck_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stuck_tasks_do_not_match_a_recreated_task_by_name():
+    rows = iter(
+        [
+            [('old', 'sync', None, None, 'running', None, '{}', None)],
+            [('new', 'sync', None, None, 'running', None, 'unrelated checkpoint', None)],
+        ]
+    )
+
+    async def run(sql):
+        if sql == 'SHOW CDC ALL':
+            return SimpleNamespace(rows=next(rows))
+        raise QueryError('permission denied', errno=1044)
+
+    assert await cdc.AsyncCDCManager(SimpleNamespace(execute=run)).list_stuck_tasks() == []

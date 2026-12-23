@@ -386,7 +386,9 @@ func resolveNextval(tblname, db string, proc *process.Process, e engine.Engine, 
 
 func makePosIncr[T constraints.Integer](incr int64) T {
 	if incr < 0 {
-		return T(-incr)
+		// -(MinInt64 + 1) is representable; the final +1 then produces the
+		// unsigned 2^63 magnitude without negating MinInt64 directly.
+		return T(uint64(-(incr + 1)) + 1)
 	}
 	return T(incr)
 }

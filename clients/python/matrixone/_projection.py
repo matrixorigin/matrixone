@@ -130,12 +130,61 @@ def _projection_fields(sql, modes):
     return fields
 
 
+class EntitySlot:
+    """One ORM result occupying consecutive columns of the SQL cursor."""
+
+    def __init__(self, target, inspected):
+        self.target = target
+        self.mapper = inspected.mapper
+        self.name = inspected.name if inspected.is_aliased_class else self.mapper.class_.__name__
+        self.keys = tuple(prop.key for prop in self.mapper.column_attrs)
+        self.primary = tuple(
+            self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
+        )
+
+    def load(self, row, start, session):
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        # A missing outer-join side has no identity.
+        if all(row[start + i] is None for i in self.primary):
+            return None
+        if session is not None:
+            identity = self.mapper.identity_key_from_primary_key(tuple(row[start + i] for i in self.primary))
+            existing = session.identity_map.get(identity)
+            if existing is not None:
+                from sqlalchemy import inspect
+
+                # Reassignment can leave the expiration marker in place.
+                # Only fill attributes that still have no local value.
+                state = inspect(existing)
+                if not state.expired_attributes:
+                    return existing
+                missing = state.expired_attributes & state.unloaded
+                for i, key in enumerate(self.keys):
+                    if key in missing:
+                        set_committed_value(existing, key, row[start + i])
+                return existing
+        obj = self.mapper.class_manager.new_instance()
+        for i, key in enumerate(self.keys):
+            set_committed_value(obj, key, row[start + i])
+        if session is None:
+            return obj
+        # Wildcards require the real cursor width before we can locate an
+        # entity. Attach this clean snapshot without another SELECT.
+        from sqlalchemy.orm import make_transient_to_detached
+
+        make_transient_to_detached(obj)
+        return session.merge(obj, load=False)
+
+
 class _Field(NamedTuple):
     expression: object = None
     reference: Optional[str] = None  # Requested SQL token, not a verified storage name.
     qualifier: tuple = ()
     alias: Optional[str] = None
     star: bool = False
+    result_key: Optional[str] = None
+    entity: Optional[EntitySlot] = None
 
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
@@ -205,7 +254,8 @@ def _fields(column):
 def _source_columns(qualifier, sources, raw_names):
     """Resolve qualifiers against visible sources, preferring exact names."""
     if not qualifier:
-        return [col for source in sources if source is not None for col in source.c], any(source is None for source in sources)
+        columns = [col for source in sources if source is not None for col in source.c]
+        return columns, any(source is None for source in sources)
 
     candidates = []
     for source in sources:
@@ -263,9 +313,95 @@ def _align(columns, names, dialect):
 class Projection:
     """Keep SQL inputs and their result slots together across query copies."""
 
-    def __init__(self, columns=()):
+    def __init__(self, columns=(), *, result_keys=None, entities=None):
         self.columns = tuple(columns)
-        self.fields = tuple(field for col in self.columns for field in _fields(col))
+        self._entities = entities
+        self._result_keys = result_keys
+        fields = []
+        for i, col in enumerate(self.columns):
+            for field in _fields(col):
+                if result_keys and i in result_keys:
+                    field = field._replace(result_key=result_keys[i])
+                if entities and i in entities:
+                    field = field._replace(entity=entities[i])
+                fields.append(field)
+        self.fields = tuple(fields)
+
+    @property
+    def has_entities(self):
+        return bool(self._entities)
+
+    def for_cte(self):
+        """Name function outputs in both the inner SELECT and the exported fields."""
+        if not any(isinstance(col, FunctionElement) for col in self.columns):
+            return self
+        used = {
+            name.casefold()
+            for field in self.fields
+            if not isinstance(field.expression, FunctionElement)
+            for name in (field.alias, field.reference, field.result_key, getattr(field.expression, 'name', None))
+            if name
+        }
+        columns = list(self.columns)
+        for i, col in enumerate(columns):
+            if not isinstance(col, FunctionElement) or not getattr(col, 'name', None):
+                continue
+            name = col.name
+            suffix = 0
+            while name.casefold() in used:
+                suffix += 1
+                name = f'{col.name}_{suffix}'
+            used.add(name.casefold())
+            columns[i] = col.label(name)
+        return Projection(columns, result_keys=self._result_keys, entities=self._entities)
+
+    @staticmethod
+    def result_slots(fields):
+        i = 0
+        while i < len(fields):
+            field = fields[i]
+            yield i, field
+            i += len(field.entity.keys) if field.entity else 1
+
+    def session_columns(self):
+        from sqlalchemy import column
+
+        targets, columns, seen = [], [], set()
+        for i, field in self.result_slots(self.fields):
+            if field.star:
+                return None
+            if field.entity:
+                entity = field.entity
+                targets.append(entity.target)
+                # Repeated entities share the first ORM mapping. Give the
+                # additional physical columns distinct positional identities.
+                for key in entity.keys:
+                    attr = getattr(entity.target, key)
+                    columns.append(attr.label(None) if entity.target in seen else attr)
+                seen.add(entity.target)
+                continue
+            # Textual outputs have no label() implementation. The SELECT
+            # already exists, so only their positional result metadata is needed.
+            expr = field.expression
+            if expr is None or isinstance(expr, (str, TextClause)):
+                scalar = column(field.alias or field.reference or f'anon_{i}')
+            else:
+                scalar = expr.label(field.result_key or getattr(expr, 'key', None))
+            targets.append(scalar)
+            columns.append(scalar)
+        return targets, columns
+
+    def rows(self, rows, slots, names, session=None):
+        labels = self.labels(slots, names)
+        if not self.has_entities:
+            return RowData.from_rows(rows, labels)
+        # Resolve positions after wildcard expansion and type conversion.
+        plan, keys = [], []
+        for i, field in self.result_slots(slots):
+            plan.append((i, field.entity))
+            keys.append((field.entity.name or labels[i]) if field.entity else labels[i])
+        values = (tuple(entity.load(row, pos, session) if entity else row[pos] for pos, entity in plan) for row in rows)
+        return RowData.from_rows(values, keys)
 
     def __bool__(self):
         return bool(self.columns)
@@ -299,11 +435,14 @@ class Projection:
     def labels(slots, names):
         # SQLAlchemy functions expose a stable name even without a label.
         # For raw SQL use the actual cursor label, including quoted spaces.
-        return [
-            getattr(slot.expression, 'name', None) or name
-            if isinstance(slot.expression, FunctionElement) else name
-            for slot, name in zip(slots, names)
-        ]
+        labels = []
+        for slot, name in zip(slots, names):
+            if slot.result_key is not None:
+                name = slot.result_key
+            elif isinstance(slot.expression, FunctionElement):
+                name = slot.expression.name or name
+            labels.append(name)
+        return labels
 
     def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
         """Map legacy rows to physical columns or explicitly named properties."""

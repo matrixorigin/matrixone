@@ -491,12 +491,9 @@ func (h *cnHealthChecker) unhealthyCount() int {
 	return n
 }
 
-// canReuseCachedCN reports whether a cached backend connection to this CN may
-// be reused for a fresh client login. The policy is deliberately stricter than
-// Route(): a cached connection may be reused only when the breaker is closed
-// (or absent). If a CN is in active cooldown or waiting for a half-open probe,
-// cached reuse would bypass the intended health gate and must be rejected.
-func (h *cnHealthChecker) canReuseCachedCN(uuid string) bool {
+// canRouteWithoutProbe reports whether the breaker is closed or absent.
+// Cached logins and load-driven moves must leave any half-open probe to pick.
+func (h *cnHealthChecker) canRouteWithoutProbe(uuid string) bool {
 	if h == nil || uuid == "" {
 		return true
 	}

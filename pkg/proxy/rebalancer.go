@@ -36,8 +36,10 @@ const (
 )
 
 type rebalancer struct {
-	stopper *stopper.Stopper
-	logger  *log.MOLogger
+	load      *loadBalancer
+	resources *resourceClient
+	stopper   *stopper.Stopper
+	logger    *log.MOLogger
 	// diagnosticLogger aggregates repeated backend connection failures across
 	// all connections owned by this proxy.
 	diagnosticLogger *logutil.RateLimitedLogger
@@ -163,6 +165,9 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 			}
 			r.tunnelDeliver.deliver(request)
 		}
+	}
+	if r.load != nil {
+		r.balancePools(ctx, pass)
 	}
 }
 
@@ -413,7 +418,11 @@ func (r *rebalancer) handleTransfer(ctx context.Context) {
 				request.tunnel.finishTransferAttempt(noTransferIntent)
 				return
 			}
-			if err := request.tunnel.transfer(ctx, request.typ); err != nil {
+			attempt := ctx
+			if request.move != nil {
+				attempt = context.WithValue(ctx, moveKey{}, request.move)
+			}
+			if err := request.tunnel.transfer(attempt, request.typ); err != nil {
 				if !isTransferRefusal(err) {
 					r.logger.Error("failed to do transfer", zap.Error(err))
 				}

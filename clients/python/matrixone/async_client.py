@@ -18,7 +18,6 @@ MatrixOne Async Client - Asynchronous implementation
 
 from __future__ import annotations
 
-import operator
 
 try:
     import aiomysql
@@ -43,7 +42,7 @@ from ._telemetry import observe, pool_wait
 from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
 from .restore import AsyncRestoreManager
 from .account import AsyncAccountManager
-from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
+from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor, BufferedResult
 from .branch import AsyncBranchManager
 from .cdc import AsyncCDCManager
 from .clone import AsyncCloneManager
@@ -66,55 +65,8 @@ from .snapshot import Snapshot, SnapshotLevel, AsyncSnapshotManager
 from .stage import AsyncStageManager
 
 
-class AsyncResultSet:
+class AsyncResultSet(BufferedResult):
     """Async result set wrapper for query results"""
-
-    def __init__(self, columns: List[str], rows: List[Tuple], affected_rows: int = 0):
-        self.columns = columns
-        self.rows = rows
-        self.affected_rows = affected_rows
-        self._cursor = 0  # Track current position in result set
-
-    def fetchall(self) -> List[Tuple]:
-        """Fetch all remaining rows"""
-        remaining_rows = self.rows[self._cursor :]
-        self._cursor = len(self.rows)
-        return remaining_rows
-
-    def fetchone(self) -> Optional[Tuple]:
-        """Fetch one row"""
-        if self._cursor < len(self.rows):
-            row = self.rows[self._cursor]
-            self._cursor += 1
-            return row
-        return None
-
-    def fetchmany(self, size: int = 1) -> List[Tuple]:
-        """Fetch many rows"""
-        size = operator.index(size)
-        if size < 0:
-            raise ValueError('size must be non-negative')
-        start = self._cursor
-        end = min(start + size, len(self.rows))
-        rows = self.rows[start:end]
-        self._cursor = end
-        return rows
-
-    def scalar(self) -> Any:
-        """Get scalar value (first column of first row)"""
-        if self.rows and self.columns:
-            return self.rows[0][0]
-        return None
-
-    def keys(self):
-        """Get column names"""
-        return iter(self.columns)
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def __len__(self):
-        return len(self.rows)
 
 
 class AsyncMoCtlManager:
@@ -834,15 +786,11 @@ class AsyncClient(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
+        metadata = self._schema_metadata(base_class)
         async with self._engine.begin() as conn:
-            await conn.run_sync(base_class.metadata.create_all)
+            await conn.run_sync(metadata.create_all)
         return self
 
     async def drop_all(self, base_class=None):
@@ -851,24 +799,11 @@ class AsyncClient(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
-        # Get all table names from the metadata
-        table_names = list(base_class.metadata.tables.keys())
-
-        # Drop each table individually using direct SQL for better compatibility
-        for table_name in table_names:
-            try:
-                await self.execute(f"DROP TABLE IF EXISTS {table_name}")
-            except Exception as e:
-                # Log the error but continue with other tables
-                print(f"Warning: Failed to drop table {table_name}: {e}")
-
+        metadata = self._schema_metadata(base_class)
+        async with self._engine.begin() as conn:
+            await conn.run_sync(metadata.drop_all)
         return self
 
     async def _execute_with_logging(
@@ -948,19 +883,15 @@ class AsyncClient(BaseMatrixOneClient):
         from .connection_hooks import assert_not_in_hook
 
         assert_not_in_hook(self)
-        import asyncio
 
-        from ._connection_options import positive_timeout
+        from ._connection_options import query_deadline
         from ._utils import reject_unscoped_transaction
 
         reject_unscoped_transaction(sql_or_stmt)
-        timeout = positive_timeout(self.query_timeout, 'query_timeout')
-        operation = (
-            self._execute(sql_or_stmt, params, log_mode, _driver_bound=True)
-            if _driver_bound
-            else self._execute(sql_or_stmt, params, log_mode)
-        )
-        return await asyncio.wait_for(operation, timeout=timeout)
+        async with query_deadline(self.query_timeout):
+            if _driver_bound:
+                return await self._execute(sql_or_stmt, params, log_mode, _driver_bound=True)
+            return await self._execute(sql_or_stmt, params, log_mode)
 
     async def _execute(
         self, sql_or_stmt, params: Optional[Tuple] = None, log_mode: str = None, *, _driver_bound=False
@@ -1621,6 +1552,8 @@ class AsyncClient(BaseMatrixOneClient):
         Directly constructed or wrapped sessions retain their caller's transaction
         ownership; use the client context for explicit server BEGIN and cleanup.
         """
+        import asyncio
+
         from .connection_hooks import assert_not_in_hook
 
         assert_not_in_hook(self)
@@ -1636,6 +1569,8 @@ class AsyncClient(BaseMatrixOneClient):
             connection = await tx_wrapper.connection()
             await connection.exec_driver_sql('BEGIN')
             yield tx_wrapper
+            # Deliver pending cancellation before the driver can send COMMIT.
+            await asyncio.sleep(0)
             await tx_wrapper.commit()
         except BaseException:
             failed = True

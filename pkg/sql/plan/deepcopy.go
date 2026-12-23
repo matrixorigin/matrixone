@@ -643,6 +643,7 @@ func DeepCopyColDef(col *plan.ColDef) *plan.ColDef {
 		Default:                   DeepCopyDefault(col.Default),
 		Primary:                   col.Primary,
 		Unique:                    col.Unique,
+		MultipleKey:               col.MultipleKey,
 		Pkidx:                     col.Pkidx,
 		Comment:                   col.Comment,
 		OnUpdate:                  DeepCopyOnUpdate(col.OnUpdate),
