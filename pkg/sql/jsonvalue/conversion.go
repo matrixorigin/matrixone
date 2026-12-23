@@ -97,11 +97,14 @@ type Result struct {
 	Warning *WarningDescriptor
 }
 
-// ConversionOptions carries session-dependent conversion inputs. The
+// ConversionOptions carries execution-time conversion inputs. The
 // location is intentionally supplied at execution time rather than captured
 // in a plan or a constant default.
 type ConversionOptions struct {
 	Location *time.Location
+	// DiscardTableValue permits a NULL placeholder for an unprojected
+	// JSON_TABLE path match only when conversion cannot produce diagnostics.
+	DiscardTableValue bool
 }
 
 // ErrMissingJSONTableValue is returned by AppendResult when the caller tries
@@ -336,6 +339,12 @@ func convertPathMatchesWithOptions(ctx context.Context, iterator *bytejson.PathI
 			return convertJSONValueWithLimit(ctx, first, maxBytes)
 		}
 		if tableCore {
+			if options.DiscardTableValue && canDiscardTableScalar(first, target) {
+				if err := ctx.Err(); err != nil {
+					return Result{Status: StatusStatementError, Err: err}
+				}
+				return Result{Status: StatusJSONNull}
+			}
 			return ConvertTableScalarWithContext(ctx, first, target, options)
 		}
 		return ConvertScalarWithContext(ctx, first, target, options)
