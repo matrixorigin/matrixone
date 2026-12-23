@@ -1,0 +1,64 @@
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from (select n from c limit 0) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select (select count(*) from (select n from c limit 0) d) z, (select count(*) from c) t;
+➤ z[-5,64,0]  ¦  t[-5,64,0]  𝄀
+0  ¦  90
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from (select a.n from c a join c b on a.n = b.n limit 0) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select n from c limit 0;
+➤ n[-5,64,0]
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from (select * from (select n from c limit 0) x limit 0) y;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select exists (select n from c limit 0) e;
+➤ e[-6,8,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from ((select n from c limit 0) union all (select 7)) u;
+➤ count(*)[-5,64,0]  𝄀
+1
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select (select count(*) from (select n from c limit 0) d) z, (select max(n) from c) m;
+➤ z[-5,64,0]  ¦  m[-5,64,0]  𝄀
+0  ¦  90
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select (select count(*) from (select n from c limit 0) d) z, (select count(*) from (select n from c limit 1) e) o;
+➤ z[-5,64,0]  ¦  o[-5,64,0]  𝄀
+0  ¦  1
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 2)
+select count(*) from (select n from c limit 0) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from (select 7 union all select n from c limit 0) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 1)
+select count(*) from (select n from c order by extractvalue(concat('<a>', n, '</a>'), '[') limit 0 offset 1) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive c(n) as (select 1 union all select n + 1 from c where n < 90)
+select count(*) from (select c.n from c left join (select extractvalue('<a>1</a>', '[') x) b on c.n = b.x limit 0) d;
+➤ count(*)[-5,64,0]  𝄀
+0
+prepare limit_zero_stmt from 'with recursive c(n) as (select 1 union all select n + 1 from c where n < 90) select count(*) from (select n from c limit ?) d';
+set @zero = 0;
+set @one = 1;
+execute limit_zero_stmt using @zero;
+➤ count(*)[-5,64,0]  𝄀
+0
+execute limit_zero_stmt using @one;
+➤ count(*)[-5,64,0]  𝄀
+1
+execute limit_zero_stmt using @zero;
+➤ count(*)[-5,64,0]  𝄀
+0
+deallocate prepare limit_zero_stmt;

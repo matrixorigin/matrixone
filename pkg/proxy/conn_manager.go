@@ -17,6 +17,7 @@ package proxy
 import (
 	"math"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -51,6 +52,7 @@ const (
 )
 
 type tunnelRegistration struct {
+	username string
 	sequence uint64
 	origin   tunnelRouteOrigin
 }
@@ -138,18 +140,19 @@ func (t cnTunnels) del(uuid string, tun *tunnel) {
 
 // delOnePlaceholder deletes one placeholder tunnel from the CN server.
 // Placeholders are identified by checking if ctx is nil (real tunnels always have ctx set).
-func (t cnTunnels) delOnePlaceholder(uuid string) {
+func (t cnTunnels) delOnePlaceholder(uuid string) bool {
 	tunnels, ok := t[uuid]
 	if !ok {
-		return
+		return false
 	}
 	// Find and delete one placeholder tunnel (empty tunnel object with ctx == nil).
 	for tun := range tunnels {
 		if tun.ctx == nil {
 			tunnels.del(tun)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // count returns number of all tunnels. This method needs lock in connManager.
@@ -186,6 +189,7 @@ func (ci *connInfo) count() int {
 
 // connManager tracks the connections to backend CN servers.
 type connManager struct {
+	pending map[string]int
 	sync.Mutex
 	// A rebalance pass observes registrations up through the sequence it
 	// captured before reading CN discovery.
@@ -219,6 +223,10 @@ func newConnManager() *connManager {
 // by adding a placeholder tunnel, ensuring fair distribution during concurrent
 // connection establishment.
 func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
+	return m.selectWithResources(hash, cns, nil)
+}
+
+func (m *connManager) selectWithResources(hash LabelHash, cns []*CNServer, resources resourceSnapshot) *CNServer {
 	m.Lock()
 	defer m.Unlock()
 
@@ -232,48 +240,53 @@ func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
 		m.conns[hash] = ci
 	}
 
-	var first *CNServer
-	var next *CNServer
-	var minCount = math.MaxInt
+	// Preserve the branch's tie order after narrowing by group and total.
+	better := func(cn, chosen *CNServer) bool {
+		if chosen == nil {
+			return true
+		}
+		after, oldAfter := cn.uuid > ci.lastSelectedCN, chosen.uuid > ci.lastSelectedCN
+		if after != oldAfter {
+			return after
+		}
+		return cn.uuid < chosen.uuid
+	}
+	minCount, minTotal := math.MaxInt, math.MaxInt
+	var ret *CNServer
 	for _, cn := range cns {
-		tunnels, ok := ci.cnTunnels[cn.uuid]
-		cnt := 0
-		if ok {
-			cnt = tunnels.count()
+		count, total := len(ci.cnTunnels[cn.uuid]), 0
+		if m.pending != nil {
+			total = len(m.cnTunnels[cn.uuid]) + m.pending[cn.uuid]
 		}
-
-		// Choose the CNServer that has the least connections on it. Resolve ties
-		// in UUID order so fairness does not depend on the snapshot's map-derived
-		// candidate order.
-		if cnt < minCount {
-			minCount = cnt
-			first = cn
-			next = nil
-			if cn.uuid > ci.lastSelectedCN {
-				next = cn
-			}
-		} else if cnt == minCount {
-			if first == nil || cn.uuid < first.uuid {
-				first = cn
-			}
-			if cn.uuid > ci.lastSelectedCN && (next == nil || cn.uuid < next.uuid) {
-				next = cn
-			}
+		if count < minCount || count == minCount && (total < minTotal || total == minTotal && better(cn, ret)) {
+			ret, minCount, minTotal = cn, count, total
 		}
 	}
-	ret := next
-	if ret == nil {
-		ret = first
+	if resources != nil {
+		now := time.Now()
+		if hot := resources.sample(ret.uuid, now); hot.hot() {
+			var cool *CNServer
+			best := math.MaxInt
+			for _, cn := range cns {
+				total := len(m.cnTunnels[cn.uuid]) + m.pending[cn.uuid]
+				if total > minTotal+1 || len(ci.cnTunnels[cn.uuid]) != minCount || !resources.sample(cn.uuid, now).coolerThan(hot) {
+					continue
+				}
+				if total < best || total == best && better(cn, cool) {
+					cool, best = cn, total
+				}
+			}
+			if cool != nil {
+				ret = cool
+			}
+		}
 	}
-
-	// Atomically increment the connection count for the selected CN server
-	// by adding a placeholder tunnel. This will be replaced by the real
-	// tunnel in connect() if successful, or removed in selectOneFailed() if failed.
-	if ret != nil {
-		ci.lastSelectedCN = ret.uuid
-		ci.cnTunnels.add(ret.uuid, newPlaceholderTunnel())
+	ci.lastSelectedCN = ret.uuid
+	ci.cnTunnels.add(ret.uuid, newPlaceholderTunnel())
+	if m.pending != nil {
+		m.pending[ret.uuid]++
+		ret.reservation = m
 	}
-
 	return ret
 }
 
@@ -290,8 +303,8 @@ func (m *connManager) registerBackend(cn *CNServer, ci *connInfo, t *tunnel) {
 	if !ci.cnTunnels[cn.uuid].exists(t) {
 		m.registrationSequence++
 		ci.cnTunnels.addRegistration(cn.uuid, t, tunnelRegistration{
-			sequence: m.registrationSequence,
-			origin:   routeOriginForCN(cn),
+			sequence: m.registrationSequence, username: cn.loadUser,
+			origin: routeOriginForCN(cn),
 		})
 	}
 	if m.cnTunnels[cn.uuid] == nil {
@@ -305,6 +318,10 @@ func (m *connManager) registerBackend(cn *CNServer, ci *connInfo, t *tunnel) {
 func (m *connManager) connect(cn *CNServer, t *tunnel) {
 	m.Lock()
 	defer m.Unlock()
+	if cn.reservation == m {
+		m.releasePending(m.conns[cn.hash], cn.uuid)
+		cn.reservation = nil
+	}
 	if t != nil {
 		ci, ok := m.conns[cn.hash]
 		if !ok {
@@ -313,7 +330,9 @@ func (m *connManager) connect(cn *CNServer, t *tunnel) {
 		} else {
 			// Remove one placeholder tunnel and add the real tunnel.
 			// The placeholder was added in selectOne to reserve the connection slot.
-			ci.cnTunnels.delOnePlaceholder(cn.uuid)
+			if m.pending == nil {
+				ci.cnTunnels.delOnePlaceholder(cn.uuid)
+			}
 		}
 		m.registerBackend(cn, ci, t)
 	}
@@ -334,7 +353,26 @@ func (m *connManager) selectOneFailed(hash LabelHash, cnUUID string) {
 		return
 	}
 	// Remove one placeholder tunnel that was added in selectOne.
-	ci.cnTunnels.delOnePlaceholder(cnUUID)
+	m.releasePending(ci, cnUUID)
+}
+
+// Single-candidate and plugin-selected routes have no reservation. They
+// must never release another login's placeholder for the same (hash, CN).
+func (m *connManager) cancelSelection(cn *CNServer) {
+	if m.pending == nil || cn.reservation == m {
+		m.selectOneFailed(cn.hash, cn.uuid)
+		cn.reservation = nil
+	}
+}
+
+func (m *connManager) releasePending(ci *connInfo, id string) {
+	if ci != nil && ci.cnTunnels.delOnePlaceholder(id) && m.pending != nil {
+		if m.pending[id] <= 1 {
+			delete(m.pending, id)
+		} else {
+			m.pending[id]--
+		}
+	}
 }
 
 // disconnect removes a connection from connection manager.

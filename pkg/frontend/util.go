@@ -148,10 +148,12 @@ func getParameterUnit(configFile string, eng engine.Engine, txnClient TxnClient)
 	return pu, nil
 }
 
-// WildcardMatch implements wildcard pattern match algorithm.
-// pattern and target are ascii characters
-// TODO: add \_ and \%
+// WildcardMatch matches an ASCII LIKE pattern with the default backslash escape.
 func WildcardMatch(pattern, target string) bool {
+	return wildcardMatch(pattern, target, true)
+}
+
+func wildcardMatch(pattern, target string, escapeEnabled bool) bool {
 	var p = 0
 	var t = 0
 	var positionOfPercentPlusOne int = -1
@@ -159,8 +161,14 @@ func WildcardMatch(pattern, target string) bool {
 	plen := len(pattern)
 	tlen := len(target)
 	for t < tlen {
+		// A trailing backslash is literal. On a mismatch, retry from the
+		// last unescaped percent, including any escape that follows it.
+		escaped := escapeEnabled && p+1 < plen && pattern[p] == '\\'
+		if escaped {
+			p++
+		}
 		//%
-		if p < plen && pattern[p] == '%' {
+		if p < plen && !escaped && pattern[p] == '%' {
 			p++
 			positionOfPercentPlusOne = p
 			if p >= plen {
@@ -169,7 +177,7 @@ func WildcardMatch(pattern, target string) bool {
 			}
 			//means % matches empty
 			positionOfTargetEncounterPercent = t
-		} else if p < plen && (pattern[p] == '_' || pattern[p] == target[t]) { //match or _
+		} else if p < plen && (pattern[p] == target[t] || (!escaped && pattern[p] == '_')) {
 			p++
 			t++
 		} else {

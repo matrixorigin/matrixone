@@ -16,7 +16,6 @@ package process
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -345,39 +344,39 @@ type QueryBaseContext struct {
 	queryContext context.Context
 	queryCancel  context.CancelFunc
 
-	// TODO: this is a hack here for resolving pipeline loop of recursive cte.
-	// 	we do a special clean-up for the first return pipeline in this pipeline-loop to get rid of deadlock.
-	//
-	// if pipelineLoopBreak is true, this means no need to do special cleanup yet.
-	sync.RWMutex
-	pipelineLoopBreak bool
-	isOnMergeCTE      bool
+	// failed records that a pipeline of this run failed. Readers that would
+	// wait on for another step after a normal stop then wait as long as any
+	// other reader.
+	failed atomic.Bool
 }
 
 func (bp *BaseProcess) GetContextBase() *QueryBaseContext {
 	return &bp.sqlContext
 }
 
-func (qbCtx *QueryBaseContext) DoSpecialCleanUp(isMergeCTE bool) bool {
-	qbCtx.Lock()
-	defer qbCtx.Unlock()
-
-	if qbCtx.pipelineLoopBreak {
-		return qbCtx.isOnMergeCTE == isMergeCTE
-	}
-	qbCtx.pipelineLoopBreak = true
-	qbCtx.isOnMergeCTE = isMergeCTE
-	return true
-}
-
 // BuildQueryCtx refreshes the query context and cancellation method after the outer context was ready to run the query.
 func (qbCtx *QueryBaseContext) BuildQueryCtx(parent context.Context) context.Context {
 	qbCtx.queryContext, qbCtx.queryCancel = context.WithCancel(parent)
-
-	qbCtx.Lock()
-	qbCtx.pipelineLoopBreak = false
-	qbCtx.Unlock()
+	qbCtx.failed.Store(false)
 	return qbCtx.queryContext
+}
+
+// MarkFailed records that a pipeline of the running query failed.
+func (qbCtx *QueryBaseContext) MarkFailed() {
+	qbCtx.failed.Store(true)
+}
+
+// Failed reports whether a pipeline of the running query failed.
+func (qbCtx *QueryBaseContext) Failed() bool {
+	return qbCtx.failed.Load()
+}
+
+// MarkFailed records err for the running query if it is a failure and not
+// cancellation fallout.
+func (proc *Process) MarkFailed(err error) {
+	if proc != nil && proc.Base != nil && err != nil && !IsPipelineCancellationError(err) {
+		proc.Base.GetContextBase().MarkFailed()
+	}
 }
 
 // SaveToQueryContext saves the key-value pair to the query context.
