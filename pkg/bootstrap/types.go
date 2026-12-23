@@ -94,6 +94,12 @@ func WithUpgradeHandles(handles []VersionHandle) Option {
 	}
 }
 
+// WithStartupTenantRepair allows automatic reconciliation of completed
+// offsets before SQL admission. Manual-upgrade CNs only report gaps.
+func WithStartupTenantRepair(enabled bool) Option {
+	return func(s *service) { s.upgrade.repairReadyTenants = enabled }
+}
+
 // WithUpgradeTenantBatch setup upgrade tenant batch
 func WithUpgradeTenantBatch(value int) Option {
 	return func(s *service) {

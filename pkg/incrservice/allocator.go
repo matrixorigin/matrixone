@@ -43,6 +43,12 @@ type allocator struct {
 	stopper *stopper.Stopper
 	mu      sync.RWMutex
 	closed  bool
+
+	// Callers and queued actions independently defer this service's cleanup.
+	// An accepted action can outlive its caller after context cancellation.
+	// Peer cleanup is serialized against the physical counter by the store.
+	activeMu sync.Mutex
+	active   map[uint64]int
 }
 
 func newValueAllocator(
@@ -212,18 +218,82 @@ func (a *allocator) forceSetOffset(
 	}
 }
 
+func (a *allocator) allocateBatch(
+	ctx context.Context,
+	tableID uint64,
+	col string,
+	plan func(uint64, uint64) (uint64, error),
+	txnOp client.TxnOperator,
+) (timestamp.Timestamp, error) {
+	accountID, err := getAccountID(ctx)
+	if err != nil {
+		return timestamp.Timestamp{}, err
+	}
+	done := make(chan struct{})
+	var ts timestamp.Timestamp
+	if err := a.enqueue(ctx, action{
+		ctx: ctx, txnOp: txnOp, accountID: accountID,
+		actionType: allocType, tableID: tableID, col: col, plan: plan,
+		applyAllocate: func(_, _ uint64, allocatedAt timestamp.Timestamp, e error) {
+			ts, err = allocatedAt, e
+			close(done)
+		},
+	}); err != nil {
+		return timestamp.Timestamp{}, err
+	}
+	select {
+	case <-done:
+		return ts, err
+	case <-ctx.Done():
+		return timestamp.Timestamp{}, context.Cause(ctx)
+	case <-a.done:
+		return timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+}
+
+func (a *allocator) retainTable(tableID uint64) {
+	a.activeMu.Lock()
+	defer a.activeMu.Unlock()
+	if a.active == nil {
+		a.active = make(map[uint64]int)
+	}
+	a.active[tableID]++
+}
+
+func (a *allocator) releaseTable(tableID uint64) {
+	a.activeMu.Lock()
+	defer a.activeMu.Unlock()
+	if a.active[tableID] == 1 {
+		delete(a.active, tableID)
+	} else {
+		a.active[tableID]--
+	}
+}
+
+func (a *allocator) tableBusy(tableID uint64) bool {
+	a.activeMu.Lock()
+	defer a.activeMu.Unlock()
+	return a.active[tableID] != 0
+}
+
 func (a *allocator) enqueue(ctx context.Context, act action) error {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.closed {
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	a.retainTable(act.tableID)
 	select {
 	case a.c <- act:
 		return nil
 	case <-ctx.Done():
+		a.releaseTable(act.tableID)
 		return context.Cause(ctx)
 	case <-a.done:
+		a.releaseTable(act.tableID)
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 }
@@ -243,7 +313,9 @@ func (a *allocator) run(ctx context.Context) {
 				a.doForceSetOffset(act)
 			case barrierType:
 				act.applyUpdate(nil)
+				continue
 			}
+			a.releaseTable(act.tableID)
 		}
 	}
 }
@@ -273,13 +345,19 @@ func (a *allocator) doAllocate(act action) {
 	ctx := defines.AttachAccountId(baseCtx, act.accountID)
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultAllocateTimeout, moerr.CauseDoAllocate)
 	defer cancel()
+	if err := context.Cause(ctx); err != nil {
+		act.applyAllocate(0, 0, timestamp.Timestamp{}, err)
+		return
+	}
 
-	from, to, lastAllocateAt, err := a.store.Allocate(
-		ctx,
-		act.tableID,
-		act.col,
-		act.count,
-		act.txnOp)
+	var from, to uint64
+	var lastAllocateAt timestamp.Timestamp
+	var err error
+	if act.plan != nil {
+		lastAllocateAt, err = a.store.AllocateBatch(ctx, act.tableID, act.col, act.plan, act.txnOp)
+	} else {
+		from, to, lastAllocateAt, err = a.store.Allocate(ctx, act.tableID, act.col, act.count, act.txnOp)
+	}
 	err = moerr.AttachCause(ctx, err)
 	if a.logger.Enabled(zap.DebugLevel) {
 		a.logger.Debug(
@@ -302,6 +380,10 @@ func (a *allocator) doUpdate(act action) {
 	ctx := defines.AttachAccountId(baseCtx, act.accountID)
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*10, moerr.CauseDoUpdate)
 	defer cancel()
+	if err := context.Cause(ctx); err != nil {
+		act.applyUpdate(err)
+		return
+	}
 
 	err := a.store.UpdateMinValue(
 		ctx,
@@ -354,6 +436,7 @@ type action struct {
 	tableID       uint64
 	col           string
 	count         int
+	plan          func(uint64, uint64) (uint64, error)
 	minValue      uint64
 	applyAllocate func(uint64, uint64, timestamp.Timestamp, error)
 	applyUpdate   func(error)

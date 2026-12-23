@@ -104,6 +104,7 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 		DefaultCharset:              info.DefaultCharset,
 		EnumUnsupportedDefault:      plan.CloneEnumUnsupportedDefault(info.EnumUnsupportedDefault),
 		Checks:                      checks,
+		NotEnforcedChecks:           append([]string(nil), info.NotEnforcedChecks...),
 		TruncateOriginTableId:       info.TruncateOriginTableId,
 		TruncateOriginSchemaVersion: info.TruncateOriginSchemaVersion,
 		TruncateOriginLogicalId:     info.TruncateOriginLogicalId,

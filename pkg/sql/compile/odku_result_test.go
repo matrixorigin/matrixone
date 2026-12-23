@@ -20,12 +20,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsertunique"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
 func TestODKUAttemptResultPublication(t *testing.T) {
-	for _, rows := range []uint64{0, 7} {
+	for _, rows := range []util.ODKURows{{}, {Records: 7, Changed: 3, Unchanged: 2}} {
 		result := &odkuAttemptResult{}
 		_, err := result.result()
 		require.Error(t, err, "absence of EOF cannot masquerade as zero affected rows")
@@ -40,7 +41,7 @@ func TestODKUAttemptResultPublication(t *testing.T) {
 		got, err := result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got)
-		require.Error(t, result.publish(rows+1))
+		require.Error(t, result.publish(util.ODKURows{Records: rows.Records + 1}))
 		got, err = result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got, "duplicate publication cannot replace the result")
@@ -61,23 +62,20 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, owner, boundOwner)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
-	first, delayed := c.odkuResult, owner.PublishAffectedRows
+	first, delayed := c.odkuResult, owner.PublishODKURows
 	require.NotNil(t, first)
-	require.True(t, owner.CountMatchedNoops)
 	require.NoError(t, c.closeODKUPriorData())
-	require.Nil(t, owner.PublishAffectedRows)
-	require.False(t, owner.CountMatchedNoops)
+	require.Nil(t, owner.PublishODKURows)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
 	require.NotSame(t, first, c.odkuResult)
-	require.True(t, owner.CountMatchedNoops)
 	// Even an old callback cannot publish into a prepared/retried generation.
-	require.NoError(t, delayed(11))
+	require.NoError(t, delayed(util.ODKURows{Records: 11}))
 	_, err = c.odkuResult.result()
 	require.Error(t, err)
-	require.NoError(t, owner.PublishAffectedRows(3))
+	require.NoError(t, owner.PublishODKURows(util.ODKURows{Records: 3, Changed: 2, Unchanged: 1}))
 	got, err := c.odkuResult.result()
 	require.NoError(t, err)
-	require.Equal(t, uint64(3), got)
+	require.Equal(t, util.ODKURows{Records: 3, Changed: 2, Unchanged: 1}, got)
 	require.NoError(t, c.closeODKUPriorData())
 	scope.NodeInfo.Mcpu = 2
 	_, err = c.preflightODKU()

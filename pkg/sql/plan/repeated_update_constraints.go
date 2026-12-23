@@ -34,7 +34,8 @@ func appendRepeatedCandidate(
 	if err != nil {
 		return -1, nil, nil, 0, err
 	}
-	if len(generated) == 0 && len(table.Checks) == 0 {
+	checks := table.EnforcedChecks()
+	if len(generated) == 0 && len(checks) == 0 {
 		return last, names, values, activePos, nil
 	}
 	if len(names) != len(values) || len(current) != len(table.Cols) {
@@ -67,7 +68,7 @@ func appendRepeatedCandidate(
 		names = append(names, col.Name)
 		proposals = append(proposals, candidate[colIdx])
 	}
-	if len(table.Checks) == 0 {
+	if len(checks) == 0 {
 		return last, names, proposals, activePos, nil
 	}
 	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
@@ -81,12 +82,12 @@ func appendRepeatedCandidate(
 		}
 	}
 	active := DeepCopyExpr(input[activePos])
-	assertionCapacity := len(table.Checks)
+	assertionCapacity := len(checks)
 	if isIgnore {
 		assertionCapacity = 0
 	}
 	assertions := make([]*planpb.Expr, 0, assertionCapacity)
-	for _, check := range table.Checks {
+	for _, check := range checks {
 		checkExpr := substituteColRefsInExpr(DeepCopyExpr(check.Check), lookup, 0)
 		pass, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*planpb.Expr{checkExpr, makePlan2BoolConstExprWithType(true)})
 		if err != nil {

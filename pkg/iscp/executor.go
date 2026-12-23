@@ -498,6 +498,16 @@ func (exec *ISCPTaskExecutor) stopGenerationLocked(unregister bool) {
 func (exec *ISCPTaskExecutor) repairAbandonedJobs(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+
+	// The task service may commit the lease on another CN. Catch up once
+	// before the first scan so a stale snapshot cannot look like lost ownership.
+	frontier, err := engine.CommittedReadFrontier(ctx, exec.cnUUID, exec.txnEngine)
+	if err != nil {
+		return err
+	}
+	if _, err := exec.cnTxnClient.WaitLogTailAppliedAt(ctx, frontier); err != nil {
+		return err
+	}
 	for {
 		selected, err := exec.repairAbandonedJobsPass(ctx)
 		if err != nil || !selected {

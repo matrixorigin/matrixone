@@ -1188,6 +1188,8 @@ func canonicalSystemVariableName(name string) string {
 	switch name {
 	case "innodb_lock_wait_timeout":
 		return "lock_wait_timeout"
+	case "tx_isolation":
+		return "transaction_isolation"
 	case "tx_read_only":
 		return "transaction_read_only"
 	default:
@@ -1597,6 +1599,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType(defines.TaskLeaseSnapshotSysVar),
 		Default:           int8(0),
+	},
+	// Keep schema and commit semantics stable unless a client opts in.
+	"mo_mysql_ddl_compat": {
+		Name:    "mo_mysql_ddl_compat",
+		Scope:   ScopeSession,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
+		Default: int8(0),
 	},
 	//whether TN does primary key uniqueness check against transaction's workspace or not.
 	"mo_pk_check_by_dn": {
