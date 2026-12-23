@@ -2600,6 +2600,61 @@ func TestCoalesceBoundedStringBranchesKeepTheirDomain(t *testing.T) {
 	}
 }
 
+func TestConditionalJSONResultBranches(t *testing.T) {
+	ctx := context.Background()
+	j, b, n := types.T_json.ToType(), types.T_bool.ToType(), types.T_int64.ToType()
+	v, null := types.New(types.T_varchar, 1, 0), types.T_any.ToType()
+
+	for _, tt := range []struct {
+		name   string
+		fn     string
+		inputs []types.Type
+		want   []types.T
+	}{
+		{"ifnull lowering", "case", []types.Type{b, v, j}, []types.T{types.T_bool, types.T_text, types.T_text}},
+		{"if JSON condition", "if", []types.Type{j, j, v}, []types.T{types.T_json, types.T_text, types.T_text}},
+		{"if null condition", "if", []types.Type{null, types.T_char.ToType(), j}, []types.T{types.T_bool, types.T_text, types.T_text}},
+		{"if numeric peer", "if", []types.Type{n, j, n}, []types.T{types.T_int64, types.T_text, types.T_text}},
+		{"case without else", "case", []types.Type{n, j, j, types.T_text.ToType()}, []types.T{types.T_bool, types.T_text, types.T_json, types.T_text}},
+		{"late JSON after numeric", "case", []types.Type{b, v, b, n, b, null, j}, []types.T{types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_text}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := GetFunctionByName(ctx, tt.fn, tt.inputs)
+			require.NoError(t, err)
+			require.Equal(t, types.T_text, res.GetReturnType().Oid)
+			require.Zero(t, res.GetReturnType().Width)
+			casts, ok := res.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			require.Len(t, casts, len(tt.want))
+			for i, oid := range tt.want {
+				require.Equal(t, oid, casts[i].Oid)
+				if oid == types.T_text {
+					require.Zero(t, casts[i].Width)
+				}
+			}
+		})
+	}
+
+	for _, fn := range []string{"case", "if"} {
+		for _, peer := range []types.Type{j, null} {
+			res, err := GetFunctionByName(ctx, fn, []types.Type{b, j, peer})
+			require.NoError(t, err)
+			require.Equal(t, types.T_json, res.GetReturnType().Oid)
+		}
+		for _, binary := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
+			_, err := GetFunctionByName(ctx, fn, []types.Type{b, j, binary.ToType()})
+			require.Error(t, err)
+		}
+		native := WithMySQLConditionalBooleanContracts(ctx, false)
+		_, err := GetFunctionByName(native, fn, []types.Type{b, v, j})
+		require.Error(t, err)
+	}
+	for _, binary := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
+		_, err := GetFunctionByName(ctx, "case", []types.Type{b, n, b, binary.ToType(), j})
+		require.Error(t, err)
+	}
+}
+
 func Test_CoalesceCheck_JSONCharacterResolution(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
