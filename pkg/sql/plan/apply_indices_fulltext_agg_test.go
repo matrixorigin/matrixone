@@ -1162,3 +1162,28 @@ func TestFullTextScoreWithoutWhere(t *testing.T) {
 		}
 	}
 }
+
+func TestFullText2RepeatedProjectionLimit(t *testing.T) {
+	const prefix = "select match(title, body) against('hello'), match(title, body) against("
+	const suffix = ") from ft limit 5"
+	for _, tc := range []struct {
+		term    string
+		streams int
+	}{
+		{"'hello'", 1},
+		{"'world'", 2},
+	} {
+		query := buildBooleanFullTextPublicPlan(t, prefix+tc.term+suffix, true, false)
+		scans := collectFullTextFunctionScans(&QueryBuilder{qry: query}, query.Steps[0])
+		require.Len(t, scans, tc.streams)
+		for _, scan := range scans {
+			require.NotNil(t, scan.IndexSearchScan)
+			if tc.streams == 1 {
+				require.NotNil(t, scan.IndexSearchScan.CandidateLimit)
+				require.False(t, scan.IndexSearchScan.PostFilterOverFetch)
+			} else {
+				require.Nil(t, scan.IndexSearchScan.CandidateLimit)
+			}
+		}
+	}
+}
