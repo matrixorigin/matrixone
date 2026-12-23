@@ -675,6 +675,10 @@ func lockRowsWithContext(
 		WithLockGroup(group).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
 	opts.requireExactRows = exactRows
+	// The SI publisher check belongs to the account row selected by the
+	// lock operator. Direct catalog name prelocks share its context, but
+	// hold encoded database/table names, not the publisher's account ID.
+	opts.catalogNameLock = tableID == catalog.MO_TABLES_ID || tableID == catalog.MO_DATABASE_ID
 	_, defChanged, refreshTS, err := doLock(
 		ctx,
 		eng,
@@ -798,7 +802,7 @@ func doLock(
 	}
 
 	publisher, sourceDDL := defines.QueryPublicationSourcePublisher(ctx)
-	checkPublisher := sourceDDL && !txn.IsRCIsolation() && opts.requireExactRows && opts.mode == lock.LockMode_Shared
+	checkPublisher := sourceDDL && !opts.catalogNameLock && !txn.IsRCIsolation() && opts.requireExactRows && opts.mode == lock.LockMode_Shared
 	if checkPublisher && !isPublisherPointLock(bat, idx, pkType, partitionIdx, opts, publisher) {
 		return false, false, timestamp.Timestamp{}, moerr.NewInternalError(ctx, "invalid query publication publisher lock")
 	}
