@@ -106,7 +106,7 @@ func initTaskMetrics() {
 }
 
 func initFileServiceMetrics() {
-	registry.MustRegister(fsReadCounter)
+	registry.MustRegister(fsReadCounter, FSSlowReadLogsSuppressed)
 	registry.MustRegister(sharedDecodeCounter, SharedDecodeActive, SharedDecodeReserved)
 	registry.MustRegister(fsCacheBytes)
 	registry.MustRegister(fsCachePressureCounter)

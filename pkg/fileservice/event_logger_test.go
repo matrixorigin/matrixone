@@ -16,8 +16,15 @@ package fileservice
 
 import (
 	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestEventLogger(t *testing.T) {
@@ -107,5 +114,82 @@ func BenchmarkEventLogger(b *testing.B) {
 		LogEvent(ctx, str_to_cache_data_begin, 1)
 		LogEvent(ctx, str_to_cache_data_end, 2, 3)
 		LogSlowEvent(ctx, time.Hour)
+	}
+}
+
+func TestSlowReadSamplerConcurrent(t *testing.T) {
+	sampler := newSlowReadSampler()
+	for _, budget := range []*slowReadBudget{&sampler.ordinary, &sampler.severe, &sampler.failed, &sampler.canceled, &sampler.deadline} {
+		var accepted atomic.Int32
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Go(func() {
+				if budget.allow(0) {
+					accepted.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		if n := accepted.Load(); n != 1 {
+			t.Fatalf("%s accepted %d events at one instant", budget.class, n)
+		}
+		if budget.allow(100*time.Millisecond-1) || !budget.allow(100*time.Millisecond) {
+			t.Fatalf("%s expected a new sample exactly at 100ms", budget.class)
+		}
+	}
+}
+
+type slowReadArg struct{ formatted bool }
+
+func (a *slowReadArg) String() string {
+	a.formatted = true
+	return "read"
+}
+
+func TestSlowReadLogBudget(t *testing.T) {
+	sampler := newSlowReadSampler()
+	if sampler.budget(5*time.Second-1, nil) != &sampler.ordinary || sampler.budget(5*time.Second, nil) != &sampler.severe {
+		t.Fatal("severe read boundary must be inclusive at 5s")
+	}
+	for _, tc := range []struct {
+		budget  *slowReadBudget
+		elapsed time.Duration
+		err     error
+		cancel  bool
+	}{
+		{&sampler.ordinary, time.Second, nil, false},
+		{&sampler.severe, 100 * time.Second, nil, false},
+		{&sampler.failed, 10 * time.Second, io.ErrUnexpectedEOF, false},
+		{&sampler.canceled, time.Second, nil, true},
+		{&sampler.deadline, 100 * time.Second, errors.Join(context.DeadlineExceeded, io.EOF), false},
+	} {
+		t.Run(tc.budget.class, func(t *testing.T) {
+			before := testutil.ToFloat64(tc.budget.suppressed)
+			for _, want := range []bool{true, false} {
+				ctx, stats := perfcounter.WithScanReadStats(WithEventLogger(t.Context()))
+				ctx, cancel := context.WithCancel(ctx)
+				if tc.cancel {
+					cancel()
+				}
+				logger := ctx.Value(EventLoggerKey).(*eventLogger)
+				logger.begin = time.Now().Add(-tc.elapsed)
+				var arg slowReadArg
+				LogEvent(ctx, str_to_cache_data_begin, &arg)
+				if !want {
+					tc.budget.next.Store(int64(time.Hour))
+				}
+				logSlowEvent(ctx, 500*time.Millisecond, sampler, tc.err)
+				cancel()
+				if timed := stats.Load(perfcounter.SlowLogNS) > 0; timed != want {
+					t.Fatalf("slow log timed=%t, want %t", timed, want)
+				}
+				if arg.formatted != want || !logger.closed || logger.events != nil {
+					t.Fatalf("formatted=%t want=%t closed=%t retained=%t", arg.formatted, want, logger.closed, logger.events != nil)
+				}
+			}
+			if delta := testutil.ToFloat64(tc.budget.suppressed) - before; delta != 1 {
+				t.Fatalf("suppressed %v traces, want 1", delta)
+			}
+		})
 	}
 }
