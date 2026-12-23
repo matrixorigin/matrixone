@@ -787,6 +787,11 @@ class CTE:
 
     def __init__(self, name: str, query, recursive: bool = False):
         self.name = name
+        if isinstance(query, BaseMatrixOneQuery) and query._projection:
+            projection = query._projection.for_cte()
+            if projection is not query._projection:
+                query = copy(query)
+                query._projection = projection
         self.query = query
         self.recursive = recursive
 
@@ -1040,6 +1045,18 @@ class BaseMatrixOneQuery:
             source = source.element
         return source
 
+    def _buffered_session(self):
+        # Live entities with cursor-dependent projections are materialized
+        # after raw execution. Historical snapshots must stay detached.
+        if self._snapshot_name or not self._projection.has_entities:
+            return None
+        return getattr(self.transaction_wrapper, 'sync_session', self.transaction_wrapper)
+
+    def _buffered_options(self):
+        if self._buffered_session() is not None:
+            return {'execution_options': {'_matrixone_load_entities': True}}
+        return {}
+
     def _needs_flush(self, target):
         from sqlalchemy.ext.asyncio import AsyncSession
         from sqlalchemy.orm import Session
@@ -1059,9 +1076,9 @@ class BaseMatrixOneQuery:
         if session is None:
             return self.client.execute(sql, params)
         if not self._needs_flush(target):
-            return session.execute(sql, params)
+            return session.execute(sql, params, **self._buffered_options())
         session.flush()
-        result = session.execute(sql, params)
+        result = session.execute(sql, params, **self._buffered_options())
         if target is not None:
             self._invalidate_target(target)
         return result
@@ -1730,7 +1747,7 @@ class BaseMatrixOneQuery:
                 for row in rows
             ]
         if self._projection:
-            return self._projection.rows(rows, slots, names)
+            return self._projection.rows(rows, slots, names, self._buffered_session())
         if isinstance(self.model_class, str):
             return RowData.from_rows(rows, names)
 

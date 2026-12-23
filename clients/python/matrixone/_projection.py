@@ -142,16 +142,35 @@ class EntitySlot:
             self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
         )
 
-    def load(self, row, start):
+    def load(self, row, start, session):
         from sqlalchemy.orm.attributes import set_committed_value
 
         # A missing outer-join side has no identity.
         if all(row[start + i] is None for i in self.primary):
             return None
+        if session is not None:
+            identity = self.mapper.identity_key_from_primary_key(tuple(row[start + i] for i in self.primary))
+            existing = session.identity_map.get(identity)
+            if existing is not None:
+                # Preserve local edits, including under no_autoflush.
+                from sqlalchemy import inspect
+
+                expired = inspect(existing).expired_attributes
+                for i, key in enumerate(self.keys):
+                    if key in expired:
+                        set_committed_value(existing, key, row[start + i])
+                return existing
         obj = self.mapper.class_manager.new_instance()
         for i, key in enumerate(self.keys):
             set_committed_value(obj, key, row[start + i])
-        return obj
+        if session is None:
+            return obj
+        # Wildcards require the real cursor width before we can locate an
+        # entity. Attach this clean snapshot without another SELECT.
+        from sqlalchemy.orm import make_transient_to_detached
+
+        make_transient_to_detached(obj)
+        return session.merge(obj, load=False)
 
 
 class _Field(NamedTuple):
@@ -292,7 +311,8 @@ class Projection:
 
     def __init__(self, columns=(), *, result_keys=None, entities=None):
         self.columns = tuple(columns)
-        self.has_entities = bool(entities)
+        self._entities = entities
+        self._result_keys = result_keys
         fields = []
         for i, col in enumerate(self.columns):
             for field in _fields(col):
@@ -302,6 +322,34 @@ class Projection:
                     field = field._replace(entity=entities[i])
                 fields.append(field)
         self.fields = tuple(fields)
+
+    @property
+    def has_entities(self):
+        return bool(self._entities)
+
+    def for_cte(self):
+        """Name function outputs in both the inner SELECT and the exported fields."""
+        if not any(isinstance(col, FunctionElement) for col in self.columns):
+            return self
+        used = {
+            name.casefold()
+            for field in self.fields
+            if not isinstance(field.expression, FunctionElement)
+            for name in (field.alias, field.reference, field.result_key, getattr(field.expression, 'name', None))
+            if name
+        }
+        columns = list(self.columns)
+        for i, col in enumerate(columns):
+            if not isinstance(col, FunctionElement) or not getattr(col, 'name', None):
+                continue
+            name = col.name
+            suffix = 0
+            while name.casefold() in used:
+                suffix += 1
+                name = f'{col.name}_{suffix}'
+            used.add(name.casefold())
+            columns[i] = col.label(name)
+        return Projection(columns, result_keys=self._result_keys, entities=self._entities)
 
     @staticmethod
     def result_slots(fields):
@@ -314,14 +362,19 @@ class Projection:
     def session_columns(self):
         from sqlalchemy import column
 
-        targets, columns = [], []
+        targets, columns, seen = [], [], set()
         for i, field in self.result_slots(self.fields):
             if field.star:
                 return None
             if field.entity:
                 entity = field.entity
                 targets.append(entity.target)
-                columns.extend(getattr(entity.target, key) for key in entity.keys)
+                # Repeated entities share the first ORM mapping. Give the
+                # additional physical columns distinct positional identities.
+                for key in entity.keys:
+                    attr = getattr(entity.target, key)
+                    columns.append(attr.label(None) if entity.target in seen else attr)
+                seen.add(entity.target)
                 continue
             # Textual outputs have no label() implementation. The SELECT
             # already exists, so only their positional result metadata is needed.
@@ -334,7 +387,7 @@ class Projection:
             columns.append(scalar)
         return targets, columns
 
-    def rows(self, rows, slots, names):
+    def rows(self, rows, slots, names, session=None):
         labels = self.labels(slots, names)
         if not self.has_entities:
             return RowData.from_rows(rows, labels)
@@ -343,7 +396,7 @@ class Projection:
         for i, field in self.result_slots(slots):
             plan.append((i, field.entity))
             keys.append((field.entity.name or labels[i]) if field.entity else labels[i])
-        values = (tuple(entity.load(row, pos) if entity else row[pos] for pos, entity in plan) for row in rows)
+        values = (tuple(entity.load(row, pos, session) if entity else row[pos] for pos, entity in plan) for row in rows)
         return RowData.from_rows(values, keys)
 
     def __bool__(self):

@@ -79,11 +79,11 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         if session is None:
             return await self.client.execute(sql, params)
         if not self._needs_flush(target):
-            return await session.execute(sql, params)
+            return await session.execute(sql, params, **self._buffered_options())
 
         async def execute_flushed():
             await session.flush()
-            result = await session.execute(sql, params)
+            result = await session.execute(sql, params, **self._buffered_options())
             if target is not None:
                 self._invalidate_target(target)
             return result

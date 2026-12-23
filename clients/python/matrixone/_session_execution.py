@@ -64,7 +64,7 @@ def install_session_guard(session):
             session._matrixone_database = connection.exec_driver_sql('SELECT DATABASE()').scalar()
 
     def before_orm_execute(state):
-        if state.is_orm_statement:
+        if state.is_orm_statement or state.execution_options.get('_matrixone_load_entities'):
             remember_database(state.session)
 
     def before_flush(session, context, instances):

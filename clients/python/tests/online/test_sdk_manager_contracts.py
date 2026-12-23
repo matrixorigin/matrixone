@@ -902,7 +902,7 @@ def test_covering_quantized_index_clone(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['sync', 'async'])
-@pytest.mark.parametrize('operation', ['query', 'flush'])
+@pytest.mark.parametrize('operation', ['query', 'flush', 'wildcard_flush'])
 async def test_session_orm_identity_survives_pool_reuse(client, async_client, server, kind, operation):
     from contextlib import AsyncExitStack
 
@@ -923,7 +923,10 @@ async def test_session_orm_identity_survives_pool_reuse(client, async_client, se
         async with AsyncExitStack() as stack:
             ctx = owner.session()
             session = stack.enter_context(ctx) if kind == 'sync' else await stack.enter_async_context(ctx)
-            obj = await resolve(session.query(Item).first())
+            if operation == 'wildcard_flush':
+                obj, *_ = await resolve(session.query(Item, f'{table}.*').first())
+            else:
+                obj = await resolve(session.query(Item).first())
             assert obj.val == 10
             await resolve(session.commit())
             await resolve(owner.execute('USE ' + other))
@@ -1121,14 +1124,24 @@ async def test_entity_rows_and_typed_cte_joins(client, async_client, kind):  # n
         assert stats.id is stats.c.id
         selected = owner.query(Parent).with_cte(stats).join(stats, Parent.id == stats.id).order_by(Parent.id)
         assert [obj.id for obj in await resolve(selected.all())] == [2, 3]
+        totals = owner.query(sa.func.sum(Parent.value)).cte('totals')
+        total = owner.query(Parent.id, totals.c.sum).with_cte(totals).join(totals, Parent.id == 1)
+        assert tuple(await resolve(total.first())) == (1, 60)
         async with AsyncExitStack() as stack:
             ctx = owner.session()
             session = stack.enter_context(ctx) if kind == 'sync' else await stack.enter_async_context(ctx)
+            obj, key, amount = await resolve(session.query(Parent, f'{p}.*').filter(Parent.id == 1).first())
+            assert sa.inspect(obj).persistent and (key, amount) == (1, 10)
+            left, right = await resolve(session.query(Parent, Parent).filter(Parent.id == 1).first())
+            assert left is right is obj
             managed = await resolve(session.query(Parent).filter(Parent.id == 1).first())
             joined = session.query(Parent, Child, Parent.value).join(Child, Parent.id == Child.parent_id)
             results = await resolve(joined.order_by(Child.id).all())
             assert results[0][0] is results[1][0] is managed
             assert [(child.id, amount) for _, child, amount in results] == [(11, 10), (12, 10), (13, 20)]
+            obj.value = 99
+            await resolve(session.commit())
+        assert client.execute(f'SELECT amount FROM {p} WHERE id=1').scalar() == 99
     finally:
         for table in (c, p):
             client.execute(f'DROP TABLE IF EXISTS {table}')
