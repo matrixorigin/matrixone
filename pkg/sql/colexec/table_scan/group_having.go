@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -31,15 +30,16 @@ import (
 // that is complete in one block and fails HAVING; all other rows go up
 // unchanged. It is read-only and shared by the parallel scans.
 type GroupHaving struct {
-	Key    int                             // column of the scan to group by
-	Aggs   []aggexec.AggFuncExecExpression // all aggregates, over the scan's columns
-	Having []*plan.Expr                    // over the group key, then the aggregates
+	Key    int            // column of the scan to group by
+	Aggs   []RunAggregate // all aggregates, over the scan's columns
+	Having []*plan.Expr   // over the group key, then the aggregates
 }
 
 const (
-	// The step costs a bit less than half of what the aggregation costs per
-	// row, so it runs only while it drops at least half of the rows.
-	groupHavingMinDrop = 2
+	// The step stays on while it drops at least three quarters of the rows.
+	// It costs 0.1 to 0.7 of what the aggregation costs per row, the most with
+	// one row per group, close keys and SUM.
+	groupHavingMinDropQuarters = 3
 	// It starts with a trial of this many rows.
 	groupHavingTrialRows = 1024
 	// After a trial or a batch that drops too little, the scan passes this many
@@ -49,17 +49,15 @@ const (
 )
 
 type groupHavingState struct {
-	args    []colexec.ExprEvalVector
 	having  []colexec.ExpressionExecutor
-	groups  []uint64 // 1-based run of each row
-	starts  []int    // first row of each run
-	pass    []bool   // per run
-	rows    []int64  // rows to keep
-	input   *batch.Batch
-	off     bool // failed once: leave the error, if it is one, to the aggregation
-	active  bool // the last trial or batch dropped enough
-	skip    int  // batches to pass without a look
-	pause   int  // length of the last pause
+	starts  []int        // first row of each run
+	pass    []bool       // per run
+	rows    []int64      // rows to keep
+	input   *batch.Batch // one row per run: the key, then the aggregates
+	off     bool         // failed once: leave the error, if it is one, to the aggregation
+	active  bool         // the last trial or batch dropped enough
+	skip    int          // batches to pass without a look
+	pause   int          // length of the last pause
 	tested  int64
 	dropped int64
 }
@@ -83,22 +81,22 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	if !s.active {
 		inner, dropped, err := tableScan.selectGroupHaving(proc, bat, min(count, groupHavingTrialRows))
 		if err != nil {
-			s.giveUp()
+			s.giveUp(proc)
 			return nil
 		}
 		// Without a complete group in the trial only the batch can tell.
-		if inner > 0 && dropped*groupHavingMinDrop < inner {
+		if inner > 0 && tooFewDropped(dropped, inner) {
 			s.rest()
 			return nil
 		}
 	}
 	_, dropped, err := tableScan.selectGroupHaving(proc, bat, count)
 	if err != nil {
-		s.giveUp()
+		s.giveUp(proc)
 		return nil
 	}
 	s.dropped += int64(dropped)
-	if dropped*groupHavingMinDrop < count {
+	if tooFewDropped(dropped, count) {
 		s.rest()
 	} else {
 		s.active, s.pause = true, 0
@@ -109,11 +107,15 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	return shrinkPopulatedVecs(bat, s.rows, tableScan.mp(proc))
 }
 
+func tooFewDropped(dropped, rows int) bool {
+	return 4*dropped < groupHavingMinDropQuarters*rows
+}
+
 // giveUp ends the step after an error. The aggregation may never compute this
 // group, for example under a LIMIT. If it does, it meets the same error.
-func (s *groupHavingState) giveUp() {
+func (s *groupHavingState) giveUp(proc *process.Process) {
 	s.off = true
-	s.free()
+	s.free(proc)
 }
 
 func (s *groupHavingState) rest() {
@@ -129,7 +131,7 @@ func (s *groupHavingState) rest() {
 func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.Batch, count int) (inner, dropped int, err error) {
 	s, spec := &tableScan.ctr.having, tableScan.GroupHaving
 	key := bat.Vecs[spec.Key]
-	if count < 3 || key.IsConst() || key.Length() != bat.RowCount() || key.GetNulls().Any() || !s.findRuns(key, count) {
+	if count < 3 || key.IsConst() || key.IsDict() || key.Length() != bat.RowCount() || key.GetNulls().Any() || !s.findRuns(key, count) {
 		return 0, 0, nil
 	}
 	s.tested += int64(count)
@@ -138,11 +140,12 @@ func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.
 		return 0, 0, nil
 	}
 	if s.having == nil {
-		if err = s.prepare(proc, spec); err != nil {
+		if err = s.prepare(proc, spec, *key.GetType()); err != nil {
 			return 0, 0, err
 		}
 	}
-	if err = s.evaluate(proc, spec, bat, runs); err != nil {
+	ok, err := s.evaluate(proc, spec, bat, count)
+	if !ok || err != nil {
 		return 0, 0, err
 	}
 	s.rows = s.rows[:0]
@@ -161,50 +164,41 @@ func (tableScan *TableScan) selectGroupHaving(proc *process.Process, bat *batch.
 	return s.starts[runs-1] - s.starts[1], count - len(s.rows), nil
 }
 
-func (s *groupHavingState) prepare(proc *process.Process, spec *GroupHaving) (err error) {
-	for i := range spec.Aggs {
-		arg, err := colexec.MakeEvalVector(proc, spec.Aggs[i].GetArgExpressions())
-		if err != nil {
-			return err
+func (s *groupHavingState) prepare(proc *process.Process, spec *GroupHaving, keyType types.Type) (err error) {
+	s.input = batch.NewWithSize(1 + len(spec.Aggs))
+	s.input.Vecs[0] = vector.NewVec(keyType, proc.Mp())
+	for i, agg := range spec.Aggs {
+		if agg.Op != RunUnused {
+			s.input.Vecs[1+i] = vector.NewVec(agg.Result, proc.Mp())
 		}
-		s.args = append(s.args, arg)
 	}
 	s.having, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, spec.Having)
 	return err
 }
 
-// evaluate sets s.pass for every run with the executors the aggregation and
-// its filter use, so the values and the errors are theirs.
-func (s *groupHavingState) evaluate(proc *process.Process, spec *GroupHaving, bat *batch.Batch, runs int) (err error) {
-	mp := proc.Mp()
-	if s.input == nil {
-		s.input = batch.NewWithSize(1 + len(spec.Aggs))
-	}
-	defer func() {
-		for i, vec := range s.input.Vecs {
-			if vec != nil {
-				vec.Free(mp)
-				s.input.Vecs[i] = nil
+// evaluate sets s.pass for every run. HAVING runs with the executors that the
+// filter above the aggregation uses. It returns false if an aggregate cannot
+// be computed for this batch.
+func (s *groupHavingState) evaluate(proc *process.Process, spec *GroupHaving, bat *batch.Batch, count int) (bool, error) {
+	runs := len(s.starts)
+	for _, vec := range s.input.Vecs {
+		if vec != nil && vec.Length() < runs {
+			if err := vec.PreExtend(runs-vec.Length(), proc.Mp()); err != nil {
+				return false, err
 			}
 		}
-	}()
-	key := vector.NewVec(*bat.Vecs[spec.Key].GetType(), mp)
-	s.input.Vecs[0] = key
-	s.rows = s.rows[:0]
-	for _, start := range s.starts {
-		s.rows = append(s.rows, int64(start))
-	}
-	if err = key.Union(bat.Vecs[spec.Key], s.rows, mp); err != nil {
-		return err
-	}
-	for i := range spec.Aggs {
-		for j, executor := range s.args[i].Executor {
-			if s.args[i].Vec[j], err = executor.Eval(proc, []*batch.Batch{bat}, nil); err != nil {
-				return err
-			}
+		if vec != nil {
+			vec.SetLength(runs)
 		}
-		if s.input.Vecs[1+i], err = s.aggregate(proc, spec, i, runs); err != nil {
-			return err
+	}
+	s.fillKeys(bat.Vecs[spec.Key])
+	for i, agg := range spec.Aggs {
+		var arg *vector.Vector
+		if agg.Column >= 0 {
+			arg = bat.Vecs[agg.Column]
+		}
+		if !agg.fill(s.input.Vecs[1+i], arg, s.starts, count) {
+			return false, nil
 		}
 	}
 	s.input.SetRowCount(runs)
@@ -216,10 +210,10 @@ func (s *groupHavingState) evaluate(proc *process.Process, spec *GroupHaving, ba
 	for _, executor := range s.having {
 		vec, err := executor.Eval(proc, []*batch.Batch{s.input}, nil)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !vec.GetType().IsBoolean() {
-			return moerr.NewInvalidInput(proc.Ctx, "filter condition is not boolean")
+			return false, moerr.NewInvalidInput(proc.Ctx, "filter condition is not boolean")
 		}
 		if vec.IsConst() {
 			if vec.IsConstNull() || !vector.GetFixedAtNoTypeCheck[bool](vec, 0) {
@@ -227,47 +221,25 @@ func (s *groupHavingState) evaluate(proc *process.Process, spec *GroupHaving, ba
 			}
 			continue
 		}
-		nulls := vec.GetNulls()
 		for run, ok := range vector.MustFixedColNoTypeCheck[bool](vec)[:runs] {
-			s.pass[run] = s.pass[run] && ok && !nulls.Contains(uint64(run))
+			s.pass[run] = s.pass[run] && ok
+		}
+		if nulls := vec.GetNulls(); nulls.Any() {
+			for run := range s.pass {
+				s.pass[run] = s.pass[run] && !nulls.Contains(uint64(run))
+			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
-func (s *groupHavingState) aggregate(proc *process.Process, spec *GroupHaving, i, runs int) (*vector.Vector, error) {
-	mp, expr := proc.Mp(), &spec.Aggs[i]
-	args := expr.GetArgExpressions()
-	typs := make([]types.Type, len(args))
-	for j := range args {
-		typs[j] = types.MustTypeFromPlan(args[j].Typ)
-	}
-	agg, err := aggexec.MakeGroupAgg(mp, expr.GetAggID(), false, nil, nil, typs...)
-	if err != nil {
-		return nil, err
-	}
-	defer agg.Free()
-	if err = agg.GroupGrow(runs); err != nil {
-		return nil, err
-	}
-	if err = agg.BatchFill(0, s.groups, s.args[i].Vec); err != nil {
-		return nil, err
-	}
-	res, err := agg.Flush()
-	if err != nil {
-		return nil, err
-	}
-	if len(res) != 1 || res[0].Length() != runs {
-		for _, vec := range res {
-			vec.Free(mp)
-		}
-		return nil, moerr.NewInternalErrorNoCtx("unexpected aggregate result")
-	}
-	return res[0], nil
+// runKey covers the values of the key and of the aggregates' arguments.
+type runKey interface {
+	int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64
 }
 
-// findRuns numbers the runs of equal keys in the first count rows. It returns false if the keys are not
-// in order.
+// findRuns finds the runs of equal keys in the first count rows. It returns
+// false if the keys are not in order.
 func (s *groupHavingState) findRuns(key *vector.Vector, count int) bool {
 	switch key.GetType().Oid {
 	case types.T_int8:
@@ -290,25 +262,47 @@ func (s *groupHavingState) findRuns(key *vector.Vector, count int) bool {
 	return false
 }
 
-func findKeyRuns[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](s *groupHavingState, key *vector.Vector, count int) bool {
+func findKeyRuns[T runKey](s *groupHavingState, key *vector.Vector, count int) bool {
 	keys := vector.MustFixedColNoTypeCheck[T](key)[:count]
-	if cap(s.groups) < len(keys) {
-		s.groups = make([]uint64, len(keys))
+	if cap(s.starts) < count {
+		s.starts = make([]int, count)
 	}
-	s.groups = s.groups[:len(keys)]
-	s.starts = append(s.starts[:0], 0)
-	last := keys[0]
+	starts := s.starts[:count]
+	starts[0] = 0
+	runs, last := 1, keys[0]
 	for i, k := range keys {
 		if k != last {
 			if k < last {
 				return false
 			}
 			last = k
-			s.starts = append(s.starts, i)
+			starts[runs] = i
+			runs++
 		}
-		s.groups[i] = uint64(len(s.starts))
 	}
+	s.starts = starts[:runs]
 	return true
+}
+
+// fillKeys sets the key of every run.
+func (s *groupHavingState) fillKeys(key *vector.Vector) {
+	switch key.GetType().Oid.FixedLength() {
+	case 1:
+		copyRunKeys[uint8](s, key)
+	case 2:
+		copyRunKeys[uint16](s, key)
+	case 4:
+		copyRunKeys[uint32](s, key)
+	case 8:
+		copyRunKeys[uint64](s, key)
+	}
+}
+
+func copyRunKeys[T runKey](s *groupHavingState, key *vector.Vector) {
+	keys, out := vector.MustFixedColNoTypeCheck[T](key), vector.MustFixedColNoTypeCheck[T](s.input.Vecs[0])
+	for run, start := range s.starts {
+		out[run] = keys[start]
+	}
 }
 
 // resetGroupHaving ends one execution. The buffers stay for the next one.
@@ -319,23 +313,20 @@ func (tableScan *TableScan) resetGroupHaving() {
 		stats.AddExtraStat("ScanHavingTestedRows", s.tested)
 		stats.AddExtraStat("ScanHavingDroppedRows", s.dropped)
 	}
-	for i := range s.args {
-		s.args[i].ResetForNextQuery()
-	}
 	for _, executor := range s.having {
 		executor.ResetForNextQuery()
 	}
 	s.off, s.active, s.skip, s.pause, s.tested, s.dropped = false, false, 0, 0, 0, 0
 }
 
-func (s *groupHavingState) free() {
-	for i := range s.args {
-		s.args[i].Free()
+func (s *groupHavingState) free(proc *process.Process) {
+	if s.input != nil {
+		s.input.Clean(proc.Mp())
 	}
 	for _, executor := range s.having {
 		if executor != nil {
 			executor.Free()
 		}
 	}
-	s.args, s.having, s.input = nil, nil, nil
+	s.having, s.input = nil, nil
 }

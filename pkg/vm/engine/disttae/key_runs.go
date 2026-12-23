@@ -19,13 +19,22 @@ import (
 	"math"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
-// keyRunMinBlocks is the smallest scan worth the look at all objects.
-const keyRunMinBlocks = 64
+const (
+	// keyRunMinBlocks is the smallest scan worth the look at all objects.
+	keyRunMinBlocks = 64
+	// keyRunMaxObjects bounds the time and the memory of that look, to about
+	// 1 ms and 1 MiB.
+	keyRunMaxObjects = 16384
+)
+
+// errKeyRunsUnknown ends the look at the objects early.
+var errKeyRunsUnknown = moerr.NewInternalErrorNoCtx("key runs unknown")
 
 // keyRange is the range of leading primary key values of one object.
 type keyRange struct {
@@ -69,24 +78,18 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 	}
 
 	var ranges []keyRange
-	known := true
 	err := ForeachSnapshotObjects(tbl.db.op.SnapshotTS(), func(obj objectio.ObjectEntry, _ bool) error {
-		if !known {
-			return nil
-		}
-		// More objects than blocks to read: the look at all of them could cost
-		// more than it saves.
+		// With more objects than blocks to read, the look could cost more than
+		// it saves.
 		zm := obj.SortKeyZoneMap()
-		if len(ranges) >= scanBlocks || !zm.IsInited() {
-			known = false
-			return nil
+		if len(ranges) >= min(scanBlocks, keyRunMaxObjects) || !zm.IsInited() {
+			return errKeyRunsUnknown
 		}
 		// A zone map cut to its fixed size only gets wider.
 		lo, okLo := leadingInteger(zm.GetMinBuf(), keyType)
 		hi, okHi := leadingInteger(zm.GetMaxBuf(), keyType)
 		if !okLo || !okHi || lo > hi {
-			known = false
-			return nil
+			return errKeyRunsUnknown
 		}
 		ranges = append(ranges, keyRange{
 			id: *obj.ObjectName().ObjectId(), lo: lo, hi: hi,
@@ -94,7 +97,7 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		})
 		return nil
 	}, part, nil)
-	if err != nil || !known {
+	if err != nil {
 		return nil
 	}
 	return exclusiveKeyRanges(ranges)
@@ -106,7 +109,7 @@ func exclusiveKeyRanges(ranges []keyRange) map[types.Objectid]struct{} {
 	slices.SortFunc(ranges, func(a, b keyRange) int {
 		return cmp.Or(cmp.Compare(a.lo, b.lo), cmp.Compare(a.hi, b.hi))
 	})
-	whole := make(map[types.Objectid]struct{}, len(ranges))
+	whole := make(map[types.Objectid]struct{})
 	before := int64(math.MinInt64) // largest key of the ranges before i
 	for i, r := range ranges {
 		// The ranges are ordered by lo, so the next one starts first.

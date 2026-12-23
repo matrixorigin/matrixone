@@ -290,7 +290,7 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.columnUsesReady = false
 
 	tableScan.releaseLocalDomains()
-	tableScan.ctr.having.free()
+	tableScan.ctr.having.free(proc)
 	tableScan.ctr.selection.free(tableScan.mp(proc))
 	if tableScan.ctr.buf != nil {
 		// The output vectors were created with the scan's output pool.

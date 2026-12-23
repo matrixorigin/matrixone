@@ -55,11 +55,15 @@ func aggOverScan(t *testing.T, sql string) (agg, scan *plan.Node) {
 func TestGroupHavingOfScanShapes(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string
-		aggs int // -1: the scan cannot apply HAVING
+		aggs int // aggregates HAVING reads; -1: the scan cannot apply it
 	}{
 		{"select l_orderkey from lineitem group by l_orderkey having sum(l_quantity) > 300", 1},
-		{"select l_orderkey, max(l_shipdate) from lineitem where l_partkey > 5 group by l_orderkey having count(*) < 3", 2},
-		{"select l_orderkey, min(l_shipdate) from lineitem group by l_orderkey having sum(l_quantity) - min(l_quantity) > 3 or not count(l_partkey) = 2", 4},
+		{"select l_orderkey, max(l_shipdate) from lineitem where l_partkey > 5 group by l_orderkey having count(*) < 3", 1},
+		{"select l_orderkey, min(l_shipdate) from lineitem group by l_orderkey having sum(l_quantity) - min(l_quantity) > 3 or not count(l_partkey) = 2", 3},
+		{"select l_orderkey from lineitem group by l_orderkey having cast(max(l_partkey) as decimal(20,0)) > 2", 1},
+		{"select l_orderkey from lineitem group by l_orderkey having cast(max(l_partkey) as decimal(1,0)) > 2", -1},
+		{"select l_orderkey from lineitem group by l_orderkey having cast(max(l_partkey) as signed) > 2", 1},
+		{"select l_orderkey from lineitem group by l_orderkey having cast(sum(l_quantity) as signed) > 2", -1},
 		{"select l_orderkey, sum(l_quantity) from lineitem group by l_orderkey", -1},
 		{"select l_partkey from lineitem group by l_partkey having sum(l_quantity) > 300", -1},
 		{"select l_linenumber from lineitem group by l_linenumber having sum(l_quantity) > 300", -1},
@@ -83,9 +87,14 @@ func TestGroupHavingOfScanShapes(t *testing.T) {
 			}
 			require.NotNil(t, spec)
 			require.Equal(t, "l_orderkey", scan.TableDef.Cols[spec.Key].Name)
-			// Every aggregate of the node, also those HAVING does not name.
-			require.Len(t, spec.Aggs, tc.aggs)
 			require.Len(t, spec.Aggs, len(agg.AggList))
+			read := 0
+			for _, a := range spec.Aggs {
+				if a.Op != table_scan.RunUnused {
+					read++
+				}
+			}
+			require.Equal(t, tc.aggs, read)
 		})
 	}
 }
