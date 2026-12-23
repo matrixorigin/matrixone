@@ -1,0 +1,136 @@
+# Copyright 2026 Matrix Origin
+# Licensed under the Apache License, Version 2.0.
+import asyncio
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession, create_async_engine
+from sqlalchemy.orm import declarative_base
+
+from matrixone import AsyncClient, Client
+from matrixone.async_client import AsyncResultSet
+from matrixone.client import ResultSet
+from matrixone.session import AsyncSession, Session
+
+
+@pytest.mark.parametrize('result_type', [ResultSet, AsyncResultSet])
+def test_cursor_consumers_share_position(result_type):
+    rows = result_type(['id'], [(1,), (2,), (3,), (4,)])
+    assert rows.fetchone() == (1,)
+    iterator = iter(rows)
+    assert next(iterator) == (2,)
+    assert rows.fetchmany(1) == [(3,)]
+    assert list(rows) == [(4,)]
+    assert list(iterator) == rows.fetchall() == list(rows) == []
+
+
+def model(base):
+    class Item(base):
+        __tablename__ = 'order'
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column('stored', sa.Integer)
+
+    return Item
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_metadata_lifecycle(explicit):
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    base = declarative_base() if explicit else client.Base
+    model(base)
+    args = (base,) if explicit else ()
+    assert base is not Client().Base
+    assert client.create_all(*args) is client
+    assert sa.inspect(client._engine).has_table('order')
+    assert client.drop_all(*args) is client
+    assert not sa.inspect(client._engine).has_table('order')
+    client.drop_all(*args)
+    client._engine.dispose()
+
+
+def test_drop_failure_is_visible():
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    base = declarative_base()
+    model(base)
+    client.create_all(base)
+
+    @sa.event.listens_for(client._engine, 'before_cursor_execute')
+    def reject_drop(conn, cursor, statement, *args):
+        if statement.strip().startswith('DROP'):
+            raise RuntimeError('drop rejected')
+
+    with pytest.raises(RuntimeError, match='drop rejected'):
+        client.drop_all(base)
+    client._engine.dispose()
+
+
+def test_session_identity_and_commit():
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    base = declarative_base()
+    item = model(base)
+    client.create_all(base)
+    with client._engine.begin() as conn:
+        conn.execute(item.__table__.insert(), {'id': 1, 'stored': 10})
+    with client.session() as session:
+        obj = session.query(item).filter_by(id=1).first()
+        assert sa.inspect(obj).persistent and sa.orm.object_session(obj) is session
+        obj.value = 77
+        assert session.query(item).one() is obj
+        assert obj.value == 77
+    with Session(bind=client._engine, client=client) as session:
+        obj = session.query(item).all()[0]
+        assert obj is session.execute(sa.select(item)).scalar_one()
+        assert obj.value == 77
+        assert session.query(item.value).first()[0] == 77
+        obj.value = 99
+        session.rollback()
+        assert session.query(item).first().value == 77
+    client._engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_lifecycle():
+    client = AsyncClient()
+    client._engine = create_async_engine('sqlite+aiosqlite://')
+    try:
+        item = model(client.Base)
+        await client.create_all()
+        async with client.session() as session:
+            session.add(item(id=1, value=10))
+        async with client.session() as session:
+            obj = await session.query(item).filter_by(id=1).first()
+            assert sa.inspect(obj).persistent
+            obj.value = 77
+        async with client.session() as session:
+            assert (await session.execute(sa.select(item.value))).scalar_one() == 77
+        await client.drop_all()
+        async with client._engine.connect() as conn:
+            assert not await conn.run_sync(lambda c: sa.inspect(c).has_table('order'))
+    finally:
+        await client._engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('statement', ['SELECT 1', sa.select(1), None])
+async def test_async_session_deadline_cancels_operation(monkeypatch, statement):
+    stopped = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        try:
+            await asyncio.sleep(1)
+        finally:
+            stopped.set()
+
+    client = AsyncClient(query_timeout=0.03)
+    async with AsyncSession(client=client) as session:
+        monkeypatch.setattr(SAAsyncSession, 'execute', blocked)
+        monkeypatch.setattr(session, 'connection', blocked)
+        with pytest.raises(asyncio.TimeoutError):
+            if statement is None:
+                await session.execute_driver('SELECT 1')
+            else:
+                await session.execute(statement)
+        assert stopped.is_set()

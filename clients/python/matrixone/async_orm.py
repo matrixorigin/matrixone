@@ -83,6 +83,10 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
 
     async def all(self) -> List:
         sql, params = self._build_sql()
+        statement = self._session_statement(sql, params)
+        if statement is not None:
+            result = await self.transaction_wrapper.execute(statement)
+            return result.scalars().all()
         return self._materialize(await self._execute(sql, params))
 
     async def first(self) -> Optional:

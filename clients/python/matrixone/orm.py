@@ -1520,6 +1520,23 @@ class BaseMatrixOneQuery:
             return rows[0][0]
         return getattr(rows[0], next(iter(self._columns)))
 
+    def _session_statement(self, sql, params):
+        # Historical rows must never populate the live session identity map.
+        if self.transaction_wrapper is None or not self._is_sqlalchemy_model:
+            return None
+        if self._projection or self._snapshot_name:
+            return None
+
+        from sqlalchemy import select
+        from ._session_execution import session_literal, deferred_literal_options
+
+        literal = session_literal(self.client, sql, params)
+        # Match the builder's SELECT list positionally, including renamed
+        # attributes. SQLAlchemy owns loading, type conversion and identity.
+        source = literal.columns(*self._columns.values())
+        statement = select(self.model_class).from_statement(source)
+        return statement.execution_options(**deferred_literal_options(literal).get('execution_options', {}))
+
     def _materialize(self, result):
         rows = result.rows if hasattr(result, 'rows') else result.fetchall()
         if not rows:
@@ -1658,6 +1675,9 @@ class MatrixOneQuery(BaseMatrixOneQuery):
 
     def all(self) -> List:
         sql, params = self._build_sql()
+        statement = self._session_statement(sql, params)
+        if statement is not None:
+            return self.transaction_wrapper.execute(statement).scalars().all()
         return self._materialize(self._execute(sql, params))
 
     def first(self) -> Optional:

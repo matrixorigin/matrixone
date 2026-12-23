@@ -22,6 +22,10 @@ vector operations, and fulltext search.
 
 from __future__ import annotations
 
+import asyncio
+from functools import wraps
+
+from ._connection_options import positive_timeout
 from ._telemetry import observe, pool_wait
 from ._utils import result_returns_rows
 
@@ -634,6 +638,19 @@ class Session(SQLAlchemySession):
         return self
 
 
+def _session_deadline(operation):
+    """Cancel session work outside the driver error translation boundary."""
+
+    @wraps(operation)
+    async def bounded(self, *args, **kwargs):
+        if self.client is None:
+            return await operation(self, *args, **kwargs)
+        timeout = positive_timeout(self.client.query_timeout, 'query_timeout')
+        return await asyncio.wait_for(operation(self, *args, **kwargs), timeout)
+
+    return bounded
+
+
 class AsyncSession(SQLAlchemyAsyncSession):
     """Asynchronous SQLAlchemy session with MatrixOne managers.
 
@@ -731,6 +748,7 @@ class AsyncSession(SQLAlchemyAsyncSession):
         self.export = AsyncExportManager(self)
 
     @observe('session')
+    @_session_deadline
     async def execute_driver(self, sql, params=None):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
@@ -753,6 +771,7 @@ class AsyncSession(SQLAlchemyAsyncSession):
             raise classified from error
 
     @observe('session')
+    @_session_deadline
     async def execute(self, sql_or_stmt, params: Optional[Tuple] = None, **kwargs):
         """
         Execute SQL or SQLAlchemy statement within async session.

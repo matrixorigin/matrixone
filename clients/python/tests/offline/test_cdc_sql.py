@@ -364,7 +364,7 @@ class TestCDCManagerSQLGeneration:
 
         calls = self.mock_client.execute.call_args_list
         assert len(calls) == 2
-        assert f"task_name = '{task_name.replace(chr(39), chr(39) * 2)}'" in calls[0].args[0]
+        assert f"task_name = '{task_name.lower().replace(chr(39), chr(39) * 2)}'" in calls[0].args[0]
         assert calls[1] == call("SHOW CDC ALL")
 
     @pytest.mark.parametrize("task_name", ["", None])

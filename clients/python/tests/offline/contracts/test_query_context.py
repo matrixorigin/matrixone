@@ -85,6 +85,12 @@ def connect_owner_to_rows(owner, rows):
 
     def dispatch(sql, parameters=None):
         calls.append(sql)
+        if not isinstance(sql, str):
+            # ORM loads need a real identity map, including for async callers
+            # using this synchronous SQLite fixture.
+            session = owner.sync_session if isinstance(owner, AsyncSession) else owner
+            session.bind = rows
+            return type(session).execute(session, sql)
         result = rows.exec_driver_sql(sql, tuple(parameters or ()))
         return ResultSet(list(result.keys()), result.all())
 

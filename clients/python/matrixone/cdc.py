@@ -349,7 +349,7 @@ class BaseCDCManager:
             "WHERE account_id = current_account_id()"
         )
         if task_name:
-            base_sql += f" AND task_name = {sql_literal(task_name)}"
+            base_sql += f" AND task_name = {sql_literal(task_name.lower())}"
         return base_sql
 
     @staticmethod
@@ -361,7 +361,7 @@ class BaseCDCManager:
             "WHERE w.account_id = current_account_id()"
         )
         if task_name:
-            base_sql += f" AND t.task_name = {sql_literal(task_name)}"
+            base_sql += f" AND t.task_name = {sql_literal(task_name.lower())}"
         return base_sql
 
     #: Catalog relations read directly by the manager. A tenant that cannot see
@@ -547,10 +547,11 @@ class BaseCDCManager:
         Fields outside that public contract remain ``None`` instead of requiring
         catalog privileges that ordinary tenants do not have.
         """
+        key = task_name.lower() if task_name is not None else None
         tasks: List[CDCTaskInfo] = []
         for row in rows or []:
             task_id, name, source_uri, sink_uri, state, err_msg, checkpoint, snapshot_ts = row
-            if task_name is not None and name != task_name:
+            if key is not None and name.lower() != key:
                 continue
             source_uri, _ = _endpoint(source_uri)
             sink_uri, sink_type = _endpoint(sink_uri)

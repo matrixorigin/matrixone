@@ -111,17 +111,21 @@ def _render_wrapped_literals(connection, statement, multiparams, params, executi
         raise
 
 
+def session_literal(client, sql, params):
+    """Build a literal once for both raw execution and ORM from_statement."""
+    if client is not None and params is not None and '\\' in sql:
+        # Resolve SQL mode only after the session has selected a connection.
+        return _LiteralSQL(sql, client, params)
+    return _LiteralSQL(client._substitute_parameters(sql, params) if client is not None else sql)
+
+
 def execute_session_sql(
     parent_execute, sql, *, bind_arguments=None, execution_options=None, client=None, params=None, **kwargs
 ):
+    statement = session_literal(client, sql, params)
     options = dict(execution_options or {})
-    if client is not None and params is not None and '\\' in sql:
-        # Keep mode-sensitive SQL unrendered until the parent has selected its
-        # actual connection. No eager Session.connection() or duplicate routing.
-        statement = _LiteralSQL(sql, client, params)
+    if statement._literal_client is not None:
         options['_matrixone_deferred_literals'] = True
-    else:
-        statement = _LiteralSQL(client._substitute_parameters(sql, params) if client is not None else sql)
     return parent_execute(
         statement,
         bind_arguments=dict(bind_arguments) if bind_arguments is not None else None,

@@ -18,7 +18,6 @@ MatrixOne Client - Basic implementation
 
 from __future__ import annotations
 
-import operator
 
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -33,7 +32,7 @@ from sqlalchemy.orm import Session as SQLAlchemySession
 from ._telemetry import observe, pool_wait
 from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
 from .account import AccountManager
-from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
+from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor, BufferedResult
 from .branch import BranchManager
 from .cdc import CDCManager
 from .clone import CloneManager
@@ -2502,14 +2501,10 @@ class Client(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
-        base_class.metadata.create_all(self._engine)
+        metadata = self._schema_metadata(base_class)
+        metadata.create_all(self._engine)
         return self
 
     def drop_all(self, base_class=None):
@@ -2518,24 +2513,10 @@ class Client(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
-        # Get all table names from the metadata
-        table_names = list(base_class.metadata.tables.keys())
-
-        # Drop each table individually using direct SQL for better compatibility
-        for table_name in table_names:
-            try:
-                self.execute(f"DROP TABLE IF EXISTS {table_name}")
-            except Exception as e:
-                # Log the error but continue with other tables
-                print(f"Warning: Failed to drop table {table_name}: {e}")
-
+        metadata = self._schema_metadata(base_class)
+        metadata.drop_all(self._engine)
         return self
 
     def get_secondary_index_tables(self, table_name: str, database_name: str = None) -> List[str]:
@@ -2739,7 +2720,7 @@ class Client(BaseMatrixOneClient):
         self.disconnect()
 
 
-class ResultSet:
+class ResultSet(BufferedResult):
     """
     Result set wrapper for query results from MatrixOne database operations.
 
@@ -2785,53 +2766,6 @@ class ResultSet:
     Note: This class is automatically created by the Client's execute() method
     and provides a consistent interface for all query results.
     """
-
-    def __init__(self, columns: List[str], rows: List[Tuple[Any, ...]], affected_rows: int = 0):
-        self.columns = columns
-        self.rows = rows
-        self.affected_rows = affected_rows
-        self._cursor = 0  # Track current position in result set
-
-    def fetchall(self) -> List[Tuple[Any, ...]]:
-        """Fetch all remaining rows"""
-        remaining_rows = self.rows[self._cursor :]
-        self._cursor = len(self.rows)
-        return remaining_rows
-
-    def fetchone(self) -> Optional[Tuple[Any, ...]]:
-        """Fetch one row"""
-        if self._cursor < len(self.rows):
-            row = self.rows[self._cursor]
-            self._cursor += 1
-            return row
-        return None
-
-    def fetchmany(self, size: int = 1) -> List[Tuple[Any, ...]]:
-        """Fetch many rows"""
-        size = operator.index(size)
-        if size < 0:
-            raise ValueError('size must be non-negative')
-        start = self._cursor
-        end = min(start + size, len(self.rows))
-        rows = self.rows[start:end]
-        self._cursor = end
-        return rows
-
-    def scalar(self) -> Any:
-        """Get scalar value (first column of first row)"""
-        if self.rows and self.columns:
-            return self.rows[0][0]
-        return None
-
-    def keys(self):
-        """Get column names"""
-        return iter(self.columns)
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def __len__(self):
-        return len(self.rows)
 
 
 class SnapshotClient:

@@ -775,6 +775,19 @@ if client.check_version_compatibility('3.0.0', '>='):
     print("Backend supports 3.0.0+ features")
 ```
 
+### Model and result lifetimes
+
+Define models on `client.Base` to use `client.create_all()` and `client.drop_all()`.
+Each client owns its own metadata. If your application already has a declarative
+base, pass it explicitly to both methods. A failed drop raises an exception.
+
+A full model loaded by `session.query(Model).first()` or `.all()` participates in
+the session identity map. Changes are flushed on commit. Projections and
+historical snapshot reads stay outside that identity map.
+
+Iteration, `fetchone()`, `fetchmany()` and `fetchall()` share one forward-only
+position on SDK result sets. Use `result.rows` to revisit the buffered rows.
+
 ## MatrixOne Version Support
 
 The SDK uses MatrixOne 4.2.9 as its common behavior baseline and targets official
