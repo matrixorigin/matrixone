@@ -114,11 +114,11 @@ func (s *service) checkStartupCatalog(ctx context.Context) error {
 					return err
 				}
 			}
-			current, err := versions.GetLatestVersion(txn)
+			current, ready, err := versions.GetStartupVersions(txn)
 			if err != nil {
 				return err
 			}
-			if err := checkReadyCatalog(current, target); err != nil {
+			if err := checkReadyCatalog(ready, target); err != nil {
 				return err
 			}
 			if !current.IsReady() || current.Version != target.Version || current.VersionOffset != target.VersionOffset ||

@@ -1194,6 +1194,7 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 		pool := mpool.MustNewZero()
 		defer func() { require.Zero(t, pool.CurrNB()) }()
 		var latest versions.Version
+		var older []versions.Version
 		checks := 0
 		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 			switch {
@@ -1211,16 +1212,22 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 				return executor.Result{}, nil
 			case strings.Contains(sql, "from mo_version order by"):
 				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType(), types.T_uint32.ToType(), types.T_int32.ToType()}, pool)
-				res.NewBatchWithRowCount(1)
-				executor.AppendStringRows(res, 0, []string{latest.Version})
-				executor.AppendFixedRows(res, 1, []uint32{latest.VersionOffset})
-				executor.AppendFixedRows(res, 2, []int32{latest.State})
+				rows := []versions.Version{latest}
+				if !strings.Contains(sql, "limit 1") {
+					rows = append(rows, older...)
+				}
+				for _, v := range rows {
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(res, 0, []string{v.Version}))
+					require.NoError(t, executor.AppendFixedRows(res, 1, []uint32{v.VersionOffset}))
+					require.NoError(t, executor.AppendFixedRows(res, 2, []int32{v.State}))
+				}
 				return res.GetResult(), nil
 			default:
 				return executor.Result{}, fmt.Errorf("unexpected SQL %s", sql)
 			}
 		})
-		svc := NewService("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec)
+		svc := NewService("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, WithStartupTenantRepair(false))
 		defer svc.Close()
 		latest = versions.Version{Version: svc.GetFinalVersion(), VersionOffset: uint32(svc.GetFinalVersionOffset()), State: versions.StateReady}
 		require.NoError(t, svc.Bootstrap(t.Context()))
@@ -1232,7 +1239,24 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		require.ErrorIs(t, retryRun(ctx, nil, "check", func(context.Context) error { return errors.Join(err, errors.New("rollback")) }), err)
-		latest.Version = "4.0.5"
+		// With automatic upgrades disabled only the synchronous gate runs.
+		// An interrupted later upgrade must not mask an incompatible Ready row.
+		newer := latest
+		latest.State = versions.StateCreated
+		latest.VersionOffset++
+		older = []versions.Version{newer}
+		require.ErrorContains(t, svc.Bootstrap(t.Context()), "newer catalog")
+
+		// A supported upgrade can resume, but an older creation timestamp
+		// does not make a higher completed version safe. Compare numerically.
+		latest.VersionOffset = uint32(svc.GetFinalVersionOffset())
+		older[0].VersionOffset = 5
 		require.NoError(t, svc.Bootstrap(t.Context()))
+		older = append(older, versions.Version{Version: "4.0.10", State: versions.StateReady})
+		require.ErrorContains(t, svc.Bootstrap(t.Context()), "4.0.10")
+		older = nil
+		latest = versions.Version{Version: "4.0.5", VersionOffset: newer.VersionOffset, State: versions.StateReady}
+		require.NoError(t, svc.Bootstrap(t.Context()))
+		require.Equal(t, 2, checks)
 	})
 }
