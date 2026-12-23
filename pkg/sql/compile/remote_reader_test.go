@@ -143,17 +143,33 @@ func TestBuildReadersChoosesOwnerByScanPlacement(t *testing.T) {
 		cnCount            int32
 		wantRelationCalls  int
 		wantBlockReadCalls int
+		wantPartialScope   bool
 	}{
+		{
+			name:              "local single-CN scope owns complete relation data",
+			cnCount:           1,
+			wantRelationCalls: 1,
+			wantPartialScope:  false,
+		},
 		{
 			name:              "local scope reads complete relation data",
 			cnCount:           2,
 			wantRelationCalls: 1,
+			wantPartialScope:  true,
+		},
+		{
+			name:               "remote scope with unknown CN count stays partial",
+			isRemote:           true,
+			cnCount:            0,
+			wantBlockReadCalls: 1,
+			wantPartialScope:   true,
 		},
 		{
 			name:               "distributed remote scope reads persisted blocks",
 			isRemote:           true,
 			cnCount:            2,
 			wantBlockReadCalls: 1,
+			wantPartialScope:   true,
 		},
 	}
 
@@ -223,6 +239,12 @@ func TestBuildReadersChoosesOwnerByScanPlacement(t *testing.T) {
 					require.Equal(t, 1, ranges.rangesCalls)
 					require.Equal(t, test.wantRelationCalls, captureRelation.buildReadersCalls)
 					require.Equal(t, test.wantBlockReadCalls, captureEngine.buildBlockReadersCalls)
+					if test.wantRelationCalls > 0 {
+						require.Equal(t, test.wantPartialScope, readutil.IsPartialScanScope(captureRelation.ctx))
+					}
+					if test.wantBlockReadCalls > 0 {
+						require.Equal(t, test.wantPartialScope, readutil.IsPartialScanScope(captureEngine.readerContext))
+					}
 				} else {
 					require.Nil(t, scope.NodeInfo.Data)
 					require.Zero(t, ranges.rangesCalls)
@@ -386,6 +408,7 @@ func TestDecodedRemoteScopePreservesReaderContract(t *testing.T) {
 				firstBlock := captureRelation.readerRelData.GetBlockInfo(0)
 				require.True(t, firstBlock.IsMemBlk())
 			}
+			require.Equal(t, test.partitionedMultiCN, readutil.IsPartialScanScope(readerContext))
 			require.Equal(t, test.wantMembershipFilter, readerHint.MembershipFilterBytes)
 			accountID, err := defines.GetAccountId(readerContext)
 			require.NoError(t, err)
