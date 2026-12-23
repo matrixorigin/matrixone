@@ -66,6 +66,11 @@ func NewByteRangeSampler(limit int) *ByteRangeSampler {
 	return &ByteRangeSampler{limit: limit, rows: make([]byteRangeRow, 0, limit)}
 }
 
+// NewPart returns an empty sampler for some of the rows, to be merged later.
+func (s *ByteRangeSampler) NewPart() *ByteRangeSampler {
+	return NewByteRangeSampler(s.limit)
+}
+
 // ByteRangePriority is independent of both row admission and column values.
 func ByteRangePriority(seed [32]byte, identity types.Rowid) [16]byte {
 	// Preserve hash128 framing without its interface-induced allocations in
@@ -109,6 +114,29 @@ func (s *ByteRangeSampler) Observe(priority [16]byte, identity, value []byte, nu
 	if !null {
 		row.length = uint8(copy(row.value[:], value))
 	}
+	s.keep(row)
+	return nil
+}
+
+// Merge adds a sample of other rows of the same snapshot, taken with the same
+// limit. A row among the smallest priorities of all rows is also among those of
+// its own part, so the result does not depend on how the rows were divided.
+func (s *ByteRangeSampler) Merge(other *ByteRangeSampler) error {
+	if s == nil || other == nil || s == other || s.limit != other.limit ||
+		math.MaxUint64-s.observed < other.observed {
+		return ErrAccumulatorState
+	}
+	s.observed += other.observed
+	for i := range other.rows {
+		if len(s.rows) < s.limit || byteRangeLess(&other.rows[i], &s.rows[0]) {
+			s.keep(other.rows[i])
+		}
+	}
+	return nil
+}
+
+// keep adds a row to the heap, or replaces the row with the largest priority.
+func (s *ByteRangeSampler) keep(row byteRangeRow) {
 	if len(s.rows) < s.limit {
 		s.rows = append(s.rows, row)
 		for child := len(s.rows) - 1; child > 0; {
@@ -119,7 +147,7 @@ func (s *ByteRangeSampler) Observe(priority [16]byte, identity, value []byte, nu
 			s.rows[parent], s.rows[child] = s.rows[child], s.rows[parent]
 			child = parent
 		}
-		return nil
+		return
 	}
 	s.rows[0] = row
 	for parent := 0; ; {
@@ -136,7 +164,6 @@ func (s *ByteRangeSampler) Observe(priority [16]byte, identity, value []byte, nu
 		s.rows[parent], s.rows[child] = s.rows[child], s.rows[parent]
 		parent = child
 	}
-	return nil
 }
 
 func (s *ByteRangeSampler) Distribution(population uint64) *statsinfo.ByteRangeDistribution {
