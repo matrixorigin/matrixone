@@ -25,16 +25,19 @@ restore account protected_b {snapshot='managed_snap'};
 -- @session:id=3&user=protected_a:adm&password=111
 -- Both creators use the same names. Only the tenant's copies are mutable here.
 drop pitr if exists managed_policy;
-create pitr managed_policy for account range 1 'h';
+create pitr managed_policy for account range 4 'h';
 drop snapshot if exists managed_snap;
 insert into protected_db.t values (2);
 create snapshot managed_snap for account;
 -- @ignore:1,2
+-- @sortkey:9
 show pitr;
 -- @ignore:1
+-- @sortkey:6
 show snapshots;
 alter pitr managed_policy range 3 'h';
 -- @ignore:1,2
+-- @sortkey:9
 show pitr where pitr_name = 'managed_policy';
 -- @ignore:1,2
 show pitr where creator_account = 'sys';

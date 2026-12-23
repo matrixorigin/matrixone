@@ -19,13 +19,13 @@ SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME   
 restore account protected_b {snapshot='managed_snap'};
 internal error: find 0 snapshot records by name(managed_snap), expect only 1
 drop pitr if exists managed_policy;
-create pitr managed_policy for account range 1 'h';
+create pitr managed_policy for account range 4 'h';
 drop snapshot if exists managed_snap;
 insert into protected_db.t values (2);
 create snapshot managed_snap for account;
 show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
-managed_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    1    h    protected_a
+managed_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    4    h    protected_a
 managed_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    2    h    sys
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
