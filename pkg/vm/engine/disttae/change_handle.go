@@ -706,6 +706,7 @@ func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx conte
 		debugLabel := engine.CollectChangesDebugLabelFromContext(ctx)
 		retainRowID := engine.RetainRowIDFromContext(ctx)
 		seqnums := append([]uint16(nil), snapshotTbl.seqnums...)
+		logicalTypes := append([]types.Type(nil), snapshotTbl.typs...)
 		from, to := h.currentPSFrom, h.currentPSTo
 		h.currentChangeHandle = &deferredChangesHandle{build: func(nextCtx context.Context) (engine.ChangesHandle, error) {
 			nextCtx = engine.WithChangeRangeLimit(nextCtx, limit)
@@ -716,7 +717,7 @@ func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx conte
 			nextCtx = h.withReplayOptions(nextCtx)
 			return logtailreplay.NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 				nextCtx, state, from, to, h.skipDeletes, objectio.BlockMaxRows,
-				snapshotTbl.primarySeqnum, snapshotTbl.primaryIdx, seqnums, h.mp, h.fs,
+				snapshotTbl.primarySeqnum, snapshotTbl.primaryIdx, seqnums, logicalTypes, h.mp, h.fs,
 			)
 		}}
 		return nil
