@@ -478,6 +478,54 @@ func TestUpdateIndexLookupBuildSidePreservesNarrowTarget(t *testing.T) {
 	require.Less(t, targetScan.Stats.Rowsize, probe.Stats.Rowsize)
 }
 
+func TestUpdateNextvalAssignmentIsAboveLimit(t *testing.T) {
+	newOptimizer := func() Optimizer {
+		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		addIndexHintChoiceTableForTest(mock)
+		mock.ctxt.tables["index_hint_t"].Indexes = nil
+		return mock
+	}
+	logicPlan, err := runOneStmt(newOptimizer(), t, "UPDATE index_hint_t SET a = NEXTVAL('s') LIMIT 1")
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	require.NotNil(t, query)
+
+	assignmentNodes := make([]int32, 0, 1)
+	limitNodes := make([]int32, 0, 1)
+	for nodeID, node := range query.Nodes {
+		if node.Limit != nil {
+			limitNodes = append(limitNodes, int32(nodeID))
+		}
+		for _, expr := range node.ProjectList {
+			if exprContainsFunc(expr, "nextval") {
+				assignmentNodes = append(assignmentNodes, int32(nodeID))
+				break
+			}
+		}
+	}
+	require.Len(t, assignmentNodes, 1)
+	require.Len(t, limitNodes, 1)
+	assignmentNodeID := assignmentNodes[0]
+	limitNodeID := limitNodes[0]
+	require.NotEqual(t, assignmentNodeID, limitNodeID,
+		"the volatile assignment must not be evaluated by the LIMIT-owning projection")
+
+	var reachesLimit func(int32) bool
+	reachesLimit = func(nodeID int32) bool {
+		if nodeID == limitNodeID {
+			return true
+		}
+		for _, childID := range query.Nodes[nodeID].Children {
+			if reachesLimit(childID) {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, reachesLimit(assignmentNodeID),
+		"the assignment projection must consume only rows admitted by LIMIT")
+}
+
 func TestSequentialUpdateProjectionLimit(t *testing.T) {
 	require.True(t, withinSequentialUpdateProjectionLimit(3, 3))
 	require.True(t, withinSequentialUpdateProjectionLimit(4096, 31))
