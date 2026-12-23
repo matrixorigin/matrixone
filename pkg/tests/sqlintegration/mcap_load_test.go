@@ -311,6 +311,105 @@ func repeatMCAPMessages(t *testing.T, recording []byte, repeats int) []byte {
 	return append(result, recording[:8]...)
 }
 
+func TestMCAPSQLUnsignedDecimalProjection(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists mcap_unsigned")
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+
+		// The independent fixture has exactly one /a message. Drop its optional
+		// CRC and summary, then rebuild the message extent for each input scalar.
+		data, err := os.ReadFile(filepath.Join("..", "..", "sql", "colexec", "external", "testdata", "mcap", "routing", "matched", "a.mcap"))
+		require.NoError(t, err)
+		fixture := repeatMCAPMessages(t, data, 1)
+		original := []byte(`{"x":5}`)
+		start := bytes.Index(fixture, original)
+		require.GreaterOrEqual(t, start, 31)
+		require.Equal(t, byte(0x05), fixture[start-31])
+		require.EqualValues(t, 22+len(original), binary.LittleEndian.Uint64(fixture[start-30:start-22]))
+		path := filepath.Join(t.TempDir(), "decimal.mcap")
+		writePayload := func(payload string) {
+			t.Helper()
+			file := append(bytes.Clone(fixture[:start]), payload...)
+			file = append(file, fixture[start+len(original):]...)
+			binary.LittleEndian.PutUint64(file[start-30:start-22], uint64(22+len(payload)))
+			require.NoError(t, os.WriteFile(path, file, 0600))
+		}
+		writePayload(string(original))
+		source := fmt.Sprintf("infile {'filepath'='%s','format'='mcap'", path)
+		exec("create database mcap_unsigned")
+		exec("use mcap_unsigned")
+		for _, width := range []int{10, 30, 65} {
+			exec(fmt.Sprintf("create external table u%d(x decimal(%d,2) unsigned) ", width, width) + source + ",'topic'='/a'}")
+			exec(fmt.Sprintf("create external table s%d(x decimal(%d,2)) ", width, width) + source + ",'topic'='/a'}")
+		}
+		for _, tc := range []struct {
+			payload, want string
+			negative      bool
+			null          bool
+		}{
+			{payload: `{"x":-1.25}`, want: "-1.25", negative: true},
+			{payload: `{"x":"-1.25"}`, want: "-1.25", negative: true},
+			{payload: `{"x":-0.0001}`, want: "0.00", negative: true},
+			{payload: `{"x":"-1e-10"}`, want: "0.00", negative: true},
+			{payload: `{"x":"-0x0e"}`, want: "-14.00", negative: true},
+			{payload: `{"x":1.25}`, want: "1.25"},
+			{payload: `{"x":"1.25"}`, want: "1.25"},
+			{payload: `{"x":"1e-2"}`, want: "0.01"},
+			{payload: `{"x":0}`, want: "0.00"},
+			{payload: `{"x":-0.00}`, want: "0.00"},
+			{payload: `{"x":"-0e2"}`, want: "0.00"},
+			{payload: `{"x":"-0x0"}`, want: "0.00"},
+			{payload: `{"x":null}`, null: true},
+			{payload: `{}`, null: true},
+		} {
+			writePayload(tc.payload)
+			for _, width := range []int{10, 30, 65} {
+				var signed, unsigned sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select x from s%d", width)).Scan(&signed), tc.payload)
+				require.Equal(t, sql.NullString{String: tc.want, Valid: !tc.null}, signed, tc.payload)
+				err := conn.QueryRowContext(ctx, fmt.Sprintf("select x from u%d", width)).Scan(&unsigned)
+				if tc.negative {
+					require.ErrorContains(t, err, "MCAP", "decimal(%d,2) unsigned, %s", width, tc.payload)
+				} else {
+					require.NoError(t, err, tc.payload)
+					require.Equal(t, signed, unsigned, tc.payload)
+				}
+			}
+		}
+		// SELECT always validates the declared domain; LOAD must still deliver
+		// the original text to the assignment cast, including lenient clipping.
+		exec("create table dst(x decimal(10,2) unsigned)")
+		writePayload(`{"x":-0.0001}`)
+		load := "load data " + source + "} into table dst from '/a'"
+		exec("set session sql_mode='STRICT_ALL_TABLES'")
+		_, err = conn.ExecContext(ctx, load)
+		require.ErrorContains(t, err, "Out of range value")
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst").Scan(&count))
+		require.Zero(t, count)
+		exec("set session sql_mode=''")
+		var value string
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select x from u10").Scan(&value), "MCAP")
+		exec(load)
+		require.NoError(t, conn.QueryRowContext(ctx, "select x from dst").Scan(&value))
+		require.Equal(t, "0.00", value)
+	})
+}
+
 func TestMCAPSQLAdversarial(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)

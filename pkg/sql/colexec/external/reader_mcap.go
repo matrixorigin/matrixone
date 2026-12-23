@@ -346,6 +346,12 @@ func bindMCAPField(param *ExternalParam, proc *process.Process, field string, co
 		return nil, err
 	}
 	validateText := mcapTextValidator(typ)
+	// DECIMAL's unsigned domain lives in plan.Type, not its physical vector
+	// type. SELECT has no assignment cast to enforce that domain. LOAD keeps
+	// the existing text staging and assignment admission above.
+	if param.Extern.ExternType == int32(plan.ExternType_EXTERNAL_TB) && isAttributedDecimalStagingTarget(&col) {
+		validateText = validateMCAPUnsignedDecimal
+	}
 	return func(v *vector.Vector, _ *mcapMessage, value mcapJSONValue, mp *mpool.MPool, _ *int) error {
 		text, err := mcapScalarText(value.token)
 		if err != nil {
@@ -358,6 +364,28 @@ func bindMCAPField(param *ExternalParam, proc *process.Process, field string, co
 		}
 		return appendText(v, text, mp)
 	}, nil
+}
+
+func validateMCAPUnsignedDecimal(text string) error {
+	if !strings.HasPrefix(text, "-") {
+		return nil
+	}
+	// Check the original magnitude: a negative nonzero value can become
+	// zero when the decimal parser rounds to the requested precision/scale.
+	// The shared decimal parser also accepts hexadecimal text, where e/E
+	// is a digit rather than an exponent marker. Leave syntax and range
+	// validation to that parser, and admit negative representations of zero.
+	magnitude := text[1:]
+	nonzeroDigits := "123456789"
+	if strings.Contains(magnitude, "0x") {
+		nonzeroDigits += "abcdefABCDEF"
+	} else if end := strings.IndexAny(magnitude, "eE"); end >= 0 {
+		magnitude = magnitude[:end]
+	}
+	if strings.ContainsAny(magnitude, nonzeroDigits) {
+		return moerr.NewInvalidInputNoCtx("MCAP unsigned decimal range")
+	}
+	return nil
 }
 
 func mcapScalarText(t json.Token) (string, error) {
