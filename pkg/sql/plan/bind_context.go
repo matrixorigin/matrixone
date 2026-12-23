@@ -733,7 +733,7 @@ func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms
 		return nil
 	}
 	return moerr.NewNotSupportedf(bc.binder.GetContext(),
-		"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON %s = %s",
+		"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON with %s = %s and any other join columns",
 		col, usingOperandText(col, leftBindings), usingOperandText(col, rightBindings))
 }
 

@@ -42,6 +42,7 @@ select order_id from orders join customers using (customer);
 select a.id, b.id from a join b on a.e = b.e order by a.id;
 select a.id, b.id from a join b on a.s = b.s order by a.id;
 select a.id from a join b using (id) where a.e = b.e order by a.id;
+select a.id from a join b on a.id = b.id and a.e = b.e and a.s = b.s order by a.id;
 
 -- same numbering
 select a.id, t.id from a join same_list t using (e) order by a.id;
