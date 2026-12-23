@@ -213,6 +213,7 @@ func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
 		LockRows:             DeepCopyExpr(target.LockRows),
 		LockTableAtTheEnd:    target.LockTableAtTheEnd,
 		RequireExactRows:     target.RequireExactRows,
+		ForShare:             target.ForShare,
 		PartitionColIdxInBat: target.PartitionColIdxInBat,
 		HasPartitionCol:      target.HasPartitionCol,
 	}
@@ -842,6 +843,7 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 	case *plan.DataDefinition_AlterTable:
 		AlterTable := &plan.AlterTable{
 			Database:          df.AlterTable.Database,
+			RawSQL:            df.AlterTable.RawSQL,
 			TableDef:          DeepCopyTableDef(df.AlterTable.TableDef, true),
 			CopyTableDef:      DeepCopyTableDef(df.AlterTable.CopyTableDef, true),
 			IsClusterTable:    df.AlterTable.IsClusterTable,
@@ -899,6 +901,14 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 				AlterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AlterReplaceDef{
 						AlterReplaceDef: &plan.AlterReplaceDef{},
+					},
+				}
+			case *plan.AlterTable_Action_AlterAutoIncrement:
+				AlterTable.Actions[i] = &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_AlterAutoIncrement{
+						AlterAutoIncrement: &plan.AlterTableAutoIncrement{
+							NewOffset: act.AlterAutoIncrement.NewOffset,
+						},
 					},
 				}
 			}

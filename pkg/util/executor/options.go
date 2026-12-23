@@ -521,12 +521,14 @@ func (opts StatementOption) WithDisableDropIncrStatement() StatementOption {
 	return opts
 }
 
-func (opts StatementOption) KeepAutoIncrement() uint64 {
-	return opts.keepAutoIncrement
+func (opts StatementOption) KeepAutoIncrement() (uint64, uint32) {
+	return opts.keepAutoIncrement, opts.keepAutoIncrementEpoch
 }
 
-func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
-	opts.keepAutoIncrement = keep
+// The original catalog row is gone by the time the replacement is created.
+func (opts StatementOption) WithKeepAutoIncrement(tableID uint64, epoch uint32) StatementOption {
+	opts.keepAutoIncrement = tableID
+	opts.keepAutoIncrementEpoch = epoch
 	return opts
 }
 

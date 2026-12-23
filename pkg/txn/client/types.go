@@ -298,6 +298,16 @@ type TimestampWaiter interface {
 	LatestTS() timestamp.Timestamp
 }
 
+// StatementRollbackRegistrar lets transaction-private state participate in
+// workspace statement rollback. Capture runs once per key before mutation;
+// undo runs after the current statement's workspace writes are removed.
+// Checkpoints are discarded when the next statement begins. This is for
+// statement-local undo, including retries, of DDL-owned state (savepoint
+// rollback across DDL is unsupported).
+type StatementRollbackRegistrar interface {
+	RegisterStatementRollback(key any, capture func() func())
+}
+
 type Workspace interface {
 	Readonly() bool
 

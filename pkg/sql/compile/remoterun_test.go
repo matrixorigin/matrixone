@@ -493,6 +493,7 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		targets := restoredLock.CopyToPipelineTarget()
 		require.Len(t, targets, 1)
 		require.True(t, targets[0].LockTable)
+		require.False(t, targets[0].ForShare)
 		require.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
 	})
 
@@ -501,6 +502,7 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		original.AddLockTargetWithMode(43, nil, lockpb.LockMode_Shared, 0,
 			types.T_int64.ToType(), -1, -1, nil, false)
 		original.RequireExactRows(43)
+		original.MarkForShare(0)
 
 		restored := roundTrip(t, original)
 		defer restored.Release()
@@ -509,6 +511,7 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		targets := restoredLock.CopyToPipelineTarget()
 		require.Len(t, targets, 1)
 		require.True(t, targets[0].RequireExactRows)
+		require.True(t, targets[0].ForShare)
 		require.False(t, targets[0].LockTable)
 		require.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
 	})

@@ -122,6 +122,25 @@ func TestAutoIncrementEpochTransition(t *testing.T) {
 	require.Equal(t, uint32(math.MaxUint32), schema.Extra.AutoIncrEpoch)
 }
 
+func TestRenameColumnAutoIncrementEpochTransition(t *testing.T) {
+	schema := MockSchemaAll(3, 1)
+	auto := schema.ColDefs[0]
+	auto.AutoIncrement = true
+	oldName := auto.Name
+	require.NoError(t, schema.ApplyAlterTable(apipb.NewRenameColumnReq(0, 1, oldName, "renamed", uint32(auto.SeqNum))))
+	require.Equal(t, uint32(1), schema.Extra.AutoIncrEpoch)
+	require.NoError(t, schema.ApplyAlterTable(apipb.NewRenameColumnReq(0, 1, "renamed", oldName, uint32(auto.SeqNum))))
+	require.Equal(t, uint32(2), schema.Extra.AutoIncrEpoch, "ABA must not reuse the old cache generation")
+
+	plain := schema.ColDefs[1]
+	require.NoError(t, schema.ApplyAlterTable(apipb.NewRenameColumnReq(0, 1, plain.Name, "plain_renamed", uint32(plain.SeqNum))))
+	require.Equal(t, uint32(2), schema.Extra.AutoIncrEpoch)
+
+	schema.Extra.AutoIncrEpoch = math.MaxUint32
+	require.Error(t, schema.ApplyAlterTable(apipb.NewRenameColumnReq(0, 1, oldName, "overflow", uint32(auto.SeqNum))))
+	require.Equal(t, oldName, auto.Name, "failed overflow validation must not partially rename")
+}
+
 func TestSchemaExtraSerializationDoesNotMutateSchema(t *testing.T) {
 	schema := MockSchemaAll(3, 1)
 	schema.FromPublication = true

@@ -2157,6 +2157,12 @@ func TestSelectSharedLockMode(t *testing.T) {
 			require.Len(t, lockTargets, test.lockTargetCount)
 			for _, target := range lockTargets {
 				require.Equal(t, test.mode, target.Mode)
+				require.Equal(t, test.mode == lockpb.LockMode_Shared, target.ForShare)
+				data, err := DeepCopyLockTarget(target).Marshal()
+				require.NoError(t, err)
+				var restored plan.LockTarget
+				require.NoError(t, restored.Unmarshal(data))
+				require.Equal(t, target.ForShare, restored.ForShare)
 			}
 		})
 	}
@@ -5241,6 +5247,7 @@ func TestChildInsertLocksForeignKeyParentShared(t *testing.T) {
 		for _, target := range node.LockTargets {
 			if target.TableId == parentID && target.Mode == lockpb.LockMode_Shared {
 				found = true
+				require.False(t, target.ForShare)
 				lockNodeID = int32(nodeID)
 				assert.Equal(t, int32(0), target.PrimaryColRelPos)
 				require.Len(t, node.Children, 1)

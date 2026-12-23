@@ -258,7 +258,7 @@ type GlobalStats struct {
 		cond *sync.Cond
 
 		// statsInfoMap is the real stats info data.
-		statsInfoMap map[pb.StatsInfoKey]*pb.StatsInfo
+		statsInfoMap statsByTable[*pb.StatsInfo]
 	}
 
 	// updateWorkerFactor is the times of CPU number of this node
@@ -296,7 +296,7 @@ func NewGlobalStats(
 		queueWatcher: newQueueWatcher(),
 	}
 	s.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
-	s.mu.statsInfoMap = make(map[pb.StatsInfoKey]*pb.StatsInfo)
+	s.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
 	s.mu.cond = sync.NewCond(&s.mu)
 	for _, opt := range opts {
 		opt(s)
@@ -358,7 +358,7 @@ func (gs *GlobalStats) Close() {
 func (gs *GlobalStats) keyExists(key pb.StatsInfoKey) bool {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	_, ok := gs.mu.statsInfoMap[key]
+	_, ok := gs.mu.statsInfoMap.lookup(key)
 	return ok
 }
 
@@ -369,11 +369,7 @@ func (gs *GlobalStats) keyExists(key pb.StatsInfoKey) bool {
 func (gs *GlobalStats) RemoveTid(tableID uint64) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	for key := range gs.mu.statsInfoMap {
-		if key.TableID == tableID {
-			delete(gs.mu.statsInfoMap, key)
-		}
-	}
+	delete(gs.mu.statsInfoMap, tableID)
 	if gs.mu.cond != nil {
 		gs.mu.cond.Broadcast()
 	}
@@ -421,12 +417,12 @@ func (gs *GlobalStats) cacheRemoteInfoIfSubscribed(
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 
-	info, ok := gs.mu.statsInfoMap[key]
+	info, ok := gs.mu.statsInfoMap.lookup(key)
 	if ok && info != nil {
 		return info
 	}
 
-	gs.mu.statsInfoMap[key] = remoteInfo
+	gs.mu.statsInfoMap.set(key, remoteInfo)
 	if gs.mu.cond != nil {
 		gs.mu.cond.Broadcast()
 	}
@@ -443,7 +439,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 	}
 
 	gs.mu.Lock()
-	info, ok := gs.mu.statsInfoMap[key]
+	info, ok := gs.mu.statsInfoMap.lookup(key)
 	if ok && info != nil {
 		gs.mu.Unlock()
 		return info
@@ -514,7 +510,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 	defer gs.mu.Unlock()
 
 	// Recheck local cache after lock reacquired, another goroutine may have updated it.
-	info, ok = gs.mu.statsInfoMap[key]
+	info, ok = gs.mu.statsInfoMap.lookup(key)
 	if ok && info != nil {
 		return info
 	}
@@ -537,7 +533,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 				gs.enqueueStatsUpdate(wrapkey, true)
 			}()
 
-			info, ok = gs.mu.statsInfoMap[key]
+			info, ok = gs.mu.statsInfoMap.lookup(key)
 			if ok {
 				break
 			}
@@ -548,7 +544,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 			// Wait until stats info of the key is updated.
 			gs.mu.cond.Wait()
 
-			info, ok = gs.mu.statsInfoMap[key]
+			info, ok = gs.mu.statsInfoMap.lookup(key)
 		}
 	}
 	return info
@@ -827,11 +823,11 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 
-	stats := gs.mu.statsInfoMap[key]
+	stats := gs.mu.statsInfoMap.get(key)
 	if stats == nil {
 		// Create new stats if not exists
 		stats = plan2.NewStatsInfo()
-		gs.mu.statsInfoMap[key] = stats
+		gs.mu.statsInfoMap.set(key, stats)
 	}
 
 	// Apply table-level stats
@@ -962,7 +958,7 @@ func (gs *GlobalStats) coordinateStatsUpdate(wrapKey pb.StatsInfoKeyWithContext)
 	broadcastWithoutUpdate := func() {
 		gs.mu.Lock()
 		defer gs.mu.Unlock()
-		gs.mu.statsInfoMap[wrapKey.Key] = nil
+		gs.mu.statsInfoMap.set(wrapKey.Key, nil)
 		gs.mu.cond.Broadcast()
 	}
 
@@ -1007,10 +1003,10 @@ func (gs *GlobalStats) coordinateStatsUpdate(wrapKey pb.StatsInfoKeyWithContext)
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	if updated {
-		gs.mu.statsInfoMap[wrapKey.Key] = stats
+		gs.mu.statsInfoMap.set(wrapKey.Key, stats)
 		gs.broadcastStats(wrapKey.Key)
-	} else if _, ok := gs.mu.statsInfoMap[wrapKey.Key]; !ok {
-		gs.mu.statsInfoMap[wrapKey.Key] = nil
+	} else if _, ok := gs.mu.statsInfoMap.lookup(wrapKey.Key); !ok {
+		gs.mu.statsInfoMap.set(wrapKey.Key, nil)
 	}
 
 	// Notify all the waiters to read the new stats info.
@@ -1085,7 +1081,7 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	// Update cache
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	gs.mu.statsInfoMap[key] = stats
+	gs.mu.statsInfoMap.set(key, stats)
 	gs.broadcastStats(key)
 	gs.mu.cond.Broadcast()
 	// Record sampling ratio in updateRecord

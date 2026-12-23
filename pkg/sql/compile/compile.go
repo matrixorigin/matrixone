@@ -394,6 +394,7 @@ func (c *Compile) clear() {
 	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
+	c.keepAutoIncrementEpoch = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
@@ -1107,14 +1108,7 @@ func (c *Compile) lockTable() error {
 	slices.Sort(tableIDs)
 	for _, tableID := range tableIDs {
 		tbl := c.lockTables[tableID]
-		typ := plan2.MakeTypeByPlan2Type(tbl.PrimaryColTyp)
-		if err := lockop.LockTableWithMode(
-			c.e,
-			c.proc,
-			tbl.TableId,
-			typ,
-			tbl.Mode,
-			false); err != nil {
+		if err := lockop.LockTableForTarget(c.e, c.proc, tbl); err != nil {
 			return err
 		}
 	}
