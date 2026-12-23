@@ -55,7 +55,7 @@ func (s *service) validateRemoteReadCompatibility(
 		clusterservice.NewServiceIDSelector(target),
 		func(cn metadata.CNService) bool {
 			found = true
-			compatible = cn.CommitID == version.CommitID
+			compatible = cn.CommitID == version.CNCompatibilityID()
 			return false
 		},
 	)
