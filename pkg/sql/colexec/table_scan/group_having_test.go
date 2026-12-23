@@ -16,7 +16,7 @@ package table_scan
 
 import (
 	"math"
-	"math/big"
+	mathbig "math/big"
 	"math/rand/v2"
 	"testing"
 
@@ -40,19 +40,19 @@ type keyRunTestReader struct {
 func (r *keyRunTestReader) LastReadHasKeyRuns() bool { return r.runs }
 func (r *keyRunTestReader) Close() error             { return nil }
 
-func bigDecimal(v *big.Int) types.Decimal128 {
-	unsigned := new(big.Int).Set(v)
+func bigDecimal(v *mathbig.Int) types.Decimal128 {
+	unsigned := new(mathbig.Int).Set(v)
 	if v.Sign() < 0 {
-		unsigned.Add(unsigned, new(big.Int).Lsh(big.NewInt(1), 128))
+		unsigned.Add(unsigned, new(mathbig.Int).Lsh(mathbig.NewInt(1), 128))
 	}
-	low := new(big.Int).And(unsigned, new(big.Int).SetUint64(math.MaxUint64))
+	low := new(mathbig.Int).And(unsigned, new(mathbig.Int).SetUint64(math.MaxUint64))
 	return types.Decimal128{B0_63: low.Uint64(), B64_127: unsigned.Rsh(unsigned, 64).Uint64()}
 }
 
 // newHavingScan groups (k bigint, v bigint) by k with HAVING max(v) > limit.
 func newHavingScan(t *testing.T, proc *process.Process, limit int64) *TableScan {
 	typ := types.T_int64.ToType()
-	cond, ok := NewRunCondition(RunMax, 1, 0, RunGreater, bigDecimal(big.NewInt(limit)), 0)
+	cond, ok := NewRunCondition(RunMax, 1, 0, RunGreater, bigDecimal(mathbig.NewInt(limit)), 0)
 	require.True(t, ok)
 	scan := NewArgument()
 	scan.Types = []pbplan.Type{plan.MakePlan2Type(&typ), plan.MakePlan2Type(&typ)}
@@ -356,7 +356,7 @@ func TestRunConditionAgainstBigIntegers(t *testing.T) {
 		arg.SetLength(rows)
 		size := typ.TypeSize()
 		data := vector.MustFixedColAsSlice[byte](arg, rows*size)
-		values := make([]*big.Int, rows)
+		values := make([]*mathbig.Int, rows)
 		for i := range values {
 			raw := data[i*size : (i+1)*size]
 			fill := byte(rnd.IntN(3) - 1) // small values, or 0xff and 0 for the ends
@@ -367,12 +367,12 @@ func TestRunConditionAgainstBigIntegers(t *testing.T) {
 			if rnd.IntN(3) == 0 {
 				raw[size-1] ^= 0x80
 			}
-			unsigned := new(big.Int)
+			unsigned := new(mathbig.Int)
 			for b := size - 1; b >= 0; b-- {
-				unsigned.Lsh(unsigned, 8).Add(unsigned, big.NewInt(int64(raw[b])))
+				unsigned.Lsh(unsigned, 8).Add(unsigned, mathbig.NewInt(int64(raw[b])))
 			}
 			if !typ.Oid.IsUnsignedInt() && raw[size-1]&0x80 != 0 {
-				unsigned.Sub(unsigned, new(big.Int).Lsh(big.NewInt(1), uint(8*size)))
+				unsigned.Sub(unsigned, new(mathbig.Int).Lsh(mathbig.NewInt(1), uint(8*size)))
 			}
 			values[i] = unsigned
 		}
@@ -388,11 +388,11 @@ func TestRunConditionAgainstBigIntegers(t *testing.T) {
 			if op == RunCount {
 				scale = 0
 			}
-			unit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
-			want := make([]*big.Int, len(bounds)-1)
+			unit := new(mathbig.Int).Exp(mathbig.NewInt(10), mathbig.NewInt(int64(scale)), nil)
+			want := make([]*mathbig.Int, len(bounds)-1)
 			for run := range want {
 				group := values[bounds[run]:bounds[run+1]]
-				res := new(big.Int).Set(group[0])
+				res := new(mathbig.Int).Set(group[0])
 				for _, v := range group[1:] {
 					switch {
 					case op == RunSum:
@@ -406,16 +406,16 @@ func TestRunConditionAgainstBigIntegers(t *testing.T) {
 				}
 				want[run] = res
 			}
-			edge := new(big.Int).Lsh(big.NewInt(1), 123)
-			constants := make([]*big.Int, 0, 19)
-			constants = append(constants, big.NewInt(0), big.NewInt(1), big.NewInt(-1), big.NewInt(300), big.NewInt(math.MaxInt64),
-				big.NewInt(math.MinInt64), new(big.Int).Sub(edge, big.NewInt(1)), new(big.Int).Neg(edge), edge)
+			edge := new(mathbig.Int).Lsh(mathbig.NewInt(1), 123)
+			constants := make([]*mathbig.Int, 0, 19)
+			constants = append(constants, mathbig.NewInt(0), mathbig.NewInt(1), mathbig.NewInt(-1), mathbig.NewInt(300), mathbig.NewInt(math.MaxInt64),
+				mathbig.NewInt(math.MinInt64), new(mathbig.Int).Sub(edge, mathbig.NewInt(1)), new(mathbig.Int).Neg(edge), edge)
 			for range 5 {
-				constants = append(constants, want[rnd.IntN(len(want))], new(big.Int).Quo(want[rnd.IntN(len(want))], unit))
+				constants = append(constants, want[rnd.IntN(len(want))], new(mathbig.Int).Quo(want[rnd.IntN(len(want))], unit))
 			}
 			for _, constant := range constants {
 				for _, constantScale := range []int32{0, scale / 2, scale} {
-					limit := new(big.Int).Mul(constant, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-constantScale)), nil))
+					limit := new(mathbig.Int).Mul(constant, new(mathbig.Int).Exp(mathbig.NewInt(10), mathbig.NewInt(int64(scale-constantScale)), nil))
 					for cmp, passes := range keep {
 						cond, ok := NewRunCondition(op, 0, scale, cmp, bigDecimal(constant), constantScale)
 						if !ok {
