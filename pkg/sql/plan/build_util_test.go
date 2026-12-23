@@ -2115,3 +2115,64 @@ func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T
 		})
 	}
 }
+
+func TestMySQLDecimalPackedBytes(t *testing.T) {
+	tests := []struct {
+		name         string
+		width, scale int32
+		bytes        int32
+	}{
+		{"eight_integer_digits", 8, 0, 4},
+		{"nine_integer_digits", 9, 0, 4},
+		{"ten_integer_digits", 10, 0, 5},
+		{"eight_fractional_digits", 8, 8, 4},
+		{"nine_fractional_digits", 9, 9, 4},
+		{"ten_fractional_digits", 10, 10, 5},
+		{"separate_integer_and_fractional_groups", 18, 8, 9},
+		{"maximum_precision", 65, 0, 29},
+		{"maximum_precision_and_scale", 65, 30, 30},
+		{"precision_above_limit", 66, 0, 0},
+		{"scale_above_limit", 65, 31, 0},
+		{"scale_above_precision", 8, 9, 0},
+		{"zero_precision", 0, 0, 0},
+		{"negative_scale", 9, -1, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			typ := plan.Type{Id: int32(types.T_decimal256), Width: tt.width, Scale: tt.scale}
+			require.Equal(t, tt.bytes, mysqlDecimalPackedBytes(typ))
+		})
+	}
+}
+
+func TestForeignKeyDecimalTypesCanMatch(t *testing.T) {
+	decimal := func(width, scale int32) plan.Type {
+		return plan.Type{Id: int32(types.T_decimal256), Width: width, Scale: scale}
+	}
+	tests := []struct {
+		name          string
+		child, parent plan.Type
+		canMatch      bool
+	}{
+		{"same_declaration", decimal(65, 30), decimal(65, 30), true},
+		{"same_length", decimal(62, 0), decimal(63, 0), true},
+		{"different_length", decimal(65, 0), decimal(65, 30), false},
+		{"different_precision", decimal(63, 30), decimal(65, 30), false},
+		{"precision_fallback", decimal(66, 0), decimal(65, 30), true},
+		{"scale_fallback", decimal(65, 31), decimal(65, 30), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.child, tt.parent, false))
+			require.Equal(t, tt.canMatch, foreignKeyTypesCanMatch(tt.parent, tt.child, false))
+		})
+	}
+}
+
+func TestForeignKeySelfReferenceCanMatchDifferentPackedWidths(t *testing.T) {
+	child := plan.Type{Id: int32(types.T_time), Scale: 3}
+	parent := plan.Type{Id: int32(types.T_time), Scale: 0}
+
+	require.True(t, foreignKeyTypesCanMatch(child, parent, true))
+	require.False(t, foreignKeyTypesCanMatch(child, parent, false))
+}

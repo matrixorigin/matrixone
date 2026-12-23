@@ -22,6 +22,9 @@ vector operations, and fulltext search.
 
 from __future__ import annotations
 
+from functools import wraps
+
+from ._connection_options import query_deadline
 from ._telemetry import observe, pool_wait
 from ._utils import result_returns_rows
 
@@ -77,7 +80,9 @@ class Session(SQLAlchemySession):
         Args:
             bind: SQLAlchemy Engine or Connection to bind to
             client: MatrixOne Client instance
-            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy Session
 
         Examples:
@@ -95,7 +100,10 @@ class Session(SQLAlchemySession):
         else:
             # Initialize parent SQLAlchemy Session with engine/connection
             kwargs.setdefault('expire_on_commit', False)
+            from ._session_execution import install_session_guard
+
             super().__init__(bind=bind, **kwargs)
+            install_session_guard(self)
 
         # Store MatrixOne client reference
         self.client = client
@@ -147,6 +155,9 @@ class Session(SQLAlchemySession):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
             raise TypeError('execute_driver requires SQL text')
+        from ._session_execution import guard_session_database
+
+        guard_session_database(self, sql)
         try:
             from ._driver_execution import driver_parameters
 
@@ -407,6 +418,9 @@ class Session(SQLAlchemySession):
 
         start_time = time.time()
 
+        from ._session_execution import guard_session_database, execute_session_sql
+
+        guard_session_database(self, sql_or_stmt)
         # Extract log_mode from kwargs (don't pass it to SQLAlchemy)
         log_mode = kwargs.pop('log_mode', None)
         original_sql = sql_or_stmt if isinstance(sql_or_stmt, str) else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -415,8 +429,6 @@ class Session(SQLAlchemySession):
             # Check if this is a string SQL
             if isinstance(sql_or_stmt, str):
                 # String SQL - apply MatrixOne parameter substitution
-
-                from ._session_execution import execute_session_sql
 
                 result = execute_session_sql(super().execute, sql_or_stmt, client=self.client, params=params, **kwargs)
             else:
@@ -634,6 +646,19 @@ class Session(SQLAlchemySession):
         return self
 
 
+def _session_deadline(operation):
+    """Cancel session work outside the driver error translation boundary."""
+
+    @wraps(operation)
+    async def bounded(self, *args, **kwargs):
+        if self.client is None:
+            return await operation(self, *args, **kwargs)
+        async with query_deadline(self.client.query_timeout):
+            return await operation(self, *args, **kwargs)
+
+    return bounded
+
+
 class AsyncSession(SQLAlchemyAsyncSession):
     """Asynchronous SQLAlchemy session with MatrixOne managers.
 
@@ -669,7 +694,9 @@ class AsyncSession(SQLAlchemyAsyncSession):
         Args:
             bind: SQLAlchemy AsyncEngine or AsyncConnection to bind to
             client: MatrixOne AsyncClient instance
-            wrap_session: Existing SQLAlchemy AsyncSession to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy AsyncSession to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy AsyncSession
 
         Examples:
@@ -690,7 +717,10 @@ class AsyncSession(SQLAlchemyAsyncSession):
         else:
             # Initialize parent SQLAlchemy AsyncSession with engine/connection
             kwargs.setdefault('expire_on_commit', False)
+            from ._session_execution import install_session_guard
+
             super().__init__(bind=bind, **kwargs)
+            install_session_guard(self.sync_session)
 
         # Import manager classes dynamically to avoid circular imports
         # Some are defined in async_client.py after the AsyncSession class
@@ -731,10 +761,14 @@ class AsyncSession(SQLAlchemyAsyncSession):
         self.export = AsyncExportManager(self)
 
     @observe('session')
+    @_session_deadline
     async def execute_driver(self, sql, params=None):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
             raise TypeError('execute_driver requires SQL text')
+        from ._session_execution import guard_session_database
+
+        guard_session_database(self, sql)
         try:
             from ._driver_execution import driver_parameters
 
@@ -753,6 +787,7 @@ class AsyncSession(SQLAlchemyAsyncSession):
             raise classified from error
 
     @observe('session')
+    @_session_deadline
     async def execute(self, sql_or_stmt, params: Optional[Tuple] = None, **kwargs):
         """
         Execute SQL or SQLAlchemy statement within async session.
@@ -774,6 +809,9 @@ class AsyncSession(SQLAlchemyAsyncSession):
 
         start_time = time.time()
 
+        from ._session_execution import guard_session_database, execute_session_sql
+
+        guard_session_database(self, sql_or_stmt)
         # Extract log_mode from kwargs (don't pass it to SQLAlchemy)
         log_mode = kwargs.pop('log_mode', None)
         original_sql = sql_or_stmt if isinstance(sql_or_stmt, str) else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -782,8 +820,6 @@ class AsyncSession(SQLAlchemyAsyncSession):
             # Check if this is a string SQL
             if isinstance(sql_or_stmt, str):
                 # String SQL - apply MatrixOne parameter substitution
-
-                from ._session_execution import execute_session_sql
 
                 result = await execute_session_sql(
                     super().execute, sql_or_stmt, client=self.client, params=params, **kwargs
