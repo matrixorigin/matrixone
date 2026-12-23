@@ -166,7 +166,7 @@ func TestSameMemberNumberingsInMixedCollations(t *testing.T) {
 
 func TestPlainLabelsCompareLikeTheirKeys(t *testing.T) {
 	const chars = "abzABZ019_ -\u00e9"
-	var labels []string
+	labels := make([]string, 0, (1+len(chars))*len(chars))
 	for _, first := range chars {
 		labels = append(labels, string(first))
 		for _, second := range chars {
