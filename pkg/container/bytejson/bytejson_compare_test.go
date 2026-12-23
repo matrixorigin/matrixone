@@ -46,6 +46,28 @@ func makeBinaryJson(tp TpCode, payload []byte) ByteJson {
 	return ByteJson{Type: tp, Data: data[:n+len(payload)]}
 }
 
+func TestCompareByteJsonArrayOrder(t *testing.T) {
+	empty := makeJson(t, "[]")
+	require.Zero(t, CompareByteJson(empty, empty))
+
+	for _, tc := range []struct{ smaller, larger string }{
+		{"[]", "[2]"},
+		{"[]", "[null]"},
+		{"[]", "[1,2]"},
+		{"[[]]", "[[1]]"},
+		{`{"a":[]}`, `{"a":[1]}`},
+		{"[1]", "[1,2]"},
+		{"[1,2]", "[2]"},
+	} {
+		t.Run(tc.smaller+"<"+tc.larger, func(t *testing.T) {
+			left := makeJson(t, tc.smaller)
+			right := makeJson(t, tc.larger)
+			require.Less(t, CompareByteJson(left, right), 0)
+			require.Greater(t, CompareByteJson(right, left), 0)
+		})
+	}
+}
+
 func TestCompareByteJsonOpaqueBinaryUsesRawBytes(t *testing.T) {
 	zero := makeBinaryJson(TpCodeOpaque, []byte{0x00})
 	d0 := makeBinaryJson(TpCodeOpaque, []byte{0xd0})
