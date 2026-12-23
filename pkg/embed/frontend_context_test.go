@@ -27,6 +27,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
+		exec("create database prefix_headers")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists prefix_headers")
+			require.NoError(t, err)
+		}()
+		exec("use prefix_headers")
+		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
+		exec("create table demo_index_plain(i int, key idx(i))")
+		for name, want := range map[string]int{"demo_index_log": 2, "demo_index_plain": 1, "__mo_index_": 0} {
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema='prefix_headers' and left(table_name,?)=?", len(name), name).Scan(&count))
+			require.Equal(t, want, count, name)
+		}
+		for i, sep := range []string{"", " "} {
+			name := fmt.Sprintf("view%d", i)
+			exec("CREATE VIEW `" + name + "`" + sep + "AS SELECT i AS k FROM demo_index_plain WITH LOCAL CHECK OPTION")
+			var def string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
+			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
+		}
+	})
+}
+
 func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
