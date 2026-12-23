@@ -581,6 +581,8 @@ type QueryBuilder struct {
 	// column that owns its exchange. Both maps are planner-local; HashMapStats
 	// carries the final physical decision after shuffle planning.
 	distinctKeyShuffleCols map[*plan.Node]int32
+	// Candidate-specific input estimate after a group domain filter. Never an admission bound.
+	filteredGroupBuildRows map[*plan.Node]float64
 
 	// base-table joins built by the fulltext rewrite whose driving search an outer score
 	// sort may bound like the implicit LIMIT, keyed by join node id.

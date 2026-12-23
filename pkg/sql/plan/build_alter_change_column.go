@@ -90,6 +90,7 @@ func ChangeColumn(
 		alterCtx.UpdateSqls = append(alterCtx.UpdateSqls,
 			getSqlForRenameColumn(alterPlan.Database,
 				alterPlan.TableDef.Name,
+				oldColName,
 				oldColNameOrigin,
 				newColNameOrigin)...)
 	}
