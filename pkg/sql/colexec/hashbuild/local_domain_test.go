@@ -213,24 +213,24 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		require.NoError(t, err)
 		bloom, _, err := domain.Wait(waitContext(t))
 		require.NoError(t, err)
-		domain.AddProbeRows(1 << 20)
-		domain.ForceFillForTest(true)
+		domain.AddProbeRows(1 << 28)
 		probe := domain.NewProbe(bloom)
 		keys := make([]int64, 8192)
 		copy(keys, []int64{4, 5, 6, 7, 900, 901})
+		for i := 6; i < len(keys); i++ {
+			keys[i] = 1000 + int64(i)
+		}
 		vec := testutil.MakeInt64Vector(keys, nil, tc.proc.Mp())
 		mask := make([]uint8, vec.Length())
-		for range 2 {
-			ok, err := probe.Test(waitContext(t), vec, mask)
-			require.NoError(t, err)
-			require.True(t, ok)
+		for i := range int64(5) { // the fourth batch decides
+			require.Equal(t, runtimefilter.LocalDomainTested, probe.Test(waitContext(t), vec, mask, (i+1)*8192))
 		}
 		vec.Free(tc.proc.Mp())
 		if needBatches {
 			require.Equal(t, []uint8{0, 1, 1, 0, 1, 0, 0, 0}, mask[:8])
 			require.EqualValues(t, 8192, probe.Stats().Rows)
 		} else {
-			require.Zero(t, probe.Stats().Fills)
+			require.Zero(t, probe.Stats().Rows)
 		}
 		tc.arg.Reset(tc.proc, false, nil)
 		tc.marg.Reset(tc.proc, false, nil)

@@ -147,3 +147,28 @@ func BenchmarkCbitmapTestFixed(b *testing.B) {
 		})
 	}
 }
+
+func TestDistinctNeighbors(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, test := range []struct {
+		keys              []int64
+		limit             int
+		sampled, distinct int
+	}{
+		{keys: []int64{0, 0, 0, 1, 1, 0}, limit: 10, sampled: 6, distinct: 3},
+		{keys: []int64{-1, 2, 3, 3}, limit: 3, sampled: 3, distinct: 3},
+		{keys: []int64{7}, limit: 0},
+		{limit: 5},
+	} {
+		vec := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(vec, test.keys, nil, mp))
+		sampled, distinct := DistinctNeighbors(vec, test.limit)
+		require.Equal(t, []int{test.sampled, test.distinct}, []int{sampled, distinct})
+		vec.Free(mp)
+	}
+	con, err := vector.NewConstFixed(types.T_int32.ToType(), int32(4), 9, mp)
+	require.NoError(t, err)
+	sampled, distinct := DistinctNeighbors(con, 5)
+	require.Equal(t, []int{5, 1}, []int{sampled, distinct})
+	con.Free(mp)
+}

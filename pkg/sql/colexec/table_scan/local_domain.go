@@ -238,9 +238,16 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 		vec := bat.Vecs[p.column]
 		matched := false
 		if vec.GetType().Oid == p.domain.KeyType() && ((!vec.IsConst() && vec.Length() == bat.RowCount()) || vec.IsConst() && vec.Length() > 0) {
-			var err error
-			if matched, err = p.probe.Test(proc.Ctx, vec, p.mask); err != nil {
-				return nil, false, err
+			read := int64(0)
+			if p.probe.WantsRowsRead() {
+				read = tableScan.OpAnalyzer.GetOpStats().InputRows
+			}
+			switch p.probe.Test(proc.Ctx, vec, p.mask, read) {
+			case runtimefilter.LocalDomainTested:
+				matched = true
+			case runtimefilter.LocalDomainUntested:
+				p.bypassed += int64(bat.RowCount())
+				continue
 			}
 		}
 		if !matched {
@@ -592,9 +599,14 @@ func (tableScan *TableScan) releaseLocalDomains() {
 			stats.AddExtraStat("RuntimeDomainRejectedRows", probe.rejected)
 			stats.AddExtraStat("RuntimeDomainBypassedRows", probe.bypassed)
 			if probe.probe != nil {
-				if s := probe.probe.Stats(); s.Rows != 0 || s.Fills != 0 {
+				s := probe.probe.Stats()
+				if s.Rows != 0 || s.Untested != 0 {
 					stats.AddExtraStat("RuntimeDomainBitmapRows", s.Rows)
-					stats.AddExtraStat("RuntimeDomainBitmapFills", s.Fills)
+					stats.AddExtraStat("RuntimeDomainBitmapUntestedRows", s.Untested)
+				}
+				if s.Decided != 0 {
+					stats.AddExtraStat("RuntimeDomainBitmapDecided", s.Decided)
+					stats.AddExtraStat("RuntimeDomainBitmapReadyBatch", s.ReadyBatch)
 					stats.AddExtraStat("RuntimeDomainBitmapBytes", s.Bytes)
 					stats.AddExtraStat("RuntimeDomainBitmapFillNs", int64(s.Time))
 					stats.AddExtraStat("RuntimeDomainBitmapDeclined", int64(s.Reason))

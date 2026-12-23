@@ -195,3 +195,38 @@ func testFixedKeys[T fixedKey](words []uint64, base, nbits uint64, keys []T, res
 		result[i] = uint8(words[(off>>6)&-in] >> (off & 63) & in)
 	}
 }
+
+// DistinctNeighbors compares up to limit leading keys of an integer vector, NULLs
+// included, with the key before them. It returns how many it looked at and how
+// many differ, the first one always.
+func DistinctNeighbors(v *vector.Vector, limit int) (sampled, distinct int) {
+	data, _, n, ok := fixedKeys(v)
+	if !ok || n == 0 || limit <= 0 {
+		return 0, 0
+	}
+	if v.IsConst() {
+		return min(v.Length(), limit), 1
+	}
+	n = min(n, limit)
+	switch v.GetType().TypeSize() {
+	case 1:
+		return n, distinctNeighbors(types.DecodeSlice[uint8](data)[:n])
+	case 2:
+		return n, distinctNeighbors(types.DecodeSlice[uint16](data)[:n])
+	case 4:
+		return n, distinctNeighbors(types.DecodeSlice[uint32](data)[:n])
+	default:
+		return n, distinctNeighbors(types.DecodeSlice[uint64](data)[:n])
+	}
+}
+
+func distinctNeighbors[T fixedKey](keys []T) int {
+	distinct, prev := 0, ^keys[0]
+	for _, k := range keys {
+		if k != prev {
+			distinct++
+		}
+		prev = k
+	}
+	return distinct
+}

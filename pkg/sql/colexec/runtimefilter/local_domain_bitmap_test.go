@@ -15,14 +15,18 @@ package runtimefilter
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -55,7 +59,6 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 	d, _ := NewLocalDomain(types.T_int64, int64(max(total, 1)), len(sources), 8, 1e9)
 	require.NotNil(t, d)
 	d.PlanBitmap()
-	d.ForceFillForTest(true)
 	t.Cleanup(d.Close)
 	require.NoError(t, d.PrepareProbe(proc))
 	b := &bitmapDomain{LocalDomain: d, mp: proc.Mp(), keys: map[int64]bool{}}
@@ -92,6 +95,9 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 	return b
 }
 
+// manyRows are enough rows to come for any fill of these tests to pay.
+const manyRows = 1 << 28
+
 func (b *bitmapDomain) offer() {
 	for i, table := range b.tables {
 		b.OfferTable(table, 0, b.rows[i])
@@ -117,16 +123,16 @@ func sequence(from, n int64) []int64 {
 	return keys
 }
 
+// testBatch tests vec as if every batch before it was a full block.
+func testBatch(ctx context.Context, p *LocalDomainProbe, vec *vector.Vector, mask []uint8) LocalDomainTestResult {
+	return p.Test(ctx, vec, mask, (int64(p.batches)+1)*LocalDomainBatchRows)
+}
+
 // check tests a batch around the keys and compares it with the key set. A
 // bloom filter may pass an absent key, a bitmap may not.
 func (b *bitmapDomain) check(t testing.TB, p *LocalDomainProbe, vec *vector.Vector, mask []uint8) (filtered bool) {
 	before := p.Stats().Rows
-	ok, err := p.Test(context.Background(), vec, mask)
-	if err != nil {
-		t.Error(err)
-		return false
-	}
-	if !ok {
+	if testBatch(context.Background(), p, vec, mask) != LocalDomainTested {
 		return false
 	}
 	exact := p.Stats().Rows > before
@@ -153,16 +159,17 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBitmapDomain(t, tc.sources, tc.nulls)
 			b.offer()
-			b.AddProbeRows(1 << 20)
+			b.AddProbeRows(manyRows)
 			vec := testutil.MakeInt64Vector(append(sequence(-100, 8000), sequence(1<<40, 192)...), []uint64{1200, 1300}, b.mp)
 			t.Cleanup(func() { vec.Free(b.mp) })
 			p, late := b.NewProbe(b.bloom), (*LocalDomainProbe)(nil)
 			mask := make([]uint8, vec.Length())
-			for range 4 {
+			for range localDomainDecideBatches + 1 {
 				require.True(t, b.check(t, p, vec, mask))
 			}
 			s := p.Stats()
-			require.EqualValues(t, 1, s.Fills)
+			require.EqualValues(t, 1, s.Decided)
+			require.EqualValues(t, 1, s.ReadyBatch)
 			require.Equal(t, LocalDomainFillDone, s.Reason)
 			require.Positive(t, s.Rows)
 			require.Positive(t, s.Bytes)
@@ -177,52 +184,211 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 
 func TestLocalDomainBitmapDeclines(t *testing.T) {
 	keys := sequence(1000, 2000)
+	many := func(b *bitmapDomain) { b.offer(); b.AddProbeRows(manyRows) }
 	for _, tc := range []struct {
-		name   string
-		keys   []int64
-		change func(*bitmapDomain)
-		fills  int64
-		reason LocalDomainFillReason
+		name    string
+		keys    []int64
+		probe   []int64
+		change  func(*bitmapDomain)
+		decided int64
+		reason  LocalDomainFillReason
 	}{
-		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(12 * 2000) }}, // 4 before the fill and 8 after it
-		{name: "mostly NULL keys", keys: keys, change: func(b *bitmapDomain) {
-			// The fill would read 30 rows per key.
-			b.OfferTable(b.tables[0], 0, 60000)
-			b.AddProbeRows(1 << 20)
+		{name: "few rows to come", keys: keys, decided: 1, reason: LocalDomainFillTooDear,
+			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 16) }},
+		{name: "mostly NULL keys", keys: keys, decided: 1, reason: LocalDomainFillTooDear, change: func(b *bitmapDomain) {
+			b.OfferTable(b.tables[0], 0, manyRows/8)
+			b.AddProbeRows(manyRows)
 		}},
-		{name: "the fill does not pay", keys: keys, fills: 1, reason: LocalDomainFillTooDear,
-			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20); b.ForceFillForTest(false) }},
-		{name: "a table is not published yet", keys: keys, change: func(b *bitmapDomain) { b.AddProbeRows(1 << 20) }},
-		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.AddProbeRows(1 << 20) }},
-		{name: "table freed", keys: keys, fills: 1, reason: LocalDomainFillTableGone,
-			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20); b.tables[0].Free(); b.tables = nil }},
-		{name: "wrong column", keys: keys, fills: 1, reason: LocalDomainFillKeyMismatch,
-			change: func(b *bitmapDomain) { b.OfferTable(b.tables[0], 1, 2000); b.AddProbeRows(1 << 20) }},
-		{name: "key missing in the table", keys: keys, fills: 1, reason: LocalDomainFillKeyMismatch,
-			change: func(b *bitmapDomain) {
-				b.offer()
-				b.AddProbeRows(1 << 20)
-				b.tables[0].GetBatches()[0].Vecs[0].SetLength(1999)
-			}},
-		{name: "wide range", keys: append(sequence(1000, 1999), 1<<30), fills: 1, reason: LocalDomainFillWideRange,
-			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20) }},
-		{name: "negative key", keys: append(sequence(0, 1999), -1), fills: 1, reason: LocalDomainFillWideRange,
-			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20) }},
+		{name: "few rows reach the filter", keys: keys, probe: sequence(0, 16), decided: 1, reason: LocalDomainFillTooDear,
+			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 24) }},
+		{name: "runs of equal probe keys", keys: keys, probe: repeated(0, 8192, 4), decided: 1, reason: LocalDomainFillRuns, change: many},
+		{name: "a table is not published in time", keys: keys, decided: 1, reason: LocalDomainFillTrialOver,
+			change: func(b *bitmapDomain) { b.AddProbeRows(manyRows) }},
+		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.AddProbeRows(manyRows) }},
+		{name: "table freed", keys: keys, decided: 1, reason: LocalDomainFillTableGone,
+			change: func(b *bitmapDomain) { many(b); b.tables[0].Free(); b.tables = nil }},
+		{name: "wrong column", keys: keys, decided: 1, reason: LocalDomainFillKeyMismatch,
+			change: func(b *bitmapDomain) { b.OfferTable(b.tables[0], 1, 2000); b.AddProbeRows(manyRows) }},
+		{name: "key missing in the table", keys: keys, decided: 1, reason: LocalDomainFillKeyMismatch,
+			change: func(b *bitmapDomain) { many(b); b.tables[0].GetBatches()[0].Vecs[0].SetLength(1999) }},
+		{name: "wide range", keys: append(sequence(1000, 1999), 1<<30), decided: 1, reason: LocalDomainFillWideRange, change: many},
+		{name: "negative key", keys: append(sequence(0, 1999), -1), decided: 1, reason: LocalDomainFillWideRange, change: many},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBitmapDomain(t, [][]int64{tc.keys}, false)
 			tc.change(b)
-			vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+			if tc.probe == nil {
+				tc.probe = sequence(0, 8192)
+			}
+			vec := testutil.MakeInt64Vector(tc.probe, nil, b.mp)
 			t.Cleanup(func() { vec.Free(b.mp) })
 			p, mask := b.NewProbe(b.bloom), make([]uint8, 8192)
-			for range 5 {
+			for range localDomainTrialBatches + 1 {
 				require.True(t, b.check(t, p, vec, mask), "main's filter stays in use")
 			}
+			require.True(t, p.bloomForGood, "the trial is over")
 			s := p.Stats()
-			require.Zero(t, s.Rows)
-			require.Equal(t, tc.fills, s.Fills)
+			require.Zero(t, s.Rows+s.Untested)
+			require.Equal(t, tc.decided, s.Decided)
 			require.Equal(t, tc.reason, s.Reason)
 			b.free() // blocks if the fill kept a loan
+		})
+	}
+}
+
+// repeated returns n keys from from on, each of them times times.
+func repeated(from, n, times int64) []int64 {
+	keys := make([]int64, n)
+	for i := range keys {
+		keys[i] = from + int64(i)/times
+	}
+	return keys
+}
+
+// The trial ends for every worker when one of them has had its batches, even
+// while the worker that decides reads the build rows.
+func TestLocalDomainTrialEndsDuringADecision(t *testing.T) {
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.offer()
+	b.AddProbeRows(manyRows)
+	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+	t.Cleanup(func() { vec.Free(b.mp) })
+	reading, release := make(chan struct{}), make(chan struct{})
+	setLocalDomainTestHook(t, func(step string) {
+		switch step {
+		case "range":
+			close(reading)
+			<-release
+		case "announced":
+			t.Error("announced after the trial")
+		}
+	})
+	filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range localDomainDecideBatches + 1 {
+			b.check(t, filler, vec, make([]uint8, 8192))
+		}
+	})
+	<-reading
+	mask := make([]uint8, 8192)
+	for range localDomainTrialBatches + 1 {
+		require.True(t, b.check(t, other, vec, mask))
+	}
+	require.True(t, other.bloomForGood)
+	require.EqualValues(t, localDomainTrialBatches, other.batches)
+	close(release)
+	wg.Wait()
+	require.Equal(t, LocalDomainFillTrialOver, filler.Stats().Reason)
+	require.True(t, filler.bloomForGood)
+	b.free()
+}
+
+// One odd block does not decide for the scan.
+func TestLocalDomainDecidesAfterEnoughRows(t *testing.T) {
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.offer()
+	b.AddProbeRows(manyRows)
+	vec := testutil.MakeInt64Vector(sequence(0, 100), nil, b.mp)
+	t.Cleanup(func() { vec.Free(b.mp) })
+	p, mask := b.NewProbe(b.bloom), make([]uint8, 100)
+	read := int64(0)
+	for range localDomainDecideBatches * 3 {
+		read += 100
+		require.Equal(t, LocalDomainTested, p.Test(context.Background(), vec, mask, read))
+	}
+	require.Zero(t, p.Stats().Decided)
+	p.Test(context.Background(), vec, mask, localDomainDecideRows)
+	require.EqualValues(t, 1, p.Stats().Decided)
+	b.free()
+}
+
+func TestLocalDomainFillPays(t *testing.T) {
+	const m = 1_000_000
+	for _, test := range []struct {
+		name         string
+		toRead, rows int64
+		tested       float64
+		workers      int
+		pays         bool
+	}{
+		{name: "large scan, small build", toRead: 60 * m, tested: 1, rows: 100_000, workers: 18, pays: true},
+		{name: "one row in 500 reaches the filter", toRead: 60 * m, tested: .002, rows: 100_000, workers: 18},
+		{name: "large build", toRead: 60 * m, tested: 1, rows: 10 * m, workers: 18},
+		{name: "medium build, many workers", toRead: 60 * m, tested: 1, rows: m, workers: 18},
+		{name: "medium build, one worker", toRead: 60 * m, tested: 1, rows: m, workers: 1, pays: true},
+		{name: "nothing to come", toRead: -5, tested: 1, rows: 1, workers: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.pays, localDomainFillPays(test.toRead, test.tested, 500, test.rows, test.workers))
+		})
+	}
+}
+
+// A worker that meets a fill sleeps until it ends, goes on untested once the
+// fill takes too long, and leaves at once when its statement is canceled.
+func TestLocalDomainWaitForFill(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wait     time.Duration
+		cancel   bool
+		untested bool
+	}{
+		{name: "until it ends", wait: time.Hour},
+		{name: "too long", wait: time.Millisecond, untested: true},
+		{name: "canceled", wait: time.Hour, cancel: true, untested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+			b.bitmap.wait = tc.wait
+			b.offer()
+			b.AddProbeRows(manyRows)
+			vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+			t.Cleanup(func() { vec.Free(b.mp) })
+			writing, release := make(chan struct{}), make(chan struct{})
+			setLocalDomainTestHook(t, func(step string) {
+				if step == "overwrite" { // the writer loses its CPU
+					close(writing)
+					<-release
+				}
+			})
+			filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for range localDomainDecideBatches {
+					b.check(t, filler, vec, make([]uint8, 8192))
+				}
+			})
+			<-writing
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			mask := make([]uint8, 8192)
+			if tc.untested {
+				for range 2 { // the second time without a wait
+					require.Equal(t, LocalDomainUntested, testBatch(ctx, other, vec, mask))
+				}
+				require.EqualValues(t, 2*8192, other.Stats().Untested)
+				close(release)
+				wg.Wait()
+			} else {
+				tested := make(chan bool)
+				go func() { tested <- b.check(t, other, vec, mask) }()
+				select {
+				case <-tested:
+					t.Error("tested during the fill")
+				case <-time.After(20 * time.Millisecond):
+				}
+				close(release)
+				require.True(t, <-tested)
+				wg.Wait()
+				require.Zero(t, other.Stats().Untested)
+			}
+			require.True(t, b.check(t, other, vec, mask))
+			require.Positive(t, other.Stats().Rows, "the bitmap is in use after the fill")
+			b.free()
 		})
 	}
 }
@@ -230,43 +396,63 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 // The filling worker writes only after a worker that was inside its test when
 // the fill was announced has left it.
 func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
-	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-	b.offer()
-	b.AddProbeRows(1 << 20)
-	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
-	t.Cleanup(func() { vec.Free(b.mp) })
-	inside, release, announced := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var tests atomic.Int32
-	var overwritten atomic.Bool
-	setLocalDomainTestHook(t, func(step string) {
-		switch step {
-		case "test":
-			if tests.Add(1) == 1 {
-				close(inside)
-				<-release
-				if overwritten.Load() {
-					t.Error("the filter was overwritten during a test")
-				}
-			}
-		case "announced":
-			close(announced)
-		case "overwrite":
-			overwritten.Store(true)
+	for _, stuck := range []bool{false, true} {
+		b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+		b.bitmap.testYields, b.bitmap.wait = math.MaxInt, time.Millisecond
+		if stuck {
+			b.bitmap.testYields = 10
 		}
-	})
-	held, filler, waiting := b.NewProbe(b.bloom), b.NewProbe(b.bloom), b.NewProbe(b.bloom)
-	var wg sync.WaitGroup
-	wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
-	<-inside
-	wg.Go(func() { b.check(t, filler, vec, make([]uint8, 8192)) })
-	<-announced
-	wg.Go(func() { b.check(t, waiting, vec, make([]uint8, 8192)) })
-	time.Sleep(20 * time.Millisecond)
-	require.False(t, overwritten.Load())
-	close(release)
-	wg.Wait()
-	require.True(t, overwritten.Load())
-	require.EqualValues(t, 8192, waiting.Stats().Rows, "who waited tests the bitmap")
+		b.offer()
+		b.AddProbeRows(manyRows)
+		vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+		inside, release, announced := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var tests atomic.Int32
+		var overwritten atomic.Bool
+		setLocalDomainTestHook(t, func(step string) {
+			switch step {
+			case "test":
+				if tests.Add(1) == 1 {
+					close(inside)
+					<-release
+					if overwritten.Load() {
+						t.Error("the filter was overwritten during a test")
+					}
+				}
+			case "announced":
+				close(announced)
+			case "overwrite":
+				overwritten.Store(true)
+			}
+		})
+		held, filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+		var wg sync.WaitGroup
+		wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
+		<-inside
+		fill := func() {
+			for range localDomainDecideBatches {
+				b.check(t, filler, vec, make([]uint8, 8192))
+			}
+		}
+		mask := make([]uint8, 8192)
+		if stuck { // the fill gives up although the other test still runs
+			fill()
+			require.True(t, b.check(t, other, vec, mask))
+			require.Zero(t, other.Stats().Rows+other.Stats().Untested)
+			require.Equal(t, LocalDomainFillTestRunning, filler.Stats().Reason)
+		} else {
+			wg.Go(fill)
+			<-announced
+			require.Equal(t, LocalDomainUntested, testBatch(context.Background(), other, vec, mask))
+		}
+		require.False(t, overwritten.Load())
+		close(release)
+		wg.Wait()
+		require.Equal(t, !stuck, overwritten.Load())
+		require.True(t, b.check(t, other, vec, mask))
+		require.Equal(t, !stuck, other.Stats().Rows == 8192)
+		b.free()
+		vec.Free(b.mp)
+	}
 }
 
 func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
@@ -279,7 +465,7 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
 				b.offer()
-				b.AddProbeRows(1 << 20)
+				b.AddProbeRows(manyRows)
 				vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
 				t.Cleanup(func() { vec.Free(b.mp) })
 				ctx, cancel := context.WithCancel(context.Background())
@@ -297,7 +483,9 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 				mask := make([]uint8, 8192)
 				func() {
 					defer func() { require.Equal(t, panics, recover() != nil) }()
-					_, _ = p.Test(ctx, vec, mask)
+					for range localDomainDecideBatches {
+						testBatch(ctx, p, vec, mask)
+					}
 				}()
 				require.False(t, p.busy.Load())
 				freed := make(chan struct{})
@@ -316,24 +504,12 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 	}
 }
 
-func TestLocalDomainWaitForFillEndsOnCancel(t *testing.T) {
-	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-	b.bitmap.state.Store(localDomainFilling)
-	vec := testutil.MakeInt64Vector([]int64{1}, nil, b.mp)
-	t.Cleanup(func() { vec.Free(b.mp) })
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(10*time.Millisecond, cancel)
-	_, err := b.NewProbe(b.bloom).Test(ctx, vec, make([]uint8, 1))
-	require.ErrorIs(t, err, context.Canceled)
-	b.free()
-}
-
 // A fill that waits for a running test ends on cancel, and so does the join
 // worker that frees the table meanwhile.
 func TestLocalDomainFillReturnsTheTableOnCancel(t *testing.T) {
 	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
 	b.offer()
-	b.AddProbeRows(1 << 20)
+	b.AddProbeRows(manyRows)
 	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
 	t.Cleanup(func() { vec.Free(b.mp) })
 	announced := make(chan struct{})
@@ -342,11 +518,16 @@ func TestLocalDomainFillReturnsTheTableOnCancel(t *testing.T) {
 			close(announced)
 		}
 	})
+	b.bitmap.testYields = math.MaxInt
 	stuck, p := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
 	stuck.busy.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { _, _ = p.Test(ctx, vec, make([]uint8, 8192)) })
+	wg.Go(func() {
+		for range localDomainDecideBatches {
+			testBatch(ctx, p, vec, make([]uint8, 8192))
+		}
+	})
 	<-announced
 	freed := make(chan struct{})
 	go func() { b.free(); close(freed) }()
@@ -376,7 +557,7 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 		}
 		sources[0] = append(sources[0], 100, 3000)
 		b := newBitmapDomain(t, sources, rng.IntN(2) == 0)
-		b.AddProbeRows(1 << 20)
+		b.AddProbeRows(manyRows)
 		vec := testutil.MakeInt64Vector(sequence(-50, 4096), []uint64{200, 300}, b.mp)
 		ctx, cancel := context.WithCancel(context.Background())
 		var wg sync.WaitGroup
@@ -390,14 +571,14 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 				p := b.NewProbe(b.bloom)
 				probes[i] = p
 				mask := make([]uint8, vec.Length())
-				for range 12 {
+				for range 20 {
 					if ctx.Err() != nil {
 						return
 					}
 					if cancelAfter < 0 {
 						b.check(t, p, vec, mask)
-					} else if _, err := p.Test(ctx, vec, mask); err != nil {
-						return
+					} else {
+						testBatch(ctx, p, vec, mask)
 					}
 				}
 			})
@@ -416,7 +597,7 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 		}
 		fills, rows := int64(0), false
 		for _, p := range probes {
-			fills += p.Stats().Fills
+			fills += p.Stats().Decided
 			if p.Stats().Rows > 0 {
 				rows = true
 			}
@@ -432,30 +613,126 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 	require.Greater(t, filled, 100, "most scans must reach the bitmap")
 }
 
-func BenchmarkLocalDomainProbeBusyFlag(b *testing.B) {
+// What a trial without a fill costs a scan: each worker tests its batches of a
+// scan whose tables are never ready. Compare "planned" with "bloom" per batch
+// size; the difference must not grow with the number of batches.
+func BenchmarkLocalDomainTrial(b *testing.B) {
+	const workers = 8
 	mp := mpool.MustNewZero()
-	bloom, ok := bloomfilter.NewBlockedFilter(1 << 20)
+	bloom, ok := bloomfilter.NewBlockedFilter(1 << 16)
 	require.True(b, ok)
 	defer bloom.Free()
-	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, mp)
-	defer vec.Free(mp)
-	for _, planned := range []bool{false, true} {
-		name := "bloom"
-		if planned {
-			name = "planned"
-		}
-		b.Run(name, func(b *testing.B) {
-			d := &LocalDomain{}
-			if planned {
-				d.PlanBitmap()
-			}
-			b.RunParallel(func(pb *testing.PB) {
-				p, mask := d.NewProbe(bloom), make([]uint8, 8192)
-				for pb.Next() {
-					_, _ = p.Test(context.Background(), vec, mask)
+	for _, rows := range []int64{16, 64, 8192} {
+		vec := testutil.MakeInt64Vector(sequence(0, rows), nil, mp)
+		for _, batches := range []int{1 << 10, 1 << 14} {
+			for _, planned := range []bool{false, true} {
+				name := fmt.Sprintf("rows=%d/batches=%d/bloom", rows, batches)
+				if planned {
+					name = fmt.Sprintf("rows=%d/batches=%d/planned", rows, batches)
 				}
-			})
+				b.Run(name, func(b *testing.B) {
+					for range b.N {
+						d := &LocalDomain{bitmap: localDomainBitmap{workers: workers}}
+						if planned {
+							d.PlanBitmap()
+						}
+						var wg sync.WaitGroup
+						for range workers {
+							wg.Go(func() {
+								p, mask := d.NewProbe(bloom), make([]uint8, rows)
+								for i := range batches {
+									p.Test(context.Background(), vec, mask, int64(i)*LocalDomainBatchRows)
+								}
+							})
+						}
+						wg.Wait()
+					}
+				})
+			}
+		}
+		vec.Free(mp)
+	}
+}
+
+// The constants of localDomainFillPays: a row tested by the bloom filter and by
+// the bitmap that would replace it, and a build row read for the range and
+// written. Run it with -cpu 1,10. The keys are those of TPC-H dimensions: every
+// id up to span exists, build of them are in the filter, probes hit any id.
+func BenchmarkLocalDomainFillCosts(b *testing.B) {
+	const batches = 256
+	mp := mpool.MustNewZero()
+	for _, size := range []struct{ span, build int64 }{
+		{100_000, 4_000}, {1_000_000, 40_000}, {1_000_000, 80_000}, {1_500_000, 190_000}, {1_500_000, 300_000},
+		{15_000_000, 1_200_000}, {15_000_000, 1_900_000}, {15_000_000, 3_000_000},
+	} {
+		rng := rand.New(rand.NewPCG(1, uint64(size.build)))
+		bloom, ok := bloomfilter.NewBlockedFilter(size.build)
+		require.True(b, ok)
+		var builds []*vector.Vector
+		for from := int64(0); from < size.build; from += LocalDomainBatchRows {
+			keys := make([]int64, min(LocalDomainBatchRows, size.build-from))
+			for i := range keys {
+				keys[i] = 1 + rng.Int64N(size.span)
+			}
+			vec := testutil.MakeInt64Vector(keys, nil, mp)
+			require.True(b, bloom.AddVector(vec))
+			builds = append(builds, vec)
+		}
+		probes := make([]*vector.Vector, batches)
+		for i := range probes {
+			keys := make([]int64, LocalDomainBatchRows)
+			for j := range keys {
+				keys[j] = 1 + rng.Int64N(size.span)
+			}
+			probes[i] = testutil.MakeInt64Vector(keys, nil, mp)
+		}
+		bytes, ok := docfilter.CbitmapBytes(uint64(size.span))
+		require.True(b, ok)
+		storage := make([]byte, bytes)
+		bitmap, err := docfilter.NewCbitmapFilterIn(storage, 1, uint64(size.span))
+		require.NoError(b, err)
+		name := fmt.Sprintf("span=%d/build=%d/bloomKiB=%d/", size.span, size.build, bloom.Bytes()>>10)
+		perRow := func(b *testing.B, rows int64) {
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())*float64(runtime.GOMAXPROCS(0))/float64(int64(b.N)*rows), "cpu-ns/row")
+		}
+		test := func(run func(*vector.Vector, []uint8) bool) func(*testing.B) {
+			return func(b *testing.B) {
+				var worker atomic.Int64
+				b.RunParallel(func(pb *testing.PB) {
+					mask := make([]uint8, LocalDomainBatchRows)
+					for i := worker.Add(1) * 37; pb.Next(); i++ {
+						run(probes[i%batches], mask)
+					}
+				})
+				perRow(b, LocalDomainBatchRows)
+			}
+		}
+		for _, vec := range builds {
+			bitmap.AddFixedVector(vec)
+		}
+		b.Run(name+"bloom", test(bloom.TestFixedVectorInto))
+		b.Run(name+"bitmap", test(bitmap.TestFixedVectorInto))
+		b.Run(name+"range", func(b *testing.B) {
+			for range b.N {
+				for _, vec := range builds {
+					docfilter.IntegerKeyRange(vec)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(int64(b.N)*size.build), "ns/buildrow")
 		})
+		b.Run(name+"write", func(b *testing.B) {
+			for range b.N {
+				f, _ := docfilter.NewCbitmapFilterIn(storage, 1, uint64(size.span))
+				for _, vec := range builds {
+					f.AddFixedVector(vec)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(int64(b.N)*size.build), "ns/buildrow")
+		})
+		bloom.Free()
+		for _, vec := range append(builds, probes...) {
+			vec.Free(mp)
+		}
 	}
 }
 
@@ -463,79 +740,4 @@ func BenchmarkLocalDomainProbeBusyFlag(b *testing.B) {
 // the mask and the row list: table_scan checks its own part.
 func TestLocalDomainProbeSize(t *testing.T) {
 	require.EqualValues(t, 64, reflect.TypeFor[LocalDomainProbe]().Size())
-}
-
-func TestLocalDomainFillPays(t *testing.T) {
-	const rows = 1 << 20
-	for _, test := range []struct {
-		name      string
-		bloomTime time.Duration // per 1000 rows
-		rangeTime time.Duration
-		workers   int
-		pays      bool
-	}{
-		{name: "scattered keys", bloomTime: 1100, rangeTime: 20 * time.Microsecond, workers: 8, pays: true},
-		{name: "runs of equal keys", bloomTime: 600, rangeTime: 20 * time.Microsecond, workers: 8},
-		{name: "faster than a bitmap", bloomTime: 300, rangeTime: 0, workers: 1},
-		{name: "many build rows", bloomTime: 1100, rangeTime: 50 * time.Microsecond, workers: 8},
-		{name: "the same with one worker", bloomTime: 1100, rangeTime: 50 * time.Microsecond, workers: 1, pays: true},
-		{name: "never timed", rangeTime: 1, workers: 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			b := localDomainBitmap{workers: test.workers}
-			b.listed.Store(rows)
-			if test.bloomTime > 0 {
-				b.addBloomTime(test.bloomTime, 1000)
-				b.addBloomTime(time.Millisecond, 1000) // descheduled
-			}
-			require.Equal(t, test.pays, b.fillPays(test.rangeTime))
-		})
-	}
-}
-
-// One slow batch is not enough to start a fill.
-func TestLocalDomainFillNeedsTimedBatches(t *testing.T) {
-	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-	b.bitmap.forced = nil
-	b.offer()
-	b.AddProbeRows(1 << 20)
-	p := b.NewProbe(b.bloom)
-	for range localDomainTimedBatches {
-		require.False(t, p.fillDue(8192))
-		b.bitmap.addBloomTime(time.Millisecond, 8192)
-	}
-	require.True(t, p.fillDue(8192))
-	require.False(t, p.fillDue(8192), "only one fill")
-	b.free()
-}
-
-// A worker that loses its CPU in a test holds up nobody for long: the fill
-// gives up before its first write, and the bloom filter stays.
-func TestLocalDomainFillGivesUpOnAStuckTest(t *testing.T) {
-	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-	b.bitmap.testWait = time.Millisecond
-	b.offer()
-	b.AddProbeRows(1 << 20)
-	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
-	t.Cleanup(func() { vec.Free(b.mp) })
-	inside, release := make(chan struct{}), make(chan struct{})
-	var tests atomic.Int32
-	setLocalDomainTestHook(t, func(step string) {
-		if step == "test" && tests.Add(1) == 1 {
-			close(inside)
-			<-release
-		}
-	})
-	held, filler := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
-	var wg sync.WaitGroup
-	wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
-	<-inside
-	for range 2 { // returns although the other test still runs
-		require.True(t, b.check(t, filler, vec, make([]uint8, 8192)))
-	}
-	require.Equal(t, LocalDomainFillTestRunning, filler.Stats().Reason)
-	require.Equal(t, localDomainBloomOnly, b.bitmap.state.Load())
-	close(release)
-	wg.Wait()
-	b.free()
 }
