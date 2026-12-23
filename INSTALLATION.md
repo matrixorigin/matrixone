@@ -110,6 +110,10 @@ Download from [MySQL Community Downloads](https://dev.mysql.com/downloads/mysql)
 
 Install via the [official CMake documentation](https://cmake.org/download).
 
+**6. Install bzip2, patch, curl and shasum**
+
+These are pre-installed on macOS. See [BUILD.md](BUILD.md#prerequisites) for the Linux packages.
+
 ### Build Steps
 
 **Step 1: Clone repository**

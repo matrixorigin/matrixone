@@ -1012,6 +1012,52 @@ func TestMergeScopesByStageNodesKeepsScopesOfOtherNodes(t *testing.T) {
 	require.Equal(t, []*Scope{local1, local2}, groups[1].PreScopes)
 }
 
+func TestMembershipShuffleBoundsUnionAllFeeders(t *testing.T) {
+	for _, kind := range []planpb.Node_JoinType{planpb.Node_SEMI, planpb.Node_ANTI} {
+		for _, tc := range []struct{ branches, feeders int }{{2, 2}, {3, 1}} {
+			t.Run(fmt.Sprintf("%s/%d", kind, tc.branches), func(t *testing.T) {
+				c := newLazyUnionAllTestCompile(t)
+				defer c.proc.Free()
+				c.execType = plan2.ExecTypeAP_ONECN
+				c.addr = "cn-local:6001"
+				c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 2}}
+				c.e = newStubEngineForGenerateNodes("testdb", "t")
+
+				// A two-worker scan and one or two serial inputs. Serial inputs
+				// alone would be merged by the generic shuffle fallback.
+				typ := types.T_int64.ToType().PlanType()
+				nodes := nestedUnionAllPlanNodes(false)[:2*tc.branches-1]
+				nodes[0] = &planpb.Node{NodeType: planpb.Node_TABLE_SCAN,
+					ObjRef:   &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+					TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
+				join := newShuffleJoinTestNode(2)
+				join.JoinType = kind
+				join.Stats.HashmapStats.ShuffleMethod = planpb.ShuffleMethod_Normal
+				join.Children = []int32{int32(len(nodes) - 1), int32(len(nodes))}
+				nodes = append(nodes, &planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, join)
+				for i, n := range nodes {
+					n.NodeId = int32(i)
+					n.ProjectList = []*planpb.Expr{plan2.GetColExpr(typ, 0, 0)}
+					if n != join {
+						n.Stats = &planpb.Stats{Dop: 2, HashmapStats: &planpb.HashMapStats{}}
+					}
+				}
+				c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{join.NodeId}}}}
+				scopes, err := c.compilePlanScope(0, join.NodeId, nodes)
+				require.NoError(t, err)
+				defer ReleaseScopes(scopes)
+				c.scopes = scopes
+				defer c.FreeOperator()
+				requireConnectedScopes(t, scopes)
+				require.Len(t, scopes, 2)
+				for _, s := range scopes {
+					require.Len(t, s.Proc.Reg.MergeReceivers, tc.feeders)
+				}
+			})
+		}
+	}
+}
+
 // Every pipeline of a shuffle join's input shuffles its own rows, also the
 // branches of a UNION ALL on the build side. Merged into one stream, a single
 // thread would shuffle the whole input.

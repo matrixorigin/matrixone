@@ -10365,12 +10365,11 @@ func strToStr(
 			return err
 		}
 	}
-	// Without padding or assignment diagnostics a CHAR value that already
+	// Without padding or assignment diagnostics a CHAR/VARCHAR value that already
 	// fits needs no conversion. Byte length is a sufficient (not necessary)
 	// proof of the rune bound, including for malformed UTF-8.
-	if toType.Oid == types.T_char && destLen > 0 && !padSetOperationChar &&
-		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) &&
-		from.GetSourceVector().GetType().Eq(toType) && totype == toType {
+	if (toType.Oid == types.T_char || toType.Oid == types.T_varchar && types.IsTextCollation(toType.Charset)) && destLen > 0 && !padSetOperationChar &&
+		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) && totype == toType {
 		if done, err := to.TryAppendInlineBytes(from.GetSourceVector(), length, destLen); done {
 			return err
 		}
@@ -10476,7 +10475,7 @@ func strToStr(
 			s := convertByteSliceToString(v)
 			// A negative width follows the T_binary width:-1 convention and
 			// means no length limit; it must never truncate or reject.
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
+			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && destLen >= 0 && len(s) > destLen && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -10527,7 +10526,7 @@ func strToStr(
 					return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 						"Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
 				}
-			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
+			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && destLen >= 0 && len(s) > destLen && utf8.RuneCountInString(s) > destLen {
 				return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 					"Src length %v is larger than Dest length %v", len(s), destLen))
 			}
