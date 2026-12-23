@@ -98,6 +98,13 @@ type IOVector struct {
 	// versionedPath is internal to a source-validated range read. It is
 	// never accepted as a storage path or supplied by a caller.
 	versionedPath *Path
+	// parsedFor and parsed keep ParsePath(FilePath) from the file service's Read
+	// for the cache lookups of the same call; parsedFor is the FilePath parsed.
+	parsedFor string
+	parsed    Path
+	// entryBox is set while Entries comes from the entry pool (UsePooledEntries).
+	entryBox *ioEntryBox
+	entryGen uint64
 
 	// FilePath indicates where to find the file
 	// a path has two parts, service name and file name, separated by ':'

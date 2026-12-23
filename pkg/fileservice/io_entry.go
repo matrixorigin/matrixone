@@ -39,6 +39,11 @@ func (i *IOEntry) hasStreamDestination() bool {
 
 // An exact peer lookup already carries the writer's representation.
 func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
+	return i.cacheKeyClean(cleanObjectPath(path), index, cacheOnly)
+}
+
+// cacheKeyClean is cacheKey for a path that cleanObjectPath has cleaned.
+func (i *IOVector) cacheKeyClean(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
 	e := &i.Entries[index]
 	// A value-cache hit completes only the converted output of a file read.
 	if !cacheOnly && (e.ToCacheData.Decode == nil || e.wantsRawOutput()) {
@@ -53,7 +58,7 @@ func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.Cac
 	} else if format == "" && e.ToCacheData.Decode == nil {
 		format = rawCacheFormat
 	}
-	return fscache.CacheKey{Path: cleanObjectPath(path), Offset: e.Offset, Sz: e.Size, Representation: format},
+	return fscache.CacheKey{Path: path, Offset: e.Offset, Sz: e.Size, Representation: format},
 		cacheableFormat(format)
 }
 

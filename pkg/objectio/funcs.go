@@ -38,6 +38,9 @@ import (
 
 func ReleaseIOVector(vector *fileservice.IOVector) {
 	vector.Release()
+	// A block read's entry slice goes back to its pool: the vector is the
+	// caller's own and is not read after its release.
+	vector.RecycleEntries()
 }
 
 func ReadExtent(
@@ -192,9 +195,9 @@ func readOneBlockWithMeta(
 ) (ioVec fileservice.IOVector, err error) {
 	ioVec = fileservice.IOVector{
 		FilePath: name,
-		Entries:  make([]fileservice.IOEntry, 0, len(seqnums)),
 		Policy:   policy,
 	}
+	ioVec.UsePooledEntries(len(seqnums))
 	var generatedIOVec fileservice.IOVector
 	defer func() {
 		if err != nil {
@@ -325,6 +328,8 @@ func readOneBlockWithMeta(
 				})
 			}
 		}
+		// The read entries were copied into filledEntries.
+		ioVec.ForgetPooledEntries()
 		ioVec.Entries = filledEntries
 	}
 

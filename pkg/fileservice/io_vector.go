@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"sync"
 )
 
 const (
@@ -50,9 +51,59 @@ func (i *IOVector) streams() bool {
 	return false
 }
 
+// ioEntryBox is an entry slice of a block read, kept between two reads.
+// gen changes whenever the slice changes hands, so that a copy of a vector
+// that has given it back cannot give it back again.
+type ioEntryBox struct {
+	entries []IOEntry
+	gen     uint64
+}
+
+var ioEntryPool sync.Pool
+
+// UsePooledEntries sets Entries to an empty slice with room for n entries,
+// from the pool if it has one. The owner calls RecycleEntries when the vector
+// has been released and nothing reads its entries any more; without that call
+// the slice is ordinary garbage.
+func (i *IOVector) UsePooledEntries(n int) {
+	box, _ := ioEntryPool.Get().(*ioEntryBox)
+	if box == nil || cap(box.entries) < n {
+		box = &ioEntryBox{entries: make([]IOEntry, 0, max(n, 8))}
+	}
+	box.gen++
+	i.entryBox, i.entryGen, i.Entries = box, box.gen, box.entries[:0]
+}
+
+// ForgetPooledEntries is for an owner that replaces Entries by another slice
+// and keeps values copied out of the old one: the old slice goes back to the
+// pool, cleared.
+func (i *IOVector) ForgetPooledEntries() {
+	box := i.entryBox
+	i.entryBox = nil
+	if box == nil || box.gen != i.entryGen {
+		return
+	}
+	box.gen++
+	entries := box.entries[:cap(box.entries)]
+	clear(entries)
+	box.entries = entries[:0]
+	ioEntryPool.Put(box)
+}
+
+// RecycleEntries gives a pooled entry slice back after Release. The vector
+// has no entries afterwards. It does nothing for other vectors, and nothing
+// the second time, also through a copy of the vector.
+func (i *IOVector) RecycleEntries() {
+	if i.entryBox == nil {
+		return
+	}
+	i.Entries = nil
+	i.ForgetPooledEntries()
+}
+
 func (i *IOVector) allDone() bool {
-	for _, entry := range i.Entries {
-		if !entry.done {
+	for idx := range i.Entries {
+		if !i.Entries[idx].done {
 			return false
 		}
 	}
