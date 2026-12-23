@@ -50,4 +50,17 @@ from q b order by b.k;
 null  ¦  0  ¦  0  ¦  0  𝄀
 0  ¦  1  ¦  0  ¦  0  𝄀
 2  ¦  3  ¦  2  ¦  1
+with q as (select * from bag_rows)
+select b.k, b.v from q b
+where b.v > (select avg(x.k) from bag_rows x where x.k <= b.k) order by b.k, b.v;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  10  𝄀
+2  ¦  10
+with a as (select * from bag_rows), q(val, id) as (select v, k from a)
+select b.id from q b
+where b.val > (select avg(x.k) from bag_rows x where x.k <= b.id)
+and b.id < (select count(*) from bag_rows x where x.k <= b.id) order by b.id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+2
 drop database test_scalar_cte_row_identity;

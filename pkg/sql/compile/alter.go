@@ -2849,6 +2849,26 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	return newRel.AlterTable(c.proc.Ctx, nil, epochReqs)
 }
 
+// ErrSequenceRenameInTxn lets the frontend discard a transaction opened
+// solely for the rejected rename without aborting an existing transaction.
+var ErrSequenceRenameInTxn = moerr.NewNotSupportedNoCtx("ALTER TABLE RENAME in an active transaction")
+
+// Use the relation bound by this execution attempt and the options of its
+// actual transaction, including when a nested CALL borrows the operator.
+func checkSequenceRenameTxn(ctx context.Context, op client.TxnOperator, rel engine.Relation) error {
+	def := rel.GetTableDef(ctx)
+	if def == nil {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if def.TableType == catalog.SystemSequenceRel {
+		opts := op.TxnOptions()
+		if isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) {
+			return ErrSequenceRenameInTxn
+		}
+	}
+	return nil
+}
+
 func alterTableHasRename(qry *plan.AlterTable) bool {
 	if qry == nil {
 		return false

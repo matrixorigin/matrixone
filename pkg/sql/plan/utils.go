@@ -715,16 +715,17 @@ func unionSlice(left, right []string) []string {
 	if len(right) < 1 {
 		return left
 	}
+	// Keep first-seen order: it decides the order of the filters derived from a
+	// DNF, and a map's order would make the plan change from run to run.
 	m := make(map[string]bool, len(left)+len(right))
-	for _, s := range left {
-		m[s] = true
-	}
-	for _, s := range right {
-		m[s] = true
-	}
-	ret := make([]string, 0)
-	for s := range m {
-		ret = append(ret, s)
+	ret := make([]string, 0, len(left)+len(right))
+	for _, list := range [][]string{left, right} {
+		for _, s := range list {
+			if !m[s] {
+				m[s] = true
+				ret = append(ret, s)
+			}
+		}
 	}
 	return ret
 }
@@ -2225,7 +2226,13 @@ func constantFoldWithPreparedExactSource(
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+// unwindTupleComparison expands a row ordering comparison. Each field before the
+// last occurs in a strict and in an equality comparison; share, if set, receives
+// both bound comparisons before they are combined.
+func unwindTupleComparison(
+	ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int,
+	share func(strict, equal *plan.Expr) error,
+) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
 		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
 			leftExprs[idx],
@@ -2249,7 +2256,13 @@ func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, r
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	if share != nil {
+		if err = share(expr, eqExpr); err != nil {
+			return nil, err
+		}
+	}
+
+	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1, share)
 	if err != nil {
 		return nil, err
 	}

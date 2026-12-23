@@ -250,3 +250,87 @@ func TestExpressionRecoveryStringCastBound(t *testing.T) {
 		})
 	}
 }
+
+// A literal is one constant value. The bound must not grow with the rows of a
+// batch, and the real executor must fit into it.
+func TestExpressionRecoveryLiteralBound(t *testing.T) {
+	text := func(oid types.T, value string) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(oid), Width: int32(len(value))},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}},
+		}
+	}
+	const dimension = 4096
+	for _, tc := range []struct {
+		name    string
+		literal *plan.Expr
+	}{
+		{"varchar", text(types.T_varchar, "open")},
+		{"empty char", text(types.T_char, "")},
+		{"long text", text(types.T_text, strings.Repeat("x", 200<<10))},
+		{"null", &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+		}},
+		{"int64", &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 7}}},
+		}},
+		{"array text", func() *plan.Expr {
+			expr := text(types.T_array_float64, "["+strings.Repeat("1,", dimension-1)+"1]")
+			expr.Typ.Width = dimension
+			return expr
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSpillTestHarness(t, 8<<20)
+			t.Cleanup(func() {
+				h.op.ctr.freeSpillExprExecs()
+				require.NoError(t, h.op.releaseRecoveryCapacity(h.account, false))
+				h.close(t)
+			})
+			conditions := []*plan.Expr{tc.literal}
+			one, err := expressionRecoveryBytes(h.proc, conditions, 1, true)
+			require.NoError(t, err)
+			many, err := expressionRecoveryBytes(h.proc, conditions, 8192, true)
+			require.NoError(t, err)
+			require.Equal(t, one, many)
+
+			require.NoError(t, h.op.installRecoveryCapacity(h.generation))
+			require.NoError(t, h.op.ctr.ensureRecoveryCapacity(h.proc, conditions,
+				recoveryBatchProjection{maxRows: 8192, columns: 1}, nil))
+			reserved, _ := h.op.ctr.recoveryCapacity.Snapshot()
+			require.NoError(t, h.budget.UpdateAggregateCap(1))
+			executors, err := h.op.ctr.initSpillExprExecs(h.proc, conditions)
+			require.NoError(t, err)
+			input := batch.NewWithSize(0)
+			input.SetRowCount(8192)
+			result, err := executors[0].Eval(h.proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.True(t, result.IsConst())
+			require.Equal(t, 8192, result.Length())
+			after, _ := h.op.ctr.recoveryCapacity.Snapshot()
+			require.Equal(t, reserved, after)
+			require.Zero(t, h.generation.RejectCount())
+		})
+	}
+}
+
+// A string constant in a key must not reserve more than the key itself needs.
+func TestExpressionRecoveryKeyWithStringConstant(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	column := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 10},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+	}
+	constant := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar), Width: 4},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "open"}}},
+	}
+	key, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "field", []*plan.Expr{column, constant})
+	require.NoError(t, err)
+	peak, err := expressionRecoveryBytes(proc, []*plan.Expr{key}, 8192, false)
+	require.NoError(t, err)
+	require.Less(t, peak, uint64(8<<20))
+}

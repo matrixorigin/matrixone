@@ -1054,13 +1054,14 @@ func diffMergeAgency(
 	}
 	defer tblStuff.worker.Release()
 
-	dag, err := constructBranchDAG(ctx, ses, bh)
+	rows, err := readBranchDAGRows(ctx, ses, bh, false)
 	if err != nil {
 		return err
 	}
+	dag := databranchutils.NewDAG(rows)
 	boundedPick := pickStmt != nil && pickStmt.BetweenFrom != ""
 	protectConflictMode := pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT)
-	dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, ses, bh, tblStuff, dag, boundedPick, protectConflictMode)
+	dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, ses, bh, tblStuff, dag, rows, boundedPick, protectConflictMode)
 	if err != nil {
 		return
 	}
@@ -4471,6 +4472,7 @@ func decideLCABranchTSFromBranchDAG(
 	bh BackgroundExec,
 	tblStuff tableStuff,
 	dag *databranchutils.DataBranchDAG,
+	rows []databranchutils.DataBranchMetadata,
 	boundedPick, protectConflictMode bool,
 ) (
 	branchInfo branchMetaInfo,
@@ -4483,10 +4485,34 @@ func decideLCABranchTSFromBranchDAG(
 	tarLineageID, tarLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.tarRel)
 	baseLineageID, baseLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.baseRel)
 	if tarLegacyAlias || baseLegacyAlias {
-		err = moerr.NewInternalErrorNoCtx(
-			"data branch: schema-evolution lineage metadata is missing for a legacy ALTER; recreate the branch before DIFF/MERGE",
+		tarSP, baseSP := tblStuff.resolvedSnapshots(ses)
+		tarEndpoint := dataBranchLineageEndpoint{
+			physID:     tarTableID,
+			logicalID:  plan2.SnapshotTableID(tblStuff.tarRel.GetTableDef(ctx)),
+			snapshot:   tblStuff.tarSnap,
+			snapshotTS: tarSP,
+		}
+		baseEndpoint := dataBranchLineageEndpoint{
+			physID:     baseTableID,
+			logicalID:  plan2.SnapshotTableID(tblStuff.baseRel.GetTableDef(ctx)),
+			snapshot:   tblStuff.baseSnap,
+			snapshotTS: baseSP,
+		}
+		var allowed bool
+		var proofErr error
+		tarLineageID, baseLineageID, allowed, proofErr = allowReclaimedLineage(
+			ctx, ses, bh, dag, rows,
+			tarEndpoint, baseEndpoint, tarLegacyAlias, baseLegacyAlias,
+			reclaimedLineageHistoryLookup(),
 		)
-		return
+		if proofErr != nil {
+			err = proofErr
+			return
+		}
+		if !allowed {
+			err = dataBranchLegacyLineageError()
+			return
+		}
 	}
 
 	if boundedPick {
@@ -4593,6 +4619,313 @@ func decideLCABranchTSFromBranchDAG(
 	return
 }
 
+const dataBranchLegacyLineageErrorMessage = "data branch: schema-evolution lineage metadata is missing for a legacy ALTER; recreate the branch before DIFF/MERGE"
+
+func dataBranchLegacyLineageError() error {
+	return moerr.NewInternalErrorNoCtx(dataBranchLegacyLineageErrorMessage)
+}
+
+type dataBranchLineageEndpoint struct {
+	physID     uint64
+	logicalID  uint64
+	snapshot   *plan.Snapshot
+	snapshotTS types.TS
+}
+
+type reclaimedLineageHistory struct {
+	readForkParents func(context.Context, BackgroundExec, types.TS, []uint64) (map[uint64]uint64, error)
+	creationTS      func(context.Context, FeSession, uint64, types.TS, types.TS, []byte, bool, bool) (types.TS, error)
+}
+
+func defaultReclaimedLineageHistory() reclaimedLineageHistory {
+	return reclaimedLineageHistory{
+		readForkParents: readRestoredForkParents,
+		creationTS:      getTableCreationCommitTSByCollectChanges,
+	}
+}
+
+var reclaimedLineageHistoryLookup = defaultReclaimedLineageHistory
+
+// allowReclaimedLineage admits a legacy logical fallback only when its
+// metadata component is fully retired and the other endpoint is proven to be
+// from a disjoint logical root. The proof is deliberately independent of the
+// operation so DIFF, MERGE, and PICK share the same rejection boundary.
+func allowReclaimedLineage(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	dag *databranchutils.DataBranchDAG,
+	rows []databranchutils.DataBranchMetadata,
+	tar, base dataBranchLineageEndpoint,
+	tarLegacyAlias, baseLegacyAlias bool,
+	history reclaimedLineageHistory,
+) (tarLineageID, baseLineageID uint64, allowed bool, err error) {
+	tarLineageID = tar.physID
+	baseLineageID = base.physID
+	if !tarLegacyAlias && !baseLegacyAlias {
+		return tarLineageID, baseLineageID, true, nil
+	}
+
+	reclaimDag := databranchutils.NewBranchReclaimDag(rows)
+	var tarComponent, baseComponent map[uint64]struct{}
+	if tarLegacyAlias {
+		var ok bool
+		tarComponent, ok = reclaimedRootComponent(reclaimDag, tar, base, tar.physID == base.physID)
+		if !ok {
+			return tarLineageID, baseLineageID, false, nil
+		}
+	}
+	if baseLegacyAlias {
+		var ok bool
+		baseComponent, ok = reclaimedRootComponent(reclaimDag, base, tar, tar.physID == base.physID)
+		if !ok {
+			return tarLineageID, baseLineageID, false, nil
+		}
+	}
+
+	if tar.physID != base.physID {
+		if tarLegacyAlias && baseLegacyAlias {
+			if tar.logicalID == base.logicalID || componentContains(tarComponent, base.logicalID) || componentContains(baseComponent, tar.logicalID) {
+				return tarLineageID, baseLineageID, false, nil
+			}
+			if componentsOverlap(tarComponent, baseComponent) {
+				return tarLineageID, baseLineageID, false, nil
+			}
+		} else if tarLegacyAlias {
+			if allowed, err = proveReclaimedEndpointDisjoint(
+				ctx, ses, bh, dag, reclaimDag,
+				tar, base, tarComponent, history,
+			); err != nil || !allowed {
+				return tarLineageID, baseLineageID, allowed, err
+			}
+		} else {
+			if allowed, err = proveReclaimedEndpointDisjoint(
+				ctx, ses, bh, dag, reclaimDag,
+				base, tar, baseComponent, history,
+			); err != nil || !allowed {
+				return tarLineageID, baseLineageID, allowed, err
+			}
+		}
+	}
+
+	if tarLegacyAlias {
+		tarLineageID = tar.physID
+	}
+	if baseLegacyAlias {
+		baseLineageID = base.physID
+	}
+	return tarLineageID, baseLineageID, true, nil
+}
+
+func reclaimedRootComponent(
+	reclaimDag databranchutils.BranchReclaimDag,
+	candidate, other dataBranchLineageEndpoint,
+	samePhysical bool,
+) (map[uint64]struct{}, bool) {
+	if !samePhysical && candidate.snapshot != nil {
+		return nil, false
+	}
+	if _, hasOwnRow := reclaimDag.Info[candidate.logicalID]; hasOwnRow {
+		return nil, false
+	}
+
+	ids := reclaimDag.ComponentIDs(candidate.logicalID)
+	component := make(map[uint64]struct{}, len(ids))
+	retiredRows := 0
+	for _, id := range ids {
+		component[id] = struct{}{}
+		row, ok := reclaimDag.Info[id]
+		if !ok {
+			continue
+		}
+		if !row.Deleted || databranchutils.IsRebuildLineageLevel(row.Level) ||
+			(row.Level != dataBranchLevel_Table && row.Level != dataBranchLevel_Database && row.Level != dataBranchLevel_Account) {
+			return nil, false
+		}
+		retiredRows++
+	}
+	if retiredRows == 0 {
+		return nil, false
+	}
+
+	if !samePhysical && (candidate.logicalID == other.logicalID || componentContains(component, other.physID)) {
+		return nil, false
+	}
+	return component, true
+}
+
+func componentsOverlap(left, right map[uint64]struct{}) bool {
+	if len(left) > len(right) {
+		left, right = right, left
+	}
+	for id := range left {
+		if _, ok := right[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func componentContains(component map[uint64]struct{}, id uint64) bool {
+	_, ok := component[id]
+	return ok
+}
+
+func proveReclaimedEndpointDisjoint(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	dag *databranchutils.DataBranchDAG,
+	reclaimDag databranchutils.BranchReclaimDag,
+	candidate, other dataBranchLineageEndpoint,
+	component map[uint64]struct{},
+	history reclaimedLineageHistory,
+) (bool, error) {
+	if other.logicalID == 0 {
+		return false, nil
+	}
+	if !dag.Exists(other.physID) {
+		return true, nil
+	}
+
+	seen := make(map[uint64]struct{})
+	for curID := other.physID; ; {
+		if curID == candidate.logicalID || componentContains(component, curID) {
+			return false, nil
+		}
+		if !dag.Exists(curID) {
+			return true, nil
+		}
+
+		path, cloneTSs, ok := dag.PathFromRoot(curID)
+		if !ok || len(path) == 0 {
+			return false, nil
+		}
+		root := path[0]
+		if root == candidate.logicalID || componentContains(component, root) {
+			return false, nil
+		}
+		if _, seenRoot := seen[root]; seenRoot {
+			return false, nil
+		}
+		seen[root] = struct{}{}
+		if meta, ok := reclaimDag.Info[root]; ok && meta.ParentTableID != 0 {
+			return false, nil
+		}
+
+		var rootLogicalID uint64
+		var err error
+		if len(path) == 1 {
+			if curID == other.physID {
+				rootLogicalID = other.logicalID
+			} else {
+				return true, nil
+			}
+		} else {
+			rootLogicalID, ok, err = lookupReclaimedRootLogicalID(
+				ctx, ses, bh, other, root, path, cloneTSs, history,
+			)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		if rootLogicalID == 0 || rootLogicalID == candidate.logicalID || componentContains(component, rootLogicalID) {
+			return false, nil
+		}
+		if rootLogicalID == root {
+			return true, nil
+		}
+		curID = rootLogicalID
+	}
+}
+
+func lookupReclaimedRootLogicalID(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	other dataBranchLineageEndpoint,
+	root uint64,
+	path []uint64,
+	cloneTSs []int64,
+	history reclaimedLineageHistory,
+) (uint64, bool, error) {
+	if history.readForkParents == nil || history.creationTS == nil || len(path) < 2 || len(cloneTSs) < 2 {
+		return 0, false, nil
+	}
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	if bh != nil {
+		defer bh.ClearExecResultSet()
+	}
+	lookup := func(at types.TS) (uint64, bool, error) {
+		parents, err := history.readForkParents(
+			sysCtx, bh, at, []uint64{root},
+		)
+		if err != nil {
+			if ctxErr := reclaimedHistoryContextError(ctx, err); ctxErr != nil {
+				return 0, false, ctxErr
+			}
+			if restoreBranchHistoryUnavailable(err) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		return parents[root], parents[root] != 0, nil
+	}
+
+	if !other.snapshotTS.IsEmpty() {
+		if logicalID, found, err := lookup(other.snapshotTS); err != nil || found {
+			return logicalID, found, err
+		}
+	}
+	if cloneTSs[1] > 0 {
+		forkTS := types.BuildTS(cloneTSs[1], 0)
+		if !forkTS.EQ(&other.snapshotTS) {
+			if logicalID, found, err := lookup(forkTS); err != nil || found {
+				return logicalID, found, err
+			}
+		}
+	}
+
+	for k := 1; k < len(path); k++ {
+		if cloneTSs[k] <= 0 {
+			continue
+		}
+		forkTS := types.BuildTS(cloneTSs[k], 0)
+		if other.snapshotTS.IsEmpty() || !other.snapshotTS.GT(&forkTS) {
+			continue
+		}
+		created, err := history.creationTS(
+			sysCtx, ses, path[k], other.snapshotTS, forkTS.Next(), nil, false, true,
+		)
+		if err != nil {
+			if ctxErr := reclaimedHistoryContextError(ctx, err); ctxErr != nil {
+				return 0, false, ctxErr
+			}
+			if restoreBranchHistoryUnavailable(err) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				continue
+			}
+			return 0, false, err
+		}
+		if created.IsEmpty() || !created.GT(&forkTS) {
+			continue
+		}
+		if logicalID, found, err := lookup(created); err != nil || found {
+			return logicalID, found, err
+		}
+	}
+	return 0, false, nil
+}
+
+func reclaimedHistoryContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
 func dataBranchPathEdges(dag *databranchutils.DataBranchDAG, path []uint64) (lineageOnly, clearsRows []bool) {
 	lineageOnly = make([]bool, len(path))
 	for i := 1; i < len(path); i++ {
@@ -4632,14 +4965,6 @@ func buildTSs(in []int64) []types.TS {
 	return out
 }
 
-func constructBranchDAG(
-	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
-) (dag *databranchutils.DataBranchDAG, err error) {
-	return constructBranchDAGWithLock(ctx, ses, bh, false)
-}
-
 func constructBranchDAGForUpdate(
 	ctx context.Context,
 	ses *Session,
@@ -4665,10 +4990,20 @@ func constructBranchDAGWithLock(
 	bh BackgroundExec,
 	forUpdate bool,
 ) (dag *databranchutils.DataBranchDAG, err error) {
+	rows, err := readBranchDAGRows(ctx, ses, bh, forUpdate)
+	if err != nil {
+		return
+	}
+	return databranchutils.NewDAG(rows), nil
+}
 
+func readBranchDAGRows(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	forUpdate bool,
+) (rows []databranchutils.DataBranchMetadata, err error) {
 	var (
-		rowData []databranchutils.DataBranchMetadata
-
 		sqlRet executor.Result
 		oldCtx context.Context
 		sysCtx context.Context
@@ -4682,9 +5017,6 @@ func constructBranchDAGWithLock(
 		sqlRet.Close()
 	}()
 
-	// The FOR UPDATE variant keeps the lineage rows used for validation locked
-	// through branch metadata and protect-snapshot publication in this
-	// transaction, serializing timestamp branch creation with compaction.
 	if sqlRet, err = runSql(
 		sysCtx, ses, bh,
 		branchDAGSelectSQL(forUpdate),
@@ -4693,18 +5025,19 @@ func constructBranchDAGWithLock(
 		return
 	}
 
-	rowData = make([]databranchutils.DataBranchMetadata, 0, sqlRet.AffectedRows)
-	sqlRet.ReadRows(func(rows int, cols []*vector.Vector) bool {
+	rows = make([]databranchutils.DataBranchMetadata, 0, sqlRet.AffectedRows)
+	sqlRet.ReadRows(func(_ int, cols []*vector.Vector) bool {
 		tblIds := vector.MustFixedColNoTypeCheck[uint64](cols[0])
 		cloneTS := vector.MustFixedColNoTypeCheck[int64](cols[1])
 		pTblIds := vector.MustFixedColNoTypeCheck[uint64](cols[2])
 		levels := executor.GetStringRows(cols[3])
 		tableDeleted := vector.MustFixedColNoTypeCheck[bool](cols[4])
 		for i := range tblIds {
-			rowData = append(rowData, databranchutils.DataBranchMetadata{
+			rows = append(rows, databranchutils.DataBranchMetadata{
 				TableID:      tblIds[i],
 				CloneTS:      cloneTS[i],
 				PTableID:     pTblIds[i],
+				Level:        levels[i],
 				TableDeleted: tableDeleted[i],
 				LineageOnly:  databranchutils.IsRebuildLineageLevel(levels[i]),
 				ClearsRows:   databranchutils.IsTruncateLineageLevel(levels[i]),
@@ -4713,5 +5046,5 @@ func constructBranchDAGWithLock(
 		return true
 	})
 
-	return databranchutils.NewDAG(rowData), nil
+	return rows, nil
 }
