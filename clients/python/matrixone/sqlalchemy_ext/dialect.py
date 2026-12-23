@@ -117,16 +117,36 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             for name, length, modifiers in super()._parse_keyexprs(identifiers)
         ]
 
+    # MySQL splits SHOW CREATE at every newline and classifies lines containing
+    # PARTITION before parsing keys. Extract search keys first, consuming each
+    # quoted token as a whole. Doubled delimiters are adjacent quoted tokens.
+    _search_header = (
+        r'^[ \t]*(?:KEY\s+(?P<vector>`(?:``|[^`])+`)\s+USING\s+(?P<algo>ivfflat|hnsw)'
+        rf'|FULLTEXT\s+(?P<text>`(?:``|[^`])+`))\s*\(\s*(?P<columns>{INDEX_COLUMNS})\s*\)'
+    )
+    _search_key = re.compile(
+        _search_header + r"""(?P<options>(?:'[^']*'|"[^"]*"|`[^`]*`|[^'"`\r\n])*)\r?$""",
+        re.I | re.M,
+    )
+
+    def parse(self, show_create, charset):
+        keys = []
+
+        def extract(match):
+            keys.append(self._search_key_spec(match))
+            return ''
+
+        state = super().parse(self._search_key.sub(extract, show_create), charset)
+        state.keys.extend(keys)
+        return state
+
     def _parse_constraints(self, line):
-        match = re.fullmatch(
-            r'\s*(?:KEY\s+(?P<vector>`(?:``|[^`])+`)\s+USING\s+(?P<algo>ivfflat|hnsw)'
-            rf'|FULLTEXT\s+(?P<text>`(?:``|[^`])+`))\s*\(\s*(?P<columns>{INDEX_COLUMNS})\s*\)'
-            r'\s*(?P<options>.*?)\s*,?\s*',
-            line,
-            re.I,
-        )
-        if not match:
-            return super()._parse_constraints(line)
+        match = re.fullmatch(self._search_header + '(?P<options>.*)', line, re.I | re.S)
+        if match:
+            return 'key', self._search_key_spec(match)
+        return super()._parse_constraints(line)
+
+    def _search_key_spec(self, match):
         name = match['vector'] or match['text']
         spec = dict(
             name=name[1:-1].replace('``', '`'),
@@ -134,7 +154,7 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             type=None if match['algo'] else 'FULLTEXT',
             parser=None,
         )
-        options = match['options']
+        options = match['options'].strip().rstrip(',').rstrip()
         if match['algo']:
             from .._vector_options import vector_options
 
@@ -142,7 +162,7 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             spec['vector'] = dict(index_type=algorithm, **vector_options(options, algorithm))
         else:
             spec['parser'], spec['fulltext'] = self._fulltext_options(options)
-        return 'key', spec
+        return spec
 
     def _fulltext_options(self, options):
         # SHOW CREATE emits options in canonical order. Consume the entire

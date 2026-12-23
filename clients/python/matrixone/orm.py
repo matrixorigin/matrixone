@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import logging
 from ._query_compilation import (
-    conjoin_conditions,
     compile_expression,
     compile_predicate,
     compile_from,
@@ -123,26 +122,14 @@ def _project(column):
 
 
 def _project_columns(columns):
-    # A computed key can displace a storage name, whose mapper key can
-    # displace another storage name. Resolve the full chain before compiling.
-    projected = []
-    renamed = {}
-    reserved = set()
-    for index, col in enumerate(columns):
-        projected.append(_project(col))
-        if _computed_attribute(col):
-            reserved.add(col.key)
-        elif isinstance(col, InstrumentedAttribute) and isinstance(col.property, ColumnProperty):
-            if col.name != col.key:
-                renamed.setdefault(col.name, []).append((index, col))
-    pending = list(reserved)
-    while pending:
-        for index, col in renamed.get(pending.pop(), ()):
-            projected[index] = col.label(col.key)
-            if col.key not in reserved:
-                reserved.add(col.key)
-                pending.append(col.key)
-    return projected
+    # Keep mapper names on result slots. Adding SQL aliases would also
+    # change how the server resolves GROUP BY and ORDER BY references.
+    keys = {
+        i: col.key
+        for i, col in enumerate(columns)
+        if isinstance(col, InstrumentedAttribute) and isinstance(col.property, ColumnProperty)
+    }
+    return Projection((_project(col) for col in columns), result_keys=keys)
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
@@ -176,8 +163,8 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
         else:
             projection.append(item)
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
-    projection = _project_columns(projection)
-    query._projection = Projection(projection)
+    query._projection = _project_columns(projection)
+    projection = query._projection.columns
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
         sources = select(*expressions).get_final_froms() if expressions else []
@@ -1107,7 +1094,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._projection = Projection(_project_columns(columns))
+        self._projection = _project_columns(columns)
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1384,7 +1371,9 @@ class BaseMatrixOneQuery:
                 for col in self._projection.columns
             ]
         elif self._is_sqlalchemy_model:
-            builder._select_columns = [self._compile(_project(column), projection=True) for column in self._columns.values()]
+            builder._select_columns = [
+                self._compile(_project(column), projection=True) for column in self._columns.values()
+            ]
         else:
             builder.select_all()
 
@@ -1624,7 +1613,9 @@ class BaseMatrixOneQuery:
             if hasattr(result, 'keys'):
                 names = list(result.keys())
             elif self._projection:
-                names = [getattr(col, 'name', str(col) if isinstance(col, str) else '') for col in self._projection.columns]
+                names = [
+                    getattr(col, 'name', str(col) if isinstance(col, str) else '') for col in self._projection.columns
+                ]
             else:
                 names = expected if mapped else [col.name for col in self._columns.values()]
         if any(len(row) != len(names) for row in rows):

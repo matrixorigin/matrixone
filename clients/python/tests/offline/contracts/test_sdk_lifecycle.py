@@ -79,6 +79,7 @@ def test_session_identity_and_commit():
         obj = session.query(item).filter_by(id=1).first()
         assert sa.inspect(obj).persistent and sa.orm.object_session(obj) is session
         obj.value = 77
+        assert obj in session.dirty and session.identity_map[sa.inspect(obj).key] is obj
         assert session.query(item).one() is obj
         assert obj.value == 77
     with Session(bind=client._engine, client=client) as session:
@@ -104,7 +105,9 @@ async def test_async_lifecycle():
         async with client.session() as session:
             obj = await session.query(item).filter_by(id=1).first()
             assert sa.inspect(obj).persistent
+            assert sa.inspect(obj).session is session.sync_session
             obj.value = 77
+            assert obj in session.dirty and session.identity_map[sa.inspect(obj).key] is obj
         async with client.session() as session:
             assert (await session.execute(sa.select(item.value))).scalar_one() == 77
         await client.drop_all()

@@ -1000,17 +1000,19 @@ def test_fulltext_index_options_roundtrip(client, options):
             client.execute(f'DROP TABLE IF EXISTS {target}')
 
 
-def test_search_index_comment_bytes_survive_clone(client):
+@pytest.mark.parametrize('multiline', [False, True])
+def test_search_index_comment_bytes_survive_clone(client, multiline):
     engine = client.get_sqlalchemy_engine()
     source, clone = name('comment_src_'), name('comment_copy_')
     client.execute('SET experimental_fulltext_index = 1')
+    client.execute('SET experimental_hnsw_index = 1')
     client.execute(f'CREATE TABLE {source}(id BIGINT PRIMARY KEY, body TEXT, v VECF32(2))')
 
     def comments(table):
         rows = client.execute(
             'SELECT i.name, HEX(i.comment) FROM mo_catalog.mo_indexes i '
             'JOIN mo_catalog.mo_tables t ON t.rel_id = i.table_id '
-            "WHERE t.reldatabase = DATABASE() AND t.relname = ? AND i.name IN ('ft', 'vi')",
+            "WHERE t.reldatabase = DATABASE() AND t.relname = ? AND i.name IN ('ft', 'vi', 'vh')",
             (table,),
         ).rows
         return set(rows)
@@ -1019,13 +1021,67 @@ def test_search_index_comment_bytes_survive_clone(client):
         # An old server and a current server can print the same backslashes
         # for different values. Compare stored bytes, not just SHOW CREATE.
         suffix = r" COMMENT 'C:\\\\new `a` abc\\\\xyz 100% 中文'"
+        if multiline:
+            suffix = " COMMENT 'first line, PARTITION\nsecond line'"
         client.execute(f'CREATE FULLTEXT INDEX ft ON {source}(body)' + suffix)
         client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(v) lists 1 op_type 'vector_l2_ops'" + suffix)
+        client.execute(f"CREATE INDEX vh USING hnsw ON {source}(v) op_type 'vector_l2_ops'" + suffix)
         expected = comments(source)
-        assert {key for key, value in expected if value} == {'ft', 'vi'}
+        assert {key for key, value in expected if value} == {'ft', 'vi', 'vh'}
         table = sa.Table(source, sa.MetaData(), autoload_with=engine)
         table.to_metadata(sa.MetaData(), name=clone).create(engine)
         assert comments(clone) == expected
     finally:
         for target in (clone, source):
             client.execute(f'DROP TABLE IF EXISTS {target}')
+
+
+@pytest.mark.asyncio
+async def test_orm_projection_and_managed_entities(client, async_client):
+    class User(client.Base):
+        __tablename__ = name('mapped_')
+        id = sa.Column(sa.Integer, primary_key=True)
+        display_name = sa.Column('full_name', sa.String(50))
+        age = sa.Column('age_years', sa.Integer)
+
+    table = User.__tablename__
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, full_name VARCHAR(50), age_years INT)')
+    try:
+        client.execute(f"INSERT INTO {table} VALUES (1, 'Ada', 10)")
+        for owner in (client, async_client):
+            row = await resolve(owner.query(User.display_name, User.age).first())
+            assert (row.display_name, row.age) == ('Ada', 10)
+            assert not hasattr(row, 'full_name') and not hasattr(row, 'age_years')
+        with client.session() as session:
+            obj = session.query(User).one()
+            assert obj is session.get(User, 1)
+            obj.age = 20
+            assert obj in session.dirty
+        async with async_client.session() as session:
+            obj = await session.query(User).first()
+            assert obj.age == 20 and obj is await session.get(User, 1)
+            obj.age = 30
+            assert obj in session.dirty
+        assert client.execute(f'SELECT age_years FROM {table}').scalar() == 30
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+async def test_async_pinecone_batch_insert_and_readback(client, async_client):
+    table = name('batch_vec_')
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, embedding VECF32(2), note VARCHAR(20))')
+    try:
+        index = async_client.get_pinecone_index(table, 'embedding')
+        assert await index.batch_insert_async([]) == {'inserted_count': 0}
+        data = [{'id': 1, 'embedding': [1.0, 0.0], 'note': 'one'}]
+        assert await index.batch_insert_async(data) == {'inserted_count': 1}
+        assert client.execute(f"SELECT id, note, l2_distance(embedding,'[1,0]') FROM {table}").rows == [(1, 'one', 0)]
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+async def test_async_cdc_health_matches_sync(client, async_client):
+    for method in ('list_failing_tasks', 'list_stuck_tasks', 'list_late_table_watermarks'):
+        assert await getattr(async_client.cdc, method)() == getattr(client.cdc, method)()

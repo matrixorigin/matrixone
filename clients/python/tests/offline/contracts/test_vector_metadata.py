@@ -173,3 +173,21 @@ def test_index_comment_respects_server_format_and_sql_mode(version, escapes, exp
         _, spec = parse(f" {key} COMMENT '{raw}'")
         assert spec[kind]['comment'] == raw
         assert _decode_index_comment(raw, '8.0.30-MatrixOne-v' + version, escapes) == expected
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+def test_search_key_lines_keep_quoted_newlines_and_partition_text(newline):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    comment = f"one, PARTITION{newline}  KEY `fake` USING hnsw (`v`){newline}two''s"
+    ddl = (
+        "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`),\n"
+        f" FULLTEXT `ft`(`b`) COMMENT '{comment}',\n"
+        f"  KEY `iv` USING ivfflat (`v`) lists 1 COMMENT '{comment}',\n"
+        f"  KEY `h` USING hnsw (`v`) COMMENT '{comment}'\n)"
+    )
+    state = MatrixOneDialect()._tabledef_parser.parse(ddl, None)
+    assert [key['name'] for key in state.keys] == [None, 'ft', 'iv', 'h']
+    for key in state.keys[1:]:
+        options = key['fulltext'] if key['name'] == 'ft' else key['vector']
+        assert options['comment'] == comment.replace("''", "'")

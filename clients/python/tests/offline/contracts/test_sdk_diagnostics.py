@@ -109,3 +109,33 @@ def test_cdc_rejects_names_that_cannot_be_managed():
     manager = cdc.BaseCDCManager(None)
     with pytest.raises(ValueError, match='apostrophe'):
         manager._build_create_sql("team's copy", 'source', 'mysql', 'sink', 'db.*')
+
+
+@pytest.mark.asyncio
+async def test_async_cdc_health_matches_sync_with_tenant_fallback(clock):
+    checkpoint = '{\n"db.orders": 2025-11-06 10:30:00 +0000 UTC (Failed, error: sink),\n}'
+    rows = [
+        ('1', 'sync', None, None, 'running', 'failed', checkpoint, None),
+        ('2', 'paused', None, None, 'paused', None, checkpoint, None),
+    ]
+
+    def execute(sql):
+        if sql == 'SHOW CDC ALL':
+            return SimpleNamespace(rows=rows)
+        raise QueryError('permission denied', errno=1044)
+
+    async def run(sql):
+        return execute(sql)
+
+    sync = cdc.CDCManager(SimpleNamespace(execute=execute))
+    manager = cdc.AsyncCDCManager(SimpleNamespace(execute=run))
+    for method in ('list_failing_tasks', 'list_stuck_tasks'):
+        tasks = await getattr(manager, method)()
+        assert tasks == getattr(sync, method)()
+        assert [task.task_name for task in tasks] == ['sync']
+    options = dict(task_name='Sync', default_threshold=dt.timedelta(hours=1))
+    assert await manager.list_late_table_watermarks(**options) == []
+    options['thresholds'] = {'sync.orders': dt.timedelta(minutes=15)}
+    marks = await manager.list_late_table_watermarks(**options)
+    assert marks == sync.list_late_table_watermarks(**options)
+    assert [mark.table for mark in marks] == ['orders']

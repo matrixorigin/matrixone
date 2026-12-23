@@ -136,6 +136,7 @@ class _Field(NamedTuple):
     qualifier: tuple = ()
     alias: Optional[str] = None
     star: bool = False
+    result_key: Optional[str] = None
 
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
@@ -205,7 +206,8 @@ def _fields(column):
 def _source_columns(qualifier, sources, raw_names):
     """Resolve qualifiers against visible sources, preferring exact names."""
     if not qualifier:
-        return [col for source in sources if source is not None for col in source.c], any(source is None for source in sources)
+        columns = [col for source in sources if source is not None for col in source.c]
+        return columns, any(source is None for source in sources)
 
     candidates = []
     for source in sources:
@@ -263,9 +265,13 @@ def _align(columns, names, dialect):
 class Projection:
     """Keep SQL inputs and their result slots together across query copies."""
 
-    def __init__(self, columns=()):
+    def __init__(self, columns=(), *, result_keys=None):
         self.columns = tuple(columns)
-        self.fields = tuple(field for col in self.columns for field in _fields(col))
+        self.fields = tuple(
+            field._replace(result_key=result_keys[i]) if result_keys and i in result_keys else field
+            for i, col in enumerate(self.columns)
+            for field in _fields(col)
+        )
 
     def __bool__(self):
         return bool(self.columns)
@@ -299,11 +305,14 @@ class Projection:
     def labels(slots, names):
         # SQLAlchemy functions expose a stable name even without a label.
         # For raw SQL use the actual cursor label, including quoted spaces.
-        return [
-            getattr(slot.expression, 'name', None) or name
-            if isinstance(slot.expression, FunctionElement) else name
-            for slot, name in zip(slots, names)
-        ]
+        labels = []
+        for slot, name in zip(slots, names):
+            if slot.result_key is not None:
+                name = slot.result_key
+            elif isinstance(slot.expression, FunctionElement):
+                name = slot.expression.name or name
+            labels.append(name)
+        return labels
 
     def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
         """Map legacy rows to physical columns or explicitly named properties."""
