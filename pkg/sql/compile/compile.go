@@ -399,6 +399,7 @@ func (c *Compile) clear() {
 	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
+	c.keepAutoIncrementEpoch = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
