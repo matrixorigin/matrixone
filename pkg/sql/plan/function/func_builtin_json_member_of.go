@@ -51,11 +51,24 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 	if v.GetType().Oid == types.T_year {
 		return bytejson.CreateByteJSON(uint64(vector.GetFixedAtNoTypeCheck[types.MoYear](v, row)))
 	}
-	if v.GetType().Oid.IsMySQLString() && !v.GetPrepareParamKind().IsString() {
-		if v.GetPrepareParamKind() == vector.PrepareParamBoolean {
+	if v.GetType().Oid.IsMySQLString() {
+		// The prepared transport is text, not necessarily the SQL scalar type.
+		kind := v.GetPrepareParamKind()
+		switch kind {
+		case vector.PrepareParamBinaryString:
+			return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), nil
+		case vector.PrepareParamFloat32:
+			value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
+			if err != nil {
+				return bytejson.ByteJson{}, err
+			}
+			return bytejson.CreateByteJSON(value)
+		case vector.PrepareParamBoolean:
 			return bytejson.CreateByteJSON(string(v.GetBytesAt(row)) == "1" || string(v.GetBytesAt(row)) == "true")
 		}
-		return types.ParseSliceToByteJson(v.GetBytesAt(row))
+		if !kind.IsString() {
+			return types.ParseSliceToByteJson(v.GetBytesAt(row))
+		}
 	}
 	x, err := (&opBuiltInJsonArray{}).convertToAny(proc, v, row)
 	if err != nil {

@@ -55,6 +55,39 @@ func TestJSONMemberOfScalarAndNullSemantics(t *testing.T) {
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, false}))
 }
 
+func TestJSONMemberOfPreparedScalar(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name       string
+		kind       vector.PrepareParamKind
+		value, doc string
+		want       int64
+	}{
+		{"float32 widened", vector.PrepareParamFloat32, "0.1", "[0.10000000149011612]", 1},
+		{"float32 not double", vector.PrepareParamFloat32, "0.1", "[0.1]", 0},
+		{"float32 exact", vector.PrepareParamFloat32, "0.5", "[0.5]", 1},
+		{"double", vector.PrepareParamFloat, "0.1", "[0.1]", 1},
+		{"binary", vector.PrepareParamBinaryString, "a", `["a"]`, 0},
+		{"text", vector.PrepareParamNone, "a", `["a"]`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left, err := vector.NewConstBytes(types.T_text.ToType(), []byte(tc.value), 1, proc.Mp())
+			require.NoError(t, err)
+			defer left.Free(proc.Mp())
+			left.SetPrepareParamKind(tc.kind)
+			right, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.doc), 1, proc.Mp())
+			require.NoError(t, err)
+			defer right.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			require.NoError(t, jsonMemberOf([]*vector.Vector{left, right}, result, proc, 1, nil))
+			require.False(t, result.GetResultVector().IsNull(0))
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result.GetResultVector(), 0))
+		})
+	}
+}
+
 func TestJSONMemberOfYear(t *testing.T) {
 	runJSONMemberOfCase(t, []FunctionTestInput{
 		NewFunctionTestConstInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
