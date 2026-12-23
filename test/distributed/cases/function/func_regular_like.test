@@ -84,6 +84,16 @@ SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' 
 -- #35576: explicit literal collations
 SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
 SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' AS v;
+SELECT 'straße' = 'STRASE' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASE' AS v;
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASE' AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <> 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <=> 'STRASSE' AS v;
+SELECT 'STRASSE ' = (('straße')) COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci IN ('STRASSE','xyz') AS v;
 SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
 SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
 SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;

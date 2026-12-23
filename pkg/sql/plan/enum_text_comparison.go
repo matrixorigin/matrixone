@@ -175,6 +175,10 @@ func enumComparisonIdentity(args []*Expr, bindCtx *BindContext) (uint32, bool) {
 	return selected.identity, found
 }
 
+// MySQL collation 224 requires UCA expansions. Keep it distinct from the
+// general-CI matcher until the comparison has selected its collation.
+const unicodeCILiteralCollation uint32 = 224
+
 func stringComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
 	return stringComparisonCollationWithConnection(args, bindCtx, 0)
 }
@@ -220,7 +224,7 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 		if !ok {
 			return
 		}
-		if candidate.identity == types.EnumCollationGeneralCI || candidate.identity == types.EnumCollationUTF8Bin {
+		if candidate.identity == types.EnumCollationGeneralCI || candidate.identity == types.EnumCollationUTF8Bin || candidate.identity == unicodeCILiteralCollation {
 			found = true
 		}
 		if !selectedSet {
@@ -338,7 +342,7 @@ func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollatio
 // converted as text. The cast validates its bytes and preserves NULL/selection
 // semantics; simply clearing a binary flag would accept malformed UTF-8.
 func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected stringCollation) ([]*Expr, error) {
-	if selected.identity != types.EnumCollationGeneralCI && selected.identity != types.EnumCollationUTF8Bin {
+	if selected.identity != types.EnumCollationGeneralCI && selected.identity != types.EnumCollationUTF8Bin && selected.identity != unicodeCILiteralCollation {
 		return args, nil
 	}
 	var convert func(*Expr) (*Expr, error)
@@ -393,6 +397,10 @@ func enumTextOperand(expr *Expr) bool {
 // The text charset is plan field 8 on main. Mark only the LIKE subject, so
 // existing LIKE execution can select the resolved text or byte semantics.
 func enumLikeWithCharset(ctx context.Context, args []*Expr, charset uint32) ([]*Expr, error) {
+	// Pattern operations match characters, not expanded weight strings.
+	if charset == unicodeCILiteralCollation {
+		charset = types.EnumCollationGeneralCI
+	}
 	var value *Expr
 	if isEnumOrSetDisplayValueExpr(args[0]) || enumRuntimeParameter(args[0]) {
 		value = DeepCopyExpr(args[0])
@@ -672,19 +680,21 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		return nil, err
 	}
 	identity := selected.identity
-	if identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
+	if identity != unicodeCILiteralCollation && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
 		if result, ok, err := enumLiteralEquality(args, identity); ok || err != nil {
 			return result, err
 		}
 	}
-	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin {
+	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin && identity != unicodeCILiteralCollation {
 		return args, nil
 	}
 	keyName, compareName := "_enum_general_ci_key", "_enum_general_ci_compare"
 	if identity == types.EnumCollationUTF8Bin {
 		keyName, compareName = "_collation_utf8_bin_key", "_collation_utf8_bin_compare"
 	}
-	if name == "<" || name == "<=" || name == ">" || name == ">=" {
+	if identity == unicodeCILiteralCollation {
+		keyName = "_unicode_ci_key"
+	} else if name == "<" || name == "<=" || name == ">" || name == ">=" {
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, args)
 		if err != nil {
 			return nil, err

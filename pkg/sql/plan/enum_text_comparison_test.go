@@ -118,3 +118,18 @@ func TestRegexpSubjectCastPreservesCollation(t *testing.T) {
 		}
 	}
 }
+
+func TestUnicodeCILiteralComparisonKeys(t *testing.T) {
+	for _, op := range []string{"=", "<>", "<=>"} {
+		left := makePlan2StringConstExprWithType("straße")
+		right := makePlan2StringConstExprWithType("STRASSE")
+		(stringCollation{identity: unicodeCILiteralCollation, rank: 0}).apply(&right.Typ)
+		args, err := rewriteEnumTextComparison(t.Context(), op, []*Expr{left, right}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, args, 2)
+		for _, arg := range args {
+			require.NotNil(t, arg.GetF())
+			require.Equal(t, "_unicode_ci_key", arg.GetF().Func.ObjName)
+		}
+	}
+}

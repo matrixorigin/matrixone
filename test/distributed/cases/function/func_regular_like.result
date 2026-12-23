@@ -140,6 +140,36 @@ v
 SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
 v
 1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' AS v;
+v
+1
+SELECT 'straße' = 'STRASE' COLLATE utf8mb4_unicode_ci AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASE' AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <> 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <=> 'STRASSE' AS v;
+v
+1
+SELECT 'STRASSE ' = (('straße')) COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci IN ('STRASSE','xyz') AS v;
+v
+1
 SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
 v
 1
