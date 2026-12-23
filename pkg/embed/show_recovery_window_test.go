@@ -159,8 +159,13 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		exec("drop pitr recovery_window_34635_account")
 		_, err = other.ExecContext(ctx, "drop pitr recovery_window_34635_other_pitr")
 		require.NoError(t, err)
-		beforePolicy := point()
 		exec("create pitr recovery_window_34635_cross for account recovery_window_34635_other range 1 'h' internal")
+		// INTERNAL records the transaction snapshot, which can precede a
+		// previous statement's NOW(6). RESTORE excludes create_time itself.
+		var created int64
+		require.NoError(t, system.QueryRowContext(ctx,
+			"select create_time from mo_catalog.mo_pitr where pitr_name = 'recovery_window_34635_cross' and create_account = 0").Scan(&created))
+		firstRecoverable := time.Unix(0, created+1)
 		beforeTable := point()
 		_, err = other.ExecContext(ctx, "create table recovery_window_34635.after_t (id int primary key)")
 		require.NoError(t, err)
@@ -171,7 +176,8 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		} {
 			seed := readPitrWindows(t, ctx, db, query, "recovery_window_34635_other", "t", "recovery_window_34635_cross")
 			if assert.Len(t, seed, 1, query) {
-				assert.True(t, seed[0].start.After(beforePolicy) && seed[0].covers(beforeTable), query)
+				assert.Equal(t, firstRecoverable, seed[0].start, query)
+				assert.True(t, seed[0].covers(beforeTable), query)
 			}
 			replay := readPitrWindows(t, ctx, db, query, "recovery_window_34635_other", "after_t", "recovery_window_34635_cross")
 			if assert.Len(t, replay, 1, query) {
