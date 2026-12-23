@@ -2085,10 +2085,11 @@ func (s *service) buildEpochlessCache(ctx, readCtx context.Context, id, generati
 		s.mu.Unlock()
 		return nil, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", id))
 	}
-	build.epoch = cols[0].epoch
+	epoch := cols[0].epoch
+	build.epoch = epoch
 	build.allocating = true
 	s.mu.Unlock()
-	replacement, err := newTableCache(ctx, s.sid, id, build.epoch, cols, s.cfg, s.allocator, nil, true)
+	replacement, err := newTableCache(ctx, s.sid, id, epoch, cols, s.cfg, s.allocator, nil, true)
 	if replacement == nil {
 		return nil, err
 	}
@@ -2288,10 +2289,10 @@ func (s *service) acquirePrivateRenameCacheLocked(
 	key privateResetKey,
 	rs *privateRenameState,
 ) (incrTableCache, error) {
-	if rs.private != nil {
-		rs.private.acquire()
+	if cache := rs.private; cache != nil {
+		cache.acquire()
 		s.mu.Unlock()
-		return rs.private, nil
+		return cache, nil
 	}
 	if rs.build != nil {
 		build := rs.build

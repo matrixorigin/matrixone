@@ -3335,6 +3335,440 @@ func TestAcquirePrivateRenameCacheDoesNotRepopulateAfterInstallPrivateReset(t *t
 	})
 }
 
+type observableCheckpointWorkspace struct {
+	*statementTestWorkspace
+	mu         sync.Mutex
+	onRegister func()
+}
+
+func (w *observableCheckpointWorkspace) RegisterStatementRollback(key any, capture func() func()) {
+	w.statementTestWorkspace.RegisterStatementRollback(key, capture)
+	w.mu.Lock()
+	fn := w.onRegister
+	w.onRegister = nil
+	w.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+type observableCheckpointTxn struct {
+	*statementTestTxn
+	workspace *observableCheckpointWorkspace
+}
+
+func (op *observableCheckpointTxn) GetWorkspace() client.Workspace { return op.workspace }
+
+type renameNotifyStore struct {
+	*memStore
+	mu          sync.Mutex
+	afterRename func()
+}
+
+func (s *renameNotifyStore) RenameColumn(
+	ctx context.Context,
+	tableID uint64,
+	oldName, newName string,
+	colIndex int,
+	txnOp client.TxnOperator,
+) error {
+	err := s.memStore.RenameColumn(ctx, tableID, oldName, newName, colIndex, txnOp)
+	s.mu.Lock()
+	fn := s.afterRename
+	s.afterRename = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return err
+}
+
+func TestAcquirePrivateRenameCacheWarmConcurrentLifecycle(t *testing.T) {
+	type scenario struct {
+		caller string
+		mode   string
+	}
+	scenarios := []scenario{
+		{caller: "acquire", mode: "close"},
+		{caller: "acquire", mode: "reset"},
+		{caller: "acquire", mode: "second_rename"},
+		{caller: "acquire", mode: "txn_rollback"},
+		{caller: "acquire", mode: "statement_rollback"},
+		{caller: "get_last_allocate_ts", mode: "close"},
+		{caller: "get_last_allocate_ts", mode: "reset"},
+		{caller: "get_last_allocate_ts", mode: "second_rename"},
+		{caller: "get_last_allocate_ts", mode: "txn_rollback"},
+		{caller: "get_last_allocate_ts", mode: "statement_rollback"},
+		{caller: "insert_values", mode: "reset"},
+		{caller: "insert_values", mode: "second_rename"},
+		{caller: "insert_values", mode: "txn_rollback"},
+		{caller: "insert_values", mode: "statement_rollback"},
+	}
+
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, sc := range scenarios {
+			t.Run(sc.caller+"/"+sc.mode, func(t *testing.T) {
+				defer leaktest.AfterTest(t)()
+				ctx, cancel := context.WithTimeout(
+					defines.AttachAccountId(t.Context(), catalog.System_Account),
+					10*time.Second,
+				)
+				defer cancel()
+
+				mem := NewMemStore().(*memStore)
+				store := &renameNotifyStore{memStore: mem}
+				svc := NewIncrService("", store, Config{CountPerAllocate: 100}).(*service)
+				defer svc.Close()
+
+				rawOp, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				baseWS := &statementTestWorkspace{}
+				obsWS := &observableCheckpointWorkspace{statementTestWorkspace: baseWS}
+				op := &observableCheckpointTxn{
+					statementTestTxn: &statementTestTxn{TxnOperator: rawOp, workspace: baseWS},
+					workspace:        obsWS,
+				}
+				txnClosed := false
+				defer func() {
+					if !txnClosed {
+						_ = op.Rollback(ctx)
+					}
+				}()
+
+				const tableID, epoch = uint64(40), uint32(2)
+				require.NoError(t, store.Create(ctx, tableID, []AutoColumn{
+					{TableID: tableID, ColName: "id", ColIndex: 0, Offset: 30, Step: 1},
+				}, nil))
+				require.NoError(t, svc.RenameColumn(WithAutoIncrementRenameEpoch(ctx, 1, epoch, op), tableID, "id", "k", 0, op))
+				baseWS.nextStatement()
+
+				firstVal, err := insertOneUint64(ctx, svc, tableID, epoch, op)
+				require.NoError(t, err)
+				require.Equal(t, uint64(31), firstVal)
+
+				key := privateResetKey{txnID: string(op.Txn().ID), tableID: tableID}
+				svc.mu.Lock()
+				rs := svc.mu.renameStates[key]
+				require.NotNil(t, rs)
+				require.Nil(t, rs.build)
+				priv, ok := rs.private.(*tableCache)
+				svc.mu.Unlock()
+				require.True(t, ok)
+				require.NotNil(t, priv)
+				cc := priv.getColumnCache("k")
+				require.NotNil(t, cc)
+
+				var rollbackStmt func()
+				if sc.mode == "statement_rollback" {
+					rollbackStmt = op.checkpoint(mem)
+					svc.checkpointStatement(tableID, op, false)
+				} else {
+					baseWS.nextStatement()
+				}
+
+				afterCheckpoint := make(chan struct{})
+				obsWS.mu.Lock()
+				obsWS.onRegister = sync.OnceFunc(func() { close(afterCheckpoint) })
+				obsWS.mu.Unlock()
+
+				holdColLock := sc.caller != "acquire" && sc.mode != "second_rename"
+				colLocked := false
+				unlockCol := func() {
+					if colLocked {
+						cc.Unlock()
+						colLocked = false
+					}
+				}
+				defer unlockCol()
+
+				// Hold priv.lifecycle.Lock so the warm caller enters
+				// acquirePrivateRenameCacheLocked, holds svc.mu, and pauses inside
+				// priv.acquire() directly before the svc.mu.Unlock() handoff.
+				priv.lifecycle.Lock()
+				lifecycleLocked := true
+				unlockLifecycle := func() {
+					if lifecycleLocked {
+						priv.lifecycle.Unlock()
+						lifecycleLocked = false
+					}
+				}
+				defer unlockLifecycle()
+
+				type acquireResult struct {
+					cache incrTableCache
+					err   error
+				}
+				type insertResult struct {
+					val uint64
+					err error
+				}
+				acqCh := make(chan acquireResult, 1)
+				tsCh := make(chan error, 1)
+				insCh := make(chan insertResult, 1)
+
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					switch sc.caller {
+					case "acquire":
+						c, err := svc.acquireTableCacheForEpoch(ctx, tableID, epoch, op)
+						acqCh <- acquireResult{cache: c, err: err}
+					case "get_last_allocate_ts":
+						_, err := svc.GetLastAllocateTS(ctx, tableID, epoch, op, "k")
+						tsCh <- err
+					case "insert_values":
+						v, err := insertOneUint64(ctx, svc, tableID, epoch, op)
+						insCh <- insertResult{val: v, err: err}
+					}
+				}()
+
+				select {
+				case <-afterCheckpoint:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				require.Eventually(t, func() bool {
+					if !svc.mu.TryLock() {
+						return true
+					}
+					svc.mu.Unlock()
+					return false
+				}, 5*time.Second, time.Millisecond)
+
+				// Now that checkpointStatement has finished snapshotting priv and the
+				// warm caller is paused inside priv.acquire(), lock cc for modes that
+				// detach rs.private under svc.mu before calling priv.retire(). This
+				// keeps the caller pinned inside getLastAllocateTS/insertAutoValues
+				// until the mutator has detached/replaced rs.private.
+				if holdColLock {
+					cc.Lock()
+					colLocked = true
+				}
+
+				var storeRenamed chan struct{}
+				if sc.mode == "second_rename" {
+					storeRenamed = make(chan struct{})
+					store.mu.Lock()
+					store.afterRename = sync.OnceFunc(func() { close(storeRenamed) })
+					store.mu.Unlock()
+				}
+
+				mutStarted := make(chan struct{})
+				mutErrCh := make(chan error, 1)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					close(mutStarted)
+					switch sc.mode {
+					case "close":
+						svc.Close()
+						mutErrCh <- nil
+					case "reset":
+						mutErrCh <- svc.SetOffset(WithAutoIncrementEpoch(ctx, epoch+1, op), tableID, "k", 499, op)
+					case "second_rename":
+						mutErrCh <- svc.RenameColumn(WithAutoIncrementRenameEpoch(ctx, epoch, epoch+1, op), tableID, "k", "m", 0, op)
+					case "txn_rollback":
+						mutErrCh <- op.Rollback(ctx)
+					case "statement_rollback":
+						rollbackStmt()
+						mutErrCh <- nil
+					}
+				}()
+
+				select {
+				case <-mutStarted:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if storeRenamed != nil {
+					select {
+					case <-storeRenamed:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+				}
+				unlockLifecycle()
+
+				if holdColLock {
+					// Observe rs.private detached/replaced under svc.mu while the
+					// warm caller still holds its pin and waits on cc.
+					require.Eventually(t, func() bool {
+						svc.mu.Lock()
+						defer svc.mu.Unlock()
+						curRS := svc.mu.renameStates[key]
+						return curRS == nil || curRS.private != priv
+					}, 5*time.Second, time.Millisecond)
+					unlockCol()
+				}
+
+				mutErr := <-mutErrCh
+				require.NoError(t, mutErr)
+				if sc.mode == "txn_rollback" {
+					txnClosed = true
+				}
+
+				var (
+					replTable *tableCache
+					resetLazy *lazyPrivateTableCache
+				)
+				svc.mu.Lock()
+				switch sc.mode {
+				case "reset":
+					if curRS := svc.mu.renameStates[key]; curRS != nil {
+						require.Nil(t, curRS.private)
+					}
+					resetLazy, _ = svc.mu.private[key].(*lazyPrivateTableCache)
+				case "second_rename", "statement_rollback":
+					if curRS := svc.mu.renameStates[key]; curRS != nil {
+						replTable, _ = curRS.private.(*tableCache)
+					}
+				}
+				svc.mu.Unlock()
+
+				switch sc.caller {
+				case "acquire":
+					res := <-acqCh
+					require.NoError(t, res.err)
+					require.NotNil(t, res.cache)
+					require.Same(t, priv, res.cache)
+
+					priv.lifecycle.Lock()
+					require.Equal(t, 1, priv.lifecycle.users)
+					require.True(t, priv.lifecycle.retired)
+					require.False(t, priv.lifecycle.closed)
+					priv.lifecycle.Unlock()
+
+					if replTable != nil {
+						require.NotSame(t, priv, replTable)
+						replTable.lifecycle.Lock()
+						require.Zero(t, replTable.lifecycle.users)
+						require.False(t, replTable.lifecycle.retired)
+						require.False(t, replTable.lifecycle.closed)
+						replTable.lifecycle.Unlock()
+					}
+					if resetLazy != nil {
+						resetLazy.lifecycle.Lock()
+						require.Zero(t, resetLazy.lifecycle.users)
+						require.False(t, resetLazy.lifecycle.retired)
+						require.False(t, resetLazy.lifecycle.closed)
+						resetLazy.lifecycle.Unlock()
+					}
+
+					res.cache.release()
+
+				case "get_last_allocate_ts":
+					err := <-tsCh
+					if sc.mode == "second_rename" {
+						if err != nil {
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+						}
+					} else {
+						require.NoError(t, err)
+					}
+
+				case "insert_values":
+					res := <-insCh
+					if res.err != nil {
+						require.True(t, moerr.IsMoErrCode(res.err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", res.err)
+					} else {
+						require.Equal(t, uint64(32), res.val)
+					}
+				}
+				wg.Wait()
+
+				priv.lifecycle.Lock()
+				require.Zero(t, priv.lifecycle.users)
+				require.True(t, priv.lifecycle.retired)
+				require.True(t, priv.lifecycle.closed)
+				priv.lifecycle.Unlock()
+
+				switch sc.mode {
+				case "reset":
+					require.NotNil(t, resetLazy)
+					resetLazy.lifecycle.Lock()
+					require.Zero(t, resetLazy.lifecycle.users)
+					require.False(t, resetLazy.lifecycle.retired)
+					require.False(t, resetLazy.lifecycle.closed)
+					resetLazy.lifecycle.Unlock()
+
+					nextVal, err := insertOneUint64(ctx, svc, tableID, epoch+1, op)
+					require.NoError(t, err)
+					require.Equal(t, uint64(500), nextVal)
+					builtReset := resetLazy.acquireBuiltCache().(*tableCache)
+					builtReset.release()
+
+					require.NoError(t, op.Rollback(ctx))
+					txnClosed = true
+					resetLazy.lifecycle.Lock()
+					require.Zero(t, resetLazy.lifecycle.users)
+					require.True(t, resetLazy.lifecycle.retired)
+					require.True(t, resetLazy.lifecycle.closed)
+					resetLazy.lifecycle.Unlock()
+					builtReset.lifecycle.Lock()
+					require.Zero(t, builtReset.lifecycle.users)
+					require.True(t, builtReset.lifecycle.retired)
+					require.True(t, builtReset.lifecycle.closed)
+					builtReset.lifecycle.Unlock()
+
+				case "second_rename":
+					require.NotNil(t, replTable)
+					require.NotSame(t, priv, replTable)
+					replTable.lifecycle.Lock()
+					require.Zero(t, replTable.lifecycle.users)
+					require.False(t, replTable.lifecycle.retired)
+					require.False(t, replTable.lifecycle.closed)
+					replTable.lifecycle.Unlock()
+
+					nextVal, err := insertOneUint64(ctx, svc, tableID, epoch+1, op)
+					require.NoError(t, err)
+					require.Contains(t, []uint64{32, 33}, nextVal)
+
+					require.NoError(t, op.Rollback(ctx))
+					txnClosed = true
+					replTable.lifecycle.Lock()
+					require.Zero(t, replTable.lifecycle.users)
+					require.True(t, replTable.lifecycle.retired)
+					require.True(t, replTable.lifecycle.closed)
+					replTable.lifecycle.Unlock()
+
+				case "statement_rollback":
+					require.NotNil(t, replTable)
+					require.NotSame(t, priv, replTable)
+					replTable.lifecycle.Lock()
+					require.Zero(t, replTable.lifecycle.users)
+					require.False(t, replTable.lifecycle.retired)
+					require.False(t, replTable.lifecycle.closed)
+					replTable.lifecycle.Unlock()
+
+					nextVal, err := insertOneUint64(ctx, svc, tableID, epoch, op)
+					require.NoError(t, err)
+					require.Equal(t, uint64(32), nextVal)
+
+					require.NoError(t, op.Rollback(ctx))
+					txnClosed = true
+					replTable.lifecycle.Lock()
+					require.Zero(t, replTable.lifecycle.users)
+					require.True(t, replTable.lifecycle.retired)
+					require.True(t, replTable.lifecycle.closed)
+					replTable.lifecycle.Unlock()
+				}
+
+				if sc.mode != "close" {
+					assertNoRenameLifecycleLeaks(t, svc)
+				} else {
+					svc.mu.Lock()
+					require.Empty(t, svc.mu.renameStates)
+					require.Empty(t, svc.mu.private)
+					require.Empty(t, svc.mu.privateCallbacks)
+					svc.mu.Unlock()
+				}
+			})
+		}
+	})
+}
+
 func TestRenameCloseMultiCNStaleBaseCacheDoesNotPoisonEpoch1Cache(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		for _, tt := range []struct {

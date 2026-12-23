@@ -325,6 +325,24 @@ func TestAutoIncrementAlterConsecutiveCopySameTxn(t *testing.T) {
 			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
 		})
 
+		t.Run("inplace_rename_insert_commit_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_commit_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			// ABA INPLACE rename (id -> k -> id) advances AutoIncrEpoch twice,
+			// stages renameStates, builds rs.private on INSERT, and promotes it
+			// to the resident cache on COMMIT while keeping the column name
+			// aligned with pre-existing TAE memoryNode.ApplyAppendLocked.
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			exec("ALTER TABLE " + table + " RENAME COLUMN k TO id, ALGORITHM=INPLACE")
+			insert(table, 1)
+			exec("COMMIT")
+			copyAdd(table, "a")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "id"))
+		})
+
 		t.Run("inplace_rename_insert_copy", func(t *testing.T) {
 			table := db + ".inplace_rename_insert_copy"
 			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
@@ -411,6 +429,21 @@ func TestAutoIncrementAlterConsecutiveCopySameTxn(t *testing.T) {
 			copyAdd(table, "a")
 			exec("COMMIT")
 			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
+		})
+
+		t.Run("inplace_rename_insert_duplicate_statement_rollback_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_duplicate_statement_rollback_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, u INT UNIQUE, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			exec("INSERT INTO " + table + " (u, v) VALUES (10, 1)")
+			_, err := conn.ExecContext(ctx, "INSERT INTO "+table+" (u, v) VALUES (10, 2)")
+			require.Error(t, err)
+			copyAdd(table, "a")
+			exec("COMMIT")
+			exec("INSERT INTO " + table + " (u, v) VALUES (20, 3)")
 			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
 		})
 

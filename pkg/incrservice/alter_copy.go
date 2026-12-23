@@ -27,7 +27,7 @@ func AlterCopyOffset(
 	persisted uint64,
 	txnOp client.TxnOperator,
 ) uint64 {
-	offset, _ := reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache, _ []renameColumnOp) *columnCache {
+	offset, _ := reclaimOffset(svc, tableID, epoch, persisted, txnOp, false, func(table *tableCache, _ []renameColumnOp) *columnCache {
 		var match *AutoColumn
 		for i := range table.cols {
 			col := &table.cols[i]

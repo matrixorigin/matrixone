@@ -36,7 +36,7 @@ func ReclaimUnusedOffset(
 	persisted uint64,
 	txnOp client.TxnOperator,
 ) (uint64, bool) {
-	return reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache, renameOps []renameColumnOp) *columnCache {
+	return reclaimOffset(svc, tableID, epoch, persisted, txnOp, true, func(table *tableCache, renameOps []renameColumnOp) *columnCache {
 		targetName := sqlcompat.ToLower(colName)
 		if len(renameOps) > 0 {
 			resolved, visible := resolveColumnNameForTxn(renameOps, colName)
@@ -81,6 +81,7 @@ func reclaimOffset(
 	epoch uint32,
 	persisted uint64,
 	txnOp client.TxnOperator,
+	needRenameOps bool,
 	findColumn func(*tableCache, []renameColumnOp) *columnCache,
 ) (uint64, bool) {
 	if persisted == 0 {
@@ -126,7 +127,7 @@ func reclaimOffset(
 			// The transaction-specific key proves ownership of this private cache.
 			allowUncommitted = true
 		} else if rs := s.mu.renameStates[key]; rs != nil {
-			table, allowUncommitted, renameOps = s.acquireRenameForReclaimLocked(tableID, epoch, rs)
+			table, allowUncommitted, renameOps = s.acquireRenameForReclaimLocked(tableID, epoch, rs, needRenameOps)
 			if table == nil {
 				s.mu.Unlock()
 				return persisted, false
@@ -159,6 +160,7 @@ func (s *service) acquireRenameForReclaimLocked(
 	tableID uint64,
 	epoch uint32,
 	rs *privateRenameState,
+	needRenameOps bool,
 ) (table *tableCache, allowUncommitted bool, renameOps []renameColumnOp) {
 	if rs.ready != nil {
 		select {
@@ -206,7 +208,10 @@ func (s *service) acquireRenameForReclaimLocked(
 	if !old.acquireForReclaim(old.epoch()) {
 		return nil, false, nil
 	}
-	return old, false, slices.Clone(rs.ops)
+	if needRenameOps {
+		renameOps = slices.Clone(rs.ops)
+	}
+	return old, false, renameOps
 }
 
 func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) (uint64, bool) {
