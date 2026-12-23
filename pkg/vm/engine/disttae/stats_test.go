@@ -1782,7 +1782,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 			// Insert a stats entry for the same table
 			k := statsinfo.StatsInfoKey{DatabaseID: dbId, TableID: tblId, TableName: "t"}
 			e.globalStats.mu.Lock()
-			e.globalStats.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			e.globalStats.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			e.globalStats.mu.Unlock()
 
 			// Call cleanMemoryTableWithTable
@@ -1796,7 +1796,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 
 			// Verify stats entry removed via RemoveTid
 			e.globalStats.mu.Lock()
-			_, statsOk := e.globalStats.mu.statsInfoMap[k]
+			_, statsOk := e.globalStats.mu.statsInfoMap.lookup(k)
 			e.globalStats.mu.Unlock()
 			assert.False(t, statsOk, "stats entry should be removed")
 		})
@@ -1821,9 +1821,9 @@ func TestRemoveTid(t *testing.T) {
 			k3 := statsinfo.StatsInfoKey{DatabaseID: 200, TableID: 2001, TableName: "t2"}
 
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k1] = plan2.NewStatsInfo()
-			gs.mu.statsInfoMap[k2] = nil // simulate failed update
-			gs.mu.statsInfoMap[k3] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k1, plan2.NewStatsInfo())
+			gs.mu.statsInfoMap.set(k2, nil) // simulate failed update
+			gs.mu.statsInfoMap.set(k3, plan2.NewStatsInfo())
 			gs.mu.Unlock()
 
 			// Remove table 1001 entries
@@ -1831,9 +1831,9 @@ func TestRemoveTid(t *testing.T) {
 
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
-			_, ok1 := gs.mu.statsInfoMap[k1]
-			_, ok2 := gs.mu.statsInfoMap[k2]
-			_, ok3 := gs.mu.statsInfoMap[k3]
+			_, ok1 := gs.mu.statsInfoMap.lookup(k1)
+			_, ok2 := gs.mu.statsInfoMap.lookup(k2)
+			_, ok3 := gs.mu.statsInfoMap.lookup(k3)
 			assert.False(t, ok1, "k1 should be removed")
 			assert.False(t, ok2, "k2 should be removed")
 			assert.True(t, ok3, "k3 should not be removed")
@@ -1846,7 +1846,7 @@ func TestRemoveTid(t *testing.T) {
 
 			k := statsinfo.StatsInfoKey{DatabaseID: 100, TableID: 1001}
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			gs.mu.Unlock()
 
 			// Remove a non-existent table — should not panic
@@ -1854,7 +1854,7 @@ func TestRemoveTid(t *testing.T) {
 
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
-			_, ok := gs.mu.statsInfoMap[k]
+			_, ok := gs.mu.statsInfoMap.lookup(k)
 			assert.True(t, ok, "existing entry should remain")
 		})
 	})
@@ -1873,7 +1873,7 @@ func TestRemoveTid(t *testing.T) {
 				defer gs.mu.Unlock()
 				// Block on cond.Wait() like production GlobalStats.Get does
 				for {
-					if _, ok := gs.mu.statsInfoMap[targetKey]; ok {
+					if _, ok := gs.mu.statsInfoMap.lookup(targetKey); ok {
 						break
 					}
 					// cond.Wait releases the lock and waits for Broadcast
@@ -2051,7 +2051,7 @@ func TestGlobalStatsGetReturnsWhenContextCanceledWhileWaiting(t *testing.T) {
 			updateC:      make(chan statsinfo.StatsInfoKeyWithContext, 1),
 			queueWatcher: newQueueWatcher(),
 		}
-		gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+		gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 		waiting := make(chan struct{})
 		gs.mu.cond = sync.NewCond(&statsWaitLocker{Locker: &gs.mu, waiting: waiting})
 
@@ -2214,7 +2214,7 @@ func TestCacheRemoteInfoIfSubscribedBroadcastsWaiters(t *testing.T) {
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
 			for {
-				if _, ok := gs.mu.statsInfoMap[key]; ok {
+				if _, ok := gs.mu.statsInfoMap.lookup(key); ok {
 					break
 				}
 				waitOnce.Do(func() { close(waitEntered) })
@@ -2346,7 +2346,7 @@ func TestGlobalStatsGetDoesNotCacheRemoteInfoAfterUnsubscribe(t *testing.T) {
 		}
 
 		gs.mu.Lock()
-		_, ok := gs.mu.statsInfoMap[key]
+		_, ok := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		assert.False(t, ok)
 	})
