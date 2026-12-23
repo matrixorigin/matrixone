@@ -79,7 +79,9 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 			if c.wantType == byte(defines.MYSQL_TYPE_DATE) && actual == byte(defines.MYSQL_TYPE_STRING) {
 				packet[16] = c.wantType
 				packet = append(packet[:18], 4, 0xe8, 0x07, 2, 29) // 2024-02-29
-			} else if c.wantType == byte(defines.MYSQL_TYPE_BLOB) && actual == byte(defines.MYSQL_TYPE_STRING) {
+			} else if actual == byte(defines.MYSQL_TYPE_STRING) && (c.wantType == byte(defines.MYSQL_TYPE_BLOB) ||
+				c.wantType == byte(defines.MYSQL_TYPE_NEWDECIMAL) || c.wantType == byte(defines.MYSQL_TYPE_DECIMAL)) {
+				// All three use the driver's length-encoded string payload.
 				packet[16] = c.wantType
 			} else if actual != c.wantType {
 				return 0, fmt.Errorf("unexpected parameter type %d", actual)
@@ -116,7 +118,8 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
+func withJSONExecuteConn(t *testing.T, check func(context.Context, *sql.Conn, *jsonDepthExecuteConn)) {
+	t.Helper()
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
@@ -153,6 +156,41 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+		check(ctx, conn, wire)
+	})
+}
+
+func TestPreparedMemberOfDecimalOverMySQLProtocol(t *testing.T) {
+	withJSONExecuteConn(t, func(ctx context.Context, conn *sql.Conn, wire *jsonDepthExecuteConn) {
+		stmt, err := conn.PrepareContext(ctx, "SELECT ? MEMBER OF ('[9007199254740993,0.5]')")
+		require.NoError(t, err)
+		defer stmt.Close()
+		for _, tc := range []struct {
+			typ   byte
+			value string
+			want  int64
+		}{
+			{byte(defines.MYSQL_TYPE_NEWDECIMAL), "9007199254740993.0", 1},
+			{byte(defines.MYSQL_TYPE_DECIMAL), "9007199254740992.0", 0},
+			{byte(defines.MYSQL_TYPE_DECIMAL), "0.50", 1},
+			{byte(defines.MYSQL_TYPE_STRING), "0.50", 0},
+		} {
+			wire.mu.Lock()
+			wire.armed, wire.observed, wire.wantType = true, false, tc.typ
+			wire.mu.Unlock()
+			var got int64
+			require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&got))
+			wire.mu.Lock()
+			observed := wire.observed
+			wire.mu.Unlock()
+			require.True(t, observed)
+			require.Equal(t, tc.want, got, tc.value)
+		}
+	})
+}
+
+func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
+	withJSONExecuteConn(t, func(ctx context.Context, conn *sql.Conn, wire *jsonDepthExecuteConn) {
 		for _, tc := range []struct {
 			query string
 			code  uint16

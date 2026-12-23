@@ -57,6 +57,14 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 		switch kind {
 		case vector.PrepareParamBinaryString:
 			return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), nil
+		case vector.PrepareParamDecimal:
+			// The wire payload is decimal text. Parsing it as a JSON number
+			// would round fractional values through float64 before comparison.
+			value := string(v.GetBytesAt(row))
+			if !validDecimalParameter(value) {
+				return bytejson.ByteJson{}, moerr.NewInvalidInput(proc.Ctx, "invalid decimal parameter for MEMBER OF")
+			}
+			return newTypedByteJson(bytejson.TpCodeDecimal, value), nil
 		case vector.PrepareParamFloat32:
 			value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
 			if err != nil {

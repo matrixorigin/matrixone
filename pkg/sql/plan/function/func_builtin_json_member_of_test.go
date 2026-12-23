@@ -67,6 +67,9 @@ func TestJSONMemberOfPreparedScalar(t *testing.T) {
 		{"float32 not double", vector.PrepareParamFloat32, "0.1", "[0.1]", 0},
 		{"float32 exact", vector.PrepareParamFloat32, "0.5", "[0.5]", 1},
 		{"double", vector.PrepareParamFloat, "0.1", "[0.1]", 1},
+		{"decimal exact", vector.PrepareParamDecimal, "9007199254740993.0", "[9007199254740993]", 1},
+		{"decimal adjacent", vector.PrepareParamDecimal, "9007199254740993.0", "[9007199254740992]", 0},
+		{"decimal fraction", vector.PrepareParamDecimal, "0.50", "[0.5]", 1},
 		{"binary", vector.PrepareParamBinaryString, "a", `["a"]`, 0},
 		{"text", vector.PrepareParamNone, "a", `["a"]`, 1},
 	} {
@@ -86,6 +89,16 @@ func TestJSONMemberOfPreparedScalar(t *testing.T) {
 			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result.GetResultVector(), 0))
 		})
 	}
+}
+
+func TestJSONMemberOfInvalidDecimal(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	v, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1.2junk"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer v.Free(proc.Mp())
+	v.SetPrepareParamKind(vector.PrepareParamDecimal)
+	_, err = jsonMemberValue(proc, v, 0)
+	require.Error(t, err)
 }
 
 func TestJSONMemberOfYear(t *testing.T) {
