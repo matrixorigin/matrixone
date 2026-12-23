@@ -714,7 +714,7 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 			return false
 		}
 		entry := &vector.Entries[i]
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			return false
 		}
@@ -835,7 +835,7 @@ func (m *MemCache) Update(
 		if entry.fromCache == m {
 			continue
 		}
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			continue
 		}

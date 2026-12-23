@@ -51,9 +51,14 @@ func (i *IOVector) streams() bool {
 	return false
 }
 
+// maxPooledEntries bounds the entry slices that the pool keeps, about 300 bytes
+// per entry. A read of more columns allocates its own slice.
+const maxPooledEntries = 64
+
 // ioEntryBox is an entry slice of a block read, kept between two reads.
 // gen changes whenever the slice changes hands, so that a copy of a vector
-// that has given it back cannot give it back again.
+// that has given it back cannot give it back again. gen is not atomic: a vector
+// and its copies must be released by one goroutine, or one after the other.
 type ioEntryBox struct {
 	entries []IOEntry
 	gen     uint64
@@ -61,41 +66,23 @@ type ioEntryBox struct {
 
 var ioEntryPool sync.Pool
 
-// UsePooledEntries sets Entries to an empty slice with room for n entries,
-// from the pool if it has one. The owner calls RecycleEntries when the vector
-// has been released and nothing reads its entries any more; without that call
-// the slice is ordinary garbage.
+// UsePooledEntries sets Entries to an empty slice with room for exactly n
+// entries, from the pool if it has one that is large enough. The owner calls
+// RecycleEntries when the vector has been released and nothing reads its
+// entries any more; without that call the slice is ordinary garbage.
 func (i *IOVector) UsePooledEntries(n int) {
+	if n > maxPooledEntries {
+		i.entryBox, i.Entries = nil, make([]IOEntry, 0, n)
+		return
+	}
 	box, _ := ioEntryPool.Get().(*ioEntryBox)
 	if box == nil || cap(box.entries) < n {
-		box = &ioEntryBox{entries: make([]IOEntry, 0, max(n, 8))}
+		box = &ioEntryBox{entries: make([]IOEntry, 0, n)}
 	}
 	box.gen++
-	i.entryBox, i.entryGen, i.Entries = box, box.gen, box.entries[:0]
-}
-
-// ForgetPooledEntries is for an owner that replaces Entries by another slice
-// and keeps values copied out of the old one: the old slice goes back to the
-// pool, cleared.
-func (i *IOVector) ForgetPooledEntries() {
-	box := i.entryBox
-	i.entryBox = nil
-	if box == nil || box.gen != i.entryGen {
-		return
-	}
-	box.gen++
-	entries := box.entries[:cap(box.entries)]
-	if poisonRecycledEntries {
-		// Test build: every later use of the slice fails loudly, and no other
-		// read ever gets it.
-		for idx := range entries {
-			entries[idx] = poisonedEntry()
-		}
-		return
-	}
-	clear(entries)
-	box.entries = entries[:0]
-	ioEntryPool.Put(box)
+	// The capacity ends at n, so this read cannot write behind it, and
+	// RecycleEntries has only n entries to clear.
+	i.entryBox, i.entryGen, i.entryCap, i.Entries = box, box.gen, n, box.entries[:0:n]
 }
 
 // ownsEntries reports whether Entries is still this vector's: false for a copy
@@ -105,15 +92,31 @@ func (i *IOVector) ownsEntries() bool {
 	return i.entryBox == nil || i.entryBox.gen == i.entryGen
 }
 
-// RecycleEntries gives a pooled entry slice back after Release. The vector
-// has no entries afterwards. It does nothing for other vectors, and nothing
-// the second time, also through a copy of the vector.
+// RecycleEntries gives a pooled entry slice back, cleared. The vector has no
+// entries afterwards. It releases nothing that the entries hold: call Release
+// first, or keep copies of the entries. It does nothing for other vectors, and
+// nothing the second time, also through a copy of the vector.
 func (i *IOVector) RecycleEntries() {
-	if i.entryBox == nil {
+	box := i.entryBox
+	if box == nil {
 		return
 	}
-	i.Entries = nil
-	i.ForgetPooledEntries()
+	owned := i.ownsEntries()
+	i.entryBox, i.Entries = nil, nil
+	if !owned {
+		return
+	}
+	box.gen++
+	used := box.entries[:i.entryCap]
+	if poisonRecycledEntries {
+		// Test build: no other read ever gets this slice.
+		for idx := range used {
+			used[idx] = poisonedEntry()
+		}
+		return
+	}
+	clear(used)
+	ioEntryPool.Put(box)
 }
 
 func (i *IOVector) allDone() bool {

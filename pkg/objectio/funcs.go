@@ -329,7 +329,7 @@ func readOneBlockWithMeta(
 			}
 		}
 		// The read entries were copied into filledEntries.
-		ioVec.ForgetPooledEntries()
+		ioVec.RecycleEntries()
 		ioVec.Entries = filledEntries
 	}
 

@@ -105,6 +105,7 @@ type IOVector struct {
 	// entryBox is set while Entries comes from the entry pool (UsePooledEntries).
 	entryBox *ioEntryBox
 	entryGen uint64
+	entryCap int
 
 	// FilePath indicates where to find the file
 	// a path has two parts, service name and file name, separated by ':'

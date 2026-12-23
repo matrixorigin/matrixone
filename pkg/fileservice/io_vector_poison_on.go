@@ -23,9 +23,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
-// Test build: an entry slice that went back to the pool is filled with entries
-// whose every use panics, and is never handed out again. Any reader that
-// touches a vector's entries after objectio.ReleaseIOVector is caught.
+// Test build: an entry slice that went back to the pool is filled with poisoned
+// entries and is never handed out again. A reader that uses the cached data or
+// the decoder of such an entry panics. One that reads only a plain field, such
+// as Offset, Size or Data, does not: it sees -1 or nil.
 const poisonRecycledEntries = true
 
 type poisonedData struct{}

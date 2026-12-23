@@ -15,6 +15,8 @@
 package fileservice
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -58,19 +60,81 @@ func TestIOVectorPooledEntries(t *testing.T) {
 	plain.RecycleEntries()
 	require.Len(t, plain.Entries, 1)
 
-	// An owner that replaces the entries gives the old slice back cleared.
-	var f IOVector
-	f.UsePooledEntries(2)
-	f.Entries = append(f.Entries, IOEntry{Offset: 5})
-	old := f.Entries
-	f.ForgetPooledEntries()
-	f.Entries = []IOEntry{{Offset: 9}}
-	if poisonRecycledEntries {
-		require.Equal(t, int64(-1), old[0].Offset)
-	} else {
-		require.Zero(t, old[0].Offset)
-	}
-	f.RecycleEntries()
-	require.Len(t, f.Entries, 1)
 	w.RecycleEntries()
 }
+
+// A slice goes back without anything of the read that used it, and an owner that
+// has copied its entries may replace them.
+func TestIOVectorRecycledEntriesAreCleared(t *testing.T) {
+	var v IOVector
+	v.UsePooledEntries(3)
+	v.Entries = append(v.Entries, IOEntry{Offset: 5}, IOEntry{Offset: 6}, IOEntry{Offset: 7})
+	old, copied := v.Entries, slices.Clone(v.Entries)
+	v.RecycleEntries()
+	v.Entries = copied
+	for i := range old {
+		if poisonRecycledEntries {
+			require.Equal(t, int64(-1), old[i].Offset)
+		} else {
+			require.Zero(t, old[i])
+		}
+	}
+	v.Release()
+	v.RecycleEntries()
+	require.Equal(t, int64(5), v.Entries[0].Offset)
+}
+
+// A wide read must not make later narrow reads pay for its width: its slice
+// stays out of the pool, and a narrow read can neither reach nor has to clear
+// more entries than it asked for.
+func TestIOVectorNarrowReadAfterWideRead(t *testing.T) {
+	var wide IOVector
+	wide.UsePooledEntries(1000)
+	require.Equal(t, 1000, cap(wide.Entries))
+	require.Nil(t, wide.entryBox)
+
+	// The slice of a read at the limit serves a narrow one.
+	box := &ioEntryBox{entries: make([]IOEntry, 0, maxPooledEntries)}
+	ioEntryPool.Put(box)
+	var narrow IOVector
+	narrow.UsePooledEntries(2)
+	require.Equal(t, 2, cap(narrow.Entries))
+	require.LessOrEqual(t, cap(narrow.entryBox.entries), maxPooledEntries)
+
+	// One entry more than asked for moves to a slice of its own.
+	room := narrow.entryBox.entries
+	narrow.Entries = append(narrow.Entries, IOEntry{Offset: 1}, IOEntry{Offset: 2}, IOEntry{Offset: 3})
+	if cap(room) > 2 {
+		require.Zero(t, room[:3][2])
+	}
+	narrow.RecycleEntries()
+}
+
+func BenchmarkIOVectorEntries(b *testing.B) {
+	for _, before := range []int{0, maxPooledEntries, 1000} {
+		b.Run(fmt.Sprintf("narrow-after-%d", before), func(b *testing.B) {
+			var v IOVector
+			if before > 0 {
+				v.UsePooledEntries(before)
+				v.RecycleEntries()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				v.UsePooledEntries(5)
+				v.Entries = append(v.Entries, IOEntry{}, IOEntry{}, IOEntry{}, IOEntry{}, IOEntry{})
+				v.RecycleEntries()
+			}
+		})
+	}
+	b.Run("allocated", func(b *testing.B) {
+		var v IOVector
+		b.ReportAllocs()
+		for b.Loop() {
+			v.Entries = make([]IOEntry, 0, 5)
+			v.Entries = append(v.Entries, IOEntry{}, IOEntry{}, IOEntry{}, IOEntry{}, IOEntry{})
+			entrySink = v.Entries
+		}
+	})
+}
+
+var entrySink []IOEntry
