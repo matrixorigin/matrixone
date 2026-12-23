@@ -610,6 +610,24 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	switch name {
+	case "between":
+		if len(args) != 3 {
+			return args, nil
+		}
+		explicit := false
+		for _, arg := range args {
+			if !enumTextOperand(arg) || arg.GetList() != nil {
+				return args, nil
+			}
+			explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+		}
+		if !explicit {
+			return args, nil
+		}
+		if err := checkExplicitCollations(ctx, name, args); err != nil {
+			return nil, err
+		}
+		return rewriteCollatedOperands(ctx, name, args, bindCtx)
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
 		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
 		if len(args) >= 2 {
@@ -722,6 +740,10 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	if !enumTextOperand(args[0]) || !enumTextOperand(args[1]) {
 		return args, nil
 	}
+	return rewriteCollatedOperands(ctx, name, args, bindCtx)
+}
+
+func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
 	selected, found := enumComparisonCollation(args, bindCtx)
 	if !found || selected.identity == types.EnumCollationLegacy {
 		return args, nil

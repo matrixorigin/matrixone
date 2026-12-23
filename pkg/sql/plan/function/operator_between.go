@@ -81,6 +81,9 @@ func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 		})
 
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
+		if !parameters[1].IsConst() || !parameters[2].IsConst() || parameters[1].IsConstNull() || parameters[2].IsConstNull() {
+			return betweenStringRows(parameters, rs, length, selectList)
+		}
 		return opBetweenBytesWithFunc(parameters, rs, proc, length, selectList, bytes.Compare)
 	}
 
@@ -476,6 +479,25 @@ func opBetweenFixedWithFn[T types.FixedSizeTExceptStrType](
 		}
 	}
 
+	return nil
+}
+
+func betweenStringRows(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, selected *FunctionSelectList) error {
+	value := vector.GenerateFunctionStrParameter(parameters[0])
+	lower := vector.GenerateFunctionStrParameter(parameters[1])
+	upper := vector.GenerateFunctionStrParameter(parameters[2])
+	out := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, vn := value.GetStrValue(i)
+		lo, ln := lower.GetStrValue(i)
+		hi, hn := upper.GetStrValue(i)
+		// SQL (v >= lo AND v <= hi): a known false wins over UNKNOWN.
+		outside := (!ln && bytes.Compare(v, lo) < 0) || (!hn && bytes.Compare(v, hi) > 0)
+		null := selected.Contains(i) || vn || (!outside && (ln || hn))
+		if err := out.Append(!outside, null); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

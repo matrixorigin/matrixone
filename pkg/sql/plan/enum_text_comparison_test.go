@@ -122,6 +122,8 @@ func TestRegexpSubjectCastPreservesCollation(t *testing.T) {
 
 func TestExplicitCollationConflicts(t *testing.T) {
 	for _, sql := range []string{
+		"select 'b' between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
+		"select 'b' not between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
 		"select 'straße' collate utf8mb4_unicode_ci = 'STRASSE' collate utf8mb4_general_ci",
 		"select 'STRASSE' collate utf8mb4_general_ci = 'straße' collate utf8mb4_unicode_ci",
 		"select 'a' collate utf8mb4_bin like 'A' collate utf8mb4_unicode_ci",
@@ -134,6 +136,15 @@ func TestExplicitCollationConflicts(t *testing.T) {
 			require.ErrorAs(t, err, &mix)
 			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
 		})
+	}
+}
+
+func TestCollatedRangeEvaluatesSubjectOnce(t *testing.T) {
+	for _, op := range []string{"between", "not between"} {
+		p, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+			"select cast(rand() as char) "+op+" '0' collate utf8mb4_unicode_ci and v from enum_order_t")
+		require.NoError(t, err)
+		require.Len(t, groupedNumericFunctions(p, "rand"), 1, op)
 	}
 }
 

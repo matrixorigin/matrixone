@@ -863,6 +863,17 @@ func (b *baseBinder) bindCaseExpr(astExpr *tree.CaseExpr, depth int32, isRoot bo
 func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot bool) (*Expr, error) {
 	bind := func() (*Expr, error) {
 		if astExpr.Not {
+			// An explicit literal collation governs the whole range, not just
+			// the comparison containing that literal. Do not split it early.
+			for _, operand := range []tree.Expr{astExpr.Left, astExpr.From, astExpr.To} {
+				if lit, ok := unwrapParenExpr(operand).(*tree.NumVal); ok && lit.ExplicitCollation != "" {
+					rng, err := b.bindFuncExprImplByAstExpr("between", []tree.Expr{astExpr.Left, astExpr.From, astExpr.To}, depth)
+					if err != nil {
+						return nil, err
+					}
+					return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
+				}
+			}
 			// rewrite 'col not between 1, 20' to 'col < 1 or col > 20'
 			newLeftExpr := tree.NewComparisonExpr(tree.LESS_THAN, astExpr.Left, astExpr.From)
 			newRightExpr := tree.NewComparisonExpr(tree.GREAT_THAN, astExpr.Left, astExpr.To)
@@ -3796,6 +3807,12 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 	case "between":
 		if validationOnly {
 			break
+		}
+		// Collation keys support per-row and NULL bounds. Keep the subject
+		// single-evaluation even when a bound is not a sortable constant.
+		switch retExpr.GetF().Args[0].GetF().GetFunc().GetObjName() {
+		case "_unicode_ci_key", "_enum_general_ci_key", "_collation_utf8_bin_key":
+			return retExpr, nil
 		}
 		if proc == nil {
 			goto between_fallback

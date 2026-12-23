@@ -91,6 +91,40 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestExplicitRangeCollation(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set names utf8mb4 collate utf8mb4_bin")
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			sql  string
+			want int
+		}{
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c'", 1},
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c'", 0},
+			{"'Z' not between null and 'c' collate utf8mb4_unicode_ci", 1},
+			{"('B' not between null and 'c' collate utf8mb4_unicode_ci) is null", 1},
+			{"'A' not between 'b' collate utf8mb4_general_ci and null", 1},
+			{"(null between 'b' collate utf8mb4_general_ci and 'c') is null", 1},
+		} {
+			var got int
+			require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.sql).Scan(&got), tc.sql)
+			require.Equal(t, tc.want, got, tc.sql)
+		}
+	})
+}
+
 func TestDatabaseContextAcrossStatements(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
