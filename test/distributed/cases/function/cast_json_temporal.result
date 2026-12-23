@@ -11,3 +11,42 @@ select cast(cast('20240131' as json) as date);
 invalid argument operator cast, bad value [JSON -> DATE]
 select cast(cast('[]' as json) as timestamp);
 invalid argument operator cast, bad value [JSON -> TIMESTAMP]
+drop database if exists cast_json_temporal;
+create database cast_json_temporal;
+use cast_json_temporal;
+create table src(jd json not null, jt json not null, jdt json not null);
+insert into src values ('null', 'null', 'null'), ('"2024-02-29"', '"12:34:56"', '"2024-02-29 12:34:56"'), ('"bad"', '"bad"', '""');
+select cast(jd as date) as d, count(*) as n from src group by d order by d;
+➤ d[91,10,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  2  𝄀
+2024-02-29  ¦  1
+select cast(jt as time) as tm, count(*) as n from src group by tm order by tm;
+➤ tm[92,10,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  2  𝄀
+12:34:56  ¦  1
+select cast(jdt as datetime) as dt, count(*) as n from src group by dt order by dt;
+➤ dt[93,19,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  2  𝄀
+2024-02-29 12:34:56  ¦  1
+select cast(jdt as timestamp) as ts, count(*) as n from src group by ts order by ts;
+➤ ts[93,19,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  2  𝄀
+2024-02-29 12:34:56  ¦  1
+create view v as select cast(jd as date) as d, cast(jt as time) as tm, cast(jdt as datetime) as dt, cast(jdt as timestamp) as ts from src;
+create table dst as select cast(jd as date) as d, cast(jt as time) as tm, cast(jdt as datetime) as dt, cast(jdt as timestamp) as ts from src;
+select table_name, column_name, is_nullable from information_schema.columns where table_schema = 'cast_json_temporal' and table_name in ('v', 'dst') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  ¦  is_nullable[12,3,0]  𝄀
+dst  ¦  d  ¦  YES  𝄀
+dst  ¦  tm  ¦  YES  𝄀
+dst  ¦  dt  ¦  YES  𝄀
+dst  ¦  ts  ¦  YES  𝄀
+v  ¦  d  ¦  YES  𝄀
+v  ¦  tm  ¦  YES  𝄀
+v  ¦  dt  ¦  YES  𝄀
+v  ¦  ts  ¦  YES
+select d, tm, dt, ts from dst order by d;
+➤ d[91,10,0]  ¦  tm[92,10,0]  ¦  dt[93,19,0]  ¦  ts[93,19,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  𝄀
+null  ¦  null  ¦  null  ¦  null  𝄀
+2024-02-29  ¦  12:34:56  ¦  2024-02-29 12:34:56  ¦  2024-02-29 12:34:56
+drop database cast_json_temporal;
