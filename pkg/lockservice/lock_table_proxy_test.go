@@ -15,6 +15,7 @@
 package lockservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -28,23 +29,75 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// unlockAfterApplyErrorTable simulates an owner that applies an Unlock before
-// the source CN loses the response.
-type unlockAfterApplyErrorTable struct {
-	lockTable
-	err error
+// proxyUnlockProbe belongs to one proxy. releaseLocks serializes unlock RPCs
+// under the proxy mutex. Never replace the remote table observed by the keeper.
+type proxyUnlockProbe struct {
+	Client
+	requestErr, responseErr error
+	mutations               []pb.ExtraMutation
 }
 
-// unlockBeforeApplyErrorTable simulates a request that fails before the owner
-// receives it.
-type unlockBeforeApplyErrorTable struct {
-	lockTable
-	err error
+func (p *proxyUnlockProbe) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	if req.Method != pb.Method_Unlock {
+		return p.Client.Send(ctx, req)
+	}
+	// Lose only the first request or reply. Record later handoffs for the
+	// survivor test, before the caller releases its request.
+	if err := p.requestErr; err != nil {
+		p.requestErr = nil
+		return nil, err
+	}
+	if err := p.responseErr; err != nil {
+		p.responseErr = nil
+		resp, sendErr := p.Client.Send(ctx, req)
+		if sendErr != nil {
+			return nil, sendErr
+		}
+		releaseResponse(resp)
+		return nil, err
+	}
+	for _, m := range req.Unlock.Mutations {
+		p.mutations = append(p.mutations, pb.ExtraMutation{
+			Key: bytes.Clone(m.Key), ReplaceTo: bytes.Clone(m.ReplaceTo), Skip: m.Skip,
+		})
+	}
+	return p.Client.Send(ctx, req)
 }
 
-type recordingUnlockTable struct {
-	lockTable
-	mutations []pb.ExtraMutation
+func runProxyUnlockTest(t *testing.T, fn func(*lockTableAllocator, []*service)) {
+	t.Helper()
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second, fn, func(cfg *Config) {
+		cfg.EnableRemoteLocalProxy = true
+	})
+}
+
+func setupProxyUnlock(
+	t *testing.T, ctx context.Context, owner, source *service,
+	tableID uint64, row []byte, probe *proxyUnlockProbe,
+) (*localLockTable, *localLockTableProxy) {
+	t.Helper()
+	seed := []byte("seed")
+	_, err := owner.Lock(ctx, tableID, [][]byte{row}, seed, newTestRowSharedOptions())
+	require.NoError(t, err)
+	require.NoError(t, owner.Unlock(ctx, seed, timestamp.Timestamp{}))
+
+	// Install the probe on the real remote before publishing the proxy. Both
+	// lock acquisition and retry must see the same table and binding.
+	local := owner.tableGroups.get(0, tableID).(*localLockTable)
+	bind := local.getBind()
+	proxy := source.createLockTableByBind(bind).(*localLockTableProxy)
+	remote := proxy.remote.(*remoteLockTable)
+	probe.Client = remote.client
+	remote.client = probe
+	require.Same(t, proxy, source.tableGroups.set(bind.Group, bind.Table, proxy))
+	return local, proxy
+}
+
+// Match the resolver worker: a lost reply must return to the test instead
+// of being retried inside the remote table as an ordinary unlock.
+func unlockProxyUnknownCommit(ctx context.Context, source *service, txn []byte) error {
+	ctx = context.WithValue(ctx, resolverContextKey{}, source.unknownCommitResolver)
+	return source.unlockUnknownCommit(ctx, txn, timestamp.Timestamp{})
 }
 
 type blockingProxyLockTable struct {
@@ -76,48 +129,6 @@ func (t *blockingProxyLockTable) lock(
 
 func (t *blockingProxyLockTable) getBind() pb.LockTable {
 	return t.bind
-}
-
-func (t *recordingUnlockTable) unlockWithContext(
-	ctx context.Context,
-	txn *activeTxn,
-	locks *cowSlice,
-	commitTS timestamp.Timestamp,
-	mutations ...pb.ExtraMutation,
-) error {
-	t.mutations = append(t.mutations, mutations...)
-	if unlocker, ok := t.lockTable.(contextUnlocker); ok {
-		return unlocker.unlockWithContext(ctx, txn, locks, commitTS, mutations...)
-	}
-	t.lockTable.unlock(txn, locks, commitTS, mutations...)
-	return nil
-}
-
-func (t *unlockAfterApplyErrorTable) unlockWithContext(
-	ctx context.Context,
-	txn *activeTxn,
-	locks *cowSlice,
-	commitTS timestamp.Timestamp,
-	mutations ...pb.ExtraMutation,
-) error {
-	if unlocker, ok := t.lockTable.(contextUnlocker); ok {
-		if err := unlocker.unlockWithContext(ctx, txn, locks, commitTS, mutations...); err != nil {
-			return err
-		}
-	} else {
-		t.lockTable.unlock(txn, locks, commitTS, mutations...)
-	}
-	return t.err
-}
-
-func (t *unlockBeforeApplyErrorTable) unlockWithContext(
-	_ context.Context,
-	_ *activeTxn,
-	_ *cowSlice,
-	_ timestamp.Timestamp,
-	_ ...pb.ExtraMutation,
-) error {
-	return t.err
 }
 
 func TestSharedLockLeaderExit(t *testing.T) {
@@ -523,42 +534,26 @@ func TestUnknownCommitYieldsWithoutChangingProxyHolder(t *testing.T) {
 }
 
 func TestProxyUnlockRetryIgnoresNewOwnerAfterLostLastHolderResponse(t *testing.T) {
-	runLockServiceTests(
+	runProxyUnlockTest(
 		t,
-		[]string{"s1", "s2"},
 		func(_ *lockTableAllocator, services []*service) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
 			const tableID = uint64(10)
 			row := []byte("row")
-			seedTxn := []byte("seed")
 			timedOutTxn := []byte("timed-out")
 			newOwnerTxn := []byte("new-owner")
 			s1 := services[0]
 			s2 := services[1]
 
-			// Make s1 the table owner, then acquire one shared proxy holder on s2.
-			s1.cfg.EnableRemoteLocalProxy = true
-			_, err := s1.Lock(ctx, tableID, [][]byte{row}, seedTxn, newTestRowSharedOptions())
+			owner, _ := setupProxyUnlock(t, ctx, s1, s2, tableID, row, &proxyUnlockProbe{responseErr: errors.New("unlock response lost")})
+			_, err := s2.Lock(ctx, tableID, [][]byte{row}, timedOutTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
-			require.NoError(t, s1.Unlock(ctx, seedTxn, timestamp.Timestamp{}))
-
-			s2.cfg.EnableRemoteLocalProxy = true
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, timedOutTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-
-			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
-			remote := proxy.remote
-			proxy.remote = &unlockAfterApplyErrorTable{
-				lockTable: remote,
-				err:       errors.New("unlock response lost"),
-			}
 
 			// The owner executes the first Unlock, but the source does not receive
 			// the response and therefore retains the old proxy holder for retry.
-			err = s2.unlockUnknownCommit(ctx, timedOutTxn, timestamp.Timestamp{})
+			err = unlockProxyUnknownCommit(ctx, s2, timedOutTxn)
 			require.EqualError(t, err, "unlock response lost")
 
 			holder, ok, err := owner.getLockHolder(ctx, row)
@@ -571,8 +566,7 @@ func TestProxyUnlockRetryIgnoresNewOwnerAfterLostLastHolderResponse(t *testing.T
 			_, err = s1.Lock(ctx, tableID, [][]byte{row}, newOwnerTxn, newTestRowExclusiveOptions())
 			require.NoError(t, err)
 
-			proxy.remote = remote
-			require.NoError(t, s2.unlockUnknownCommit(ctx, timedOutTxn, timestamp.Timestamp{}))
+			require.NoError(t, unlockProxyUnknownCommit(ctx, s2, timedOutTxn))
 
 			holder, ok, err = owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
@@ -584,43 +578,27 @@ func TestProxyUnlockRetryIgnoresNewOwnerAfterLostLastHolderResponse(t *testing.T
 }
 
 func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
-	runLockServiceTests(
+	runProxyUnlockTest(
 		t,
-		[]string{"s1", "s2"},
 		func(_ *lockTableAllocator, services []*service) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
 			const tableID = uint64(10)
 			row := []byte("row")
-			seedTxn := []byte("seed")
 			unknownTxn := []byte("unknown")
 			exclusiveTxn := []byte("exclusive")
 			lateSharerTxn := []byte("late-sharer")
 			s1 := services[0]
 			s2 := services[1]
 
-			// Make s1 the owner and leave one proxied shared holder on s2.
-			s1.cfg.EnableRemoteLocalProxy = true
-			_, err := s1.Lock(ctx, tableID, [][]byte{row}, seedTxn, newTestRowSharedOptions())
+			owner, proxy := setupProxyUnlock(t, ctx, s1, s2, tableID, row, &proxyUnlockProbe{responseErr: errors.New("unlock response lost")})
+			_, err := s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
-			require.NoError(t, s1.Unlock(ctx, seedTxn, timestamp.Timestamp{}))
-
-			s2.cfg.EnableRemoteLocalProxy = true
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-
-			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
-			remote := proxy.remote
-			proxy.remote = &unlockAfterApplyErrorTable{
-				lockTable: remote,
-				err:       errors.New("unlock response lost"),
-			}
 
 			// The owner removes the last shared holder, but s2 cannot observe the
 			// acknowledgement and retains it for an idempotent retry.
-			err = s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{})
+			err = unlockProxyUnknownCommit(ctx, s2, unknownTxn)
 			require.EqualError(t, err, "unlock response lost")
 			_, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
@@ -637,7 +615,6 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 
 			// A late proxy sharer must reach the owner and wait behind that
 			// exclusive instead of using the stale local shared holder.
-			proxy.remote = remote
 			lateSharerDone := make(chan error, 1)
 			go func() {
 				_, err := s2.Lock(ctx, tableID, [][]byte{row}, lateSharerTxn, newTestRowSharedOptions())
@@ -647,7 +624,7 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 
 			// Converging the stale last-holder removal must preserve both the
 			// exclusive holder and its queued late sharer.
-			require.NoError(t, s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{}))
+			require.NoError(t, unlockProxyUnknownCommit(ctx, s2, unknownTxn))
 			holder, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.True(t, ok)
@@ -674,56 +651,42 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 }
 
 func TestProxySurvivorUnlockReleasesLostHandoffHolder(t *testing.T) {
-	runLockServiceTests(
+	runProxyUnlockTest(
 		t,
-		[]string{"s1", "s2"},
 		func(_ *lockTableAllocator, services []*service) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
 			const tableID = uint64(10)
 			row := []byte("row")
-			seedTxn := []byte("seed")
 			unknownTxn := []byte("unknown")
 			survivorTxn := []byte("survivor")
 			s1 := services[0]
 			s2 := services[1]
 
-			s1.cfg.EnableRemoteLocalProxy = true
-			_, err := s1.Lock(ctx, tableID, [][]byte{row}, seedTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-			require.NoError(t, s1.Unlock(ctx, seedTxn, timestamp.Timestamp{}))
-
-			s2.cfg.EnableRemoteLocalProxy = true
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
+			recordingRemote := &proxyUnlockProbe{responseErr: errors.New("unlock response lost")}
+			owner, proxy := setupProxyUnlock(t, ctx, s1, s2, tableID, row, recordingRemote)
+			_, err := s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 			_, err = s2.Lock(ctx, tableID, [][]byte{row}, survivorTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 
-			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
-			remote := proxy.remote
-			proxy.remote = &unlockAfterApplyErrorTable{
-				lockTable: remote,
-				err:       errors.New("unlock response lost"),
-			}
-
 			// The owner applies unknown -> survivor, but s2 loses the response
 			// and therefore still records unknown as its current remote holder.
-			err = s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{})
+			err = unlockProxyUnknownCommit(ctx, s2, unknownTxn)
 			require.EqualError(t, err, "unlock response lost")
 			holder, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, survivorTxn, holder.TxnID)
 			proxy.mu.RLock()
-			require.Equal(t, unknownTxn, proxy.mu.currentHolder[string(row)])
-			require.Equal(t, survivorTxn, proxy.mu.pendingRemoteHolders[string(row)])
+			current := proxy.mu.currentHolder[string(row)]
+			pending := proxy.mu.pendingRemoteHolders[string(row)]
 			proxy.mu.RUnlock()
+			require.Equal(t, unknownTxn, current)
+			require.Equal(t, survivorTxn, pending)
 			require.True(t, s1.activeTxnHolder.hasActiveTxn(survivorTxn))
 
-			recordingRemote := &recordingUnlockTable{lockTable: remote}
-			proxy.remote = recordingRemote
 			// A normal survivor Unlock must not be skipped merely because the
 			// proxy has not acknowledged the previous handoff. It conditionally
 			// transfers the owner back to unknown, allowing the resolver retry to
@@ -738,7 +701,7 @@ func TestProxySurvivorUnlockReleasesLostHandoffHolder(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, unknownTxn, holder.TxnID)
 
-			require.NoError(t, s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{}))
+			require.NoError(t, unlockProxyUnknownCommit(ctx, s2, unknownTxn))
 			_, ok, err = owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.False(t, ok)
@@ -747,55 +710,39 @@ func TestProxySurvivorUnlockReleasesLostHandoffHolder(t *testing.T) {
 }
 
 func TestProxySurvivorUnlockHandlesUnappliedHandoff(t *testing.T) {
-	runLockServiceTests(
+	runProxyUnlockTest(
 		t,
-		[]string{"s1", "s2"},
 		func(_ *lockTableAllocator, services []*service) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
 			const tableID = uint64(10)
 			row := []byte("row")
-			seedTxn := []byte("seed")
 			unknownTxn := []byte("unknown")
 			survivorTxn := []byte("survivor")
 			s1 := services[0]
 			s2 := services[1]
 
-			s1.cfg.EnableRemoteLocalProxy = true
-			_, err := s1.Lock(ctx, tableID, [][]byte{row}, seedTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-			require.NoError(t, s1.Unlock(ctx, seedTxn, timestamp.Timestamp{}))
-
-			s2.cfg.EnableRemoteLocalProxy = true
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
+			owner, _ := setupProxyUnlock(t, ctx, s1, s2, tableID, row, &proxyUnlockProbe{requestErr: errors.New("unlock request lost")})
+			_, err := s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 			_, err = s2.Lock(ctx, tableID, [][]byte{row}, survivorTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 
-			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
-			remote := proxy.remote
-			proxy.remote = &unlockBeforeApplyErrorTable{
-				lockTable: remote,
-				err:       errors.New("unlock request lost"),
-			}
-
-			err = s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{})
+			err = unlockProxyUnknownCommit(ctx, s2, unknownTxn)
 			require.EqualError(t, err, "unlock request lost")
 			holder, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, unknownTxn, holder.TxnID)
 
-			proxy.remote = remote
 			require.NoError(t, s2.Unlock(ctx, survivorTxn, timestamp.Timestamp{}))
 			holder, ok, err = owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, unknownTxn, holder.TxnID)
 
-			require.NoError(t, s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{}))
+			require.NoError(t, unlockProxyUnknownCommit(ctx, s2, unknownTxn))
 			_, ok, err = owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.False(t, ok)
@@ -804,62 +751,52 @@ func TestProxySurvivorUnlockHandlesUnappliedHandoff(t *testing.T) {
 }
 
 func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
-	runLockServiceTests(
-		t,
-		[]string{"s1", "s2"},
+	lateSharerTxn := []byte("late-sharer")
+	runLockServiceTestsWithAdjustConfig(
+		t, []string{"s1", "s2"}, 10*time.Second,
 		func(_ *lockTableAllocator, services []*service) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
 			const tableID = uint64(10)
 			row := []byte("row")
-			seedTxn := []byte("seed")
 			unknownTxn := []byte("unknown")
 			firstReplacementTxn := []byte("first-replacement")
-			lateSharerTxn := []byte("late-sharer")
 			exclusiveTxn := []byte("exclusive")
 			s1 := services[0]
 			s2 := services[1]
 
-			s1.cfg.EnableRemoteLocalProxy = true
-			_, err := s1.Lock(ctx, tableID, [][]byte{row}, seedTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-			require.NoError(t, s1.Unlock(ctx, seedTxn, timestamp.Timestamp{}))
-
-			s2.cfg.EnableRemoteLocalProxy = true
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
+			owner, proxy := setupProxyUnlock(t, ctx, s1, s2, tableID, row, &proxyUnlockProbe{responseErr: errors.New("handoff response lost")})
+			_, err := s2.Lock(ctx, tableID, [][]byte{row}, unknownTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 			_, err = s2.Lock(ctx, tableID, [][]byte{row}, firstReplacementTxn, newTestRowSharedOptions())
 			require.NoError(t, err)
 
-			proxy := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			owner := s1.tableGroups.get(0, tableID).(*localLockTable)
-			remote := proxy.remote
-			proxy.remote = &unlockAfterApplyErrorTable{
-				lockTable: remote,
-				err:       errors.New("handoff response lost"),
-			}
-
 			// The owner has already moved unknown -> firstReplacement, but the
 			// proxy still records unknown and must retry that same representative.
-			err = s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{})
+			err = unlockProxyUnknownCommit(ctx, s2, unknownTxn)
 			require.EqualError(t, err, "handoff response lost")
-
-			// A later local sharer must not overwrite the representative selected
-			// by the unacknowledged handoff.
-			proxy.remote = remote
-			_, err = s2.Lock(ctx, tableID, [][]byte{row}, lateSharerTxn, newTestRowSharedOptions())
-			require.NoError(t, err)
-			require.NoError(t, s2.unlockUnknownCommit(ctx, unknownTxn, timestamp.Timestamp{}))
-
 			holder, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, firstReplacementTxn, holder.TxnID)
+
+			// A later local sharer must not overwrite the representative selected
+			// by the unacknowledged handoff.
+			_, err = s2.Lock(ctx, tableID, [][]byte{row}, lateSharerTxn, newTestRowSharedOptions())
+			require.NoError(t, err)
+			require.NoError(t, unlockProxyUnknownCommit(ctx, s2, unknownTxn))
+
+			holder, ok, err = owner.getLockHolder(ctx, row)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, firstReplacementTxn, holder.TxnID)
 			proxy.mu.RLock()
-			require.Equal(t, firstReplacementTxn, proxy.mu.currentHolder[string(row)])
-			require.Empty(t, proxy.mu.pendingRemoteHolders)
+			current := proxy.mu.currentHolder[string(row)]
+			pending := len(proxy.mu.pendingRemoteHolders)
 			proxy.mu.RUnlock()
+			require.Equal(t, firstReplacementTxn, current)
+			require.Zero(t, pending)
 
 			// Let the first replacement finish. The owner must now move to the
 			// still-active late sharer, rather than retaining an orphan holder.
@@ -869,12 +806,6 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, lateSharerTxn, holder.TxnID)
 
-			// In the real service, an ordinary live txn is reported by the
-			// frontend iterator. Keep the late sharer visible while exercising the
-			// owner orphan check for the finished first replacement.
-			s2.cfg.TxnIterFunc = func(fn func([]byte) bool) {
-				fn(lateSharerTxn)
-			}
 			s1.activeTxnHolder.keepRemoteLockBindActive(s2.serviceID, owner.bind)
 			s1.events.checkOrphan(checkOrphan{
 				wait: waitTooLong,
@@ -914,6 +845,13 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 				require.NoError(t, exclusiveCtx.Err())
 			}
 			require.NoError(t, s1.Unlock(ctx, exclusiveTxn, timestamp.Timestamp{}))
+		},
+		func(cfg *Config) {
+			cfg.EnableRemoteLocalProxy = true
+			// The frontend reports the live late sharer during the orphan check.
+			if cfg.ServiceID == "s2" {
+				cfg.TxnIterFunc = func(fn func([]byte) bool) { fn(lateSharerTxn) }
+			}
 		},
 	)
 }
