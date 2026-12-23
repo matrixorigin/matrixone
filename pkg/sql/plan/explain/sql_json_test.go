@@ -792,10 +792,8 @@ func TestBuildSQLJSONPlanCoversOperatorDetails(t *testing.T) {
 	data, err := BuildSQLJSONPlan(context.Background(), query)
 	require.NoError(t, err)
 	var decoded struct {
-		QueryBlock struct {
-			Table *sqlJSONTable `json:"table"`
-		} `json:"query_block"`
-		MatrixOne struct {
+		QueryBlock sqlJSONQueryBlock `json:"query_block"`
+		MatrixOne  struct {
 			Nodes []sqlJSONNode `json:"nodes"`
 		} `json:"matrixone"`
 	}
@@ -826,7 +824,9 @@ func TestBuildSQLJSONPlanCoversOperatorDetails(t *testing.T) {
 	require.Equal(t, []string{"30", "31"}, byID["22"].Expressions)
 	require.Len(t, byID["23"].Assignments, 2)
 	require.Equal(t, "db.target", byID["24"].TableName)
-	require.Equal(t, "target", decoded.QueryBlock.Table.TableName)
+	// The graph contains set operators, so a flat table summary is incomplete.
+	require.Nil(t, decoded.QueryBlock.Table)
+	require.Empty(t, decoded.QueryBlock.NestedLoop)
 }
 
 func TestBuildSQLJSONPlanPreservesVectorIndexPayload(t *testing.T) {

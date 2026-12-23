@@ -514,8 +514,45 @@ type sqlJSONQueryBlockCollector struct {
 	hasUserJoin   bool
 }
 
+// hasUserSetOperation walks all step roots with one visited set. A flat table
+// or nested_loop cannot express independent set-operation inputs. Inspect the
+// graph before collecting accesses, since SINK_SCAN expands a shared source
+// once per consumer to preserve self-joins.
+func (b *sqlJSONPlanBuilder) hasUserSetOperation() bool {
+	visited := make(map[int32]bool, len(b.nodes))
+	var visit func(*plan.Node) bool
+	visit = func(node *plan.Node) bool {
+		if node == nil || visited[node.NodeId] {
+			return false
+		}
+		visited[node.NodeId] = true
+		switch node.NodeType {
+		case plan.Node_UNION:
+			// The marked index-merge subtree belongs to one logical table.
+			// With three or more indexes it also contains internal UNION ALLs.
+			return node.ExtraOptions != planpkg.RegularIndexMergeOption
+		case plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+			plan.Node_MINUS, plan.Node_MINUS_ALL:
+			return true
+		}
+		for _, childRef := range node.Children {
+			if visit(b.resolveChild(childRef)) {
+				return true
+			}
+		}
+		return false
+	}
+	// SourceStep references of SINK_SCAN are already roots in query.Steps.
+	for _, rootRef := range b.query.Steps {
+		if visit(b.resolveRoot(rootRef)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *sqlJSONPlanBuilder) populateQueryBlock(qb *sqlJSONQueryBlock) error {
-	if qb == nil || len(b.query.Steps) == 0 {
+	if qb == nil || len(b.query.Steps) == 0 || b.hasUserSetOperation() {
 		return nil
 	}
 	collector := &sqlJSONQueryBlockCollector{

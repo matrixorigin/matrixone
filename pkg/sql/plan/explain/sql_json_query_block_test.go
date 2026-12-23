@@ -16,6 +16,7 @@ package explain
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -668,6 +669,176 @@ func TestBuildSQLJSONPlanWithRealPlannerSelectAndJoin(t *testing.T) {
 		require.NotEmpty(t, decoded.MatrixOne.Steps, sql)
 		require.NotEmpty(t, decoded.MatrixOne.Nodes, sql)
 	}
+}
+
+func TestBuildSQLJSONPlanRealSetOperations(t *testing.T) {
+	join := "SELECT n.n_name, r.r_name FROM nation n LEFT JOIN region r ON n.n_regionkey = r.r_regionkey"
+	scan := "SELECT m.n_name, m.n_name FROM nation m"
+	for _, tc := range []struct {
+		name, sql    string
+		kind         plan.Node_NodeType
+		materialized bool
+	}{
+		{"reviewer_union_all", join + " UNION ALL " + scan, plan.Node_UNION_ALL, false},
+		{"reversed_union_all", scan + " UNION ALL " + join, plan.Node_UNION_ALL, false},
+		{"two_joins", join + " UNION ALL " + join, plan.Node_UNION_ALL, false},
+		{"scan_and_literal", "SELECT n.n_name FROM nation n UNION ALL SELECT 'x'", plan.Node_UNION_ALL, false},
+		{"union", join + " UNION " + scan, plan.Node_UNION, false},
+		{"intersect", join + " INTERSECT " + scan, plan.Node_INTERSECT, false},
+		{"intersect_all", join + " INTERSECT ALL " + scan, plan.Node_INTERSECT_ALL, false},
+		{"minus", join + " MINUS " + scan, plan.Node_MINUS, false},
+		{"minus_all", join + " MINUS ALL " + scan, plan.Node_MINUS_ALL, false},
+		{"except", join + " EXCEPT " + scan, plan.Node_MINUS, false},
+		{"except_all", join + " EXCEPT ALL " + scan, plan.Node_MINUS_ALL, false},
+		{"derived_join", "SELECT u.n_name, r.r_name FROM (SELECT n_name FROM nation UNION ALL SELECT 'x') u LEFT JOIN region r ON u.n_name = r.r_name", plan.Node_UNION_ALL, false},
+		{"materialized_cte", "WITH c AS (SELECT n_name, RAND() AS k FROM nation UNION ALL SELECT 'x', RAND()) SELECT a.n_name, b.n_name FROM c a LEFT JOIN c b ON a.k = b.k", plan.Node_UNION_ALL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "EXPLAIN FORMAT=JSON "+tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.NotNil(t, q)
+
+			data, err := BuildSQLJSONPlan(t.Context(), q)
+			require.NoError(t, err)
+			var decoded sqlJSONPlan
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			require.Nil(t, decoded.QueryBlock.Table, string(data))
+			require.Empty(t, decoded.QueryBlock.NestedLoop, string(data))
+
+			reachable := requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+			var foundSet bool
+			var sinkScans int
+			for _, node := range reachable {
+				if node.NodeType == tc.kind && node.ExtraOptions != planpkg.RegularIndexMergeOption {
+					foundSet = true
+				}
+				if node.NodeType == plan.Node_SINK_SCAN {
+					sinkScans++
+				}
+			}
+			require.True(t, foundSet, "expected a genuine %s in the reachable plan", tc.kind)
+			if tc.materialized {
+				require.Greater(t, len(q.Steps), 1)
+				require.GreaterOrEqual(t, sinkScans, 2)
+			}
+		})
+	}
+}
+
+// Check every step root, reachable node, child edge and source-step reference
+// independently of query_block. The optimizer may retain unreachable nodes.
+func requireSQLJSONPlanGraph(t *testing.T, q *plan.Query, graph sqlJSONMatrixOne) map[int32]*plan.Node {
+	t.Helper()
+	byID := make(map[int32]*plan.Node, len(q.Nodes))
+	for _, node := range q.Nodes {
+		if node != nil {
+			byID[node.NodeId] = node
+		}
+	}
+	reachable := make(map[int32]*plan.Node)
+	var expectedEdges []sqlJSONEdge
+	var walk func(int32)
+	walk = func(id int32) {
+		if reachable[id] != nil {
+			return
+		}
+		node := byID[id]
+		require.NotNil(t, node)
+		reachable[id] = node
+		for _, child := range node.Children {
+			expectedEdges = append(expectedEdges, sqlJSONEdge{From: strconv.Itoa(int(child)), To: strconv.Itoa(int(id))})
+			walk(child)
+		}
+	}
+	require.Len(t, graph.Steps, len(q.Steps))
+	for i, rootRef := range q.Steps {
+		root := q.Nodes[rootRef].NodeId
+		require.Equal(t, sqlJSONStep{Step: i, Root: strconv.Itoa(int(root))}, graph.Steps[i])
+		walk(root)
+	}
+	require.Len(t, graph.Nodes, len(reachable))
+	expectedIDs := make([]string, 0, len(reachable))
+	for id := range reachable {
+		expectedIDs = append(expectedIDs, strconv.Itoa(int(id)))
+	}
+	actualIDs := make([]string, 0, len(graph.Nodes))
+	for _, node := range graph.Nodes {
+		actualIDs = append(actualIDs, node.ID)
+		id, err := strconv.Atoi(node.ID)
+		require.NoError(t, err)
+		require.NotNil(t, reachable[int32(id)])
+		require.Equal(t, append([]int32(nil), reachable[int32(id)].SourceStep...), node.SourceSteps)
+	}
+	require.ElementsMatch(t, expectedIDs, actualIDs)
+	require.ElementsMatch(t, expectedEdges, graph.Edges)
+	return reachable
+}
+
+func TestBuildSQLJSONPlanSetOperationSteps(t *testing.T) {
+	scan := &plan.Node{NodeId: 3, NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{ObjName: "t"}}
+	nodes := []*plan.Node{
+		{NodeId: 0, NodeType: plan.Node_UNION_ALL, Children: []int32{1, 2}},
+		{NodeId: 1, NodeType: plan.Node_VALUE_SCAN},
+		{NodeId: 2, NodeType: plan.Node_VALUE_SCAN},
+		scan,
+	}
+	t.Run("unconsumed_set_step", func(t *testing.T) {
+		q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{0, 3}, Nodes: nodes}
+		data, err := BuildSQLJSONPlan(t.Context(), q)
+		require.NoError(t, err)
+		var decoded sqlJSONPlan
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.Nil(t, decoded.QueryBlock.Table)
+		require.Empty(t, decoded.QueryBlock.NestedLoop)
+		requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+	})
+	t.Run("unreachable_set_node", func(t *testing.T) {
+		q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{3}, Nodes: nodes}
+		data, err := BuildSQLJSONPlan(t.Context(), q)
+		require.NoError(t, err)
+		var decoded sqlJSONPlan
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.NotNil(t, decoded.QueryBlock.Table)
+		require.Equal(t, "t", decoded.QueryBlock.Table.TableName)
+		require.Empty(t, decoded.QueryBlock.NestedLoop)
+		requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+	})
+	t.Run("shared_sink_dag", func(t *testing.T) {
+		q := &plan.Query{
+			StmtType: plan.Query_SELECT,
+			Steps:    []int32{3},
+			Nodes: []*plan.Node{
+				{NodeId: 0, NodeType: plan.Node_UNION_ALL, Children: []int32{1, 2}},
+				{NodeId: 1, NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{ObjName: "t"}},
+				{NodeId: 2, NodeType: plan.Node_VALUE_SCAN},
+				{NodeId: 3, NodeType: plan.Node_SINK, Children: []int32{0}},
+			},
+		}
+		// Each step consumes the preceding sink twice. The graph grows
+		// linearly even though expanding it into a tree doubles the accesses.
+		for i := 0; i < 10; i++ {
+			id := int32(len(q.Nodes))
+			q.Nodes = append(q.Nodes,
+				&plan.Node{NodeId: id, NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{int32(i)}},
+				&plan.Node{NodeId: id + 1, NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{int32(i)}},
+				&plan.Node{NodeId: id + 2, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{id, id + 1}},
+				&plan.Node{NodeId: id + 3, NodeType: plan.Node_SINK, Children: []int32{id + 2}},
+			)
+			q.Steps = append(q.Steps, id+3)
+		}
+		data, err := BuildSQLJSONPlan(t.Context(), q)
+		require.NoError(t, err)
+		var decoded sqlJSONPlan
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.Nil(t, decoded.QueryBlock.Table)
+		require.Empty(t, decoded.QueryBlock.NestedLoop)
+		requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+	})
 }
 
 func sqlJSONTestCol(relPos, colPos int32, name string) *plan.Expr {
@@ -1828,15 +1999,30 @@ func TestBuildSQLJSONPlanRealIndexMerge(t *testing.T) {
 			// Match the planner fixture: the two-branch query has two indexes;
 			// the three-branch query adds the composite candidate.
 			base.Indexes = base.Indexes[:len(tc.keys)]
-			_, decoded := buildRealSQLJSONIndexPlan(t, ctx, tc.sql)
+			q, decoded := buildRealSQLJSONIndexPlan(t, ctx, tc.sql)
+			reachable := requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+			var merge, internalUnionAll bool
+			for _, node := range reachable {
+				if node.NodeType == plan.Node_UNION && node.ExtraOptions == planpkg.RegularIndexMergeOption {
+					merge = true
+				}
+				if node.NodeType == plan.Node_UNION_ALL {
+					internalUnionAll = true
+				}
+			}
+			require.True(t, merge, "%+v", decoded.MatrixOne.Nodes)
+			require.Equal(t, len(tc.keys) > 2, internalUnionAll)
 			tbl := decoded.QueryBlock.Table
 			if tc.joined {
+				require.Nil(t, tbl)
 				require.Len(t, decoded.QueryBlock.NestedLoop, 2)
 				for _, item := range decoded.QueryBlock.NestedLoop {
 					if item.Table.TableName == "u" {
 						tbl = item.Table
 					}
 				}
+			} else {
+				require.Empty(t, decoded.QueryBlock.NestedLoop)
 			}
 			require.NotNil(t, tbl)
 			name := "index_hint_t"
@@ -1875,6 +2061,26 @@ func TestBuildSQLJSONPlanRealIndexMerge(t *testing.T) {
 			}
 		}
 		require.Equal(t, 2, scans)
+	})
+	t.Run("sql_union_with_index_merge", func(t *testing.T) {
+		ctx := newSQLJSONIndexPlannerContext(t)
+		base := ctx.tables["index_hint_t"]
+		base.Indexes = base.Indexes[:2]
+		q, decoded := buildRealSQLJSONIndexPlan(t, ctx, "SELECT id FROM index_hint_t WHERE a=3 OR b=10 UNION ALL SELECT 0")
+		require.Nil(t, decoded.QueryBlock.Table)
+		require.Empty(t, decoded.QueryBlock.NestedLoop)
+		reachable := requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+		var merge, userUnion bool
+		for _, node := range reachable {
+			if node.NodeType == plan.Node_UNION && node.ExtraOptions == planpkg.RegularIndexMergeOption {
+				merge = true
+			}
+			if node.NodeType == plan.Node_UNION_ALL {
+				userUnion = true
+			}
+		}
+		require.True(t, merge)
+		require.True(t, userUnion)
 	})
 }
 
