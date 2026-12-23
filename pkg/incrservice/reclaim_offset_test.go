@@ -16,11 +16,14 @@ package incrservice
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -28,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/constraints"
 )
 
 func TestReclaimUnusedOffset(t *testing.T) {
@@ -174,4 +178,81 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		require.EqualValues(t, 10000, got)
 		require.False(t, authoritative)
 	})
+}
+
+func TestNarrowAutoColumnLimitIssuanceReclaim(t *testing.T) {
+	t.Run("int8", func(t *testing.T) { testNarrowLimitReclaim[int8](t, types.T_int8, math.MaxInt8) })
+	t.Run("uint8", func(t *testing.T) { testNarrowLimitReclaim[uint8](t, types.T_uint8, math.MaxUint8) })
+	t.Run("int16", func(t *testing.T) { testNarrowLimitReclaim[int16](t, types.T_int16, math.MaxInt16) })
+	t.Run("uint16", func(t *testing.T) { testNarrowLimitReclaim[uint16](t, types.T_uint16, math.MaxUint16) })
+}
+
+func testNarrowLimitReclaim[T constraints.Integer](t *testing.T, typ types.T, limit uint64) {
+	for _, target := range []uint64{limit - 1, limit} {
+		for _, mode := range []string{"generated", "mixed", "explicit"} {
+			t.Run(fmt.Sprintf("%d/%s", target, mode), func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+				mem := NewMemStore()
+				require.NoError(t, mem.Create(ctx, 1, []AutoColumn{
+					{TableID: 1, ColName: "id", Step: 1, Offset: target - 1, onDemand: true},
+				}, nil))
+				local := NewIncrService("", mem, Config{CountPerAllocate: 10})
+				defer local.Close()
+				remote := NewIncrService("", mem, Config{CountPerAllocate: 10})
+				defer remote.Close()
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				input := vector.NewVec(typ.ToType())
+				defer input.Free(mp)
+				switch mode {
+				case "generated":
+					require.NoError(t, vector.AppendFixed(input, T(0), true, mp))
+				case "mixed":
+					require.NoError(t, vector.AppendFixed(input, T(1), false, mp))
+					require.NoError(t, vector.AppendFixed(input, T(0), true, mp))
+				case "explicit":
+					require.NoError(t, vector.AppendFixed(input, T(target), false, mp))
+				}
+				ids, err := local.InsertValues(ctx, 1, 0, nil, []*vector.Vector{input}, input.Length(), 0)
+				require.NoError(t, err)
+				if mode == "explicit" {
+					require.Zero(t, ids.Last)
+				} else {
+					require.Equal(t, target, ids.First)
+					require.Equal(t, target, ids.Last)
+				}
+				cols, err := mem.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Equal(t, target, cols[0].Offset)
+				got, authoritative := ReclaimUnusedOffset(local, 1, 0, "id", 0, target, nil)
+				require.Equal(t, target, got)
+				require.Equal(t, mode != "explicit", authoritative)
+
+				// Neither a cold remote service nor one warmed by SHOW has
+				// generated the durable high-water value.
+				for _, warm := range []bool{false, true} {
+					if warm {
+						_, err := remote.CurrentValueByIndex(ctx, 1, 0)
+						require.NoError(t, err)
+					}
+					got, authoritative = ReclaimUnusedOffset(remote, 1, 0, "id", 0, target, nil)
+					require.Equal(t, target, got)
+					require.False(t, authoritative)
+				}
+				if target == limit {
+					// A failed generation on a cache with only explicit
+					// or remote issuance cannot certify the saturated offset.
+					failed := vector.NewVec(typ.ToType())
+					defer failed.Free(mp)
+					require.NoError(t, vector.AppendFixed(failed, T(0), true, mp))
+					require.NoError(t, vector.AppendFixed(failed, T(1), false, mp))
+					_, err = remote.InsertValues(ctx, 1, 0, nil, []*vector.Vector{failed}, 2, 0)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
+					got, authoritative = ReclaimUnusedOffset(remote, 1, 0, "id", 0, target, nil)
+					require.Equal(t, target, got)
+					require.False(t, authoritative)
+				}
+			})
+		}
+	}
 }

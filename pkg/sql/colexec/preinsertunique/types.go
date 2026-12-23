@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	resultutil "github.com/matrixorigin/matrixone/pkg/util"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 
@@ -64,8 +65,7 @@ type PreInsertUnique struct {
 	PriorDataView engine.StatementKeyView
 	LockKeys      func(*process.Process, int, *vector.Vector) error
 	// Compile binds an attempt-owned result slot; it survives operator Reset.
-	PublishAffectedRows func(uint64) error
-	CountMatchedNoops   bool
+	PublishODKURows func(resultutil.ODKURows) error
 
 	packers            util.PackerList
 	allocationAccount  *mpool.AllocationAccount

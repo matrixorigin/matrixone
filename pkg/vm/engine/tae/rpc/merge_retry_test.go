@@ -37,7 +37,6 @@ func newMergeRequestFixture(t *testing.T) (*mockHandle, *catalog.Schema, *api.Me
 	t.Helper()
 	ctx := context.Background()
 	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
-	t.Cleanup(func() { _ = h.HandleClose(ctx) })
 	schema := catalog.MockSchemaAll(1, 0)
 	schema.Name = "duplicate_merge"
 	schema.Extra.BlockMaxRows = 20
@@ -267,10 +266,12 @@ func TestConcurrentDuplicateMergeHasOneCatalogOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	// The winner's catalog and data must also survive replay.
-	dir, opts := h.db.Dir, h.db.Opts
-	require.NoError(t, h.db.Close())
-	h.db, err = db.Open(ctx, dir, opts)
+	writer := h.db
+	h.db = nil
+	require.NoError(t, writer.Close())
+	reopened, err := db.Open(ctx, writer.Dir, writer.Opts)
 	require.NoError(t, err)
+	h.db = reopened
 	reader, rel := testutil.GetDefaultRelation(t, h.db, schema.Name)
 	testutil.CheckAllColRowsByScan(t, rel, 10, true)
 	require.NoError(t, reader.Commit(ctx))

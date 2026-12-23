@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	resultutil "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -172,7 +173,7 @@ func TestODKUActionsCopySourceVarcharIntoRetainedImage(t *testing.T) {
 	child.WithBatchs([]*batch.Batch{b})
 
 	var affected uint64
-	arg.PublishAffectedRows = func(count uint64) error { affected = count; return nil }
+	arg.PublishODKURows = func(count resultutil.ODKURows) error { affected = count.Affected(false); return nil }
 	require.NoError(t, arg.Prepare(proc))
 	require.True(t, arg.ctr.actions.directInsert)
 	out, err := arg.Call(proc)
@@ -237,12 +238,19 @@ func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
 	batch.SetLength(mixed, 2)
 	child.WithBatchs([]*batch.Batch{first, second, mixed})
 	var affected uint64
-	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	arg.PublishODKURows = func(n resultutil.ODKURows) error { affected = n.Affected(false); return nil }
 	require.NoError(t, arg.Prepare(proc))
 	out, err := arg.Call(proc)
 	require.NoError(t, err)
 	require.Equal(t, []int64{9, 2, 4, 6, 8}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[0]))
 	require.Equal(t, []int64{7, 13, 5, 1, 12}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
+	// The first four rows are new. Only the final snapshot update may
+	// carry an original image into the writer.
+	for _, old := range out.Batch.Vecs[4:8] {
+		for row := range 5 {
+			require.Equal(t, row < 4, old.IsNull(uint64(row)))
+		}
+	}
 	out, err = arg.Call(proc)
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
@@ -410,7 +418,7 @@ func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(input.Vecs[2], make([]byte, 256<<10), false, proc.Mp()))
 			}
 			child.WithBatchs([]*batch.Batch{input})
-			a.PublishAffectedRows = func(uint64) error { t.Fatal("failed attempt published a row count"); return nil }
+			a.PublishODKURows = func(resultutil.ODKURows) error { t.Fatal("failed attempt published a row count"); return nil }
 			require.NoError(t, a.Prepare(proc))
 			out, err := a.Call(proc)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), "%v", err)
@@ -807,7 +815,7 @@ func TestODKUDeferredOriginalPreservesImagesAndRepeatedActions(t *testing.T) {
 				if onlyNoop {
 					require.Nil(t, out.Batch, "a physical no-op needs no writer row")
 					require.Equal(t, int64(7), vector.GetFixedAtNoTypeCheck[int64](a.ctr.actionRows.images.Vecs[2], 0))
-					require.Zero(t, a.ctr.actions.logicalAffected)
+					require.Zero(t, a.ctr.actions.actionCounts.Affected(false))
 				} else {
 					require.NotNil(t, out.Batch)
 					require.Equal(t, []int64{12, 17}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
@@ -851,7 +859,7 @@ func TestODKUAutomaticAssignmentFollowsEffectiveChange(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{odkuActionInput(t, proc, inputs)})
 			var count uint64
 			publications := 0
-			a.PublishAffectedRows = func(rows uint64) error { count = rows; publications++; return nil }
+			a.PublishODKURows = func(rows resultutil.ODKURows) error { count = rows.Affected(false); publications++; return nil }
 			require.NoError(t, a.Prepare(proc))
 			out, err := a.Call(proc)
 			require.NoError(t, err)
@@ -896,7 +904,7 @@ func TestODKUOutputSkipsUnchangedOwners(t *testing.T) {
 			}
 			child.WithBatchs([]*batch.Batch{input})
 			var count uint64
-			a.PublishAffectedRows = func(rows uint64) error { count = rows; return nil }
+			a.PublishODKURows = func(rows resultutil.ODKURows) error { count = rows.Affected(false); return nil }
 			require.NoError(t, a.Prepare(proc))
 			var ids, values []int64
 			var batches []int
@@ -941,7 +949,7 @@ func TestODKUEmptyChangePhaseRetainsAutomaticAndGeneratedImage(t *testing.T) {
 	out, err := a.Call(proc)
 	require.NoError(t, err)
 	require.Nil(t, out.Batch)
-	require.Zero(t, a.ctr.actions.logicalAffected)
+	require.Zero(t, a.ctr.actions.actionCounts.Affected(false))
 	require.Equal(t, int64(30), vector.GetFixedAtNoTypeCheck[int64](a.ctr.actionRows.images.Vecs[1], 0))
 	require.Equal(t, int64(30), vector.GetFixedAtNoTypeCheck[int64](a.ctr.actionRows.images.Vecs[2], 0))
 }

@@ -1,0 +1,77 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package embed
+
+import (
+	"database/sql"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestUnicodeCIIndexCoveringUsesOriginalValues(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx := t.Context()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const database = "unicode_ci_index_covering"
+		exec := func(query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec("CREATE DATABASE " + database)
+		defer func() {
+			_, err := conn.ExecContext(ctx, "DROP DATABASE "+database)
+			require.NoError(t, err)
+		}()
+		exec("USE " + database)
+		exec("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(40) COLLATE utf8mb4_unicode_ci NOT NULL, UNIQUE KEY ux_s(s))")
+		exec("INSERT INTO t VALUES (1, 'Café'), (2, 'zebra'), (3, 'Zorro')")
+
+		read := func(query string) (string, []string) {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, query)
+			require.NoError(t, err, query)
+			defer rows.Close()
+			columns, err := rows.ColumnTypes()
+			require.NoError(t, err)
+			require.Len(t, columns, 1)
+			var values []string
+			for rows.Next() {
+				var value string
+				require.NoError(t, rows.Scan(&value))
+				values = append(values, value)
+			}
+			require.NoError(t, rows.Err())
+			return columns[0].DatabaseTypeName(), values
+		}
+
+		// The base scan is independent of the encoded index values.
+		plainType, plainValues := read("SELECT s FROM t ORDER BY s")
+		require.Equal(t, "VARCHAR", plainType)
+		require.ElementsMatch(t, []string{"Café", "zebra", "Zorro"}, plainValues)
+		forcedType, forcedValues := read("SELECT s FROM t FORCE INDEX FOR ORDER BY (ux_s) ORDER BY s")
+		require.Equal(t, plainType, forcedType)
+		require.Equal(t, plainValues, forcedValues)
+	})
+}
