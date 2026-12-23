@@ -4684,6 +4684,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
+			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
