@@ -3852,6 +3852,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	if astExpr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(funcName) {
 		return b.bindGenericFunctionExpr(funcName, astExpr.Exprs, depth)
 	}
+	if funcName == function.JsonMemberOfFunctionName && len(astExpr.Exprs) == 2 {
+		// MEMBER OF chooses stored vs display values for ENUM/SET operands
+		// before binding the arguments. Leave invalid arities to the function checker.
+		cmp := tree.NewComparisonExpr(tree.MEMBER_OF, astExpr.Exprs[0], astExpr.Exprs[1])
+		return b.bindComparisonExpr(cmp, depth, isRoot)
+	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
 	}
