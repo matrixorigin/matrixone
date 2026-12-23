@@ -20,7 +20,7 @@
 6. [PAUSE CDC - Pausing a CDC Task](#pause-cdc---pausing-a-cdc-task)
 7. [RESUME CDC - Resuming a CDC Task](#resume-cdc---resuming-a-cdc-task)
 8. [DROP CDC - Dropping a CDC Task](#drop-cdc---dropping-a-cdc-task)
-9. [RESTART CDC - Restarting a CDC Task](#restart-cdc---restarting-a-cdc-task)
+9. [RESUME CDC TASK with `'restart'`](#resume-cdc-task-with-restart)
 10. [Monitoring and Error Handling](#monitoring-and-error-handling)
 11. [Metrics and Observability](#metrics-and-observability)
 12. [Configuration Options Reference](#configuration-options-reference)
@@ -342,7 +342,7 @@ CREATED → STARTING → RUNNING → [PAUSED] → [RUNNING] → CANCELLED
 
 - **PAUSE**: Gracefully stops all table streams, preserves state
 - **RESUME**: Clears all errors, restarts streams from last watermark
-- **RESTART**: Stops and immediately restarts, clears errors
+- **RESUME CDC TASK with `'restart'`**: Requests a task restart
 - **DROP**: Permanently deletes task and all metadata
 
 ### Design Intentions
@@ -1022,6 +1022,15 @@ The system uses `AtomicBatch` to ensure atomicity:
 
 ### Basic Example: Replicate a Single Table
 
+Before you create a CDC task, make sure point-in-time recovery (PITR) covers
+every source mapping for at least **2 hours** by default. If the source table
+`mydb.orders` exists but lacks that coverage, run the following statement in
+the source account.
+
+```sql
+create pitr cdc_orders for table mydb orders range 3 'h';
+```
+
 ```sql
 -- Create a CDC task to replicate one table
 create cdc task1 
@@ -1062,6 +1071,17 @@ drop cdc task task1;
 ---
 
 ## CREATE CDC - Creating a CDC Task
+
+### PITR Prerequisite
+
+`CREATE CDC` fails unless active PITR policies cover every source mapping for
+at least **2 hours** by default. A database-wide mapping requires database,
+account, or cluster coverage. An account-wide mapping requires account or
+cluster coverage. See the [Quick Start](#quick-start) for a single-table example.
+
+If you set `Frequency`, round the interval up to whole hours and add one hour.
+Use the larger of that value and 2 hours. For example, `'Frequency'='90m'`
+requires at least 3 hours of retention.
 
 ### Syntax
 
@@ -1501,27 +1521,22 @@ drop cdc all;
 
 ---
 
-## RESTART CDC - Restarting a CDC Task
-
-### Purpose
-
-Stop and immediately restart a CDC task, useful for applying configuration changes or recovering from persistent errors.
+## RESUME CDC TASK with `'restart'`
 
 ### Syntax
 
+To restart a task, append `'restart'` to `RESUME CDC TASK`. To continue a
+paused task without restarting it, omit the argument.
+
 ```sql
--- Restart a specific task
 resume cdc task <task_name> 'restart';
 ```
 
-**Note**: The RESTART operation uses the `resume` command with the `'restart'` parameter.
-
 ### Behavior
 
-1. **Stops Task**: Gracefully stops the running task
-2. **Clears State**: Resets error state
-3. **Restarts**: Immediately starts the task again
-4. **Continues from Checkpoint**: Resumes from last watermark
+The task can show `restarting` while MatrixOne stops the previous execution
+and starts a new one. Use `show cdc task <task_name>;` to check the task state
+and watermarks.
 
 ### Use Cases
 
@@ -3259,7 +3274,7 @@ where t.task_name = '<task_name>';
 2. Align schemas (ADD/MODIFY columns as needed)
 3. For DDL changes on source:
    - Drop and recreate CDC task, OR
-   - Manually apply DDL to target, then restart CDC
+   - Manually apply DDL to target, then restart the task
 
 ### Problem: Authentication Failures
 
@@ -3275,7 +3290,7 @@ where t.task_name = '<task_name>';
 3. Required privileges: INSERT, UPDATE, DELETE, SELECT. If the target session
    uses strict SQL mode and an ENUM contains the error value at ordinal zero,
    the sink also needs `CREATE TEMPORARY TABLES`.
-4. After fixing credentials, restart CDC:
+4. After fixing credentials, restart the task:
    ```sql
    resume cdc task <task_name> 'restart';
    ```
