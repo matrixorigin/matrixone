@@ -882,7 +882,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		return emitAdvance(ctx, int64(r.last), int64(r.minv), int64(r.maxv), makePosIncr[int64](r.incr), r.cycle, minus, tblname)
 	case SeqDomainUint16:
 		lsn, minv, maxv := uint16(r.last), uint16(r.minv), uint16(r.maxv)
-		if r.incr > math.MaxUint16 || -r.incr > math.MaxUint16 {
+		if r.incr > math.MaxUint16 || r.incr < -math.MaxUint16 {
 			if !r.cycle {
 				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
@@ -891,7 +891,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		return emitAdvance(ctx, lsn, minv, maxv, makePosIncr[uint16](r.incr), r.cycle, minus, tblname)
 	case SeqDomainUint32:
 		lsn, minv, maxv := uint32(r.last), uint32(r.minv), uint32(r.maxv)
-		if r.incr > math.MaxUint32 || -r.incr > math.MaxUint32 {
+		if r.incr > math.MaxUint32 || r.incr < -math.MaxUint32 {
 			if !r.cycle {
 				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}

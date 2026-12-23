@@ -4152,6 +4152,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					}
 				} else {
 					if replay != nil && replay.target != nil &&
+						retainedGeneratedBinary(FindColumn(replay.target.Cols, colName)) {
+						return retainedGeneratedBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					}
+					if replay != nil && replay.target != nil &&
 						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
 						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
 					}
@@ -4186,6 +4190,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
+					if replay != nil && replay.target != nil &&
+						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
+						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
 						if _, ok := attr.(*tree.AttributeOnUpdate); ok {

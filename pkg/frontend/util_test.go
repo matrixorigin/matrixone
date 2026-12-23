@@ -335,6 +335,29 @@ func Test_substringFromBegin(t *testing.T) {
 	})
 }
 
+func TestWildcardMatchEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, target string
+		want            bool
+	}{
+		{`max\_allowed\_packet`, "max_allowed_packet", true},
+		{`utf8mb4\_bin`, "utf8mb4xbin", false},
+		{`%\_packet`, "max_allowed_packet", true},
+		{`%4\_bin`, "utf8mb4_bin", true},
+		{`%4\_bin`, "utf8mb4xbin", false},
+		{`%\%%`, "100% full", true},
+		{`%\%%`, "100 full", false},
+		{`a\\_`, `a\b`, true},
+		{`a\\_`, "ab", false},
+		{`a\`, `a\`, true},
+		{`a\`, "a", false},
+		{`a_b`, "axb", true},
+		{`a%b`, "axxb", true},
+	} {
+		require.Equal(t, tc.want, WildcardMatch(tc.pattern, tc.target), "pattern %q, target %q", tc.pattern, tc.target)
+	}
+}
+
 func TestWildcardMatch(t *testing.T) {
 	//sort by string
 
@@ -2138,6 +2161,7 @@ func TestColDef2MysqlColumnStringMetadata(t *testing.T) {
 			mysqlType: defines.MYSQL_TYPE_VAR_STRING,
 			charset:   uint16(utf8mb4BinCollationID),
 			length:    512,
+			flags:     uint16(defines.BINARY_FLAG),
 		},
 		{
 			name:      "opaque binary varchar length stays in bytes",
@@ -2145,6 +2169,7 @@ func TestColDef2MysqlColumnStringMetadata(t *testing.T) {
 			mysqlType: defines.MYSQL_TYPE_VAR_STRING,
 			charset:   charsetBinary,
 			length:    128,
+			flags:     uint16(defines.BINARY_FLAG),
 		},
 		{
 			name:      "varbinary length stays in bytes",

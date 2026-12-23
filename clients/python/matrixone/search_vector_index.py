@@ -71,7 +71,15 @@ import math
 import numbers
 import asyncio
 from dataclasses import dataclass
-from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
+from ._sql_literals import (
+    INDEX_IDENTIFIER,
+    INDEX_COLUMNS,
+    split_table_ddl,
+    index_columns,
+    sql_identifier,
+    sql_literal,
+    substitute_parameters,
+)
 
 from typing import Any, Dict, List, Optional
 from .exceptions import QueryError
@@ -213,57 +221,21 @@ class PineconeCompatibleIndex:
         primary, columns = self._schema_columns(result.rows)
         return [c for c in columns if c.lower() not in (primary.lower(), self.vector_column.lower())]
 
-    def _get_index_info(self):
+    def _get_index_info(self, *, for_upsert=False):
         result = self.client.execute('SHOW CREATE TABLE ' + sql_identifier(self.table_name, qualified=True))
         if not result.rows:
             raise ValueError('Table not found: ' + self.table_name)
-        return self._parse_index_info(result.rows[0][1])
+        return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
-    async def _get_index_info_async(self):
+    async def _get_index_info_async(self, *, for_upsert=False):
         result = await self.client.execute('SHOW CREATE TABLE ' + sql_identifier(self.table_name, qualified=True))
         if not result.rows:
             raise ValueError('Table not found: ' + self.table_name)
-        return self._parse_index_info(result.rows[0][1])
+        return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
-    @staticmethod
-    def _table_definitions(sql):
-        """Split SHOW CREATE's outer definition list, respecting quoted tokens."""
-        depth = 0
-        quote = None
-        start = None
-        definitions = []
-        i = 0
-        while i < len(sql):
-            ch = sql[i]
-            if quote:
-                if ch == quote:
-                    if i + 1 < len(sql) and sql[i + 1] == quote:
-                        i += 2
-                        continue
-                    quote = None
-                elif ch == '\\' and quote != '`':
-                    i += 2
-                    continue
-            elif ch in ("'", '"', '`'):
-                quote = ch
-            elif ch == '(':
-                depth += 1
-                if depth == 1:
-                    start = i + 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0 and start is not None:
-                    definitions.append(sql[start:i].strip())
-                    return definitions
-            elif ch == ',' and depth == 1:
-                definitions.append(sql[start:i].strip())
-                start = i + 1
-            i += 1
-        raise ValueError('Malformed SHOW CREATE TABLE definition')
-
-    def _parse_index_info(self, create_sql):
+    def _parse_index_info(self, create_sql, *, for_upsert=False):
         info = dict(algorithm=None, metric='l2', dimensions=None, parameters={})
-        identifier = r'(?:`(?:``|[^`])+`|[A-Za-z_][\w$]*)'
+        identifier = INDEX_IDENTIFIER
         column_name = self.vector_column
         vector_pattern = (
             r'(?:`'
@@ -272,23 +244,25 @@ class PineconeCompatibleIndex:
             + re.escape(column_name)
             + r'\b)\s+vec(?:f32|f64)\s*\(\s*(\d+)\s*\)'
         )
-        definitions = self._table_definitions(create_sql)
+        _, definitions, _ = split_table_ddl(create_sql, backslash_escapes=True)
         for definition in definitions:
             match = re.match(vector_pattern, definition, re.IGNORECASE)
             if match:
                 info['dimensions'] = int(match.group(1))
         patterns = [
-            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(([^)]+)\)\s*([^,\n]*)',
+            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(\s*(' + INDEX_COLUMNS + r')\s*\)\s*(.*)',
             r'CREATE\s+(?:VECTOR\s+)?INDEX\s+'
             + identifier
             + r'\s+ON\s+'
             + identifier
-            + r'\s*\(([^)]+)\)\s+USING\s+(\w+)\s*(?:WITH\s*\(([^)]+)\))?',
+            + r'\s*\(\s*('
+            + INDEX_COLUMNS
+            + r')\s*\)\s+USING\s+(\w+)\s*(?:WITH\s*\(([^)]+)\))?',
         ]
         candidates = []
         for number, pattern in enumerate(patterns):
             for definition in definitions:
-                match = re.match(pattern, definition, re.IGNORECASE)
+                match = re.match(pattern, definition, re.IGNORECASE | re.DOTALL)
                 if match is None:
                     continue
                 algorithm, columns, params = match.groups()
@@ -296,25 +270,31 @@ class PineconeCompatibleIndex:
                     columns, algorithm = algorithm, columns
                 if algorithm.lower() not in ('ivf', 'ivfflat', 'hnsw'):
                     continue
-                indexed = [value.strip().strip('`').replace('``', '`') for value in columns.split(',')]
+                indexed = index_columns(columns)
                 if len(indexed) != 1 or indexed[0].lower() != column_name.lower():
                     continue
-                params = params or ''
-                op = re.search(r"op_type\s*(?:=\s*)?['\"]([^'\"]+)['\"]", params, re.IGNORECASE)
-                operators = {'vector_l2_ops': 'l2', 'vector_cosine_ops': 'cosine', 'vector_ip_ops': 'ip'}
-                if op and op.group(1).lower() not in operators:
-                    raise ValueError('Unsupported vector index operator: ' + op.group(1))
-                metric = operators[op.group(1).lower()] if op else 'l2'
-                parsed = {}
-                for key, value in re.findall(r'(\w+)\s*=\s*([^,\s]+)', params):
-                    value = value.strip("'\"")
-                    parsed[key] = int(value) if value.isdigit() else value
-                candidates.append(
-                    dict(algorithm=algorithm.lower(), metric=metric, dimensions=info['dimensions'], parameters=parsed)
-                )
-        if len({item['metric'] for item in candidates}) > 1:
+                candidates.append((algorithm.lower(), params or ''))
+
+        if not candidates:
+            return info
+        if for_upsert:
+            # Writing needs only column membership, algorithm and dimension.
+            info['algorithm'] = next((algo for algo, _ in candidates if algo in ('ivf', 'ivfflat')), candidates[0][0])
+            return info
+
+        from ._vector_options import vector_options
+
+        operators = {'vector_l2_ops': 'l2', 'vector_cosine_ops': 'cosine', 'vector_ip_ops': 'ip'}
+        indexes = []
+        for algorithm, options in candidates:
+            params = vector_options(options, algorithm, for_search=True)
+            op = params.get('op_type', 'vector_l2_ops').lower()
+            if op not in operators:
+                raise ValueError('Unsupported vector index operator: ' + op)
+            indexes.append(dict(info, algorithm=algorithm, metric=operators[op], parameters=params))
+        if len({item['metric'] for item in indexes}) > 1:
             raise ValueError('Multiple vector indexes with different metrics; select an unambiguous vector column')
-        return candidates[0] if candidates else info
+        return indexes[0]
 
     @staticmethod
     def _distance_type(info):
@@ -842,7 +822,7 @@ class PineconeCompatibleIndex:
         if not isinstance(self.client, Client):
             raise ValueError('upsert requires a Client that owns its transaction')
         schema = self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
-        statements = self._prepare_upserts(vectors, schema.rows, self._get_index_info())
+        statements = self._prepare_upserts(vectors, schema.rows, self._get_index_info(for_upsert=True))
         with self.client.session() as session:
             for sql in statements:
                 session.execute(sql)
@@ -873,7 +853,7 @@ class PineconeCompatibleIndex:
 
         async def run():
             schema = await self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
-            info = await self._get_index_info_async()
+            info = await self._get_index_info_async(for_upsert=True)
             statements = self._prepare_upserts(vectors, schema.rows, info)
             async with self.client.session() as session:
                 for sql in statements:
