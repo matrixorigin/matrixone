@@ -191,3 +191,18 @@ def test_search_key_lines_keep_quoted_newlines_and_partition_text(newline):
     for key in state.keys[1:]:
         options = key['fulltext'] if key['name'] == 'ft' else key['vector']
         assert options['comment'] == comment.replace("''", "'")
+
+
+def test_ordinary_index_comment_cannot_create_a_phantom_search_key():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    ddl = """CREATE TABLE `items` (
+  `id` int NOT NULL,
+  UNIQUE KEY `u``q` (`id`) COMMENT 'PARTITION
+ FULLTEXT `fake`(`id`)
+it''s one index'
+)"""
+    state = MatrixOneDialect()._tabledef_parser.parse(ddl, None)
+    (key,) = state.keys
+    assert (key['name'], key['type']) == ('u`q', 'UNIQUE')
+    assert key['comment'] == "PARTITION\n FULLTEXT `fake`(`id`)\nit's one index"

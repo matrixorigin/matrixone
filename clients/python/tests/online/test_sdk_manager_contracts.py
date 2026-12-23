@@ -1001,7 +1001,7 @@ def test_fulltext_index_options_roundtrip(client, options):
 
 
 @pytest.mark.parametrize('multiline', [False, True])
-def test_search_index_comment_bytes_survive_clone(client, multiline):
+def test_index_comment_bytes_survive_clone(client, multiline):
     engine = client.get_sqlalchemy_engine()
     source, clone = name('comment_src_'), name('comment_copy_')
     client.execute('SET experimental_fulltext_index = 1')
@@ -1012,7 +1012,7 @@ def test_search_index_comment_bytes_survive_clone(client, multiline):
         rows = client.execute(
             'SELECT i.name, HEX(i.comment) FROM mo_catalog.mo_indexes i '
             'JOIN mo_catalog.mo_tables t ON t.rel_id = i.table_id '
-            "WHERE t.reldatabase = DATABASE() AND t.relname = ? AND i.name IN ('ft', 'vi', 'vh')",
+            "WHERE t.reldatabase = DATABASE() AND t.relname = ? AND i.name IN ('ft', 'vi', 'vh', 'plain`key', 'uq')",
             (table,),
         ).rows
         return set(rows)
@@ -1026,11 +1026,14 @@ def test_search_index_comment_bytes_survive_clone(client, multiline):
         client.execute(f'CREATE FULLTEXT INDEX ft ON {source}(body)' + suffix)
         client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(v) lists 1 op_type 'vector_l2_ops'" + suffix)
         client.execute(f"CREATE INDEX vh USING hnsw ON {source}(v) op_type 'vector_l2_ops'" + suffix)
+        client.execute(f'CREATE INDEX `plain``key` ON {source}(id)' + suffix)
+        client.execute(f'CREATE UNIQUE INDEX uq ON {source}(id)' + suffix)
         expected = comments(source)
-        assert {key for key, value in expected if value} == {'ft', 'vi', 'vh'}
+        assert {key for key, value in expected if value} == {'ft', 'vi', 'vh', 'plain`key', 'uq'}
         table = sa.Table(source, sa.MetaData(), autoload_with=engine)
         table.to_metadata(sa.MetaData(), name=clone).create(engine)
         assert comments(clone) == expected
+        assert {idx.name for idx in table.indexes if idx.unique} == {'uq'}
     finally:
         for target in (clone, source):
             client.execute(f'DROP TABLE IF EXISTS {target}')
