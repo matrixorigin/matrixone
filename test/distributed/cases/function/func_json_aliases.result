@@ -1,3 +1,6 @@
+drop role if exists json_group_array, json_group_object;
+create role Json_Group_Array, Json_Group_Object;
+drop role json_group_array, json_group_object;
 select JSON_MEMBER_OF(1, cast('[1,2]' as json)) as hit, json_member_of('1', '[1,2]') as miss;
 ➤ hit[-5,64,0]  ¦  miss[-5,64,0]  𝄀
 1  ¦  0

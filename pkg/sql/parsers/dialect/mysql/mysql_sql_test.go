@@ -2602,6 +2602,51 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Nil(t, diffStmt.OutputOpt)
 }
 
+func TestJSONAggregateAliasIdentifiers(t *testing.T) {
+	for _, name := range []string{"json_group_array", "json_group_object", "Json_Group_Array", "Json_Group_Object"} {
+		for _, sql := range []string{
+			"create role " + name,
+			"alter role r rename to " + name,
+			"set role " + name,
+			"set role `" + name + "`",
+			"grant r, " + name + " to u",
+			"revoke " + name + ", r from u",
+			"drop role " + name + ", r",
+			"select * from gold_orders for iceberg ref " + name,
+			"select * from gold_orders for iceberg ref `" + name + "`",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				switch node := stmt.(type) {
+				case *tree.SetRole:
+					require.Equal(t, strings.ToLower(name), node.Role.UserName)
+				case *tree.Select:
+					join := node.Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+					table := join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
+					require.NotNil(t, table.IcebergRef)
+					require.Equal(t, tree.Identifier(name), table.IcebergRef.RefName)
+				}
+			})
+		}
+	}
+}
+
+func TestJSONAggregateAliasCallLookahead(t *testing.T) {
+	for _, call := range []string{
+		"Json_Group_Array /* gap */ (distinct v)",
+		"Json_Group_Object -- gap\n (distinct k, v)",
+	} {
+		stmt, err := ParseOne(t.Context(), "select "+call+" over () from t", 1)
+		require.NoError(t, err)
+		fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+		require.Equal(t, tree.FUNC_TYPE_DISTINCT, fn.Type)
+		require.NotNil(t, fn.WindowSpec)
+		stmt.Free()
+	}
+}
+
 func TestJSONAggregateAliasRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		sql   string

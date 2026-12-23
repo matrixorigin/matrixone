@@ -1036,6 +1036,14 @@ func (s *Scanner) scanIdentifierToken(isVariable bool) (int, string) {
 				return ID, keywordName
 			}
 		}
+		// Only calls need the aggregate grammar (DISTINCT, ALL). Keep the
+		// aliases as bare IDs elsewhere, including roles and Iceberg refs.
+		if lower == "json_group_array" || lower == "json_group_object" {
+			pos := s.skipBlankAndCommentsFrom(s.Pos)
+			if pos >= len(s.buf) || s.buf[pos] != '(' {
+				return ID, keywordName
+			}
+		}
 		if lower == "within" {
 			if s.withinGroupPhraseAhead(s.Pos) {
 				return keywordID, keywordName

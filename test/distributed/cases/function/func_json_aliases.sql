@@ -1,3 +1,6 @@
+drop role if exists json_group_array, json_group_object;
+create role Json_Group_Array, Json_Group_Object;
+drop role json_group_array, json_group_object;
 select JSON_MEMBER_OF(1, cast('[1,2]' as json)) as hit, json_member_of('1', '[1,2]') as miss;
 select json_member_of(null, '[null]') as sql_null, json_member_of(cast('null' as json), '[null]') as json_null, json_member_of(1, null) as null_doc;
 select json_member_of(cast('[1,2]' as json), '[[1,2]]') as nested_hit, json_member_of(1, '[[1,2]]') as nested_miss;
