@@ -34,10 +34,11 @@ import (
 )
 
 type jsonTableColumn struct {
-	spec     jsonvalue.TableColumn
-	path     bytejson.Path
-	pos      int
-	children []*jsonTableColumn
+	spec      jsonvalue.TableColumn
+	path      bytejson.Path
+	pos       int
+	projected bool
+	children  []*jsonTableColumn
 }
 
 type jsonTableFrame struct {
@@ -76,7 +77,7 @@ func jsonTablePrepare(proc *process.Process, tf *TableFunction) (tvfState, error
 	if err != nil {
 		return nil, err
 	}
-	names := make(map[string]int)
+	names := make(map[string]*jsonTableColumn)
 	var compile func([]jsonvalue.TableColumn) ([]*jsonTableColumn, error)
 	compile = func(columns []jsonvalue.TableColumn) ([]*jsonTableColumn, error) {
 		out := make([]*jsonTableColumn, 0, len(columns))
@@ -99,7 +100,7 @@ func jsonTablePrepare(proc *process.Process, tf *TableFunction) (tvfState, error
 					return nil, moerr.NewInvalidInput(proc.Ctx, "duplicate JSON_TABLE payload column")
 				}
 				column.pos = st.columnCount
-				names[spec.Name] = column.pos
+				names[spec.Name] = column
 				st.columnCount++
 			default:
 				return nil, moerr.NewInvalidInput(proc.Ctx, "unknown JSON_TABLE column kind")
@@ -114,11 +115,12 @@ func jsonTablePrepare(proc *process.Process, tf *TableFunction) (tvfState, error
 	}
 	st.output = make([]int, len(tf.Attrs))
 	for i, name := range tf.Attrs {
-		pos, ok := names[strings.ToLower(name)]
+		column, ok := names[strings.ToLower(name)]
 		if !ok {
 			return nil, moerr.NewInvalidInput(proc.Ctx, "unknown JSON_TABLE projected column")
 		}
-		st.output[i] = pos
+		column.projected = true
+		st.output[i] = column.pos
 	}
 	tf.ctr.executorsForArgs, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, tf.Args)
 	if err != nil {
@@ -236,6 +238,7 @@ func (st *jsonTableState) convertColumn(proc *process.Process, column *jsonTable
 		}
 		return jsonvalue.ConvertScalarWithContext(proc.Ctx, flag, column.spec.Type, options)
 	}
+	options.DiscardTableValue = !column.projected
 	result := jsonvalue.ConvertTablePathMatchesWithOptions(proc.Ctx, iterator, column.spec.Type, options, types.MaxBlobLen)
 	var response jsonvalue.TableResponse
 	switch result.Status {

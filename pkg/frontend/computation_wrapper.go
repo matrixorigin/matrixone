@@ -386,7 +386,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		trace.WithKind(trace.SpanKindStatement))
 	defer span.End(trace.WithStatementExtra(cwft.ses.GetTxnId(), cwft.ses.GetStmtId(), cwft.ses.GetSqlOfStmt()))
 	defer func() {
-		if err != nil {
+		if err != nil && !(execCtx.suppressFallbackRollbackAccounting && plan2.IsInstantAddCopyFallback(err)) {
 			cwft.recordSchedulingTraceOnCompileError(execCtx.reqCtx)
 		}
 	}()
@@ -407,6 +407,8 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
 		clear(cwft.optimizerStatsVersions)
 		compiler := cwft.ses.GetTxnCompileCtx()
+		restoreForceCopy := propagateForceCopyAddColumn(execCtx.reqCtx, compiler)
+		defer restoreForceCopy()
 		var planningInput *plan2.PlanningInput
 		if !execCtx.input.isPreparedExpr() && !execCtx.input.isBinaryProtExecute {
 			if input, intent, ok := planningInputForStatement(cwft.ses, cwft.proc, cwft.schedulingSQL,
@@ -1058,12 +1060,18 @@ func rebuildPreparePlan(
 			warningContext = execCtx.reqCtx
 		}
 		warningContext = function.WithPersistedRadixBinding(warningContext, prepareStmt.legacyRadixBinding)
+		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
+			warningContext = plan2.ForceCopyAddColumn(warningContext)
+		}
 		compilerCtx.SetContext(plan2.WithJSONMergeWarningOrigin(
 			warningContext, plan2.JSONMergeWarningInternalReprepare))
 		defer compilerCtx.SetContext(currentContext)
 		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
 		defer compilerCtx.SetDatabase(currentDatabase)
 		bindingContext := function.WithPersistedRadixBinding(execCtx.reqCtx, prepareStmt.legacyRadixBinding)
+		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
+			bindingContext = plan2.ForceCopyAddColumn(bindingContext)
+		}
 		newPlan, err = buildFn(bindingContext, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
@@ -1560,7 +1568,8 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := prepareStmt.needsRebuild ||
+	forceCopyAddColumn := plan2.ForceCopyAddColumnRequested(reqCtx)
+	needRebuild := forceCopyAddColumn || prepareStmt.needsRebuild ||
 		preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || rebuildEveryExecute ||
 		!reusablePlanGenerationSupported(cwft.proc)
 	if !needRebuild {
@@ -1702,7 +1711,7 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
 			preparedMetadataTS, prepareTs)
 		prepareStmt.protocolVersion = protocolVersion
-		prepareStmt.needsRebuild = false
+		prepareStmt.needsRebuild = forceCopyAddColumn
 	}
 	if !needRebuild && hasPreparedGroupConcat && groupConcatMaxLenFloor > previousGroupConcatMaxLenFloor {
 		// Keep the cached COM_STMT_PREPARE metadata in sync with the monotonic
@@ -3354,6 +3363,9 @@ func buildPlanForCompileRetry(
 	planningContext := originalContext
 	if planningContext == nil {
 		planningContext = ctx
+	}
+	if plan2.ForceCopyAddColumnRequested(ctx) {
+		planningContext = plan2.ForceCopyAddColumn(planningContext)
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
