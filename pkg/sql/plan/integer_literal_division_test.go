@@ -37,6 +37,9 @@ func TestIntegerLiteralDivisionRoundsAtOutputScale(t *testing.T) {
 		{"select 50/101", 0, "0"},
 		{"select 1/2", 0, "1"},
 		{"select 50/101", 8, "0.49504950"},
+		{"select 1/100000", 19, "0.0000100000000000000"},
+		{"select 2/3", 30, "0.666666666666666666666666666667"},
+		{"select 18446744073709551615/18446744073709551615", 30, "1.000000000000000000000000000000"},
 		{"select 18446744073709551615/1", 18, "18446744073709551615.000000000000000000"},
 		{"select 9223372036854775808/18446744073709551615", 18, "0.500000000000000000"},
 	} {
@@ -58,7 +61,8 @@ func TestIntegerLiteralDivisionRoundsAtOutputScale(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, int32(types.T_decimal128), bound.Typ.Id)
 			require.Equal(t, tc.scale, bound.Typ.Scale)
-			require.Equal(t, 20+tc.scale, bound.Typ.Width)
+			require.Equal(t, min(int32(38), 20+tc.scale), bound.Typ.Width)
+			require.True(t, builder.hasUntrackedSessionDependency)
 
 			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, ctx.GetProcess(), false, true)
 			require.NoError(t, err)
