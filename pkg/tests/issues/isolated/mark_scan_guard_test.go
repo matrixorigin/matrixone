@@ -46,6 +46,7 @@ func TestSingleCNQueryPlans(t *testing.T) {
 	t.Run("PointIndexSelectionAfterAnalyze", func(t *testing.T) { testPointIndexSelectionAfterAnalyze(t, cn) })
 	t.Run("AnalyzedIndexCorrelation", func(t *testing.T) { testAnalyzedIndexCorrelation(t, cn) })
 	t.Run("ReplaceCompositeKeyPrunesFlushedObjects", func(t *testing.T) { testReplaceCompositeKeyPrunesFlushedObjects(t, cn) })
+	t.Run("WordPressOptionsDDLAndIndexes34272", func(t *testing.T) { testWordPressOptionsDDLAndIndexes34272(t, cn) })
 }
 
 func cleanupSingleCNDatabase(t *testing.T, db *sql.DB, name string) {

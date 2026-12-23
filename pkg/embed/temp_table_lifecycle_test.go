@@ -33,19 +33,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIndexedTempTablesFollowSessionOwner(t *testing.T) {
-	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-	// Cluster startup has its own lifetime; give the SQL lifecycle checks a
-	// full deadline even when a loaded runner takes longer to initialize.
+func testIndexedTempTablesFollowSessionOwner(t *testing.T, cn ServiceOperator) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-
 	sqlExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
 	opts := executor.Options{}.WithAccountID(0)
 	res, err := sqlExec.Exec(ctx, "create database temp_lifecycle", opts.WithWaitCommittedLogApplied())
