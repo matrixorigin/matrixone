@@ -2400,8 +2400,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 				var colPos int32
 				var ok bool
-				for k, colName := range idxDef.Parts {
-					colName = catalog.ResolveAlias(colName)
+				for k, rawPart := range idxDef.Parts {
+					colName := catalog.ResolveAlias(rawPart)
 					if colPos, ok = oldColName2Idx[alias+"."+colName]; !ok {
 						errMsg := fmt.Sprintf("bind update err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
@@ -2416,7 +2416,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					args[k], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, colName, prefixLengths, idxDef)
+					args[k], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
@@ -2777,7 +2777,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if !idxDef.Unique || idxNeedUpdate[i][j] {
 				var newIdxExpr *plan.Expr
 				if !indexTableStoresSerializedKey(idxDef) {
-					realColName := indexPrimaryPartName(idxDef)
+					rawPart := indexPrimaryRawPart(idxDef)
+					realColName := catalog.ResolveAlias(rawPart)
 					colPos := int32(oldColName2Idx[alias+"."+realColName])
 					if updateIdx, ok := newColName2Idx[alias+"."+realColName]; ok {
 						colPos = int32(updateIdx)
@@ -2792,7 +2793,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					newIdxExpr, err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, realColName, prefixLengths, idxDef)
+					newIdxExpr, err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
@@ -2821,7 +2822,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 								},
 							},
 						}
-						args[k], err = builder.makeDMLIndexPartExpr(args[k], tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, realColName, prefixLengths, idxDef)
+						args[k], err = builder.makeDMLIndexPartExpr(args[k], tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, colName, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}

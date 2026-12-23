@@ -233,10 +233,11 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 				oldColName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
 
 			if idxDef.KeyFormat == collation.KeyFormatV1 && len(idxDef.Parts) == 1 {
-				partName := indexPrimaryPartName(idxDef)
+				rawPart := indexPrimaryRawPart(idxDef)
+				partName := catalog.ResolveAlias(rawPart)
 				colIdx := tableDef.Name2ColIndex[partName]
 				partExpr := &plan.Expr{Typ: tableDef.Cols[colIdx].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: oldScanTag, ColPos: colIdx, Name: partName}}}
-				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, partName, prefixLengths, idxDef)
+				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
 				if err != nil {
 					return nil, err
 				}
@@ -249,8 +250,9 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 				continue
 			}
 			if !indexTableStoresSerializedKey(idxDef) {
-				partName := indexPrimaryPartName(idxDef)
-				if prefixLengths[partName] == 0 {
+				rawPart := indexPrimaryRawPart(idxDef)
+				partName := catalog.ResolveAlias(rawPart)
+				if indexPartPrefixLength(rawPart, prefixLengths) == 0 {
 					oldColName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName] =
 						oldColName2Idx[tableDef.Name+"."+partName]
 					continue
@@ -263,7 +265,7 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 						ColPos: colIdx,
 					}},
 				}
-				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, partName, prefixLengths, idxDef)
+				idxExpr, err := builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colIdx].Typ, rawPart, prefixLengths, idxDef)
 				if err != nil {
 					return nil, err
 				}
@@ -284,8 +286,8 @@ func (builder *QueryBuilder) appendReplaceConflictLookup(
 						ColPos: colIdx,
 					}},
 				}
-				if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || prefixLengths[partName] > 0 {
-					args[j], err = builder.makeDMLIndexPartExpr(args[j], tableDef.Cols[colIdx].Typ, partName, prefixLengths, idxDef)
+				if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || indexPartPrefixLength(part, prefixLengths) > 0 {
+					args[j], err = builder.makeDMLIndexPartExpr(args[j], tableDef.Cols[colIdx].Typ, part, prefixLengths, idxDef)
 					if err != nil {
 						return nil, err
 					}
@@ -1136,8 +1138,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		if err != nil {
 			return 0, err
 		}
-		partName := indexPrimaryPartName(idxDef)
-		if idxDef.KeyFormat == collation.KeyFormatV1 || indexTableStoresSerializedKey(idxDef) || prefixLengths[partName] > 0 {
+		rawPart := indexPrimaryRawPart(idxDef)
+		if idxDef.KeyFormat == collation.KeyFormatV1 || indexTableStoresSerializedKey(idxDef) || indexPartPrefixLength(rawPart, prefixLengths) > 0 {
 			idxExpr := &plan.Expr{
 				Typ: fullProjList[newIdxPos].Typ,
 				Expr: &plan.Expr_Col{
@@ -1189,7 +1191,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 		finalProjList = append(finalProjList, idxExpr)
 		if len(idxDef.Parts) == 1 && idxDef.KeyFormat != collation.KeyFormatV1 &&
-			!indexTableStoresSerializedKey(idxDef) && prefixLengths[partName] == 0 {
+			!indexTableStoresSerializedKey(idxDef) && indexPartPrefixLength(rawPart, prefixLengths) == 0 {
 			oldParentColFinalPos[catalog.ResolveAlias(idxDef.Parts[0])] = oldIdxPos
 		}
 
@@ -1646,9 +1648,10 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			return 0, nil, nil, err
 		}
 		if idxDef.KeyFormat == collation.KeyFormatV1 && len(idxDef.Parts) == 1 {
-			partName := indexPrimaryPartName(idxDef)
+			rawPart := indexPrimaryRawPart(idxDef)
+			partName := catalog.ResolveAlias(rawPart)
 			partPos := colName2Idx[tableDef.Name+"."+partName]
-			idxExpr, err := builder.makeDMLIndexPartExpr(projList2[partPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
+			idxExpr, err := builder.makeDMLIndexPartExpr(projList2[partPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 			if err != nil {
 				return 0, nil, nil, err
 			}
@@ -1659,10 +1662,11 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			colName2Idx[idxTableName+"."+catalog.IndexTableIndexColName] = int32(len(projList2))
 			projList2 = append(projList2, idxExpr)
 		} else if !indexTableStoresSerializedKey(idxDef) {
-			partName := indexPrimaryPartName(idxDef)
+			rawPart := indexPrimaryRawPart(idxDef)
+			partName := catalog.ResolveAlias(rawPart)
 			partPos := colName2Idx[tableDef.Name+"."+partName]
-			if prefixLengths[partName] > 0 {
-				idxExpr, err := builder.makeDMLIndexPartExpr(projList2[partPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
+			if indexPartPrefixLength(rawPart, prefixLengths) > 0 {
+				idxExpr, err := builder.makeDMLIndexPartExpr(projList2[partPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 				if err != nil {
 					return 0, nil, nil, err
 				}
@@ -1678,13 +1682,14 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			var colPos int32
 			var ok bool
 			for k := 0; k < argsLen; k++ {
-				if colPos, ok = colName2Idx[tableDef.Name+"."+catalog.ResolveAlias(idxDef.Parts[k])]; !ok {
-					errMsg := fmt.Sprintf("bind insert err, can not find colName = %s", idxDef.Parts[k])
+				rawPart := idxDef.Parts[k]
+				partName := catalog.ResolveAlias(rawPart)
+				if colPos, ok = colName2Idx[tableDef.Name+"."+partName]; !ok {
+					errMsg := fmt.Sprintf("bind insert err, can not find colName = %s", rawPart)
 					return 0, nil, nil, moerr.NewInternalError(builder.GetContext(), errMsg)
 				}
-				partName := catalog.ResolveAlias(idxDef.Parts[k])
-				if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || prefixLengths[partName] > 0 {
-					args[k], err = builder.makeDMLIndexPartExpr(projList2[colPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
+				if (idxDef.KeyFormat == collation.KeyFormatV1 && !idxDef.Unique) || indexPartPrefixLength(rawPart, prefixLengths) > 0 {
+					args[k], err = builder.makeDMLIndexPartExpr(projList2[colPos], tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, nil, nil, err
 					}

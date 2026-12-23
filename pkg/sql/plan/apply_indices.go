@@ -2476,7 +2476,7 @@ func regularIndexPrefixMetadataUsable(idxDef *IndexDef) bool {
 	for prefixPart := range prefixLengths {
 		matched := false
 		for _, part := range idxDef.Parts {
-			if prefixPart == catalog.ResolveAlias(part) {
+			if !catalog.IsAlias(part) && prefixPart == part {
 				matched = true
 				break
 			}
@@ -3514,8 +3514,7 @@ func (builder *QueryBuilder) makeIndexLookupPartExpr(idxDef *IndexDef, partPos i
 		return nil, moerr.NewInvalidInputNoCtxf("invalid index part position %d", partPos)
 	}
 
-	partName := catalog.ResolveAlias(idxDef.Parts[partPos])
-	return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+	return builder.makeIndexPartExprFromInputExpr(inputExpr, idxDef.Parts[partPos], prefixLengths)
 }
 
 // lowerIndexComparisonLeaf lowers one proved component comparison into the

@@ -503,3 +503,209 @@ func exprHasBinaryPrefix(expr *planpb.Expr) bool {
 	}
 	return false
 }
+
+func exprHasSubstring(expr *planpb.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	fn := expr.GetF()
+	if fn == nil {
+		return false
+	}
+	if fn.Func.GetObjName() == "substring" {
+		return true
+	}
+	for _, arg := range fn.Args {
+		if exprHasSubstring(arg) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV1PrefixedPKSecondaryIndexDMLPreservesFullPKSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ddl            string
+		sql            string
+		prefixSlot     int
+		fullPKSlot     int
+		wantArgCount   int
+		wantFullPKType types.T
+		wantFullWidth  int32
+		withFK         bool
+	}{
+		{
+			name:           "binary_leading_insert",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "insert into v1_pk_pref values ('ABCD', 'Alpha', 1), ('ABEF', 'Beta', 1)",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_leading_update_non_pk",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "update v1_pk_pref set n = 2 where id = 'ABCD'",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_leading_update_pk",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "update v1_pk_pref set id = 'ABGH' where id = 'ABCD'",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_leading_delete",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "delete from v1_pk_pref where id = 'ABCD'",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_leading_replace",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "replace into v1_pk_pref values ('ABCD', 'Alpha', 3)",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_leading_odku",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "insert into v1_pk_pref values ('ABCD', 'Alpha', 9) on duplicate key update n = values(n)",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_single_part_insert",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2)))",
+			sql:            "insert into v1_pk_pref values ('ABCD', 'Alpha', 1)",
+			prefixSlot:     0,
+			fullPKSlot:     1,
+			wantArgCount:   2,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_single_part_delete",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2)))",
+			sql:            "delete from v1_pk_pref where id = 'ABCD'",
+			prefixSlot:     0,
+			fullPKSlot:     1,
+			wantArgCount:   2,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "binary_trailing_pk_prefix_replace",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (n, id(2)))",
+			sql:            "replace into v1_pk_pref values ('ABCD', 'Alpha', 1)",
+			prefixSlot:     1,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+		},
+		{
+			name:           "varchar_leading_update",
+			ddl:            "create table v1_pk_pref (id varchar(20) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			sql:            "update v1_pk_pref set n = 2 where id = 'ABCD'",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_varchar,
+			wantFullWidth:  20,
+		},
+		{
+			name:           "fk_delete_set_null_with_prefixed_pk",
+			ddl:            "create table v1_pk_pref (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, pid int, key k (id(2), pid))",
+			sql:            "delete from v1_parent_pk where id = 1",
+			prefixSlot:     0,
+			fullPKSlot:     2,
+			wantArgCount:   3,
+			wantFullPKType: types.T_binary,
+			wantFullWidth:  4,
+			withFK:         true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			var parent *planpb.TableDef
+			if tc.withFK {
+				parent = registerMockV1IndexDDL(t, mock, 99200, "create table v1_parent_pk (id int primary key)")
+			}
+			child := registerMockV1IndexDDL(t, mock, 99210, tc.ddl)
+			if tc.withFK {
+				child.Fkeys = []*planpb.ForeignKeyDef{{
+					Name:        "fk_pk_pref_parent",
+					ForeignTbl:  parent.TblId,
+					Cols:        []uint64{child.Cols[child.Name2ColIndex["pid"]].ColId},
+					ForeignCols: []uint64{parent.Cols[parent.Name2ColIndex["id"]].ColId},
+					OnDelete:    planpb.ForeignKeyDef_SET_NULL,
+				}}
+				parent.RefChildTbls = []uint64{child.TblId}
+			}
+
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+
+			count := 0
+			var walk func(*planpb.Expr)
+			walk = func(expr *planpb.Expr) {
+				if expr == nil || expr.GetF() == nil {
+					return
+				}
+				fn := expr.GetF()
+				if fn.Func.GetObjName() == "physical_serial_full" {
+					count++
+					require.Len(t, fn.Args, tc.wantArgCount, "%s", tc.sql)
+					prefixArg := fn.Args[tc.prefixSlot]
+					require.True(t, exprHasSubstring(prefixArg), "expected substring on prefix slot %d in %s", tc.prefixSlot, tc.sql)
+					if tc.wantFullPKType == types.T_binary {
+						require.Equal(t, int32(types.T_varbinary), prefixArg.Typ.Id, "%s", tc.sql)
+						require.Equal(t, int32(2), prefixArg.Typ.Width, "%s", tc.sql)
+					}
+					fullPKArg := fn.Args[tc.fullPKSlot]
+					require.False(t, exprHasSubstring(fullPKArg), "full PK alias suffix slot %d must not be truncated in %s", tc.fullPKSlot, tc.sql)
+					require.Equal(t, int32(tc.wantFullPKType), fullPKArg.Typ.Id, "%s", tc.sql)
+					require.Equal(t, tc.wantFullWidth, fullPKArg.Typ.Width, "%s", tc.sql)
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+			for _, node := range p.GetQuery().Nodes {
+				for _, exprs := range [][]*planpb.Expr{node.ProjectList, node.OnList, node.FilterList} {
+					for _, expr := range exprs {
+						walk(expr)
+					}
+				}
+				if node.NodeType == planpb.Node_PRE_INSERT_SK && len(node.ProjectList) == 3 {
+					input := p.GetQuery().Nodes[node.Children[0]].ProjectList
+					require.Equal(t, int32(types.T_Rowid), input[len(input)-1].Typ.Id)
+					require.Equal(t, int32(types.T_Rowid), node.ProjectList[2].Typ.Id)
+				}
+			}
+			require.Positive(t, count, "expected at least one physical_serial_full expression for %s", tc.sql)
+		})
+	}
+}

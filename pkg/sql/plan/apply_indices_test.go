@@ -9018,6 +9018,8 @@ func TestRegularIndexPrefixMetadataUsable(t *testing.T) {
 		{name: "no prefix metadata", parts: []string{"name"}, want: true},
 		{name: "matching legacy metadata", parts: []string{"name"}, params: `{"prefix_lengths":"name:4"}`, want: true},
 		{name: "matching v2 metadata", parts: []string{"head:line"}, params: `{"prefix_lengths_v2":"{\"head:line\":4}"}`, want: true},
+		{name: "declared prefix plus alias PK suffix", parts: []string{"id", "n", catalog.CreateAlias("id")}, params: `{"prefix_lengths":"id:2"}`, want: true},
+		{name: "alias-only PK suffix does not satisfy declared prefix metadata", parts: []string{catalog.CreateAlias("id")}, params: `{"prefix_lengths":"id:2"}`, want: false},
 		{name: "non-canonical case fails closed", parts: []string{"name"}, params: `{"prefix_lengths":"Name:4"}`, want: false},
 		{name: "stale renamed part", parts: []string{"renamed"}, params: `{"prefix_lengths":"name:4"}`, want: false},
 		{name: "malformed metadata", parts: []string{"name"}, params: `{"prefix_lengths":"name:0"}`, want: false},
@@ -9108,6 +9110,91 @@ func TestMakeIndexLookupPartExprDoesNotFailOpen(t *testing.T) {
 	expr, err := builder.makeIndexLookupPartExpr(idxDef, 0, makePlan2StringConstExprWithType("abcdx"))
 	require.Error(t, err)
 	require.Nil(t, expr)
+}
+
+func TestPrefixedPKSecondaryIndexOptimizerHandling(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	idxDef := &planpb.IndexDef{
+		IndexName:       "k",
+		IndexTableName:  "__mo_index_secondary_pk_pref",
+		TableExist:      true,
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+		KeyFormat:       collation.KeyFormatV1,
+	}
+
+	// Declared prefix slot 0 truncates; alias PK suffix slot 2 stays full.
+	prefExpr, err := builder.makeIndexLookupPartExpr(idxDef, 0, makePlan2StringConstExprWithType("ABCD"))
+	require.NoError(t, err)
+	require.True(t, exprHasSubstring(prefExpr))
+	suffixExpr, err := builder.makeIndexLookupPartExpr(idxDef, 2, makePlan2StringConstExprWithType("ABCD"))
+	require.NoError(t, err)
+	require.False(t, exprHasSubstring(suffixExpr))
+
+	// A prefixed-PK secondary index must never be used as a covering index scan,
+	// and a forced lookup must backfill through the base table using prefix_eq
+	// over the truncated leading prefix rather than the un-truncated PK.
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	vcBase := registerMockV1IndexDDL(t, mock, 99301, `
+		create table v1_opt_pk_pref_vc (
+			id varchar(20) primary key,
+			u varchar(20) collate utf8mb4_unicode_ci unique,
+			n int,
+			key k (id(2), n)
+		)`)
+	var vcIdx *planpb.IndexDef
+	for _, idx := range vcBase.Indexes {
+		if idx.IndexName == "k" {
+			vcIdx = idx
+		}
+	}
+	require.NotNil(t, vcIdx)
+	require.False(t, usableRegularHintIndex(vcIdx))
+	require.True(t, regularIndexPrefixMetadataUsable(vcIdx))
+
+	bindTag := builder.genNewBindTag()
+	scanNode := &planpb.Node{
+		Stats:       &planpb.Stats{TableCnt: 1000, Cost: 1000, Outcnt: 1},
+		BindingTags: []int32{bindTag},
+		TableDef:    vcBase,
+		FilterList:  []*planpb.Expr{makeStringEqFilterExpr(bindTag, 0, "ABCD")},
+	}
+	costCtx := builder.newEncodedRegularIndexCostContext(scanNode, map[[2]int32]int{{bindTag, 0}: 1, {bindTag, 2}: 1})
+	_, indexOnlyOK := builder.matchRegularIndexOnlyScan(vcIdx, scanNode, costCtx)
+	require.False(t, indexOnlyOK, "prefixed PK secondary index must never qualify for index-only scan")
+
+	p, err := runOneStmt(mock, t, "select id, n from v1_opt_pk_pref_vc force index(k) where id = 'ABCD' and n = 1")
+	require.NoError(t, err)
+	require.Equal(t, "k", findFirstIndexScanName(p))
+	require.True(t, planHasIndexJoin(p), "prefixed PK secondary index must backfill, not run index-only")
+
+	foundPrefixEq := false
+	for _, node := range p.GetQuery().Nodes {
+		if !node.IndexScanInfo.IsIndexScan {
+			continue
+		}
+		for _, filter := range node.FilterList {
+			fn := filter.GetF()
+			if fn != nil && fn.Func.GetObjName() == "prefix_eq" && exprHasSubstring(filter) {
+				foundPrefixEq = true
+			}
+		}
+	}
+	require.True(t, foundPrefixEq, "expected prefix_eq with substring lookup predicate on index scan")
+
+	// BINARY(4) PK with forced prefixed secondary index must also never run index-only.
+	registerMockV1IndexDDL(t, mock, 99311, `
+		create table v1_opt_pk_pref_bin (
+			id binary(4) primary key,
+			u varchar(20) collate utf8mb4_unicode_ci unique,
+			n int,
+			key k (id(2), n)
+		)`)
+	pBin, err := runOneStmt(mock, t, "select id, n from v1_opt_pk_pref_bin force index(k) where id = cast('ABCD' as binary(4)) and n = 1")
+	require.NoError(t, err)
+	if findFirstIndexScanName(pBin) != "" {
+		require.True(t, planHasIndexJoin(pBin), "BINARY prefixed PK secondary index must never run index-only")
+	}
 }
 
 func TestReplaceEqualConditionUsesNullPropagatingSerialForNonUniqueCompositeIndex(t *testing.T) {

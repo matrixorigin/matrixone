@@ -3056,7 +3056,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 				}},
 			}
 		}
-		args[i], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, colName, prefixLengths, idxDef)
+		args[i], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, part, prefixLengths, idxDef)
 		if err != nil {
 			return nil, err
 		}

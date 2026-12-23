@@ -195,10 +195,11 @@ func (builder *QueryBuilder) canSkipDedup(tableDef *plan.TableDef) bool {
 func (builder *QueryBuilder) makeIndexPartExpr(
 	inputTag int32,
 	colPos int32,
-	colName string,
+	part string,
 	colType plan.Type,
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
+	colName := catalog.ResolveAlias(part)
 	expr := &plan.Expr{
 		Typ: colType,
 		Expr: &plan.Expr_Col{
@@ -210,7 +211,7 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 		},
 	}
 
-	length := prefixLengths[colName]
+	length := indexPartPrefixLength(part, prefixLengths)
 	if length <= 0 {
 		return expr, nil
 	}
@@ -235,11 +236,11 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 
 func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 	inputExpr *plan.Expr,
-	colName string,
+	part string,
 	prefixLengths map[string]int,
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
-	length := prefixLengths[colName]
+	length := indexPartPrefixLength(part, prefixLengths)
 	if length <= 0 {
 		return expr, nil
 	}
@@ -268,7 +269,7 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 func (builder *QueryBuilder) makeDMLIndexPartExpr(
 	inputExpr *plan.Expr,
 	declaredType plan.Type,
-	partName string,
+	part string,
 	prefixLengths map[string]int,
 	idxDef *plan.IndexDef,
 ) (*plan.Expr, error) {
@@ -279,25 +280,26 @@ func (builder *QueryBuilder) makeDMLIndexPartExpr(
 			return nil, err
 		}
 	}
-	return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+	return builder.makeIndexPartExprFromInputExpr(inputExpr, part, prefixLengths)
 }
 
 // makeDMLIndexPartColExpr uses the declared type for a scanned index part.
 func (builder *QueryBuilder) makeDMLIndexPartColExpr(
 	inputTag, colPos int32,
-	partName string,
+	part string,
 	colType plan.Type,
 	prefixLengths map[string]int,
 	idxDef *plan.IndexDef,
 ) (*plan.Expr, error) {
 	if idxDef.KeyFormat != collation.KeyFormatV1 || idxDef.Unique {
-		return builder.makeIndexPartExpr(inputTag, colPos, partName, colType, prefixLengths)
+		return builder.makeIndexPartExpr(inputTag, colPos, part, colType, prefixLengths)
 	}
+	colName := catalog.ResolveAlias(part)
 	inputExpr := &plan.Expr{
 		Typ:  colType,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag, ColPos: colPos, Name: partName}},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag, ColPos: colPos, Name: colName}},
 	}
-	return builder.makeDMLIndexPartExpr(inputExpr, colType, partName, prefixLengths, idxDef)
+	return builder.makeDMLIndexPartExpr(inputExpr, colType, part, prefixLengths, idxDef)
 }
 
 func (builder *QueryBuilder) makeInsertIndexPartExpr(
@@ -313,7 +315,7 @@ func (builder *QueryBuilder) makeInsertIndexPartExpr(
 	if !ok {
 		return nil, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
 	}
-	return builder.makeIndexPartExpr(selectTag, colPos, partName, selectNode.ProjectList[colPos].Typ, prefixLengths)
+	return builder.makeIndexPartExpr(selectTag, colPos, part, selectNode.ProjectList[colPos].Typ, prefixLengths)
 }
 
 func (builder *QueryBuilder) makeInsertSecondaryIndexPartExpr(
@@ -334,7 +336,7 @@ func (builder *QueryBuilder) makeInsertSecondaryIndexPartExpr(
 		Typ:  selectNode.ProjectList[colPos].Typ,
 		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colPos, Name: partName}},
 	}
-	return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
+	return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, part, prefixLengths, idxDef)
 }
 
 func getValidIndexes(tableDef *plan.TableDef) (indexes []*plan.IndexDef, hasIrregularIndex bool) {
@@ -4927,8 +4929,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return nil, err
 				}
 				if !indexTableStoresSerializedKey(idxDef) {
-					partName := indexPrimaryPartName(idxDef)
-					partExpr, err := builder.makeInsertSecondaryIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, partName, prefixLengths, idxDef)
+					partExpr, err := builder.makeInsertSecondaryIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryRawPart(idxDef), prefixLengths, idxDef)
 					if err != nil {
 						return nil, err
 					}
@@ -4994,11 +4995,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return 0, err
 				}
 				if !indexTableStoresSerializedKey(idxDef) {
-					colPos, ok := tableDef.Name2ColIndex[indexPrimaryPartName(idxDef)]
+					rawPart := indexPrimaryRawPart(idxDef)
+					partName := catalog.ResolveAlias(rawPart)
+					colPos, ok := tableDef.Name2ColIndex[partName]
 					if !ok {
-						return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", indexPrimaryPartName(idxDef))
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", partName)
 					}
-					delIdxExpr, err = builder.makeDMLIndexPartColExpr(scanTag, colPos, indexPrimaryPartName(idxDef), tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
+					delIdxExpr, err = builder.makeDMLIndexPartColExpr(scanTag, colPos, rawPart, tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
@@ -5018,7 +5021,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 							return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind insert err, can not find colName = %s", part)
 						}
 
-						delArgs[k], err = builder.makeDMLIndexPartColExpr(scanTag, colPos, catalog.ResolveAlias(part), tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
+						delArgs[k], err = builder.makeDMLIndexPartColExpr(scanTag, colPos, part, tableDef.Cols[colPos].Typ, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}

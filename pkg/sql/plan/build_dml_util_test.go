@@ -1612,3 +1612,79 @@ func TestAppendPreInsertPlanPreservesUpdateRowIDForV1RegularSecondaryIndex(t *te
 	require.Equal(t, int32(types.T_Rowid), preInsert.ProjectList[2].Typ.Id)
 	require.Equal(t, int32(3), preInsert.ProjectList[2].GetCol().ColPos)
 }
+
+func TestAppendPreInsertPlanAndPrefixProjectionExemptAliasPKSuffix(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	bindCtx := NewBindContext(builder, nil)
+	binaryType := plan.Type{Id: int32(types.T_binary), Width: 4}
+	intType := plan.Type{Id: int32(types.T_int32)}
+	rowIDType := plan.Type{Id: int32(types.T_Rowid)}
+	sourceID := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT,
+		ProjectList: []*plan.Expr{
+			{Typ: binaryType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "id"}}},
+			{Typ: intType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: "n"}}},
+			{Typ: rowIDType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2, Name: catalog.Row_ID}}},
+		},
+	}, bindCtx)
+	v1Idx := &plan.IndexDef{
+		IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:       "k_id_n",
+		IndexTableName:  "__mo_index_secondary_pk_prefix",
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+		KeyFormat:       collation.KeyFormatV1,
+	}
+	legacyIdx := &plan.IndexDef{
+		IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:       "k_id_n_legacy",
+		IndexTableName:  "__mo_index_secondary_pk_prefix_legacy",
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+	}
+	tableDef := &plan.TableDef{
+		Cols:    []*plan.ColDef{{Name: "id", Typ: binaryType}, {Name: "n", Typ: intType}},
+		Pkey:    &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Indexes: []*plan.IndexDef{v1Idx, legacyIdx},
+	}
+	indexTable := &plan.TableDef{Name: v1Idx.IndexTableName, Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName}}
+
+	_, err := appendPreInsertPlan(builder, bindCtx, tableDef, sourceID, 0, true, false, indexTable, false)
+	require.NoError(t, err)
+	var preInsert *plan.Node
+	for i := len(builder.qry.Nodes) - 1; i >= 0; i-- {
+		if builder.qry.Nodes[i].NodeType == plan.Node_PRE_INSERT_SK {
+			preInsert = builder.qry.Nodes[i]
+			break
+		}
+	}
+	require.NotNil(t, preInsert)
+	input := builder.qry.Nodes[preInsert.Children[0]].ProjectList
+	require.Equal(t, int32(types.T_Rowid), input[len(input)-1].Typ.Id)
+	keyFn := input[preInsert.PreInsertSkCtx.Columns[0]].GetF()
+	require.NotNil(t, keyFn)
+	require.Equal(t, "physical_serial_full", keyFn.Func.ObjName)
+	require.Len(t, keyFn.Args, 3)
+	require.True(t, exprHasBinaryPrefix(keyFn.Args[0]))
+	require.Equal(t, int32(types.T_varbinary), keyFn.Args[0].Typ.Id)
+	require.Equal(t, int32(2), keyFn.Args[0].Typ.Width)
+	require.False(t, exprHasSubstring(keyFn.Args[2]))
+	require.Equal(t, int32(types.T_binary), keyFn.Args[2].Typ.Id)
+	require.Equal(t, int32(4), keyFn.Args[2].Typ.Width)
+
+	// Non-V1 appendIndexPrefixProjection must also leave the alias PK suffix untouched.
+	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(legacyIdx.IndexAlgoParams)
+	require.NoError(t, err)
+	projID, cols, err := appendIndexPrefixProjection(
+		builder, bindCtx, tableDef, sourceID, legacyIdx.Parts,
+		map[string]int{"id": 0, "n": 1}, []int32{0, 1, 0}, prefixLengths,
+	)
+	require.NoError(t, err)
+	require.Len(t, cols, 3)
+	require.Equal(t, int32(3), cols[0], "declared prefixed id uses projected substring column")
+	require.Equal(t, int32(1), cols[1], "unprefixed n uses original column")
+	require.Equal(t, int32(0), cols[2], "alias PK suffix retains full original id column")
+	proj := builder.qry.Nodes[projID].ProjectList
+	require.True(t, exprHasBinaryPrefix(proj[cols[0]]))
+	require.False(t, exprHasSubstring(proj[cols[2]]))
+}

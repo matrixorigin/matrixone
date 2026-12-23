@@ -6167,6 +6167,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexParts := make([]string, 0)
 
 	isPkAlreadyPresentInIndexParts := false
+	hasPrefixedPkInIndexParts := false
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
@@ -6181,12 +6182,21 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		}
 
 		if strings.Compare(name, pkeyName) == 0 || catalog.IsAlias(name) {
-			isPkAlreadyPresentInIndexParts = true
+			if keyFormat == collation.KeyFormatV1 && keyPart.Length > 0 && !catalog.IsAlias(name) {
+				hasPrefixedPkInIndexParts = true
+			} else {
+				isPkAlreadyPresentInIndexParts = true
+			}
 		}
 		indexParts = append(indexParts, name)
 	}
 
-	if !isPkAlreadyPresentInIndexParts {
+	// On V1 tables, a prefixed primary-key column truncates base-row identity,
+	// and prefix lengths in IndexAlgoParams apply by logical column name across
+	// non-alias parts. Append the unprefixed PK alias so hidden secondary rows
+	// remain uniquely keyed by the full primary key. Keep legacy KeyFormat == 0
+	// metadata unchanged for rolling-upgrade compatibility.
+	if !isPkAlreadyPresentInIndexParts || hasPrefixedPkInIndexParts {
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 

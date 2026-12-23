@@ -640,5 +640,150 @@ func TestUnicodeCollationPrefixedSecondaryIndexDML(t *testing.T) {
 			require.Equal(t, []string{"1"}, keys(t, "select cast(id as varchar) from p"))
 			check()
 		})
+		t.Run("prefix of primary key", func(t *testing.T) {
+			exec := func(q string) { execSQLRequire(t, ctx, db, q) }
+			exec("create table pk_prefix_bin (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))")
+			hiddenK := indexTable(t, "pk_prefix_bin", "k")
+			hiddenU := indexTable(t, "pk_prefix_bin", "u")
+
+			// SHOW CREATE TABLE and SHOW INDEX must hide the internal alias PK suffix
+			// while preserving the declared prefix length metadata.
+			var showTbl, showDDL string
+			require.NoError(t, db.QueryRowContext(ctx, "show create table pk_prefix_bin").Scan(&showTbl, &showDDL))
+			require.Contains(t, showDDL, "KEY `k` (`id`(2),`n`)")
+			require.NotContains(t, showDDL, "__mo_alias_")
+			shownCols := func() []string {
+				showIdxRows, err := db.QueryContext(ctx, "show index from pk_prefix_bin where Key_name = 'k'")
+				require.NoError(t, err)
+				defer showIdxRows.Close()
+				cols, err := showIdxRows.Columns()
+				require.NoError(t, err)
+				colNameIdx, subPartIdx := -1, -1
+				for i, name := range cols {
+					switch name {
+					case "Column_name":
+						colNameIdx = i
+					case "Sub_part":
+						subPartIdx = i
+					}
+				}
+				require.NotEqual(t, -1, colNameIdx)
+				require.NotEqual(t, -1, subPartIdx)
+				var out []string
+				for showIdxRows.Next() {
+					raw := make([]any, len(cols))
+					dest := make([]any, len(cols))
+					for i := range raw {
+						dest[i] = &raw[i]
+					}
+					require.NoError(t, showIdxRows.Scan(dest...))
+					colStr := fmt.Sprintf("%s", raw[colNameIdx])
+					if b, ok := raw[colNameIdx].([]byte); ok {
+						colStr = string(b)
+					}
+					subStr := "NULL"
+					if raw[subPartIdx] != nil {
+						if b, ok := raw[subPartIdx].([]byte); ok {
+							subStr = string(b)
+						} else {
+							subStr = fmt.Sprintf("%v", raw[subPartIdx])
+						}
+					}
+					out = append(out, colStr+":"+subStr)
+				}
+				require.NoError(t, showIdxRows.Err())
+				return out
+			}()
+			require.Equal(t, []string{"id:2", "n:NULL"}, shownCols)
+
+			checkBin := func(wantRows, wantU []string) {
+				t.Helper()
+				require.Equal(t, wantRows, keys(t, "select concat(hex(id), ':', n) from pk_prefix_bin order by id"))
+				require.Equal(t, wantU, keys(t, "select u from pk_prefix_bin order by id"))
+				checkKeys(t, "pk_prefix_bin", hiddenK, "physical_serial_full(substring(id,1,2),n,id)", len(wantRows))
+				checkKeys(t, "pk_prefix_bin", hiddenU, "physical_collation_key(u)", len(wantRows))
+			}
+
+			// Exact colliding-prefix PK rows: INSERT, index lookup, UPDATE (non-PK & PK),
+			// ODKU, REPLACE, and DELETE must keep sibling hidden entries intact.
+			exec("insert into pk_prefix_bin values ('ABCD', 'Alpha', 1), ('ABEF', 'Beta', 1)")
+			checkBin([]string{"41424344:1", "41424546:1"}, []string{"Alpha", "Beta"})
+			require.Equal(t, []string{"41424344:1"}, keys(t, "select concat(hex(id), ':', n) from pk_prefix_bin force index(k) where id = 'ABCD' and n = 1"))
+			require.Equal(t, []string{"41424546:1"}, keys(t, "select concat(hex(id), ':', n) from pk_prefix_bin force index(k) where id = 'ABEF' and n = 1"))
+
+			exec("update pk_prefix_bin set n = 2 where id = 'ABCD'")
+			checkBin([]string{"41424344:2", "41424546:1"}, []string{"Alpha", "Beta"})
+			exec("update pk_prefix_bin set id = 'ABGH' where id = 'ABCD'")
+			checkBin([]string{"41424546:1", "41424748:2"}, []string{"Beta", "Alpha"})
+			exec("insert into pk_prefix_bin values ('ABEF', 'Gamma', 9) on duplicate key update n = values(n)")
+			checkBin([]string{"41424546:9", "41424748:2"}, []string{"Beta", "Alpha"})
+			exec("replace into pk_prefix_bin values ('ABEF', 'Delta', 3)")
+			checkBin([]string{"41424546:3", "41424748:2"}, []string{"Delta", "Alpha"})
+			exec("delete from pk_prefix_bin where id = 'ABGH'")
+			checkBin([]string{"41424546:3"}, []string{"Delta"})
+
+			// Short zero-padded BINARY(4) PKs sharing the first 2 bytes ('A\0')
+			// must also remain distinct and cleanly removable.
+			exec("insert into pk_prefix_bin values ('A', 'One', 5), (X'41005859', 'Two', 5)")
+			checkBin([]string{"41000000:5", "41005859:5", "41424546:3"}, []string{"One", "Two", "Delta"})
+			exec("delete from pk_prefix_bin where id = X'41000000'")
+			checkBin([]string{"41005859:5", "41424546:3"}, []string{"Two", "Delta"})
+
+			// Single-column KEY (id(2)) and trailing KEY (n, id(2)) must preserve
+			// distinct full-PK suffixes; duplicate logical column names in one index
+			// remain rejected by mo_indexes(id, column_name).
+			_, err = db.ExecContext(ctx, "create table pk_prefix_dup_rejected (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, key k_dup (id(2), id))")
+			require.Error(t, err)
+			exec("create table pk_prefix_shapes (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k_single (id(2)), key k_trail (n, id(2)))")
+			hSingle := indexTable(t, "pk_prefix_shapes", "k_single")
+			hTrail := indexTable(t, "pk_prefix_shapes", "k_trail")
+			checkShapes := func(want []string) {
+				t.Helper()
+				require.Equal(t, want, keys(t, "select concat(hex(id), ':', n) from pk_prefix_shapes order by id"))
+				checkKeys(t, "pk_prefix_shapes", hSingle, "physical_serial_full(substring(id,1,2),id)", len(want))
+				checkKeys(t, "pk_prefix_shapes", hTrail, "physical_serial_full(n,substring(id,1,2),id)", len(want))
+			}
+			exec("insert into pk_prefix_shapes values ('ABCD', 'Alpha', 1), ('ABEF', 'Beta', 1)")
+			checkShapes([]string{"41424344:1", "41424546:1"})
+			require.Equal(t, []string{"41424344:1"}, keys(t, "select concat(hex(id), ':', n) from pk_prefix_shapes force index(k_single) where id = 'ABCD'"))
+			require.Equal(t, []string{"41424546:1"}, keys(t, "select concat(hex(id), ':', n) from pk_prefix_shapes force index(k_trail) where n = 1 and id = 'ABEF'"))
+			exec("update pk_prefix_shapes set n = 7 where id = 'ABCD'")
+			checkShapes([]string{"41424344:7", "41424546:1"})
+			exec("replace into pk_prefix_shapes values ('ABCD', 'Alpha2', 8)")
+			checkShapes([]string{"41424344:8", "41424546:1"})
+			exec("delete from pk_prefix_shapes where id = 'ABCD'")
+			checkShapes([]string{"41424546:1"})
+
+			// VARCHAR(20) primary key with prefixed secondary index + forced lookup.
+			exec("create table pk_prefix_vc (id varchar(20) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))")
+			hVC := indexTable(t, "pk_prefix_vc", "k")
+			checkVC := func(want []string) {
+				t.Helper()
+				require.Equal(t, want, keys(t, "select concat(id, ':', n) from pk_prefix_vc order by id"))
+				checkKeys(t, "pk_prefix_vc", hVC, "physical_serial_full(substring(id,1,2),n,id)", len(want))
+			}
+			exec("insert into pk_prefix_vc values ('ABCD', 'Alpha', 1), ('ABEF', 'Beta', 1)")
+			checkVC([]string{"ABCD:1", "ABEF:1"})
+			require.Equal(t, []string{"ABCD:1"}, keys(t, "select concat(id, ':', n) from pk_prefix_vc force index(k) where id = 'ABCD' and n = 1"))
+			exec("update pk_prefix_vc set n = 4 where id = 'ABCD'")
+			checkVC([]string{"ABCD:4", "ABEF:1"})
+			exec("insert into pk_prefix_vc values ('ABEF', 'Gamma', 6) on duplicate key update n = values(n)")
+			checkVC([]string{"ABCD:4", "ABEF:6"})
+			exec("replace into pk_prefix_vc values ('ABCD', 'Delta', 2)")
+			checkVC([]string{"ABCD:2", "ABEF:6"})
+			exec("delete from pk_prefix_vc where id = 'ABCD'")
+			checkVC([]string{"ABEF:6"})
+
+			// Foreign-key ON DELETE SET NULL on a child table whose PK is prefixed in a secondary index.
+			exec("create table pk_prefix_fk_p (id int primary key)")
+			exec("create table pk_prefix_fk_c (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, pid int, key k (id(2), pid), foreign key (pid) references pk_prefix_fk_p(id) on delete set null)")
+			hFKC := indexTable(t, "pk_prefix_fk_c", "k")
+			exec("insert into pk_prefix_fk_p values (1)")
+			exec("insert into pk_prefix_fk_c values ('ABCD', 'Alpha', 1), ('ABEF', 'Beta', 1)")
+			checkKeys(t, "pk_prefix_fk_c", hFKC, "physical_serial_full(substring(id,1,2),pid,id)", 2)
+			exec("delete from pk_prefix_fk_p where id = 1")
+			require.Equal(t, []string{"41424344", "41424546"}, keys(t, "select hex(id) from pk_prefix_fk_c where pid is null order by id"))
+			checkKeys(t, "pk_prefix_fk_c", hFKC, "physical_serial_full(substring(id,1,2),pid,id)", 2)
+		})
 	})
 }

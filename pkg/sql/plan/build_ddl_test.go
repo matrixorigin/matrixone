@@ -753,6 +753,122 @@ func TestBuildCreateTableNativeUnicodeUniqueAllowsRegularSecondaryIndexes(t *tes
 	}
 }
 
+func TestBuildRegularSecondaryIndexPreservesFullPKSuffixForPrefixedPK(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		sql            string
+		indexName      string
+		wantKeyFormat  uint32
+		wantParts      []string
+		wantIdxColType types.T
+	}{
+		{
+			name:           "v1_prefixed_pk_leading",
+			sql:            "create table t1 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_trailing",
+			sql:            "create table t2 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (n, id(2)))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"n", "id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_single_part",
+			sql:            "create table t3 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2)))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_prefixed_pk_and_unprefixed_pk_duplicate",
+			sql:            "create table t4 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, key k (id(2), id))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "id", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_unprefixed_pk_single_part_unchanged",
+			sql:            "create table t5 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, key k (id))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id"},
+			wantIdxColType: types.T_binary,
+		},
+		{
+			name:           "v1_unprefixed_pk_composite_unchanged",
+			sql:            "create table t6 (id binary(4) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id, n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n"},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_varchar_pk_prefixed",
+			sql:            "create table t7 (id varchar(20) primary key, u varchar(20) collate utf8mb4_unicode_ci unique, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias("id")},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "v1_composite_pk_prefixed_component",
+			sql:            "create table t8 (id binary(4), seq int, u varchar(20) collate utf8mb4_unicode_ci unique, n int, primary key (id, seq), key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatV1,
+			wantParts:      []string{"id", "n", catalog.CreateAlias(catalog.CPrimaryKeyColName)},
+			wantIdxColType: types.T_varchar,
+		},
+		{
+			name:           "legacy_keyformat0_keeps_existing_metadata_for_rolling_upgrade",
+			sql:            "create table t9 (id binary(4) primary key, n int, key k (id(2), n))",
+			indexName:      "k",
+			wantKeyFormat:  collation.KeyFormatLegacy,
+			wantParts:      []string{"id", "n"},
+			wantIdxColType: types.T_varchar,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+			require.NoError(t, err)
+			createTable := p.GetDdl().GetCreateTable()
+			tableDef := createTable.GetTableDef()
+			require.Equal(t, tc.wantKeyFormat, tableDef.KeyFormat)
+
+			var gotIndex *plan.IndexDef
+			for _, idx := range tableDef.Indexes {
+				if idx.IndexName == tc.indexName {
+					gotIndex = idx
+					break
+				}
+			}
+			require.NotNil(t, gotIndex)
+			require.Equal(t, tc.wantParts, gotIndex.Parts)
+
+			var gotIndexTable *plan.TableDef
+			for _, idxTable := range createTable.GetIndexTables() {
+				if idxTable.Name == gotIndex.IndexTableName {
+					gotIndexTable = idxTable
+					break
+				}
+			}
+			require.NotNil(t, gotIndexTable)
+			require.Equal(t, int32(tc.wantIdxColType), gotIndexTable.Cols[0].Typ.Id)
+		})
+	}
+}
+
 func TestBuildCreateTableNativeUnicodeUniqueKeepsOtherIndexKindsGuarded(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

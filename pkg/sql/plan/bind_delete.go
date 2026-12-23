@@ -372,8 +372,8 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		selectNodeTag = selectNode.BindingTags[0]
 	}
 
-	makeDeleteIndexPartExpr := func(tableDef *plan.TableDef, colPos int32, partName string, prefixLengths map[string]int, idxDef *plan.IndexDef) (*plan.Expr, error) {
-		partName = catalog.ResolveAlias(partName)
+	makeDeleteIndexPartExpr := func(tableDef *plan.TableDef, colPos int32, rawPart string, prefixLengths map[string]int, idxDef *plan.IndexDef) (*plan.Expr, error) {
+		partName := catalog.ResolveAlias(rawPart)
 		inputExpr := &plan.Expr{
 			Typ: selectNode.ProjectList[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -384,7 +384,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				},
 			},
 		}
-		return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
+		return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, rawPart, prefixLengths, idxDef)
 	}
 
 	idxScanNodes := make([][]*plan.Node, len(dmlCtx.tableDefs))
@@ -458,12 +458,13 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				if err != nil {
 					return 0, err
 				}
-				partName := indexPrimaryPartName(idxDef)
+				rawPart := indexPrimaryRawPart(idxDef)
+				partName := catalog.ResolveAlias(rawPart)
 				colPos, ok := colName2Idx[i][partName]
 				if !ok {
 					return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind delete err, can not find colName = %s", partName)
 				}
-				leftExpr, err = makeDeleteIndexPartExpr(tableDef, colPos, partName, prefixLengths, idxDef)
+				leftExpr, err = makeDeleteIndexPartExpr(tableDef, colPos, rawPart, prefixLengths, idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -481,13 +482,13 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				}
 				var colPos int32
 				var ok bool
-				for k, colName := range idxDef.Parts {
-					colName = catalog.ResolveAlias(colName)
+				for k, rawPart := range idxDef.Parts {
+					colName := catalog.ResolveAlias(rawPart)
 					if colPos, ok = colName2Idx[i][colName]; !ok {
 						errMsg := fmt.Sprintf("bind delete err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
 					}
-					args[k], err = makeDeleteIndexPartExpr(tableDef, colPos, colName, prefixLengths, idxDef)
+					args[k], err = makeDeleteIndexPartExpr(tableDef, colPos, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}

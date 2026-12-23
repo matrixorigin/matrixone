@@ -4229,12 +4229,12 @@ func appendPreInsertPlan(
 	if (idxDef.KeyFormat == collation.KeyFormatV1 && isUK) || versionedSecondary {
 		lastProject := builder.qry.Nodes[lastNodeId].ProjectList
 		parts := make([]*Expr, len(keyParts))
-		for i, part := range keyParts {
-			part = catalog.ResolveAlias(part)
+		for i, rawPart := range keyParts {
+			part := catalog.ResolveAlias(rawPart)
 			pos := useColumns[i]
 			partExpr := &Expr{Typ: lastProject[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: part}}}
 			if versionedSecondary {
-				partExpr, err = builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colsMap[part]].Typ, part, prefixLengths, idxDef)
+				partExpr, err = builder.makeDMLIndexPartExpr(partExpr, tableDef.Cols[colsMap[part]].Typ, rawPart, prefixLengths, idxDef)
 			} else {
 				partExpr, err = appendCastBeforeExpr(builder.GetContext(), partExpr, tableDef.Cols[colsMap[part]].Typ)
 			}
@@ -4527,11 +4527,12 @@ func appendDeleteIndexTablePlan(
 		}
 	}
 	if partsLength == 1 {
-		originIndexColumnName := catalog.ResolveAlias(indexdef.Parts[0])
+		rawPart := indexdef.Parts[0]
+		originIndexColumnName := catalog.ResolveAlias(rawPart)
 		leftExpr, err = builder.makeDMLIndexPartColExpr(
 			sourceTag,
 			int32(posMap[originIndexColumnName]),
-			originIndexColumnName,
+			rawPart,
 			typMap[originIndexColumnName],
 			prefixLengths,
 			indexdef,
@@ -4550,12 +4551,12 @@ func appendDeleteIndexTablePlan(
 		}
 	} else {
 		args := make([]*Expr, partsLength)
-		for i, column := range indexdef.Parts {
-			column = catalog.ResolveAlias(column)
+		for i, rawColumn := range indexdef.Parts {
+			column := catalog.ResolveAlias(rawColumn)
 			args[i], err = builder.makeDMLIndexPartColExpr(
 				sourceTag,
 				int32(posMap[column]),
-				column,
+				rawColumn,
 				typMap[column],
 				prefixLengths,
 				indexdef,
@@ -4741,13 +4742,13 @@ func appendIndexPrefixProjection(
 
 	newUseColumns := make([]int32, 0, len(useColumns))
 	hasPrefixPart := false
-	for _, part := range keyParts {
-		part = catalog.ResolveAlias(part)
+	for _, rawPart := range keyParts {
+		part := catalog.ResolveAlias(rawPart)
 		pos, ok := colsMap[part]
 		if !ok {
 			continue
 		}
-		length := prefixLengths[part]
+		length := indexPartPrefixLength(rawPart, prefixLengths)
 		if length <= 0 {
 			newUseColumns = append(newUseColumns, int32(pos))
 			continue
