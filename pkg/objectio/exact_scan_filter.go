@@ -488,13 +488,18 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicat
 func andExactDict[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicate, words []uint64, n int) {
 	var dict vector.Vector
 	v.DictEntries(&dict)
+	values := vector.MustFixedColNoTypeCheck[T](&dict)
 	var pass [256]uint8
-	for c, value := range vector.MustFixedColNoTypeCheck[T](&dict) {
-		keep := true
-		for i := range ps {
-			keep = keep && exactCompare(C(value), C(ps[i].Value), ps[i].Op)
+	bound := C(ps[0].Value)
+	for c, value := range values {
+		pass[c] = uint8(b2u(exactCompare(C(value), bound, ps[0].Op)))
+	}
+	for i := range ps[1:] {
+		p := &ps[i+1]
+		bound := C(p.Value)
+		for c, value := range values {
+			pass[c] &= uint8(b2u(exactCompare(C(value), bound, p.Op)))
 		}
-		pass[c] = uint8(b2u(keep))
 	}
 	codes := v.DictCodes()[:n]
 	for w, word := range words {

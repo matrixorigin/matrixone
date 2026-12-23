@@ -34,6 +34,10 @@ func benchExactEntry(b *testing.B, v *vector.Vector) fileservice.IOEntry {
 	}
 	data := fileservice.NewBytes(append(EncodeIOEntryHeader(&IOEntryHeader{Type: IOET_ColData, Version: IOET_ColumnData_V2}), payload...))
 	b.Cleanup(data.Release)
+	if v.IsDict() {
+		// The cache holds a dictionary-coded column as validated.
+		return fileservice.IOEntry{CachedData: &validatedVectorCacheData{data: data}}
+	}
 	return fileservice.IOEntry{CachedData: data}
 }
 
@@ -129,7 +133,7 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			columns := []*vector.Vector{shipdate}
+			columns := append(make([]*vector.Vector, 0, 3), shipdate)
 			for _, flat := range []*vector.Vector{discount, quantity} {
 				coded := vector.NewVec(decimal, mp)
 				if ok, err := vector.EncodeDict(coded, flat, mp); err != nil || !ok {
@@ -145,6 +149,23 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 				{Column: 1, Type: decimal, Op: ExactScanGE, Value: 5},
 				{Column: 1, Type: decimal, Op: ExactScanLE, Value: 7},
 				{Column: 2, Type: decimal, Op: ExactScanLT, Value: 2400},
+			}, true)
+		})
+	}
+	// One comparison with a dictionary of many entries, after a filter that
+	// keeps one row: the dictionary costs more than the rows.
+	for _, kept := range []int{1, 8192} {
+		b.Run(fmt.Sprintf("dict163/kept%d", kept), func(b *testing.B) {
+			row := benchInt64Column(b, mp, 8192, func(i int) int64 { return int64(i) })
+			flat := benchInt64Column(b, mp, 8192, func(i int) int64 { return int64(i*7919) % 163 })
+			coded := vector.NewVec(int64Type, mp)
+			b.Cleanup(func() { coded.Free(mp) })
+			if ok, err := vector.EncodeDict(coded, flat, mp); err != nil || !ok {
+				b.Fatal(ok, err)
+			}
+			benchExactScan(b, mp, []*vector.Vector{row, coded}, typs, []ExactScanPredicate{
+				{Column: 0, Type: int64Type, Op: ExactScanLT, Value: uint64(kept)},
+				{Column: 1, Type: int64Type, Op: ExactScanLT, Value: 163},
 			}, true)
 		})
 	}

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -45,22 +46,31 @@ func TestExactScanDictMatchesFlat(t *testing.T) {
 				return v
 			}
 			first := build(func(i int) int64 { return int64(i*7919) % 100 }, false)
-			flatA := build(func(i int) int64 { return int64(i*104729) % 11 }, nulls)
-			flatB := build(func(i int) int64 { return int64(i*1299709) % 50 }, nulls)
-			code := func(flat *vector.Vector) *vector.Vector {
-				coded := vector.NewVec(typ, mp)
-				t.Cleanup(func() { coded.Free(mp) })
-				ok, err := vector.EncodeDict(coded, flat, mp)
+			valueA := func(i int) int64 { return int64(i*104729) % 11 }
+			valueB := func(i int) int64 { return int64(i*1299709) % 50 }
+			flatA, flatB := build(valueA, nulls), build(valueB, nulls)
+			// A few rows alone get no dictionary; they keep it when they are
+			// copied out of a long column.
+			code := func(value func(i int) int64) *vector.Vector {
+				rows := n
+				n = 8192
+				flat := build(value, nulls)
+				n = rows
+				long, coded := vector.NewVec(typ, mp), vector.NewVec(typ, mp)
+				t.Cleanup(func() { long.Free(mp); coded.Free(mp) })
+				ok, err := vector.EncodeDict(long, flat, mp)
 				require.NoError(t, err)
-				if !ok {
-					return flat // too few rows for a dictionary
-				}
+				require.True(t, ok)
+				var head bitmap.Bitmap
+				require.NoError(t, head.InitWithSize(8192, mp))
+				defer head.Free()
+				head.AddRange(0, uint64(n))
+				ok, err = vector.CopyDictByMask(coded, long, &head, mp)
+				require.NoError(t, err)
+				require.True(t, ok && coded.IsDict() && coded.Length() == n)
 				return coded
 			}
-			codedA, codedB := code(flatA), code(flatB)
-			if n == 8192 {
-				require.True(t, codedA.IsDict() && codedB.IsDict())
-			}
+			codedA, codedB := code(valueA), code(valueB)
 			run := func(a, b *vector.Vector, predicates []ExactScanPredicate) []int64 {
 				state := NewExactScanState(NewExactScanFilter(predicates))
 				defer state.Close()
