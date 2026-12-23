@@ -567,6 +567,57 @@ func (a *AliyunSDK) putObject(
 	return err
 }
 
+func (*AliyunSDK) rangeBackend() string { return "oss" }
+
+func (*AliyunSDK) rangeRetryable() func(error, int) bool {
+	return func(err error, status int) bool {
+		if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+			return false
+		}
+		return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError || IsRetryableError(err)
+	}
+}
+
+func (a *AliyunSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (_ io.ReadCloser, _ rangeAttemptResponse, err error) {
+	defer catch(&err)
+	if err := oss.CheckObjectName(key); err != nil {
+		return nil, rangeAttemptResponse{}, err
+	}
+	headers := map[string]string{oss.HTTPHeaderRange: rangeHeader(start, end), oss.HTTPHeaderOssRangeBehavior: "standard"}
+	var params map[string]interface{}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		headers[oss.HTTPHeaderIfMatch] = ifMatch
+	} else if versionID != "" {
+		params = map[string]interface{}{"versionId": versionID}
+	}
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Get.Add(1)
+	}, a.perfCounterSets...)
+	// The lower-level OSS call still signs the request. The transport
+	// supplies the status if OSS cannot read the provider's error body.
+	resp, err := a.bucket.Client.Conn.DoWithContext(withHTTPTrace(ctx), http.MethodGet, a.bucket.BucketName, key, params, headers, nil, 0, nil)
+	var body io.ReadCloser
+	var response rangeAttemptResponse
+	if open, ok := ctx.Value(rangeOpenKey{}).(*rangeOpen); ok {
+		response.status = open.status
+	}
+	if resp != nil {
+		body = resp.Body
+		response = responseRange(resp.StatusCode, resp.Headers, "x-oss-version-id", "x-oss-request-id")
+	}
+	if err != nil {
+		if expected != nil {
+			err = mapAliyunConditionalReadError(err)
+			if conditionalRangeConflict(response.status) && !errors.Is(err, ErrObjectChanged) {
+				err = errors.Join(ErrObjectChanged, err)
+			}
+		} else if a.is404(err) {
+			err = moerr.NewFileNotFoundNoCtx(key)
+		}
+	}
+	return body, response, err
+}
+
 func (a *AliyunSDK) getObject(
 	ctx context.Context,
 	key string,

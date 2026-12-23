@@ -4194,6 +4194,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
+					if replay != nil && replay.target != nil &&
+						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
+						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
 						if _, ok := attr.(*tree.AttributeOnUpdate); ok {
@@ -4546,9 +4550,14 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				return err
 			}
 		} else {
-			if replay != nil && replay.target != nil &&
-				retainedGeneratedPower(FindColumn(replay.target.Cols, pg.colName)) {
-				return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+			if replay != nil && replay.target != nil {
+				targetCol := FindColumn(replay.target.Cols, pg.colName)
+				if retainedGeneratedBinary(targetCol) {
+					return retainedGeneratedBinaryReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+				if retainedGeneratedPower(targetCol) {
+					return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
 			}
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
 			source := crc32CopyColumn(replay, pg.colName)
