@@ -8603,7 +8603,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		c.applyHavingInScan(node, ns[node.Children[0]], ss[0])
+		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
@@ -8964,8 +8964,8 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	if node.Stats.Dop != nodes[node.Children[0]].Stats.Dop {
 		panic("wrong shuffle dop for shuffle group!")
 	}
-	c.applyHavingInScan(node, nodes[node.Children[0]], inputSS[0])
 	shuffleArg := constructShuffleArgForGroup(node.Stats.Dop, node)
+	c.applyHavingInScan(node, nodes[node.Children[0]], inputSS[0], shuffleArg)
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 

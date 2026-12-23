@@ -256,6 +256,10 @@ func (bkt *spillBucket) free() error {
 
 // container running context.
 type container struct {
+	// skippedGroups is the number of groups that the scan dropped, as the
+	// current input batch reports it.
+	skippedGroups int64
+
 	state  vm.CtrState
 	mp     *mpool.MPool
 	budget *process.ExecutionResourceGeneration

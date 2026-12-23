@@ -101,8 +101,8 @@ type ShufflePool struct {
 	// closedCount counts the buckets closed so far, so a producer can tell in
 	// one load whether any closed since it last looked.
 	closedCount atomic.Int32
-	// skippedGroups holds, for each bucket, the skipped groups of batches
-	// whose rows went there, until the bucket's consumer takes them.
+	// skippedGroups counts, for each bucket, the groups that the scans
+	// dropped, until the bucket's consumer takes them.
 	skippedGroups []atomic.Int64
 
 	// Recycle storage is sharded by the local holder bound, not by the global

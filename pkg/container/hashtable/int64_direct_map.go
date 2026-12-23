@@ -34,6 +34,8 @@ const (
 	directBytesPerGroup = 32
 	directFloorBytes    = 1 << 20
 	directPointerBytes  = bits.UintSize / 8 // one page pointer
+	// maxHashChunk is the largest number of keys of one insert plan.
+	maxHashChunk = 256
 )
 
 type directPage = [directPageSlots]uint32
@@ -53,7 +55,10 @@ type Int64DirectMap struct {
 	pages    []*directPage
 	basePage uint64
 	pageCnt  uint64
-	elemCnt  uint64
+	// firstPage and lastPage are the ends of the existing pages. The
+	// directory may reach further, because it grows ahead.
+	firstPage, lastPage uint64
+	elemCnt             uint64
 	// skipped counts keys that were left out of the input and will never
 	// arrive; see AddSkipped.
 	skipped uint64
@@ -86,12 +91,14 @@ func (dm *Int64DirectMap) Free() {
 	}
 	freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
 	dm.pages, dm.basePage, dm.pageCnt, dm.elemCnt, dm.skipped = nil, 0, 0, 0, 0
+	dm.firstPage, dm.lastPage = 0, 0
 }
 
-// AddSkipped counts n more keys for the memory bound: keys between the others
-// that a scan has dropped before they got here. The index then stays exactly as
-// long as it would have with them. Otherwise dense keys look sparse, and the
-// keys that follow end up in a hash table that takes far more memory.
+// AddSkipped counts n more keys for the memory bound: distinct keys that a scan
+// has dropped before they got here. If it is called before the keys that
+// followed them, the index stays at least as long as it would have with all
+// keys, because it never needs more pages for fewer keys (see planDirectory).
+// Its bound stays the one for the number of all keys.
 func (dm *Int64DirectMap) AddSkipped(n uint64) {
 	dm.skipped += n
 }
@@ -246,8 +253,12 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 			return false, err
 		}
 		clear(pages)
-		if len(dm.pages) > 0 {
-			copy(pages[dm.basePage-newBase:], dm.pages)
+		// The new directory covers every existing page, but maybe not all of
+		// the room that the old one had.
+		from := max(dm.basePage, newBase)
+		to := min(dm.basePage+uint64(len(dm.pages)), newBase+newLen)
+		if from < to {
+			copy(pages[from-newBase:], dm.pages[from-dm.basePage:to-dm.basePage])
 		}
 	}
 	for i, page := range missing[:missingCnt] {
@@ -270,7 +281,13 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 		freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
 	}
 	dm.pages, dm.basePage = pages, newBase
-	dm.pageCnt += uint64(missingCnt)
+	for _, page := range missing[:missingCnt] {
+		if dm.pageCnt == 0 {
+			dm.firstPage, dm.lastPage = page, page
+		}
+		dm.firstPage, dm.lastPage = min(dm.firstPage, page), max(dm.lastPage, page)
+		dm.pageCnt++
+	}
 	for row, flag := range inserted[:n] {
 		if flag == 0 {
 			continue
@@ -302,7 +319,13 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 func (dm *Int64DirectMap) planDirectory(
 	minPage, maxPage, groups, needPages uint64,
 ) (base, length uint64, fits bool) {
-	limit := max(uint64(directFloorBytes), directBytesPerGroup*(groups+dm.skipped))
+	if dm.skipped > 0 {
+		// Without the skipped keys a chunk reaches further into the input. With
+		// them, the chunk that ends behind its last key could have had this
+		// many groups more.
+		groups += dm.skipped + maxHashChunk
+	}
+	limit := max(uint64(directFloorBytes), directBytesPerGroup*groups)
 	within := func(base, end uint64) bool {
 		length := end - base
 		return length <= limit/directPointerBytes &&
@@ -322,6 +345,15 @@ func (dm *Int64DirectMap) planDirectory(
 	}
 	if within(grownBase, grownEnd) {
 		return grownBase, grownEnd - grownBase, true
+	}
+	if within(base, end) {
+		return base, end - base, true
+	}
+	// The room for growth must not decide: without it, fewer keys never need a
+	// larger directory.
+	base, end = minPage, maxPage+1
+	if dm.pageCnt > 0 {
+		base, end = min(base, dm.firstPage), max(end, dm.lastPage+1)
 	}
 	return base, end - base, within(base, end)
 }

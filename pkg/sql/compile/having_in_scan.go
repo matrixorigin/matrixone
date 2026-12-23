@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -27,18 +28,22 @@ import (
 
 // applyHavingInScan lets the scan below an aggregation drop the rows of groups
 // that are complete in one block and fail the first HAVING condition. The
-// aggregation still computes every group it gets. It needs the number of
-// dropped groups to choose its hash table (batch.SkippedGroups), which only
-// arrives in the scan's own pipeline: directly, or through a local shuffle. The
-// callers build exactly these two plans.
-func (c *Compile) applyHavingInScan(node, scan *plan.Node, s *Scope) {
+// aggregation still computes every group it gets.
+//
+// Its choice between a direct index and a hash table depends on how many groups
+// it has seen, so it must also know how many the scan has dropped. That number
+// only arrives in the scan's own pipeline: directly, or through a local shuffle
+// that routes the keys of the dropped groups like rows. The callers build
+// exactly these two plans.
+func (c *Compile) applyHavingInScan(node, scan *plan.Node, s *Scope, local *shuffle.Shuffle) {
 	// Any operator above the scan could remove rows that the step has counted,
 	// for example a filter that cannot run inside the scan.
 	op, ok := s.RootOp.(*table_scan.TableScan)
-	if !ok || s.DataSource == nil || s.DataSource.node != scan {
+	if !ok || s.DataSource == nil || s.DataSource.node != scan || local != nil && local.ShuffleExpr != nil {
 		return
 	}
 	if spec := groupHavingOfScan(node, scan); spec != nil {
+		spec.SendKeys = local != nil
 		op.GroupHaving = spec
 		s.DataSource.markKeyRuns = true
 	}
@@ -57,6 +62,10 @@ func groupHavingOfScan(node, scan *plan.Node) *table_scan.GroupHaving {
 	if len(node.FilterList) == 0 || len(node.RuntimeFilterProbeList) != 0 || len(node.GroupBy) != 1 ||
 		slices.Contains(node.GroupingFlag, false) || len(node.GroupByHashKey) != 0 ||
 		plan2.IsSortRollupOption(node.ExtraOptions) || node.SampleFunc != nil {
+		return nil
+	}
+	// A membership filter in the aggregation ignores some groups.
+	if threshold, _ := plan2.RawGroupMembershipThreshold(node); threshold > 0 {
 		return nil
 	}
 	def := scan.TableDef

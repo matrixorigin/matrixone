@@ -484,6 +484,8 @@ func (group *Group) Call(
 				}
 			}
 
+			group.ctr.skippedGroups = r.Batch.SkippedGroups
+
 			// build one batch.
 			var needSpill bool
 			input := r.Batch
@@ -723,7 +725,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64
-		skippedGroups := bat.SkippedGroups
+		// skippedCounted: this hash table knows the groups skipped up to here.
+		// One that is built within the batch, after a spill, does not.
+		skippedCounted := false
 		compactEligible := !group.ctr.portableStringGroups && !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -749,6 +753,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			for {
 				err = nil
 				if group.ctr.hr.IsEmpty() {
+					skippedCounted = false
 					err = group.ctr.buildInputHashTable(proc.Ctx, group.OpAnalyzer)
 					if err == nil {
 						hashBytesBefore = group.ctr.hr.Hash.Size()
@@ -826,11 +831,11 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					group.ctr.cancelGroupByPreflights()
 				}
 				if err == nil {
-					if skippedGroups > 0 {
+					if skipped := group.ctr.skippedGroups; skipped > 0 && !skippedCounted {
 						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok {
-							h.AddSkippedGroups(skippedGroups)
+							h.AddSkippedGroups(skipped)
 						}
-						skippedGroups = 0
+						skippedCounted = true
 					}
 					vals, more, insertErr := group.ctr.commitGroupByChunk(
 						group.ctr.groupByEvaluate.Vec, i, n, preview)

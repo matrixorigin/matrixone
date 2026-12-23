@@ -15,6 +15,7 @@ package table_scan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -29,6 +30,8 @@ import (
 type GroupHaving struct {
 	Key  int // column of the scan to group by
 	Cond RunCondition
+	// SendKeys passes the keys of dropped groups on, not only their number.
+	SendKeys bool
 }
 
 const (
@@ -45,11 +48,12 @@ const (
 )
 
 type groupHavingState struct {
-	keep    bitmap.Bitmap // rows to keep, from the scan's output pool
-	off     bool          // no memory for keep
-	active  bool          // the last trial or batch dropped enough
-	skip    int           // batches to pass without a look
-	pause   int           // length of the last pause
+	keep    bitmap.Bitmap  // rows to keep, from the scan's output pool
+	keys    *vector.Vector // keys of the groups dropped from the batch
+	off     bool           // no memory for keep
+	active  bool           // the last trial or batch dropped enough
+	skip    int            // batches to pass without a look
+	pause   int            // length of the last pause
 	tested  int64
 	dropped int64
 }
@@ -58,7 +62,7 @@ type groupHavingState struct {
 // the batch are the rows the aggregation gets.
 func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	s := &tableScan.ctr.having
-	tableScan.ctr.buf.SkippedGroups = 0
+	tableScan.ctr.buf.SkippedGroups, tableScan.ctr.buf.SkippedKeys = 0, nil
 	if s.off {
 		return nil
 	}
@@ -91,7 +95,7 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 
 	if !s.active {
 		trial := min(count, groupHavingTrialRows)
-		inner, dropped, _, ok := s.selectGroups(cond, key, arg, trial)
+		inner, dropped, _, ok := s.selectGroups(cond, key, arg, trial, nil)
 		// Without a complete group in the trial only the batch can tell.
 		if !ok || inner > 0 && tooFewDropped(dropped, inner) {
 			s.tested += int64(trial)
@@ -101,7 +105,11 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 		s.keep.Clear()
 	}
 	s.tested += int64(count)
-	_, dropped, groups, ok := s.selectGroups(cond, key, arg, count)
+	var keysMP *mpool.MPool
+	if tableScan.GroupHaving.SendKeys {
+		keysMP = mp
+	}
+	_, dropped, groups, ok := s.selectGroups(cond, key, arg, count, keysMP)
 	if !ok || tooFewDropped(dropped, count) {
 		s.rest()
 	} else {
@@ -112,6 +120,9 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	}
 	s.dropped += int64(dropped)
 	bat.SkippedGroups = int64(groups)
+	if keysMP != nil {
+		bat.SkippedKeys = s.keys
+	}
 	// The vectors belong to the scan and shrink in place.
 	return shrinkPopulatedVecsByMask(bat, &s.keep, mp)
 }
@@ -135,33 +146,91 @@ func (s *groupHavingState) rest() {
 // belong to groups that are complete in these rows (inner), and how many of
 // those rows and groups fail the condition; s.keep gets all other rows. The
 // groups of the first and the last row may continue elsewhere, so they always
-// stay. It returns false if the keys are not in order.
-func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vector, count int) (inner, dropped, groups int, ok bool) {
+// stay. With keysMP, s.keys gets the keys of the failing groups. It returns false
+// if the keys are not in order, or if there is no memory for s.keys.
+func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vector, count int, keysMP *mpool.MPool) (inner, dropped, groups int, ok bool) {
 	var (
 		bounds [groupHavingRuns + 1]int32 // first row of each run, then the end of the last one
 		pass   [groupHavingRuns]bool
 	)
+	if s.keys != nil && (keysMP == nil || s.keys.MPool() != keysMP) {
+		s.freeKeys()
+	}
+	if s.keys != nil {
+		s.keys.CleanOnlyData()
+	} else if keysMP != nil {
+		s.keys = vector.NewVec(*key.GetType(), keysMP)
+	}
 	for start := 0; start < count; {
 		runs := findRuns(key, start, count, &bounds)
 		if runs == 0 || !cond.check(arg, bounds[:runs+1], pass[:runs]) {
 			return 0, 0, 0, false
 		}
+		inner += int(bounds[runs] - bounds[0])
+		if start == 0 {
+			inner -= int(bounds[1])
+			pass[0] = true
+		}
+		if int(bounds[runs]) == count && (start != 0 || runs > 1) {
+			inner -= count - int(bounds[runs-1])
+			pass[runs-1] = true
+		}
+		failed := 0
 		for run, ok := range pass[:runs] {
-			from, to := int(bounds[run]), int(bounds[run+1])
-			open := from == 0 || to == count
-			if !open {
-				inner += to - from
-			}
-			if open || ok {
-				s.keep.AddRange(uint64(from), uint64(to))
+			if ok {
+				s.keep.AddRange(uint64(bounds[run]), uint64(bounds[run+1]))
 			} else {
-				dropped += to - from
-				groups++
+				dropped += int(bounds[run+1] - bounds[run])
+				failed++
+			}
+		}
+		groups += failed
+		if keysMP != nil && failed > 0 {
+			if err := s.addKeys(key, bounds[:runs], pass[:runs], failed, keysMP); err != nil {
+				s.off = true
+				return 0, 0, 0, false
 			}
 		}
 		start = int(bounds[runs])
 	}
 	return inner, dropped, groups, true
+}
+
+// addKeys appends the first key of each run that does not pass.
+func (s *groupHavingState) addKeys(key *vector.Vector, first []int32, pass []bool, failed int, mp *mpool.MPool) error {
+	n := s.keys.Length()
+	if err := s.keys.PreExtend(failed, mp); err != nil {
+		return err
+	}
+	s.keys.SetLength(n + failed)
+	switch key.GetType().TypeSize() {
+	case 1:
+		copyFailedKeys[uint8](s.keys, key, n, first, pass)
+	case 2:
+		copyFailedKeys[uint16](s.keys, key, n, first, pass)
+	case 4:
+		copyFailedKeys[uint32](s.keys, key, n, first, pass)
+	default:
+		copyFailedKeys[uint64](s.keys, key, n, first, pass)
+	}
+	return nil
+}
+
+func copyFailedKeys[T runValue](dst, src *vector.Vector, n int, first []int32, pass []bool) {
+	to, from := vector.MustFixedColNoTypeCheck[T](dst), vector.MustFixedColNoTypeCheck[T](src)
+	for run, row := range first {
+		if !pass[run] {
+			to[n] = from[row]
+			n++
+		}
+	}
+}
+
+func (s *groupHavingState) freeKeys() {
+	if s.keys != nil {
+		s.keys.Free(s.keys.MPool())
+		s.keys = nil
+	}
 }
 
 // findRuns finds the runs of equal keys from start on, as many as fit. It
@@ -226,4 +295,5 @@ func (tableScan *TableScan) resetGroupHaving() {
 
 func (s *groupHavingState) free() {
 	s.keep.Free()
+	s.freeKeys()
 }

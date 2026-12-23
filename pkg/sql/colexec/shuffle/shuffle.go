@@ -493,6 +493,9 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		}
 
 		start := time.Now()
+		if bat.SkippedKeys != nil {
+			shuffle.countSkippedGroups(bat)
+		}
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
@@ -922,26 +925,35 @@ func (shuffle *Shuffle) takeLockWait() time.Duration {
 	return wait
 }
 
-// noteSkippedGroups splits the skipped groups of a batch evenly among the
-// buckets that get its rows. It runs before the rows are published.
-func (shuffle *Shuffle) noteSkippedGroups(bat *batch.Batch) {
-	buckets := int64(0)
-	for _, sels := range shuffle.ctr.sels {
-		if len(sels) > 0 {
-			buckets++
-		}
+// countSkippedGroups counts the groups that the scan dropped for the buckets
+// they belong to. It routes their keys as it routes rows, and it runs before
+// the rows of bat are published: with a row, a bucket's consumer also gets the
+// count of all groups dropped before it.
+func (shuffle *Shuffle) countSkippedGroups(bat *batch.Batch) {
+	keys := bat.SkippedKeys
+	bat.SkippedGroups, bat.SkippedKeys = 0, nil
+	if keys == nil || keys.Length() == 0 {
+		return
 	}
-	for bucket, sels := range shuffle.ctr.sels {
+	partition := bucketSelections{sels: shuffle.clearSels()}
+	if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
+		rangeShuffleVec(shuffle, &partition, keys)
+	} else {
+		getShuffledSelsByHashWithoutNull(shuffle, keys, &partition)
+	}
+	counts := shuffle.ctr.shufflePool.skippedGroups
+	if !partition.mixed {
+		counts[partition.first].Add(int64(keys.Length()))
+		return
+	}
+	for bucket, sels := range partition.sels {
 		if len(sels) > 0 {
-			shuffle.ctr.shufflePool.skippedGroups[bucket].Add(bat.SkippedGroups / buckets)
+			counts[bucket].Add(int64(len(sels)))
 		}
 	}
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {
-	if bat.SkippedGroups > 0 {
-		shuffle.noteSkippedGroups(bat)
-	}
 	if shuffle.ctr.stages != nil {
 		shuffle.releaseClosedStages(proc)
 		if shuffle.canStage(bat) {
@@ -1202,9 +1214,6 @@ func (shuffle *Shuffle) routeSingleBucket(bat *batch.Batch, shuffleIdx int32, pr
 }
 
 func (shuffle *Shuffle) enqueueWholeBucket(bat *batch.Batch, shuffleIdx int32, proc *process.Process) error {
-	if bat.SkippedGroups > 0 {
-		shuffle.ctr.shufflePool.skippedGroups[shuffleIdx].Add(bat.SkippedGroups)
-	}
 	if shuffle.ctr.stages != nil {
 		shuffle.releaseClosedStages(proc)
 		if shuffle.canStage(bat) && !shuffle.ctr.shufflePool.bucketClosed(int(shuffleIdx)) {

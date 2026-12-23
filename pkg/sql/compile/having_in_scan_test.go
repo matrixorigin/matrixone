@@ -184,8 +184,8 @@ func TestApplyHavingInScanNeedsTheScanAsRoot(t *testing.T) {
 	above.setRootOperator(other)
 	above.setRootOperator(restrict)
 
-	c.applyHavingInScan(agg, scan, s)
-	c.applyHavingInScan(agg, scan, above)
+	c.applyHavingInScan(agg, scan, s, nil)
+	c.applyHavingInScan(agg, scan, above, nil)
 	require.NotNil(t, source.GroupHaving)
 	require.True(t, s.DataSource.markKeyRuns)
 	require.Nil(t, other.GroupHaving)
