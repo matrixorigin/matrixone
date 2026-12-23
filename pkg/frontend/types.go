@@ -1238,6 +1238,10 @@ type ExecCtx struct {
 	// txnOpt by executeStmtWithWorkspace. Zero preserves ordinary unbounded
 	// unlock behavior.
 	txnUnlockWait time.Duration
+	// suppressFallbackRollbackAccounting is set only during T1 of an eligible
+	// implicit INSTANT -> COPY fallback so T1's rollback releases locks without
+	// prematurely ending StatementInfo or incrementing error counters before T2.
+	suppressFallbackRollbackAccounting bool
 	//isLastStmt : true denotes the last statement in the query
 	isLastStmt bool
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
@@ -1298,6 +1302,7 @@ func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
 	execCtx.txnUnlockWait = 0
+	execCtx.suppressFallbackRollbackAccounting = false
 	if input != nil {
 		execCtx.effectiveTxnDefaultDatabase = input.preparedDefaultDatabase
 	}
@@ -1364,6 +1369,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
 	execCtx.txnUnlockWait = 0
+	execCtx.suppressFallbackRollbackAccounting = false
 	execCtx.singleStatementQuery = false
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""
