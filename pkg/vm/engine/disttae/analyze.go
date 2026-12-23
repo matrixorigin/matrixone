@@ -383,7 +383,8 @@ func analyzeParallelBatchBytes(t types.Type) uint64 {
 		if t.Width <= 0 || t.Width > analyzeParallelMaxChars {
 			return 0
 		}
-		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width+types.RowidSize))
+		const nulls = objectio.BlockMaxRows / 8
+		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width+types.RowidSize)+nulls)
 	}
 	return 0
 }
@@ -431,6 +432,11 @@ func (r analyzeReservation) release() {
 	r.coordinator.Release()
 }
 
+// analyzeNeedsReservation reports whether even one worker needs a reservation.
+func analyzeNeedsReservation(typ types.Type) bool {
+	return typ.Oid.IsInteger() || typ.Oid == types.T_decimal64
+}
+
 // admitAnalyzeColumn picks the number of workers for a column. Only integers
 // and DECIMAL64 need a reservation to be scanned at all. Every other type may
 // fall back to one worker without one, and keeps the row decisions that later
@@ -439,7 +445,7 @@ func (r analyzeReservation) release() {
 // the same free memory.
 func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, analyzeReservation, error) {
 	batch := analyzeParallelBatchBytes(typ)
-	if typ.Oid.IsInteger() || typ.Oid == types.T_decimal64 {
+	if analyzeNeedsReservation(typ) {
 		return admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, false, reserve, memo)
 	}
 	n, held, err := admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, true, reserve, &analyzeDecisionCache{})
@@ -761,6 +767,9 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		rows, bytes uint64
 		next, hi    int // blocks not read yet
 	}
+	// Integers and DECIMAL64 are always scanned in parallel, and their estimate
+	// has room for a buffer that grows: keep reusing it.
+	freeBlocks := !analyzeNeedsReservation(states[0].typ)
 	parts := make([]part, n)
 	var builds sync.Mutex
 	g, child := errgroup.WithContext(ctx)
@@ -781,7 +790,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		g.Go(func() error {
 			var e error
 			var done int
-			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, true)
+			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, freeBlocks)
 			p.next, p.hi = lo+done, hi
 			if done >= 0 && moerr.IsMoErrCode(e, moerr.ErrMPoolCapacity) {
 				return nil
@@ -822,7 +831,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 			zap.String("column", states[0].name),
 			zap.Int("workers", n),
 			zap.Int("blocks-left", p.hi-p.next))
-		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, true)
+		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, freeBlocks)
 		if err != nil {
 			return 0, 0, err
 		}

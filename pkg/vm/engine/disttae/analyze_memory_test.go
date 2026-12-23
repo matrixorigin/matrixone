@@ -63,7 +63,7 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		bat := batch.NewWithTypes([]types.Type{typ, types.T_TS.ToType(), types.T_bool.ToType()}, mp)
 		for row := range blockRows {
 			value := strings.Repeat(string(rune(0x10000+row)), length)
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), false, mp))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), row == blockRows-1, mp))
 			require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.TS{}, false, mp))
 			require.NoError(t, vector.AppendFixed(bat.Vecs[2], false, false, mp))
 		}
@@ -142,7 +142,14 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held.workers)
 		}
 		require.NoError(t, err)
-		require.Equal(t, exhaust, reads[blocks/2] == 2)
+		// Which block fails depends on when the first worker frees its batch.
+		repeated := 0
+		for _, n := range reads {
+			require.LessOrEqual(t, n, 2)
+			repeated += n - 1
+		}
+		require.Len(t, reads, blocks)
+		require.Equal(t, exhaust, repeated > 0)
 		if exhaust {
 			require.Equal(t, uint64(analyzeSketchCharge), g.Used(), "only the coordinator's state is left")
 		}
