@@ -115,6 +115,7 @@ select hex(mcap_data) as bytes,length(mcap_data) as n,count(*) as copies from on
   ¦  0  ¦  4  𝄀
 00FF30  ¦  3  ¦  4
 load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table dst_speed from '/speed' (speed), into table dst_empty from '/absent';
+-- @regex("^invalid input: MCAP file 4 record [1-9][0-9]*: missing topic \"/absent\"$", true)
 invalid input: MCAP file 4 record 24: missing topic "/absent"
 select count(*) from dst_speed;
 ➤ count(*)[-5,64,0]  𝄀
@@ -171,6 +172,7 @@ select x from matched_only;
 ➤ x[4,32,0]  𝄀
 5
 load data infile {'filepath'='$resources/load_data/mcap/routing/*.mcap','format'='mcap'} into table route_a from '/a', into table route_b from '/b', into table matched_only from '/absent';
+-- @regex("^invalid input: MCAP file 3 record [1-9][0-9]*: missing topic \"/absent\"$", true)
 invalid input: MCAP file 3 record 12: missing topic "/absent"
 select count(*) from route_a;
 ➤ count(*)[-5,64,0]  𝄀

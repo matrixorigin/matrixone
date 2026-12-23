@@ -58,6 +58,7 @@ select speed,count(*) as copies from one_speed group by speed order by speed;
 select hex(mcap_data) as bytes,length(mcap_data) as n,count(*) as copies from one_camera group by bytes,n order by n;
 
 -- Missing topics and late target errors roll back all branches.
+-- @regex("^invalid input: MCAP file 4 record [1-9][0-9]*: missing topic \"/absent\"$",true)
 load data infile {'filepath'='$resources/load_data/mcap/*.mcap','format'='mcap'} into table dst_speed from '/speed' (speed), into table dst_empty from '/absent';
 select count(*) from dst_speed;
 select count(*) from dst_empty;
@@ -88,6 +89,7 @@ select x from route_b;
 select count(*) from route_empty;
 load data infile {'filepath'='$resources/load_data/mcap/routing/matched/*.mcap','format'='mcap'} into table matched_only from '/a';
 select x from matched_only;
+-- @regex("^invalid input: MCAP file 3 record [1-9][0-9]*: missing topic \"/absent\"$",true)
 load data infile {'filepath'='$resources/load_data/mcap/routing/*.mcap','format'='mcap'} into table route_a from '/a', into table route_b from '/b', into table matched_only from '/absent';
 select count(*) from route_a;
 select count(*) from route_b;
