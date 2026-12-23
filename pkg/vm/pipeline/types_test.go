@@ -16,6 +16,7 @@ package pipeline
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -169,34 +170,60 @@ func TestLoopPipelinesPublishTheirEndBeforeTheyWait(t *testing.T) {
 	stepPipeline := loopPipeline(t, step, false, []*process.WaitRegister{failed.Reg.MergeReceivers[0], healthy.Reg.MergeReceivers[0]})
 	failedPipeline := loopPipeline(t, failed, true, []*process.WaitRegister{step.Reg.MergeReceivers[0]})
 
+	// Every worker ends before the operators are released, also when an
+	// assertion fails: the blockers are released and the workers joined in a
+	// cleanup that runs before those of the pipelines.
+	stop := make(chan struct{})
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		close(stop)
+		for _, reg := range []*process.WaitRegister{step.Reg.MergeReceivers[0], step.Reg.MergeReceivers[1],
+			failed.Reg.MergeReceivers[0], healthy.Reg.MergeReceivers[0]} {
+			reg.PublishTerminal(process.NewEndSignal())
+		}
+		workers.Wait()
+	})
+	run := func(work func()) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			work()
+		}()
+	}
+
 	// The healthy member sends its end only when the step has sent its own.
-	go func() {
-		for signal := range healthy.Reg.MergeReceivers[0].Ch2 {
-			if signal.EventType.IsTerminal() {
-				step.Reg.MergeReceivers[1].PublishTerminal(process.NewEndSignal())
+	run(func() {
+		for {
+			select {
+			case signal := <-healthy.Reg.MergeReceivers[0].Ch2:
+				if signal.EventType.IsTerminal() {
+					step.Reg.MergeReceivers[1].PublishTerminal(process.NewEndSignal())
+					return
+				}
+			case <-stop:
 				return
 			}
 		}
-	}()
+	})
 
 	// The failed member cleans up first; the step follows while it does.
 	failure := moerr.NewInternalErrorNoCtx("member failed")
 	start := time.Now()
 	done := make(chan struct{}, 2)
-	go func() {
+	run(func() {
 		failedPipeline.Cleanup(failed, true, false, failure)
 		done <- struct{}{}
-	}()
+	})
 	// The step cleans up once the failed member has published its end.
 	select {
 	case <-step.Reg.MergeReceivers[0].Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the failed member did not publish its end")
 	}
-	go func() {
+	run(func() {
 		stepPipeline.Cleanup(step, true, false, failure)
 		done <- struct{}{}
-	}()
+	})
 	for range 2 {
 		select {
 		case <-done:
