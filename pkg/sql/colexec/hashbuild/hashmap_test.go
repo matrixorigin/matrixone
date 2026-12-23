@@ -627,6 +627,44 @@ func TestPreparedParamExpressionExecutorRemainsConst(t *testing.T) {
 	}
 }
 
+func TestHashBuildImplicitRowIDs(t *testing.T) {
+	build := func(sels, lateMiss bool) uint64 {
+		t.Helper()
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		defer proc.Free()
+		hb := newTestHashmapBuilder(t)
+		defer hb.Free(proc)
+		require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, types.T_int32.ToType())}, -1, -1, nil, proc))
+		const prefix = 2 * hashmap.UnitLimit
+		keys := make([]int32, prefix+3)
+		for i := range keys {
+			keys[i] = int32(i)
+		}
+		if lateMiss {
+			keys[prefix+1] = 0
+		}
+		input := makeIntKeyValueBatch(proc, keys, keys)
+		if lateMiss {
+			input.Vecs[0].GetNulls().Add(prefix)
+		}
+		require.NoError(t, hb.CopyBuildBatch(input, proc))
+		hb.InputBatchRowCount = input.RowCount()
+		input.Clean(proc.Mp())
+		require.NoError(t, hb.BuildHashmap(false, sels, false, proc))
+		if lateMiss {
+			require.Equal(t, []int32{0, prefix + 1}, hb.Sels.Get(0))
+			require.Equal(t, []int32{prefix - 1}, hb.Sels.Get(prefix-1))
+			require.Equal(t, []int32{prefix + 2}, hb.Sels.Get(prefix))
+		} else {
+			require.Zero(t, hb.Sels.Size())
+		}
+		return hb.mapAllocationAccount.Snapshot().Peak
+	}
+	build(true, true)
+	require.Equal(t, build(false, false), build(true, false),
+		"a dense identity mapping needs no temporary selectors")
+}
+
 func TestGetJoinMapTransfersGroupSels(t *testing.T) {
 	hb := newTestHashmapBuilder(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())

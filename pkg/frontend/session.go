@@ -2662,6 +2662,15 @@ func (ses *Session) InvalidatePrivilegeCache() {
 	ses.invalidateRewriteRuleCacheLocked()
 }
 
+func (ses *Session) invalidatePrivilegeCacheOnly() {
+	if ses == nil {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.cache.invalidate()
+}
+
 func (ses *Session) invalidateRewriteRuleCache(accountID uint32) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()

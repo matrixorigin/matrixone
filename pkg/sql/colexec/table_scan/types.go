@@ -46,6 +46,7 @@ type container struct {
 	filterExecutors           []colexec.ExpressionExecutor
 	runtimeFilterExecutors    []colexec.ExpressionExecutor
 	allFilterExecutors        []colexec.ExpressionExecutor // runtime + static; elements owned by above slices
+	filterRetry               colexec.FilterRetry
 	earlyColumns              []int
 	lateColumns               []int
 	filterReadMetrics         bool

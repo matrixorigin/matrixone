@@ -113,4 +113,13 @@ from timestamp_orders order by id;
 drop table timestamp_orders;
 set time_zone = @json_window_saved_time_zone;
 
+-- JSON member names use the full document, so 10 and "10" stay distinct (#32527).
+create table json_keys (id int primary key, j json, f double);
+insert into json_keys values (1,'{"a":1}',1.5),(2,'10',2.5),(3,'"10"',3.5),(4,'null',4.5),(5,NULL,5.5);
+select id, json_objectagg(j, f) over (order by id) as obj from json_keys where id < 5 order by id;
+select id, json_arrayagg(j) over w as arr, json_objectagg(id, j) over w as obj from json_keys window w as (order by id rows between 1 preceding and current row) order by id;
+select json_objectagg(j, j) as obj from json_keys where id = 1;
+select json_objectagg(j, f) over () as obj from json_keys where id = 5;
+drop table json_keys;
+
 drop database mysql_compat_window_json_arrayagg;

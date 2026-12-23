@@ -871,6 +871,17 @@ func logicalContextTypeMatch(overloads []overload, inputs []types.Type, acceptBi
 	return newCheckResultWithCast(matched.idx, finalTypes)
 }
 
+// binaryTypeMatch keeps encoded overload 0 for persisted release expressions.
+// Fresh name binding selects overload 1 and retains each source string's byte
+// domain instead of coercing wide BLOB values through VARCHAR first.
+func binaryTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	matched := stringDomainFixedTypeMatch(overloads[1:], inputs)
+	if matched.status == succeedMatched || matched.status == succeedWithCast {
+		matched.idx++
+	}
+	return matched
+}
+
 // stringDomainFixedTypeMatch keeps every MySQL string input in its original
 // OID/width/charset while applying the ordinary fixed matcher to control
 // arguments. Varlena string executors can consume every string family; casting

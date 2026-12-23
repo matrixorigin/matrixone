@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"math"
 	"math/rand"
 	"strconv"
 	"testing"
@@ -243,6 +244,7 @@ func issue26796PointReadTable(
 	}
 	defer ls.Close()
 	outBatch := batch.NewWithSize(1)
+	defer outBatch.Clean(txn.proc.Mp())
 	outBatch.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
 	err := ls.filterInMemUnCommittedInserts(context.Background(), []uint16{1}, 0, txn.proc.Mp(), outBatch)
 	require.NoError(t, err)
@@ -261,6 +263,45 @@ func issue26796PointRead(
 ) ([]int64, issue26796Counters) {
 	t.Helper()
 	return issue26796PointReadTable(t, txn, filter, issue26796DBID, issue26796TblID, issue26796Table)
+}
+
+// One SQL point can have two physical keys. A warm probe must collect both
+// offsets without re-encoding the batch or treating an ordinary range as points.
+func TestWorkspaceSignedZeroPointRead(t *testing.T) {
+	def := issue26796TableDef()
+	def.Cols[0].Typ.Id = int32(types.T_float64)
+	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, def)
+	mp := txn.proc.Mp()
+	bat := batch.NewWithSize(2)
+	bat.SetVector(0, vector.NewVec(types.T_float64.ToType(), mp))
+	bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), mp))
+	defer bat.Clean(mp)
+	keys := []float64{-2, 0, 1, math.Copysign(0, -1), 2}
+	require.NoError(t, vector.AppendFixedList(bat.Vecs[0], keys, nil, mp))
+	require.NoError(t, vector.AppendFixedList(bat.Vecs[1], []int64{1, 2, 3, 4, 5}, nil, mp))
+	bat.SetRowCount(len(keys))
+	_, err := txn.WriteBatch(INSERT, "", 1, issue26796DBID, issue26796TblID,
+		issue26796DB, issue26796Table, bat, []string{issue26796PKName, "value"}, DNStore{})
+	require.NoError(t, err)
+	defer txn.releaseWorkspaceEntryBatchLocked(0)
+
+	read := func(op int, lo, hi float64, want []int64) issue26796Counters {
+		t.Helper()
+		filter, err := readutil.NewMemPKFilter(def, types.MaxTs().ToTimestamp(), pool,
+			readutil.BasePKFilter{Valid: true, Op: op, Oid: types.T_float64,
+				LB: types.EncodeFixed(lo), UB: types.EncodeFixed(hi)}, engine.FilterHint{})
+		require.NoError(t, err)
+		values, work := issue26796PointRead(t, txn, &filter)
+		require.Equal(t, want, values)
+		return work
+	}
+	cold := read(function.EQUAL, 0, 0, []int64{2, 4})
+	require.Equal(t, uint64(1), cold.IndexBuilds)
+	warm := read(function.EQUAL, math.Copysign(0, -1), 0, []int64{2, 4})
+	require.Zero(t, warm.EncodePKRows)
+	require.Zero(t, warm.FilterVectorRows)
+	require.NotZero(t, warm.IndexProbes)
+	read(function.BETWEEN, -2, 2, []int64{1, 2, 3, 4, 5})
 }
 
 // TestIssue26796PointReadWorkStaysBounded proves the defect and its fix

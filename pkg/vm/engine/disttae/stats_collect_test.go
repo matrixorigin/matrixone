@@ -15,7 +15,9 @@
 package disttae
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
@@ -83,13 +85,16 @@ func TestCollectTableStatsStringHistogramCoverage(t *testing.T) {
 		name        string
 		lowOrdinal  uint16
 		approx      int64
+		fillers     int
 		wantRatio   float64
 		wantRows    int64
 		wantPrecise bool
 	}{
 		{name: "late start", approx: 2, wantRatio: 1, wantRows: highRows},
 		{name: "full coverage", lowOrdinal: 1, approx: 2, wantRatio: 1, wantRows: lowRows + highRows, wantPrecise: true},
-		{name: "full coverage of sampled objects", lowOrdinal: 1, approx: 2 * MinSampleObjects, wantRatio: 0.5, wantRows: highRows, wantPrecise: true},
+		// Sampling needs more visible objects than the threshold (#35733): add
+		// empty ones that sort last and that the sample never picks.
+		{name: "full coverage of sampled objects", lowOrdinal: 1, approx: 2 * MinSampleObjects, fillers: SamplingThreshold, wantRatio: 1.0 / (2 + SamplingThreshold), wantRows: highRows, wantPrecise: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The synchronous collector visits object names in order. Zero the
@@ -103,6 +108,19 @@ func TestCollectTableStatsStringHistogramCoverage(t *testing.T) {
 			for _, obj := range []objectio.ObjectStats{low, high} {
 				require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: obj, CreateTime: ts}, false))
 			}
+			for i := range tc.fillers {
+				// Sorts after the real objects, and its sampling hash is the
+				// largest value, which no ratio below 1 samples.
+				var filler objectio.Segmentid
+				for b := range filler {
+					filler[b] = 0xff
+				}
+				binary.LittleEndian.PutUint64(filler[objectIDRandomOffset:], math.MaxUint64^(uint64(i)*0x9E3779B97F4A7C15))
+				id := objectio.NewObjectidWithSegmentIDAndNum(&filler, uint16(i))
+				obj := objectio.NewObjectStatsWithObjectID(id, false, false, false)
+				require.NoError(t, objectio.SetObjectStatsSize(obj, 1))
+				require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: *obj, CreateTime: ts}, false))
+			}
 			table := &plan.TableDef{Name: "t", Cols: []*plan.ColDef{
 				{Name: "k", Typ: plan.Type{Id: int32(types.T_varchar)}},
 				{Name: "rowid", Typ: plan.Type{Id: int32(types.T_Rowid)}},
@@ -110,7 +128,7 @@ func TestCollectTableStatsStringHistogramCoverage(t *testing.T) {
 			stats := plan2.NewStatsInfo()
 			ratio, err := CollectAndCalculateStats(ctx, newUpdateStatsRequest(table, state, fs, ts, tc.approx, stats), nil)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantRatio, ratio)
+			require.InDelta(t, tc.wantRatio, ratio, 1e-12) // sampled objects / visible objects
 			require.EqualValues(t, lowRows+highRows, stats.TableCnt)
 			histogram := stats.ShuffleRangeMap["k"]
 			require.NotNil(t, histogram)

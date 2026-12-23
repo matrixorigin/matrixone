@@ -1262,6 +1262,10 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if err != nil {
 			return 0, nil, err
 		}
+		if subquery.Typ == plan.SubqueryRef_IN && consumer == existentialFilterTrue &&
+			subquery.RowSize == 1 && len(preds) == 0 && subID == subquery.NodeId {
+			builder.recordInSubquerySort(nodeID, subID, subquery.Child)
+		}
 		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
 		return nodeID, markExpr, nil
 
