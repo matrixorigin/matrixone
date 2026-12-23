@@ -16,6 +16,7 @@ package python
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -275,7 +276,8 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 	t.Cleanup(func() {
 		_ = supervisor.Close()
 	})
-	waitForWorkerPort(t, port)
+	err = waitForWorkerPort(port, workerDone, workerStartupLimit)
+	require.NoError(t, err, "worker exit: %v", supervisor.Err())
 
 	artifactFS, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
@@ -814,22 +816,74 @@ func realWorkerPort(t testing.TB) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
-func waitForWorkerPort(t testing.TB, port int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+// workerStartupLimit bounds the start of a worker that is still running. The
+// first worker of the package reads Python and Arrow from a cold disk, and
+// other test packages share the runner: 5 seconds were not enough in CI. A
+// worker that died ends the wait at once and does not use up this limit.
+const workerStartupLimit = time.Minute
+
+var errWorkerExited = errors.New("Python worker exited before it listened")
+
+// waitForWorkerPort returns when a worker listens on port, or with
+// errWorkerExited as soon as exited is closed. A connection does not prove that
+// the worker answered it: another process can own the port, so an exit already
+// seen comes first.
+func waitForWorkerPort(port int, exited <-chan struct{}, limit time.Duration) error {
+	timeout := time.NewTimer(limit)
+	defer timeout.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		connection, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 100*time.Millisecond)
 		if err == nil {
 			_ = connection.Close()
-			return
 		}
-		if time.Now().After(deadline) {
-			require.NoError(t, err, "Python worker did not listen before the startup deadline")
+		select {
+		case <-exited:
+			return errWorkerExited
+		default:
 		}
-		<-ticker.C
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-exited:
+			return errWorkerExited
+		case <-timeout.C:
+			return fmt.Errorf("Python worker is running but did not listen within %s: %w", limit, err)
+		case <-ticker.C:
+		}
 	}
+}
+
+// startWithExitSignal starts cmd and returns a channel that is closed when the
+// process ends. The process holds the write end of a pipe that nothing uses, so
+// the pipe ends with it, or with the last child that inherited it. Unlike a
+// Wait in the background, this does not reap the process: until stopRealWorker
+// does, its process group ID cannot be reused and is safe to signal.
+func startWithExitSignal(t testing.TB, cmd *exec.Cmd) <-chan struct{} {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	cmd.ExtraFiles = []*os.File{writer}
+	err = cmd.Start()
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.Close()
+		require.NoError(t, err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_, _ = reader.Read(make([]byte, 1))
+	}()
+	t.Cleanup(func() {
+		_ = reader.Close()
+		<-exited
+	})
+	// Own cleanup before readiness can fail; Fatal also runs test cleanups.
+	t.Cleanup(func() { stopRealWorker(cmd) })
+	return exited
 }
 
 func startRealWorker(t testing.TB, python, workerPath string, port int) *exec.Cmd {
@@ -841,10 +895,15 @@ func startRealWorker(t testing.TB, python, workerPath string, port int) *exec.Cm
 	if runtime.GOOS != "windows" {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	require.NoError(t, cmd.Start())
-	// Own cleanup before readiness can fail; Fatal also runs test cleanups.
-	t.Cleanup(func() { stopRealWorker(cmd) })
-	waitForWorkerPort(t, port)
+	exited := startWithExitSignal(t, cmd)
+	if err := waitForWorkerPort(port, exited, workerStartupLimit); err != nil {
+		// The signal does not change the status of a worker that has exited.
+		stopRealWorker(cmd)
+		if errors.Is(err, errWorkerExited) {
+			err = fmt.Errorf("%w: %s", err, cmd.ProcessState)
+		}
+		t.Fatal(err)
+	}
 	return cmd
 }
 
@@ -982,6 +1041,41 @@ func TestRealWorkerStopRecordsCompletion(t *testing.T) {
 	completed := cmd.ProcessState
 	stopRealWorker(cmd)
 	require.Same(t, completed, cmd.ProcessState)
+}
+
+func TestWaitForWorkerPort(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	defer listener.Close()
+
+	// The listener answers in both cases; only the exit differs.
+	exit := make(chan struct{})
+	require.NoError(t, waitForWorkerPort(port, exit, time.Minute))
+	close(exit)
+	require.ErrorIs(t, waitForWorkerPort(port, exit, time.Minute), errWorkerExited)
+
+	// Nothing can listen on port 0, so no connection succeeds from here on.
+	port = 0
+	start := func(source string) (*exec.Cmd, <-chan struct{}) {
+		cmd := exec.Command(python, "-c", source)
+		if runtime.GOOS != "windows" {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		}
+		return cmd, startWithExitSignal(t, cmd)
+	}
+
+	// The end of the worker, not the limit, ends the wait.
+	dead, exited := start("raise SystemExit(3)")
+	require.ErrorIs(t, waitForWorkerPort(port, exited, time.Hour), errWorkerExited)
+	stopRealWorker(dead)
+	require.Equal(t, 3, dead.ProcessState.ExitCode())
+
+	_, exited = start("import time; time.sleep(3600)")
+	err = waitForWorkerPort(port, exited, 50*time.Millisecond)
+	require.ErrorContains(t, err, "is running but did not listen within 50ms")
 }
 
 // multiValueInvocation makes invocation a call of value valueIndex (1-based)
