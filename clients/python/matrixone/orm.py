@@ -1024,7 +1024,12 @@ class BaseMatrixOneQuery:
         # Textual reads lack ORM autoflush on SQLAlchemy 1.4 and 2.0.
         # Bulk writes must flush even in no_autoflush before expiring state.
         session = self.transaction_wrapper
-        return isinstance(session, (Session, AsyncSession)) and (target is not None or session.autoflush)
+        if isinstance(session, AsyncSession):
+            session = session.sync_session
+        if not isinstance(session, Session):
+            return False
+        # Match SQLAlchemy's autoflush guard for reads inside flush callbacks.
+        return target is not None or (session.autoflush and not session._flushing)
 
     def _execute(self, sql, params=None, *, target=None):
         session = self.transaction_wrapper

@@ -798,7 +798,8 @@ def test_search_index_and_enum_clone(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_mixed_vector_upsert_and_reserved_metadata(client, async_client, kind):
+@pytest.mark.parametrize('operator', ['vector_l2_ops', 'vector_l2sq_ops', 'vector_l1_ops'])
+async def test_mixed_vector_upsert_and_reserved_metadata(client, async_client, kind, operator):
     client.execute("SET experimental_hnsw_index = 1")
     table = name('mixed_')
     client.execute(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding vecf32(2), `order` VARCHAR(30))")
@@ -810,7 +811,8 @@ async def test_mixed_vector_upsert_and_reserved_metadata(client, async_client, k
     response = await resolve(query([1, 0], top_k=1, include_metadata=True))
     assert response.matches[0].metadata == {'order': 'before'}
     for algo in ('hnsw', 'ivfflat'):
-        client.execute(f"CREATE INDEX idx_{algo} USING {algo} ON {table}(embedding) op_type 'vector_l2_ops'")
+        metric = operator if algo == 'ivfflat' else 'vector_l2_ops'
+        client.execute(f"CREATE INDEX idx_{algo} USING {algo} ON {table}(embedding) op_type '{metric}'")
     await resolve(upsert([{'id': 1, 'embedding': [1, 0], 'order': 'after'}]))
     assert client.execute(f"SELECT `order` FROM {table} WHERE id=1").rows == [('after',)]
 
@@ -880,3 +882,74 @@ async def test_session_database_identity_and_read_visibility(client, async_clien
         assert client.execute(f'SELECT val FROM {other}.{table}').scalar() == 90
     finally:
         client.execute('DROP DATABASE IF EXISTS ' + other)
+
+
+def test_covering_quantized_index_clone(client):
+    source, clone = name('covering_'), name('recreated_')
+    client.execute(f'CREATE TABLE {source}(id BIGINT PRIMARY KEY, v vecf32(4), title VARCHAR(20), category INT)')
+    client.execute(
+        f"CREATE INDEX vi USING ivfflat ON {source}(v) lists=2 op_type 'vector_l2_ops' "
+        "quantization 'int8' INCLUDE (title, category) COMMENT 'original lists = 8'"
+    )
+    engine = client.get_sqlalchemy_engine()
+    table = sa.Table(source, sa.MetaData(), autoload_with=engine)
+    table.to_metadata(sa.MetaData(), name=clone).create(engine)
+    original, copied = [client.execute('SHOW CREATE TABLE ' + t).rows[0][1] for t in (source, clone)]
+    assert "quantization 'int8'" in original and 'INCLUDE (`title`, `category`)' in original
+    assert "COMMENT 'original lists = 8'" in original and 'lists = 2' in original
+    assert original.partition('(')[2] == copied.partition('(')[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+@pytest.mark.parametrize('operation', ['query', 'flush'])
+async def test_session_orm_identity_survives_pool_reuse(client, async_client, server, kind, operation):
+    from contextlib import AsyncExitStack
+
+    owner = client if kind == 'sync' else async_client
+    db, other = server['database'], name('borrower_')
+
+    class Item(owner.Base):
+        __tablename__ = name('identity_')
+        id = sa.Column(sa.Integer, primary_key=True)
+        val = sa.Column(sa.Integer)
+
+    table = Item.__tablename__
+    client.execute(f'CREATE DATABASE {other}')
+    try:
+        for database, value in [(db, 10), (other, 90)]:
+            client.execute(f'CREATE TABLE {database}.{table} (id INT PRIMARY KEY, val INT)')
+            client.execute(f'INSERT INTO {database}.{table} VALUES (1, {value})')
+        async with AsyncExitStack() as stack:
+            ctx = owner.session()
+            session = stack.enter_context(ctx) if kind == 'sync' else await stack.enter_async_context(ctx)
+            obj = await resolve(session.query(Item).first())
+            assert obj.val == 10
+            await resolve(session.commit())
+            await resolve(owner.execute('USE ' + other))
+            if operation == 'query':
+                for _ in range(2):
+                    with pytest.raises((ValueError, QueryError), match='database changed'):
+                        await resolve(session.query(Item).first())
+            else:
+                obj.val += 1
+                with pytest.raises((ValueError, QueryError), match='database changed'):
+                    await resolve(session.flush())
+            await resolve(session.rollback())
+        assert client.execute(f'SELECT val FROM {db}.{table}').scalar() == 10
+        assert client.execute(f'SELECT val FROM {other}.{table}').scalar() == 90
+    finally:
+        await resolve(owner.execute('USE ' + db))
+        client.execute('DROP DATABASE IF EXISTS ' + other)
+
+
+def test_database_identity_probe_precedes_streaming_cursor(client):
+    class Item(client.Base):
+        __tablename__ = name('stream_')
+        id = sa.Column(sa.Integer, primary_key=True)
+
+    client.execute(f'CREATE TABLE {Item.__tablename__} (id INT PRIMARY KEY)')
+    client.execute(f'INSERT INTO {Item.__tablename__} VALUES (1), (2), (3)')
+    with client.session() as session:
+        statement = sa.select(Item).order_by(Item.id).execution_options(yield_per=1, stream_results=True)
+        assert [row.id for row in session.execute(statement).scalars()] == [1, 2, 3]

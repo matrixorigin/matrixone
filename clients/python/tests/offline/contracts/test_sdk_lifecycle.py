@@ -407,3 +407,23 @@ def test_database_guard_follows_transaction_and_releases_borrowed_connection():
                 if hasattr(conn, 'rollback'):
                     conn.rollback()
     engine.dispose()
+
+
+@pytest.mark.parametrize('factory', [ClientSession, Session])
+def test_query_during_flush_does_not_reenter_flush(factory):
+    client = Client()
+    engine = sa.create_engine('sqlite://')
+    item = model(client.Base)
+    client.Base.metadata.create_all(engine)
+    with factory(bind=engine, client=client) as session:
+        observed = []
+
+        @sa.event.listens_for(session, 'before_flush')
+        def validate(owner, context, instances):
+            observed.append(owner.query(item).count())
+
+        session.add(item(id=1, value=10))
+        session.commit()
+        assert observed == [0]
+        assert session.query(item).count() == 1
+    engine.dispose()

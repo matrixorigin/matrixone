@@ -3,7 +3,7 @@
 
 """Keep rendered SDK literals on the authoritative Session execution path."""
 
-from weakref import WeakSet
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
@@ -27,10 +27,13 @@ def guard_session_database(session, statement):
     while statement.startswith(';', pos):
         pos = _skip_space_and_comments(statement, pos + 1)
     word, _ = _read_word(statement, pos)
-    if word.upper() == 'USE' and (session.identity_map or session.new or session.deleted):
+    if word.upper() != 'USE':
+        return
+    if session.identity_map or session.new or session.deleted:
         raise ValueError(
             'USE requires a session without ORM objects. Select the database before loading or adding models.'
         )
+    getattr(session, 'sync_session', session).__dict__.pop('_matrixone_database', None)
 
 
 @event.listens_for(Engine, 'before_cursor_execute')
@@ -39,7 +42,9 @@ def _guard_enlisted_connection(connection, cursor, statement, parameters, contex
     # per-connection listeners. Unrelated connections have no SDK owners.
     owners = getattr(connection, '_matrixone_session_owners', None)
     if owners:
-        for session in owners:
+        for session, valid in owners.items():
+            if not valid:
+                raise ValueError('Session database changed across transactions. Roll back and open a new session.')
             guard_session_database(session, statement)
 
 
@@ -47,23 +52,54 @@ def install_session_guard(session):
     """Track the SQLAlchemy Connection, never its pooled DBAPI connection."""
     connections = set()
 
+    def remember_database(session):
+        # Pin before opening a cursor. Querying during object materialization
+        # would discard the remaining rows of an unbuffered MySQL result.
+        if connections and hasattr(session, '_matrixone_database'):
+            return
+        if session.get_bind().dialect.name not in ('mysql', 'matrixone'):
+            return
+        connection = session.connection()
+        if not hasattr(session, '_matrixone_database'):
+            session._matrixone_database = connection.exec_driver_sql('SELECT DATABASE()').scalar()
+
+    def before_orm_execute(state):
+        if state.is_orm_statement:
+            remember_database(state.session)
+
+    def before_flush(session, context, instances):
+        if session.new:
+            remember_database(session)
+
     def begin(session, transaction, connection):
         if isinstance(connection, Connection) and connection not in connections:
             owners = getattr(connection, '_matrixone_session_owners', None)
             if owners is None:
-                owners = connection._matrixone_session_owners = WeakSet()
-            owners.add(session)
+                owners = connection._matrixone_session_owners = WeakKeyDictionary()
             connections.add(connection)
+            # A different pool borrower can issue USE between our transactions.
+            # Keep failed checks blocked on retries until transaction cleanup.
+            valid = False
+            try:
+                if not session.identity_map:
+                    session.__dict__.pop('_matrixone_database', None)
+                valid = not hasattr(session, '_matrixone_database') or (
+                    connection.exec_driver_sql('SELECT DATABASE()').scalar() == session._matrixone_database
+                )
+            finally:
+                owners[session] = valid
 
     def end(session, transaction):
         if transaction.parent is None:
             for connection in connections:
                 owners = connection._matrixone_session_owners
-                owners.discard(session)
+                owners.pop(session, None)
                 if not owners:
                     del connection._matrixone_session_owners
             connections.clear()
 
+    event.listen(session, 'do_orm_execute', before_orm_execute)
+    event.listen(session, 'before_flush', before_flush)
     event.listen(session, 'after_begin', begin)
     event.listen(session, 'after_transaction_end', end)
 

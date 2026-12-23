@@ -285,7 +285,7 @@ class PineconeCompatibleIndex:
             if match:
                 info['dimensions'] = int(match.group(1))
         patterns = [
-            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(\s*(' + INDEX_COLUMNS + r')\s*\)\s*([^,\n]*)',
+            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(\s*(' + INDEX_COLUMNS + r')\s*\)\s*(.*)',
             r'CREATE\s+(?:VECTOR\s+)?INDEX\s+'
             + identifier
             + r'\s+ON\s+'
@@ -308,27 +308,28 @@ class PineconeCompatibleIndex:
                 indexed = index_columns(columns)
                 if len(indexed) != 1 or indexed[0].lower() != column_name.lower():
                     continue
-                params = params or ''
-                op = re.search(r"op_type\s*(?:=\s*)?['\"]([^'\"]+)['\"]", params, re.IGNORECASE)
-                operators = {'vector_l2_ops': 'l2', 'vector_cosine_ops': 'cosine', 'vector_ip_ops': 'ip'}
-                if op and op.group(1).lower() not in operators:
-                    raise ValueError('Unsupported vector index operator: ' + op.group(1))
-                metric = operators[op.group(1).lower()] if op else 'l2'
-                parsed = {}
-                for key, value in re.findall(r'(\w+)\s*=\s*([^,\s]+)', params):
-                    value = value.strip("'\"")
-                    parsed[key] = int(value) if value.isdigit() else value
-                candidates.append(
-                    dict(algorithm=algorithm.lower(), metric=metric, dimensions=info['dimensions'], parameters=parsed)
-                )
+                candidates.append((algorithm.lower(), params or ''))
+
+        if not candidates:
+            return info
         if for_upsert:
-            # A write needs an eligible index, not a unique search metric.
-            for candidate in candidates:
-                if candidate['algorithm'] in ('ivf', 'ivfflat'):
-                    return candidate
-        elif len({item['metric'] for item in candidates}) > 1:
+            # Writing needs only column membership, algorithm and dimension.
+            info['algorithm'] = next((algo for algo, _ in candidates if algo in ('ivf', 'ivfflat')), candidates[0][0])
+            return info
+
+        from ._vector_options import vector_options
+
+        operators = {'vector_l2_ops': 'l2', 'vector_cosine_ops': 'cosine', 'vector_ip_ops': 'ip'}
+        indexes = []
+        for algorithm, options in candidates:
+            params = vector_options(options, algorithm)
+            op = params.get('op_type', 'vector_l2_ops').lower()
+            if op not in operators:
+                raise ValueError('Unsupported vector index operator: ' + op)
+            indexes.append(dict(info, algorithm=algorithm, metric=operators[op], parameters=params))
+        if len({item['metric'] for item in indexes}) > 1:
             raise ValueError('Multiple vector indexes with different metrics; select an unambiguous vector column')
-        return candidates[0] if candidates else info
+        return indexes[0]
 
     @staticmethod
     def _distance_type(info):

@@ -791,6 +791,10 @@ Choose the database before loading or adding ORM objects. The SDK rejects
 `USE` while objects are tracked because unqualified models could otherwise
 read cached rows or flush pending changes into a different database. Use
 separate sessions for different databases or explicitly qualified models.
+On MySQL-compatible connections, the SDK checks the active database before
+ORM work and again when a session retaining objects starts another transaction.
+If a pooled connection now selects a different database, roll back and open a
+new session with the intended database selected before loading objects.
 
 Bulk updates and deletes through `session.query(...)` flush pending work first.
 On success, the SDK expires loaded objects mapped to the target table, even

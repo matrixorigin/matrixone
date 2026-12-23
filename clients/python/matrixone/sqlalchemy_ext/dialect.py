@@ -136,13 +136,10 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
         )
         options = match['options']
         if match['algo']:
-            params = {'index_type': match['algo'].lower()}
-            for key, value in re.findall(r'\b(lists|m|ef_construction|ef_search)\s*=?\s*(\d+)', options, re.I):
-                params[key.lower()] = int(value)
-            op = re.search(r"op_type\s*=?\s*'(\w+)'", options, re.I)
-            if op:
-                params['op_type'] = op[1]
-            spec['vector'] = params
+            from .._vector_options import vector_options
+
+            algorithm = match['algo'].lower()
+            spec['vector'] = dict(index_type=algorithm, **vector_options(options, algorithm))
         else:
             parser = re.search(r"\bparser\s+['`]?(\w+)", options, re.I)
             if parser:
@@ -411,9 +408,20 @@ class MatrixOneDDLCompiler(MySQLDDLCompiler):
             from .vector_index import VectorIndex, _compile_vector_index
 
             (column,) = index.columns
-            spec = VectorIndex(index.name, column.name, **vector)
+            options = dict(vector)
+            quantization = options.pop('quantization', None)
+            include = options.pop('include', ())
+            comment = options.pop('comment', None)
+            spec = VectorIndex(index.name, column.name, **options)
             spec.table = index.table
-            return _compile_vector_index(spec, self, getattr(create, 'if_not_exists', False))
+            ddl = _compile_vector_index(spec, self, getattr(create, 'if_not_exists', False))
+            if quantization is not None:
+                ddl += ' QUANTIZATION ' + self.sql_compiler.render_literal_value(quantization, sqlalchemy.String())
+            if include:
+                ddl += ' INCLUDE (' + ', '.join(self.preparer.quote_identifier(name) for name in include) + ')'
+            if comment is not None:
+                ddl += ' COMMENT ' + self.sql_compiler.render_literal_value(comment, sqlalchemy.String())
+            return ddl
         return super().visit_create_index(create, **kw)
 
     def get_column_specification(self, column, **kw):

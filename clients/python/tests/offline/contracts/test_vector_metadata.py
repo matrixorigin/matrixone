@@ -54,3 +54,36 @@ def test_search_indexes_share_quoted_column_grammar():
     _, text = parser._parse_constraints(' FULLTEXT `ft`(`a)b`, `c,d`) WITH PARSER ngram')
     assert [col[0] for col in text['columns']] == ['a)b', 'c,d']
     assert text['parser'] == 'ngram'
+
+
+@pytest.mark.parametrize('operator', ['vector_l1_ops', 'vector_l2sq_ops'])
+def test_upsert_does_not_require_a_search_scorer(operator):
+    handle = PineconeCompatibleIndex(None, 't', 'v')
+    sql = f"""CREATE TABLE t (v vecf32(4),
+        KEY h USING hnsw (v) op_type 'vector_l2_ops',
+        KEY i USING ivfflat (v) op_type '{operator}')"""
+    assert handle._parse_index_info(sql, for_upsert=True)['algorithm'] == 'ivfflat'
+    with pytest.raises(ValueError, match='Unsupported vector index operator'):
+        handle._parse_index_info(sql)
+
+
+def test_vector_options_preserve_quoted_data_and_reject_unknown_options():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    parser = MatrixOneDialect()._tabledef_parser
+    key = "  KEY `vi` USING ivfflat (`v`) lists = 2 quantization 'int8' INCLUDE (`x,y`, `z``x`)"
+    comment = " COMMENT 'original lists = 8, op_type ''vector_ip_ops'''"
+    _, spec = parser._parse_constraints(key + comment)
+    assert spec['vector'] == dict(
+        index_type='ivfflat',
+        lists=2,
+        quantization='int8',
+        include=('x,y', 'z`x'),
+        comment="original lists = 8, op_type 'vector_ip_ops'",
+    )
+    info = PineconeCompatibleIndex(None, 't', 'v')._parse_index_info(f'CREATE TABLE t (v vecf32(4), {key}{comment})')
+    assert info['metric'] == 'l2' and info['parameters']['lists'] == 2
+    with pytest.raises(ValueError, match='Unsupported'):
+        parser._parse_constraints(key + ' unknown_option = 9')
+    with pytest.raises(ValueError, match='Unexpected'):
+        parser._parse_constraints(key + ' lists = 9')
