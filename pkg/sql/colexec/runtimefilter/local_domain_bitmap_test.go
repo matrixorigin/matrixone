@@ -183,7 +183,7 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 		fills  int64
 		reason LocalDomainFillReason
 	}{
-		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(28 * 2000) }}, // 4, and 8 + 2 per worker, of 8 workers
+		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(12 * 2000) }}, // 4 before the fill and 8 after it
 		{name: "mostly NULL keys", keys: keys, change: func(b *bitmapDomain) {
 			// The fill would read 30 rows per key.
 			b.OfferTable(b.tables[0], 0, 60000)
@@ -411,13 +411,15 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 			wg.Wait()
 			b.free()
 		}
-		fills := int64(0)
+		fills, rows := int64(0), false
 		for _, p := range probes {
 			fills += p.Stats().Fills
 			if p.Stats().Rows > 0 {
-				filled++
-				break
+				rows = true
 			}
+		}
+		if rows {
+			filled++
 		}
 		require.LessOrEqual(t, fills, int64(1))
 		cancel()
@@ -458,4 +460,32 @@ func BenchmarkLocalDomainProbeBusyFlag(b *testing.B) {
 // the mask and the row list: table_scan checks its own part.
 func TestLocalDomainProbeSize(t *testing.T) {
 	require.EqualValues(t, 64, reflect.TypeFor[LocalDomainProbe]().Size())
+}
+
+func TestLocalDomainFillPays(t *testing.T) {
+	const rows = 1 << 20
+	for _, test := range []struct {
+		name      string
+		bloomTime time.Duration // per 1000 rows
+		rangeTime time.Duration
+		workers   int
+		pays      bool
+	}{
+		{name: "scattered keys", bloomTime: 1100, rangeTime: 20 * time.Microsecond, workers: 8, pays: true},
+		{name: "runs of equal keys", bloomTime: 600, rangeTime: 20 * time.Microsecond, workers: 8},
+		{name: "faster than a bitmap", bloomTime: 300, rangeTime: 0, workers: 1},
+		{name: "many build rows", bloomTime: 1100, rangeTime: 50 * time.Microsecond, workers: 8},
+		{name: "the same with one worker", bloomTime: 1100, rangeTime: 50 * time.Microsecond, workers: 1, pays: true},
+		{name: "never timed", rangeTime: 1, workers: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := localDomainBitmap{workers: test.workers}
+			b.listed.Store(rows)
+			if test.bloomTime > 0 {
+				b.addBloomTime(test.bloomTime, 1000)
+				b.addBloomTime(time.Millisecond, 1000) // descheduled
+			}
+			require.Equal(t, test.pays, b.fillPays(test.rangeTime))
+		})
+	}
 }

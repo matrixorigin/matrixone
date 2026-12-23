@@ -213,9 +213,11 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		require.NoError(t, err)
 		bloom, _, err := domain.Wait(waitContext(t))
 		require.NoError(t, err)
-		domain.AddProbeRows(1000) // 3 build rows
+		domain.AddProbeRows(1 << 30)
 		probe := domain.NewProbe(bloom)
-		vec := testutil.MakeInt64Vector([]int64{4, 5, 6, 7, 900, 901, 1, 2, 3, 0, 0, 0}, nil, tc.proc.Mp())
+		keys := make([]int64, 8192)
+		copy(keys, []int64{4, 5, 6, 7, 900, 901})
+		vec := testutil.MakeInt64Vector(keys, nil, tc.proc.Mp())
 		mask := make([]uint8, vec.Length())
 		for range 2 {
 			ok, err := probe.Test(waitContext(t), vec, mask)
@@ -224,8 +226,8 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		}
 		vec.Free(tc.proc.Mp())
 		if needBatches {
-			require.Equal(t, []uint8{0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0}, mask)
-			require.EqualValues(t, 12, probe.Stats().Rows)
+			require.Equal(t, []uint8{0, 1, 1, 0, 1, 0, 0, 0}, mask[:8])
+			require.EqualValues(t, 8192, probe.Stats().Rows)
 		} else {
 			require.Zero(t, probe.Stats().Fills)
 		}

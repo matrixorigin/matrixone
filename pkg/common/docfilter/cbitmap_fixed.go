@@ -148,6 +148,8 @@ func fixedKeys(v *vector.Vector) (data []byte, nulls []uint64, n int, ok bool) {
 	return data[:size], nullWords(v, n), n, true
 }
 
+// keyRange and addKeys have no branch on a NULL: at random places it would be
+// mispredicted, which costs more than the rest of the loop.
 func keyRange[T fixedKey](keys []T, nulls []uint64) (lo, hi uint64, count int) {
 	low, high := ^T(0), T(0)
 	if nulls == nil {
@@ -157,10 +159,10 @@ func keyRange[T fixedKey](keys []T, nulls []uint64) (lo, hi uint64, count int) {
 		return uint64(low), uint64(high), len(keys)
 	}
 	for i, k := range keys {
-		if !isNullAt(nulls, i) {
-			low, high = min(low, k), max(high, k)
-			count++
-		}
+		null := nulls[i>>6] >> (i & 63) & 1
+		all := T(-null) // every bit set for a NULL
+		low, high = min(low, k|all), max(high, k&^all)
+		count += int(1 - null)
 	}
 	if count == 0 {
 		return 0, 0, 0
@@ -169,12 +171,17 @@ func keyRange[T fixedKey](keys []T, nulls []uint64) (lo, hi uint64, count int) {
 }
 
 func addKeys[T fixedKey](words []uint64, base uint64, keys []T, nulls []uint64) {
-	for i, k := range keys {
-		if nulls != nil && isNullAt(nulls, i) {
-			continue
+	if nulls == nil {
+		for _, k := range keys {
+			off := uint64(k) - base
+			words[off>>6] |= 1 << (off & 63)
 		}
-		off := uint64(k) - base
-		words[off>>6] |= 1 << (off & 63)
+		return
+	}
+	for i, k := range keys {
+		null := nulls[i>>6] >> (i & 63) & 1
+		off := (uint64(k) - base) &^ -null // a NULL sets nothing in word 0
+		words[off>>6] |= (1 - null) << (off & 63)
 	}
 }
 

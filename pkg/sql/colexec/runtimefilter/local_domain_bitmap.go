@@ -61,13 +61,18 @@ const (
 	// The scan must have tested this many rows per build row before a fill
 	// starts, so that a query that stops early never pays for one.
 	localDomainFillAfter = 4
-	// This many rows per build row must still be to come to earn the fill
-	// back, which reads every build row twice, NULL keys included. The other
-	// scan workers wait for its second half, so each worker adds to the rows
-	// needed: a build row costs about 1.7 ns of waiting, and a probe row that
-	// tests the bitmap saves 0.5 to 1.1 ns of one worker (measured on arm64).
-	localDomainFillAhead          = 8
-	localDomainFillAheadPerWorker = 2
+	// This many rows per build row must still be to come before the build rows
+	// are read for the range of their keys, which one worker does while the
+	// others go on. Whether the bitmap is then built depends on measured times
+	// (see fillPays).
+	localDomainFillAhead = 8
+	// localDomainBitmapPs is about what testing a row of the bitmap takes, in
+	// picoseconds (measured 420 to 510 on arm64).
+	localDomainBitmapPs = 500
+	// localDomainTimedRows is the smallest batch whose test is timed, and one
+	// batch in localDomainTimedEvery is.
+	localDomainTimedRows  = 4096
+	localDomainTimedEvery = 4
 	// A bitmap of up to 128 KiB is tested faster than any bloom filter. A
 	// larger one must not exceed 5/4 of the bloom filter's size: measured with
 	// 1 to 80 threads it is then 21% to 80% faster, but even or slower from
@@ -88,6 +93,8 @@ const (
 	// LocalDomainFillWideRange: the bitmap of the keys' range would be larger
 	// than the bloom filter's memory, or so large that it is not faster.
 	LocalDomainFillWideRange
+	// LocalDomainFillTooDear: the rows to come would not earn the fill back.
+	LocalDomainFillTooDear
 	LocalDomainFillCanceled
 )
 
@@ -103,6 +110,10 @@ type localDomainBitmap struct {
 	// tested counts the rows tested until a fill starts, listed the rows in
 	// the block lists of the probe scan.
 	tested, listed atomic.Int64
+	// bloomPs is the shortest time a timed batch took in the bloom filter, in
+	// picoseconds per row; 0 before the first. The shortest, because a worker
+	// that loses its CPU during a test must not make the bitmap look better.
+	bloomPs atomic.Int64
 	// done is closed when the only fill has ended.
 	done chan struct{}
 	// filter is set before localDomainBitmapReady is.
@@ -191,6 +202,8 @@ type LocalDomainProbe struct {
 	// with 64-byte lines, and fits the memory that the domain reserves per
 	// scan worker (see NewSizedLocalDomain).
 	busy atomic.Bool
+	// batches counts this worker's tests of the bloom filter, modulo 256.
+	batches uint8
 }
 
 // LocalDomainBitmapStats are one worker's counters. Fills is 1 for the worker
@@ -269,7 +282,35 @@ func (p *LocalDomainProbe) testBloom(vec *vector.Vector, mask []uint8) (entered,
 		return false, false
 	}
 	localDomainStep("test")
+	p.batches++
+	if rows := int64(vec.Length()); rows >= localDomainTimedRows && p.batches%localDomainTimedEvery == 1 {
+		start := time.Now()
+		ok = p.bloom.TestFixedVectorInto(vec, mask)
+		p.domain.bitmap.addBloomTime(time.Since(start), rows)
+		return true, ok
+	}
 	return true, p.bloom.TestFixedVectorInto(vec, mask)
+}
+
+// addBloomTime records that the bloom filter took d to test rows rows.
+func (b *localDomainBitmap) addBloomTime(d time.Duration, rows int64) {
+	ps := max(d.Nanoseconds()*1000/rows, 1)
+	for old := b.bloomPs.Load(); old == 0 || ps < old; old = b.bloomPs.Load() {
+		if b.bloomPs.CompareAndSwap(old, ps) {
+			return
+		}
+	}
+}
+
+// fillPays reports whether the rows to come earn back a fill, given that one
+// read of the build rows takes rangeTime. The other workers wait while the fill
+// reads them again and sets their bits, which takes up to about twice as long.
+// How much a row saves is not a constant: the bloom filter tests a run of equal
+// keys once, so on sorted keys it is about as fast as the bitmap. Without a
+// timed batch the fill does not pay.
+func (b *localDomainBitmap) fillPays(rangeTime time.Duration) bool {
+	saved := float64(b.listed.Load()-b.tested.Load()) * float64(b.bloomPs.Load()-localDomainBitmapPs) / 1000
+	return saved > 2*float64(rangeTime.Nanoseconds())*float64(b.workers)
 }
 
 // fillDue counts rows tested rows and reports whether the caller must fill.
@@ -283,8 +324,7 @@ func (p *LocalDomainProbe) fillDue(rows int64) bool {
 	if tested < localDomainFillAfter*b.rows || !b.claimed.CompareAndSwap(false, true) {
 		return false
 	}
-	ahead := localDomainFillAhead + localDomainFillAheadPerWorker*int64(b.workers)
-	if b.listed.Load()-tested < ahead*b.rows {
+	if b.listed.Load()-tested < localDomainFillAhead*b.rows {
 		b.state.Store(localDomainBloomOnly)
 		return false
 	}
@@ -356,8 +396,11 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 }
 
 // keyRange returns the range of the tables' keys, after checking that they are
-// the keys the bloom filter was given.
+// the keys the bloom filter was given. It stops at the first batch after which
+// the fill, at the speed so far, would not pay.
 func (p *LocalDomainProbe) keyRange(ctx context.Context, tables []localDomainTable) (base, nbits uint64, reason LocalDomainFillReason) {
+	b := &p.domain.bitmap
+	start, read := time.Now(), int64(0)
 	lo, hi, count := ^uint64(0), uint64(0), int64(0)
 	for _, t := range tables {
 		for _, bat := range t.table.GetBatches() {
@@ -373,15 +416,18 @@ func (p *LocalDomainProbe) keyRange(ctx context.Context, tables []localDomainTab
 			if !ok {
 				return 0, 0, LocalDomainFillKeyMismatch
 			}
-			if n == 0 {
-				continue
+			if n > 0 {
+				if vec.IsConst() {
+					n = vec.Length()
+				}
+				lo, hi, count = min(lo, l), max(hi, h), count+int64(n)
+				if !p.bitmapFits(hi - lo) {
+					return 0, 0, LocalDomainFillWideRange
+				}
 			}
-			if vec.IsConst() {
-				n = vec.Length()
-			}
-			lo, hi, count = min(lo, l), max(hi, h), count+int64(n)
-			if !p.bitmapFits(hi - lo) {
-				return 0, 0, LocalDomainFillWideRange
+			read += int64(vec.Length())
+			if all := float64(max(b.rows, read)) / float64(max(read, 1)); !b.fillPays(time.Duration(float64(time.Since(start)) * all)) {
+				return 0, 0, LocalDomainFillTooDear
 			}
 		}
 	}
