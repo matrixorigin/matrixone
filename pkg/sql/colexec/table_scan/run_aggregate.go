@@ -63,6 +63,7 @@ func NewRunAggregate(op RunAggregateOp, column int, arg, result types.Type) (Run
 		if arg.Oid != result.Oid || arg.Scale != result.Scale {
 			return agg, false
 		}
+		// typeswitch:partial the scan step leaves other types to the aggregation
 		switch arg.Oid {
 		case types.T_decimal64, types.T_date, types.T_datetime, types.T_timestamp, types.T_time:
 			return agg, true
@@ -89,6 +90,7 @@ func (a RunAggregate) fill(res, arg *vector.Vector, starts []int, count int) boo
 		}
 		return true
 	}
+	// typeswitch:partial NewRunAggregate admits only these types
 	switch arg.GetType().Oid {
 	case types.T_int8:
 		fillRuns[int8](a, res, arg, starts, count)

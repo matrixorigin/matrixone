@@ -81,3 +81,19 @@ func TestLeadingIntegerKeepsOrder(t *testing.T) {
 	_, ok := leadingInteger(encode(func(p *types.Packer) { p.EncodeInt32(1) }), types.T_int64)
 	require.False(t, ok)
 }
+
+func TestKeyRunsLookIsShort(t *testing.T) {
+	for _, c := range []struct {
+		scanBlocks, objects int
+		want                bool
+	}{
+		{keyRunMinBlocks - 1, 1, false},
+		{keyRunMinBlocks, 1, true},
+		{keyRunMinBlocks, keyRunMinBlocks * keyRunObjectsPerBlock, true},
+		{keyRunMinBlocks, keyRunMinBlocks*keyRunObjectsPerBlock + 1, false},
+		{1 << 30, keyRunMaxObjects, true},
+		{1 << 30, keyRunMaxObjects + 1, false},
+	} {
+		require.Equal(t, c.want, keyRunsWorthLook(c.scanBlocks, c.objects), "%+v", c)
+	}
+}

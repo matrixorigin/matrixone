@@ -28,9 +28,11 @@ import (
 const (
 	// keyRunMinBlocks is the smallest scan worth the look at all objects.
 	keyRunMinBlocks = 64
-	// keyRunMaxObjects bounds the time and the memory of that look, to about
-	// 1 ms and 1 MiB.
+	// keyRunMaxObjects bounds that look to about 1 ms. It counts all objects of
+	// the table, also those the snapshot does not see: the look passes them too.
 	keyRunMaxObjects = 16384
+	// keyRunObjectsPerBlock keeps the look short next to a small scan.
+	keyRunObjectsPerBlock = 16
 )
 
 // errKeyRunsUnknown ends the look at the objects early.
@@ -49,7 +51,7 @@ type keyRange struct {
 // next to each other. It uses only what is visible at the snapshot, never an
 // estimate, and returns nil when it cannot be sure.
 func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scanBlocks int) map[types.Objectid]struct{} {
-	if part == nil || scanBlocks < keyRunMinBlocks || part.ApproxInMemRows() != 0 {
+	if part == nil || part.ApproxInMemRows() != 0 || !keyRunsWorthLook(scanBlocks, part.ApproxDataObjectsNum()) {
 		return nil
 	}
 	def := tbl.tableDef
@@ -82,7 +84,7 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		// With more objects than blocks to read, the look could cost more than
 		// it saves.
 		zm := obj.SortKeyZoneMap()
-		if len(ranges) >= min(scanBlocks, keyRunMaxObjects) || !zm.IsInited() {
+		if len(ranges) >= scanBlocks || !zm.IsInited() {
 			return errKeyRunsUnknown
 		}
 		// A zone map cut to its fixed size only gets wider.
@@ -101,6 +103,12 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		return nil
 	}
 	return exclusiveKeyRanges(ranges)
+}
+
+// keyRunsWorthLook reports whether a look at all objects of the table is short
+// next to the scan of so many blocks.
+func keyRunsWorthLook(scanBlocks, objects int) bool {
+	return scanBlocks >= keyRunMinBlocks && objects <= min(scanBlocks*keyRunObjectsPerBlock, keyRunMaxObjects)
 }
 
 // exclusiveKeyRanges returns the sorted objects into whose range no other

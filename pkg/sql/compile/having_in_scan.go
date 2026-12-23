@@ -102,6 +102,11 @@ func runAggregate(expr *plan.Expr, scan *plan.Node) (agg table_scan.RunAggregate
 	id, _ := function.DecodeOverloadID(f.Func.Obj)
 	switch id {
 	case function.STARCOUNT:
+		// COUNT(*) has a literal here, but STARCOUNT(expr) computes expr, which
+		// could fail or warn.
+		if f.Args[0].GetLit() == nil && scanColumn(f.Args[0], scan) == nil {
+			return agg, false
+		}
 		return table_scan.NewRunAggregate(table_scan.RunCount, -1, types.Type{}, result)
 	case function.COUNT:
 		op = table_scan.RunCount

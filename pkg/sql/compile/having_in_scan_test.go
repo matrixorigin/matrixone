@@ -76,6 +76,9 @@ func TestGroupHavingOfScanShapes(t *testing.T) {
 		{"select l_orderkey from lineitem group by l_orderkey having max(l_comment) > 'a'", -1},
 		{"select l_orderkey, max(l_comment) from lineitem group by l_orderkey having count(*) > 3", -1},
 		{"select l_orderkey from lineitem group by l_orderkey having bit_xor(l_partkey) > 3", -1},
+		{"select l_orderkey from lineitem group by l_orderkey having starcount(l_partkey) > 1", 1},
+		{"select l_orderkey from lineitem group by l_orderkey having starcount(l_partkey + 9223372036854775806) > 1", -1},
+		{"select l_orderkey, starcount(l_partkey + 9223372036854775806) from lineitem group by l_orderkey having sum(l_quantity) > 300", -1},
 		{"select l_orderkey from lineitem group by l_orderkey having sum(l_quantity) / 2 > 3", -1},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
