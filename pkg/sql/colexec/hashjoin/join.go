@@ -556,6 +556,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeTrackBuildMatches = hashJoin.EmitUnmatchedBuild()
 	ctr.probeSingle = hashJoin.IsSingle()
 	ctr.probeLeftSingle = hashJoin.IsLeftSingle()
+	ctr.probeLeftUnique = leftUniqueJoin(hashJoin)
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
@@ -840,6 +841,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
 	batchMembership := hashJoin.ProbesBuildKeyOnly()
+	batchLeftUnique := ctr.probeLeftUnique && ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
+		len(areas) == 0 && !batchMembership
+	ctr.leftUniqueFirst, ctr.leftUniqueRows = ctr.lastIdx, 0
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -875,6 +879,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.vsIdx = 0
 				ctr.probeState = psBatchRow
 			} else {
+				if batchLeftUnique {
+					if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+						return err
+					}
+				}
 				ctr.resBat.AddRowCount(resRowCnt)
 				result.Batch = ctr.resBat
 				ctr.lastIdx = 0
@@ -889,6 +898,22 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 					return err
 				}
 				ctr.probeState = psNextBatch
+				continue
+			}
+			if batchLeftUnique {
+				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
+				if count == 0 {
+					break
+				}
+				if err = ctr.appendLeftUniqueChunk(hashJoin, resMP, count); err != nil {
+					return err
+				}
+				ctr.lastIdx += count
+				ctr.vsIdx += count
+				resRowCnt += count
+				if ctr.vsIdx == len(ctr.vs) {
+					ctr.probeState = psNextBatch
+				}
 				continue
 			}
 			if batchUnique || batchMembership {
@@ -1171,6 +1196,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			} else {
 				ctr.probeState = psNextBatch
 			}
+		}
+	}
+	if batchLeftUnique {
+		if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+			return err
 		}
 	}
 	ctr.resBat.AddRowCount(resRowCnt)

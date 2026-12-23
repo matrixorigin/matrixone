@@ -80,6 +80,82 @@ func TestUnionFromSourcesMatchesUnionOne(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+// A NullSource element appends a NULL, as UnionNull does: for every width, with
+// none, some and all elements NullSource, into a fresh and a reused
+// destination, and on the row-by-row path of another destination type.
+func TestUnionFromSourcesNullSource(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewSource(27))
+	appendWant := func(want *Vector, sources []*Vector, idx, rows []int64) {
+		for i := range idx {
+			if idx[i] == NullSource {
+				require.NoError(t, want.UnionNull(mp))
+			} else {
+				require.NoError(t, want.UnionOne(sources[idx[i]], rows[i], mp))
+			}
+		}
+	}
+	for _, typ := range gatherTestTypes {
+		sources := []*Vector{
+			unionMaskSource(t, rng, typ, 70, 0, mp),
+			unionMaskSource(t, rng, typ, 90, 0.3, mp),
+		}
+		s, ok := NewRowSources(sources)
+		require.True(t, ok)
+		for _, nullRate := range []float64{0, 0.1, 0.5, 1} {
+			for _, n := range []int{1, 63, 64, 65, 256} {
+				idx, rows := randomSourceIndexRows(rng, n, sources)
+				for i := range idx {
+					if rng.Float64() < nullRate {
+						idx[i], rows[i] = NullSource, int64(rng.Intn(1000))
+					}
+				}
+				dst := unionMaskSource(t, rng, typ, 5, 0.3, mp)
+				want, err := dst.Dup(mp)
+				require.NoError(t, err)
+				appendWant(want, sources, idx, rows)
+				require.NoError(t, dst.UnionFromSources(s, idx, rows, mp))
+				requireSameRows(t, want, dst)
+				if !typ.IsVarlen() {
+					// The zero value, as UnionNull writes, not stale bytes.
+					width := typ.TypeSize()
+					for i := range idx {
+						if idx[i] == NullSource {
+							at := (5 + i) * width
+							require.Equal(t, want.data[at:at+width], dst.data[at:at+width])
+						}
+					}
+				}
+				dst.CleanOnlyData()
+				want.CleanOnlyData()
+				appendWant(want, sources, idx, rows)
+				require.NoError(t, dst.UnionFromSources(s, idx, rows, mp))
+				requireSameRows(t, want, dst)
+				dst.Free(mp)
+				want.Free(mp)
+			}
+		}
+		for _, w := range sources {
+			w.Free(mp)
+		}
+	}
+
+	narrow := types.New(types.T_varchar, 20, 0)
+	wide := types.New(types.T_varchar, 65535, 0)
+	srcs := []*Vector{unionMaskSource(t, rng, narrow, 30, 0.3, mp)}
+	s, ok := NewRowSources(srcs)
+	require.True(t, ok)
+	idx, rows := []int64{0, NullSource, 0, NullSource}, []int64{3, 99, 29, 0}
+	dst, want := NewVec(wide, mp), NewVec(wide, mp)
+	require.NoError(t, dst.UnionFromSources(s, idx, rows, mp))
+	appendWant(want, srcs, idx, rows)
+	requireSameRows(t, want, dst)
+	dst.Free(mp)
+	want.Free(mp)
+	srcs[0].Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
 // Sources that need the general path are refused: nil, constant, DICT, or
 // of another type than the first.
 func TestNewRowSourcesRefuses(t *testing.T) {
@@ -198,7 +274,9 @@ func TestUnionFromSourcesErrors(t *testing.T) {
 	require.Error(t, dst.UnionFromSources(s, []int64{0}, nil, mp))
 	require.Error(t, dst.UnionFromSources(s, []int64{0}, []int64{0}, other))
 	require.Error(t, dst.UnionFromSources(s, []int64{1}, []int64{0}, mp))
-	require.Error(t, dst.UnionFromSources(s, []int64{-1}, []int64{0}, mp))
+	require.Error(t, dst.UnionFromSources(s, []int64{-2}, []int64{0}, mp))
+	// A NullSource row is not range checked, but its neighbours still are.
+	require.Error(t, dst.UnionFromSources(s, []int64{NullSource, 0}, []int64{7, 2}, mp))
 	require.Error(t, dst.UnionFromSources(s, []int64{0, 0}, []int64{0, 2}, mp))
 	require.Error(t, dst.UnionFromSources(s, []int64{0}, []int64{-1}, mp))
 	var empty RowSources

@@ -339,6 +339,35 @@ func copyFromElems(target []byte, width int, data []elemPtr, sources, rows []int
 	}
 }
 
+// gatherFromElemsOrNull is gatherFromElems where a NullSource element of
+// sources gets the zero value, as UnionNull writes.
+func gatherFromElemsOrNull[T any](target []byte, data []elemPtr, sources, rows []int64) {
+	var zero T
+	size := unsafe.Sizeof(zero)
+	dst := util.UnsafeSliceCastToLength[T](target, len(rows))
+	for i, src := range sources {
+		if src == NullSource {
+			dst[i] = zero
+			continue
+		}
+		dst[i] = *(*T)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*size))
+	}
+}
+
+// copyFromElemsOrNull is copyFromElems where a NullSource element of sources
+// gets zero bytes.
+func copyFromElemsOrNull(target []byte, width int, data []elemPtr, sources, rows []int64) {
+	w := uintptr(width)
+	for i, src := range sources {
+		to := target[i*width : (i+1)*width]
+		if src == NullSource {
+			clear(to)
+			continue
+		}
+		copy(to, unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*w)), width))
+	}
+}
+
 // The byte views below are the only place DICT code reinterprets memory; the
 // files that use them need not import unsafe.
 

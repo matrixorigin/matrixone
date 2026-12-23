@@ -183,6 +183,14 @@ type container struct {
 
 	skipProbe bool
 
+	// probeLeftUnique: a LEFT or left SINGLE join whose result columns all
+	// come from the probe or the build side (left_unique.go). With distinct
+	// build keys and no other condition, each probe row gives one output row.
+	probeLeftUnique bool
+	// The probe rows of the current result batch in left_unique.go's path:
+	// leftUniqueRows rows from leftUniqueFirst on.
+	leftUniqueFirst, leftUniqueRows int
+
 	mp *message.JoinMap
 
 	rightRowsMatched *bitmap.Bitmap
