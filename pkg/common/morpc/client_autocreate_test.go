@@ -128,16 +128,7 @@ func TestCreateQueueFullReturnsLocalCongestion(t *testing.T) {
 	// deterministic and no worker can drain it between observation and send.
 	congested := newClientGCManager()
 	congested.createC = make(chan createRequest, 1)
-	c.mu.Lock()
-	occupiedGeneration := c.backendGenerationLocked("occupied")
-	occupiedState := newBackendCreateState(occupiedGeneration)
-	c.mu.creating["occupied"] = occupiedState
-	c.mu.Unlock()
-	congested.createC <- createRequest{
-		c:       c,
-		backend: "occupied",
-		state:   occupiedState,
-	}
+	require.True(t, triggerCreateForTest(congested, c, "occupied"))
 
 	var pingErr error
 	func() {
@@ -239,16 +230,7 @@ func TestHalfOpenCreateQueueCongestionReleasesProbe(t *testing.T) {
 				congested := newClientGCManager()
 				congested.createC = make(chan createRequest, congestion.queueSize)
 				if congestion.fillQueue {
-					c.mu.Lock()
-					generation := c.backendGenerationLocked("occupied")
-					state := newBackendCreateState(generation)
-					c.mu.creating["occupied"] = state
-					c.mu.Unlock()
-					congested.createC <- createRequest{
-						c:       c,
-						backend: "occupied",
-						state:   state,
-					}
+					require.True(t, triggerCreateForTest(congested, c, "occupied"))
 				}
 
 				original := c.gcManager

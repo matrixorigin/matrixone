@@ -16,6 +16,7 @@ package queryservice
 
 import (
 	"context"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -49,6 +50,23 @@ func (s *queryService) handleSetProtocolVersion() func(ctx context.Context, req 
 		resp.SetProtocolVersion = &query.SetProtocolVersionResponse{
 			Version: req.SetProtocolVersion.Version,
 		}
+		return nil
+	}
+}
+
+// handleSetVectorIndexFreshnessInterval overrides this CN's vector/fulltext2 index cache cross-CN
+// freshness sweep cadence. IntervalNs<=0 restores the default. Sys-admin/test knob (mo_ctl),
+// process-local and not persisted.
+func (s *queryService) handleSetVectorIndexFreshnessInterval() func(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
+	return func(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
+		ns := req.SetVectorIndexFreshnessInterval.IntervalNs
+		if ns < 0 || (ns > 0 && ns < int64(time.Second)) {
+			return moerr.NewInternalError(ctx, "invalid vector index freshness interval")
+		}
+		if !runtime.SetVectorIndexStaleCheckInterval(time.Duration(ns)) {
+			return moerr.NewInternalError(ctx, "vector index cache unavailable")
+		}
+		resp.SetVectorIndexFreshnessInterval = query.SetVectorIndexFreshnessIntervalResponse{IntervalNs: ns}
 		return nil
 	}
 }
