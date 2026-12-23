@@ -153,10 +153,23 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		var directDateErr *mysql.MySQLError
-		err = conn.QueryRowContext(ctx, "SELECT JSON_DEPTH(CAST('2024-02-29' AS DATE))").Scan(new(int64))
-		require.ErrorAs(t, err, &directDateErr)
-		require.Contains(t, directDateErr.Message, "Invalid data type for JSON data")
+		for _, tc := range []struct {
+			query string
+			code  uint16
+		}{
+			{"SELECT JSON_DEPTH(1)", 3146},
+			{"SELECT JSON_DEPTH(CAST('1' AS BINARY))", 3144},
+			{"SELECT JSON_DEPTH(CAST('2024-02-29' AS DATE))", 3146},
+			{"SELECT JSON_DEPTH('not-json')", 3141},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				var mysqlErr *mysql.MySQLError
+				err := conn.QueryRowContext(ctx, tc.query).Scan(new(int64))
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, "22032", string(mysqlErr.SQLState[:]))
+			})
+		}
 
 		stmt, err := conn.PrepareContext(ctx, "SELECT JSON_DEPTH(?) AS result")
 		require.NoError(t, err)
@@ -168,20 +181,21 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 			reuse     bool
 			depth     int64
 			null      bool
+			errorCode uint16
 			errorText string
 		}{
-			{"text", `{"a":[1]}`, byte(defines.MYSQL_TYPE_STRING), false, 3, false, ""},
-			{"text-reuse", `[]`, byte(defines.MYSQL_TYPE_STRING), true, 1, false, ""},
-			{"integer", int64(42), byte(defines.MYSQL_TYPE_LONGLONG), false, 0, false, "Invalid data type for JSON data"},
-			{"integer-reuse", int64(43), byte(defines.MYSQL_TYPE_LONGLONG), true, 0, false, "Invalid data type for JSON data"},
-			{"blob", []byte(`{"a":[1]}`), byte(defines.MYSQL_TYPE_BLOB), false, 0, false, "Invalid data type for JSON data"},
-			{"blob-reuse", []byte(`[]`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
-			{"null-with-cached-blob", nil, byte(defines.MYSQL_TYPE_BLOB), true, 0, true, ""},
-			{"blob-after-null", []byte(`{}`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
-			{"date", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), false, 0, false, "Invalid data type for JSON data"},
-			{"date-reuse", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), true, 0, false, "Invalid data type for JSON data"},
-			{"malformed-text", `not-json`, byte(defines.MYSQL_TYPE_STRING), false, 0, false, "Invalid JSON text in argument 1 to function json_depth"},
-			{"text-recovery", `{"a":{"b":[1]}}`, byte(defines.MYSQL_TYPE_STRING), true, 4, false, ""},
+			{"text", `{"a":[1]}`, byte(defines.MYSQL_TYPE_STRING), false, 3, false, 0, ""},
+			{"text-reuse", `[]`, byte(defines.MYSQL_TYPE_STRING), true, 1, false, 0, ""},
+			{"integer", int64(42), byte(defines.MYSQL_TYPE_LONGLONG), false, 0, false, 3146, "Invalid data type for JSON data"},
+			{"integer-reuse", int64(43), byte(defines.MYSQL_TYPE_LONGLONG), true, 0, false, 3146, "Invalid data type for JSON data"},
+			{"blob", []byte(`{"a":[1]}`), byte(defines.MYSQL_TYPE_BLOB), false, 0, false, 3144, "CHARACTER SET 'binary'"},
+			{"blob-reuse", []byte(`[]`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, 3144, "CHARACTER SET 'binary'"},
+			{"null-with-cached-blob", nil, byte(defines.MYSQL_TYPE_BLOB), true, 0, true, 0, ""},
+			{"blob-after-null", []byte(`{}`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, 3144, "CHARACTER SET 'binary'"},
+			{"date", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), false, 0, false, 3146, "Invalid data type for JSON data"},
+			{"date-reuse", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), true, 0, false, 3146, "Invalid data type for JSON data"},
+			{"malformed-text", `not-json`, byte(defines.MYSQL_TYPE_STRING), false, 0, false, 3141, "Invalid JSON text in argument 1 to function json_depth"},
+			{"text-recovery", `{"a":{"b":[1]}}`, byte(defines.MYSQL_TYPE_STRING), true, 4, false, 0, ""},
 		}
 		for _, tc := range cases {
 			// Stop the sequence on failure: subsequent steps depend on cached types.
@@ -198,18 +212,12 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 				observed := wire.observed
 				wire.mu.Unlock()
 				require.True(t, observed, "expected EXECUTE packet was not sent")
-				if tc.errorText != "" {
+				if tc.errorCode != 0 {
 					var mysqlErr *mysql.MySQLError
 					require.ErrorAs(t, err, &mysqlErr)
 					require.Contains(t, mysqlErr.Message, tc.errorText)
-					if tc.typ == byte(defines.MYSQL_TYPE_DATE) {
-						require.Equal(t, directDateErr.Number, mysqlErr.Number)
-						require.Equal(t, directDateErr.SQLState, mysqlErr.SQLState)
-					}
-					if tc.name == "malformed-text" {
-						require.EqualValues(t, 3141, mysqlErr.Number)
-						require.Equal(t, "22032", string(mysqlErr.SQLState[:]))
-					}
+					require.Equal(t, tc.errorCode, mysqlErr.Number)
+					require.Equal(t, "22032", string(mysqlErr.SQLState[:]))
 					return
 				}
 				require.NoError(t, err)
