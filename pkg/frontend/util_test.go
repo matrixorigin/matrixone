@@ -1722,7 +1722,7 @@ func Test_mysqlColDef2PlanResultColDefSavedDiff(t *testing.T) {
 func Test_convertRowsIntoBatchSavedDiff(t *testing.T) {
 	pool := mpool.MustNewZero()
 	defer mpool.DeleteMPool(pool)
-	var cols []Column
+	cols := make([]Column, 0, 3)
 	for _, typ := range []types.Type{types.T_json.ToType(), types.T_bit.ToType(), types.T_blob.ToType()} {
 		col := new(MysqlColumn)
 		require.NoError(t, setMysqlColumnTypeInfo(context.Background(), typ, col))
