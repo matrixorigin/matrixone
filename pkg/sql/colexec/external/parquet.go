@@ -374,6 +374,12 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options
 				ctx:      param.Ctx,
 				param:    param,
 			}
+			if s3, ok := fs.(*fileservice.S3FS); ok {
+				baseReader.versioned, err = s3.OpenCachedReaderAt(param.Ctx, readPath, fileSize)
+				if err != nil {
+					return err
+				}
+			}
 			r = baseReader
 			// A LOAD must use the same generation as its footer, including
 			// when the FileService has a cached reader for another generation.
@@ -385,7 +391,7 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options
 				h.hiveDataReader = &hiveParquetDataReader{ReaderAt: baseReader}
 				r = h.hiveDataReader
 			}
-			if shouldReadAheadParquetRanges(param) {
+			if baseReader.versioned != nil || shouldReadAheadParquetRanges(param) {
 				r = &parquetRangeReadAheadReaderAt{
 					reader:   baseReader,
 					fileSize: fileSize,

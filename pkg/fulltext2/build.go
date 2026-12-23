@@ -155,6 +155,7 @@ func BuildSegmentFromDocs(id string, pkType int32, docs []Doc, tok tokenizer.Tok
 			ntok++
 		}
 		s.docLen[ord] = ntok
+		s.maxDocLen = max(s.maxDocLen, ntok)
 	}
 
 	terms := assembleTerms(global, s.docLen, bo.positionFree)
@@ -207,6 +208,7 @@ func BuildSegmentFromTokenized(id string, pkType int32, docs []TokenizedDoc, opt
 			addPosting(global, w, int64(ord), pos)
 		}
 		s.docLen[ord] = int32(len(d.Terms))
+		s.maxDocLen = max(s.maxDocLen, s.docLen[ord])
 	}
 
 	terms := assembleTerms(global, s.docLen, bo.positionFree)
