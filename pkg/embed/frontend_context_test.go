@@ -60,6 +60,19 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
 			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
 		}
+		for i, tc := range []struct{ suffix, want string }{
+			{" -- WITH LOCAL CHECK OPTION\n;", "NONE"},
+			{" WITH /*policy*/ LOCAL CHECK OPTION", "LOCAL"},
+			{" # WITH CHECK OPTION\n;", "NONE"},
+		} {
+			name := fmt.Sprintf("comment%d", i)
+			body := "SELECT i FROM demo_index_plain WHERE '/*text*/'='/*text*/'"
+			exec("CREATE VIEW " + name + " AS " + body + tc.suffix)
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, tc.want, option)
+			require.Equal(t, body, def)
+		}
 		exec("create table string_filter(i int, code varchar(20))")
 		for j, gap := range []string{"", " "} {
 			name := fmt.Sprintf("literal%d", j)
