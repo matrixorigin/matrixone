@@ -192,7 +192,7 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 
 // Rank sources with a potential improving move by load, then UUID. Group
 // their candidate sessions in one pass and select the first feasible pair.
-func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, active bool) (string, string) {
+func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, now time.Time, active bool) (string, string) {
 	counts := p.total
 	if active {
 		counts = p.active
@@ -209,7 +209,8 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 	groupsBySource := make(map[string]map[LabelHash]struct{})
 	var sources []string
 	for _, s := range p.sessions {
-		if counts[s.source]-floor < 2 || (active && s.requests < minRequests) || (!active && s.requests != 0) {
+		if counts[s.source]-floor < 2 || (active && s.requests < minRequests) || (!active && s.requests != 0) ||
+			s.t.migrationDeferred(now) || s.t.hasTransferIntent() {
 			continue
 		}
 		groups := groupsBySource[s.source]
@@ -276,7 +277,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot, cold := r.loadPair(p, limits, minRequests, true)
+	hot, cold := r.loadPair(p, limits, minRequests, now, true)
 	if cold != "" {
 		if prev.hot != hot || prev.cold != cold {
 			return poolHistory{hot: hot, cold: cold}
@@ -292,7 +293,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot, cold = r.loadPair(p, limits, minRequests, false)
+	hot, cold = r.loadPair(p, limits, minRequests, now, false)
 	if cold == "" {
 		return poolHistory{}
 	}

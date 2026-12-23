@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,13 +186,14 @@ func testLoadAwareHotSessions(t *testing.T, total, active []int, target, idleTar
 	}
 }
 
-func addLoadAwareTestSession(t *testing.T, r *rebalancer, node string, hash LabelHash, requests uint64) {
+func addLoadAwareTestSession(t *testing.T, r *rebalancer, node string, hash LabelHash, requests uint64) *tunnel {
 	cn := &CNServer{uuid: node, hash: hash}
 	tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
 	tu.mu.started = true
 	tu.mu.sc = &mockServerConn{cn: cn}
 	tu.completed.Store(requests)
 	r.connManager.connect(cn, tu)
+	return tu
 }
 
 type loadAwareTestGroup struct {
@@ -209,7 +212,7 @@ func TestLoadAwareTiedSources(t *testing.T) {
 		t.Run("active eligible "+eligible, func(t *testing.T) {
 			// Both sources have two active sessions. Only eligible can move
 			// to c: g1 is at its limit there, but g2 has room.
-			testLoadAwareSources(t, true, eligible, "", []loadAwareTestGroup{
+			testLoadAwareSources(t, true, eligible, "", nil, []loadAwareTestGroup{
 				{blocked, "g1", 2, 10}, {blocked, "g2", 2, 0},
 				{eligible, "g2", 2, 10}, {eligible, "g2", 2, 0},
 				{"c", "g1", 2, 0}, {"c", "g2", 2, 0},
@@ -218,30 +221,30 @@ func TestLoadAwareTiedSources(t *testing.T) {
 		t.Run("idle eligible "+eligible, func(t *testing.T) {
 			// Both sources have two connections, but blocked's occasional
 			// requests qualify for neither active nor idle migration.
-			testLoadAwareSources(t, false, eligible, "", []loadAwareTestGroup{
+			testLoadAwareSources(t, false, eligible, "", nil, []loadAwareTestGroup{
 				{blocked, "g", 2, 1}, {eligible, "g", 2, 0},
 			})
 		})
 	}
 	t.Run("active source UUID tie", func(t *testing.T) {
-		testLoadAwareSources(t, true, "a", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, true, "a", "", nil, []loadAwareTestGroup{
 			{"a", "g", 2, 10}, {"b", "g", 2, 10},
 		})
 	})
 	t.Run("idle source UUID tie", func(t *testing.T) {
-		testLoadAwareSources(t, false, "a", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, false, "a", "", nil, []loadAwareTestGroup{
 			{"a", "g", 2, 0}, {"b", "g", 2, 0},
 		})
 	})
 	t.Run("no feasible active source", func(t *testing.T) {
-		testLoadAwareSources(t, true, "", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, true, "", "", nil, []loadAwareTestGroup{
 			{"a", "g1", 2, 10}, {"b", "g2", 2, 10},
 			{"a", "g3", 2, 0}, {"b", "g3", 2, 0},
 			{"c", "g1", 2, 0}, {"c", "g2", 2, 0},
 		})
 	})
 	t.Run("no idle source", func(t *testing.T) {
-		testLoadAwareSources(t, false, "", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, false, "", "", nil, []loadAwareTestGroup{
 			{"a", "g", 2, 1}, {"b", "g", 2, 1},
 		})
 	})
@@ -271,26 +274,70 @@ func TestLoadAwareRankedSources(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("fallback to feasible source", func(t *testing.T) {
-				testLoadAwareSources(t, tc.active, "b", "", tc.groups)
+				testLoadAwareSources(t, tc.active, "b", "", nil, tc.groups)
 			})
 			t.Run("destination unavailable", func(t *testing.T) {
-				testLoadAwareSources(t, tc.active, "", "c", tc.groups)
+				testLoadAwareSources(t, tc.active, "", "c", nil, tc.groups)
 			})
 		})
 	}
 	t.Run("prefer busier active source", func(t *testing.T) {
-		testLoadAwareSources(t, true, "b", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, true, "b", "", nil, []loadAwareTestGroup{
 			{"a", "g", 2, 10}, {"b", "g", 3, 10},
 		})
 	})
 	t.Run("prefer busier idle source", func(t *testing.T) {
-		testLoadAwareSources(t, false, "b", "", []loadAwareTestGroup{
+		testLoadAwareSources(t, false, "b", "", nil, []loadAwareTestGroup{
 			{"a", "g", 2, 0}, {"b", "g", 3, 0},
 		})
 	})
 }
 
-func testLoadAwareSources(t *testing.T, active bool, source, unavailable string, groups []loadAwareTestGroup) {
+func TestLoadAwareDeferredSources(t *testing.T) {
+	deferUntilActivity := func(tu *tunnel) {
+		tu.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
+	}
+	deferForRetry := func(tu *tunnel) {
+		tu.deferMigration(moerr.GetOkExpectedMigrationPolicyChanged(), time.Now())
+	}
+	pendDrain := func(tu *tunnel) {
+		tu.transferIntent.Store(uint32(transferByScaling))
+	}
+	for _, tc := range []struct {
+		name, source, unavailable string
+		active                    bool
+		setState                  func(*tunnel)
+	}{
+		{name: "idle deferred", source: "b", setState: deferUntilActivity},
+		{name: "idle destination unavailable", unavailable: "c", setState: deferUntilActivity},
+		{name: "idle activity restores eligibility", source: "a", setState: func(tu *tunnel) {
+			deferUntilActivity(tu)
+			tu.observeMigrationClientActivity(frontend.COM_QUERY)
+		}},
+		{name: "active deferred", active: true, source: "b", setState: deferForRetry},
+		{name: "active deferral expired", active: true, source: "a", setState: func(tu *tunnel) {
+			tu.deferMigration(moerr.GetOkExpectedMigrationPolicyChanged(), time.Now().Add(-migrationRetryInterval))
+		}},
+		{name: "idle pending drain", source: "b", setState: pendDrain},
+		{name: "active pending drain", active: true, source: "b", setState: pendDrain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Total counts are 3/2/0. In the idle case only one of a's
+			// three sessions could move before imposing the deferral.
+			groups := []loadAwareTestGroup{{"a", "g", 2, 1}, {"a", "g", 1, 0}, {"b", "g", 2, 0}}
+			if tc.active {
+				groups = []loadAwareTestGroup{{"a", "g", 3, 10}, {"b", "g", 2, 10}}
+			}
+			testLoadAwareSources(t, tc.active, tc.source, tc.unavailable, func(tu *tunnel, g loadAwareTestGroup) {
+				if g.node == "a" && (tc.active || g.requests == 0) {
+					tc.setState(tu)
+				}
+			}, groups)
+		})
+	}
+}
+
+func testLoadAwareSources(t *testing.T, active bool, source, unavailable string, configure func(*tunnel, loadAwareTestGroup), groups []loadAwareTestGroup) {
 	m := newConnManager()
 	q := make(chan transferRequest, 8)
 	r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
@@ -304,14 +351,28 @@ func testLoadAwareSources(t *testing.T, active bool, source, unavailable string,
 	ids := []string{"a", "b", "c"}
 	id := poolKey(ids)
 	p := newPoolLoad(ids)
+	expectedSessions := 0
+	expectedTotal := map[string]int{"a": 0, "b": 0, "c": 0}
+	expectedActive := map[string]int{"a": 0, "b": 0, "c": 0}
 	for _, g := range groups {
+		expectedSessions += g.count
+		expectedTotal[g.node] += g.count
+		if g.requests >= 2 {
+			expectedActive[g.node] += g.count
+		}
 		for range g.count {
-			addLoadAwareTestSession(t, r, g.node, g.hash, g.requests)
+			tu := addLoadAwareTestSession(t, r, g.node, g.hash, g.requests)
+			if configure != nil {
+				configure(tu, g)
+			}
 		}
 	}
 	for _, s := range m.loadSessions(m.rebalanceCutoff()) {
 		p.add(s, 2)
 	}
+	require.Len(t, p.sessions, expectedSessions, "deferred or pending sessions still contribute to load")
+	require.Equal(t, expectedTotal, p.total)
+	require.Equal(t, expectedActive, p.active)
 	history := r.balancePool(id, p, poolHistory{}, 2)
 	for _, s := range p.sessions {
 		require.Nil(t, s.t.activeMove.Load(), "active moves require two observations")
