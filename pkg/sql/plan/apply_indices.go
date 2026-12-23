@@ -6054,6 +6054,10 @@ func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
 	tag := scan.BindingTags[0]
 	builder.addNameByColRef(tag, scan.TableDef)
 	sourceTag := source.BindingTags[0]
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[tag] = alias
+		return
+	}
 	var tableName string
 	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
 		if binding := ctx.bindingByTag[sourceTag]; binding != nil {
@@ -6122,6 +6126,7 @@ func (builder *QueryBuilder) trySpatialIndexOnlyScan(idxDef *IndexDef, node *pla
 		newFilterList = append(newFilterList, replaceColumnsForExpr(DeepCopyExpr(filter), spatialColMap))
 	}
 
+	builder.inheritScanTableAlias(node.BindingTags[0], idxTag)
 	idxScanInfo := plan.IndexScanInfo{
 		IsIndexScan:    true,
 		IndexName:      idxDef.IndexName,

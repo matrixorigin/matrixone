@@ -11611,6 +11611,7 @@ func TestSpatialIndexOnlyScanInheritsOrderHints(t *testing.T) {
 	require.NoError(t, builder.recordIndexHints(scanID, tableDef, []*tree.IndexHint{{
 		HintType: tree.HintIgnore, HintScope: tree.HintForOrderBy, IndexNames: []string{"idx_g"},
 	}}))
+	builder.scanTableAliasByTag[tag] = "u"
 	registerMockIndexTable(t, builder, idxDef.IndexTableName)
 
 	idxScanID := builder.trySpatialIndexOnlyScan(
@@ -11620,6 +11621,7 @@ func TestSpatialIndexOnlyScanInheritsOrderHints(t *testing.T) {
 	require.NotEqual(t, int32(-1), idxScanID)
 	idxScan := builder.qry.Nodes[idxScanID]
 	require.Equal(t, "idx_g", idxScan.IndexScanInfo.IndexName)
+	require.Equal(t, "u", builder.scanProjectColRef([2]int32{idxScan.BindingTags[0], 0}, 0).TblName)
 	require.False(t, builder.regularIndexScanAllowedByOrderHints(idxScan))
 }
 

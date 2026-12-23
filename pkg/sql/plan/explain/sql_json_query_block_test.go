@@ -1810,6 +1810,58 @@ func buildRealSQLJSONIndexPlan(t *testing.T, ctx *sqlJSONIndexPlannerContext, sq
 	return q, decoded
 }
 
+func TestBuildSQLJSONPlanRealLateGroupFetchAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, column, reference string
+	}{
+		{"plain", "wide", "u.wide"},
+		{"quoted_dotted", "wide.col", "u.`wide.col`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newSQLJSONIndexPlannerContext(t)
+			table := ctx.tables["index_hint_t"]
+			table.Indexes = nil
+			col := table.Cols[2]
+			col.Name, col.OriginName = tc.column, tc.column
+			col.Typ = plan.Type{Id: int32(types.T_varchar), Width: 128}
+			delete(table.Name2ColIndex, "b")
+			table.Name2ColIndex[tc.column] = 2
+			stats := ctx.stats[table.TblId]
+			stats.NdvMap[tc.column] = stats.TableCnt
+			stats.SizeMap[tc.column] = uint64(stats.TableCnt) * 128
+			stats.DataTypeMap[tc.column] = uint64(types.T_varchar)
+
+			sql := "SELECT u.id, " + tc.reference + ", SUM(v.id) AS total FROM index_hint_t u " +
+				"JOIN index_hint_t v ON u.id=v.a GROUP BY u.id, " + tc.reference + " ORDER BY total DESC LIMIT 1"
+			q, decoded := buildRealSQLJSONIndexPlan(t, ctx, sql)
+			reachable := requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+			var fetch *plan.Node
+			for _, node := range reachable {
+				if node.LateGroupFetch {
+					require.Nil(t, fetch)
+					fetch = node
+				}
+			}
+			require.NotNil(t, fetch, "the optimizer must choose late group fetch")
+			require.Equal(t, plan.Node_TABLE_SCAN, fetch.NodeType)
+			require.Len(t, fetch.ProjectList, 2)
+			for _, expr := range fetch.ProjectList {
+				col := expr.GetCol()
+				require.NotNil(t, col)
+				require.Equal(t, "u", col.TblName)
+			}
+			require.Nil(t, decoded.QueryBlock.Table)
+			require.Len(t, decoded.QueryBlock.NestedLoop, 3)
+			aliases := make([]string, 0, len(decoded.QueryBlock.NestedLoop))
+			for _, entry := range decoded.QueryBlock.NestedLoop {
+				require.NotNil(t, entry.Table)
+				aliases = append(aliases, entry.Table.TableName)
+			}
+			require.Equal(t, []string{"u", "v", "u"}, aliases)
+		})
+	}
+}
+
 func TestExplainTextRealCoveringIndexScan(t *testing.T) {
 	ctx := newSQLJSONIndexPlannerContext(t)
 	for _, tc := range []struct {

@@ -414,6 +414,14 @@ func qualifiedColumnTableName(name, column string) string {
 	return ""
 }
 
+// inheritScanTableAlias preserves the logical SQL binding when a scan gets a
+// fresh tag, independently of the physical names registered for its columns.
+func (builder *QueryBuilder) inheritScanTableAlias(sourceTag, targetTag int32) {
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[targetTag] = alias
+	}
+}
+
 func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
 	return &plan.ColRef{
 		RelPos:  0,
