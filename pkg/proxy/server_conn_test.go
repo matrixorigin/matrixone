@@ -964,43 +964,11 @@ func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
 	})
 }
 
-func TestCNServerConnectClosesSessionOnInvalidSalt(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-
-	accepted := make(chan net.Conn, 1)
-	acceptErr := make(chan error, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			acceptErr <- err
-			return
-		}
-		accepted <- conn
-	}()
-
-	cn := &CNServer{
-		addr: listener.Addr().String(),
-		salt: []byte("invalid"),
-	}
+func TestCNServerConnectRejectsInvalidSaltBeforeDial(t *testing.T) {
+	cn := &CNServer{addr: "127.0.0.1:0", salt: []byte("invalid")}
 	session, err := cn.Connect(nil, time.Second)
 	require.Nil(t, session)
 	require.ErrorContains(t, err, "salt is empty")
-
-	var backend net.Conn
-	select {
-	case backend = <-accepted:
-	case err := <-acceptErr:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "backend did not accept proxy connection")
-	}
-	defer backend.Close()
-	require.NoError(t, backend.SetReadDeadline(time.Now().Add(time.Second)))
-	n, readErr := backend.Read(make([]byte, 1))
-	require.Zero(t, n)
-	require.ErrorIs(t, readErr, io.EOF)
 }
 
 func TestServerConnExecStmtContextInterruptsSessionTimeout(t *testing.T) {
