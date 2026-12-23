@@ -1,0 +1,178 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlintegration
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMCAPSQL(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists mcap_sql")
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(query string) sql.Result {
+			t.Helper()
+			result, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+			return result
+		}
+		count := func(query string, expected int) {
+			t.Helper()
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n), query)
+			require.Equal(t, expected, n, query)
+		}
+		fail := func(query, expected string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.ErrorContains(t, err, expected, query)
+		}
+		dir := t.TempDir()
+		for _, name := range []string{"direct", "none", "zstd", "lz4", "routing/a", "routing/b", "routing/z", "routing/matched/a"} {
+			data, err := os.ReadFile(filepath.Join("..", "..", "sql", "colexec", "external", "testdata", "mcap", name+".mcap"))
+			require.NoError(t, err)
+			output := filepath.Join(dir, name+".mcap")
+			require.NoError(t, os.MkdirAll(filepath.Dir(output), 0700))
+			require.NoError(t, os.WriteFile(output, data, 0600))
+		}
+		source := func(pattern string) string {
+			return fmt.Sprintf("infile {'filepath'='%s','format'='mcap'", filepath.Join(dir, pattern))
+		}
+		exec("create database mcap_sql")
+		exec("use mcap_sql")
+		exec("create external table speeds(speed int,mcap_log_time bigint unsigned,mcap_publish_time bigint unsigned,mcap_sequence int unsigned,pose json,s varchar(10),nullable int,missing int) " + source("*.mcap") + ",'topic'='/speed'}")
+		count("select count(*) from speeds", 8)
+		count("select count(*) from speeds where speed=17 and mcap_sequence=4294967295 and mcap_publish_time-mcap_log_time=100 and mcap_log_time>=9007199254740993 and json_extract(pose,'$.x[0]')=1 and nullable is null and missing is null", 4)
+		count("select count(*) from speeds where speed=18 and mcap_sequence=0 and mcap_publish_time-mcap_log_time=199 and pose is null and s='' and nullable is null and missing is null", 4)
+		exec("create external table direct_speed(speed int) " + source("direct.mcap") + ",'topic'='/speed'}")
+		count("select count(*) from direct_speed", 2)
+		exec("create external table invalid_scalar(s int) " + source("direct.mcap") + ",'topic'='/speed'}")
+		var invalid int
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select s from invalid_scalar").Scan(&invalid), "MCAP")
+		exec("create external table camera(mcap_data varbinary(3)) " + source("*.mcap") + ",'topic'='/camera'}")
+		count("select count(*) from camera where hex(mcap_data)='00FF30' and length(mcap_data)=3", 4)
+		count("select count(*) from camera where length(mcap_data)=0 and mcap_data is not null", 4)
+		exec("create external table narrow(mcap_data varbinary(2)) " + source("direct.mcap") + ",'topic'='/camera'}")
+		var raw string
+		require.ErrorContains(t, conn.QueryRowContext(ctx, "select hex(mcap_data) from narrow").Scan(&raw), "MCAP")
+		exec("create external table empty_stream(speed int) " + source("*.mcap") + ",'topic'='/absent'}")
+		count("select count(*) from empty_stream", 0)
+		var name, show string
+		require.NoError(t, conn.QueryRowContext(ctx, "show create table direct_speed").Scan(&name, &show))
+		exec(strings.Replace(show, "direct_speed", "replayed_speed", 1))
+		count("select count(*) from replayed_speed", 2)
+
+		exec("create table dst_speed(id bigint auto_increment primary key,speed int not null,k int default 7,g int generated always as (speed+1) stored,index idx_g(g))")
+		exec("create table dst_camera(id bigint auto_increment primary key,mcap_data blob)")
+		exec("create table dst_empty(speed int)")
+		exec("create table one_speed(speed int)")
+		exec("create table one_camera(mcap_data blob)")
+		load := "load data " + source("*.mcap") + "}"
+		result := exec(load + " into table dst_speed from '/speed' (speed), into table dst_camera from '/camera' (mcap_data), into table dst_empty from '/empty'")
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 16, affected)
+		id, err := result.LastInsertId()
+		require.NoError(t, err)
+		require.Zero(t, id)
+		count("select count(*) from dst_speed where k=7 and g=speed+1 and g in (18,19)", 8)
+		count("select count(*) from dst_empty", 0)
+		exec(load + " into table one_speed from '/speed'")
+		exec(load + " into table one_camera from '/camera'")
+		count("select count(*) from one_speed where speed in (17,18)", 8)
+		count("select count(*) from one_camera where hex(mcap_data)='00FF30'", 4)
+		count("select count(*) from dst_camera where hex(mcap_data)='00FF30'", 4)
+		count("select count(*) from dst_camera where length(mcap_data)=0", 4)
+		fail(load+" into table dst_speed from '/speed' (speed), into table dst_empty from '/absent'", "missing topic")
+		count("select count(*) from dst_speed", 8)
+		count("select count(*) from dst_empty", 0)
+		exec("load data " + source("*.mcap") + ",'allow_missing'='true'} into table dst_speed from '/speed' (speed), into table dst_empty from '/absent'")
+		count("select count(*) from dst_speed", 16)
+		exec("create table reject_rows(speed int, constraint chk_speed check(speed<17))")
+		fail(load+" into table dst_camera from '/camera' (mcap_data), into table reject_rows from '/speed'", "chk_speed")
+		count("select count(*) from dst_camera", 8)
+		count("select count(*) from reject_rows", 0)
+		fail("load data "+source("absent*.mcap")+",'allow_missing'='true'} into table dst_empty from '/empty'", "the file does not exist")
+		exec("begin")
+		exec("load data " + source("direct.mcap") + "} into table dst_empty from '/speed'")
+		count("select count(*) from dst_empty", 2)
+		exec("rollback")
+		count("select count(*) from dst_empty", 0)
+
+		// Distinct topics are distributed across recordings. Their same-named
+		// fields have different destination types. The final file has no rows.
+		exec("create table route_a(x decimal(10,2) unsigned)")
+		exec("create table route_b(x varchar(10))")
+		exec("create table route_empty(x int)")
+		exec("create table matched_only(x int)")
+		routed := "load data " + source("routing/*.mcap") + "} into table route_a from '/a', into table route_b from '/b', into table route_empty from '/empty'"
+		result = exec(routed)
+		affected, err = result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, affected)
+		count("select count(*) from route_a where x=5", 1)
+		count("select count(*) from route_b where x='five'", 1)
+		count("select count(*) from route_empty", 0)
+		exec("load data " + source("routing/matched/*.mcap") + "} into table matched_only from '/a'")
+		count("select count(*) from matched_only where x=5", 1)
+		fail(routed+", into table matched_only from '/absent'", "missing topic")
+		count("select count(*) from route_a", 1)
+		count("select count(*) from route_b", 1)
+
+		// Re-resolve the glob at execute time and reject a missing topic.
+		exec("prepare routed_load from '" + strings.ReplaceAll(routed, "'", "''") + "'")
+		require.NoError(t, os.Remove(filepath.Join(dir, "routing", "b.mcap")))
+		fail("execute routed_load", "missing topic")
+		count("select count(*) from route_a", 1)
+		count("select count(*) from route_b", 1)
+		exec("deallocate prepare routed_load")
+
+		// A glob with one file during PREPARE must still match a later
+		// addition, and an empty set must fail even with allow_missing.
+		prepared := "load data " + source("routing/matched/*.mcap") + ",'allow_missing'='true'} into table matched_only from '/a'"
+		exec("prepare one_match from '" + strings.ReplaceAll(prepared, "'", "''") + "'")
+		original := filepath.Join(dir, "routing", "matched", "a.mcap")
+		added := filepath.Join(dir, "routing", "matched", "added.mcap")
+		data, err := os.ReadFile(original)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(added, data, 0600))
+		exec("execute one_match")
+		count("select count(*) from matched_only", 3)
+		require.NoError(t, os.Remove(original))
+		require.NoError(t, os.Remove(added))
+		fail("execute one_match", "the file does not exist")
+		count("select count(*) from matched_only", 3)
+		exec("deallocate prepare one_match")
+	})
+}

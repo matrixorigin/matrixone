@@ -37,3 +37,12 @@ The `/speed` rows have the following independent expected values.
 second. `missing` is absent in both. Both columns must be SQL NULL for both
 rows. The reference values are asserted in `reader_mcap_test.go` through
 External and an instrumented FileService.
+
+The `routing/` recordings use the same independent writer. `a.mcap`
+declares `/a` and one message `{"x":5}`, together with an unselected
+malformed JSON message. `b.mcap` declares `/b` and one message
+`{"x":"five"}`, plus an empty declaration `/empty`. `z.mcap` has a
+declaration for an unrelated topic and no messages. The
+`routing/matched/a.mcap` control contains only the selected `/a` message.
+These recordings test cross-file presence, heterogeneous destination types,
+an unselected channel, and a final valid recording with no selected rows.

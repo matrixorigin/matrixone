@@ -3436,7 +3436,12 @@ func StatFile(param *tree.ExternParam) error {
 
 // readDirEntries pushes to l the paths of the entries of the directory prefix that match
 // pattern, files if last and directories otherwise, and to l2 the sizes of the files.
-func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List) error {
+func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List, mcapBudget *int) error {
+	if mcapBudget != nil {
+		if err := param.Ctx.Err(); err != nil {
+			return err
+		}
+	}
 	fs, readPath, err := GetForETLWithType(param, prefix)
 	if err != nil {
 		return err
@@ -3452,6 +3457,11 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 		if err != nil {
 			return err
 		}
+		if mcapBudget != nil {
+			if err := param.Ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if entry.IsDir != last {
 			matched, err := path.Match(pattern, entry.Name)
 			if err != nil {
@@ -3460,13 +3470,19 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			name := path.Join(prefix, entry.Name)
-			l.PushBack(name)
+			matchedPath := path.Join(prefix, entry.Name)
+			if mcapBudget != nil {
+				if l.Len() >= 65536 || len(matchedPath) > *mcapBudget {
+					return moerr.NewInvalidInput(param.Ctx, "MCAP file list limit")
+				}
+				*mcapBudget -= len(matchedPath)
+			}
+			l.PushBack(matchedPath)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
 				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
 					if id, ok := s3.ListedObjectIdentity(entry); ok {
-						param.ParquetLoadIdentities[name] = id
+						param.ParquetLoadIdentities[matchedPath] = id
 					}
 				}
 			}
@@ -3508,14 +3524,22 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 		l.PushBack(pathDir[0])
 	}
 
+	var mcapBudget *int
+	if param.Format == tree.MCAP {
+		remaining := 16<<20 - len(l.Front().Value.(string))
+		mcapBudget = &remaining
+	}
 	for i := 1; i < len(pathDir); i++ {
 		length := l.Len()
 		for j := 0; j < length; j++ {
 			prefix := l.Front().Value.(string)
-			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2); err != nil {
+			l.Remove(l.Front())
+			if mcapBudget != nil {
+				*mcapBudget += len(prefix)
+			}
+			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2, mcapBudget); err != nil {
 				return nil, nil, err
 			}
-			l.Remove(l.Front())
 		}
 	}
 	length := l.Len()

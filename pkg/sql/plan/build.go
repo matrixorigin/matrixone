@@ -467,26 +467,28 @@ func bindAndOptimizeLoadQuery(ctx CompilerContext, stmt *tree.Load, isPrepareStm
 	if err != nil {
 		return nil, err
 	}
-	if mcapParam != nil {
-		return nil, moerr.NewNotSupported(ctx.GetContext(), "MCAP LOAD planning is not yet available")
-	}
-
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
-	rootId, err := builder.bindLoad(stmt, bindCtx)
-	if err != nil {
-		if moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
-			return buildLoad(stmt, ctx, isPrepareStmt)
+	if mcapParam != nil {
+		if err = builder.bindMCAPLoad(stmt, mcapParam, bindCtx); err != nil {
+			return nil, err
 		}
-		return nil, err
+	} else {
+		rootId, err := builder.bindLoad(stmt, bindCtx)
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
+				return buildLoad(stmt, ctx, isPrepareStmt)
+			}
+			return nil, err
+		}
+		builder.qry.Steps = append(builder.qry.Steps, rootId)
 	}
 	ctx.SetViews(bindCtx.views)
 
-	builder.qry.Steps = append(builder.qry.Steps, rootId)
 	builder.skipStats = skipStats
 	query, err := builder.createQuery()
 	if err != nil {

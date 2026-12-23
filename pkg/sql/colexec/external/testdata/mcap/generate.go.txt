@@ -41,4 +41,30 @@ func main() {
         check(w.WriteMessage(&mcap.Message{ChannelID:camera,Data:nil}))
         check(w.Close()); check(f.Close())
     }
+    // Route declarations spread across files, with a trailing empty recording.
+    routing := filepath.Join(os.Args[1], "routing")
+    check(os.MkdirAll(routing, 0700))
+    writeRouteFile(filepath.Join(routing, "a.mcap"), "/a", `{"x":5}`, true, false)
+    writeRouteFile(filepath.Join(routing, "b.mcap"), "/b", `{"x":"five"}`, false, true)
+    writeRouteFile(filepath.Join(routing, "z.mcap"), "/unused", "", false, false)
+    check(os.MkdirAll(filepath.Join(routing, "matched"), 0700))
+    writeRouteFile(filepath.Join(routing, "matched", "a.mcap"), "/a", `{"x":5}`, false, false)
+}
+
+func writeRouteFile(path, topic, payload string, extra, empty bool) {
+    f, err := os.Create(path); check(err)
+    w, err := mcap.NewWriter(f, &mcap.WriterOptions{IncludeCRC:true}); check(err)
+    check(w.WriteHeader(&mcap.Header{Library:"mcap-fixture"}))
+    check(w.WriteChannel(&mcap.Channel{ID:1,Topic:topic,MessageEncoding:"json"}))
+    if payload != "" {
+        check(w.WriteMessage(&mcap.Message{ChannelID:1,Data:[]byte(payload)}))
+    }
+    if extra {
+        check(w.WriteChannel(&mcap.Channel{ID:2,Topic:"/unselected",MessageEncoding:"json"}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:2,Data:[]byte(`{"malformed":`)}))
+    }
+    if empty {
+        check(w.WriteChannel(&mcap.Channel{ID:3,Topic:"/empty",MessageEncoding:"json"}))
+    }
+    check(w.Close()); check(f.Close())
 }

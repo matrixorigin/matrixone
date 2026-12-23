@@ -3453,6 +3453,14 @@ func buildCreateTable(
 		}
 		if stmt.Param.HasMCAPOptions() {
 			stmt.Param.Format = tree.MCAP
+			for _, col := range createTable.TableDef.Cols {
+				if col.Hidden {
+					continue
+				}
+				if err := ValidateMCAPColumn(ctx.GetContext(), strings.ToLower(col.Name), col.Typ); err != nil {
+					return nil, err
+				}
+			}
 		}
 		for i := 0; i < len(stmt.Param.Option); i += 2 {
 			switch strings.ToLower(stmt.Param.Option[i]) {
