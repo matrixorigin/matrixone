@@ -8302,6 +8302,11 @@ func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	switch {
 	case node.Limit != nil && node.Offset == nil && len(node.OrderBy) > 0: // top
+		if plan2.ContainsVolatileFunction(node.Limit) {
+			// Local and global Top operators each evaluate their limit. Keep a
+			// side-effecting expression on one merged Limit owner instead.
+			return c.compileLimit(node, c.compileOrder(node, ss))
+		}
 		return c.compileTop(node, node.Limit, ss)
 
 	case node.Limit == nil && node.Offset == nil && len(node.OrderBy) > 0: // top
@@ -8707,18 +8712,19 @@ func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileLimitWithFoundRowsDrain(node *plan.Node, ss []*Scope, drainOnly bool) []*Scope {
-	if c.ownsFoundRows(node) || drainOnly {
+	singleVolatileOwner := plan2.ContainsVolatileFunction(node.Limit) && !c.IsSingleScope(ss)
+	if c.ownsFoundRows(node) || drainOnly || singleVolatileOwner {
 		// Keep FOUND_ROWS-aware Limits on the coordinator. Installing them on
 		// producer scopes would either publish partial counts from local workers
-		// or stop a producer before the downstream owner observes EOF. Merging the
-		// complete producer streams first gives draining and publication one
-		// deterministic coordinator path.
+		// or stop a producer before the downstream owner observes EOF. A volatile
+		// limit also needs one owner: every producer-local operator would otherwise
+		// evaluate the expression again. Merge first for one deterministic path.
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 		arg := constructLimit(node)
 		if c.ownsFoundRows(node) {
 			arg.WithFoundRows(true)
-		} else {
+		} else if drainOnly {
 			arg.WithFoundRowsDrain(true)
 		}
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
