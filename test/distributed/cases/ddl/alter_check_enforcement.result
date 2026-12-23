@@ -1,0 +1,207 @@
+drop database if exists alter_check_regression;
+create database alter_check_regression;
+use alter_check_regression;
+create table stock (id int primary key, qty int, cap int, constraint qty_ok check (qty >= 0), constraint cap_ok check (cap <= 10));
+insert into stock values (1, 4, 5), (2, null, null);
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    YES
+insert into stock values (3, -1, 5);
+constraint violation: Check constraint 'qty_ok' is violated
+alter table stock alter check QTY_OK not enforced;
+insert into stock values (3, -1, 5);
+update stock set qty = -2 where id = 1;
+insert into stock values (4, 1, 20);
+constraint violation: Check constraint 'cap_ok' is violated
+alter table stock alter check missing_check enforced;
+Check constraint 'missing_check' is not found in the table.
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    NO
+create table stock_copy like stock;
+insert into stock_copy values (1, -2, 4);
+select qty from stock_copy;
+qty
+-2
+alter table stock alter check qty_ok enforced;
+constraint violation: Check constraint 'qty_ok' is violated
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    NO
+select id, qty from stock order by id;
+id    qty
+1    -2
+2    null
+3    -1
+update stock set qty = abs(qty);
+alter table stock alter constraint qty_ok enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'stock' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    YES
+update stock set qty = -1 where id = 1;
+constraint violation: Check constraint 'qty_ok' is violated
+insert into stock values (4, -1, 1);
+constraint violation: Check constraint 'qty_ok' is violated
+select id, qty from stock order by id;
+id    qty
+1    2
+2    null
+3    1
+create table rename_ok (id int primary key, a int, constraint c check (a > 0) not enforced);
+insert into rename_ok values (1, 1);
+alter table rename_ok alter check c enforced, rename to rename_ok_t2, comment = 'copied';
+select table_name, table_comment from information_schema.tables where table_schema = 'alter_check_regression' and table_name = 'rename_ok_t2';
+table_name    table_comment
+rename_ok_t2    copied
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'rename_ok_t2' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+c    YES
+create table rename_fail (id int primary key, a int, constraint c check (a > 0) not enforced);
+insert into rename_fail values (1, -1);
+alter table rename_fail alter check c enforced, rename to rename_fail_t2;
+constraint violation: Check constraint 'c' is violated
+select table_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name in ('rename_fail', 'rename_fail_t2') and constraint_type = 'CHECK' order by table_name;
+table_name    enforced
+rename_fail    NO
+select id, a from rename_fail;
+id    a
+1    -1
+drop table rename_ok_t2;
+drop table rename_fail;
+create table serial_stock(id int auto_increment primary key, qty int, constraint c check (qty > 0));
+insert into serial_stock(qty) values (1);
+alter table serial_stock alter check c not enforced, algorithm=inplace;
+insert into serial_stock(qty) values (-1);
+select id, qty from serial_stock order by id;
+id    qty
+1    1
+2    -1
+create table inline_stock(id int primary key, qty int check(qty > 0) not enforced);
+insert into inline_stock values (1, -1);
+select qty from inline_stock;
+qty
+-1
+create table partition_copy (id int, a int, constraint c check (a > 0) not enforced) partition by hash(id) partitions 2;
+insert into partition_copy values (1, 1), (2, 1);
+alter table partition_copy alter check c enforced, rename to partition_copy_t2;
+select m.table_name AS table_name, p.partition_table_name AS partition_table_name
+from mo_catalog.mo_partition_metadata m join mo_catalog.mo_partition_tables p on m.table_id = p.primary_table_id
+where m.database_name = 'alter_check_regression' order by m.table_name, p.partition_table_name;
+table_name    partition_table_name
+partition_copy_t2    %!%p0%!%partition_copy_t2
+partition_copy_t2    %!%p1%!%partition_copy_t2
+select table_name, partition_name from information_schema.partitions
+where table_schema = 'alter_check_regression' and table_name = 'partition_copy_t2' order by partition_name;
+table_name    partition_name
+partition_copy_t2    p0
+partition_copy_t2    p1
+show create table partition_copy_t2;
+Table    Create Table
+partition_copy_t2    CREATE TABLE `partition_copy_t2` (\n  `id` int DEFAULT NULL,\n  `a` int DEFAULT NULL,\n  CONSTRAINT `c` CHECK (`a` > 0)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`id`) partitions 2
+insert into partition_copy_t2 values (3, -1);
+constraint violation: Check constraint 'c' is violated
+insert into partition_copy_t2 values (3, 1);
+alter table partition_copy_t2 add column b int;
+select m.table_name AS table_name, p.partition_table_name AS partition_table_name
+from mo_catalog.mo_partition_metadata m join mo_catalog.mo_partition_tables p on m.table_id = p.primary_table_id
+where m.database_name = 'alter_check_regression' order by m.table_name, p.partition_table_name;
+table_name    partition_table_name
+partition_copy_t2    %!%p0%!%partition_copy_t2
+partition_copy_t2    %!%p1%!%partition_copy_t2
+show create table partition_copy_t2;
+Table    Create Table
+partition_copy_t2    CREATE TABLE `partition_copy_t2` (\n  `id` int DEFAULT NULL,\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  CONSTRAINT `c` CHECK (`a` > 0)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`id`) partitions 2
+drop table partition_copy_t2;
+create table partition_copy_fail (id int, a int, constraint c check (a > 0) not enforced) partition by hash(id) partitions 2;
+insert into partition_copy_fail values (1, -1);
+alter table partition_copy_fail alter check c enforced, rename to partition_copy_fail_t2;
+constraint violation: Check constraint 'c' is violated
+select m.table_name AS table_name, p.partition_table_name AS partition_table_name
+from mo_catalog.mo_partition_metadata m join mo_catalog.mo_partition_tables p on m.table_id = p.primary_table_id
+where m.database_name = 'alter_check_regression' order by m.table_name, p.partition_table_name;
+table_name    partition_table_name
+partition_copy_fail    %!%p0%!%partition_copy_fail
+partition_copy_fail    %!%p1%!%partition_copy_fail
+select table_name, partition_name from information_schema.partitions
+where table_schema = 'alter_check_regression' and table_name in ('partition_copy_fail', 'partition_copy_fail_t2') order by table_name, partition_name;
+table_name    partition_name
+partition_copy_fail    p0
+partition_copy_fail    p1
+select table_name, enforced from information_schema.table_constraints
+where table_schema = 'alter_check_regression' and table_name in ('partition_copy_fail', 'partition_copy_fail_t2') and constraint_type = 'CHECK';
+table_name    enforced
+partition_copy_fail    NO
+insert into partition_copy_fail values (2, -1);
+create table copy_option_boundaries (id int auto_increment primary key, a int, constraint c check (a > 0) not enforced);
+alter table copy_option_boundaries alter check c enforced, auto_increment = 20000;
+insert into copy_option_boundaries (a) values (1);
+select id, a from copy_option_boundaries;
+id    a
+20000    1
+insert into copy_option_boundaries (a) values (-1);
+constraint violation: Check constraint 'c' is violated
+show create table copy_option_boundaries;
+Table    Create Table
+copy_option_boundaries    CREATE TABLE `copy_option_boundaries` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `a` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `c` CHECK (`a` > 0)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+create table tiny_signed (id tinyint auto_increment primary key, a int, constraint c check (a > 0));
+alter table tiny_signed alter check c not enforced;
+alter table tiny_signed alter check c enforced;
+alter table tiny_signed alter check c enforced;
+insert into tiny_signed (a) values (1);
+select tiny_signed.id, tc.enforced from tiny_signed join information_schema.table_constraints tc
+on tc.table_schema = 'alter_check_regression' and tc.table_name = 'tiny_signed' and tc.constraint_name = 'c';
+id    enforced
+1    YES
+create table tiny_unsigned (id tinyint unsigned auto_increment primary key, a int, constraint c check (a > 0) not enforced);
+alter table tiny_unsigned alter check c enforced;
+alter table tiny_unsigned alter check c enforced;
+insert into tiny_unsigned (a) values (1);
+select tiny_unsigned.id, tc.enforced from tiny_unsigned join information_schema.table_constraints tc
+on tc.table_schema = 'alter_check_regression' and tc.table_name = 'tiny_unsigned' and tc.constraint_name = 'c';
+id    enforced
+1    YES
+create table tiny_bad (id tinyint auto_increment primary key, a int, constraint c check (a > 0) not enforced);
+insert into tiny_bad (a) values (-1);
+alter table tiny_bad alter check c enforced;
+constraint violation: Check constraint 'c' is violated
+select enforced from information_schema.table_constraints
+where table_schema = 'alter_check_regression' and table_name = 'tiny_bad' and constraint_name = 'c';
+enforced
+NO
+create table compound_check (id int primary key, qty int, cap int, constraint qty_ok check (qty >= 0) not enforced, constraint cap_ok check (cap <= 10));
+insert into compound_check values (1, -1, 5);
+alter table compound_check alter check qty_ok enforced, alter check cap_ok not enforced;
+constraint violation: Check constraint 'qty_ok' is violated
+insert into compound_check values (2, 1, 20);
+constraint violation: Check constraint 'cap_ok' is violated
+update compound_check set qty = 1;
+alter table compound_check alter check qty_ok enforced, alter check cap_ok not enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'compound_check' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    NO
+qty_ok    YES
+insert into compound_check values (2, -1, 5);
+constraint violation: Check constraint 'qty_ok' is violated
+insert into compound_check values (2, 1, 20);
+delete from compound_check where id = 2;
+alter table compound_check alter check cap_ok enforced, alter check qty_ok not enforced;
+select constraint_name, enforced from information_schema.table_constraints where table_schema = 'alter_check_regression' and table_name = 'compound_check' and constraint_type = 'CHECK' order by constraint_name;
+constraint_name    enforced
+cap_ok    YES
+qty_ok    NO
+insert into compound_check values (2, -1, 5);
+insert into compound_check values (3, 1, 20);
+constraint violation: Check constraint 'cap_ok' is violated
+create table tiny_copy (id tinyint auto_increment primary key, a int, constraint c check (a > 0) not enforced);
+alter table tiny_copy alter check c enforced, auto_increment = 20;
+insert into tiny_copy (a) values (1);
+select id, a from tiny_copy;
+id    a
+20    1
+insert into tiny_copy (a) values (-1);
+constraint violation: Check constraint 'c' is violated
+drop database alter_check_regression;

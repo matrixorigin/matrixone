@@ -15,6 +15,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -31,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -38,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 )
@@ -99,13 +103,19 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		te := mock_executor.NewMockTxnExecutor(ctrl)
 		commitTS := timestamp.Timestamp{PhysicalTime: 17}
 		expectDeleteSQL(t, exec, te, 1, commitTS, nil)
-		waiter := client.NewTimestampWaiter(runtime.DefaultRuntime().Logger())
-		defer waiter.Close()
-		waiter.NotifyLatestCommitTS(timestamp.Timestamp{PhysicalTime: 16})
+		// The waiter belongs to this synctest bubble. The production
+		// timestamp waiter pools channels across transactions, which cannot
+		// cross bubble boundaries when this test runs with -count > 1.
+		applied := make(chan struct{})
 		waitStarted := make(chan timestamp.Timestamp, 2)
 		store := &sqlStore{exec: exec, waitLogtail: func(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
 			waitStarted <- ts
-			return waiter.GetTimestamp(ctx, ts)
+			select {
+			case <-applied:
+				return ts, nil
+			case <-ctx.Done():
+				return timestamp.Timestamp{}, ctx.Err()
+			}
 		}}
 		s := &service{store: store}
 		s.mu.destroyed = map[uint64]deleteCtx{42: {tableID: 42, accountID: 12}}
@@ -142,7 +152,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		_, err = s.getCommittedTableCache(t.Context(), 42)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
-		waiter.NotifyLatestCommitTS(commitTS)
+		close(applied)
 		synctest.Wait()
 		s.mu.Lock()
 		_, guarded = s.mu.destroyed[42]
@@ -256,6 +266,7 @@ type testTxnOperator struct {
 	// snapshotTS is used to simulate transaction snapshot timestamp
 	snapshotTS                      timestamp.Timestamp
 	requireAutoIncrEpochFenceCommit bool
+	mode                            txn.TxnMode
 }
 
 func (tTxnOp *testTxnOperator) RequireAutoIncrEpochFenceCommit() {
@@ -281,7 +292,7 @@ func (tTxnOp *testTxnOperator) IsSnapOp() bool {
 }
 
 func (tTxnOp *testTxnOperator) Txn() txn.TxnMeta {
-	return txn.TxnMeta{}
+	return txn.TxnMeta{Mode: tTxnOp.mode}
 }
 
 func (tTxnOp *testTxnOperator) TxnOptions() txn.TxnOptions {
@@ -634,6 +645,7 @@ func TestAllocateWithValidCommitTS(t *testing.T) {
 }
 
 func Test_Allocate_Retry_When_Rows_Count_Invalid(t *testing.T) {
+	runtime.RunTest((&testLockService{}).GetConfig().ServiceID, func(runtime.Runtime) {})
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -693,6 +705,7 @@ func Test_Allocate_Retry_When_Rows_Count_Invalid(t *testing.T) {
 }
 
 func Test_Allocate_Retry_When_AffectedRows_Invalid(t *testing.T) {
+	runtime.RunTest((&testLockService{}).GetConfig().ServiceID, func(runtime.Runtime) {})
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -835,14 +848,26 @@ func TestSQLStoreGetColumnsMarksInternalFakePK(t *testing.T) {
 						types.T_uint64.ToType(),
 						types.T_uint64.ToType(),
 						types.T_bool.ToType(),
+						catalog.MoColumnsTypes[catalog.MO_COLUMNS_ATTTYP_IDX],
+						types.T_varchar.ToType(),
 					}, mp)
-				memRes.NewBatchWithRowCount(2)
-				require.NoError(t, executor.AppendStringRows(memRes, 0, []string{"id", catalog.FakePrimaryKeyColName}))
-				require.NoError(t, executor.AppendFixedRows(memRes, 1, []int32{0, 1}))
-				require.NoError(t, executor.AppendFixedRows(memRes, 2, []uint64{0, 0}))
-				require.NoError(t, executor.AppendFixedRows(memRes, 3, []uint64{1, 1}))
-				require.NoError(t, executor.AppendFixedRows(memRes, 4, []bool{fakePKHidden, fakePKHidden}))
-				return memRes.GetResult(), nil
+				memRes.NewBatchWithRowCount(3)
+				require.NoError(t, executor.AppendStringRows(memRes, 0, []string{"id", catalog.FakePrimaryKeyColName, "legacy"}))
+				require.NoError(t, executor.AppendFixedRows(memRes, 1, []int32{0, 1, 2}))
+				require.NoError(t, executor.AppendFixedRows(memRes, 2, []uint64{0, 0, 10}))
+				require.NoError(t, executor.AppendFixedRows(memRes, 3, []uint64{1, 1, 1}))
+				require.NoError(t, executor.AppendFixedRows(memRes, 4, []bool{fakePKHidden, fakePKHidden, fakePKHidden}))
+				tiny := types.T_int8.ToType()
+				tinyType, err := tiny.Marshal()
+				require.NoError(t, err)
+				wide := types.T_uint64.ToType()
+				wideType, err := wide.Marshal()
+				require.NoError(t, err)
+				require.NoError(t, executor.AppendBytesRows(memRes, 5, [][]byte{tinyType, wideType, nil}))
+				require.NoError(t, executor.AppendStringRows(memRes, 6, []string{"renamed_id", catalog.FakePrimaryKeyColName, ""}))
+				result := memRes.GetResult()
+				result.Batches[0].Vecs[5].GetNulls().Add(2)
+				return result, nil
 			},
 			nil,
 		)
@@ -859,16 +884,21 @@ func TestSQLStoreGetColumnsMarksInternalFakePK(t *testing.T) {
 	// hidden fake primary key present: the __mo_fake_pk_col row is internal,
 	// the user column is not.
 	cols := run(t, true)
-	require.Len(t, cols, 2)
+	require.Len(t, cols, 3)
+	require.False(t, cols[2].onDemand)
+	require.Equal(t, "legacy", cols[2].sqlName())
 	require.Equal(t, "id", cols[0].ColName)
+	require.Equal(t, "renamed_id", cols[0].sqlName())
 	require.False(t, cols[0].isInternal)
+	require.True(t, cols[0].onDemand)
+	require.False(t, cols[1].onDemand)
 	require.Equal(t, catalog.FakePrimaryKeyColName, cols[1].ColName)
 	require.True(t, cols[1].isInternal)
 
 	// no hidden fake primary key: a user-visible column named __mo_fake_pk_col
 	// is NOT internal and must still surface (#29903 P2-1).
 	cols = run(t, false)
-	require.Len(t, cols, 2)
+	require.Len(t, cols, 3)
 	require.False(t, cols[0].isInternal)
 	require.False(t, cols[1].isInternal)
 }
@@ -890,6 +920,8 @@ func TestSQLStoreGetColumnsOwnershipFromReplacementTable(t *testing.T) {
 					types.T_uint64.ToType(),
 					types.T_uint64.ToType(),
 					types.T_bool.ToType(),
+					catalog.MoColumnsTypes[catalog.MO_COLUMNS_ATTTYP_IDX],
+					types.T_varchar.ToType(),
 				}, mp)
 			memRes.NewBatchWithRowCount(1)
 			require.NoError(t, executor.AppendStringRows(memRes, 0, []string{catalog.FakePrimaryKeyColName}))
@@ -897,6 +929,11 @@ func TestSQLStoreGetColumnsOwnershipFromReplacementTable(t *testing.T) {
 			require.NoError(t, executor.AppendFixedRows(memRes, 2, []uint64{1}))
 			require.NoError(t, executor.AppendFixedRows(memRes, 3, []uint64{1}))
 			require.NoError(t, executor.AppendFixedRows(memRes, 4, []bool{true}))
+			typ := types.T_uint64.ToType()
+			raw, err := typ.Marshal()
+			require.NoError(t, err)
+			require.NoError(t, executor.AppendBytesRows(memRes, 5, [][]byte{raw}))
+			require.NoError(t, executor.AppendStringRows(memRes, 6, []string{catalog.FakePrimaryKeyColName}))
 			return memRes.GetResult(), nil
 		},
 		nil,
@@ -912,4 +949,251 @@ func TestSQLStoreGetColumnsOwnershipFromReplacementTable(t *testing.T) {
 	require.Contains(t, executedSQLs[0], "where table_id = 10 ")
 	require.Contains(t, executedSQLs[1], "att_relname_id = 20 ")
 	require.Contains(t, executedSQLs[1], "where table_id = 10 ")
+}
+
+func TestSQLStoreAllocationStopsOnRollbackFailure(t *testing.T) {
+	runtime.RunTest((&testLockService{}).GetConfig().ServiceID, func(runtime.Runtime) {
+		ctrl := gomock.NewController(t)
+		exec := mock_executor.NewMockSQLExecutor(ctrl)
+		te := mock_executor.NewMockTxnExecutor(ctrl)
+		te.EXPECT().Txn().Return(&testTxnOperator{})
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(executor.Result{}, nil)
+		rollbackErr := errors.New("rollback failed")
+		exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, body func(executor.TxnExecutor) error, _ executor.Options) error {
+				err := body(te)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+				return errors.Join(err, rollbackErr)
+			})
+		s := &sqlStore{exec: exec, ls: &testLockService{}}
+		ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+		_, _, _, err := s.Allocate(ctx, 1, "id", 1, nil)
+		require.ErrorIs(t, err, rollbackErr)
+		require.False(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+	})
+}
+
+// A stale optimistic snapshot still contains the row deleted by a peer.
+// Model the TN rejecting its write at commit, then require a fresh retry
+// which sees the deletion. This exercises satisfied and raising minima
+// and generated reservations through the same independent transaction path.
+func TestSQLStoreOptimisticRetiredCounter(t *testing.T) {
+	runtime.RunTest((&testLockService{}).GetConfig().ServiceID, func(rt runtime.Runtime) {
+		for _, mode := range []string{"satisfied", "raising", "allocate"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+				ctrl := gomock.NewController(t)
+				exec := mock_executor.NewMockSQLExecutor(ctrl)
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				attempt := 0
+				exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).Times(5).DoAndReturn(
+					func(_ context.Context, body func(executor.TxnExecutor) error, opts executor.Options) error {
+						attempt++
+						require.False(t, opts.HasExistsTxn())
+						op := &testTxnOperator{}
+						wrote := false
+						te := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+							if strings.HasPrefix(sql, "select offset, step") {
+								if attempt > 1 {
+									return executor.Result{}, nil
+								}
+								memRes := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+								memRes.NewBatchWithRowCount(1)
+								require.NoError(t, executor.AppendFixedRows(memRes, 0, []uint64{9}))
+								require.NoError(t, executor.AppendFixedRows(memRes, 1, []uint64{1}))
+								return memRes.GetResult(), nil
+							}
+							wrote = true
+							require.Equal(t, 1, attempt)
+							require.Contains(t, sql, "and offset = 9")
+							switch mode {
+							case "satisfied":
+								require.Contains(t, sql, "set offset = 9")
+							case "raising":
+								require.Contains(t, sql, "set offset = 12")
+							case "allocate":
+								require.Contains(t, sql, "set offset = 10")
+							}
+							return executor.Result{AffectedRows: 1}, nil
+						}, op)
+						if attempt > 1 {
+							require.False(t, opts.MinCommittedTS().IsEmpty())
+						}
+						if err := body(te); err != nil {
+							return err
+						}
+						// A read-only transaction succeeds on the stale
+						// snapshot; the conditional write forces TN validation.
+						if wrote {
+							return moerr.NewTxnWWConflictNoCtx(10, "id")
+						}
+						return nil
+					})
+				store := &sqlStore{exec: exec, ls: &testLockService{}}
+				var err error
+				switch mode {
+				case "satisfied":
+					err = store.UpdateMinValue(ctx, 10, "id", 5, nil)
+				case "raising":
+					err = store.UpdateMinValue(ctx, 10, "id", 12, nil)
+				case "allocate":
+					_, _, _, err = store.Allocate(ctx, 10, "id", 1, nil)
+				}
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			})
+		}
+	})
+}
+
+func TestSQLStoreOptimisticMixedBatchOverflow(t *testing.T) {
+	sid := (&testLockService{}).GetConfig().ServiceID
+	runtime.RunTest(sid, func(runtime.Runtime) {
+		rollbackErr := errors.New("rollback failed")
+		for _, tc := range []struct {
+			name        string
+			retired     bool
+			owner       bool
+			pessimistic bool
+			rollbackErr error
+			attempts    int
+			code        uint16
+		}{
+			{name: "retired", retired: true, attempts: 5, code: moerr.ErrTxnNeedRetryWithDefChanged},
+			{name: "live", attempts: 2, code: moerr.ErrOutOfRange},
+			{name: "owner", owner: true, attempts: 1, code: moerr.ErrOutOfRange},
+			{name: "pessimistic", pessimistic: true, attempts: 1, code: moerr.ErrOutOfRange},
+			{name: "rollback failure", rollbackErr: rollbackErr, attempts: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 5*time.Second)
+				defer cancel()
+				ctrl := gomock.NewController(t)
+				exec := mock_executor.NewMockSQLExecutor(ctrl)
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				op := &testTxnOperator{}
+				if tc.pessimistic {
+					op.mode = txn.TxnMode_Pessimistic
+				}
+				var owner client.TxnOperator
+				if tc.owner {
+					owner = op
+				}
+				attempt := 0
+				exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).Times(tc.attempts).DoAndReturn(
+					func(_ context.Context, body func(executor.TxnExecutor) error, opts executor.Options) error {
+						attempt++
+						assert.Equal(t, tc.owner, opts.HasExistsTxn())
+						assert.Equal(t, attempt == 1, opts.MinCommittedTS().IsEmpty())
+						te := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+							assert.True(t, strings.HasPrefix(sql, "select offset, step"), sql)
+							if tc.retired && attempt > 1 {
+								return executor.Result{}, nil
+							}
+							res := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+							res.NewBatchWithRowCount(1)
+							if err := executor.AppendFixedRows(res, 0, []uint64{math.MaxInt8}); err != nil {
+								return executor.Result{}, err
+							}
+							if err := executor.AppendFixedRows(res, 1, []uint64{1}); err != nil {
+								return executor.Result{}, err
+							}
+							return res.GetResult(), nil
+						}, op)
+						err := body(te)
+						assert.Error(t, err)
+						if tc.rollbackErr != nil {
+							return errors.Join(err, tc.rollbackErr)
+						}
+						return err
+					})
+				store := &sqlStore{exec: exec, ls: &testLockService{}}
+				a := newValueAllocator(sid, store)
+				defer a.close()
+				col, err := newColumnCache(ctx, sid, 1,
+					AutoColumn{ColName: "id", Step: 1, onDemand: true},
+					Config{}, true, a, owner)
+				require.NoError(t, err)
+				vec := vector.NewVec(types.T_int8.ToType())
+				defer vec.Free(mp)
+				require.NoError(t, vector.AppendFixed(vec, int8(0), true, mp))
+				require.NoError(t, vector.AppendFixed(vec, int8(1), false, mp))
+
+				ids, err := col.insertAutoValues(ctx, 1, vec, 2, owner)
+				require.Equal(t, GeneratedIDs{}, ids)
+				if tc.rollbackErr != nil {
+					require.ErrorIs(t, err, tc.rollbackErr)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+				}
+				require.Equal(t, tc.attempts, attempt)
+				_, authoritative := col.reclaimUnusedOffset(math.MaxInt8, false)
+				require.False(t, authoritative)
+			})
+		}
+	})
+}
+
+func TestSQLStoreTraceEnabledRetirementProgress(t *testing.T) {
+	sid := (&testLockService{}).GetConfig().ServiceID
+	runtime.RunTest(sid, func(rt runtime.Runtime) {
+		tracer, err := trace.NewService(t.TempDir(), sid, nil, rt.Clock(), nil,
+			trace.WithEnable(true, nil), trace.WithBufferSize(8))
+		require.NoError(t, err)
+		defer tracer.Close()
+		rt.SetGlobalVariables(runtime.TxnTraceService, tracer)
+		defer rt.CompareAndDeleteGlobalVariables(runtime.TxnTraceService, tracer)
+		require.True(t, tracer.Enabled(trace.FeatureTraceTxn))
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 5*time.Second)
+		defer cancel()
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		started, release := make(chan struct{}), make(chan struct{})
+		var pause atomic.Bool
+		store := &sqlStore{ls: &testLockService{}, exec: executor.NewMemExecutor2(
+			func(sql string) (executor.Result, error) {
+				if strings.Contains(sql, "table_id = 1 ") {
+					if pause.CompareAndSwap(true, false) {
+						close(started)
+						<-release
+					}
+					return executor.Result{}, nil
+				}
+				if strings.HasPrefix(sql, "select offset, step") {
+					memRes := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+					memRes.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendFixedRows(memRes, 0, []uint64{9}))
+					require.NoError(t, executor.AppendFixedRows(memRes, 1, []uint64{1}))
+					return memRes.GetResult(), nil
+				}
+				return executor.Result{AffectedRows: 1}, nil
+			}, &testTxnOperator{})}
+		a := newValueAllocator(sid, store).(*allocator)
+		defer a.close()
+		err = a.updateMinValue(ctx, 1, "id", 5, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+
+		pause.Store(true)
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		defer cancelWait()
+		done := make(chan error, 1)
+		go func() { done <- a.updateMinValue(waitCtx, 1, "id", 5, nil) }()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancelWait()
+		close(release)
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		from, _, _, err := a.allocate(ctx, 2, "id", 1, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(10), from)
+	})
 }
