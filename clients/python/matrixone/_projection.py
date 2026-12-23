@@ -130,6 +130,30 @@ def _projection_fields(sql, modes):
     return fields
 
 
+class EntitySlot:
+    """One ORM result occupying consecutive columns of the SQL cursor."""
+
+    def __init__(self, target, inspected):
+        self.target = target
+        self.mapper = inspected.mapper
+        self.name = inspected.name if inspected.is_aliased_class else self.mapper.class_.__name__
+        self.keys = tuple(prop.key for prop in self.mapper.column_attrs)
+        self.primary = tuple(
+            self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
+        )
+
+    def load(self, row, start):
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        # A missing outer-join side has no identity.
+        if all(row[start + i] is None for i in self.primary):
+            return None
+        obj = self.mapper.class_manager.new_instance()
+        for i, key in enumerate(self.keys):
+            set_committed_value(obj, key, row[start + i])
+        return obj
+
+
 class _Field(NamedTuple):
     expression: object = None
     reference: Optional[str] = None  # Requested SQL token, not a verified storage name.
@@ -137,6 +161,7 @@ class _Field(NamedTuple):
     alias: Optional[str] = None
     star: bool = False
     result_key: Optional[str] = None
+    entity: Optional[EntitySlot] = None
 
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
@@ -265,13 +290,61 @@ def _align(columns, names, dialect):
 class Projection:
     """Keep SQL inputs and their result slots together across query copies."""
 
-    def __init__(self, columns=(), *, result_keys=None):
+    def __init__(self, columns=(), *, result_keys=None, entities=None):
         self.columns = tuple(columns)
-        self.fields = tuple(
-            field._replace(result_key=result_keys[i]) if result_keys and i in result_keys else field
-            for i, col in enumerate(self.columns)
-            for field in _fields(col)
-        )
+        self.has_entities = bool(entities)
+        fields = []
+        for i, col in enumerate(self.columns):
+            for field in _fields(col):
+                if result_keys and i in result_keys:
+                    field = field._replace(result_key=result_keys[i])
+                if entities and i in entities:
+                    field = field._replace(entity=entities[i])
+                fields.append(field)
+        self.fields = tuple(fields)
+
+    @staticmethod
+    def result_slots(fields):
+        i = 0
+        while i < len(fields):
+            field = fields[i]
+            yield i, field
+            i += len(field.entity.keys) if field.entity else 1
+
+    def session_columns(self):
+        from sqlalchemy import column
+
+        targets, columns = [], []
+        for i, field in self.result_slots(self.fields):
+            if field.star:
+                return None
+            if field.entity:
+                entity = field.entity
+                targets.append(entity.target)
+                columns.extend(getattr(entity.target, key) for key in entity.keys)
+                continue
+            # Textual outputs have no label() implementation. The SELECT
+            # already exists, so only their positional result metadata is needed.
+            expr = field.expression
+            if expr is None or isinstance(expr, (str, TextClause)):
+                scalar = column(field.alias or field.reference or f'anon_{i}')
+            else:
+                scalar = expr.label(field.result_key or getattr(expr, 'key', None))
+            targets.append(scalar)
+            columns.append(scalar)
+        return targets, columns
+
+    def rows(self, rows, slots, names):
+        labels = self.labels(slots, names)
+        if not self.has_entities:
+            return RowData.from_rows(rows, labels)
+        # Resolve positions after wildcard expansion and type conversion.
+        plan, keys = [], []
+        for i, field in self.result_slots(slots):
+            plan.append((i, field.entity))
+            keys.append((field.entity.name or labels[i]) if field.entity else labels[i])
+        values = (tuple(entity.load(row, pos) if entity else row[pos] for pos, entity in plan) for row in rows)
+        return RowData.from_rows(values, keys)
 
     def __bool__(self):
         return bool(self.columns)

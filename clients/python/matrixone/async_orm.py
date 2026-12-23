@@ -98,7 +98,7 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         statement = self._session_statement(sql, params)
         if statement is not None:
             result = await self.transaction_wrapper.execute(statement)
-            return result.scalars().all()
+            return result.all() if self._projection.has_entities else result.scalars().all()
         return self._materialize(await self._execute(sql, params))
 
     async def first(self) -> Optional:
@@ -108,6 +108,9 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
 
     async def scalar(self):
         """Return the first projected value by position, preserving its type."""
+        if self._projection.has_entities:
+            row = await self.first()
+            return None if row is None else row[0]
         query = _first_query(self)
         sql, params = query._build_sql()
         result = await query._execute(sql, params)

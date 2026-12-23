@@ -171,8 +171,8 @@ def test_derived_alias_shares_bind_and_isolates_reentrant_query(rows):
     parent = aliased(Parent, select(Parent).where(Parent.id > shared).subquery('derived'))
     query = client.query(parent, shared.label('value')).order_by(parent.id)
     assert calls == inner_values == []
-    assert [tuple(row) for row in query.all()] == [(2, 1), (3, 1)]
-    assert [tuple(row) for row in query.all()] == [(3, 2)]
+    assert [(obj.id, value) for obj, value in query.all()] == [(2, 1), (3, 1)]
+    assert [(obj.id, value) for obj, value in query.all()] == [(3, 2)]
     assert calls == [1, 2] and inner_values == [9, 9]
 
 
@@ -708,3 +708,41 @@ async def test_inherited_completed_compilation_scope_is_not_reused():
     finally:
         await asyncio.gather(*tasks, return_exceptions=True)
     assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_entity_slots_keep_join_cardinality_and_identity(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    mixed = owner.query(Child, Child.id).order_by(Child.id)
+    child, extra = await resolve(mixed.first())
+    assert isinstance(child, Child) and (child.id, child.amount, extra) == (10, 2, 10)
+    other = aliased(Child, name='other')
+    query = owner.query(Parent, other).outerjoin(other, Parent.id == other.parent_id).order_by(Parent.id, other.id)
+    pairs = await resolve(query.all())
+    assert [(p.id, c.id if c is not None else None) for p, c in pairs] == [(1, 10), (1, 11), (2, 12), (3, None)]
+    assert isinstance(pairs[2][1], Child) and pairs[2][1].amount is None
+    if isinstance(owner, (Session, AsyncSession)):
+        assert pairs[0][0] is pairs[1][0]
+        assert pairs[0][1] is child
+        from sqlalchemy import text
+
+        for expression in ('1 AS extra', text('1 AS extra')):
+            obj, value = await resolve(owner.query(Child, expression).order_by(Child.id).first())
+            assert obj is child and value == 1
+    counts = owner.query(Parent, func.count(Child.id).label('n')).join(Child).group_by(Parent.id).order_by(Parent.id)
+    assert [(parent.id, n) for parent, n in await resolve(counts.all())] == [(1, 2), (2, 1)]
+
+
+@pytest.mark.asyncio
+async def test_typed_cte_join_uses_only_declared_outputs(rows, owner):
+    calls = connect_owner_to_rows(owner, rows)
+    stats = owner.query(Child).filter(Child.amount >= 2).cte('order')
+    assert stats.id is stats.c.id and isinstance(stats.c.id.type, Integer)
+    assert calls == []
+    query = owner.query(Parent.id, stats.c.amount).with_cte(stats).join(stats, Parent.id == stats.parent_id)
+    assert [tuple(row) for row in await resolve(query.order_by(stats.id).all())] == [(1, 2), (1, 3)]
+    totals = owner.query(Child.parent_id, func.sum(Child.amount).label('total')).group_by(Child.parent_id).cte('totals')
+    with pytest.raises(AttributeError):
+        _ = totals.id
+    joined = owner.query(Parent).with_cte(totals).join(totals, Parent.id == totals.c.parent_id).filter(totals.total > 2)
+    assert [obj.id for obj in await resolve(joined.all())] == [1]

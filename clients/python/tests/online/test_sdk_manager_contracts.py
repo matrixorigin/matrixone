@@ -1088,3 +1088,47 @@ async def test_async_pinecone_batch_insert_and_readback(client, async_client):
 async def test_async_cdc_health_matches_sync(client, async_client):
     for method in ('list_failing_tasks', 'list_stuck_tasks', 'list_late_table_watermarks'):
         assert await getattr(async_client.cdc, method)() == getattr(client.cdc, method)()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_entity_rows_and_typed_cte_joins(client, async_client, kind):  # noqa: F811
+    from contextlib import AsyncExitStack
+
+    owner = client if kind == 'sync' else async_client
+
+    class Parent(client.Base):
+        __tablename__ = name('proj_parent_')
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column('amount', sa.Integer)
+
+    class Child(client.Base):
+        __tablename__ = name('proj_child_')
+        id = sa.Column(sa.Integer, primary_key=True)
+        parent_id = sa.Column(sa.Integer)
+
+    p, c = Parent.__tablename__, Child.__tablename__
+    client.execute(f'CREATE TABLE {p}(id INT PRIMARY KEY, amount INT)')
+    try:
+        client.execute(f'CREATE TABLE {c}(id INT PRIMARY KEY, parent_id INT)')
+        client.execute(f'INSERT INTO {p} VALUES (1,10),(2,20),(3,30)')
+        client.execute(f'INSERT INTO {c} VALUES (11,1),(12,1),(13,2)')
+        parent, extra = await resolve(owner.query(Parent, Parent.id).order_by(Parent.id).first())
+        assert isinstance(parent, Parent) and (parent.id, parent.value, extra) == (1, 10, 1)
+        pairs = owner.query(Parent, Child).join(Child, Parent.id == Child.parent_id).order_by(Child.id)
+        assert [(a.id, b.id) for a, b in await resolve(pairs.all())] == [(1, 11), (1, 12), (2, 13)]
+        stats = owner.query(Parent).filter(Parent.value >= 15).cte('stats')
+        assert stats.id is stats.c.id
+        selected = owner.query(Parent).with_cte(stats).join(stats, Parent.id == stats.id).order_by(Parent.id)
+        assert [obj.id for obj in await resolve(selected.all())] == [2, 3]
+        async with AsyncExitStack() as stack:
+            ctx = owner.session()
+            session = stack.enter_context(ctx) if kind == 'sync' else await stack.enter_async_context(ctx)
+            managed = await resolve(session.query(Parent).filter(Parent.id == 1).first())
+            joined = session.query(Parent, Child, Parent.value).join(Child, Parent.id == Child.parent_id)
+            results = await resolve(joined.order_by(Child.id).all())
+            assert results[0][0] is results[1][0] is managed
+            assert [(child.id, amount) for _, child, amount in results] == [(11, 10), (12, 10), (13, 20)]
+    finally:
+        for table in (c, p):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
