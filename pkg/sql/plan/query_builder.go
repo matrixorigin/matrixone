@@ -6390,6 +6390,9 @@ func (builder *QueryBuilder) bindRecursiveCte(
 
 	//3. bind recursive parts
 	for i, r := range stmts {
+		if err = builder.checkPlanningCanceled(); err != nil {
+			return
+		}
 		memberParent := cteRef.declarationCtx
 		if bodyScope != nil {
 			memberParent = bodyScope
@@ -14042,12 +14045,10 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectSemanticKeys = append(ctx.projectSemanticKeys, semanticKey)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := resultColumnDirectColRef(proj); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
