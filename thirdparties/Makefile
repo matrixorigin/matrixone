@@ -107,7 +107,54 @@ endif
 
 all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 
-init:
+# Everything below waits on init, so a missing tool is reported here, before any
+# parallel job starts and buries the error in its output. Only the tools of the
+# requested libraries that Make is going to build are required: an install/
+# restored from a cache or another worktree needs none of them.
+# A downloaded file that is there but outdated is left to the download script,
+# which verifies it and names the missing curl itself.
+# The compiler is not checked: CC and CXX can be any command, and CMake looks for
+# one in more places than PATH.
+# The prerequisites that make Make rebuild a library, for its rule and the check.
+USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
+TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
+# $(call requested,names): not empty if this run was asked for one of the names.
+requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
+check-tools:
+	@missing=; packages=; \
+	need() { \
+		command -v "$$1" >/dev/null 2>&1 && return; \
+		case " $$missing " in *" $$1 "*) return ;; esac; \
+		missing="$$missing $$1"; packages="$$packages $${2:-$$1}"; \
+	}; \
+	builds() { \
+		[ -n "$$1" ] || return 1; \
+		lib=$$2; shift 2; [ -e "$$lib" ] || return 0; \
+		for dep in "$$@"; do [ -e "$$dep" ] && [ ! "$$dep" -nt "$$lib" ] || return 0; done; \
+		return 1; \
+	}; \
+	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; fi; \
+	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then \
+		case "$$(tar --version 2>/dev/null)" in bsdtar*) ;; *) need bzip2 ;; esac; \
+		need shasum perl; \
+	fi; \
+	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl; fi; \
+	if [ -n "$(call requested,onnxruntime)" ] && [ ! -f "install/lib/$(ONNX_LIB)" ] && [ ! -f "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
+		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl; \
+	fi; \
+	[ -n "$$missing" ] || exit 0; \
+	{ \
+		echo "missing build tools:$$missing"; \
+		if [ "$(UNAME_S)" = darwin ]; then \
+			echo "  install with: brew install$$packages"; \
+		else \
+			echo "  on Debian/Ubuntu, install with: sudo apt install$$packages"; \
+		fi; \
+		echo '  see "Prerequisites" in BUILD.md'; \
+	} >&2; \
+	exit 1
+
+init: check-tools
 	mkdir -p install
 	mkdir -p install/include install/lib
 
@@ -144,7 +191,7 @@ ifeq ($(UNAME_S),linux)
 	USEARCH_CMAKE_FLAG += -DUSEARCH_USE_OPENMP=1
 endif
 
-install/include/usearch.h: install/include/fp16.h install/include/stringzilla/stringzilla.h | init
+install/include/usearch.h: $(USEARCH_DEPS) | init
 	rm -rf $(USEARCH_DIR)
 	mkdir -p $(USEARCH_DIR)
 	tar zxf $(USEARCH_TAR) -C $(USEARCH_DIR) --strip-components=1
@@ -219,7 +266,7 @@ TINYCC_LIB=libtcc.so
 endif
 tinycc: install/lib/$(TINYCC_LIB)
 
-install/lib/$(TINYCC_LIB): $(TINYCC_TAR) tinycc-xcall.patch | init
+install/lib/$(TINYCC_LIB): $(TINYCC_DEPS) | init
 	@actual="$$(shasum -a 256 $(TINYCC_TAR) | awk '{print $$1}')"; \
 	if [ "$$actual" != "$(TINYCC_SHA256)" ]; then \
 		echo "tinycc tarball checksum mismatch: $$actual" >&2; \
@@ -260,4 +307,4 @@ test-download:
 clean:
 	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR) $(TINYCC_DIR)
 
-.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime tinycc test-download
+.PHONY: usearch stringzilla fp16 init check-tools jemalloc pbitmap onnxruntime tinycc test-download
