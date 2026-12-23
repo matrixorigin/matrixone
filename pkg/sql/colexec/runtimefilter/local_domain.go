@@ -100,6 +100,8 @@ type LocalDomain struct {
 	buildRows atomic.Int64
 	buildTime atomic.Int64 // nanoseconds
 	done      chan struct{}
+	// bitmap replaces bloom while probes run, if the planner asked for it.
+	bitmap localDomainBitmap
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no

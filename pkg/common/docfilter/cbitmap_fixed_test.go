@@ -1,0 +1,149 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package docfilter
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/stretchr/testify/require"
+)
+
+func fixedTestVector[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](
+	t testing.TB, mp *mpool.MPool, typ types.T, rows int, nullEvery int, next func() T) *vector.Vector {
+	v := vector.NewVec(typ.ToType(), mp)
+	for i := range rows {
+		require.NoError(t, vector.AppendFixed(v, next(), nullEvery > 0 && i%nullEvery == 0, mp))
+	}
+	t.Cleanup(func() { v.Free(mp) })
+	return v
+}
+
+func checkFixed[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](t *testing.T, typ types.T, base, span uint64) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewPCG(uint64(typ), base))
+	for _, nullEvery := range []int{0, 3} {
+		build := fixedTestVector(t, mp, typ, 500, nullEvery, func() T { return T(base + rng.Uint64N(span)) })
+		lo, hi, count, ok := IntegerKeyRange(build)
+		require.True(t, ok)
+		require.Equal(t, 500-build.GetNulls().Count(), count)
+		bytes, ok := CbitmapBytes(hi - lo + 1)
+		require.True(t, ok)
+		buf := make([]uint64, bytes/8+1)
+		for i := range buf {
+			buf[i] = ^uint64(0) // what the memory held before
+		}
+		f, err := NewCbitmapFilterIn(types.EncodeSlice(buf), lo, hi-lo+1)
+		require.NoError(t, err)
+		require.True(t, f.AddFixedVector(build))
+		require.Equal(t, ^uint64(0), buf[len(buf)-1], "nothing behind the filter is written")
+
+		// Any value of the type: inside and on both sides of the range.
+		probe := fixedTestVector(t, mp, typ, 3000, nullEvery, func() T {
+			if rng.IntN(2) == 0 {
+				return T(rng.Uint64())
+			}
+			return T(base + rng.Uint64N(span+4) - 2)
+		})
+		got := make([]uint8, probe.Length())
+		require.True(t, f.TestFixedVectorInto(probe, got))
+		require.Equal(t, f.TestVector(probe, nil), got)
+		members := map[T]bool{}
+		for i, k := range vector.MustFixedColNoTypeCheck[T](build) {
+			if !build.IsNull(uint64(i)) {
+				members[k] = true
+			}
+		}
+		for i, k := range vector.MustFixedColNoTypeCheck[T](probe) {
+			require.Equal(t, members[k] && !probe.IsNull(uint64(i)), got[i] == 1, "key %v", k)
+		}
+		f.Free()
+	}
+}
+
+func TestCbitmapFixedVectors(t *testing.T) {
+	checkFixed[int8](t, types.T_int8, 5, 90)
+	checkFixed[uint8](t, types.T_uint8, 100, 156)
+	checkFixed[int16](t, types.T_int16, 0, 1000)
+	checkFixed[uint16](t, types.T_uint16, 65000, 536)
+	checkFixed[int32](t, types.T_int32, 1, 5000)
+	checkFixed[uint32](t, types.T_uint32, 1<<32-4000, 4000)
+	checkFixed[int64](t, types.T_int64, 1<<40, 100000)
+	checkFixed[uint64](t, types.T_uint64, 1<<63, 64)
+	checkFixed[int64](t, types.T_int64, 77, 1)
+}
+
+func TestCbitmapFixedConstantAndOtherVectors(t *testing.T) {
+	mp := mpool.MustNewZero()
+	buf := make([]uint64, 8)
+	f, err := NewCbitmapFilterIn(types.EncodeSlice(buf), 10, 100)
+	require.NoError(t, err)
+	seven, err := vector.NewConstFixed(types.T_int64.ToType(), int64(17), 3, mp)
+	require.NoError(t, err)
+	defer seven.Free(mp)
+	lo, hi, count, ok := IntegerKeyRange(seven)
+	require.Equal(t, []uint64{17, 17, 1}, []uint64{lo, hi, uint64(count)})
+	require.True(t, ok)
+	require.True(t, f.AddFixedVector(seven))
+	got := []uint8{9, 9, 9, 9}
+	require.True(t, f.TestFixedVectorInto(seven, got))
+	require.Equal(t, []uint8{1, 1, 1, 9}, got)
+
+	null := vector.NewConstNull(types.T_int64.ToType(), 3, mp)
+	defer null.Free(mp)
+	require.True(t, f.TestFixedVectorInto(null, got))
+	require.Equal(t, []uint8{0, 0, 0, 9}, got)
+	_, _, count, ok = IntegerKeyRange(null)
+	require.True(t, ok)
+	require.Zero(t, count)
+
+	require.False(t, f.TestFixedVectorInto(seven, got[:2]), "short result")
+	text := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer text.Free(mp)
+	require.False(t, f.TestFixedVectorInto(text, got))
+	require.False(t, f.AddFixedVector(text))
+	_, _, _, ok = IntegerKeyRange(text)
+	require.False(t, ok)
+	_, err = NewCbitmapFilterIn(types.EncodeSlice(buf), 0, 64*64)
+	require.Error(t, err, "larger than the buffer")
+}
+
+// BenchmarkCbitmapTestFixed probes with half of the keys outside the range.
+func BenchmarkCbitmapTestFixed(b *testing.B) {
+	mp := mpool.MustNewZero()
+	for _, span := range []uint64{1_000_000, 15_000_000} {
+		bytes, _ := CbitmapBytes(span)
+		f, err := NewCbitmapFilterIn(types.EncodeSlice(make([]uint64, bytes/8)), 1, span)
+		require.NoError(b, err)
+		rng := rand.New(rand.NewPCG(1, 2))
+		vecs := make([]*vector.Vector, 64)
+		for i := range vecs {
+			vecs[i] = fixedTestVector(b, mp, types.T_int32, 8192, 0, func() int32 { return int32(rng.Uint64N(2 * span)) })
+			require.True(b, f.TestFixedVectorInto(vecs[i], make([]uint8, 8192)))
+		}
+		b.Run(fmt.Sprintf("span=%d", span), func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				out := make([]uint8, 8192)
+				for i := 0; pb.Next(); i++ {
+					f.TestFixedVectorInto(vecs[i%len(vecs)], out)
+				}
+			})
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/8192, "ns/row")
+		})
+	}
+}

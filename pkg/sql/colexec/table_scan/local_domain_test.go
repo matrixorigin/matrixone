@@ -305,7 +305,7 @@ func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 			bat.SetRowCount(3)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })
 			scan := &TableScan{ctr: container{buf: bat, domainRows: make([]int64, 0, 3),
-				domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, mask: make([]uint8, 3)}}}}
+				domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, 3)}}}}
 			require.NoError(t, scan.applyLocalDomains(proc))
 			if name == "constant NULL" || name == "full constant NULL" {
 				require.Zero(t, bat.RowCount())
@@ -346,7 +346,7 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 				source.Complete(false)
 				bloom, _, err := domain.Wait(proc.Ctx)
 				require.NoError(t, err)
-				probe := localDomainProbeState{domain: domain, bloom: bloom, mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - 4}
+				probe := localDomainProbeState{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - 4}
 				rejected := int64(0)
 				for row := range 4 {
 					// Scalar membership is the independent mask-consumer oracle;
@@ -413,7 +413,7 @@ func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
 				require.NoError(b, vector.AppendFixed(input.Vecs[0], int32(row%4), nullable && row%7 == 0, proc.Mp()))
 			}
 			input.SetRowCount(rows)
-			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows), domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, mask: make([]uint8, rows)}}}}
+			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows), domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, probe: domain.NewProbe(bloom), mask: make([]uint8, rows)}}}}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

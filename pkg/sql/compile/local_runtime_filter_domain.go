@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -331,6 +332,9 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		rows := joinBuildDomainRows(q, descriptor)
 		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
+			if descriptor.KeyBitmap {
+				domain.PlanBitmap()
+			}
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 				for i, source := range sources {
 					// A single build identifies its runtime copies by parallelism;
@@ -548,4 +552,33 @@ func joinBuildDomainFittingRows(typ types.T, rows float64, sources, probes int, 
 		}
 	}
 	return float64(lo)
+}
+
+// addLocalDomainProbeRows tells the domains this scan probes how many rows its
+// block list holds. Rows in memory are not in the list and deleted rows are
+// not taken off: it is what is known about the rows to come, not their number.
+func (s *Scope) addLocalDomainProbeRows() {
+	scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan)
+	if !ok || !slices.ContainsFunc(scan.LocalDomainProbes, func(b runtimefilter.LocalDomainBinding) bool {
+		return b.Domain.WantsProbeRows()
+	}) {
+		return
+	}
+	rows := int64(0)
+	switch data := s.NodeInfo.Data.(type) {
+	case *readutil.ObjListRelData:
+		for i := range data.Objlist {
+			rows += int64(data.Objlist[i].Rows())
+		}
+	case *readutil.BlockListRelData:
+		blocks := data.GetBlockInfoSlice()
+		for i := range blocks.Len() {
+			rows += int64(blocks.Get(i).MetaLocation().Rows())
+		}
+	default:
+		return
+	}
+	for _, binding := range scan.LocalDomainProbes {
+		binding.Domain.AddProbeRows(rows)
+	}
 }

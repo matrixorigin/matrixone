@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -76,4 +77,19 @@ func (hashBuild *HashBuild) completeLocalDomain(pass bool) {
 		stats.AddExtraStat("RuntimeDomainBuildRows", hashBuild.ctr.domainRows)
 		stats.AddExtraStat("RuntimeDomainBuildElapsedNs", int64(hashBuild.ctr.domainElapsed))
 	}
+}
+
+// offerLocalDomainTable tells the domain where the keys of this build are,
+// after the map was published: a failed publication frees the map at once. jm
+// is nil for a build without rows. The join may free jm at any time, so
+// nothing is read from it here.
+func (hashBuild *HashBuild) offerLocalDomainTable(jm *message.JoinMap, spilled bool) {
+	if hashBuild.LocalDomain == nil {
+		return
+	}
+	if jm != nil && (spilled || !hashBuild.NeedBatches) {
+		hashBuild.LocalDomain.DeclineBitmap()
+		return
+	}
+	hashBuild.LocalDomain.OfferTable(jm, int(hashBuild.Conditions[0].GetCol().ColPos))
 }

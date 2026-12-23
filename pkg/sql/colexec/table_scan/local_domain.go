@@ -45,6 +45,7 @@ type localDomainProbeState struct {
 	// while that one filters (see localDomainStandby).
 	unless   *runtimefilter.LocalDomain
 	bloom    *bloomfilter.BlockedFilter
+	probe    *runtimefilter.LocalDomainProbe
 	column   int
 	mask     []uint8
 	tested   int64
@@ -143,6 +144,9 @@ func (tableScan *TableScan) waitLocalDomains(proc *process.Process) error {
 		}
 		tableScan.ctr.domainEmpty = tableScan.ctr.domainEmpty || empty
 		p.pass = p.bloom == nil
+		if !p.pass {
+			p.probe = p.domain.NewProbe(p.bloom)
+		}
 		return nil
 	}
 	// A fallback waits too, as it would without the preferred domain: the
@@ -234,7 +238,10 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 		vec := bat.Vecs[p.column]
 		matched := false
 		if vec.GetType().Oid == p.domain.KeyType() && ((!vec.IsConst() && vec.Length() == bat.RowCount()) || vec.IsConst() && vec.Length() > 0) {
-			matched = p.bloom.TestFixedVectorInto(vec, p.mask)
+			var err error
+			if matched, err = p.probe.Test(proc.Ctx, vec, p.mask); err != nil {
+				return nil, false, err
+			}
 		}
 		if !matched {
 			p.pass = true
@@ -584,6 +591,15 @@ func (tableScan *TableScan) releaseLocalDomains() {
 			stats.AddExtraStat("RuntimeDomainTestedRows", probe.tested)
 			stats.AddExtraStat("RuntimeDomainRejectedRows", probe.rejected)
 			stats.AddExtraStat("RuntimeDomainBypassedRows", probe.bypassed)
+			if probe.probe != nil {
+				if s := probe.probe.Stats(); s.Rows != 0 || s.Fills != 0 {
+					stats.AddExtraStat("RuntimeDomainBitmapRows", s.Rows)
+					stats.AddExtraStat("RuntimeDomainBitmapFills", s.Fills)
+					stats.AddExtraStat("RuntimeDomainBitmapBytes", s.Bytes)
+					stats.AddExtraStat("RuntimeDomainBitmapFillNs", int64(s.Time))
+					stats.AddExtraStat("RuntimeDomainBitmapDeclined", int64(s.Reason))
+				}
+			}
 		}
 	}
 	tableScan.ctr.domainSources, tableScan.ctr.domainProbes, tableScan.ctr.domainRows = nil, nil, nil

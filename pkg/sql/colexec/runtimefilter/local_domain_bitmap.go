@@ -1,0 +1,396 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package runtimefilter
+
+import (
+	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"golang.org/x/sys/cpu"
+)
+
+// A join-build domain with a planned key bitmap starts with its bloom filter
+// like any other. Once its probe scan has read enough rows, one scan worker
+// builds an exact bitmap of the keys, which is tested faster, from the join's
+// finished hash tables. The bitmap takes the bloom filter's memory, so the
+// domain never holds more than without it.
+//
+// The overwrite is safe because of two rules:
+//   - A worker tests the bloom filter only between setting its own busy flag
+//     and clearing it, and only if it sees localDomainBloom after setting it.
+//   - The worker that fills announces localDomainFilling first, then waits
+//     until every flag is clear, and only then writes.
+//
+// The atomics are sequentially consistent: either the worker sees the
+// announcement and stays out, or the filling worker sees its flag. Nothing
+// blocks while a flag is set. The other workers wait for the fill; it waits
+// for running tests only, so nobody waits for a worker that waits.
+//
+// After the first write there is no way back to the bloom filter. A fill that
+// ends there without a bitmap (a canceled statement, a panic) leaves
+// localDomainUnfiltered: every row passes, and the join itself rejects it.
+const (
+	localDomainBloom int32 = iota
+	localDomainFilling
+	localDomainBitmapReady
+	localDomainUnfiltered
+)
+
+const (
+	// The scan must have tested this many rows per build key before a fill
+	// starts, so that a query that stops early never pays for one.
+	localDomainFillAfter = 4
+	// This many rows per build key must still be to come, to earn it back.
+	localDomainFillAhead = 8
+	// A bitmap of up to 128 KiB is tested faster than any bloom filter. A
+	// larger one must not exceed 5/4 of the bloom filter's size: measured with
+	// 1 to 80 threads it is then 21% to 80% faster, but even or slower from
+	// 2.4 times the size on (issue #35462).
+	localDomainSmallBitmapBytes = 128 << 10
+)
+
+// LocalDomainFillReason says how a started fill ended.
+type LocalDomainFillReason int64
+
+const (
+	LocalDomainFillDone LocalDomainFillReason = iota
+	// LocalDomainFillTableGone: a join worker had already freed its table.
+	LocalDomainFillTableGone
+	// LocalDomainFillKeyMismatch: the tables do not hold exactly the keys the
+	// bloom filter was given.
+	LocalDomainFillKeyMismatch
+	// LocalDomainFillWideRange: the bitmap of the keys' range would be larger
+	// than the bloom filter's memory, or so large that it is not faster.
+	LocalDomainFillWideRange
+	LocalDomainFillCanceled
+)
+
+type localDomainBitmap struct {
+	planned bool
+	state   atomic.Int32
+	// closed is set when no fill may start any more: one has, or cannot.
+	closed atomic.Bool
+	// offered is set once every source has offered its table.
+	offered atomic.Bool
+	// tested counts the rows tested until a fill starts, listed the rows in
+	// the block lists of the probe scan.
+	tested, listed atomic.Int64
+	// done is closed when the only fill has ended.
+	done chan struct{}
+	// filter is set before localDomainBitmapReady is.
+	filter *docfilter.CbitmapFilter
+
+	mu     sync.Mutex
+	offers int
+	tables []localDomainTable
+	probes []*LocalDomainProbe
+}
+
+// localDomainTable is a published hash table of the join and the position of
+// the key in its batches. The domain holds no reference: it must not keep the
+// table's memory longer than the join does.
+type localDomainTable struct {
+	table  *message.JoinMap
+	column int
+}
+
+// localDomainTestHook, set by tests only, runs at the named steps.
+var localDomainTestHook func(step string)
+
+func localDomainStep(step string) {
+	if localDomainTestHook != nil {
+		localDomainTestHook(step)
+	}
+}
+
+// PlanBitmap lets the domain replace its bloom filter by a bitmap. Call it
+// before any source or probe uses the domain.
+func (d *LocalDomain) PlanBitmap() {
+	d.bitmap.planned = true
+	d.bitmap.done = make(chan struct{})
+}
+
+// AddProbeRows adds rows to the rows the probe scan has in its block list.
+func (d *LocalDomain) AddProbeRows(rows int64) {
+	d.bitmap.listed.Add(rows)
+}
+
+// WantsProbeRows reports whether AddProbeRows is of use.
+func (d *LocalDomain) WantsProbeRows() bool { return d.bitmap.planned }
+
+// OfferTable tells the domain that a source has published its hash table,
+// whose batches hold the source's keys in column. table is nil for a source
+// without rows. The caller need not own a reference, and must not offer a
+// table before it is published.
+func (d *LocalDomain) OfferTable(table *message.JoinMap, column int) {
+	b := &d.bitmap
+	if !b.planned || b.closed.Load() {
+		return
+	}
+	d.mu.RLock()
+	expected := d.expected
+	d.mu.RUnlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if table != nil {
+		b.tables = append(b.tables, localDomainTable{table: table, column: column})
+	}
+	b.offers++
+	if b.offers == expected {
+		b.offered.Store(true)
+	}
+}
+
+// DeclineBitmap keeps the bloom filter for good: a source has no table in
+// memory that holds its keys.
+func (d *LocalDomain) DeclineBitmap() {
+	d.bitmap.closed.Store(true)
+}
+
+// LocalDomainProbe tests rows for one scan worker. It is not safe for
+// concurrent use.
+type LocalDomainProbe struct {
+	domain *LocalDomain
+	bloom  *bloomfilter.BlockedFilter
+	stats  LocalDomainBitmapStats
+
+	// busy is written twice per batch by its worker and read by the one that
+	// fills: it has a cache line of its own.
+	_    cpu.CacheLinePad
+	busy atomic.Bool
+	_    cpu.CacheLinePad
+}
+
+// LocalDomainBitmapStats are one worker's counters. Fills is 1 for the worker
+// that started the fill, and the fields after it describe that fill.
+type LocalDomainBitmapStats struct {
+	Rows   int64
+	Fills  int64
+	Bytes  int64
+	Time   time.Duration
+	Reason LocalDomainFillReason
+}
+
+// NewProbe returns a scan worker's access to the filter that Wait returned.
+func (d *LocalDomain) NewProbe(bloom *bloomfilter.BlockedFilter) *LocalDomainProbe {
+	p := &LocalDomainProbe{domain: d, bloom: bloom}
+	if b := &d.bitmap; b.planned {
+		// A probe added after a fill collected the flags sees its
+		// announcement: the lock orders the two.
+		b.mu.Lock()
+		b.probes = append(b.probes, p)
+		b.mu.Unlock()
+	}
+	return p
+}
+
+// Stats returns the worker's bitmap counters.
+func (p *LocalDomainProbe) Stats() LocalDomainBitmapStats { return p.stats }
+
+// Test writes to mask, for each row of vec, 1 if its key may be a build key
+// and 0 if it is not. It returns false when it cannot filter vec or the domain
+// has no filter any more; every row must then pass.
+func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []uint8) (bool, error) {
+	b := &p.domain.bitmap
+	if !b.planned {
+		return p.bloom.TestFixedVectorInto(vec, mask), nil
+	}
+	for {
+		switch b.state.Load() {
+		case localDomainBloom:
+			entered, ok := p.testBloom(vec, mask)
+			if !entered {
+				continue
+			}
+			if ok && p.fillDue(int64(vec.Length())) {
+				p.fill(ctx)
+			}
+			return ok, nil
+		case localDomainFilling:
+			select {
+			case <-b.done:
+			case <-ctx.Done():
+				return false, context.Cause(ctx)
+			}
+		case localDomainBitmapReady:
+			ok := b.filter.TestFixedVectorInto(vec, mask)
+			if ok {
+				p.stats.Rows += int64(vec.Length())
+			}
+			return ok, nil
+		default:
+			return false, nil
+		}
+	}
+}
+
+// testBloom tests vec with the bloom filter unless a fill is announced.
+func (p *LocalDomainProbe) testBloom(vec *vector.Vector, mask []uint8) (entered, ok bool) {
+	p.busy.Store(true)
+	defer p.busy.Store(false)
+	if p.domain.bitmap.state.Load() != localDomainBloom {
+		return false, false
+	}
+	localDomainStep("test")
+	return true, p.bloom.TestFixedVectorInto(vec, mask)
+}
+
+// fillDue counts rows tested rows and reports whether the caller must fill.
+func (p *LocalDomainProbe) fillDue(rows int64) bool {
+	b := &p.domain.bitmap
+	if b.closed.Load() {
+		return false
+	}
+	tested := b.tested.Add(rows)
+	if !b.offered.Load() {
+		return false
+	}
+	keys := p.domain.buildRows.Load()
+	return tested >= localDomainFillAfter*keys && b.listed.Load()-tested >= localDomainFillAhead*keys &&
+		b.closed.CompareAndSwap(false, true)
+}
+
+// fill replaces the bloom filter by a bitmap of the same keys.
+func (p *LocalDomainProbe) fill(ctx context.Context) {
+	b := &p.domain.bitmap
+	start := time.Now()
+	p.stats.Fills = 1
+	b.mu.Lock()
+	tables := b.tables
+	b.tables = nil
+	b.mu.Unlock()
+	lent := 0
+	defer func() {
+		for _, t := range tables[:lent] {
+			t.table.Return()
+		}
+		p.stats.Time = time.Since(start)
+	}()
+	for _, t := range tables {
+		if !t.table.TryLend() {
+			p.stats.Reason = LocalDomainFillTableGone
+			return
+		}
+		lent++
+	}
+	p.stats.Reason = p.fillFrom(ctx, tables)
+}
+
+// fillFrom checks everything that can speak against the bitmap while the
+// bloom filter is still in use, and then overwrites it.
+func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTable) LocalDomainFillReason {
+	b := &p.domain.bitmap
+	base, nbits, reason := p.keyRange(ctx, tables)
+	if reason != LocalDomainFillDone {
+		return reason
+	}
+	storage := p.bloom.Storage()
+	bytes, ok := docfilter.CbitmapBytes(nbits)
+	if !ok || bytes > uint64(len(storage)) || nbits/8 > max(localDomainSmallBitmapBytes, p.bloom.Bytes()/4*5) {
+		return LocalDomainFillWideRange
+	}
+
+	after := localDomainBloom // the state if the fill ends early
+	b.state.Store(localDomainFilling)
+	defer func() {
+		b.state.Store(after)
+		close(b.done)
+	}()
+	localDomainStep("announced")
+	if !p.waitForTests(ctx) {
+		return LocalDomainFillCanceled
+	}
+	after = localDomainUnfiltered
+	localDomainStep("overwrite")
+	filter, err := docfilter.NewCbitmapFilterIn(storage, base, nbits)
+	if err != nil {
+		return LocalDomainFillWideRange
+	}
+	for _, t := range tables {
+		for _, bat := range t.table.GetBatches() {
+			if ctx.Err() != nil {
+				return LocalDomainFillCanceled
+			}
+			filter.AddFixedVector(bat.Vecs[t.column])
+		}
+	}
+	b.filter, after = filter, localDomainBitmapReady
+	p.stats.Bytes = int64(bytes)
+	return LocalDomainFillDone
+}
+
+// keyRange returns the range of the tables' keys, after checking that they are
+// the keys the bloom filter was given.
+func (p *LocalDomainProbe) keyRange(ctx context.Context, tables []localDomainTable) (base, nbits uint64, reason LocalDomainFillReason) {
+	lo, hi, count := ^uint64(0), uint64(0), int64(0)
+	for _, t := range tables {
+		for _, bat := range t.table.GetBatches() {
+			localDomainStep("range")
+			if ctx.Err() != nil {
+				return 0, 0, LocalDomainFillCanceled
+			}
+			if t.column >= len(bat.Vecs) || bat.Vecs[t.column] == nil || bat.Vecs[t.column].GetType().Oid != p.domain.typ {
+				return 0, 0, LocalDomainFillKeyMismatch
+			}
+			vec := bat.Vecs[t.column]
+			l, h, n, ok := docfilter.IntegerKeyRange(vec)
+			if !ok {
+				return 0, 0, LocalDomainFillKeyMismatch
+			}
+			if n == 0 {
+				continue
+			}
+			if vec.IsConst() {
+				n = vec.Length()
+			}
+			lo, hi, count = min(lo, l), max(hi, h), count+int64(n)
+		}
+	}
+	if count == 0 || count != p.domain.buildRows.Load() {
+		return 0, 0, LocalDomainFillKeyMismatch
+	}
+	if hi-lo >= docfilter.MaxCbitmapBits {
+		return 0, 0, LocalDomainFillWideRange
+	}
+	return lo, hi - lo + 1, LocalDomainFillDone
+}
+
+// waitForTests returns once no worker tests the bloom filter. A test takes
+// microseconds, unless its thread is descheduled.
+func (p *LocalDomainProbe) waitForTests(ctx context.Context) bool {
+	b := &p.domain.bitmap
+	b.mu.Lock()
+	probes := b.probes
+	b.mu.Unlock()
+	for _, probe := range probes {
+		for spins := 0; probe.busy.Load(); spins++ {
+			if ctx.Err() != nil {
+				return false
+			}
+			if spins < 100 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(20 * time.Microsecond)
+			}
+		}
+	}
+	return ctx.Err() == nil
+}

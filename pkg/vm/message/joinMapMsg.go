@@ -213,7 +213,9 @@ type JoinMap struct {
 	hasNullKey       bool
 	rowCnt           int64 // for debug purpose
 	refCnt           refs.Count
-	mpool            *mpool.MPool
+	// loan is read-locked while TryLend has lent the map.
+	loan  sync.RWMutex
+	mpool *mpool.MPool
 	// batchesMP is the pool the retained batches were created with; nil means
 	// mpool.
 	batchesMP *mpool.MPool
@@ -844,11 +846,35 @@ func (jm *JoinMap) FreeMemory() {
 	jm.valid = false
 }
 
-func (jm *JoinMap) Free() {
-	if !jm.refCnt.TryRelease() {
-		return
+// TryLend lets a caller that holds no reference read the published map's
+// batches until it calls Return. It reports false once the map's last reference
+// is gone. While the map is lent, Free waits: the memory is freed no later than
+// its last owner returns from Free, as without a loan. So a borrower must be
+// quick, must not wait for an owner of the map, and must not call Free.
+//
+// FreeMemory does not wait. Its callers free a map that was never published, or
+// run after every reader has stopped.
+func (jm *JoinMap) TryLend() bool {
+	jm.loan.RLock()
+	if jm.refCnt.Load() > 0 {
+		return true
 	}
-	jm.FreeMemory()
+	jm.loan.RUnlock()
+	return false
+}
+
+// Return ends a loan of TryLend.
+func (jm *JoinMap) Return() {
+	jm.loan.RUnlock()
+}
+
+func (jm *JoinMap) Free() {
+	jm.loan.Lock()
+	last := jm.refCnt.TryRelease()
+	jm.loan.Unlock()
+	if last {
+		jm.FreeMemory()
+	}
 }
 
 func (jm *JoinMap) Size() int64 {
