@@ -784,6 +784,13 @@ base, pass it explicitly to both methods. A failed drop raises an exception.
 A full model loaded by `session.query(Model).first()` or `.all()` participates in
 the session identity map. Changes are flushed on commit. Projections and
 historical snapshot reads stay outside that identity map.
+SDK queries, including projections, counts and scalars, honor Session autoflush
+and the `no_autoflush` context.
+
+Choose the database before loading or adding ORM objects. The SDK rejects
+`USE` while objects are tracked because unqualified models could otherwise
+read cached rows or flush pending changes into a different database. Use
+separate sessions for different databases or explicitly qualified models.
 
 Bulk updates and deletes through `session.query(...)` flush pending work first.
 On success, the SDK expires loaded objects mapped to the target table, even

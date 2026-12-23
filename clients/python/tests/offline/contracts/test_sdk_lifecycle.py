@@ -10,7 +10,7 @@ from sqlalchemy.orm import declarative_base
 
 from matrixone import AsyncClient, Client
 from matrixone.async_client import AsyncResultSet
-from matrixone.client import ResultSet
+from matrixone.client import ResultSet, Session as ClientSession
 from matrixone.session import AsyncSession, Session
 
 
@@ -313,3 +313,97 @@ def test_bulk_write_distinguishes_explicit_schemas():
         assert sa.inspect(aux).expired
         assert (main.value, aux.value) == (1, 3)
     client._engine.dispose()
+
+
+@pytest.mark.parametrize('factory', [Session, ClientSession])
+def test_session_database_switch_guard(factory):
+    client = Client()
+    item = model(client.Base)
+    engine = sa.create_engine('sqlite://')
+    client.Base.metadata.create_all(engine)
+    with factory(bind=engine, client=client) as session:
+        obj = item(id=1, value=10)
+        session.add(obj)
+        with pytest.raises(ValueError, match='USE'):
+            session.execute('/* comment */ uSe other')
+        assert sa.inspect(obj).pending
+        session.flush()
+        with pytest.raises(ValueError, match='USE'):
+            session.execute(sa.text('USE other'))
+        with pytest.raises(ValueError, match='USE'):
+            session.execute_driver('-- comment\n USE other')
+        assert session.execute("SELECT 'USE other'").scalar() == 'USE other'
+    engine.dispose()
+
+
+@pytest.mark.parametrize('autoflush', [True, False])
+def test_session_read_autoflush(autoflush):
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    item = model(client.Base)
+    client.create_all()
+    with client.session() as session:
+        obj = item(id=1, value=10)
+        session.add(obj)
+        session.flush()
+        session.autoflush = autoflush
+        obj.value = 73
+        with session.no_autoflush:
+            assert session.query(item.value).scalar() == 10
+            assert session.query(item).filter_by(value=73).count() == 0
+        assert session.query(item.value).scalar() == (73 if autoflush else 10)
+        obj.value = 74
+        assert session.query(item).filter_by(value=74).count() == int(autoflush)
+        obj.value = 75
+        assert session.query(item.value).first()[0] == (75 if autoflush else 10)
+    client._engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_session_database_and_read_boundary():
+    client = AsyncClient()
+    client._engine = create_async_engine('sqlite+aiosqlite://')
+    item = model(client.Base)
+    try:
+        await client.create_all()
+        async with client.session() as session:
+            obj = item(id=1, value=10)
+            session.add(obj)
+            with pytest.raises(ValueError, match='USE'):
+                await session.execute('USE other')
+            assert sa.inspect(obj).pending
+            await session.flush()
+            obj.value = 73
+            with pytest.raises(ValueError, match='USE'):
+                await session.execute_driver('USE other')
+            with session.no_autoflush:
+                assert await session.query(item.value).scalar() == 10
+            assert await session.query(item.value).scalar() == 73
+            obj.value = 74
+            assert await session.query(item).filter_by(value=74).count() == 1
+    finally:
+        await client._engine.dispose()
+
+
+def test_database_guard_follows_transaction_and_releases_borrowed_connection():
+    client = Client()
+    engine = sa.create_engine('sqlite://')
+    item = model(client.Base)
+    client.Base.metadata.create_all(engine)
+    with engine.connect() as conn:
+        with ClientSession(bind=conn, client=client) as session:
+            for _ in range(2):
+                session.connection()
+                session.add(item(id=1, value=10))
+                with pytest.raises(ValueError, match='USE'):
+                    conn.exec_driver_sql('USE other')
+                session.rollback()
+                # SQLite itself rejects USE. The completed transaction's
+                # listener must no longer intercept this borrowed connection.
+                session.add(item(id=2, value=20))
+                with pytest.raises(sa.exc.OperationalError):
+                    conn.exec_driver_sql('USE other')
+                session.rollback()
+                if hasattr(conn, 'rollback'):
+                    conn.rollback()
+    engine.dispose()

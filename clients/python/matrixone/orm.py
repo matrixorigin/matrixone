@@ -1017,22 +1017,30 @@ class BaseMatrixOneQuery:
             source = source.element
         return source
 
-    def _execute(self, sql, params=None):
-        """Execute SQL using either transaction wrapper or client"""
-        if self.transaction_wrapper:
-            return self.transaction_wrapper.execute(sql, params)
-        else:
+    def _needs_flush(self, target):
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import Session
+
+        # Textual reads lack ORM autoflush on SQLAlchemy 1.4 and 2.0.
+        # Bulk writes must flush even in no_autoflush before expiring state.
+        session = self.transaction_wrapper
+        return isinstance(session, (Session, AsyncSession)) and (target is not None or session.autoflush)
+
+    def _execute(self, sql, params=None, *, target=None):
+        session = self.transaction_wrapper
+        if session is None:
             return self.client.execute(sql, params)
+        if not self._needs_flush(target):
+            return session.execute(sql, params)
+        session.flush()
+        result = session.execute(sql, params)
+        if target is not None:
+            self._invalidate_target(target)
+        return result
 
     def _mutation_target(self):
         """Resolve the physical write target independently of the query's mapper."""
         if self.transaction_wrapper is None or self._query_type not in ('UPDATE', 'DELETE'):
-            return None
-        from sqlalchemy.ext.asyncio import AsyncSession
-        from sqlalchemy.orm import Session
-
-        # Execute-only transaction wrappers have no ORM state to synchronize.
-        if not isinstance(self.transaction_wrapper, (Session, AsyncSession)):
             return None
         database = getattr(self, 'database', None)
         source = self._physical_source()
@@ -1073,14 +1081,7 @@ class BaseMatrixOneQuery:
                 session.expire(obj)
 
     def _execute_current(self, sql, params):
-        target = self._mutation_target()
-        if target is None:
-            return self._execute(sql, params)
-        # Textual DML bypasses ORM autoflush and synchronize_session.
-        self.transaction_wrapper.flush()
-        result = self._execute(sql, params)
-        self._invalidate_target(target)
-        return result
+        return self._execute(sql, params, target=self._mutation_target())
 
     def _build_current_sql(self):
         builders = {

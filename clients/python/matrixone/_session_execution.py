@@ -3,11 +3,69 @@
 
 """Keep rendered SDK literals on the authoritative Session execution path."""
 
+from weakref import WeakSet
+
 from sqlalchemy import event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import TextClause
+
+
+def guard_session_database(session, statement):
+    """An unqualified mapper must keep its database through the last flush."""
+    from sqlalchemy.schema import DDL
+    from ._utils import _read_word, _skip_space_and_comments
+
+    if isinstance(statement, TextClause):
+        statement = statement.text
+    elif isinstance(statement, DDL):
+        statement = statement.statement
+    if not isinstance(statement, str):
+        return
+    pos = _skip_space_and_comments(statement, 0)
+    while statement.startswith(';', pos):
+        pos = _skip_space_and_comments(statement, pos + 1)
+    word, _ = _read_word(statement, pos)
+    if word.upper() == 'USE' and (session.identity_map or session.new or session.deleted):
+        raise ValueError(
+            'USE requires a session without ORM objects. Select the database before loading or adding models.'
+        )
+
+
+@event.listens_for(Engine, 'before_cursor_execute')
+def _guard_enlisted_connection(connection, cursor, statement, parameters, context, many):
+    # SQLAlchemy 1.4 OptionEngine connections cannot reliably register
+    # per-connection listeners. Unrelated connections have no SDK owners.
+    owners = getattr(connection, '_matrixone_session_owners', None)
+    if owners:
+        for session in owners:
+            guard_session_database(session, statement)
+
+
+def install_session_guard(session):
+    """Track the SQLAlchemy Connection, never its pooled DBAPI connection."""
+    connections = set()
+
+    def begin(session, transaction, connection):
+        if isinstance(connection, Connection) and connection not in connections:
+            owners = getattr(connection, '_matrixone_session_owners', None)
+            if owners is None:
+                owners = connection._matrixone_session_owners = WeakSet()
+            owners.add(session)
+            connections.add(connection)
+
+    def end(session, transaction):
+        if transaction.parent is None:
+            for connection in connections:
+                owners = connection._matrixone_session_owners
+                owners.discard(session)
+                if not owners:
+                    del connection._matrixone_session_owners
+            connections.clear()
+
+    event.listen(session, 'after_begin', begin)
+    event.listen(session, 'after_transaction_end', end)
 
 
 class _LiteralSQL(TextClause):

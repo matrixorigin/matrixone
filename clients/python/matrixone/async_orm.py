@@ -72,12 +72,26 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             return '.'.join(sql_identifier(part) for part in parts)
         return sql_identifier(self.database) + '.' + sql_identifier(parts[0])
 
-    async def _execute(self, sql, params=None):
-        """Execute SQL using either transaction wrapper or client asynchronously"""
-        if self.transaction_wrapper:
-            return await self.transaction_wrapper.execute(sql, params)
-        else:
+    async def _execute(self, sql, params=None, *, target=None):
+        from ._connection_options import query_deadline
+
+        session = self.transaction_wrapper
+        if session is None:
             return await self.client.execute(sql, params)
+        if not self._needs_flush(target):
+            return await session.execute(sql, params)
+
+        async def execute_flushed():
+            await session.flush()
+            result = await session.execute(sql, params)
+            if target is not None:
+                self._invalidate_target(target)
+            return result
+
+        if self.client is None:
+            return await execute_flushed()
+        async with query_deadline(self.client.query_timeout):
+            return await execute_flushed()
 
     async def all(self) -> List:
         sql, params = self._build_sql()
@@ -112,23 +126,6 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             # SQLAlchemy CursorResult from session.execute()
             rows = result.fetchall()
             return rows[0][0] if rows else 0
-
-    async def _execute_current(self, sql, params):
-        target = self._mutation_target()
-        if target is None:
-            return await self._execute(sql, params)
-        from ._connection_options import query_deadline
-
-        async def mutate():
-            await self.transaction_wrapper.flush()
-            result = await self._execute(sql, params)
-            self._invalidate_target(target)
-            return result
-
-        if self.client is None:
-            return await mutate()
-        async with query_deadline(self.client.query_timeout):
-            return await mutate()
 
     async def execute(self) -> Any:
         """Execute the query based on its type"""

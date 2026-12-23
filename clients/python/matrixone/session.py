@@ -98,7 +98,10 @@ class Session(SQLAlchemySession):
         else:
             # Initialize parent SQLAlchemy Session with engine/connection
             kwargs.setdefault('expire_on_commit', False)
+            from ._session_execution import install_session_guard
+
             super().__init__(bind=bind, **kwargs)
+            install_session_guard(self)
 
         # Store MatrixOne client reference
         self.client = client
@@ -150,6 +153,9 @@ class Session(SQLAlchemySession):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
             raise TypeError('execute_driver requires SQL text')
+        from ._session_execution import guard_session_database
+
+        guard_session_database(self, sql)
         try:
             from ._driver_execution import driver_parameters
 
@@ -410,6 +416,9 @@ class Session(SQLAlchemySession):
 
         start_time = time.time()
 
+        from ._session_execution import guard_session_database, execute_session_sql
+
+        guard_session_database(self, sql_or_stmt)
         # Extract log_mode from kwargs (don't pass it to SQLAlchemy)
         log_mode = kwargs.pop('log_mode', None)
         original_sql = sql_or_stmt if isinstance(sql_or_stmt, str) else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -418,8 +427,6 @@ class Session(SQLAlchemySession):
             # Check if this is a string SQL
             if isinstance(sql_or_stmt, str):
                 # String SQL - apply MatrixOne parameter substitution
-
-                from ._session_execution import execute_session_sql
 
                 result = execute_session_sql(super().execute, sql_or_stmt, client=self.client, params=params, **kwargs)
             else:
@@ -706,7 +713,10 @@ class AsyncSession(SQLAlchemyAsyncSession):
         else:
             # Initialize parent SQLAlchemy AsyncSession with engine/connection
             kwargs.setdefault('expire_on_commit', False)
+            from ._session_execution import install_session_guard
+
             super().__init__(bind=bind, **kwargs)
+            install_session_guard(self.sync_session)
 
         # Import manager classes dynamically to avoid circular imports
         # Some are defined in async_client.py after the AsyncSession class
@@ -752,6 +762,9 @@ class AsyncSession(SQLAlchemyAsyncSession):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
             raise TypeError('execute_driver requires SQL text')
+        from ._session_execution import guard_session_database
+
+        guard_session_database(self, sql)
         try:
             from ._driver_execution import driver_parameters
 
@@ -792,6 +805,9 @@ class AsyncSession(SQLAlchemyAsyncSession):
 
         start_time = time.time()
 
+        from ._session_execution import guard_session_database, execute_session_sql
+
+        guard_session_database(self, sql_or_stmt)
         # Extract log_mode from kwargs (don't pass it to SQLAlchemy)
         log_mode = kwargs.pop('log_mode', None)
         original_sql = sql_or_stmt if isinstance(sql_or_stmt, str) else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -800,8 +816,6 @@ class AsyncSession(SQLAlchemyAsyncSession):
             # Check if this is a string SQL
             if isinstance(sql_or_stmt, str):
                 # String SQL - apply MatrixOne parameter substitution
-
-                from ._session_execution import execute_session_sql
 
                 result = await execute_session_sql(
                     super().execute, sql_or_stmt, client=self.client, params=params, **kwargs

@@ -838,3 +838,45 @@ def test_privilege_wildcard_scope(client, server):
         client.account.revoke_privilege('SELECT', 'TABLE', scope, from_role=role)
     finally:
         client.execute('DROP ROLE ' + role)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_session_database_identity_and_read_visibility(client, async_client, server, kind):
+    from contextlib import AsyncExitStack
+
+    owner = client if kind == 'sync' else async_client
+    original, other = server['database'], name('switch_')
+
+    class Item(owner.Base):
+        __tablename__ = name('items_')
+        id = sa.Column(sa.Integer, primary_key=True)
+        val = sa.Column(sa.Integer)
+
+    table = Item.__tablename__
+    client.execute(f'CREATE DATABASE {other}')
+    try:
+        for db, value in [(original, 10), (other, 90)]:
+            client.execute(f'CREATE TABLE {db}.{table} (id INT PRIMARY KEY, val INT)')
+            client.execute(f'INSERT INTO {db}.{table} VALUES (1, {value})')
+        async with AsyncExitStack() as stack:
+            context = owner.session()
+            session = stack.enter_context(context) if kind == 'sync' else await stack.enter_async_context(context)
+            await resolve(session.execute('USE ' + original))
+            item = await resolve(session.query(Item).first())
+            assert item.val == 10
+            with pytest.raises(ValueError, match='USE'):
+                await resolve(session.execute('USE ' + other))
+            item.val = 73
+            conn = await resolve(session.connection())
+            with pytest.raises(ValueError, match='USE'):
+                await resolve(conn.exec_driver_sql('/* switch */ USE ' + other))
+            with session.no_autoflush:
+                assert await resolve(session.query(Item.val).scalar()) == 10
+            assert await resolve(session.query(Item.val).scalar()) == 73
+            item.val += 1
+            assert await resolve(session.query(Item).filter_by(val=74).count()) == 1
+        assert client.execute(f'SELECT val FROM {original}.{table}').scalar() == 74
+        assert client.execute(f'SELECT val FROM {other}.{table}').scalar() == 90
+    finally:
+        client.execute('DROP DATABASE IF EXISTS ' + other)
