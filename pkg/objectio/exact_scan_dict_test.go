@@ -128,76 +128,79 @@ func TestExactScanDictRandomPredicates(t *testing.T) {
 			require.NoError(t, err)
 		}
 		for round := 0; round < 40; round++ {
-			n := []int{1, 7, 64, 100, 4097, 8192}[round%6]
-			// At most 163 distinct values make a dictionary of 8,192 rows.
-			distinct := int64(1 + rng.IntN(160))
-			nullEvery := []int{0, 3, 50}[round%3]
-			values := make([]int64, 8192)
-			for i := range values {
-				values[i] = rng.Int64N(distinct)
-			}
-			null := func(i int) bool { return nullEvery > 0 && i%nullEvery == 1 }
-			build := func(rows int, other bool) *vector.Vector {
-				v := vector.NewVec(typ, mp)
-				t.Cleanup(func() { v.Free(mp) })
-				for i := range rows {
-					if other {
-						appendValue(v, int64(i%97), false)
-					} else {
-						appendValue(v, values[i], null(i))
-					}
+			t.Run(fmt.Sprintf("%s/%d", oid, round), func(t *testing.T) {
+				n := []int{1, 7, 64, 100, 4097, 8192}[round%6]
+				// At most 163 distinct values make a dictionary of 8,192 rows.
+				distinct := int64(1 + rng.IntN(160))
+				nullEvery := []int{0, 3, 50}[round%3]
+				values := make([]int64, 8192)
+				for i := range values {
+					values[i] = rng.Int64N(distinct)
 				}
-				return v
-			}
-			flat := build(n, false)
-			long, coded := vector.NewVec(typ, mp), vector.NewVec(typ, mp)
-			t.Cleanup(func() { long.Free(mp); coded.Free(mp) })
-			ok, err := vector.EncodeDict(long, build(8192, false), mp)
-			require.NoError(t, err)
-			require.True(t, ok)
-			var head bitmap.Bitmap
-			require.NoError(t, head.InitWithSize(8192, mp))
-			head.AddRange(0, uint64(n))
-			ok, err = vector.CopyDictByMask(coded, long, &head, mp)
-			head.Free()
-			require.NoError(t, err)
-			require.True(t, ok && coded.IsDict() && coded.Length() == n)
-			other := build(n, true)
-			rowTyp := types.T_int64.ToType()
-			rows := vector.NewVec(rowTyp, mp)
-			t.Cleanup(func() { rows.Free(mp) })
-			for i := range n {
-				require.NoError(t, vector.AppendFixed(rows, int64(i), false, mp))
-			}
-			run := func(col *vector.Vector, predicates []ExactScanPredicate) []int64 {
-				state := NewExactScanState(NewExactScanFilter(predicates))
-				defer state.Close()
-				entries := []fileservice.IOEntry{exactEntry(t, other), exactEntry(t, col), exactEntry(t, rows)}
-				dsts := []*vector.Vector{vector.NewVec(typ, mp), vector.NewVec(typ, mp), vector.NewVec(rowTyp, mp)}
-				defer func() {
-					for _, d := range dsts {
-						d.Free(mp)
+				null := func(i int) bool { return nullEvery > 0 && i%nullEvery == 1 }
+				build := func(rows int, other bool) *vector.Vector {
+					v := vector.NewVec(typ, mp)
+					t.Cleanup(func() { v.Free(mp) })
+					for i := range rows {
+						if other {
+							appendValue(v, int64(i%97), false)
+						} else {
+							appendValue(v, values[i], null(i))
+						}
 					}
-				}()
-				_, err := MaterializeExactScan(t.Context(), entries, []types.Type{typ, typ, rowTyp}, dsts, nil, state, nil, mp)
+					return v
+				}
+				flat := build(n, false)
+				long, coded := vector.NewVec(typ, mp), vector.NewVec(typ, mp)
+				t.Cleanup(func() { long.Free(mp); coded.Free(mp) })
+				ok, err := vector.EncodeDict(long, build(8192, false), mp)
 				require.NoError(t, err)
-				return append([]int64{}, vector.MustFixedColNoTypeCheck[int64](dsts[2])...)
-			}
-			for c := 0; c < 10; c++ {
-				var predicates []ExactScanPredicate
-				for range 1 + rng.IntN(4) {
-					predicates = append(predicates, ExactScanPredicate{
-						Column: 1, Type: typ, Op: ExactScanOp(rng.IntN(int(ExactScanGE) + 1)),
-						Value: uint64(rng.Int64N(distinct + 2)),
-					})
+				require.True(t, ok)
+				var head bitmap.Bitmap
+				require.NoError(t, head.InitWithSize(8192, mp))
+				head.AddRange(0, uint64(n))
+				ok, err = vector.CopyDictByMask(coded, long, &head, mp)
+				head.Free()
+				require.NoError(t, err)
+				require.True(t, ok && coded.IsDict() && coded.Length() == n)
+				other := build(n, true)
+				rowTyp := types.T_int64.ToType()
+				rows := vector.NewVec(rowTyp, mp)
+				t.Cleanup(func() { rows.Free(mp) })
+				for i := range n {
+					require.NoError(t, vector.AppendFixed(rows, int64(i), false, mp))
 				}
-				// The condition on the other column goes first, last or between.
-				at := rng.IntN(len(predicates) + 1)
-				cut := ExactScanPredicate{Column: 0, Type: typ, Op: ExactScanLT, Value: uint64(rng.IntN(98))}
-				predicates = append(predicates[:at], append([]ExactScanPredicate{cut}, predicates[at:]...)...)
-				require.Equal(t, run(flat, predicates), run(coded, predicates),
-					fmt.Sprintf("%s, %d rows, %d values, null every %d, %v", oid, n, distinct, nullEvery, predicates))
-			}
+				run := func(col *vector.Vector, predicates []ExactScanPredicate) []int64 {
+					state := NewExactScanState(NewExactScanFilter(predicates))
+					defer state.Close()
+					entries := []fileservice.IOEntry{exactEntry(t, other), exactEntry(t, col), exactEntry(t, rows)}
+					dsts := []*vector.Vector{vector.NewVec(typ, mp), vector.NewVec(typ, mp), vector.NewVec(rowTyp, mp)}
+					defer func() {
+						for _, d := range dsts {
+							d.Free(mp)
+						}
+					}()
+					stats, err := MaterializeExactScan(t.Context(), entries, []types.Type{typ, typ, rowTyp}, dsts, nil, state, nil, mp)
+					require.NoError(t, err)
+					require.True(t, stats.Applied)
+					return append([]int64{}, vector.MustFixedColNoTypeCheck[int64](dsts[2])...)
+				}
+				for c := 0; c < 10; c++ {
+					var predicates []ExactScanPredicate
+					for range 1 + rng.IntN(4) {
+						predicates = append(predicates, ExactScanPredicate{
+							Column: 1, Type: typ, Op: ExactScanOp(rng.IntN(int(ExactScanGE) + 1)),
+							Value: uint64(rng.Int64N(distinct + 2)),
+						})
+					}
+					// The condition on the other column goes first, last or between.
+					at := rng.IntN(len(predicates) + 1)
+					cut := ExactScanPredicate{Column: 0, Type: typ, Op: ExactScanLT, Value: uint64(rng.IntN(98))}
+					predicates = append(predicates[:at], append([]ExactScanPredicate{cut}, predicates[at:]...)...)
+					require.Equal(t, run(flat, predicates), run(coded, predicates),
+						fmt.Sprintf("%s, %d rows, %d values, null every %d, %v", oid, n, distinct, nullEvery, predicates))
+				}
+			})
 		}
 	}
 }
