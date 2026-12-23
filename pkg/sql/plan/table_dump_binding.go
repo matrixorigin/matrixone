@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"iter"
 	"math"
@@ -55,23 +56,25 @@ type tableDumpBindingBudget struct {
 }
 
 type tableDumpExpressionVisitor struct {
-	nodes                     int
-	hasColumn                 bool
-	hasDivision               bool
-	hasIntegerDivision        bool
-	hasSpecial                bool
-	hasPower                  bool
-	hasBitCount               bool
-	hasRandomBytes            bool
-	hasTimestampAdd           bool
-	hasNoArgClock             bool
-	hasUnixTimestamp          bool
-	mayUseJapaneseMonthAbbrev bool
-	hasJSON                   bool
-	hasJSONType               bool
-	hasIncompleteTemporal     bool
-	hasTimeString             bool
-	hasRadixCast              bool
+	nodes                       int
+	hasColumn                   bool
+	hasDivision                 bool
+	hasIntegerDivision          bool
+	hasSpecial                  bool
+	hasPower                    bool
+	hasBinary                   bool
+	hasBitCount                 bool
+	hasRandomBytes              bool
+	hasTimestampAdd             bool
+	hasNoArgClock               bool
+	hasUnixTimestamp            bool
+	mayUseJapaneseMonthAbbrev   bool
+	hasJSON                     bool
+	hasJSONType                 bool
+	hasIncompleteTemporal       bool
+	hasTimeString               bool
+	hasRadixCast                bool
+	hasDatetimeFractionalString bool
 }
 
 func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
@@ -87,6 +90,34 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 	if _, ok := e.(*tree.UnresolvedName); ok {
 		v.hasColumn = true
 	}
+	if literal, ok := e.(*tree.NumVal); ok {
+		var text string
+		switch literal.ValType {
+		case tree.P_char, tree.P_ScoreBinary:
+			text = literal.String()
+		case tree.P_ScoreBinaryHexnum:
+			// Mode-independent formatting persists _binary text as _binary 0x....
+			// Decode the same bytes the binder will see before probing the value.
+			encoded := literal.String()
+			if len(encoded) >= 2 {
+				digits := encoded[2:]
+				if len(digits)%2 != 0 {
+					digits = "0" + digits
+				}
+				if decoded, err := hex.DecodeString(digits); err == nil {
+					text = string(decoded)
+				}
+			}
+		}
+		if text != "" {
+			// Any fractional value that can change at a column's scale also
+			// changes at scale zero. Use the production decision only to bound
+			// the candidate census; exact rebinding still proves the full tree.
+			probe := makePlan2StringConstExprWithType(text)
+			promote, _ := datetimeStringLiteralPromotion(probe, 0)
+			v.hasDatetimeFractionalString = v.hasDatetimeFractionalString || promote
+		}
+	}
 	if binary, ok := e.(*tree.BinaryExpr); ok {
 		v.hasDivision = v.hasDivision || binary.Op == tree.DIV
 		v.hasIntegerDivision = v.hasIntegerDivision || binary.Op == tree.INTEGER_DIV
@@ -99,6 +130,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasSpecial = true
 		case "pow", "power":
 			v.hasPower = true
+		case "binary":
+			v.hasBinary = true
 		case "random_bytes":
 			v.hasRandomBytes = true
 		case "time":
@@ -279,7 +312,9 @@ func parseTableDumpExpression(ctx context.Context, origin, mode string) (tree.St
 	return stmt, expr, visitor, nil
 }
 
-type tableDumpBindingMode uint32
+// tableDumpBindingMode is an internal compatibility-era bitmask. Keep room for
+// independently developed eras without silently aliasing a newer upstream flag.
+type tableDumpBindingMode uint64
 
 const (
 	tableDumpBindingCurrent tableDumpBindingMode = iota
@@ -292,27 +327,30 @@ const (
 
 // A flag selects one coherent pre-migration binding, never per-node metadata.
 const (
-	tableDumpBindingLegacyJapaneseMonthAbbrev tableDumpBindingMode = 1 << 5
-	tableDumpBindingPreTemporalNullability    tableDumpBindingMode = 1 << 7
-	tableDumpBindingPreUnixTimestampDatetime  tableDumpBindingMode = 1 << 8
-	tableDumpBindingPreUnixTimestampBounds    tableDumpBindingMode = 1 << 24
-	tableDumpBindingReleasedUnixTimestamp     tableDumpBindingMode = 1 << 25
-	tableDumpBindingPreJSON                   tableDumpBindingMode = 1 << 6
-	tableDumpBindingPreIncompleteTemporal     tableDumpBindingMode = 1 << 10
-	tableDumpBindingDDLColumnScope            tableDumpBindingMode = 1 << 9
-	tableDumpBindingPreIntegerDecimal         tableDumpBindingMode = 1 << 15
-	tableDumpBindingPreDecimalPrecision       tableDumpBindingMode = 1 << 16
-	tableDumpBindingPreTimeNullability        tableDumpBindingMode = 1 << 17
-	tableDumpBindingPrePowerNullResults       tableDumpBindingMode = 1 << 18
-	tableDumpBindingPreEnumSetLabelDisplay    tableDumpBindingMode = 1 << 19
-	tableDumpBindingReleasedRandomBytes       tableDumpBindingMode = 1 << 20
-	tableDumpBindingLegacyBitCount            tableDumpBindingMode = 1 << 21
-	tableDumpBindingReleasedFloatCasts        tableDumpBindingMode = 1 << 22
-	tableDumpBindingLegacyClock               tableDumpBindingMode = 1 << 23
-	tableDumpBindingPreRadixMagnitude         tableDumpBindingMode = 1 << 26
-	tableDumpBindingReleasedRadixMetadata     tableDumpBindingMode = 1 << 27
-	tableDumpBindingLegacyTemporalSelector    tableDumpBindingMode = 1 << 28
-	tableDumpBindingReleasedJSONType          tableDumpBindingMode = 1 << 29
+	tableDumpBindingLegacyJapaneseMonthAbbrev       tableDumpBindingMode = 1 << 5
+	tableDumpBindingPreTemporalNullability          tableDumpBindingMode = 1 << 7
+	tableDumpBindingPreUnixTimestampDatetime        tableDumpBindingMode = 1 << 8
+	tableDumpBindingPreUnixTimestampBounds          tableDumpBindingMode = 1 << 24
+	tableDumpBindingReleasedUnixTimestamp           tableDumpBindingMode = 1 << 25
+	tableDumpBindingPreJSON                         tableDumpBindingMode = 1 << 6
+	tableDumpBindingPreIncompleteTemporal           tableDumpBindingMode = 1 << 10
+	tableDumpBindingDDLColumnScope                  tableDumpBindingMode = 1 << 9
+	tableDumpBindingPreIntegerDecimal               tableDumpBindingMode = 1 << 15
+	tableDumpBindingPreDecimalPrecision             tableDumpBindingMode = 1 << 16
+	tableDumpBindingPreTimeNullability              tableDumpBindingMode = 1 << 17
+	tableDumpBindingPrePowerNullResults             tableDumpBindingMode = 1 << 18
+	tableDumpBindingPreEnumSetLabelDisplay          tableDumpBindingMode = 1 << 19
+	tableDumpBindingReleasedRandomBytes             tableDumpBindingMode = 1 << 20
+	tableDumpBindingLegacyBitCount                  tableDumpBindingMode = 1 << 21
+	tableDumpBindingReleasedFloatCasts              tableDumpBindingMode = 1 << 22
+	tableDumpBindingLegacyClock                     tableDumpBindingMode = 1 << 23
+	tableDumpBindingPreRadixMagnitude               tableDumpBindingMode = 1 << 26
+	tableDumpBindingReleasedRadixMetadata           tableDumpBindingMode = 1 << 27
+	tableDumpBindingLegacyTemporalSelector          tableDumpBindingMode = 1 << 28
+	tableDumpBindingReleasedJSONType                tableDumpBindingMode = 1 << 29
+	tableDumpBindingPreDatetimeFractionalComparison tableDumpBindingMode = 1 << 30
+	tableDumpBindingLegacyBinary                    tableDumpBindingMode = 1 << 32
+	tableDumpBindingV42Binary                       tableDumpBindingMode = 1 << 33
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -325,12 +363,18 @@ type tableDumpEnumSetOrdinalBindingKey struct{}
 
 type tableDumpLegacyClockKey struct{}
 
+type tableDumpPreDatetimeFractionalComparisonKey struct{}
+
 func withTableDumpEnumSetOrdinalBinding(ctx context.Context) context.Context {
 	return context.WithValue(ctx, tableDumpEnumSetOrdinalBindingKey{}, true)
 }
 
 func tableDumpEnumSetOrdinalBinding(ctx context.Context) bool {
 	return ctx.Value(tableDumpEnumSetOrdinalBindingKey{}) != nil
+}
+
+func tableDumpPreDatetimeFractionalComparison(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(tableDumpPreDatetimeFractionalComparisonKey{}) != nil
 }
 
 const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
@@ -361,6 +405,7 @@ type tableDumpV1BindingRecovery struct {
 	randomBytesEra  TableDumpV1RandomBytesEra
 	releasedPower   bool
 	verifiedRelease bool
+	ambiguousBinary bool
 }
 
 type tableDumpDefaultSession struct {
@@ -589,6 +634,15 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = function.WithV42TableDumpBinding(bindCtx)
 	}
 	mode &^= tableDumpBindingReleasedRandomBytes
+	if mode&(tableDumpBindingLegacyBinary|tableDumpBindingV42Binary) != 0 {
+		bindCtx = function.WithLegacyBinaryForTableDump(bindCtx)
+		if mode&tableDumpBindingV42Binary != 0 {
+			// v4.2 used an ordinary assignment cast and omitted the modern
+			// binary metadata. Pre-PR main used overload 0 without those changes.
+			bindCtx = function.WithV42TableDumpBinding(bindCtx)
+		}
+		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
+	}
 	if mode&tableDumpBindingLegacyClock != 0 {
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
@@ -597,6 +651,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, legacyTemporalSelectorIntegerBindingKey{}, true)
 		mode &^= tableDumpBindingLegacyTemporalSelector
 	}
+	if mode&tableDumpBindingPreDatetimeFractionalComparison != 0 {
+		bindCtx = context.WithValue(bindCtx, tableDumpPreDatetimeFractionalComparisonKey{}, true)
+	}
 	if mode&tableDumpBindingReleasedRadixMetadata != 0 {
 		// Actual v4.2 radix casts predate the binary-literal provenance
 		// fields and the folded decimal string-source flag. Reconstruct
@@ -604,7 +661,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, releasedRadixMetadataKey{}, true)
 		mode |= tableDumpBindingPrePowerNullResults
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType | tableDumpBindingPreDatetimeFractionalComparison)
 	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
 	// A proof candidate owns one complete era. Do not inherit the
 	// provisional CREATE scaffold's retry policy.
@@ -1077,6 +1134,9 @@ func recoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef, ra
 		return nil, false, err
 	}
 	if sensitive {
+		if recovery.ambiguousBinary {
+			return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "unqualified LOAD TABLE cannot verify the historical BINARY binding; create a new dump or use WITH RELEASE with the verified producer release and manifest SHA-256")
+		}
 		return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "legacy table dump cannot verify persisted expression bindings; create a new dump")
 	}
 	if len(recovery.expressions) == 0 {
@@ -1892,6 +1952,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			if hasClockBinding && !proveReleasedClock {
 				sensitive = true
 			}
+			if recovery == nil && visit.hasBinary {
+				// The main logical schema hash predates the uncapped BINARY overload.
+				// New dumps must pin the complete tree; that marker cannot prove
+				// current write semantics for a SQL-only v1 archive.
+				sensitive = true
+			}
 			var releasedModes tableDumpBindingMode
 			if proveReleasedClock {
 				releasedModes |= tableDumpBindingLegacyClock
@@ -1903,6 +1969,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			if verifiedRelease && hasJSONTypeBinding {
 				releasedModes |= tableDumpBindingReleasedJSONType
+			}
+			if (verifiedRelease || recovery != nil && recovery.randomBytesEra == TableDumpV1RandomBytesReleased) && visit.hasBinary {
+				// A qualified label or independently proved released fingerprint fixes
+				// the complete v4.2 BINARY binding even when the new target is current.
+				releasedModes |= tableDumpBindingV42Binary
 			}
 			requireReleasedBinding = requireReleasedBinding || releasedModes != 0
 			if proveReleasedPower {
@@ -2063,6 +2134,15 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
 				}
 			}
+			if containsLegacyBinary(want) || recovery != nil && visit.hasBinary && recovery.randomBytesEra != TableDumpV1RandomBytesReleased {
+				// Overload 0 has two complete historical shapes: pre-PR main and
+				// v4.2. Prove each independently. SQL-only current and unknown eras
+				// are both ambiguous for BINARY: the logical main hash predates the
+				// current overload. Only a proved released era selects its old tree.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingLegacyBinary, mode|tableDumpBindingV42Binary)
+				}
+			}
 			if visit.hasRadixCast {
 				if recovery != nil {
 					// The SQL-only format predates magnitude authoring. Rebind
@@ -2083,6 +2163,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				// every applicable radix era, before accepting a supplied tree.
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingLegacyTemporalSelector)
+				}
+			}
+			if visit.hasDatetimeFractionalString {
+				// A fractional DATETIME string can affect any persisted expression,
+				// including a folded one. Rebind every applicable complete era with
+				// the pre-promotion policy; only an exact tree match can accept it.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingPreDatetimeFractionalComparison)
 				}
 			}
 			if primaryMode != tableDumpBindingCurrent {
@@ -2395,6 +2483,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					} else if first == nil {
 						first = candidate
 					} else if (!sensitive || recovery != nil) && !sameTableDumpBoundExpression(first, candidate) {
+						if recovery != nil && recovery.randomBytesEra != TableDumpV1RandomBytesReleased && visit.hasBinary &&
+							mode&(tableDumpBindingLegacyBinary|tableDumpBindingV42Binary) != 0 {
+							recovery.ambiguousBinary = true
+						}
 						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
 							// A SQL-only v1 manifest predates the label change, and
 							// the shipping writer never emits an ambiguous SQL-only

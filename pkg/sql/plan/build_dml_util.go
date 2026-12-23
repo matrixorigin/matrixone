@@ -3516,7 +3516,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 
 				parentColumnName := col.Name
 				childColumnName := id2name[fk.Cols[fkIdx]]
-				if !foreignKeyTimeTypesCanMatch(typMap[childColumnName], col.Typ) {
+				if !foreignKeyTypesCanMatch(typMap[childColumnName], col.Typ, fk.ForeignTbl == tableDef.TblId) {
 					parentFilters = []*plan.Expr{MakeFalseExpr()}
 				}
 
@@ -5812,20 +5812,28 @@ func getSqlForRenameFkChildTable(db, oldName, newName string) string {
 	)
 }
 
-// getSqlForRenameColumn returns the sqls that rename the column of all fk relationships in mo_foreign_keys
-func getSqlForRenameColumn(db, table, oldName, newName string) (ret []string) {
+// getSqlForRenameColumn returns the sqls that rename the column of all fk relationships in mo_foreign_keys.
+// FK catalog rows may retain any prior display spelling, so match normalized
+// column identity without widening the database/table scope.
+func getSqlForRenameColumn(db, table, oldName, oldNameOrigin, newName string) (ret []string) {
+	normalizedOldName := strings.ToLower(oldName)
+	if normalizedOldName == "" {
+		normalizedOldName = strings.ToLower(oldNameOrigin)
+	}
+	oldNamePredicate := "= " + quoteSQLStringLiteral(normalizedOldName)
+
 	sb := strings.Builder{}
 	sb.WriteString("update `mo_catalog`.`mo_foreign_keys` ")
 	sb.WriteString(fmt.Sprintf("set column_name = %s ", quoteSQLStringLiteral(newName)))
-	sb.WriteString(fmt.Sprintf("where db_name = %s and table_name = %s and column_name = %s ; ",
-		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), quoteSQLStringLiteral(oldName)))
+	sb.WriteString(fmt.Sprintf("where db_name = %s and table_name = %s and lower(column_name) %s ; ",
+		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), oldNamePredicate))
 	ret = append(ret, sb.String())
 
 	sb.Reset()
 	sb.WriteString("update `mo_catalog`.`mo_foreign_keys` ")
 	sb.WriteString(fmt.Sprintf("set refer_column_name = %s ", quoteSQLStringLiteral(newName)))
-	sb.WriteString(fmt.Sprintf("where refer_db_name = %s and refer_table_name = %s and refer_column_name = %s ; ",
-		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), quoteSQLStringLiteral(oldName)))
+	sb.WriteString(fmt.Sprintf("where refer_db_name = %s and refer_table_name = %s and lower(refer_column_name) %s ; ",
+		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), oldNamePredicate))
 	ret = append(ret, sb.String())
 	return
 }

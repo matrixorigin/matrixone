@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -906,6 +907,91 @@ func requireConnectedScopes(t *testing.T, roots []*Scope) []*Scope {
 	return all
 }
 
+func TestShuffleJoinWithLazyUnionAllProbe(t *testing.T) {
+	// Even a request to reuse the probe partition must leave the lazy
+	// branch list intact when the join falls back to shuffle receivers.
+	for _, method := range []planpb.ShuffleMethod{planpb.ShuffleMethod_Normal, planpb.ShuffleMethod_Reuse} {
+		t.Run(method.String(), func(t *testing.T) {
+			testShuffleJoinWithLazyUnionAllProbe(t, method)
+		})
+	}
+}
+
+func testShuffleJoinWithLazyUnionAllProbe(t *testing.T, method planpb.ShuffleMethod) {
+	c := newLazyUnionAllTestCompile(t)
+	defer c.proc.Free()
+	c.execType = plan2.ExecTypeAP_ONECN
+	c.addr = "local:6001"
+	c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 1}}
+	c.MessageBoard = message.NewMessageBoard()
+	c.proc.SetMessageBoard(c.MessageBoard)
+	defer c.MessageBoard.CloseAndDrain()
+
+	// SELECT b.k FROM (SELECT 1 AS k UNION ALL SELECT 2 LIMIT 1) a
+	// LEFT JOIN (SELECT 1 AS k) b ON a.k = b.k, with a one-bucket shuffle.
+	scan := func(k int64) *planpb.Node {
+		return &planpb.Node{
+			NodeType:    planpb.Node_VALUE_SCAN,
+			ProjectList: []*planpb.Expr{plan2.MakePlan2Int64ConstExprWithType(k)},
+		}
+	}
+	union := &planpb.Node{
+		NodeType:    planpb.Node_UNION_ALL,
+		Children:    []int32{0, 1},
+		Limit:       plan2.MakePlan2Uint64ConstExprWithType(1),
+		ProjectList: []*planpb.Expr{makeMarkJoinTestColumn(0, 0, false)},
+	}
+	join := newShuffleJoinTestNode(1)
+	join.JoinType = planpb.Node_LEFT
+	join.Stats.HashmapStats.ShuffleMethod = method
+	join.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 2}}
+	join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 2}}
+	join.Children = []int32{2, 3}
+	join.ProjectList = []*planpb.Expr{makeMarkJoinTestColumn(1, 0, false)}
+	nodes := []*planpb.Node{scan(1), scan(2), union, scan(1), join}
+	for i, node := range nodes {
+		node.NodeId = int32(i)
+		if node.Stats == nil {
+			node.Stats = &planpb.Stats{Dop: 1, HashmapStats: &planpb.HashMapStats{}}
+		}
+	}
+	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{join.NodeId}}}}
+	scopes, err := c.compilePlanScope(0, join.NodeId, nodes)
+	require.NoError(t, err)
+	defer ReleaseScopes(scopes)
+	c.scopes = scopes
+	defer c.FreeOperator()
+	require.Len(t, scopes, 1)
+	root := scopes[0]
+	require.False(t, root.LazyPreScopes, "the join must start its build independently")
+	lazy := 0
+	for _, s := range requireConnectedScopes(t, scopes) {
+		if s.LazyPreScopes {
+			lazy++
+			require.Len(t, s.PreScopes, 2, "only UNION ALL branches belong to the lazy scope")
+		}
+	}
+	require.Equal(t, 1, lazy)
+
+	var got []int64
+	root.setRootOperator(output.NewArgument().WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat != nil && bat.RowCount() > 0 {
+			got = append(got, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+		}
+		return nil
+	}))
+	ctx, cancel := context.WithTimeout(c.proc.GetTopContext(), 10*time.Second)
+	defer cancel()
+	c.proc.ReplaceTopCtx(ctx)
+	c.InitPipelineContextToExecuteQuery()
+	require.NoError(t, c.ensureAllocationAccountLifecycle(func(mpool.AllocationAccountTerminalSnapshot) {}))
+	_, err = c.beginAllocationAccountAttempt()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.finishAllocationAccountAttempt()) }()
+	require.NoError(t, root.MergeRun(c))
+	require.Equal(t, []int64{1}, got)
+}
+
 // Every pipeline is in exactly one group, also when its node is not a worker.
 func TestMergeScopesByStageNodesKeepsScopesOfOtherNodes(t *testing.T) {
 	c := NewMockCompile(t)
@@ -924,6 +1010,52 @@ func TestMergeScopesByStageNodesKeepsScopesOfOtherNodes(t *testing.T) {
 	require.Equal(t, []*Scope{remote}, groups[0].PreScopes)
 	require.Equal(t, "cn-local:6001", groups[1].NodeInfo.Addr)
 	require.Equal(t, []*Scope{local1, local2}, groups[1].PreScopes)
+}
+
+func TestMembershipShuffleBoundsUnionAllFeeders(t *testing.T) {
+	for _, kind := range []planpb.Node_JoinType{planpb.Node_SEMI, planpb.Node_ANTI} {
+		for _, tc := range []struct{ branches, feeders int }{{2, 2}, {3, 1}} {
+			t.Run(fmt.Sprintf("%s/%d", kind, tc.branches), func(t *testing.T) {
+				c := newLazyUnionAllTestCompile(t)
+				defer c.proc.Free()
+				c.execType = plan2.ExecTypeAP_ONECN
+				c.addr = "cn-local:6001"
+				c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 2}}
+				c.e = newStubEngineForGenerateNodes("testdb", "t")
+
+				// A two-worker scan and one or two serial inputs. Serial inputs
+				// alone would be merged by the generic shuffle fallback.
+				typ := types.T_int64.ToType().PlanType()
+				nodes := nestedUnionAllPlanNodes(false)[:2*tc.branches-1]
+				nodes[0] = &planpb.Node{NodeType: planpb.Node_TABLE_SCAN,
+					ObjRef:   &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+					TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
+				join := newShuffleJoinTestNode(2)
+				join.JoinType = kind
+				join.Stats.HashmapStats.ShuffleMethod = planpb.ShuffleMethod_Normal
+				join.Children = []int32{int32(len(nodes) - 1), int32(len(nodes))}
+				nodes = append(nodes, &planpb.Node{NodeType: planpb.Node_VALUE_SCAN}, join)
+				for i, n := range nodes {
+					n.NodeId = int32(i)
+					n.ProjectList = []*planpb.Expr{plan2.GetColExpr(typ, 0, 0)}
+					if n != join {
+						n.Stats = &planpb.Stats{Dop: 2, HashmapStats: &planpb.HashMapStats{}}
+					}
+				}
+				c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{join.NodeId}}}}
+				scopes, err := c.compilePlanScope(0, join.NodeId, nodes)
+				require.NoError(t, err)
+				defer ReleaseScopes(scopes)
+				c.scopes = scopes
+				defer c.FreeOperator()
+				requireConnectedScopes(t, scopes)
+				require.Len(t, scopes, 2)
+				for _, s := range scopes {
+					require.Len(t, s.Proc.Reg.MergeReceivers, tc.feeders)
+				}
+			})
+		}
+	}
 }
 
 // Every pipeline of a shuffle join's input shuffles its own rows, also the

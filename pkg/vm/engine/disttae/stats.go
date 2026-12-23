@@ -37,7 +37,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -162,6 +161,18 @@ type updateStatsRequest struct {
 	// "auto": use default sampling logic (default)
 	// "full": force full scan (no sampling)
 	samplingMode string
+}
+
+// latestStatsTS is for current partition metadata only. The CN wall clock
+// can lag the TN commit timestamp of an already applied create or drop.
+// Scanning before that watermark could publish a spurious empty table or
+// count a retired object. ObjectEntry.Visible includes the create timestamp.
+func latestStatsTS(ps *logtailreplay.PartitionState) types.TS {
+	now := types.BuildTS(time.Now().UnixNano(), 0)
+	if applied := ps.GetAppliedTo(); applied.GT(&now) {
+		return applied
+	}
+	return now
 }
 
 func newUpdateStatsRequest(
@@ -1728,13 +1739,12 @@ func (gs *GlobalStats) refreshStatsWithMode(
 	}
 
 	// Create update request with custom sampling mode
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       stats,
 		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
-		ts:              types.TimestampToTS(now),
+		ts:              latestStatsTS(ps),
 		approxObjectNum: approxObjectNum,
 		samplingMode:    samplingMode,
 	}
@@ -1842,13 +1852,12 @@ func (gs *GlobalStats) publishAnalyzedStats(
 	if lastActualObjectCnt := gs.GetBaseObjectCnt(key); lastActualObjectCnt > 0 {
 		approxObjectNum = lastActualObjectCnt
 	}
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       metadata,
 		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
-		ts:              types.TimestampToTS(now),
+		ts:              latestStatsTS(ps),
 		approxObjectNum: approxObjectNum,
 		samplingMode:    "auto",
 	}
@@ -2203,13 +2212,11 @@ func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay
 		approxObjectNum = lastActualObjectCnt
 	}
 
-	// the time used to init stats info is not need to be too precise.
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := newUpdateStatsRequest(
 		tableDef,
 		ps,
 		gs.engine.fs,
-		types.TimestampToTS(now),
+		latestStatsTS(ps),
 		approxObjectNum,
 		stats,
 	)
@@ -2257,6 +2264,20 @@ func calcSamplingThreshold(ratio float64) uint64 {
 		return math.MaxUint64
 	}
 	return uint64(ratio * float64(math.MaxUint64))
+}
+
+// autoSamplingRatio samples a table only when more objects than the sampling
+// threshold are visible. The approximate count also holds the objects that a
+// merge has replaced, so a freshly merged small table could look large and miss
+// its smallest or largest keys in the sample (#35733).
+func autoSamplingRatio(req *updateStatsRequest) float64 {
+	ratio := calcSamplingRatio(req.approxObjectNum)
+	if ratio < 1.0 && req.partitionState != nil {
+		if few, err := req.partitionState.VisibleDataObjectsAtMost(req.ts, SamplingThreshold); err == nil && few {
+			return 1.0
+		}
+	}
+	return ratio
 }
 
 // calcSamplingRatio calculates the sampling ratio based on object count.
@@ -2307,7 +2328,7 @@ func collectTableStats(
 		samplingRatio = 1.0
 	default:
 		// "auto" or empty: use default logic
-		samplingRatio = calcSamplingRatio(req.approxObjectNum)
+		samplingRatio = autoSamplingRatio(req)
 	}
 
 	isSampling := samplingRatio < 1.0

@@ -739,6 +739,9 @@ func getFunctionByName(
 		// Only DUMP/LOAD origin replay selects it; fresh SQL keeps the current bind.
 		check.idx = 0
 	}
+	if r.fid == BINARY && LegacyBinaryForTableDump(ctx) {
+		check = fixedTypeMatch(f.Overloads[:1], args)
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
@@ -771,6 +774,10 @@ func getFunctionByName(
 		if legacy, ok := legacySpecialConsumerCheck(r.fid, f.Overloads, args); ok {
 			check = legacy
 		}
+	}
+	if (r.fid == UNARY_MINUS || r.fid == UNARY_PLUS) && len(args) == 1 && storedUnaryOperandBinding(ctx) &&
+		(args[0].Oid == types.T_enum || args[0].Oid.IsMySQLString()) {
+		check = fixedTypeMatch(f.Overloads, args)
 	}
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
@@ -832,6 +839,11 @@ func getFunctionByName(
 		err = moerr.NewInvalidArg(ctx, fmt.Sprintf("too many overloads matched %s", name), args)
 	}
 	if err == nil {
+		if r.fid == BINARY && LegacyBinaryForTableDump(ctx) && V42TableDumpBinding(ctx) {
+			// v4.2 persisted BINARY before binary results carried an explicit
+			// charset. Pre-PR main overload 0 retains the modern metadata.
+			r.retType.Charset = types.CharsetLegacy
+		}
 		if releasedRandomBytes {
 			r.retType.Charset = types.CharsetLegacy
 		}

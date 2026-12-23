@@ -382,3 +382,31 @@ func TestConditionalRangeRejectsIncompleteIdentityAndOutOfBounds(t *testing.T) {
 	_, err = reader.ReadRangeLeaseWithIdentity(ctx, "conditional-invalid:file", 1, 2, fs.identity, admission)
 	require.ErrorContains(t, err, "outside")
 }
+
+func TestCurrentReadETag(t *testing.T) {
+	for _, version := range []string{"", "null", "v1"} {
+		for _, tc := range []struct {
+			storage ObjectStorage
+			tag     string
+		}{
+			{&AwsSDKv2{}, `"generation,1"`},
+			{&MinioSDK{}, "generation,1"},
+			{&AwsSDKv2{}, `"W/generation"`},
+			{&MinioSDK{}, "W/generation"},
+			{&MinioSDK{}, "*"},
+		} {
+			fs := &S3FS{rawStorage: tc.storage}
+			id := ObjectIdentity{VersionID: version, ETag: tc.tag, Size: 5}
+			got, err := fs.currentReadIdentity(id)
+			require.NoError(t, err)
+			require.Equal(t, ObjectIdentity{ETag: tc.tag, Size: 5}, got)
+		}
+	}
+	for _, tag := range []string{`"a","b"`, `"a", "b"`, "a,b", `"a`, `a"`, `W/"a,b"`, "*", `"a b"`, "\"a\x7fb\""} {
+		require.False(t, singleStrongETag(tag, false), tag)
+	}
+	// MinIO trims the trailing quote of a weak tag but leaves the inner one.
+	require.False(t, singleStrongETag(`W/"generation`, true))
+	// MinIO removes only the outer quotes from a list.
+	require.False(t, singleStrongETag(`a","b`, true))
+}

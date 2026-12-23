@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 type joinEdge struct {
@@ -38,6 +39,9 @@ type joinVertex struct {
 	parent              int32
 	selectivityOnParent float64
 	joined              bool
+	// deferred lists dimensions of this vertex that are joined after it has
+	// joined its parent, rather than in its own subtree.
+	deferred []int32
 }
 
 func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
@@ -65,6 +69,8 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	semiAntiSelectivity := semiAntiStat.Selectivity
 	if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(node.NodeId); ok {
 		semiAntiSelectivity = activeSelectivity
+	} else if keep, ok := builder.semiJoinKeepFraction(node); ok {
+		semiAntiSelectivity = min(semiAntiSelectivity, keep)
 	}
 
 	for {
@@ -93,7 +99,7 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 			ratio = 1.0
 		}
 
-		if joinSide == JoinSideLeft {
+		if joinSide == JoinSideLeft && filtersCommuteWithLeftInput(joinNode.JoinType) {
 			siblingSelectivity := builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity
 			if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(joinNode.NodeId); ok {
 				siblingSelectivity = activeSelectivity
@@ -127,6 +133,56 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	}
 
 	return nodeID
+}
+
+// filtersCommuteWithLeftInput reports whether filtering the left input of a
+// join of this type gives the same rows as filtering its output on left
+// columns. Every output row must come from a left row. A FULL OUTER or RIGHT
+// join also outputs the right rows without a match: removing left rows below it
+// adds such rows, and the filter is no longer above the join to reject them.
+// Join types not listed are refused.
+func filtersCommuteWithLeftInput(joinType plan.Node_JoinType) bool {
+	switch joinType {
+	case plan.Node_INNER, plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK,
+		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		return true
+	default:
+		return false
+	}
+}
+
+// semiJoinKeepFraction estimates the share of its left input a SEMI join
+// keeps when its right input is not a single table: at most one row per
+// distinct key of the right input, so the right input's rows over the NDV of
+// the left key. The build input's own selectivity, which a UNION or a join
+// reports as 1, says nothing about this. Unknown NDVs or rows give false.
+func (builder *QueryBuilder) semiJoinKeepFraction(node *plan.Node) (float64, bool) {
+	if node.JoinType != plan.Node_SEMI || len(node.Children) != 2 {
+		return 0, false
+	}
+	build := builder.qry.Nodes[node.Children[1]].Stats
+	if build == nil || !(build.Outcnt > 0) || math.IsInf(build.Outcnt, 0) {
+		return 0, false
+	}
+	leftTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[0]) {
+		leftTags[tag] = true
+	}
+	rightTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[1]) {
+		rightTags[tag] = true
+	}
+	keep, found := 1.0, false
+	for _, cond := range node.OnList {
+		cond = DeepCopyExpr(cond) // isEquiCond orders the arguments in place
+		if !isEquiCond(cond, leftTags, rightTags) {
+			continue
+		}
+		if ndv := getExprNdv(cond.GetF().Args[0], builder); ndv >= 1 && !math.IsInf(ndv, 0) {
+			keep, found = min(keep, build.Outcnt/ndv), true
+		}
+	}
+	return keep, found
 }
 
 func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
@@ -265,8 +321,10 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 		fmt.Sprintf("determineJoinOrder:middle (nodeID: %d, leaves: %d, conds: %d)", nodeID, len(leaves), len(conds)))
 	newConds := deduceNewOnList(conds)
 	conds = append(conds, newConds...)
+	conds = append(conds, deduceInequalityTransitivity(conds)...)
 	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
+	builder.deferUnselectiveDimensions(vertices, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))
 	for i, vertex := range vertices {
@@ -508,6 +566,7 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 		for _, cond := range conds {
 			ok, leftCol, rightCol := checkStrictJoinPred(cond)
 			if !ok {
+				builder.setOneRowExprDimension(cond, tag2Vert, vertices)
 				continue
 			}
 			var leftId, rightId int32
@@ -576,6 +635,139 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 		}
 	}
 	return vertices
+}
+
+// deferUnselectiveDimensions picks dimensions to join after their fact has
+// joined its own parent. A subtree is built before it joins its parent, so a
+// dimension of a dimension is joined with every row of that dimension. When the
+// parent is much smaller than the dimension's distinct join keys, joining the
+// parent first keeps few of the dimension's rows; a sub-dimension that filters
+// nothing then costs less joined afterwards. One that filters is still joined
+// first, since it may reduce the dimension more.
+//
+// What deferring saves is the sub-dimension's scan: the few keys left after
+// the parent filter it, where the dimension's keys would not. So a
+// sub-dimension stays in place when the dimension's keys already filter it
+// (fewer than a tenth of its rows, the bound under which a runtime filter is
+// planned) or when its table fits in one block, which no filter skips. Moved
+// there, it would only lose that filter, or gain nothing (JOB 19b and 29c join
+// char_name to a few cast_info rows; LDBC Interactive 10 joins place, one
+// block, to person).
+func (builder *QueryBuilder) deferUnselectiveDimensions(vertices []*joinVertex, conds []*plan.Expr) {
+	tag2Vert := make(map[int32]int32)
+	for i, vertex := range vertices {
+		for _, tag := range builder.enumerateTags(vertex.node.NodeId) {
+			tag2Vert[tag] = int32(i)
+		}
+	}
+	// The most distinct values a dimension has among the keys joining its parent.
+	keyNdv := make(map[int32]float64)
+	for _, cond := range conds {
+		ok, leftCol, rightCol := checkStrictJoinPred(cond)
+		if !ok {
+			continue
+		}
+		left, okLeft := tag2Vert[leftCol.RelPos]
+		right, okRight := tag2Vert[rightCol.RelPos]
+		if !okLeft || !okRight {
+			continue
+		}
+		args := cond.GetF().Args
+		if vertices[left].parent == right {
+			keyNdv[left] = max(keyNdv[left], getExprNdv(args[0], builder))
+		} else if vertices[right].parent == left {
+			keyNdv[right] = max(keyNdv[right], getExprNdv(args[1], builder))
+		}
+	}
+
+	for _, dimension := range slices.Sorted(maps.Keys(keyNdv)) {
+		vertex := vertices[dimension]
+		parentRows := vertices[vertex.parent].node.Stats.Outcnt
+		if parentRows*10 >= keyNdv[dimension] {
+			continue
+		}
+		for _, child := range slices.Sorted(maps.Keys(vertex.children)) {
+			selectivity := vertices[child].selectivityOnParent
+			if selectivity < 0 {
+				selectivity = vertices[child].node.Stats.Selectivity
+			}
+			childStats := vertices[child].node.Stats
+			if selectivity >= 0.99 && !findSelectivityInChildren(child, vertices) &&
+				childStats.Outcnt > parentRows*10 &&
+				vertex.node.Stats.Outcnt >= childStats.Outcnt/10 && childStats.TableCnt > float64(options.DefaultBlockMaxRows) {
+				vertex.deferred = append(vertex.deferred, child)
+			}
+		}
+	}
+}
+
+// setOneRowExprDimension makes an input that produces at most one row a
+// dimension of the input it is compared with, when the equality has an
+// expression on either side. A flattened scalar subquery is such a case:
+// `m.id = coalesce(min(c.parent), 5)` must filter m before m joins anything
+// else, but checkStrictJoinPred accepts only a column on each side.
+func (builder *QueryBuilder) setOneRowExprDimension(cond *plan.Expr, tag2Vert map[int32]int32, vertices []*joinVertex) {
+	f := cond.GetF()
+	if f == nil || f.Func.GetObjName() != "=" || len(f.Args) != 2 || isJSONNumericComparisonArgs(f.Args) {
+		return
+	}
+	left, ok := exprVertex(f.Args[0], tag2Vert)
+	if !ok {
+		return
+	}
+	right, ok := exprVertex(f.Args[1], tag2Vert)
+	if !ok || left == right {
+		return
+	}
+	for _, pair := range [2][2]int32{{left, right}, {right, left}} {
+		dimension, fact := pair[0], pair[1]
+		if !builder.atMostOneRow(vertices[dimension].node.NodeId) {
+			continue
+		}
+		parent := vertices[dimension].parent
+		if parent == -1 || parent != fact && shouldChangeParent(dimension, parent, fact, vertices) {
+			setParent(dimension, fact, vertices)
+		}
+		return
+	}
+}
+
+// exprVertex returns the one join input that an expression reads. It fails
+// when the expression reads no input, more than one, a column of no input, or
+// contains a kind of expression whose inputs it cannot see.
+func exprVertex(expr *plan.Expr, tag2Vert map[int32]int32) (int32, bool) {
+	vertex := int32(-1)
+	var walk func(*plan.Expr) bool
+	walk = func(e *plan.Expr) bool {
+		switch impl := e.Expr.(type) {
+		case *plan.Expr_Col:
+			v, ok := tag2Vert[impl.Col.RelPos]
+			if !ok || vertex != -1 && vertex != v {
+				return false
+			}
+			vertex = v
+		case *plan.Expr_F:
+			for _, arg := range impl.F.Args {
+				if !walk(arg) {
+					return false
+				}
+			}
+		case *plan.Expr_List:
+			for _, item := range impl.List.List {
+				if !walk(item) {
+					return false
+				}
+			}
+		case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T:
+		default:
+			return false
+		}
+		return true
+	}
+	if !walk(expr) || vertex == -1 {
+		return -1, false
+	}
+	return vertex, true
 }
 
 // atMostOneRow reports whether a node provably produces at most one row: an
@@ -793,7 +985,7 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32,
 	dimensions := make([]*joinVertex, 0, len(vertex.children))
 	// Equal dimensions, such as scans of one table, keep the order of the query.
 	for _, child := range slices.Sorted(maps.Keys(vertex.children)) {
-		if vertices[child].joined {
+		if vertices[child].joined || slices.Contains(vertex.deferred, child) {
 			continue
 		}
 		conds = builder.buildSubJoinTree(vertices, child, conds)
@@ -802,12 +994,18 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32,
 	slices.SortStableFunc(dimensions, compareJoinVertexStats)
 
 	for _, child := range dimensions {
-
-		children := []int32{vertex.node.NodeId, child.node.NodeId}
 		var nodeID int32
-		nodeID, conds = builder.appendOrderedJoin(children, conds)
-
+		nodeID, conds = builder.appendOrderedJoin([]int32{vertex.node.NodeId, child.node.NodeId}, conds)
 		vertex.node = builder.qry.Nodes[nodeID]
+
+		for _, deferred := range child.deferred {
+			if vertices[deferred].joined {
+				continue
+			}
+			conds = builder.buildSubJoinTree(vertices, deferred, conds)
+			nodeID, conds = builder.appendOrderedJoin([]int32{vertex.node.NodeId, vertices[deferred].node.NodeId}, conds)
+			vertex.node = builder.qry.Nodes[nodeID]
+		}
 	}
 	return conds
 }

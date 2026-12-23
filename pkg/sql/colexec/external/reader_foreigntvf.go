@@ -86,6 +86,8 @@ func BuildForeignTVFExternParam(proc *process.Process, outCols []*plan.ColDef, f
 			Format:   tree.CSV,
 			Tail:     tail,
 		},
+		// This CSV stream is a foreign read with no LOAD DATA target.
+		ExParam: tree.ExParam{ExternType: int32(plan.ExternType_FOREIGN_TB)},
 	}
 
 	param := &ExternalParam{}

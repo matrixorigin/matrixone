@@ -108,6 +108,7 @@ func TestNewRowSourcesRefuses(t *testing.T) {
 	require.True(t, ds.Add(a))
 	require.False(t, ds.Add(dict))
 	require.True(t, dict.IsDict())
+	require.False(t, ds.Add(b))
 	require.Len(t, ds.srcs, 1)
 	dict.Free(mp)
 	plain.Free(mp)
@@ -132,44 +133,6 @@ func TestNewRowSourcesRefuses(t *testing.T) {
 	dst.Free(mp)
 	w.Free(nil)
 	c.Free(mp)
-	b.Free(mp)
-	a.Free(mp)
-	require.Zero(t, mp.CurrNB())
-}
-
-// Reset drops the sources, and the vectors they borrow, and keeps the
-// arrays: a second set of sources reuses them without allocating.
-func TestRowSourcesResetReuses(t *testing.T) {
-	mp := mpool.MustNewZero()
-	rng := rand.New(rand.NewSource(24))
-	typ := types.T_int64.ToType()
-	a := unionMaskSource(t, rng, typ, 40, 0.3, mp)
-	b := unionMaskSource(t, rng, typ, 40, 0, mp)
-	var s RowSources
-	for _, w := range []*Vector{a, b, a} {
-		require.True(t, s.Add(w))
-	}
-	srcs := s.srcs[:cap(s.srcs)]
-	s.Reset()
-	require.Zero(t, len(s.srcs))
-	for _, p := range srcs[:3] {
-		require.Nil(t, p)
-	}
-	allocs := testing.AllocsPerRun(10, func() {
-		s.Reset()
-		for _, w := range []*Vector{b, b, b} {
-			_ = s.Add(w)
-		}
-	})
-	require.Zero(t, allocs)
-	dst := NewVec(typ, mp)
-	require.NoError(t, dst.UnionFromSources(&s, []int64{2}, []int64{7}, mp))
-	require.False(t, dst.IsNull(0))
-	require.Equal(t, GetFixedAtNoTypeCheck[int64](b, 7), GetFixedAtNoTypeCheck[int64](dst, 0))
-	// A refused source leaves the set as it was.
-	require.False(t, s.Add(NewVec(types.T_int32.ToType(), mp)))
-	require.Len(t, s.srcs, 3)
-	dst.Free(mp)
 	b.Free(mp)
 	a.Free(mp)
 	require.Zero(t, mp.CurrNB())

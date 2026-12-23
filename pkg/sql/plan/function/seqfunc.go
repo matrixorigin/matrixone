@@ -329,7 +329,7 @@ type nextvalBatch struct {
 	rows []int
 }
 
-// sequenceRelationName maps the raw string argument of nextval/currval/setval
+// SequenceRelationName maps the raw string argument of nextval/currval/setval
 // onto the identifier form CREATE SEQUENCE stored it under, applying the
 // session's real lower_case_table_names policy (#31909): the parser folds the
 // identifiers of the CREATE statement under that same policy, while the
@@ -339,7 +339,7 @@ type nextvalBatch struct {
 // spelling — only identifier resolution is normalized, and the allocation
 // identity, its session caches and all access checks keep keying on the real
 // relation ids.
-func sequenceRelationName(proc *process.Process, name string) string {
+func SequenceRelationName(proc *process.Process, name string) string {
 	// Default matches the frontend's lower_case_table_names fallback (1).
 	lowerCaseTableNames := int64(1)
 	if resolve := proc.GetResolveVariableFunc(); resolve != nil {
@@ -361,7 +361,7 @@ func sequenceRelationName(proc *process.Process, name string) string {
 // caller's transaction (preserving caller-visible errors) and captures the
 // generation identity the allocation route must match.
 func resolveNextval(tblname, db string, proc *process.Process, e engine.Engine, txn client.TxnOperator) (nextvalIdentity, error) {
-	tblname = sequenceRelationName(proc, tblname)
+	tblname = SequenceRelationName(proc, tblname)
 	dbHandler, err := e.Database(proc.Ctx, db, txn)
 	if err != nil {
 		return nextvalIdentity{}, err
@@ -386,7 +386,9 @@ func resolveNextval(tblname, db string, proc *process.Process, e engine.Engine, 
 
 func makePosIncr[T constraints.Integer](incr int64) T {
 	if incr < 0 {
-		return T(-incr)
+		// -(MinInt64 + 1) is representable; the final +1 then produces the
+		// unsigned 2^63 magnitude without negating MinInt64 directly.
+		return T(uint64(-(incr + 1)) + 1)
 	}
 	return T(incr)
 }
@@ -460,7 +462,7 @@ func Setval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *p
 // successful assignment clears the pass-scoped obligation (a deliberate
 // SETVAL boundary).
 func setval(tblname, setnum string, iscalled bool, db string, proc *process.Process, txn client.TxnOperator, e engine.Engine) (string, error) {
-	tblname = sequenceRelationName(proc, tblname)
+	tblname = SequenceRelationName(proc, tblname)
 	dbHandler, err := e.Database(proc.Ctx, db, txn)
 	if err != nil {
 		return "", err
@@ -526,7 +528,7 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 				databasesByName[db] = dbHandler
 			}
 			var rel engine.Relation
-			rel, err = dbHandler.Relation(proc.Ctx, sequenceRelationName(proc, string(v)), nil)
+			rel, err = dbHandler.Relation(proc.Ctx, SequenceRelationName(proc, string(v)), nil)
 			if err != nil {
 				return
 			}

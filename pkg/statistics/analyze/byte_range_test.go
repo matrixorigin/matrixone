@@ -26,6 +26,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestByteRangeSamplerMergeMatchesOneScan(t *testing.T) {
+	seed := [32]byte{7}
+	for _, n := range []int{0, 1, 8, 9, 1000} {
+		for _, parts := range []int{1, 2, 7} {
+			whole := NewByteRangeSampler(8)
+			merged := whole.NewPart()
+			split := make([]*ByteRangeSampler, parts)
+			for i := range split {
+				split[i] = whole.NewPart()
+			}
+			for i := range n {
+				var id [types.RowidSize]byte
+				binary.BigEndian.PutUint64(id[:], uint64(i))
+				value := binary.BigEndian.AppendUint32(nil, uint32(i))
+				for _, s := range []*ByteRangeSampler{whole, split[i*parts/n]} {
+					require.NoError(t, s.Observe(ByteRangePriority(seed, id), id[:], value, i%4 == 0))
+				}
+			}
+			for _, s := range split {
+				require.NoError(t, merged.Merge(s))
+			}
+			require.Equal(t, whole.Distribution(uint64(n)), merged.Distribution(uint64(n)), "n=%d parts=%d", n, parts)
+		}
+	}
+	s := NewByteRangeSampler(8)
+	require.Error(t, s.Merge(s))
+	require.Error(t, s.Merge(nil))
+	require.Error(t, s.Merge(NewByteRangeSampler(4)))
+}
+
 func TestByteRangeSampler(t *testing.T) {
 	seed := [32]byte{7}
 	sample := func(n, k int, reverse bool) *statsinfo.ByteRangeDistribution {

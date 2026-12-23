@@ -188,3 +188,54 @@ func joinBuildDomainProbe(probe, join *planpb.Node) bool {
 	}
 	return true
 }
+
+// recordCapacityRows records the output rows of each node below nodeID under
+// the current estimate; see QueryBuilder.capacityRows.
+func (builder *QueryBuilder) recordCapacityRows(nodeID int32) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.recordCapacityRows(child)
+	}
+	if node.Stats == nil {
+		return
+	}
+	if builder.capacityRows == nil {
+		builder.capacityRows = make(map[*planpb.Node]float64)
+	}
+	builder.capacityRows[node] = node.Stats.Outcnt
+}
+
+// sizeJoinBuildDomains sizes each join-build domain's filter for the build
+// rows join ordering estimated, when they exceed the join's hashmap size. The
+// filter is allocated before the build runs, and one sized for an estimate
+// several times low passes most of the probe rows it exists to reject (TPC-H
+// Q21: 1.2M estimated build rows for 7.6M); one sized high costs only memory.
+func (builder *QueryBuilder) sizeJoinBuildDomains(domains []*planpb.LocalRuntimeFilterDomain) {
+	for _, domain := range domains {
+		id := domain.SourceScanNodeId
+		if id < 0 || int(id) >= len(builder.qry.Nodes) {
+			continue
+		}
+		join := builder.qry.Nodes[id]
+		if join.NodeType != planpb.Node_JOIN || len(join.Children) != 2 || join.Stats == nil || join.Stats.HashmapStats == nil {
+			continue
+		}
+		if rows := builder.capacityRows[builder.qry.Nodes[join.Children[1]]]; rows > join.Stats.HashmapStats.HashmapSize {
+			domain.BuildRows = rows
+		}
+	}
+}
+
+// keepBuildRows gives each derived join-build domain the build rows the
+// planner sized the same join's domain for, which derivation from the plan
+// alone cannot recompute: see QueryBuilder.sizeJoinBuildDomains.
+func keepBuildRows(derived, planned []*planpb.LocalRuntimeFilterDomain) []*planpb.LocalRuntimeFilterDomain {
+	for _, d := range derived {
+		for _, p := range planned {
+			if p.BuildRows > 0 && p.SourceScanNodeId == d.SourceScanNodeId && p.SourceColumnName == d.SourceColumnName {
+				d.BuildRows = p.BuildRows
+			}
+		}
+	}
+	return derived
+}

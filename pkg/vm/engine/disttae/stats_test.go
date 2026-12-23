@@ -387,6 +387,37 @@ func TestUpdateStats(t *testing.T) {
 			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
 			require.NoError(t, err)
 			require.Equal(t, owned, borrowed)
+
+			// A TN commit can be ahead of the CN wall clock. At its logical
+			// timestamp the new object must count, and a later drop must not.
+			created := types.BuildTS(time.Now().Add(time.Hour).UnixNano(), 7)
+			ahead := logtailreplay.NewPartitionState("", true, tid, false)
+			ahead.UpdateDuration(types.TS{}, types.MaxTs())
+			obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(), CreateTime: created}
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(created)
+			current := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, current)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), current.TableCnt)
+			require.EqualValues(t, 1, current.AccurateObjectNumber)
+
+			obj.DeleteTime = created.Next()
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(obj.DeleteTime)
+			empty := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, empty)
+			require.True(t, updated)
+			require.Zero(t, empty.TableCnt)
+			require.Zero(t, empty.AccurateObjectNumber)
+			require.True(t, plan2.StatsInfoUsableForCache(empty))
+
+			// Explicit snapshots still see the object before the drop.
+			historical := plan2.NewStatsInfo()
+			req = newUpdateStatsRequest(item.ReadPlanTableDef(), ahead, fs, created, 1, historical)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, owned, historical)
 		})
 	})
 }
@@ -3144,4 +3175,54 @@ func TestGlobalStatsStartupPanicReleasesFenceAndJoins(t *testing.T) {
 		t.Fatal("startup panic did not join executor")
 	}
 	owner.Close()
+}
+
+// A merge leaves the objects it replaced in the object index. A table of 3
+// visible objects that replaced 144 is not sampled, while a table of 101
+// visible objects is (#35733).
+func TestAutoSamplingCountsVisibleObjects(t *testing.T) {
+	ctx := context.Background()
+	newState := func(replaced, live int) *logtailreplay.PartitionState {
+		state := logtailreplay.NewPartitionState("", false, 42, false)
+		add := func(created, deleted types.TS) {
+			id := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+			require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
+			require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+				ObjectStats: *stats, CreateTime: created, DeleteTime: deleted,
+			}, false))
+		}
+		for range replaced {
+			add(types.BuildTS(5, 0), types.BuildTS(15, 0))
+		}
+		for range live {
+			add(types.BuildTS(15, 0), types.TS{})
+		}
+		return state
+	}
+	ratio := func(state *logtailreplay.PartitionState, at types.TS) float64 {
+		return autoSamplingRatio(&updateStatsRequest{
+			partitionState:  state,
+			ts:              at,
+			approxObjectNum: int64(state.ApproxDataObjectsNum()),
+		})
+	}
+
+	merged := newState(144, 3)
+	require.Equal(t, 147, merged.ApproxDataObjectsNum())
+	require.Equal(t, 1.0, ratio(merged, types.BuildTS(20, 0)))
+	// Before the merge the 144 replaced objects were visible.
+	require.Less(t, ratio(merged, types.BuildTS(10, 0)), 1.0)
+
+	large := newState(0, SamplingThreshold+1)
+	require.Less(t, ratio(large, types.BuildTS(20, 0)), 1.0)
+	atLimit := newState(10, SamplingThreshold)
+	require.Equal(t, 1.0, ratio(atLimit, types.BuildTS(20, 0)))
+
+	few, err := merged.VisibleDataObjectsAtMost(types.BuildTS(20, 0), 3)
+	require.NoError(t, err)
+	require.True(t, few)
+	few, err = merged.VisibleDataObjectsAtMost(types.BuildTS(20, 0), 2)
+	require.NoError(t, err)
+	require.False(t, few)
 }
