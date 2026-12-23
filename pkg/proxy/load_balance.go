@@ -190,8 +190,8 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-// Consider only the busiest sources, but break ties among sources that have
-// a feasible destination. Group their candidate sessions in one pass.
+// Rank sources with a potential improving move by load, then UUID. Group
+// their candidate sessions in one pass and select the first feasible pair.
 func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, active bool) (string, string) {
 	counts := p.total
 	if active {
@@ -209,7 +209,7 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 	groupsBySource := make(map[string]map[LabelHash]struct{})
 	var sources []string
 	for _, s := range p.sessions {
-		if counts[s.source] != peak || (active && s.requests < minRequests) || (!active && s.requests != 0) {
+		if counts[s.source]-floor < 2 || (active && s.requests < minRequests) || (!active && s.requests != 0) {
 			continue
 		}
 		groups := groupsBySource[s.source]
@@ -220,7 +220,13 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 		}
 		groups[s.hash] = struct{}{}
 	}
-	sort.Strings(sources)
+	sort.Slice(sources, func(i, j int) bool {
+		a, b := sources[i], sources[j]
+		if counts[a] != counts[b] {
+			return counts[a] > counts[b]
+		}
+		return a < b
+	})
 	for _, source := range sources {
 		if target := r.loadDestination(p, limits, counts, source, groupsBySource[source], active); target != "" {
 			return source, target
