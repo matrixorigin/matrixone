@@ -2247,6 +2247,9 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 			return err
 		}
 		col.SetCharset(d.ProtocolID)
+		if d.Semantics == collation.BinaryBytes || d.Semantics == collation.LegacyBin || d.Semantics == collation.BinPadSpace || d.Semantics == collation.UCA900Bin {
+			col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))
+		}
 	}
 	if typ.Oid == types.T_binary || typ.Oid == types.T_varbinary {
 		col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))
