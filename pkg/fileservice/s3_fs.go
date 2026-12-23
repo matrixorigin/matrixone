@@ -62,6 +62,7 @@ type S3FS struct {
 	decodedReads *decodedReadRegistry
 
 	parallelMode ParallelMode
+	sparseReads  sparseReadBudget
 }
 
 // key mapping scheme:
@@ -179,10 +180,10 @@ func NewS3FS(
 	if concurrency == 0 {
 		concurrency = 1024
 	}
-	fs.storage = newObjectStorageSemaphore(
-		fs.storage,
-		concurrency,
-	)
+	fs.sparseReads = newSparseReadBudget(backend, args.MaxConnsPerHost, concurrency)
+	limited := newObjectStorageSemaphore(fs.storage, concurrency)
+	limited.active = &fs.sparseReads.pool.active
+	fs.storage = limited
 
 	// metrics
 	fs.storage = newObjectStorageMetrics(
@@ -1357,17 +1358,23 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		return entry.sliceExtent(*content, dataOffset, file)
 	}
 	if bufferedOnly && len(plan.cuts) > 0 {
-		// Sparse windows have disjoint spans. Fetch them together so object-store
-		// latency is paid once per batch instead of once per window. The planner
-		// caps each batch at eight windows, and entry callbacks remain serial.
+		// Even when the pool is busy, finish the entire batch before callbacks.
+		// A stalled window must never mix bytes from different attempts.
 		if err := retryStalledRead(ctx, func() error {
 			// Retry all windows together. A previous attempt may have filled
 			// some of them before another stalled.
 			for i := range plan.spans {
 				plan.spans[i].data = nil
 			}
-			group, groupCtx := errgroup.WithContext(ctx)
-			group.SetLimit(maxSparseRangeReads)
+			// Recheck headroom on retry. Return the reservation only after
+			// all readers from this attempt have closed.
+			windows := len(plan.cuts) + 1
+			var group *errgroup.Group
+			readCtx := ctx
+			if s.sparseReads.tryReserve(windows) {
+				defer s.sparseReads.release(windows)
+				group, readCtx = errgroup.WithContext(ctx)
+			}
 			start := 0
 			for i := 0; i <= len(plan.cuts); i++ {
 				end := len(plan.spans)
@@ -1375,12 +1382,20 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 					end = plan.cuts[i]
 				}
 				window := plan.spans[start:end]
-				group.Go(func() error {
-					return load(groupCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
-				})
+				read := func() error {
+					return load(readCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
+				}
+				if group != nil {
+					group.Go(read)
+				} else if err := read(); err != nil {
+					return err
+				}
 				start = end
 			}
-			return group.Wait()
+			if group != nil {
+				return group.Wait()
+			}
+			return nil
 		}); err != nil {
 			return err
 		}

@@ -103,17 +103,17 @@ func TestClusterSelfReadinessRequiresCurrentHeartbeatGeneration(t *testing.T) {
 			{{
 				ServiceID:              serviceID,
 				PipelineServiceAddress: "127.0.0.1:5002",
-				CommitID:               version.CommitID,
+				CommitID:               version.CNCompatibilityID(),
 			}},
 			{{
 				ServiceID:              serviceID,
 				PipelineServiceAddress: address,
-				CommitID:               version.CommitID + "-previous",
+				CommitID:               version.CNCompatibilityID() + "-previous",
 			}},
 			{{
 				ServiceID:              serviceID,
 				PipelineServiceAddress: address,
-				CommitID:               version.CommitID,
+				CommitID:               version.CNCompatibilityID(),
 			}},
 		},
 	}
@@ -204,7 +204,7 @@ func TestServiceStartDoesNotBootstrapBeforeClusterSelfReady(t *testing.T) {
 			snapshots: [][]metadata.CNService{{{
 				ServiceID:              t.Name(),
 				PipelineServiceAddress: address,
-				CommitID:               version.CommitID,
+				CommitID:               version.CNCompatibilityID(),
 			}}},
 			refreshHook: func(ctx context.Context, _ int) error {
 				enterOnce.Do(func() { close(refreshEntered) })

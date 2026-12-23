@@ -57,7 +57,7 @@ func TestValidateRemoteReadCompatibility(t *testing.T) {
 		PrepareParams: pipeline.PrepareParamInfo{IsBin: []bool{false, true}},
 	}}
 
-	cns[0].CommitID = version.CommitID
+	cns[0].CommitID = version.CNCompatibilityID()
 	cluster.UpdateCN(cns[0])
 	require.NoError(t, s.validateRemoteReadCompatibility(t.Context(), target, binaryParam))
 
@@ -195,7 +195,7 @@ func TestBinaryReadUsesVersionedRemoteHandler(t *testing.T) {
 				},
 			)
 			for _, cn := range cns {
-				cn.CommitID = version.CommitID
+				cn.CommitID = version.CNCompatibilityID()
 				s1.remote.cluster.UpdateCN(cn)
 			}
 
@@ -284,7 +284,7 @@ func TestReadValidatesAllRemoteShardsBeforeSending(t *testing.T) {
 			remoteTargets := []string{services[1].cfg.ServiceID, services[2].cfg.ServiceID}
 			for _, target := range remoteTargets {
 				cn := cns[target]
-				cn.CommitID = version.CommitID
+				cn.CommitID = version.CNCompatibilityID()
 				s.remote.cluster.UpdateCN(cn)
 			}
 			incompatible := cns[remoteTargets[1]]
