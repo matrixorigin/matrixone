@@ -179,6 +179,17 @@ func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	return false
 }
 
+// Validate the requested next value before converting it to the predecessor
+// offset. An effective offset computed from stored rows may still equal max.
+func validateAlterAutoIncrementValue(ctx context.Context, def *TableDef, value uint64) error {
+	for _, col := range incrservice.GetUserAutoColumnFromDef(def) {
+		if err := incrservice.ValidateAutoColumnOffset(ctx, types.T(def.Cols[col.ColIndex].Typ.Id), value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func autoIncrementValueToOffset(value uint64) uint64 {
 	if value > 0 {
 		return value - 1
@@ -453,10 +464,8 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		}
 	}
 	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
-		for _, col := range incrservice.GetUserAutoColumnFromDef(copyTableDef) {
-			if err := incrservice.ValidateAutoColumnOffset(ctx, types.T(copyTableDef.Cols[col.ColIndex].Typ.Id), autoIncrement.Value); err != nil {
-				return nil, err
-			}
+		if err := validateAlterAutoIncrementValue(ctx, copyTableDef, autoIncrement.Value); err != nil {
+			return nil, err
 		}
 		copyTableDef.AutoIncrOffset = autoIncrementValueToOffset(autoIncrement.Value)
 		alterTablePlan.Actions = append(alterTablePlan.Actions, alterAutoIncrementAction(autoIncrement.Value))

@@ -1357,3 +1357,34 @@ func TestAlterRenameColumnPreservesPhysicalSeqnumForTAE(t *testing.T) {
 	require.Equal(t, "b", renames[1].NewName)
 	require.Equal(t, int32(3), renames[1].SequenceNum, "chained rename must retain physical ColDef.Seqnum for TAE")
 }
+
+func TestAlterTableAutoIncrementTypeBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		typ   types.T
+		limit uint64
+	}{
+		{types.T_int8, 127}, {types.T_uint8, 255},
+		{types.T_int16, 32767}, {types.T_uint16, 65535},
+		{types.T_int32, 2147483647}, {types.T_uint32, 4294967295},
+		{types.T_int64, 9223372036854775807}, {types.T_uint64, 18446744073709551615},
+	} {
+		for _, alg := range []string{"INPLACE", "COPY"} {
+			values := []uint64{0, tc.limit}
+			if tc.limit != ^uint64(0) {
+				values = append(values, tc.limit+1)
+			}
+			for _, value := range values {
+				t.Run(fmt.Sprintf("%s/%s/%d", tc.typ, alg, value), func(t *testing.T) {
+					mock := newAutoIncrementAlterOptimizer()
+					mock.ctxt.tables["auto_incr_t"].Cols[0].Typ.Id = int32(tc.typ)
+					_, err := buildSingleStmt(mock, t, fmt.Sprintf("ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT=%d, ALGORITHM=%s", value, alg))
+					if value > tc.limit {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+				})
+			}
+		}
+	}
+}

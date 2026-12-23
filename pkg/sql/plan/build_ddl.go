@@ -5110,6 +5110,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			}
 		case *tree.TableOptionAutoIncrement:
 			if tableHasAutoIncrementColumn(tableDef) {
+				if err := validateAlterAutoIncrementValue(ctx.GetContext(), tableDef, opt.Value); err != nil {
+					return nil, err
+				}
 				alterTable.Actions[i] = alterAutoIncrementAction(opt.Value)
 			}
 		case *tree.AlterOptionAlgorithm:

@@ -36,9 +36,10 @@ type tableCacheBuild struct {
 	cache incrTableCache
 	err   error
 	// Public admission owns this metadata read until a reservation starts.
-	readCancel context.CancelFunc
-	waiters    int
-	allocating bool
+	readCancel        context.CancelFunc
+	waiters           int
+	allocationWaiters int
+	allocating        bool
 }
 
 func (b *tableCacheBuild) wait(ctx context.Context) error {
@@ -101,6 +102,8 @@ func newTableCache(
 	normalized := append([]AutoColumn(nil), cols...)
 	for i := range normalized {
 		normalized[i].ColName = sqlcompat.ToLower(normalized[i].ColName)
+		normalized[i].catalogName = sqlcompat.ToLower(normalized[i].catalogName)
+		normalized[i].epoch = epoch
 	}
 	c := &tableCache{
 		logger:             getLogger(sid).Named("incrservice"),
@@ -113,7 +116,6 @@ func newTableCache(
 	c.mu.txnOp = txnOp
 	c.mu.committed = committed
 	for _, col := range normalized {
-		col.epoch = epoch
 		cc := newColumnCache(sid, col, cfg, committed, allocator)
 		cc.epochKnown = true
 		c.mu.cols[col.ColName] = cc
@@ -172,7 +174,7 @@ func (c *tableCache) applyRenamesToCols(ops []renameColumnOp) (updated []AutoCol
 	for colIndex, finalName := range finalByIndex {
 		found := false
 		for _, col := range c.cols {
-			if (colIndex < 0 || col.ColIndex == colIndex) && sameColumnName(col.ColName, finalName) {
+			if (colIndex < 0 || col.ColIndex == colIndex) && sameColumnName(col.ColName, finalName) && sameColumnName(col.sqlName(), finalName) {
 				found = true
 				break
 			}
@@ -187,9 +189,8 @@ func (c *tableCache) applyRenamesToCols(ops []renameColumnOp) (updated []AutoCol
 	for _, op := range ops {
 		opMatched := false
 		for i := range updated {
-			if sameColumnName(updated[i].ColName, op.oldName) &&
-				(op.colIndex < 0 || updated[i].ColIndex == op.colIndex) {
-				updated[i].ColName = op.newName
+			if op.matches(updated[i]) {
+				op.apply(&updated[i])
 				opMatched = true
 				break
 			}
@@ -210,7 +211,7 @@ func equalAutoColumnNames(a, b []AutoColumn) bool {
 		return false
 	}
 	for i := range a {
-		if !sameColumnName(a[i].ColName, b[i].ColName) {
+		if !sameColumnName(a[i].ColName, b[i].ColName) || !sameColumnName(a[i].sqlName(), b[i].sqlName()) {
 			return false
 		}
 	}
@@ -232,8 +233,17 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 		return nil, true
 	}
 	newAutoCols, alreadyApplied, matched := c.applyRenamesToCols(ops)
+	epoch := c.epochID
+	for _, op := range ops {
+		if op.epoch != nil {
+			epoch = *op.epoch
+		}
+	}
 	if alreadyApplied {
-		return nil, true
+		if epoch == c.epochID {
+			return nil, true
+		}
+		newAutoCols = append([]AutoColumn(nil), c.cols...)
 	}
 	if !matched {
 		return nil, false
@@ -265,7 +275,7 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 	cloned := &tableCache{
 		logger:             c.logger,
 		tableID:            c.tableID,
-		epochID:            c.epochID,
+		epochID:            epoch,
 		metadataEpochFloor: c.metadataEpochFloor,
 		cols:               newAutoCols,
 		reserved:           c.reserved,
@@ -276,7 +286,9 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 	for i, oldCC := range oldCols {
 		newCol := oldCC.col
 		newCol.ColName = newAutoCols[i].ColName
-		newCol.catalogName = newCol.ColName
+		newCol.catalogName = newAutoCols[i].catalogName
+		newCol.epoch = epoch
+		newAutoCols[i].epoch = epoch
 		newCC := &columnCache{
 			logger:        oldCC.logger,
 			col:           newCol,
@@ -308,6 +320,14 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 }
 
 func (c *tableCache) getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error) {
+	// DML supplies the catalog name, which may differ from the durable
+	// allocator key in rows created before ordinal-based renaming.
+	for _, col := range c.cols {
+		if sameColumnName(col.sqlName(), colName) {
+			colName = col.ColName
+			break
+		}
+	}
 	cc := c.getColumnCache(colName)
 	if cc == nil {
 		return timestamp.Timestamp{}, moerr.NewInternalErrorf(ctx, "missing auto-increment column cache %q", colName)

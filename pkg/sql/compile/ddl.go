@@ -885,12 +885,12 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 		return err
 	}
 
-	// ADD INDEX reads the base relation just like CREATE INDEX. Once the
-	// existing ALTER locks are held, advance an RC snapshot before any index
-	// backfill when the TN supports the ordered barrier.
+	// ADD INDEX and AUTO_INCREMENT reset read the base relation. Advance
+	// the RC snapshot after acquiring the ALTER locks, before backfill
+	// or the first MAX scan, when the TN supports the ordered barrier.
 	if !isTemp {
 		for _, action := range qry.Actions {
-			if action.GetAddIndex() != nil {
+			if action.GetAddIndex() != nil || action.GetAlterAutoIncrement() != nil {
 				if err = c.advanceIndexDDLSnapshot(); err != nil {
 					return err
 				}

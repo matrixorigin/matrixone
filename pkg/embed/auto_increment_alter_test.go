@@ -191,3 +191,79 @@ func TestAutoIncrementAlterCopyRenameAndUnicodeLiveSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoIncrementAlterCreatorRename(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		conn := alterCheckConnection(t, ctx, cn)
+		const table = "auto_increment_creator_rename.t"
+		alterCheckExec(t, ctx, conn, "DROP DATABASE IF EXISTS auto_increment_creator_rename")
+		alterCheckExec(t, ctx, conn, "CREATE DATABASE auto_increment_creator_rename")
+		defer func() {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS auto_increment_creator_rename")
+		}()
+		alterCheckExec(t, ctx, conn, "BEGIN")
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+		alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+" (id BIGINT AUTO_INCREMENT PRIMARY KEY)")
+		alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN id TO a")
+		alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL)")
+		alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN a TO b")
+		alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL)")
+		alterCheckExec(t, ctx, conn, "COMMIT")
+		alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL)")
+		var count, maxID uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), MAX(b) FROM "+table).Scan(&count, &maxID))
+		require.Equal(t, uint64(3), count)
+		require.Equal(t, uint64(3), maxID)
+		var name, ddl string
+		require.NoError(t, conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
+		require.Contains(t, ddl, "`b`")
+	})
+}
+
+func TestAutoIncrementAlterTypeBoundary(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		conn := alterCheckConnection(t, ctx, cn)
+		const db = "auto_increment_type_boundary"
+		alterCheckExec(t, ctx, conn, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, conn, "CREATE DATABASE "+db)
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		for i, tc := range []struct {
+			typ   string
+			limit uint64
+		}{
+			{"TINYINT", 127}, {"TINYINT UNSIGNED", 255},
+			{"SMALLINT", 32767}, {"SMALLINT UNSIGNED", 65535},
+			{"INT", 2147483647}, {"INT UNSIGNED", 4294967295},
+			{"BIGINT", 9223372036854775807}, {"BIGINT UNSIGNED", 18446744073709551615},
+		} {
+			for _, alg := range []string{"INPLACE", "COPY"} {
+				t.Run(tc.typ+"/"+alg, func(t *testing.T) {
+					table := fmt.Sprintf("%s.t%d_%s", db, i, alg)
+					alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+" (id "+tc.typ+" AUTO_INCREMENT PRIMARY KEY)")
+					alter := func(value uint64) error {
+						_, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT=%d, ALGORITHM=%s", table, value, alg))
+						return err
+					}
+					require.NoError(t, alter(0))
+					require.NoError(t, alter(tc.limit))
+					if tc.limit != ^uint64(0) {
+						require.Error(t, alter(tc.limit+1))
+					}
+					alterCheckExec(t, ctx, conn, fmt.Sprintf("INSERT INTO %s VALUES (%d)", table, tc.limit))
+					require.NoError(t, alter(0))
+					var maxID uint64
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT MAX(id) FROM "+table).Scan(&maxID))
+					require.Equal(t, tc.limit, maxID)
+				})
+			}
+		}
+	})
+}

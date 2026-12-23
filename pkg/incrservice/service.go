@@ -37,7 +37,8 @@ import (
 )
 
 var (
-	lazyDeleteInterval = time.Second * 10
+	lazyDeleteInterval    = time.Second * 10
+	errColdBuildAbandoned = moerr.NewInternalErrorNoCtx("auto-increment build has no allocation waiters")
 )
 
 type privateResetKey struct {
@@ -78,6 +79,17 @@ type renameColumnOp struct {
 	oldName  string
 	newName  string
 	colIndex int
+	epoch    *uint32
+}
+
+func (op renameColumnOp) matches(col AutoColumn) bool {
+	return (op.colIndex < 0 || col.ColIndex == op.colIndex) &&
+		(sameColumnName(col.ColName, op.oldName) || sameColumnName(col.sqlName(), op.oldName))
+}
+
+func (op renameColumnOp) apply(col *AutoColumn) {
+	col.ColName = op.newName
+	col.catalogName = op.newName
 }
 
 type privateRenameState struct {
@@ -479,15 +491,20 @@ func (s *service) currentValue(ctx context.Context, tableID uint64, col string, 
 	view, known := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
 	if !known {
 		cache, err := s.acquireEpochlessCache(ctx, tableID)
-		if err != nil {
+		if err == nil {
+			defer cache.release()
+			return s.currentCacheValue(ctx, tableID, cache, col, index, true)
+		}
+		if !errors.Is(err, errColdBuildAbandoned) {
 			return 0, err
 		}
-		defer cache.release()
-		return s.currentCacheValue(ctx, tableID, cache, col, index, true)
+		// Only metadata remains after the allocation callers have left.
+		// Rejoin via the read-only path without starting a new reservation.
 	}
 	if err := s.waitForCreator(ctx, tableID, view.txnID); err != nil {
 		return 0, err
 	}
+retry:
 	var cols []AutoColumn
 	lookupCol := col
 	resolveLookupColLocked := func() bool {
@@ -517,11 +534,11 @@ func (s *service) currentValue(ctx context.Context, tableID uint64, col string, 
 	key := cacheBuildKey{tableID: tableID, generation: s.mu.generation[tableID], epoch: view.epoch}
 	cache, build, err := s.lookupCurrentLocked(ctx, key, view.txnID, known, index >= 0)
 	if cache == nil && build == nil && err == nil {
-		if legacy := s.mu.committedBuilds[tableID]; legacy != nil && legacy.epoch == view.epoch {
+		if legacy := s.mu.committedBuilds[tableID]; legacy != nil && (!known || legacy.epoch == view.epoch) {
 			s.mu.Unlock()
 			select {
 			case <-legacy.ready:
-				return s.currentValue(ctx, tableID, col, index)
+				goto retry
 			case <-ctx.Done():
 				return 0, ctx.Err()
 			}
@@ -556,19 +573,25 @@ func (s *service) currentValue(ctx context.Context, tableID uint64, col string, 
 	if cache != nil {
 		cache.acquire()
 	}
+	if build != nil {
+		build.waiters++
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
 	if build != nil {
-		cache, err = s.waitForBuild(ctx, tableID, build)
+		cache, err = s.waitForAdmittedBuild(ctx, tableID, build, false)
+		if errors.Is(err, errColdBuildAbandoned) && ctx.Err() == nil {
+			goto retry
+		}
 		if err != nil {
 			return 0, err
 		}
 	}
 	if cache != nil {
 		defer cache.release()
-		return s.currentCacheValue(ctx, tableID, cache, lookupCol, index, false)
+		return s.currentCacheValue(ctx, tableID, cache, lookupCol, index, !known)
 	}
 	if len(cols) == 0 {
 		return 0, moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", tableID))
@@ -590,6 +613,19 @@ func (s *service) currentCacheValue(ctx context.Context, id uint64, cache incrTa
 			defer built.release()
 			return s.currentCacheValue(ctx, id, built, name, index, epochless)
 		}
+		cols, err := lazy.metadataColumns(ctx)
+		if err != nil {
+			return 0, err
+		}
+		for _, col := range cols {
+			if index >= 0 && col.ColIndex == index || index < 0 && sameColumnName(col.sqlName(), name) {
+				if col.onDemand {
+					return nextDemandValue(col), nil
+				}
+				return nextColumnValue(cols, col.ColName), nil
+			}
+		}
+		return 0, nil
 	}
 	cols := cache.columns()
 	if epochless {
@@ -604,7 +640,7 @@ func (s *service) currentCacheValue(ctx context.Context, id uint64, cache incrTa
 			continue
 		}
 		if col.onDemand {
-			if _, lazy := cache.(*lazyPrivateTableCache); lazy || epochless {
+			if epochless {
 				return nextDemandValue(col), nil
 			}
 			live, err := s.currentColumns(ctx, id, cache)
@@ -668,6 +704,16 @@ func (s *service) lookupCurrentLocked(ctx context.Context, key cacheBuildKey, tx
 	}
 	cache := s.mu.tables[id]
 	if !known {
+		if cache == nil {
+			var pending *tableCacheBuild
+			var epoch uint32
+			for k, build := range s.mu.coldBuilds {
+				if k.tableID == id && k.generation == key.generation && (pending == nil || k.epoch > epoch) {
+					pending, epoch = build, k.epoch
+				}
+			}
+			return nil, pending, nil
+		}
 		return cache, nil, nil
 	}
 	if key.epoch < s.mu.generationBuilds[id].minEpoch {
@@ -758,6 +804,9 @@ func (s *service) RenameColumn(
 		return err
 	}
 	op := renameColumnOp{oldName: oldName, newName: newName, colIndex: colIndex}
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+		op.epoch = &view.epoch
+	}
 	if txnOp == nil {
 		s.mu.Lock()
 		if s.mu.closed {
@@ -782,12 +831,7 @@ func (s *service) RenameColumn(
 	// A table created inside txnOp is invisible to other transactions and owned
 	// solely by txnID until handleCreatesLocked commits or retires it.
 	if s.ownsCreateLocked(txnID, tableID) {
-		old := s.applyCommittedRenamesLocked(tableID, []renameColumnOp{op})
-		s.mu.Unlock()
-		if old != nil {
-			old.retire()
-		}
-		return nil
+		return s.renameCreatorCacheLocked(ctx, tableID, txnID, txnOp, op)
 	}
 	state := s.mu.renameStates[key]
 	owner := state == nil
@@ -855,7 +899,12 @@ func (s *service) RenameColumn(
 		if tc, ok := state.private.(*tableCache); ok {
 			cloned, keep := tc.cloneWithRenames([]renameColumnOp{op})
 			if !keep {
-				state.private = cloned
+				state.private = nil
+				if cloned != nil {
+					state.private = cloned
+				} else {
+					state.transferFromEpoch = false
+				}
 				retired = append(retired, tc)
 			}
 		}
@@ -962,10 +1011,6 @@ func (s *service) renameColumnClosed(
 					if tc, ok := old.(*tableCache); ok {
 						replacement, _ := tc.cloneWithRenames(state.ops)
 						if replacement != nil {
-							replacement.epochID = stateEpoch
-							for _, cc := range replacement.mu.cols {
-								cc.col.epoch = stateEpoch
-							}
 							s.mu.tables[id] = replacement
 						} else {
 							delete(s.mu.tables, id)
@@ -1020,10 +1065,16 @@ func (s *service) renamePrivateCacheLocked(
 ) incrTableCache {
 	if lpc, ok := private.(*lazyPrivateTableCache); ok {
 		old, replaced := lpc.renameColumn(op)
-		if replaced {
-			if reg := s.mu.privateCallbacks[key]; reg != nil && reg.promotion != nil {
+		if reg := s.mu.privateCallbacks[key]; reg != nil {
+			if op.epoch != nil {
+				reg.resetEpoch = *op.epoch
+			}
+			if replaced && reg.promotion != nil {
 				s.finishBuildLocked(*reg.promotion)
 				reg.promotion = nil
+			}
+			if built := builtPrivateResetCache(private); built != nil && built.epoch() != 0 && reg.promotion == nil {
+				s.registerPromotionLocked(key, private, built)
 			}
 		}
 		return old
@@ -1036,9 +1087,77 @@ func (s *service) renamePrivateCacheLocked(
 		if cloned != nil {
 			s.mu.private[key] = cloned
 		} else {
-			delete(s.mu.private, key)
+			s.removePrivateLocked(key)
 		}
 		return tc
+	}
+	return nil
+}
+
+// A creator cannot use the committed-store rebuild path. If a range cannot
+// transfer, rebuild from its own transaction and fence concurrent publication.
+func (s *service) renameCreatorCacheLocked(ctx context.Context, id uint64, owner string, txnOp client.TxnOperator, op renameColumnOp) error {
+	cur := s.mu.tables[id]
+	if tc, ok := cur.(*tableCache); ok {
+		cloned, keep := tc.cloneWithRenames([]renameColumnOp{op})
+		if keep {
+			s.mu.Unlock()
+			return nil
+		}
+		if cloned != nil {
+			s.bumpGenerationLocked(id)
+			s.mu.tables[id] = cloned
+			s.mu.Unlock()
+			cur.retire()
+			return nil
+		}
+	}
+	epoch := uint32(0)
+	if cur != nil {
+		epoch = cur.epoch()
+	}
+	if op.epoch != nil {
+		epoch = *op.epoch
+	}
+	s.startGenerationBuildLocked(id)
+	generation := s.bumpGenerationLocked(id)
+	s.builders.Add(1)
+	s.mu.Unlock()
+	defer s.builders.Done()
+	defer s.finishGenerationBuild(id)
+
+	buildCtx, cancel := context.WithTimeoutCause(ctx, defaultAllocateTimeout, moerr.CauseDoAllocate)
+	defer cancel()
+	stop := context.AfterFunc(s.buildCtx, cancel)
+	defer stop()
+	cols, err := s.store.GetColumns(buildCtx, id, txnOp)
+	if err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return moerr.NewNoSuchTableNoCtx("", fmt.Sprintf("%d", id))
+	}
+	// The allocator row has been renamed. The engine catalog request can
+	// still be pending within this ALTER statement.
+	for i := range cols {
+		if cols[i].ColIndex == op.colIndex {
+			op.apply(&cols[i])
+		}
+	}
+	replacement, err := newTableCache(buildCtx, s.sid, id, epoch, cols, s.cfg, s.allocator, txnOp, false)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.mu.closed || !s.ownsCreateLocked(owner, id) || s.mu.generation[id] != generation || s.mu.tables[id] != cur {
+		s.mu.Unlock()
+		replacement.retire()
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	s.mu.tables[id] = replacement
+	s.mu.Unlock()
+	if cur != nil {
+		cur.retire()
 	}
 	return nil
 }
@@ -1255,22 +1374,43 @@ func (s *service) SetOffsets(
 	// validate the reset epoch even after the private transaction is gone.
 	view, _ := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
 	key := privateResetKey{txnID: txnKey, tableID: tableID}
-	var private incrTableCache
-	private = newLazyPrivateTableCache(
+	for i := range readback {
+		readback[i].epoch = view.epoch
+	}
+	private := newLazyPrivateTableCache(
 		tableID,
 		readback,
 		func(buildCtx context.Context, buildCols []AutoColumn) (incrTableCache, error) {
 			return s.buildPrivateTableCache(
 				buildCtx,
 				func() (incrTableCache, error) {
-					cache, err := newTableCache(
-						buildCtx, s.sid, tableID, view.epoch, buildCols, s.cfg, s.allocator, txnOp, false)
-					if err == nil && view.epoch != 0 {
-						s.registerPromotion(key, private, cache)
-					}
-					return cache, err
+					return newTableCache(
+						buildCtx, s.sid, tableID, buildCols[0].epoch, buildCols, s.cfg, s.allocator, txnOp, false)
 				})
 		})
+	lazy := private.(*lazyPrivateTableCache)
+	lazy.readback = func(readCtx context.Context) ([]AutoColumn, error) {
+		s.mu.Lock()
+		if s.mu.closed {
+			s.mu.Unlock()
+			return nil, moerr.NewTxnNeedRetryWithDefChanged(readCtx)
+		}
+		s.builders.Add(1)
+		s.mu.Unlock()
+		defer s.builders.Done()
+		ctx, cancel := context.WithTimeoutCause(readCtx, defaultAllocateTimeout, moerr.CauseDoAllocate)
+		defer cancel()
+		stop := context.AfterFunc(s.buildCtx, cancel)
+		defer stop()
+		return s.store.GetColumns(ctx, tableID, txnOp)
+	}
+	lazy.publish = func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if built := builtPrivateResetCache(private); built != nil && built.epoch() != 0 {
+			s.registerPromotionLocked(key, private, built)
+		}
+	}
 	if err := s.installPrivateReset(ctx, tableID, txnOp, private); err != nil {
 		rollbackOffsets()
 		return err
@@ -1388,12 +1528,6 @@ func (s *service) buildPrivateTableCache(
 // The catalog can expose the new epoch before ClosedEvent runs. Once
 // private DML has reserved its first block, same-epoch readers must join
 // this publication instead of reserving the next block during that gap.
-func (s *service) registerPromotion(owner privateResetKey, private, cache incrTableCache) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.registerPromotionLocked(owner, private, cache)
-}
-
 func (s *service) registerPromotionLocked(owner privateResetKey, private, cache incrTableCache) {
 	if s.mu.closed || s.mu.private[owner] != private || cache == nil {
 		return
@@ -1804,11 +1938,9 @@ func (s *service) acquireEpochlessCache(ctx context.Context, tableID uint64) (in
 			}
 		}
 		if pending != nil {
+			pending.waiters++
 			s.mu.Unlock()
-			cache, err := s.waitForBuild(ctx, tableID, pending)
-			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
-				continue
-			}
+			cache, err := s.waitForAdmittedBuild(ctx, tableID, pending, false)
 			if err != nil {
 				return nil, err
 			}
@@ -1985,11 +2117,16 @@ func (s *service) acquireTableCacheForEpoch(
 	key := cacheBuildKey{tableID: tableID, generation: s.mu.generation[tableID], epoch: autoIncrEpoch}
 	if build := s.mu.coldBuilds[key]; build != nil {
 		build.waiters++
+		build.allocationWaiters++
 		s.mu.Unlock()
-		return s.waitForAdmittedBuild(ctx, key, build)
+		cache, err := s.waitForAdmittedBuild(ctx, tableID, build, true)
+		if errors.Is(err, errColdBuildAbandoned) && ctx.Err() == nil {
+			return s.acquireTableCacheForEpoch(ctx, tableID, autoIncrEpoch, txnOp)
+		}
+		return cache, err
 	}
 	readCtx, readCancel := context.WithCancel(context.WithoutCancel(ctx))
-	build := &tableCacheBuild{ready: make(chan struct{}), readCancel: readCancel, waiters: 1, allocating: partial != nil}
+	build := &tableCacheBuild{ready: make(chan struct{}), readCancel: readCancel, waiters: 1, allocationWaiters: 1, allocating: partial != nil}
 	s.mu.coldBuilds[key] = build
 	if partial != nil {
 		partial.acquire()
@@ -2021,13 +2158,20 @@ func (s *service) acquireTableCacheForEpoch(
 		s.finishBuildLocked(key)
 		s.mu.Unlock()
 	}()
-	return s.waitForAdmittedBuild(ctx, key, build)
+	cache, err := s.waitForAdmittedBuild(ctx, tableID, build, true)
+	if errors.Is(err, errColdBuildAbandoned) && ctx.Err() == nil {
+		return s.acquireTableCacheForEpoch(ctx, tableID, autoIncrEpoch, txnOp)
+	}
+	return cache, err
 }
 
-func (s *service) waitForAdmittedBuild(ctx context.Context, key cacheBuildKey, build *tableCacheBuild) (incrTableCache, error) {
-	cache, err := s.waitForBuild(ctx, key.tableID, build)
+func (s *service) waitForAdmittedBuild(ctx context.Context, tableID uint64, build *tableCacheBuild, allocate bool) (incrTableCache, error) {
+	cache, err := s.waitForBuild(ctx, tableID, build)
 	s.mu.Lock()
 	build.waiters--
+	if allocate {
+		build.allocationWaiters--
+	}
 	if build.waiters == 0 && !build.allocating && build.readCancel != nil {
 		build.readCancel()
 	}
@@ -2280,6 +2424,9 @@ func (s *service) buildCommittedTableCache(ctx, readParent context.Context, key 
 	cols, err := s.store.GetColumns(readCtx, key.tableID, nil)
 	cancel()
 	if err != nil {
+		if readParent.Err() != nil && ctx.Err() == nil {
+			return nil, errColdBuildAbandoned
+		}
 		return nil, err
 	}
 	if len(cols) == 0 {
@@ -2288,8 +2435,8 @@ func (s *service) buildCommittedTableCache(ctx, readParent context.Context, key 
 
 	s.mu.Lock()
 	current, err := s.checkBuildLocked(ctx, key)
-	if err == nil && readParent.Err() != nil {
-		err = readParent.Err()
+	if err == nil && (readParent.Err() != nil || build.allocationWaiters == 0) {
+		err = errColdBuildAbandoned
 	}
 	if err == nil && current == nil {
 		build.allocating = true

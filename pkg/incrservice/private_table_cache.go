@@ -29,8 +29,10 @@ import (
 // auto value. This preserves ALTER-only next-value semantics while still
 // making ALTER followed by INSERT in one transaction observe the reset.
 type lazyPrivateTableCache struct {
-	tableID uint64
-	build   func(context.Context, []AutoColumn) (incrTableCache, error)
+	tableID  uint64
+	build    func(context.Context, []AutoColumn) (incrTableCache, error)
+	publish  func()
+	readback func(context.Context) ([]AutoColumn, error)
 
 	lifecycle struct {
 		sync.Mutex
@@ -44,6 +46,7 @@ type lazyPrivateTableCache struct {
 		renameOps []renameColumnOp
 		cache     incrTableCache
 		build     *tableCacheBuild
+		refresh   bool
 	}
 }
 
@@ -55,6 +58,7 @@ func newLazyPrivateTableCache(
 	cloned := append([]AutoColumn(nil), cols...)
 	for i := range cloned {
 		cloned[i].ColName = sqlcompat.ToLower(cloned[i].ColName)
+		cloned[i].catalogName = sqlcompat.ToLower(cloned[i].catalogName)
 	}
 	c := &lazyPrivateTableCache{
 		tableID: tableID,
@@ -94,9 +98,17 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 	c.mu.build = build
 	buildCols := append([]AutoColumn(nil), c.mu.cols...)
 	renameStart := len(c.mu.renameOps)
+	refresh := c.mu.refresh
 	c.mu.Unlock()
 
-	cache, err := c.build(ctx, buildCols)
+	var cache incrTableCache
+	var err error
+	if refresh {
+		err = c.refreshOffsets(ctx, buildCols)
+	}
+	if err == nil {
+		cache, err = c.build(ctx, buildCols)
+	}
 
 	var obsolete incrTableCache
 	c.mu.Lock()
@@ -112,6 +124,7 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 					cache = cloned
 				} else {
 					cache = nil
+					c.mu.refresh = true
 					err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
 				}
 			}
@@ -119,6 +132,7 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 	}
 	if err == nil && !retired {
 		c.mu.cache = cache
+		c.mu.refresh = false
 		build.cache = cache
 		cache.acquire()
 	} else if err != nil {
@@ -139,15 +153,64 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 		cache.retire()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
+	if c.publish != nil {
+		c.publish()
+	}
 	return cache, nil
 }
 
 func (c *lazyPrivateTableCache) table() uint64 { return c.tableID }
-func (c *lazyPrivateTableCache) epoch() uint32 { return 0 }
+func (c *lazyPrivateTableCache) epoch() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.mu.cols) != 0 {
+		return c.mu.cols[0].epoch
+	}
+	return 0
+}
 func (c *lazyPrivateTableCache) columns() []AutoColumn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]AutoColumn(nil), c.mu.cols...)
+}
+
+// A failed range transfer abandons the cached suffix. Refresh its offset
+// from the private transaction before metadata reads or the replacement build.
+func (c *lazyPrivateTableCache) refreshOffsets(ctx context.Context, cols []AutoColumn) error {
+	if c.readback == nil {
+		return nil
+	}
+	durable, err := c.readback(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range cols {
+		found := false
+		for _, col := range durable {
+			if col.ColIndex == cols[i].ColIndex {
+				cols[i].Offset = col.Offset
+				found = true
+				break
+			}
+		}
+		if !found {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+	}
+	return nil
+}
+
+func (c *lazyPrivateTableCache) metadataColumns(ctx context.Context) ([]AutoColumn, error) {
+	c.mu.Lock()
+	cols := append([]AutoColumn(nil), c.mu.cols...)
+	refresh := c.mu.refresh
+	c.mu.Unlock()
+	if refresh {
+		if err := c.refreshOffsets(ctx, cols); err != nil {
+			return nil, err
+		}
+	}
+	return cols, nil
 }
 
 func (c *lazyPrivateTableCache) renameColumn(op renameColumnOp) (incrTableCache, bool) {
@@ -157,10 +220,12 @@ func (c *lazyPrivateTableCache) renameColumn(op renameColumnOp) (incrTableCache,
 	defer c.mu.Unlock()
 	updated := append([]AutoColumn(nil), c.mu.cols...)
 	for i := range updated {
-		if sameColumnName(updated[i].ColName, op.oldName) &&
-			(op.colIndex < 0 || updated[i].ColIndex == op.colIndex) {
-			updated[i].ColName = op.newName
-			break
+		// The durable rename already succeeded for this transaction's slot.
+		if op.colIndex >= 0 && updated[i].ColIndex == op.colIndex || op.matches(updated[i]) {
+			op.apply(&updated[i])
+		}
+		if op.epoch != nil {
+			updated[i].epoch = *op.epoch
 		}
 	}
 	c.mu.cols = updated
@@ -174,10 +239,15 @@ func (c *lazyPrivateTableCache) renameColumn(op renameColumnOp) (incrTableCache,
 		if keep {
 			return nil, false
 		}
-		c.mu.cache = cloned
+		c.mu.cache = nil
+		c.mu.refresh = cloned == nil
+		if cloned != nil {
+			c.mu.cache = cloned
+		}
 		return old, true
 	}
 	c.mu.cache = nil
+	c.mu.refresh = true
 	return old, true
 }
 func (c *lazyPrivateTableCache) acquire() {
@@ -232,9 +302,12 @@ func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64
 	c.mu.Lock()
 	cache := c.mu.cache
 	if cache == nil {
-		val := nextColumnValue(c.mu.cols, col)
 		c.mu.Unlock()
-		return val, nil
+		cols, err := c.metadataColumns(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return nextColumnValue(cols, col), nil
 	}
 	cache.acquire()
 	c.mu.Unlock()

@@ -382,7 +382,7 @@ func (s *memStore) ForceSetOffset(
 	colName = sqlcompat.ToLower(colName)
 	matched := 0
 	for i := range cols {
-		if sameColumnName(cols[i].ColName, colName) {
+		if sameColumnName(cols[i].sqlName(), colName) {
 			matched++
 			cols[i].Offset = offset
 			if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
@@ -427,9 +427,10 @@ func (s *memStore) RenameColumn(
 	}
 	oldName = sqlcompat.ToLower(oldName)
 	newName = sqlcompat.ToLower(newName)
+	op := renameColumnOp{oldName: oldName, newName: newName, colIndex: colIndex}
 	for i := range cols {
-		if cols[i].ColIndex == colIndex && sameColumnName(cols[i].ColName, oldName) {
-			cols[i].ColName = newName
+		if cols[i].ColIndex == colIndex && op.matches(cols[i]) {
+			op.apply(&cols[i])
 			if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
 				for j := range cols {
 					cols[j].epoch = view.epoch
