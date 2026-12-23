@@ -2216,5 +2216,12 @@ func (hashJoin *HashJoin) resetResultBat(proc *process.Process) error {
 	return nil
 }
 
-// SetMayHoldRows implements vm.RowHolder: the probe side is read to its end.
-func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) { vm.SetChildMayHoldRows(hashJoin, 0, allowed) }
+// SetMayHoldRows implements vm.RowHolder. An inner join on keys alone returns the
+// matches of each probe row in the order of these rows, and it reads them all or, if
+// the build side is empty, none. Wide columns of the build side would make its own
+// batches large.
+func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(hashJoin, 0, allowed && hashJoin.IsInner() && hashJoin.NonEqCond == nil &&
+		len(hashJoin.EqConds) > 0 && colexec.CanRegroupRows(hashJoin.EqConds[0]) &&
+		colexec.NarrowRows(hashJoin.RightTypes))
+}

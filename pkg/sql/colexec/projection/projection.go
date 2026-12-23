@@ -260,7 +260,10 @@ func planTypeToType(typ plan.Type) types.Type {
 	return types.MustTypeFromPlan(typ)
 }
 
-// SetMayHoldRows implements vm.RowHolder: the input is read to its end.
+// SetMayHoldRows implements vm.RowHolder. A plain projection computes each row from
+// that row alone. Grouping sets repeat each batch as a whole, so other batches would
+// change the order of the rows.
 func (projection *Projection) SetMayHoldRows(allowed bool) {
-	vm.SetChildMayHoldRows(projection, 0, allowed)
+	vm.SetChildMayHoldRows(projection, 0, allowed && projection.GroupingSetCount == 0 &&
+		projection.ValuesWarningRow == 0 && colexec.CanRegroupRows(projection.ProjectList))
 }

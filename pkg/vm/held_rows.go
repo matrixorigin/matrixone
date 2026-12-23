@@ -15,14 +15,16 @@
 package vm
 
 // WholeInputReader is implemented by operators that read a child to its end
-// whatever its rows are, and return nothing before that.
+// whatever its rows are, return nothing before that, and have the same result
+// and memory use however the rows are split into batches.
 type WholeInputReader interface {
 	ReadsWholeInput(child int) bool
 }
 
 // RowHolder is implemented by operators that may return rows later than they
-// have them, and by operators that hand on or drop every input row and never
-// stop early by themselves: those pass the permission to their child.
+// have them and in other batches, and by operators that hand on or drop every
+// input row, never stop early by themselves and treat a row the same in every
+// batch: those pass the permission to their child.
 // SetMayHoldRows is called each time the parent is prepared.
 type RowHolder interface {
 	SetMayHoldRows(allowed bool)

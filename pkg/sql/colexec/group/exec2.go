@@ -1536,6 +1536,40 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	return res, hasMore, nil
 }
 
-// ReadsWholeInput implements vm.WholeInputReader: grouping by hash reads all input
-// before it returns a group.
-func (group *Group) ReadsWholeInput(child int) bool { return child == 0 && !group.SortRollup }
+// ReadsWholeInput implements vm.WholeInputReader for these aggregates over all
+// rows; without a GROUP BY there is one group, so nothing is spilled or returned
+// before the end:
+//   - COUNT adds the number of rows, which is the same in any batches.
+//   - SUM of DECIMAL up to 38 digits adds integers in a type with at least 22 more digits than the
+//     argument, so no partial sum overflows and their order does not matter.
+//
+// Nothing else is proven. A SUM of floats, for example, first adds up each batch by
+// itself, and so depends on the batches.
+func (group *Group) ReadsWholeInput(child int) bool {
+	if child != 0 || group.SortRollup || group.DynamicGrouping || len(group.GroupBy) != 0 {
+		return false
+	}
+	for i := range group.Aggs {
+		agg := &group.Aggs[i]
+		args := agg.GetArgExpressions()
+		if agg.IsDistinct() || !colexec.CanRegroupRows(args) {
+			return false
+		}
+		switch agg.GetAggID() {
+		case aggexec.AggIdOfCountStar, aggexec.AggIdOfCountColumn:
+		case aggexec.AggIdOfSum:
+			if len(args) != 1 {
+				return false
+			}
+			// typeswitch:partial a DECIMAL256 argument leaves a partial sum fewer spare digits
+			switch types.T(args[0].Typ.Id) {
+			case types.T_decimal64, types.T_decimal128:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(group.Aggs) > 0
+}

@@ -27,9 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -86,8 +89,29 @@ func newCollectScan(proc *process.Process, sizes []int, width int) *TableScan {
 	number, text := types.T_int64.ToType(), types.T_varchar.ToType()
 	scan.Attrs = []string{"n", "s"}
 	scan.Types = []pbplan.Type{plan.MakePlan2Type(&number), plan.MakePlan2Type(&text)}
+	scan.Types[1].Width = 100
 	scan.Reader = &sizedReader{sizes: slices.Clone(sizes), width: width}
 	return scan
+}
+
+// bindAccount gives the scan a memory account with this limit. The returned
+// function checks that nothing is left on it.
+func bindAccount(t *testing.T, proc *process.Process, scan *TableScan, limit uint64) (closeAccount func()) {
+	t.Helper()
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	mp, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	scan.OutputAllocation = mp
+	require.NoError(t, scan.SetAllocationAccount(account))
+	return func() {
+		t.Helper()
+		require.Zero(t, account.Snapshot().Used)
+		_, _, err := registry.CompleteTerminal(account)
+		require.NoError(t, err)
+	}
 }
 
 // readCollected runs the scan to its end, checks every row and returns the
@@ -142,6 +166,7 @@ func TestScanCollectsSmallBatches(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 			scan := newCollectScan(proc, tc.sizes, tc.width)
+			closeAccount := bindAccount(t, proc, scan, 4<<30)
 			require.NoError(t, scan.Prepare(proc))
 			// Twice: the second execution starts afresh.
 			for range 2 {
@@ -153,6 +178,7 @@ func TestScanCollectsSmallBatches(t *testing.T) {
 			}
 			scan.Free(proc, false, nil)
 			scan.Release()
+			closeAccount()
 			proc.Free()
 			require.Zero(t, mp.CurrNB())
 		})
@@ -174,6 +200,7 @@ func TestScanCollectsRandomBatches(t *testing.T) {
 			rows += sizes[i]
 		}
 		scan := newCollectScan(proc, sizes, 0)
+		closeAccount := bindAccount(t, proc, scan, 4<<30)
 		require.NoError(t, scan.Prepare(proc))
 		scan.SetMayHoldRows(true)
 		got := 0
@@ -192,39 +219,168 @@ func TestScanCollectsRandomBatches(t *testing.T) {
 		scan.Reset(proc, true, nil)
 		scan.Free(proc, true, nil)
 		scan.Release()
+		closeAccount()
 	}
 	require.Zero(t, mp.CurrNB())
 }
 
-// A parent may only let the scan hold rows back if it reads all of them before
-// it returns one. Everything else must take the permission away again.
+// Nothing counts the memory of a scan without an account, and text has no
+// declared width: such scans hold nothing.
+func TestScanHoldsOnlyCountedNarrowRows(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		oid           types.T
+		width         int32
+		account, held bool
+	}{
+		{"account and narrow", types.T_varchar, 100, true, true},
+		{"no account", types.T_varchar, 100, false, false},
+		{"text", types.T_text, 0, true, false},
+		{"wide", types.T_varchar, 1000, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			scan := newCollectScan(proc, repeat(2, 5), 0)
+			scan.Types[1].Id, scan.Types[1].Width = int32(tc.oid), tc.width
+			closeAccount := func() {}
+			if tc.account {
+				closeAccount = bindAccount(t, proc, scan, 4<<30)
+			}
+			require.NoError(t, scan.Prepare(proc))
+			scan.SetMayHoldRows(true)
+			want := repeat(2, 5)
+			if tc.held {
+				want = []int{10}
+			}
+			require.Equal(t, want, readCollected(t, proc, scan, 0))
+			scan.Reset(proc, false, nil)
+			scan.Free(proc, false, nil)
+			scan.Release()
+			closeAccount()
+		})
+	}
+}
+
+// A parent may only let the scan hold rows back if it reads all of them before it
+// returns one, and if the result is the same whatever the batches are.
 func TestScanMayHoldRowsBelow(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	scan := newCollectScan(proc, nil, 0)
-	defer scan.Release()
-	allowed := func() bool { return scan.ctr.collect.allowed }
+	column := func(oid types.T) *pbplan.Expr {
+		typ := oid.ToType()
+		return &pbplan.Expr{Typ: plan.MakePlan2Type(&typ), Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{}}}
+	}
+	call := func(name string, args ...*pbplan.Expr) *pbplan.Expr {
+		expr, err := plan.BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	number := column(types.T_int64)
+	positive := call(">", number, plan.MakePlan2Int64ConstExprWithType(0))
 
-	restrict := filter.NewArgument()
-	defer restrict.Release()
-	restrict.AppendChild(scan)
-	restrict.SetMayHoldRows(true)
-	require.True(t, allowed())
-	restrict.SetMayHoldRows(false)
-	require.False(t, allowed())
+	t.Run("group", func(t *testing.T) {
+		agg := func(id int64, distinct bool, args ...*pbplan.Expr) aggexec.AggFuncExecExpression {
+			return aggexec.MakeAggFunctionExpression(id, distinct, args, nil)
+		}
+		count := agg(aggexec.AggIdOfCountColumn, false, number)
+		for _, tc := range []struct {
+			name string
+			set  func(*group.Group)
+			want bool
+		}{
+			{"count", func(g *group.Group) { g.Aggs = append(g.Aggs, count) }, true},
+			{"sum of decimals", func(g *group.Group) {
+				g.Aggs = append(g.Aggs, count, agg(aggexec.AggIdOfSum, false, column(types.T_decimal128)))
+			}, true},
+			// [1e308], [1e308, -1e308] is 1e308, but infinite as one batch.
+			{"sum of floats", func(g *group.Group) {
+				g.Aggs = append(g.Aggs, count, agg(aggexec.AggIdOfSum, false, column(types.T_float64)))
+			}, false},
+			{"sum of integers", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfSum, false, number)) }, false},
+			{"distinct", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, true, number)) }, false},
+			{"max", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfMax, false, number)) }, false},
+			{"rand", func(g *group.Group) {
+				g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, false, call("rand")))
+			}, false},
+			{"group by", func(g *group.Group) { g.Aggs, g.GroupBy = append(g.Aggs, count), []*pbplan.Expr{number} }, false},
+			{"no aggregate", func(*group.Group) {}, false},
+		} {
+			g := group.NewArgument()
+			tc.set(g)
+			require.Equal(t, tc.want, g.ReadsWholeInput(0), tc.name)
+			g.Release()
+		}
+	})
 
-	build := hashbuild.NewArgument()
-	defer build.Release()
-	require.True(t, build.ReadsWholeInput(0))
-
-	first := limit.NewArgument().WithLimit(plan.MakePlan2Uint64ConstExprWithType(1))
-	defer first.Release()
-	first.AppendChild(scan)
-	scan.SetMayHoldRows(true)
-	require.NoError(t, vm.Prepare(first, proc))
-	require.False(t, allowed())
-	first.Free(proc, false, nil)
-	scan.Free(proc, false, nil)
+	passes := func(op vm.Operator, set func(bool)) bool {
+		scan := newCollectScan(proc, nil, 0)
+		defer scan.Release()
+		op.GetOperatorBase().AppendChild(scan)
+		set(true)
+		allowed := scan.ctr.collect.allowed
+		set(false)
+		require.False(t, scan.ctr.collect.allowed)
+		return allowed
+	}
+	t.Run("filter", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			exprs []*pbplan.Expr
+			want  bool
+		}{
+			{"one", []*pbplan.Expr{positive}, true},
+			// Each may fail on a row of its own: that is no error in two batches.
+			{"two", []*pbplan.Expr{positive, positive}, false},
+			{"rand", []*pbplan.Expr{call(">", call("rand"), plan.MakePlan2Float64ConstExprWithType(0.5))}, false},
+		} {
+			restrict := filter.NewArgument()
+			restrict.FilterExprs = tc.exprs
+			require.NoError(t, restrict.Prepare(proc))
+			require.Equal(t, tc.want, passes(restrict, restrict.SetMayHoldRows), tc.name)
+			restrict.Free(proc, false, nil)
+			restrict.Release()
+		}
+	})
+	t.Run("projection", func(t *testing.T) {
+		for sets, want := range []bool{true, false} {
+			project := projection.NewArgument()
+			project.ProjectList, project.GroupingSetCount = []*pbplan.Expr{number}, sets
+			require.Equal(t, want, passes(project, project.SetMayHoldRows))
+			project.Release()
+		}
+	})
+	t.Run("join", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			set  func(*hashjoin.HashJoin)
+			want bool
+		}{
+			{"inner", func(*hashjoin.HashJoin) {}, true},
+			{"right semi", func(j *hashjoin.HashJoin) { j.JoinType, j.IsRightJoin = pbplan.Node_SEMI, true }, false},
+			{"left", func(j *hashjoin.HashJoin) { j.JoinType = pbplan.Node_LEFT }, false},
+			{"other condition", func(j *hashjoin.HashJoin) { j.NonEqCond = positive }, false},
+			{"wide build side", func(j *hashjoin.HashJoin) { j.RightTypes = []types.Type{types.T_text.ToType()} }, false},
+		} {
+			join := hashjoin.NewArgument()
+			join.JoinType, join.EqConds = pbplan.Node_INNER, [][]*pbplan.Expr{{number}, {number}}
+			tc.set(join)
+			require.Equal(t, tc.want, passes(join, join.SetMayHoldRows), tc.name)
+			join.Release()
+		}
+	})
+	t.Run("limit", func(t *testing.T) {
+		scan := newCollectScan(proc, nil, 0)
+		defer scan.Release()
+		first := limit.NewArgument().WithLimit(plan.MakePlan2Uint64ConstExprWithType(1))
+		defer first.Release()
+		first.AppendChild(scan)
+		scan.SetMayHoldRows(true)
+		require.True(t, scan.ctr.collect.allowed)
+		require.NoError(t, vm.Prepare(first, proc))
+		require.False(t, scan.ctr.collect.allowed)
+		first.Free(proc, false, nil)
+		scan.Free(proc, false, nil)
+	})
 }
 
 // scanWithLimit runs a scan whose last batch has strings of lastWidth bytes on
@@ -241,6 +397,7 @@ func scanWithLimit(t *testing.T, sizes []int, width, lastWidth int, limit uint64
 	require.NoError(t, err)
 	scan := newCollectScan(proc, sizes, width)
 	scan.Reader.(*sizedReader).lastWidth = lastWidth
+	scan.Types[1].Width = int32(20 + max(width, lastWidth))
 	scan.OutputAllocation = mp
 	require.NoError(t, scan.SetAllocationAccount(account))
 	require.NoError(t, scan.Prepare(proc))
@@ -265,49 +422,44 @@ func scanWithLimit(t *testing.T, sizes []int, width, lastWidth int, limit uint64
 }
 
 // Collecting must not make a statement fail that would have had enough memory
-// without it. All threads of a scan together hold at most 1/256 of the limit,
-// so the smallest limit that is enough may be larger by that share, and by no
-// more.
+// without it: the smallest limit that is enough is the same.
 func TestScanCollectsWithinTheMemoryLimit(t *testing.T) {
 	for _, c := range []struct {
 		name             string
 		sizes            []int
 		width, lastWidth int
-		holds            bool // rows are held at the smallest limit that is enough
+		holds            bool // rows are held under a large limit
 	}{
-		{"small limit", append(repeat(40, 100), 2000), 200, 200, false},
-		{"last read takes most of a large limit", append(repeat(8, 100), 4000), 20, 40000, true},
-		{"no large batch", repeat(40, 400), 200, 200, false},
+		{"small limit", append(repeat(40, 100), 2000), 200, 200, true},
+		{"last read takes most of a large limit", append(repeat(8, 100), 4000), 20, 40000, false},
+		{"no large batch", repeat(40, 400), 200, 200, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			total := 0
 			for _, size := range c.sizes {
 				total += size
 			}
-			smallest := func(collect bool) uint64 {
-				low, high := uint64(1<<10), uint64(1<<30) // fails, enough
-				for high-low > high/1024 {
-					limit := low + (high-low)/2
-					rows, _, err := scanWithLimit(t, c.sizes, c.width, c.lastWidth, limit, collect)
-					if err != nil {
-						low = limit
-						continue
-					}
+			run := func(limit uint64, collect bool) (int64, error) {
+				rows, collected, err := scanWithLimit(t, c.sizes, c.width, c.lastWidth, limit, collect)
+				if err == nil {
 					require.Equal(t, total, rows)
+				}
+				return collected, err
+			}
+			low, high := uint64(1<<10), uint64(1<<30) // fails, enough
+			for high-low > 1 {
+				limit := low + (high-low)/2
+				if _, err := run(limit, false); err != nil {
+					low = limit
+				} else {
 					high = limit
 				}
-				return high
 			}
-			without, with := smallest(false), smallest(true)
-			t.Logf("smallest limit that is enough: without collecting %d, with %d", without, with)
-			require.LessOrEqual(t, with, without+without/collectShare)
-
-			_, collected, err := scanWithLimit(t, c.sizes, c.width, c.lastWidth, with, true)
+			_, err := run(high, true)
+			require.NoError(t, err)
+			collected, err := run(4<<30, true)
 			require.NoError(t, err)
 			require.Equal(t, c.holds, collected > 0)
-			_, collected, err = scanWithLimit(t, c.sizes, c.width, c.lastWidth, 4<<30, true)
-			require.NoError(t, err)
-			require.Positive(t, collected)
 		})
 	}
 }
@@ -359,10 +511,12 @@ func TestScanWithGroupHavingHoldsNothing(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	scan := newCollectScan(proc, repeat(2, 5), 0)
 	scan.GroupHaving = &GroupHaving{}
+	closeAccount := bindAccount(t, proc, scan, 4<<30)
 	require.NoError(t, scan.Prepare(proc))
 	scan.SetMayHoldRows(true)
 	require.Equal(t, repeat(2, 5), readCollected(t, proc, scan, 0))
 	scan.Reset(proc, false, nil)
 	scan.Free(proc, false, nil)
 	scan.Release()
+	closeAccount()
 }

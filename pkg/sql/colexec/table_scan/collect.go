@@ -17,6 +17,7 @@ package table_scan
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -51,8 +52,19 @@ type memoryBudget interface{ HalfMemoryFree() bool }
 
 // SetMayHoldRows implements vm.RowHolder.
 func (tableScan *TableScan) SetMayHoldRows(allowed bool) {
-	tableScan.ctr.collect.allowed = allowed
+	tableScan.ctr.collect.allowed = allowed && tableScan.narrowRows()
 	tableScan.ctr.collect.threads = uint64(max(tableScan.GetMaxParallel(), 1))
+}
+
+// narrowRows reports whether a read needs little memory, whatever its rows are. As
+// rows are only held while much more than that is free, they cannot take what the
+// next read needs.
+func (tableScan *TableScan) narrowRows() bool {
+	typs := make([]types.Type, len(tableScan.Types))
+	for i, typ := range tableScan.Types {
+		typs[i] = types.MustTypeFromPlan(typ)
+	}
+	return colexec.NarrowRows(typs)
 }
 
 // resumeCollect starts a Call. It returns a batch if one is left over from the
@@ -163,7 +175,8 @@ func (c *collectState) beforeRead(proc *process.Process, mp *mpool.MPool) *batch
 func (c *collectState) room(proc *process.Process, mp *mpool.MPool, more int) bool {
 	account := mp.ViewAccount()
 	if account == nil {
-		return true
+		c.allowed = false // nothing would count the held rows
+		return false
 	}
 	held := uint64(more)
 	if c.pending != nil {
@@ -173,7 +186,11 @@ func (c *collectState) room(proc *process.Process, mp *mpool.MPool, more int) bo
 	}
 	snapshot := account.Snapshot()
 	share := snapshot.Limit / (collectShare * c.threads)
-	if share < collectMinShare || held > share || snapshot.Used > snapshot.Limit/2 {
+	if share < collectMinShare {
+		c.allowed = false
+		return false
+	}
+	if held > share || snapshot.Used > snapshot.Limit/2 {
 		return false
 	}
 	if c.budget == nil {
