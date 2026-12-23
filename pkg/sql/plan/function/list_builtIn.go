@@ -805,13 +805,16 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    formatCheck,
 
 		Overloads: []overload{
-			formatOverload(0, 2, FormatWith2Args),
-			formatOverload(1, 3, FormatWith3Args),
+			// 0/1 must reproduce the values in released generated columns and
+			// indexes. The remaining pairs are selected by formatCheck.
+			formatOverload(0, 2, formatLegacy),
+			formatOverload(1, 3, formatLegacy),
 			formatOverload(2, 2, formatExact),
 			formatOverload(3, 3, formatExact),
-			// Execution only. Released catalog expressions cast FLOAT directly to VARCHAR.
 			formatOverload(4, 2, formatFloat32),
 			formatOverload(5, 3, formatFloat32),
+			formatOverload(6, 2, FormatWith2Args),
+			formatOverload(7, 3, FormatWith3Args),
 		},
 	},
 

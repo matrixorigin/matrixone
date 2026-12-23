@@ -5715,9 +5715,25 @@ func formatCheck(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) < 2 || len(inputs) > 3 || inputs[0].Oid.IsDateRelate() {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
-	// Exact and approximate overloads have the same VARCHAR argument layout.
-	// The binder picks the rounding rule before inserting the argument casts.
-	return fixedTypeMatch(overloads[:2], inputs)
+	// The wire arguments are identical. Choose the rounding semantics
+	// before the binder inserts VARCHAR casts. Never bind a new expression
+	// to 4.2.9 slots 0/1, including CHECK and generated columns.
+	result := fixedTypeMatch(overloads[:2], inputs)
+	if result.status == succeedMatched || result.status == succeedWithCast {
+		switch {
+		case inputs[0].IsIntOrUint() || inputs[0].IsDecimal():
+			result.idx += 2
+		case inputs[0].Oid == types.T_float32:
+			result.idx += 4
+		default:
+			result.idx += 6
+		}
+	}
+	return result
+}
+
+func formatLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormatLegacy)
 }
 
 func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {

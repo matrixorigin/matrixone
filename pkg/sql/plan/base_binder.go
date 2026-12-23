@@ -4203,14 +4203,6 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
 }
 
-// Persisted expressions must keep the released FORMAT slots (0/1) so
-// older CNs can still evaluate CHECK, generated, DEFAULT and ON UPDATE.
-type catalogFormatKey struct{}
-
-func catalogFormatContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, catalogFormatKey{}, true)
-}
-
 func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
@@ -4278,27 +4270,6 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, err
 		}
 
-	case "format":
-		// A numeric-to-text CAST already present here is the user's. Give it
-		// the released explicit CAST slot so execution can distinguish it
-		// from the VARCHAR conversion inserted below for numeric arguments.
-		if len(args) > 0 && args[0].Typ.Id == int32(types.T_varchar) {
-			if cast := catalogImplicitCast(args[0]); cast != nil && makeTypeByPlan2Expr(cast.Args[0]).IsNumeric() {
-				args[0], err = appendExplicitCastBeforeExpr(ctx, cast.Args[0], args[0].Typ)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		// A FLOAT converted directly to its shortest string loses the binary32
-		// value before rounding. Widen it exactly, as MySQL does, before the
-		// usual VARCHAR conversion (e.g. FLOAT 1.15 is just below the tie).
-		if len(args) > 0 && args[0].Typ.Id == int32(types.T_float32) && ctx.Value(catalogFormatKey{}) == nil {
-			args[0], err = appendCastBeforeExpr(ctx, args[0], plan.Type{Id: int32(types.T_float64)})
-			if err != nil {
-				return nil, err
-			}
-		}
 	case "date_add", "date_sub":
 		// rewrite date_add/date_sub function
 		// date_add(col_name, "1 day"), will rewrite to date_add(col_name, number, unit)
@@ -4761,11 +4732,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
-	} else if name == "format" && (len(argsType) == 2 || len(argsType) == 3) &&
-		(argsType[0].IsIntOrUint() || argsType[0].IsDecimal()) && ctx.Value(catalogFormatKey{}) == nil {
-		// Slots 2 and 3 retain decimal text and round half up. Never send a
-		// fixed-width numeric vector to a released string-only overload.
-		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)))
+	} else if name == "format" && ctx.Value(legacyFormatBindingKey{}) != nil && (len(argsType) == 2 || len(argsType) == 3) {
+		// ALTER may rebind an unchanged schema expression against new
+		// column types. Keep the evaluator that produced its stored keys.
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)-2))
 	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {

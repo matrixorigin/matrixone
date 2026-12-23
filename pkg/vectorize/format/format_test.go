@@ -465,3 +465,33 @@ func TestForamtDECH(t *testing.T) {
 		})
 	}
 }
+
+func TestReleasedFormatKeys(t *testing.T) {
+	// Expected stored bytes from 4.2.9. A previously legal pair such as
+	// 2.5 and 3.1 must keep two distinct keys, including after a row update.
+	for _, tc := range []struct{ number, scale, locale, want string }{
+		{"2.5", "0", "en_US", "2"},
+		{"2.4", "0", "en_US", "2"},
+		{"3.1", "0", "en_US", "3"},
+		{"-2.5", "0", "en_US", "-2"},
+		{"-0.25", "0", "en_US", "-0"},
+		{"-12.345", "2", "en_US", "12.35"},
+		{"-12.344", "2", "en_US", "-12.34"},
+		{"9007199254740993.00", "2", "de_DE", "9.007.199.254.740.993,00"},
+		{"18446744073709551615", "0", "en_US", "18,446,744,073,709,551,615"},
+		{"12345678", "1", "en_IN", "12,345,678.0"},
+		{"1234567", "1", "DE_de", "1,234,567.0"},
+		{"1.25E3", "3", "de_DE", "1.250,000"},
+		{"0012.5", "1", "en_US", "0,012.5"},
+		{"2.5", "31", "en_US", "2.5" + strings.Repeat("0", 30)},
+		{"-", "2", "en_US", "0.00"},
+		{"1.9", "", "en_US", "1"},
+		{"", "0", "en_US", ""},
+	} {
+		got, err := GetNumberFormatLegacy(tc.number, tc.scale, tc.locale)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "%+v", tc)
+	}
+	_, err := GetNumberFormatLegacy("1", "18446744073709551615", "en_US")
+	require.Error(t, err)
+}

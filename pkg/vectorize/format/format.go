@@ -34,6 +34,7 @@ const (
 	// formatRoundHalfUp is the mode used by MySQL's exact DECIMAL/INTEGER path.
 	formatRoundHalfUp
 	formatRoundHalfEven32
+	formatReleased
 )
 
 // GetNumberFormat formats a string-domain value. The caller may pass a numeric
@@ -51,8 +52,7 @@ func GetNumberFormatExact(number, scale, locale string) (string, error) {
 }
 
 // GetNumberFormatFloat32 formats the shortest text emitted by a FLOAT cast.
-// Parse it at the original precision before widening for rounding, just as
-// the query binder does before converting FLOAT to VARCHAR.
+// Parse it at the original precision before widening for rounding.
 func GetNumberFormatFloat32(number, scale, locale string) (string, error) {
 	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfEven32)
 }
@@ -279,6 +279,9 @@ func formatWithGrouping(
 ) (string, error) {
 	if len(number) == 0 {
 		return "", nil
+	}
+	if mode == formatReleased {
+		return formatLegacy(number, scale, comma, decimalPoint)
 	}
 	if mode != formatRoundHalfUp {
 		bitSize := 64

@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -48,9 +47,6 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, tableDef *plan.TableDef) 
 		if err != nil {
 			return err
 		}
-		if repaired := recoverFormatTextCasts(ctx, tableDef, expr, check.OriginSql, nil); repaired != nil {
-			expr, changed = repaired, true
-		}
 		if changed {
 			if !checksOwned {
 				tableDef.Checks = slices.Clone(tableDef.Checks)
@@ -76,9 +72,6 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, tableDef *plan.TableDef) 
 		generatedExpr, generatedChanged, err := normalizeCatalogColumnExpr(ctx, col.GetGeneratedCol().GetExpr())
 		if err != nil {
 			return err
-		}
-		if repaired := recoverFormatTextCasts(ctx, tableDef, generatedExpr, col.GetGeneratedCol().GetOriginString(), col); repaired != nil {
-			generatedExpr, generatedChanged = repaired, true
 		}
 		if !defaultChanged && !onUpdateChanged && !generatedChanged {
 			continue
@@ -108,63 +101,6 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, tableDef *plan.TableDef) 
 		tableDef.Cols[i] = &owned
 	}
 	return nil
-}
-
-// Released binders used CAST slot 0 for both an explicit CAST AS CHAR and
-// FORMAT's implicit conversion. Consult the declaration only for ambiguous
-// expressions. Accept the rebind only if removing the explicit CAST markers
-// reproduces the saved expression. Never mutate the shared catalog tree.
-func recoverFormatTextCasts(ctx context.Context, table *TableDef, expr *Expr, origin string, col *ColDef) *Expr {
-	if expr.GetF() == nil {
-		return nil
-	}
-	lower := strings.ToLower(origin)
-	if !strings.Contains(lower, "format") || !strings.Contains(lower, "cast") {
-		return nil
-	}
-	ambiguous := false
-	_ = visitPlanExprTree(expr, func(node *Expr) error {
-		if fn := node.GetF(); fn != nil && function.PreserveFormatCast(fn) && !fn.Args[0].Typ.CollationCoercibilitySet {
-			ambiguous = true
-		}
-		return nil
-	})
-	if !ambiguous {
-		return nil
-	}
-	ctx = schemaExprRebindContext(ctx, expr)
-	var rebound *Expr
-	if col == nil {
-		rebound, _ = bindCheckExpr(ctx, table, origin, -1)
-	} else {
-		gen, err := bindGeneratedColumnOrigin(ctx, origin, col, table.Cols, col.GeneratedCol.IsStored)
-		if err != nil {
-			return nil
-		}
-		rebound = gen.GetExpr()
-	}
-	if rebound == nil {
-		return nil
-	}
-	var casts []*plan.ObjectRef
-	_ = visitPlanExprTree(rebound, func(node *Expr) error {
-		fn := node.GetF()
-		if id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj()); id == function.FORMAT && len(fn.Args) > 0 {
-			cast := fn.Args[0].GetF().GetFunc()
-			if cast.GetObj() == function.EncodeOverloadID(function.CAST, 1) && fn.Args[0].Typ.Id == int32(types.T_varchar) {
-				casts = append(casts, cast)
-				cast.Obj = function.EncodeOverloadID(function.CAST, 0)
-			}
-		}
-		return nil
-	})
-	if len(casts) == 0 || !generatedOriginExprEqual(ctx, expr, rebound) {
-		return nil
-	}
-	for _, cast := range casts {
-		cast.Obj = function.EncodeOverloadID(function.CAST, 1)
-	}
-	return rebound
 }
 
 // LegacyCatalogGeneratedExprChanged lets a tenant upgrade identify affected

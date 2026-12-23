@@ -2389,7 +2389,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 		return nil, moerr.NewInternalError(ctx, "invalid canonical check constraint expression")
 	}
 
-	binder := NewGeneratedColBinder(catalogFormatContext(ctx), colNames, colTypes)
+	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
 	checkExpr, err := binder.BindExpr(canonicalExpr, 0, true)
 	if err != nil {

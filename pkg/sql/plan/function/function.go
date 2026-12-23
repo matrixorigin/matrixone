@@ -474,38 +474,6 @@ func encodeOverloadID(fid, overloadId int32) (overloadID int64) {
 	return
 }
 
-// ExecutionOverloadID recovers the numeric domain of FORMAT from the
-// implicit VARCHAR cast stored by released versions. All evaluators accept
-// the same VARCHAR vectors. Leave catalog expressions, explicit casts to
-// text and string inputs unchanged.
-func ExecutionOverloadID(fn *plan.Function) int64 {
-	id := fn.GetFunc().GetObj()
-	fid, slot := DecodeOverloadID(id)
-	if fid != FORMAT || (slot != 0 && slot != 1) || len(fn.Args) != int(slot)+2 {
-		return id
-	}
-	cast := fn.Args[0].GetF()
-	if cast == nil || cast.GetFunc().GetObj() != encodeOverloadID(CAST, 0) ||
-		len(cast.Args) != 2 || cast.Args[0] == nil || fn.Args[0].Typ.Id != int32(types.T_varchar) {
-		return id
-	}
-	source := types.T(cast.Args[0].Typ.Id)
-	switch {
-	case source.IsInteger() || source.IsDecimal():
-		return encodeOverloadID(FORMAT, slot+2)
-	case source == types.T_float32:
-		return encodeOverloadID(FORMAT, slot+4)
-	default:
-		return id
-	}
-}
-
-// PreserveFormatCast keeps the source type available until FORMAT itself
-// can be evaluated. Folding its VARCHAR cast alone loses the numeric domain.
-func PreserveFormatCast(fn *plan.Function) bool {
-	return ExecutionOverloadID(fn) != fn.GetFunc().GetObj()
-}
-
 func DecodeOverloadID(overloadID int64) (fid int32, oIndex int32) {
 	base := overloadID
 	oIndex = int32(overloadID)
