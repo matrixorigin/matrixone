@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -335,25 +336,34 @@ func (e *flushBarrierEngine) AcquireLogtailReadBarrier(context.Context) (timesta
 	return timestamp.Timestamp{PhysicalTime: 1}, e.err
 }
 
+// initFlushRuntime is initTestRuntime with a cleanup: it closes the cluster it makes and
+// restores the runtime from before.
+func initFlushRuntime(t *testing.T, shardIDs ...uint64) {
+	before := runtime.ServiceRuntime("")
+	initTestRuntime(shardIDs...)
+	cluster := clusterservice.GetMOCluster("")
+	t.Cleanup(func() {
+		cluster.Close()
+		runtime.SetupServiceBasedRuntime("", before)
+	})
+}
+
 // A flush returns after this CN sees its result: the read barrier follows the TN's answer.
 func TestHandleFlushWaitsUntilVisible(t *testing.T) {
 	failed := moerr.NewInternalErrorNoCtx("failed")
 	for _, tc := range []struct {
 		name                string
-		version             int64
 		entire              bool
 		sendErr, barrierErr error
 		events              []string
 	}{
-		{name: "visible", version: defines.MORPCVersion39, events: []string{"send", "barrier"}},
-		{name: "wrapped engine", version: defines.MORPCVersion39, entire: true, events: []string{"send", "barrier"}},
-		{name: "flush fails", version: defines.MORPCVersion39, sendErr: failed, events: []string{"send"}},
-		{name: "barrier fails", version: defines.MORPCVersion39, barrierErr: failed, events: []string{"send", "barrier"}},
-		{name: "old service", version: defines.MORPCVersion39 - 1, events: []string{"send"}},
+		{name: "visible", events: []string{"send", "barrier"}},
+		{name: "wrapped engine", entire: true, events: []string{"send", "barrier"}},
+		{name: "flush fails", sendErr: failed, events: []string{"send"}},
+		{name: "barrier fails", barrierErr: failed, events: []string{"send", "barrier"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			initTestRuntime(1)
-			runtime.ServiceRuntime("").SetGlobalVariables(runtime.MOProtocolVersion, tc.version)
+			initFlushRuntime(t, 1)
 			var events []string
 			var eng engine.Engine = &flushBarrierEngine{events: &events, err: tc.barrierErr}
 			if tc.entire {
@@ -381,10 +391,21 @@ func TestHandleFlushWaitsUntilVisible(t *testing.T) {
 	}
 }
 
+// Without a TN shard nothing is flushed, so there is nothing to wait for.
+func TestHandleFlushNoTNShardDoesNotWait(t *testing.T) {
+	initFlushRuntime(t)
+	var events []string
+	eng := &flushBarrierEngine{events: &events, err: moerr.NewInternalErrorNoCtx("failed")}
+	captured, err, result := flushRun(newFlushTestProc(eng, true), "42")
+	require.NoError(t, err)
+	require.Empty(t, captured)
+	require.Empty(t, result.Data)
+	require.Empty(t, events)
+}
+
 // An engine without a read barrier still flushes.
 func TestHandleFlushWithoutReadBarrier(t *testing.T) {
-	initTestRuntime(1)
-	runtime.ServiceRuntime("").SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion39)
+	initFlushRuntime(t, 1)
 	for _, eng := range []engine.Engine{nil, &mockFlushEngine{}, &engine.EntireEngine{Engine: &mockFlushEngine{}}} {
 		captured, err, _ := flushRun(newFlushTestProc(eng, true), "42")
 		require.NoError(t, err)

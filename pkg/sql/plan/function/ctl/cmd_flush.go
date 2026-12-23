@@ -22,7 +22,6 @@ import (
 
 	"github.com/fagongzi/util/protoc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -42,6 +41,9 @@ func handleFlush() handleFunc {
 		if err != nil {
 			return result, err
 		}
+		if responses, _ := result.Data.([]any); len(responses) == 0 {
+			return result, nil // no TN shard: nothing was flushed
+		}
 		if err = waitFlushVisible(proc); err != nil {
 			return Result{}, err
 		}
@@ -51,16 +53,8 @@ func handleFlush() handleFunc {
 
 // waitFlushVisible waits until this CN has applied all that the TN committed so far. A flush
 // commits on the TN only: the session does not know its commit timestamp, so its next
-// snapshot can be older. Services too old for the read barrier flush without the wait.
+// snapshot can be older.
 func waitFlushVisible(proc *process.Process) error {
-	rt := runtime.ServiceRuntime(proc.GetService())
-	if rt == nil {
-		return nil
-	}
-	value, _ := rt.GetGlobalVariables(runtime.MOProtocolVersion)
-	if version, ok := value.(int64); !ok || version < defines.MORPCVersion39 {
-		return nil
-	}
 	eng := proc.GetSessionInfo().StorageEngine
 	if entire, ok := eng.(*engine.EntireEngine); ok && entire != nil {
 		eng = entire.Engine
