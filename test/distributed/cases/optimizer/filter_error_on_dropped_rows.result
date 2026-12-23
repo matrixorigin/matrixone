@@ -1,0 +1,192 @@
+drop database if exists filter_error_on_dropped_rows_bvt;
+create database filter_error_on_dropped_rows_bvt;
+use filter_error_on_dropped_rows_bvt;
+create table small (k bigint not null);
+insert into small values (-9223372036854775808), (1);
+create table many (k bigint not null);
+insert into many select k from small;
+insert into many select 2 * result from generate_series(1, 20000) g;
+analyze table many(k);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+filter_error_on_dropped_rows_bvt.many  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  20002  ¦  1  ¦  20002  ¦  4  ¦  640064  ¦  OK  ¦  q=1/1
+create table many_pk (k bigint primary key);
+insert into many_pk select k from many;
+analyze table many_pk(k);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+filter_error_on_dropped_rows_bvt.many_pk  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  20002  ¦  1  ¦  20002  ¦  4  ¦  640064  ¦  OK  ¦  q=1/1
+select k from (select k from small where cast(k as char) like '1%') g where abs(g.k) > 0;
+➤ k[-5,64,0]  𝄀
+1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+with g as (select k from small where cast(k as char) like '1%') select k from g where abs(g.k) > 0;
+➤ k[-5,64,0]  𝄀
+1
+select k from small where abs(k) > 0 and cast(k as char) like '1%';
+➤ k[-5,64,0]  𝄀
+1
+select k from small where cast(k as char) like '1%' and abs(k) > 0;
+➤ k[-5,64,0]  𝄀
+1
+select k from (select k from small where cast(k as char) like '1%') g where abs(ifnull(g.k, -9223372036854775808)) > 0;
+➤ k[-5,64,0]  𝄀
+1
+select k from (select k from many where k % 2 = 1) g where abs(g.k) > 0;
+➤ k[-5,64,0]  𝄀
+1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+select k from (select k from many_pk where k % 2 = 1) g where abs(g.k) > 0;
+➤ k[-5,64,0]  𝄀
+1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+create table codes (id int, s varchar(20));
+insert into codes values (1, '12'), (2, 'abc'), (3, '7');
+insert into codes select 100 + result, '7' from generate_series(1, 20000) g;
+analyze table codes(id, s);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+filter_error_on_dropped_rows_bvt.codes  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  20003  ¦  1  ¦  20003  ¦  4  ¦  1520228  ¦  OK  ¦  q=1/1
+select count(*) from (select s from codes where id <> 2) g where g.s > 8;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from (select s from codes where id <> 2) g where cast(g.s as bigint) > 8;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from (select s from codes where id <> 2) g where g.s + 0 > 8;
+➤ count(*)[-5,64,0]  𝄀
+1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+create table pairs (a int, s varchar(10));
+insert into pairs values (1, '10'), (1, '20'), (2, 'x');
+select * from (select distinct a, s from pairs where s like '%0') d where regexp_instr('x', if(s = 'x', '[', 'x')) > 0 order by a, s;
+➤ a[4,32,0]  ¦  s[12,10,0]  𝄀
+1  ¦  10  𝄀
+1  ¦  20
+select * from (select a, s from pairs where s like '%0' group by a, s) d where regexp_instr('x', if(s = 'x', '[', 'x')) > 0 order by a, s;
+➤ a[4,32,0]  ¦  s[12,10,0]  𝄀
+1  ¦  10  𝄀
+1  ¦  20
+select * from (select distinct a, s from pairs where s like '%0') d where json_extract(if(s = 'x', 'X', '1'), '$') = 1 order by a, s;
+➤ a[4,32,0]  ¦  s[12,10,0]  𝄀
+1  ¦  10  𝄀
+1  ¦  20
+select * from (select a, s from pairs where s like '%0' group by a, s) d where json_extract(if(s = 'x', 'X', '1'), '$') = 1 order by a, s;
+➤ a[4,32,0]  ¦  s[12,10,0]  𝄀
+1  ¦  10  𝄀
+1  ¦  20
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+create table lft (k bigint);
+insert into lft values (-9223372036854775808), (1), (5);
+select l.k, r.k from lft l left join small r on l.k = r.k where cast(r.k as char) like '1%' and abs(r.k) > 0;
+➤ k[-5,64,0]  ¦  k[-5,64,0]  𝄀
+1  ¦  1
+select count(*) from lft l left join many r on l.k = r.k where r.k % 2 = 1 and abs(r.k) > 0;
+➤ count(*)[-5,64,0]  𝄀
+1
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+create table blocks (id bigint, k bigint, s varchar(10));
+insert into blocks select result, if(result % 9000 = 0, -9223372036854775808, result), if(result % 9000 = 0, 'abc', '7') from generate_series(1, 40000) g;
+analyze table blocks(id, k, s);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+filter_error_on_dropped_rows_bvt.blocks  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  40000  ¦  1  ¦  40000  ¦  6  ¦  4480000  ¦  OK  ¦  q=1/1
+select count(*), sum(id) from blocks where abs(k) > 0 and id % 9000 <> 0;
+➤ count(*)[-5,64,0]  ¦  sum(id)[3,38,0]  𝄀
+39996  ¦  799930000
+select count(*), sum(id) from blocks where s + 0 > 0 and abs(k) > 0 and id % 9000 <> 0;
+➤ count(*)[-5,64,0]  ¦  sum(id)[3,38,0]  𝄀
+39996  ¦  799930000
+select id from blocks where abs(k) > 0 and s + 0 > 0 and id % 9000 <> 0 order by id desc limit 2;
+➤ id[-5,64,0]  𝄀
+40000  𝄀
+39999
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+create table labels (id int primary key, e enum('x', 'y', 'z'), st set('a', 'b', 'c'), n bigint);
+insert into labels values (1, 'x', 'a', 1), (2, 'y', 'a,c', 2), (3, 'z', 'b', 1000), (4, 'x', 'c', 3);
+select id, e from labels where regexp_instr('x', if(e = 'z', '[', 'x')) > 0 and e <> 'z' order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
+select id, e from labels where 'x' regexp if(e = 'z', '[', 'x') and e <> 'z' order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
+select id, e from labels where regexp_like('x', if(e = 'z', '[', 'x')) and e <> 'z' order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
+select id, e from labels where regexp_instr('x', if(e + 0 = 3, '[', 'x')) > 0 and id + 0 <> 3 order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
+select id, st from labels where regexp_instr('x', if(st = 'b', '[', 'x')) > 0 and st <> 'b' order by id;
+➤ id[4,32,0]  ¦  st[1,5,0]  𝄀
+1  ¦  a  𝄀
+2  ¦  a,c  𝄀
+4  ¦  c
+select id from labels where cast(n as tinyint) > 0 and id + 0 <> 3 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+4
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+prepare s1 from 'select k from small where abs(k) > ? and cast(k as char) like ?';
+set @low = 0, @one = '1%', @all = '%';
+execute s1 using @low, @one;
+➤ k[-5,64,0]  𝄀
+1
+execute s1 using @low, @all;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+execute s1 using @low, @one;
+➤ k[-5,64,0]  𝄀
+1
+deallocate prepare s1;
+create table changed (k bigint not null);
+insert into changed select k from small;
+update changed set k = 11 where cast(k as char) like '1%' and abs(k) > 0;
+select k from changed order by k;
+➤ k[-5,64,0]  𝄀
+-9223372036854775808  𝄀
+11
+delete from changed where cast(k as char) like '1%' and abs(k) > 0;
+select k from changed order by k;
+➤ k[-5,64,0]  𝄀
+-9223372036854775808
+select k from small where abs(k) > 0;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select k from small where abs(k) > 0 and k < 5;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select count(*) from blocks where abs(k) > 0 and id % 18000 <> 0;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select id from labels where cast(n as tinyint) > 0 and e = 'z';
+Data truncation: data out of range: data type int8, value '1000'
+create table one (k bigint not null, s varchar(10));
+insert into one values (2, 'a');
+select k from one where k > abs(-9223372036854775808) and cast(k as char) like '1%';
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select get_lock('filter_error_on_dropped_rows_bvt', 0);
+➤ get_lock(filter_error_on_dropped_rows_bvt, 0)[-5,64,0]  𝄀
+1
+select k from small where abs(k) = 1 and release_lock('filter_error_on_dropped_rows_bvt') > 0;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select release_lock('filter_error_on_dropped_rows_bvt');
+➤ release_lock(filter_error_on_dropped_rows_bvt)[-5,64,0]  𝄀
+1
+drop database filter_error_on_dropped_rows_bvt;
