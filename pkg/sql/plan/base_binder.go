@@ -2056,11 +2056,11 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
 			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
 			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
+			// A string value with a whole number is exact as well.
 			if left.enumColumn && isColumnAst(expr.Left) {
-				left = bigint
-			}
-			if right.enumColumn && isColumnAst(expr.Right) {
-				right = bigint
+				left, right = bigint, b.wholeNumberStringAsDecimal(expr.Right, right)
+			} else if right.enumColumn && isColumnAst(expr.Right) {
+				left, right = b.wholeNumberStringAsDecimal(expr.Left, left), bigint
 			}
 		}
 		return left.merge(right), nil
@@ -3635,6 +3635,43 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	}
 	typ, ok := b.numericColumnType(name)
 	return ok && isEnumOrSetPlanType(&typ)
+}
+
+// wholeNumberStringAsDecimal adds the exact type of a string parameter to its
+// scan if the value is a whole number or NULL.
+func (b *baseBinder) wholeNumberStringAsDecimal(expr tree.Expr, scan numericAstTypeScan) numericAstTypeScan {
+	param, ok := unwrapParenExpr(expr).(*tree.ParamExpr)
+	if !ok || !scan.hasStringParam || len(scan.weakDecimals) != 0 {
+		return scan
+	}
+	typ, ok := preparedExactNumericStringType(b.GetContext(), param.Offset-1)
+	if ok && typ.Oid.IsInteger() || preparedStringIsNull(b.GetContext(), param.Offset-1) {
+		number := types.New(types.T_decimal128, 20, 0)
+		scan.weakDecimals = []Type{makePlan2Type(&number)}
+	}
+	return scan
+}
+
+// rejectPreparedEnumDivVariable returns the binding error of DIV for an ENUM and
+// a user variable in a prepared statement. The plan keeps the type that the
+// variable has at PREPARE, so a later value could be rounded before DIV.
+func (b *baseBinder) rejectPreparedEnumDivVariable(name string, args []*Expr) error {
+	if name != "div" || len(args) != 2 || b.builder == nil ||
+		!b.builder.isPrepareStatement && preparedSourceBindings(b.GetContext()) == nil {
+		return nil
+	}
+	for i, arg := range args {
+		if arg == nil || arg.Typ.Id != int32(types.T_enum) && implicitlyCastEnum(arg) == nil {
+			continue
+		}
+		variable := false
+		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil })
+		if variable {
+			argTypes := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
+			return moerr.NewInvalidArg(b.GetContext(), "operator div", argTypes)
+		}
+	}
+	return nil
 }
 
 func isColumnAst(expr tree.Expr) bool {
@@ -5323,6 +5360,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
 	if rewriteErr != nil {
 		return nil, rewriteErr
+	}
+	if err := b.rejectPreparedEnumDivVariable(name, args); err != nil {
+		return nil, err
 	}
 	var numericInLeft *Expr
 	if b.ctx != nil {

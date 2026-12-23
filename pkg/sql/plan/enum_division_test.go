@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -143,6 +144,55 @@ func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// EXECUTE binds the statement again with the types and values of its parameters.
+func TestExecuteEnumDivIsExactOrRefused(t *testing.T) {
+	text, double, unsigned := types.T_varchar.ToType(), types.T_float64.ToType(), types.T_uint64.ToType()
+	for _, tc := range []struct {
+		name  string
+		typ   types.Type
+		value any
+		want  types.T // result type, or T_any for the binding error
+	}{
+		{"decimal string", text, "0.07", types.T_int64}, {"whole string", text, "7", types.T_int64},
+		{"negative string", text, "-7", types.T_int64}, {"null string", text, nil, types.T_int64},
+		{"prefix string", text, "2x", types.T_any}, {"empty string", text, "", types.T_any},
+		{"double", double, "0.07", types.T_any}, {"unsigned", unsigned, "18446744073709551615", types.T_uint64},
+	} {
+		for _, expr := range []string{"n_name div ?", "? div n_name"} {
+			t.Run(tc.name+"/"+expr, func(t *testing.T) {
+				mock := NewMockOptimizer(false, newPlanTestProcess(t))
+				mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+				stmts, err := mysql.Parse(context.Background(), "select "+expr+" from nation", 1)
+				require.NoError(t, err)
+				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmts[0], []PreparedSourceBinding{{Type: tc.typ}},
+					[]any{ParamValue{Value: tc.value, SourceType: tc.typ, HasSourceType: true}})
+				if tc.want == types.T_any {
+					require.ErrorContains(t, err, "invalid argument operator div")
+					return
+				}
+				require.NoError(t, err)
+				div := findPlanFunctionExpr(bound.Plan, "div")
+				require.NotNil(t, div)
+				require.Equal(t, tc.want, types.T(div.Typ.Id))
+				for _, arg := range div.GetF().Args {
+					require.True(t, types.T(arg.Typ.Id).IsDecimal())
+				}
+			})
+		}
+	}
+}
+
+// A prepared plan keeps the type that a user variable has at PREPARE, and a
+// later value could be rounded to it.
+func TestPreparedEnumDivRefusesUserVariable(t *testing.T) {
+	for _, expr := range []string{"n_name div @a", "@a div n_name", "n_name div (@a + 1)", "? + (n_name div @a)"} {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+		_, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
+		require.ErrorContains(t, err, "invalid argument operator div", expr)
 	}
 }
 

@@ -127,7 +127,7 @@ select id from x where u div e > 9223372036854775807 order by id;
 set @old_mode = @@sql_mode;
 set sql_mode = '';
 insert into x values (9, 'no member', 5, 5, 5);
-set sql_mode = @old_mode;
+set sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
 select id, e + 0, u div e, e div u, bt div e, e div bt from x where id > 5 order by id;
 ➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  u div e[-5,64,0]  ¦  e div u[-5,64,0]  ¦  bt div e[-5,64,0]  ¦  e div bt[-5,64,0]  𝄀
 6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
@@ -142,6 +142,7 @@ Data truncation: division by zero
 select count(*) from xz;
 ➤ count(*)[-5,64,0]  𝄀
 0
+set sql_mode = @old_mode;
 create table xd as select u div e as q from x where id < 6;
 show columns from xd;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
@@ -196,7 +197,15 @@ deallocate prepare p;
 prepare p from 'select ? div e, (e div ?) + 1 from y';
 set @a = '7';
 execute p using @a, @a;
+➤ ? div y.e[-5,64,0]  ¦  y.e div ? + 1[-5,21,0]  𝄀
+1  ¦  2
+set @a = '7x';
+execute p using @a, @a;
 invalid argument operator div, bad value [DOUBLE ENUM]
+set @a = null;
+execute p using @a, @a;
+➤ ? div y.e[-5,64,0]  ¦  y.e div ? + 1[-5,21,0]  𝄀
+null  ¦  null
 set @a = 7;
 execute p using @a, @a;
 ➤ ? div y.e[-5,64,0]  ¦  y.e div ? + 1[-5,21,0]  𝄀
@@ -209,6 +218,10 @@ select e div @a from y;
 set @a = '0.07';
 select e div @a from y;
 invalid argument operator div, bad value [ENUM DOUBLE]
+prepare p from 'select e div @a from y';
+invalid argument operator div, bad value [ENUM DOUBLE]
+prepare p from 'select @unassigned div e from y';
+invalid argument operator div, bad value [BIGINT ENUM]
 create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
 insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
 insert into m (id, e) values (3, '2');
