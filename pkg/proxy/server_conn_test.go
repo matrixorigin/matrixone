@@ -878,6 +878,7 @@ func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
 		require.Nil(t, response)
 		require.ErrorContains(t, err, "connection ID mismatch: expected 0, received 1")
 		require.True(t, isRetryableErr(err))
+		require.True(t, err.(*connectErr).idMismatch)
 		require.False(t, isTimeoutErr(err))
 		result := waitBackend(t, observed)
 		require.Zero(t, result.id)
