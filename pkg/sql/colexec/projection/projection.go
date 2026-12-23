@@ -259,3 +259,8 @@ func (projection *Projection) emitGroupingSet(proc *process.Process) (vm.CallRes
 func planTypeToType(typ plan.Type) types.Type {
 	return types.MustTypeFromPlan(typ)
 }
+
+// SetMayHoldRows implements vm.RowHolder: the input is read to its end.
+func (projection *Projection) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(projection, 0, allowed)
+}

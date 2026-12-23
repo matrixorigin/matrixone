@@ -277,3 +277,6 @@ func (ctr *container) compactByMask(proc *process.Process, bat *batch.Batch, sel
 	}
 	return ctr.buf, nil
 }
+
+// SetMayHoldRows implements vm.RowHolder: the input is read to its end.
+func (filter *Filter) SetMayHoldRows(allowed bool) { vm.SetChildMayHoldRows(filter, 0, allowed) }

@@ -1535,3 +1535,7 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	res.Batch = batch
 	return res, hasMore, nil
 }
+
+// ReadsWholeInput implements vm.WholeInputReader: grouping by hash reads all input
+// before it returns a group.
+func (group *Group) ReadsWholeInput(child int) bool { return child == 0 && !group.SortRollup }

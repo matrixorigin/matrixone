@@ -1696,3 +1696,6 @@ func (hashBuild *HashBuild) sendRuntimeFilter(rt message.RuntimeFilterMessage, s
 		hashBuild.ctr.runtimeFilterDone = true
 	}
 }
+
+// ReadsWholeInput implements vm.WholeInputReader.
+func (hashBuild *HashBuild) ReadsWholeInput(child int) bool { return child == 0 }

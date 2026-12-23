@@ -2215,3 +2215,6 @@ func (hashJoin *HashJoin) resetResultBat(proc *process.Process) error {
 	}
 	return nil
 }
+
+// SetMayHoldRows implements vm.RowHolder: the probe side is read to its end.
+func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) { vm.SetChildMayHoldRows(hashJoin, 0, allowed) }

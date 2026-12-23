@@ -1,0 +1,368 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package table_scan
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+// sizedReader returns batches of the given sizes with rows (n, "row n"), n
+// counting up; every seventh string is NULL. It must not be read after its end.
+type sizedReader struct {
+	onRead func(left int)
+	lateMaterializationTestReader
+	sizes []int
+	row   int64
+	width int // extra bytes in each string
+	ended bool
+
+	lastWidth int // width of the last batch, if not 0
+}
+
+func (r *sizedReader) Read(_ context.Context, _ []string, _ *pbplan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
+	if len(r.sizes) == 0 {
+		if r.ended {
+			return false, errors.New("read after the end")
+		}
+		r.ended = true
+		return true, nil
+	}
+	size := r.sizes[0]
+	r.sizes = r.sizes[1:]
+	if r.onRead != nil {
+		r.onRead(len(r.sizes))
+	}
+	if len(r.sizes) == 0 && r.lastWidth > 0 {
+		r.width = r.lastWidth
+	}
+	for range size {
+		if err := vector.AppendFixed(out.Vecs[0], r.row, false, mp); err != nil {
+			return false, err
+		}
+		if err := vector.AppendBytes(out.Vecs[1], []byte(rowText(r.row, r.width)), r.row%7 == 0, mp); err != nil {
+			return false, err
+		}
+		r.row++
+	}
+	out.SetRowCount(size)
+	return false, nil
+}
+
+func rowText(row int64, width int) string { return fmt.Sprintf("row %0*d", 20+width, row) }
+
+func newCollectScan(proc *process.Process, sizes []int, width int) *TableScan {
+	scan := NewArgument()
+	number, text := types.T_int64.ToType(), types.T_varchar.ToType()
+	scan.Attrs = []string{"n", "s"}
+	scan.Types = []pbplan.Type{plan.MakePlan2Type(&number), plan.MakePlan2Type(&text)}
+	scan.Reader = &sizedReader{sizes: slices.Clone(sizes), width: width}
+	return scan
+}
+
+// readCollected runs the scan to its end, checks every row and returns the
+// sizes of its batches.
+func readCollected(t *testing.T, proc *process.Process, scan *TableScan, width int) (sizes []int) {
+	t.Helper()
+	next := int64(0)
+	for {
+		result, err := vm.Exec(scan, proc)
+		require.NoError(t, err)
+		if result.Batch == nil {
+			return sizes
+		}
+		bat := result.Batch
+		numbers := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+		require.Len(t, numbers, bat.RowCount())
+		require.Equal(t, bat.RowCount(), bat.Vecs[1].Length())
+		for i, n := range numbers {
+			require.Equal(t, next, n)
+			require.Equal(t, n%7 == 0, bat.Vecs[1].IsNull(uint64(i)))
+			if n%7 != 0 {
+				require.Equal(t, rowText(n, width), bat.Vecs[1].GetStringAt(i))
+			}
+			next++
+		}
+		sizes = append(sizes, bat.RowCount())
+	}
+}
+
+func repeat(size, n int) []int { return slices.Repeat([]int{size}, n) }
+
+func TestScanCollectsSmallBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sizes     []int
+		width     int
+		forbidden bool
+		want      []int
+	}{
+		{name: "one batch at the end", sizes: repeat(5, 10), want: []int{50}},
+		{name: "not allowed", sizes: repeat(5, 3), forbidden: true, want: repeat(5, 3)},
+		{name: "large batches pass", sizes: []int{100, 65, 8192}, want: []int{100, 65, 8192}},
+		{name: "collected rows go first", sizes: []int{3, 4, 100, 5, 6}, want: []int{7, 100, 11}},
+		{name: "large batch at the end", sizes: []int{3, 100}, want: []int{3, 100}},
+		{name: "full at 8192 rows", sizes: repeat(64, 130), want: []int{8192, 128}},
+		{name: "never above 8192 rows", sizes: repeat(60, 140), want: []int{8160, 240}},
+		{name: "full by size", sizes: repeat(64, 6), width: 64 << 10, want: []int{192, 192}},
+		{name: "empty batches", sizes: []int{0, 2, 0, 3, 0}, want: []int{5}},
+		{name: "nothing", sizes: nil, want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			scan := newCollectScan(proc, tc.sizes, tc.width)
+			require.NoError(t, scan.Prepare(proc))
+			// Twice: the second execution starts afresh.
+			for range 2 {
+				scan.SetMayHoldRows(!tc.forbidden)
+				require.Equal(t, tc.want, readCollected(t, proc, scan, tc.width))
+				scan.Reset(proc, false, nil)
+				scan.Reader = &sizedReader{sizes: slices.Clone(tc.sizes), width: tc.width}
+				require.NoError(t, scan.Prepare(proc))
+			}
+			scan.Free(proc, false, nil)
+			scan.Release()
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestScanCollectsRandomBatches(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(7, 8))
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer proc.Free()
+	for range 100 {
+		sizes, rows := make([]int, 1+rnd.IntN(300)), 0
+		for i := range sizes {
+			sizes[i] = rnd.IntN(66)
+			if rnd.IntN(40) == 0 {
+				sizes[i] = rnd.IntN(8193)
+			}
+			rows += sizes[i]
+		}
+		scan := newCollectScan(proc, sizes, 0)
+		require.NoError(t, scan.Prepare(proc))
+		scan.SetMayHoldRows(true)
+		got := 0
+		for _, size := range readCollected(t, proc, scan, 0) {
+			require.LessOrEqual(t, size, collectRows)
+			got += size
+		}
+		require.Equal(t, rows, got)
+		// Stopping after the first batch must not keep the collected rows.
+		scan.Reset(proc, false, nil)
+		scan.Reader = &sizedReader{sizes: sizes}
+		require.NoError(t, scan.Prepare(proc))
+		scan.SetMayHoldRows(true)
+		_, err := vm.Exec(scan, proc)
+		require.NoError(t, err)
+		scan.Reset(proc, true, nil)
+		scan.Free(proc, true, nil)
+		scan.Release()
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+// A parent may only let the scan hold rows back if it reads all of them before
+// it returns one. Everything else must take the permission away again.
+func TestScanMayHoldRowsBelow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	scan := newCollectScan(proc, nil, 0)
+	defer scan.Release()
+	allowed := func() bool { return scan.ctr.collect.allowed }
+
+	restrict := filter.NewArgument()
+	defer restrict.Release()
+	restrict.AppendChild(scan)
+	restrict.SetMayHoldRows(true)
+	require.True(t, allowed())
+	restrict.SetMayHoldRows(false)
+	require.False(t, allowed())
+
+	build := hashbuild.NewArgument()
+	defer build.Release()
+	require.True(t, build.ReadsWholeInput(0))
+
+	first := limit.NewArgument().WithLimit(plan.MakePlan2Uint64ConstExprWithType(1))
+	defer first.Release()
+	first.AppendChild(scan)
+	scan.SetMayHoldRows(true)
+	require.NoError(t, vm.Prepare(first, proc))
+	require.False(t, allowed())
+	first.Free(proc, false, nil)
+	scan.Free(proc, false, nil)
+}
+
+// scanWithLimit runs a scan whose last batch has strings of lastWidth bytes on
+// an account with this limit.
+func scanWithLimit(t *testing.T, sizes []int, width, lastWidth int, limit uint64, collect bool) (rows int, collected int64, err error) {
+	t.Helper()
+	pool := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", pool)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	mp, err := pool.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	scan := newCollectScan(proc, sizes, width)
+	scan.Reader.(*sizedReader).lastWidth = lastWidth
+	scan.OutputAllocation = mp
+	require.NoError(t, scan.SetAllocationAccount(account))
+	require.NoError(t, scan.Prepare(proc))
+	scan.SetMayHoldRows(collect)
+	require.Equal(t, uint64(1), scan.ctr.collect.threads)
+	for {
+		var result vm.CallResult
+		if result, err = vm.Exec(scan, proc); err != nil || result.Batch == nil {
+			break
+		}
+		rows += result.Batch.RowCount()
+	}
+	collected = scan.ctr.collect.collected
+	scan.Reset(proc, err != nil, err)
+	scan.Free(proc, err != nil, err)
+	scan.Release()
+	require.Zero(t, account.Snapshot().Used)
+	_, _, closeErr := registry.CompleteTerminal(account)
+	require.NoError(t, closeErr)
+	proc.Free()
+	return rows, collected, err
+}
+
+// Collecting must not make a statement fail that would have had enough memory
+// without it. All threads of a scan together hold at most 1/256 of the limit,
+// so the smallest limit that is enough may be larger by that share, and by no
+// more.
+func TestScanCollectsWithinTheMemoryLimit(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		sizes            []int
+		width, lastWidth int
+		holds            bool // rows are held at the smallest limit that is enough
+	}{
+		{"small limit", append(repeat(40, 100), 2000), 200, 200, false},
+		{"last read takes most of a large limit", append(repeat(8, 100), 4000), 20, 40000, true},
+		{"no large batch", repeat(40, 400), 200, 200, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			total := 0
+			for _, size := range c.sizes {
+				total += size
+			}
+			smallest := func(collect bool) uint64 {
+				low, high := uint64(1<<10), uint64(1<<30) // fails, enough
+				for high-low > high/1024 {
+					limit := low + (high-low)/2
+					rows, _, err := scanWithLimit(t, c.sizes, c.width, c.lastWidth, limit, collect)
+					if err != nil {
+						low = limit
+						continue
+					}
+					require.Equal(t, total, rows)
+					high = limit
+				}
+				return high
+			}
+			without, with := smallest(false), smallest(true)
+			t.Logf("smallest limit that is enough: without collecting %d, with %d", without, with)
+			require.LessOrEqual(t, with, without+without/collectShare)
+
+			_, collected, err := scanWithLimit(t, c.sizes, c.width, c.lastWidth, with, true)
+			require.NoError(t, err)
+			require.Equal(t, c.holds, collected > 0)
+			_, collected, err = scanWithLimit(t, c.sizes, c.width, c.lastWidth, 4<<30, true)
+			require.NoError(t, err)
+			require.Positive(t, collected)
+		})
+	}
+}
+
+// While other statements use more than half of the CN's memory, a scan hands on
+// what it holds and holds nothing more.
+func TestScanCollectsOnlyWhileTheCNHasMemory(t *testing.T) {
+	const limit = 1 << 30
+	proc := testutil.NewProcess(t)
+	budget := process.MustNewExecutionResourceBudget(limit, limit)
+	own, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer own.Close()
+	other, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	defer other.Close()
+	require.NoError(t, proc.SetExecutionResourceBudgetForTesting(own))
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	mp, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+
+	scan := newCollectScan(proc, repeat(1, 100), 10)
+	scan.Reader.(*sizedReader).onRead = func(left int) {
+		switch left {
+		case 60: // while the 40th block is read
+			require.NoError(t, other.AcquireAllocationCapacity(limit/2+1))
+		case 30: // while the 70th block is read
+			other.ReleaseAllocationCapacity(limit/2 + 1)
+		}
+	}
+	scan.OutputAllocation = mp
+	require.NoError(t, scan.SetAllocationAccount(account))
+	require.NoError(t, scan.Prepare(proc))
+	scan.SetMayHoldRows(true)
+	want := append(append([]int{39}, repeat(1, 30)...), 31)
+	require.Equal(t, want, readCollected(t, proc, scan, 10))
+	scan.Reset(proc, false, nil)
+	scan.Free(proc, false, nil)
+	scan.Release()
+	require.Zero(t, account.Snapshot().Used)
+}
+
+// A shuffle takes the keys of the groups that HAVING dropped after each batch, so
+// a scan with that step holds nothing.
+func TestScanWithGroupHavingHoldsNothing(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	scan := newCollectScan(proc, repeat(2, 5), 0)
+	scan.GroupHaving = &GroupHaving{}
+	require.NoError(t, scan.Prepare(proc))
+	scan.SetMayHoldRows(true)
+	require.Equal(t, repeat(2, 5), readCollected(t, proc, scan, 0))
+	scan.Reset(proc, false, nil)
+	scan.Free(proc, false, nil)
+	scan.Release()
+}
