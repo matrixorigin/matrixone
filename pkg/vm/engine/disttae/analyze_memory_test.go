@@ -37,7 +37,8 @@ import (
 )
 
 // Appendable blocks take the read path that keeps a batch's old string buffer.
-// The strings grow from block to block, so each block needs a larger one.
+// Within a worker's range, each block has more rows and longer strings than the
+// one before, so every column needs a larger buffer.
 func TestAnalyzeStringBatchMemory(t *testing.T) {
 	const blocks, chars = 32, 32
 	tbl, eng, fs, _ := newPersistedPKCheckTable(t, types.T_varchar, false)
@@ -46,41 +47,45 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 	typ := types.New(types.T_varchar, chars, 0)
 	tbl.tableDef.Cols[0].Typ = typ.PlanType()
 
-	writer := ioutil.ConstructWriter(0, []uint16{0, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}, -1, false, false, fs)
-	writer.SetAppendable()
 	mp := tbl.proc.Load().Mp()
-	for block := range blocks {
+	data := readutil.NewBlockListRelationData(0, readutil.WithPartitionState(logtailreplay.NewPartitionState("", true, 0, false)))
+	selected := make([]analyzeSelectedRange, blocks)
+	type column struct {
+		file   string
+		offset int64
+	}
+	blockOf := make(map[column]int)
+	var rows uint64
+	for i := range selected {
+		left := (blocks - 1 - i) % (blocks / 2)
+		length, blockRows := chars-left, objectio.BlockMaxRows-100*left
+		rows += uint64(blockRows)
 		bat := batch.NewWithTypes([]types.Type{typ, types.T_TS.ToType(), types.T_bool.ToType()}, mp)
-		length := chars - (blocks-1-block)%(blocks/2)
-		for row := range objectio.BlockMaxRows {
+		for row := range blockRows {
 			value := strings.Repeat(string(rune(0x10000+row)), length)
 			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), false, mp))
 			require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.TS{}, false, mp))
 			require.NoError(t, vector.AppendFixed(bat.Vecs[2], false, false, mp))
 		}
-		bat.SetRowCount(objectio.BlockMaxRows)
+		bat.SetRowCount(blockRows)
+		// Only the last block of an object can be short.
+		writer := ioutil.ConstructWriter(0, []uint16{0, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}, -1, false, false, fs)
+		writer.SetAppendable()
 		_, err := writer.WriteBatch(bat)
 		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
 		bat.Clean(mp)
-	}
-	_, _, err := writer.Sync(ctx)
-	require.NoError(t, err)
 
-	stats := writer.GetObjectStats(objectio.WithAppendable())
-	data := readutil.NewBlockListRelationData(0, readutil.WithPartitionState(logtailreplay.NewPartitionState("", true, 0, false)))
-	selected := make([]analyzeSelectedRange, blocks)
-	for i := range selected {
-		block := stats.ConstructBlockInfo(uint16(i))
+		stats := writer.GetObjectStats(objectio.WithAppendable())
+		block := stats.ConstructBlockInfo(0)
 		data.AppendBlockInfo(&block)
 		selected[i] = analyzeSelectedRange{block: block, rowThresholdAll: true, incidenceAll: true}
-	}
-	loc := selected[0].block.MetaLocation()
-	meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
-	require.NoError(t, err)
-	dataMeta, _ := meta.DataMeta()
-	blockAt := make(map[int64]int)
-	for i := range blocks {
-		blockAt[int64(dataMeta.GetBlockMeta(uint32(i)).ColumnMeta(0).Location().Offset())] = i
+		loc := block.MetaLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		require.NoError(t, err)
+		dataMeta, _ := meta.DataMeta()
+		blockOf[column{loc.Name().String(), int64(dataMeta.GetBlockMeta(0).ColumnMeta(0).Location().Offset())}] = i
 	}
 
 	type result struct {
@@ -89,9 +94,8 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		distribution             any
 		min, max                 string
 	}
-	const capacity = 8 << 20
-	scan := func(workers int, exhaust bool) (result, uint64) {
-		pool, err := mpool.NewMPool("analyze", capacity, mpool.NoFixed)
+	scan := func(workers, capacity int, exhaust, freeBlocks bool) (result, uint64) {
+		pool, err := mpool.NewMPool("analyze", int64(capacity), mpool.NoFixed)
 		require.NoError(t, err)
 		proc := testutil.NewProcessWithOwnedMPool(t, "", pool)
 		budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)
@@ -110,7 +114,7 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, entry := range v.Entries {
-				block, ok := blockAt[entry.Offset]
+				block, ok := blockOf[column{v.FilePath, entry.Offset}]
 				if !ok {
 					continue
 				}
@@ -133,7 +137,7 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		}}
 		var r result
 		if n == 1 {
-			r.rows, r.bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data, selected, state, [32]byte{}, nil, nil)
+			r.rows, r.bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data, selected, state, [32]byte{}, nil, nil, freeBlocks)
 		} else {
 			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held.workers)
 		}
@@ -152,12 +156,19 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		r.min, r.max = string(state[0].zoneMap.GetMinBuf()), string(state[0].zoneMap.GetMaxBuf())
 		return r, uint64(pool.Stats().HighWaterMark.Load())
 	}
-	want, peak := scan(1, false)
-	require.EqualValues(t, blocks*objectio.BlockMaxRows, want.rows)
-	require.LessOrEqual(t, peak, analyzeParallelBatchBytes(typ))
-	got, peak := scan(2, false)
+	const ample = 8 << 20
+	want, serialPeak := scan(1, ample, false, false)
+	require.Equal(t, rows, want.rows)
+	// What one worker of a parallel scan holds is what it has reserved.
+	got, peak := scan(1, ample, false, true)
 	require.Equal(t, want, got)
-	require.LessOrEqual(t, peak, 2*analyzeParallelBatchBytes(typ))
-	got, _ = scan(2, true)
+	require.LessOrEqual(t, peak, analyzeParallelBatchBytes(typ))
+	require.Greater(t, serialPeak, peak)
+	got, _ = scan(2, ample, false, true)
+	require.Equal(t, want, got)
+	got, _ = scan(2, ample, true, true)
+	require.Equal(t, want, got)
+	// Whatever suffices for a serial scan also suffices after a failure.
+	got, _ = scan(2, int(serialPeak), true, true)
 	require.Equal(t, want, got)
 }

@@ -284,7 +284,7 @@ func (tbl *txnTable) AnalyzeTable(
 		if workers > 1 {
 			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows, held.workers)
 		} else {
-			passRows, passBytes, _, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
+			passRows, passBytes, _, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil, false)
 		}
 		if err != nil {
 			return nil, err
@@ -750,7 +750,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 	var err error
 	first := 0
 	if selected[0].block.IsMemBlk() {
-		rows, bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(0, 1), selected[:1], states, seed, nil, nil)
+		rows, bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(0, 1), selected[:1], states, seed, nil, nil, false)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -781,7 +781,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		g.Go(func() error {
 			var e error
 			var done int
-			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds)
+			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, true)
 			p.next, p.hi = lo+done, hi
 			if done >= 0 && moerr.IsMoErrCode(e, moerr.ErrMPoolCapacity) {
 				return nil
@@ -822,7 +822,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 			zap.String("column", states[0].name),
 			zap.Int("workers", n),
 			zap.Int("blocks-left", p.hi-p.next))
-		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil)
+		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, true)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -837,6 +837,10 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 // states: done is then the number of blocks that are completely counted, and
 // the caller may continue from there. After any other error done is -1 and the
 // states are unusable.
+//
+// A buffer that is reused for a larger block becomes larger than needed, and
+// its old and new storage are live at the same time. With freeBlocks a batch
+// is freed before the next block, so the memory never depends on earlier ones.
 func (tbl *txnTable) scanAnalyzeColumnGroup(
 	ctx context.Context,
 	proc *process.Process,
@@ -846,6 +850,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 	seed [32]byte,
 	decisions []analyzeRowDecisions,
 	builds *sync.Mutex,
+	freeBlocks bool,
 ) (retainedRows, readBytes uint64, done int, err error) {
 	hasDistribution := false
 	updateZM := make([]func([]byte), len(states))
@@ -919,14 +924,8 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 				"ANALYZE expected one reader, got %d", len(readers))
 		}
 		reader := readers[0]
-		// Release the last block's strings first. A buffer that grows is larger
-		// than needed, and its old and new storage are live at the same time.
-		if !descriptor.block.IsMemBlk() {
-			for _, vec := range data.Vecs[:len(states)] {
-				if vec.GetType().IsVarlen() {
-					vec.Free(proc.Mp())
-				}
-			}
+		if freeBlocks {
+			data.FreeColumns(proc.Mp())
 		}
 		for first := true; ; first = false {
 			data.CleanOnlyData()
