@@ -38,7 +38,8 @@ select * from clone_default_table_dst.t_literal;
 42
 create database clone_default_db_dst clone clone_default_src;
 show tables from clone_default_db_dst;
-➤ Tables_in_clone_default_db_dst[12,3750,0]  𝄀
+➤ Tables_in_clone_default_db_dst[12,5000,0]  𝄀
+seq  𝄀
 t_literal  𝄀
 t_seq
 select * from clone_default_db_dst.t_seq;

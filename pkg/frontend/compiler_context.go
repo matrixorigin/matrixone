@@ -265,6 +265,22 @@ func (tcc *TxnCompilerContext) GetSession() FeSession {
 	return tcc.execCtx.ses
 }
 
+// ClientProgramName is a client-supplied compatibility hint, never an identity.
+func (tcc *TxnCompilerContext) ClientProgramName() string {
+	ses := tcc.GetSession()
+	if ses == nil {
+		return ""
+	}
+	resp, ok := ses.GetResponser().(*MysqlResp)
+	if !ok || resp == nil {
+		return ""
+	}
+	if proto, ok := resp.MysqlRrWr().(*MysqlProtocolImpl); ok && proto != nil {
+		return proto.GetConnectAttrs()["program_name"]
+	}
+	return ""
+}
+
 func (tcc *TxnCompilerContext) GetTxnHandler() *TxnHandler {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()

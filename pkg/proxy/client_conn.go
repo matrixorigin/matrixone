@@ -1016,6 +1016,11 @@ func (c *clientConn) connectToBackendContext(
 		if _, pluginMode := c.router.(*pluginRouter); pluginMode {
 			goto skipConnCache
 		}
+		// Cache reauthentication drops connection attributes. Forward the full
+		// handshake so CN can reject lossy sequence exports by mysqldump.
+		if c.mysqlProto.GetConnectAttrs()["program_name"] == "mysqldump" {
+			goto skipConnCache
+		}
 		if contextual, ok := c.connCache.(identityContextConnCacheWithError); ok {
 			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
 			sc, cachePopErr = contextual.PopContextWithIdentityError(
@@ -1173,6 +1178,7 @@ skipConnCache:
 			return nil, err
 		}
 		// We have to set connection ID after cn is returned.
+		cn.loadUser = c.clientInfo.username
 		cn.connID = c.connID
 
 		// Set the salt value of cn server.
@@ -1204,6 +1210,9 @@ skipConnCache:
 			)
 		}
 		if err != nil {
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
 			}
