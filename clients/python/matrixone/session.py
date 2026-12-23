@@ -80,7 +80,9 @@ class Session(SQLAlchemySession):
         Args:
             bind: SQLAlchemy Engine or Connection to bind to
             client: MatrixOne Client instance
-            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy Session
 
         Examples:
@@ -692,7 +694,9 @@ class AsyncSession(SQLAlchemyAsyncSession):
         Args:
             bind: SQLAlchemy AsyncEngine or AsyncConnection to bind to
             client: MatrixOne AsyncClient instance
-            wrap_session: Existing SQLAlchemy AsyncSession to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy AsyncSession to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy AsyncSession
 
         Examples:

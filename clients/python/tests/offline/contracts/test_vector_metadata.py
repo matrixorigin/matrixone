@@ -87,3 +87,46 @@ def test_vector_options_preserve_quoted_data_and_reject_unknown_options():
         parser._parse_constraints(key + ' unknown_option = 9')
     with pytest.raises(ValueError, match='Unexpected'):
         parser._parse_constraints(key + ' lists = 9')
+
+
+@pytest.mark.parametrize(
+    'algorithm,options,expected',
+    [
+        ('hnsw', 'max_index_capacity = 1000000', {'max_index_capacity': 1000000}),
+        (
+            'ivfflat',
+            'lists = 2 kmeans_train_percent = 5 kmeans_max_iteration = 20',
+            {'lists': 2, 'kmeans_train_percent': 5, 'kmeans_max_iteration': 20},
+        ),
+        (
+            'ivfflat',
+            'async auto_update = true day = 1 hour = 0',
+            {'async': True, 'auto_update': True, 'day': 1, 'hour': 0},
+        ),
+    ],
+)
+def test_released_vector_tuning_options(algorithm, options, expected):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    key = f"  KEY `vi` USING {algorithm} (`v`) op_type 'vector_l2_ops' {options}"
+    _, spec = MatrixOneDialect()._tabledef_parser._parse_constraints(key)
+    assert spec['vector'] == dict(expected, index_type=algorithm, op_type='vector_l2_ops')
+    handle = PineconeCompatibleIndex(None, 't', 'v')
+    info = handle._parse_index_info(f'CREATE TABLE t (v vecf32(4), {key})')
+    assert info['metric'] == 'l2'
+    assert info['parameters'] == dict(expected, op_type='vector_l2_ops')
+
+
+def test_search_ignores_unrelated_options_but_never_guesses_the_metric():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    key = """  KEY `vi` USING ivfflat (`v`) future = (op_type 'vector_ip_ops')
+        note 'op_type ''vector_l2_ops''' op_type 'vector_cosine_ops'"""
+    key = ' '.join(key.split())
+    handle = PineconeCompatibleIndex(None, 't', 'v')
+    ddl = f'CREATE TABLE t (v vecf32(4), {key})'
+    assert handle._parse_index_info(ddl)['metric'] == 'cosine'
+    with pytest.raises(ValueError, match='Unsupported'):
+        MatrixOneDialect()._tabledef_parser._parse_constraints(key)
+    with pytest.raises(ValueError, match='operator'):
+        handle._parse_index_info(ddl.replace("'vector_cosine_ops'", 'unrecognized'))

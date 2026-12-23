@@ -427,3 +427,27 @@ def test_query_during_flush_does_not_reenter_flush(factory):
         assert observed == [0]
         assert session.query(item).count() == 1
     engine.dispose()
+
+
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+def test_bulk_writes_explicitly_flush_even_inside_no_autoflush(operation):
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    item = model(client.Base)
+    client.create_all()
+    with client.session() as session:
+        kept = item(id=1, value=10)
+        session.add(kept)
+        session.flush()
+        kept.value = 11
+        with session.no_autoflush:
+            session.add(item(id=2, value=50))
+            query = session.query(item).filter_by(id=2)
+            result = query.update(value=99).execute() if operation == 'update' else query.delete()
+            assert result.rowcount == 1
+            assert not session.new
+    with client.session() as session:
+        assert session.get(item, 1).value == 11
+        changed = session.get(item, 2)
+        assert (changed.value if changed else None) == (99 if operation == 'update' else None)
+    client._engine.dispose()

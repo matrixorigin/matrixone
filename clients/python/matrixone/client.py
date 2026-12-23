@@ -2812,7 +2812,9 @@ class Session(SQLAlchemySession):
         Args:
             bind: SQLAlchemy Engine or Connection to bind to
             client: MatrixOne Client instance
-            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy Session
         """
         if wrap_session is not None:

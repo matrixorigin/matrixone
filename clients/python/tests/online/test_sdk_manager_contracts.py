@@ -953,3 +953,28 @@ def test_database_identity_probe_precedes_streaming_cursor(client):
     with client.session() as session:
         statement = sa.select(Item).order_by(Item.id).execution_options(yield_per=1, stream_results=True)
         assert [row.id for row in session.execute(statement).scalars()] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+@pytest.mark.parametrize(
+    'algo,options',
+    [('hnsw', 'max_index_capacity 1000000'), ('ivfflat', 'kmeans_train_percent 5 kmeans_max_iteration 20')],
+)
+async def test_tuned_index_search_and_clone(client, async_client, kind, algo, options):
+    client.execute('SET experimental_hnsw_index = 1')
+    table, clone = name('tuned_'), name('copy_')
+    client.execute(f'CREATE TABLE {table}(id BIGINT PRIMARY KEY, v vecf32(4))')
+    client.execute(f"INSERT INTO {table} VALUES (1,'[1,0,0,0]'),(2,'[0,1,0,0]')")
+    lists = 'lists=2' if algo == 'ivfflat' else ''
+    client.execute(f"CREATE INDEX vi USING {algo} ON {table}(v) {lists} op_type 'vector_l2_ops' {options}")
+    owner = client if kind == 'sync' else async_client
+    index = owner.get_pinecone_index(table, 'v')
+    query = index.query if kind == 'sync' else index.query_async
+    result = await resolve(query([1, 0, 0, 0], top_k=1))
+    assert [m.id for m in result.matches] == ['1']
+    engine = client.get_sqlalchemy_engine()
+    sa.Table(table, sa.MetaData(), autoload_with=engine).to_metadata(sa.MetaData(), name=clone).create(engine)
+    original, copied = [client.execute('SHOW CREATE TABLE ' + t).rows[0][1] for t in (table, clone)]
+    assert options.split()[0] in original.lower()
+    assert original.partition('(')[2] == copied.partition('(')[2]

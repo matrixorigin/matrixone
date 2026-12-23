@@ -406,15 +406,18 @@ class MatrixOneDDLCompiler(MySQLDDLCompiler):
         vector = index.kwargs.get('matrixone_vector')
         if vector:
             from .vector_index import VectorIndex, _compile_vector_index
+            from .._vector_options import pop_tuning_sql
 
             (column,) = index.columns
             options = dict(vector)
             quantization = options.pop('quantization', None)
             include = options.pop('include', ())
             comment = options.pop('comment', None)
+            tuning = pop_tuning_sql(options)
             spec = VectorIndex(index.name, column.name, **options)
             spec.table = index.table
             ddl = _compile_vector_index(spec, self, getattr(create, 'if_not_exists', False))
+            ddl += tuning
             if quantization is not None:
                 ddl += ' QUANTIZATION ' + self.sql_compiler.render_literal_value(quantization, sqlalchemy.String())
             if include:

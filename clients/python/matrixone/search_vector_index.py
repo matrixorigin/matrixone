@@ -297,7 +297,7 @@ class PineconeCompatibleIndex:
         candidates = []
         for number, pattern in enumerate(patterns):
             for definition in definitions:
-                match = re.match(pattern, definition, re.IGNORECASE)
+                match = re.match(pattern, definition, re.IGNORECASE | re.DOTALL)
                 if match is None:
                     continue
                 algorithm, columns, params = match.groups()
@@ -322,7 +322,7 @@ class PineconeCompatibleIndex:
         operators = {'vector_l2_ops': 'l2', 'vector_cosine_ops': 'cosine', 'vector_ip_ops': 'ip'}
         indexes = []
         for algorithm, options in candidates:
-            params = vector_options(options, algorithm)
+            params = vector_options(options, algorithm, for_search=True)
             op = params.get('op_type', 'vector_l2_ops').lower()
             if op not in operators:
                 raise ValueError('Unsupported vector index operator: ' + op)

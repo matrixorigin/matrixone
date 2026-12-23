@@ -784,7 +784,7 @@ base, pass it explicitly to both methods. A failed drop raises an exception.
 A full model loaded by `session.query(Model).first()` or `.all()` participates in
 the session identity map. Changes are flushed on commit. Projections and
 historical snapshot reads stay outside that identity map.
-SDK queries, including projections, counts and scalars, honor Session autoflush
+SDK reads, including projections, counts and scalars, honor Session autoflush
 and the `no_autoflush` context.
 
 Choose the database before loading or adding ORM objects. The SDK rejects
@@ -796,7 +796,14 @@ ORM work and again when a session retaining objects starts another transaction.
 If a pooled connection now selects a different database, roll back and open a
 new session with the intended database selected before loading objects.
 
-Bulk updates and deletes through `session.query(...)` flush pending work first.
+With `wrap_session=existing` the caller owns connection management. The SDK
+checks `USE` through the wrapper's `execute` and `execute_driver` methods only.
+The original session and direct connection calls bypass these checks. Use
+`client.session()` for guarded connection access and cross-transaction checks.
+
+Bulk updates and deletes through `session.query(...)` explicitly flush pending
+work first, even inside `no_autoflush` or with `autoflush=False`. This prevents
+expiration from discarding edits. Newly added rows can match the bulk write.
 On success, the SDK expires loaded objects mapped to the target table, even
 when you write through another model, an alias or a table name. An unqualified
 name can match multiple schemas. A raw table expression whose target cannot be
