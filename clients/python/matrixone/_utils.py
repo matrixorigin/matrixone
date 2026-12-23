@@ -216,7 +216,29 @@ def result_returns_rows(result):
     declared = getattr(result, 'returns_rows', None)
     if declared is not None:
         return bool(declared)
-    return callable(getattr(result, 'keys', None)) and callable(getattr(result, 'fetchall', None))
+    from sqlalchemy.exc import ResourceClosedError
+
+    if not callable(getattr(result, 'keys', None)) or not callable(getattr(result, 'fetchall', None)):
+        return False
+    try:
+        result.keys()
+    except ResourceClosedError:
+        # ORM bulk DML may return an IteratorResult without row metadata.
+        return False
+    return True
+
+
+def affected_rows(result, statement, params):
+    count = getattr(result, 'rowcount', None)
+    if count is not None:
+        return count
+    # ORM executemany omits rowcount. Only plain inserts have a known
+    # one-to-one mapping; updates and conflict handlers may affect fewer rows.
+    from sqlalchemy.sql.dml import Insert
+
+    if type(statement) is Insert and isinstance(params, list) and not statement._prefixes:
+        return len(params)
+    return -1
 
 
 def rows_from_result(result):

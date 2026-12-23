@@ -328,10 +328,7 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		if maxSources == 0 {
 			return localDomainAdmission{}
 		}
-		rows := node.Stats.HashmapStats.HashmapSize
-		if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
-			rows = build.Stats.Outcnt
-		}
+		rows := joinBuildDomainRows(q, descriptor)
 		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
@@ -493,6 +490,18 @@ func localDomainScanColumn(q *plan.Query, id int32, name string, typ int32) bool
 	return slices.ContainsFunc(q.Nodes[id].TableDef.Cols, func(col *plan.ColDef) bool {
 		return col != nil && col.Name == name && col.Typ.Id == typ
 	})
+}
+
+// joinBuildDomainRows returns the build rows a join-build domain's filter is
+// sized from: the join's hashmap size, or its build input's rows when that is
+// unknown, raised to the rows the planner kept for its capacity.
+func joinBuildDomainRows(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain) float64 {
+	node := q.Nodes[descriptor.SourceScanNodeId]
+	rows := node.Stats.HashmapStats.HashmapSize
+	if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
+		rows = build.Stats.Outcnt
+	}
+	return max(rows, descriptor.BuildRows)
 }
 
 // joinBuildDomainHeadroom is how many times the planner's build estimate a

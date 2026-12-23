@@ -1,0 +1,47 @@
+drop database if exists exists_range_scalar;
+create database exists_range_scalar;
+use exists_range_scalar;
+create table o (id int primary key, k int);
+insert into o values (1,1),(2,4),(3,4),(4,null),(5,0);
+create table i (k int, v int);
+insert into i values (1,5),(2,3),(2,3),(null,9);
+insert into i select result+9, 1 from generate_series(1,40) g;
+create table u (k int primary key);
+insert into u values (1),(2);
+insert into u select result+9 from generate_series(1,40) g;
+select g.id, exists (select 1 from i where i.k = g.k) e, (select min(i.v) from i where i.k <= g.k) m from o g order by g.id;
+➤ id[4,32,0]  ¦  e[-6,8,0]  ¦  m[4,32,0]  𝄀
+1  ¦  1  ¦  5  𝄀
+2  ¦  0  ¦  3  𝄀
+3  ¦  0  ¦  3  𝄀
+4  ¦  0  ¦  null  𝄀
+5  ¦  0  ¦  null
+select g.id, exists (select 1 from i where i.k = g.k) e, not exists (select 1 from i where i.k = g.k) n, (select min(i.v) from i where i.k <= g.k) m, (select count(*) from i where i.k <= g.k) c from o g order by g.id;
+➤ id[4,32,0]  ¦  e[-6,8,0]  ¦  n[-6,8,0]  ¦  m[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  1  ¦  0  ¦  5  ¦  1  𝄀
+2  ¦  0  ¦  1  ¦  3  ¦  3  𝄀
+3  ¦  0  ¦  1  ¦  3  ¦  3  𝄀
+4  ¦  0  ¦  1  ¦  null  ¦  0  𝄀
+5  ¦  0  ¦  1  ¦  null  ¦  0
+select g.id, exists (select 1 from u where u.k = g.k) e, (select min(i.v) from i where i.k <= g.k) m from o g order by g.id;
+➤ id[4,32,0]  ¦  e[-6,8,0]  ¦  m[4,32,0]  𝄀
+1  ¦  1  ¦  5  𝄀
+2  ¦  0  ¦  3  𝄀
+3  ¦  0  ¦  3  𝄀
+4  ¦  0  ¦  null  𝄀
+5  ¦  0  ¦  null
+with g as (select id, k from o where id > 1) select g.id, exists (select 1 from i where i.k = g.k) e, (select min(i.v) from i where i.k <= g.k) m from g order by g.id;
+➤ id[4,32,0]  ¦  e[-6,8,0]  ¦  m[4,32,0]  𝄀
+2  ¦  0  ¦  3  𝄀
+3  ¦  0  ¦  3  𝄀
+4  ¦  0  ¦  null  𝄀
+5  ¦  0  ¦  null
+select g.id from o g where (g.id = 3 or exists (select 1 from i where i.k = g.k)) and (select min(i.v) from i where i.k <= g.k) > 1 order by g.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select e, count(*) n from (select exists (select 1 from i where i.k = g.k) e, (select min(i.v) from i where i.k <= g.k) m from o g) x where m > 1 group by e order by e;
+➤ e[-6,8,0]  ¦  n[-5,64,0]  𝄀
+0  ¦  2  𝄀
+1  ¦  1
+drop database exists_range_scalar;

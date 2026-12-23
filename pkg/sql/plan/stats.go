@@ -537,6 +537,67 @@ func (builder *QueryBuilder) getColNdv(col *plan.ColRef) float64 {
 	return ndv
 }
 
+// sinkScanColNdv returns the NDV of column col of a Sink Scan: the NDV of the
+// column the producer writes at that position. No table owns the scan's
+// binding tag, so getColNdv does not find it, and a group by over a shared
+// result was estimated at one group. It returns -1 when the column cannot be
+// followed, including once column references hold positions instead of tags:
+// the checks below hold only for tags, which start at 1.
+func (builder *QueryBuilder) sinkScanColNdv(col *plan.ColRef) float64 {
+	if builder == nil || builder.qry == nil {
+		return -1
+	}
+	nodes, steps := builder.qry.Nodes, builder.qry.Steps
+	nodeID, ok := builder.tag2NodeID[col.RelPos]
+	if !ok || nodeID < 0 || int(nodeID) >= len(nodes) {
+		return -1
+	}
+	scan := nodes[nodeID]
+	// A producer may read its own result again, as a recursive CTE does.
+	if builder.sinkScanNdvVisiting[nodeID] {
+		return -1
+	}
+	if scan.NodeType != plan.Node_SINK_SCAN || len(scan.SourceStep) != 1 ||
+		col.ColPos < 0 || int(col.ColPos) >= len(scan.ProjectList) {
+		return -1
+	}
+	if own := scan.ProjectList[col.ColPos].GetCol(); own == nil ||
+		own.RelPos != col.RelPos || own.ColPos != col.ColPos {
+		return -1
+	}
+	step := scan.SourceStep[0]
+	if step < 0 || int(step) >= len(steps) || steps[step] < 0 || int(steps[step]) >= len(nodes) {
+		return -1
+	}
+	sink := nodes[steps[step]]
+	if sink.NodeType != plan.Node_SINK || len(sink.Children) != 1 ||
+		int(col.ColPos) >= len(sink.ProjectList) {
+		return -1
+	}
+	// The sink writes its child's output: follow it into the child's
+	// projection, whose expressions reference the producer's tables.
+	out := sink.ProjectList[col.ColPos].GetCol()
+	child := nodes[sink.Children[0]]
+	if out == nil || child.NodeType != plan.Node_PROJECT || len(child.BindingTags) == 0 ||
+		out.RelPos != child.BindingTags[0] || out.ColPos < 0 || int(out.ColPos) >= len(child.ProjectList) {
+		return -1
+	}
+	// Take the NDV only of a column the producer passes through. A computed
+	// value keeps its unknown NDV: the default estimate of a function follows
+	// its first argument (CASE WHEN id = 1 THEN 1 ELSE 0 END would get the NDV
+	// of id), and a promoted CHAR value groups by a hidden PAD SPACE key that
+	// a shuffle on the visible column would not route by.
+	if child.ProjectList[out.ColPos].GetCol() == nil {
+		return -1
+	}
+	if builder.sinkScanNdvVisiting == nil {
+		builder.sinkScanNdvVisiting = make(map[int32]bool)
+	}
+	builder.sinkScanNdvVisiting[nodeID] = true
+	defer delete(builder.sinkScanNdvVisiting, nodeID)
+	return getExprNdv(child.ProjectList[out.ColPos], builder)
+}
+
 // Keep the outer-count estimate on its original set of small integer types.
 func boundNDVByIntegerSpan(ndv float64, keyType types.T, lo, hi float64, includeNull bool) float64 {
 	if keyType == types.T_int64 || keyType == types.T_uint64 {
@@ -706,6 +767,9 @@ func getExprNdv(expr *plan.Expr, builder *QueryBuilder) float64 {
 			exprImpl.Col.RelPos, exprImpl.Col.ColPos,
 		}]; ok && expr.Ndv > 0 {
 			return expr.Ndv
+		}
+		if shared := builder.sinkScanColNdv(exprImpl.Col); shared >= 0 {
+			return shared
 		}
 		return ndv
 	}
@@ -2255,6 +2319,56 @@ func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
 	return rows
 }
 
+// fewKeysJoinRows bounds an INNER join whose smaller input has far fewer rows
+// than the larger input has distinct join keys: each row of the smaller input
+// matches only the rows that share its key, |L|*|R|/NDV(key) rows in all. The
+// general estimate divides by the smaller input's rows instead, as if its keys
+// covered the larger input's, and keeps nearly all of the larger input.
+//
+// The bound is as good as the smaller input's row count. When that count is an
+// underestimate (a skewed key, a chain of joins), the bound carries the error
+// to every join above it. Join ordering compares whole subtrees by these
+// counts, so it keeps the general estimate: an ordering built on a compounded
+// underestimate can read a large input with no filter at all. So do the
+// rewrites before it, which shape its input, including the order of the inputs
+// of INNER joins. The side recorded for an outer, SEMI or ANTI join, and the
+// decisions made after ordering (build side, shuffle, runtime filters,
+// aggregation placement) use the bound; each of them reads one join's inputs.
+//
+// DML plans keep the general estimate: index maintenance sizes its own key
+// filters from it.
+func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) float64 {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.orderingJoins {
+		return math.Inf(1)
+	}
+	large, small := 0, 1
+	if leftStats.Outcnt < rightStats.Outcnt {
+		large, small = 1, 0
+	}
+	stats := [2]*plan.Stats{leftStats, rightStats}
+	largeRows, smallRows := stats[large].Outcnt, stats[small].Outcnt
+	largeTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[large]) {
+		largeTags[tag] = true
+	}
+	ndv := 0.0
+	for _, pred := range node.OnList {
+		f := pred.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+			continue
+		}
+		for _, arg := range f.Args {
+			if containsOnlyTags(arg, largeTags) {
+				ndv = math.Max(ndv, math.Min(getExprNdv(arg, builder), largeRows))
+			}
+		}
+	}
+	if smallRows < 1 || ndv < smallRows*10 {
+		return math.Inf(1)
+	}
+	return largeRows * smallRows / ndv
+}
+
 // residualInequalityBuildCapacityBound separates join-order cardinality from the
 // capacity envelope used to select a spillable hash-build topology. Residual
 // inequality filters currently use a heuristic 5% selectivity, but != and <>
@@ -2375,6 +2489,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
 					outcnt = math.Min(outcnt, rows)
 				}
+				outcnt = math.Min(outcnt, fewKeysJoinRows(node, builder, leftStats, rightStats))
 			}
 			if exact, ok := estimateExactJoinRows(node, builder); ok {
 				outcnt = exact
@@ -3814,6 +3929,20 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 	if node.JoinType != plan.Node_ASOF && node.JoinType != plan.Node_ASOF_LEFT &&
 		builder.hasRecursiveScan(builder.qry.Nodes[node.Children[1]]) {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
+	}
+}
+
+// determineJoinSides runs determineBuildAndProbeSide on each join below
+// nodeID whose children it may swap (INNER and FULL OUTER) when swapping is
+// true, and on each other join when it is false.
+func (builder *QueryBuilder) determineJoinSides(nodeID int32, swapping bool) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.determineJoinSides(child, swapping)
+	}
+	if node.NodeType == plan.Node_JOIN &&
+		(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_OUTER) == swapping {
+		builder.determineBuildAndProbeSide(nodeID, false)
 	}
 }
 
