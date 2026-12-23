@@ -514,11 +514,12 @@ type sqlJSONQueryBlockCollector struct {
 	hasUserJoin   bool
 }
 
-// hasUserSetOperation walks all step roots with one visited set. A flat table
-// or nested_loop cannot express independent set-operation inputs. Inspect the
-// graph before collecting accesses, since SINK_SCAN expands a shared source
-// once per consumer to preserve self-joins.
-func (b *sqlJSONPlanBuilder) hasUserSetOperation() bool {
+// hasPhysicalSetBoundary walks all step roots with one visited set. A flat
+// table or nested_loop cannot express independent set-operation inputs,
+// including the anchor and member steps of a recursive CTE. Inspect the graph
+// before collecting accesses, since SINK_SCAN expands a shared source once per
+// consumer to preserve self-joins.
+func (b *sqlJSONPlanBuilder) hasPhysicalSetBoundary() bool {
 	visited := make(map[int32]bool, len(b.nodes))
 	var visit func(*plan.Node) bool
 	visit = func(node *plan.Node) bool {
@@ -532,7 +533,7 @@ func (b *sqlJSONPlanBuilder) hasUserSetOperation() bool {
 			// With three or more indexes it also contains internal UNION ALLs.
 			return node.ExtraOptions != planpkg.RegularIndexMergeOption
 		case plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
-			plan.Node_MINUS, plan.Node_MINUS_ALL:
+			plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_RECURSIVE_CTE:
 			return true
 		}
 		for _, childRef := range node.Children {
@@ -552,7 +553,7 @@ func (b *sqlJSONPlanBuilder) hasUserSetOperation() bool {
 }
 
 func (b *sqlJSONPlanBuilder) populateQueryBlock(qb *sqlJSONQueryBlock) error {
-	if qb == nil || len(b.query.Steps) == 0 || b.hasUserSetOperation() {
+	if qb == nil || len(b.query.Steps) == 0 || b.hasPhysicalSetBoundary() {
 		return nil
 	}
 	collector := &sqlJSONQueryBlockCollector{

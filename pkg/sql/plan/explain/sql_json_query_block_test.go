@@ -730,6 +730,65 @@ func TestBuildSQLJSONPlanRealSetOperations(t *testing.T) {
 	}
 }
 
+func TestBuildSQLJSONPlanRealRecursiveCTE(t *testing.T) {
+	const anchor = "WITH RECURSIVE r(d, n) AS (SELECT n_nationkey, 0 FROM nation"
+	const joinedMember = "SELECT b.r_regionkey, r.n + 1 FROM r JOIN nation a ON r.d = a.n_nationkey JOIN region b ON b.r_regionkey = a.n_regionkey WHERE r.n < 3"
+	for _, tc := range []struct {
+		name, union, member, mode string
+		scans, joins              int
+	}{
+		{"union_all_join", "UNION ALL", joinedMember, "ALL", 3, 2},
+		{"union_distinct_join", "UNION", joinedMember, "DISTINCT", 3, 2},
+		{"single_table_anchor", "UNION ALL", "SELECT d, n + 1 FROM r WHERE n < 3", "ALL", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "EXPLAIN FORMAT=JSON " + anchor + " " + tc.union + " " + tc.member + ") SELECT d, n FROM r"
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			opt := planpkg.NewMockOptimizer(true, newPlanTestProcess(t))
+			p, err := planpkg.BuildPlan(opt.CurrentContext(), stmt, false, nil)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.NotNil(t, q)
+
+			data, err := BuildSQLJSONPlan(t.Context(), q)
+			require.NoError(t, err)
+			var decoded sqlJSONPlan
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			reachable := requireSQLJSONPlanGraph(t, q, decoded.MatrixOne)
+			var cte *plan.Node
+			var scans, joins, feedbackScans int
+			for _, node := range reachable {
+				switch node.NodeType {
+				case plan.Node_RECURSIVE_CTE:
+					require.Nil(t, cte)
+					cte = node
+				case plan.Node_RECURSIVE_SCAN:
+					feedbackScans++
+				case plan.Node_TABLE_SCAN:
+					scans++
+				case plan.Node_JOIN:
+					joins++
+				}
+			}
+			require.NotNil(t, cte)
+			require.Len(t, cte.SourceStep, 2)
+			require.Positive(t, feedbackScans)
+			require.Equal(t, tc.scans, scans)
+			require.Equal(t, tc.joins, joins)
+			require.Equal(t, tc.mode == "DISTINCT", cte.RecursiveUnionDistinct)
+			for _, node := range decoded.MatrixOne.Nodes {
+				if node.ID == strconv.Itoa(int(cte.NodeId)) {
+					require.Contains(t, node.Expressions, "recursive_union_mode="+tc.mode)
+				}
+			}
+			require.Nil(t, decoded.QueryBlock.Table, string(data))
+			require.Empty(t, decoded.QueryBlock.NestedLoop, string(data))
+		})
+	}
+}
+
 // Check every step root, reachable node, child edge and source-step reference
 // independently of query_block. The optimizer may retain unreachable nodes.
 func requireSQLJSONPlanGraph(t *testing.T, q *plan.Query, graph sqlJSONMatrixOne) map[int32]*plan.Node {
