@@ -99,7 +99,6 @@ func (projection *Projection) EvalProjection(bat *batch.Batch, proc *process.Pro
 		}
 	}
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
-	projection.projectBat.SkippedGroups, projection.projectBat.SkippedKeys = bat.SkippedGroups, bat.SkippedKeys
 
 	for i := range projection.ProjectExecutors {
 		vec, err := projection.ProjectExecutors[i].Eval(proc, []*batch.Batch{bat}, nil)
@@ -134,7 +133,6 @@ func (projection *Projection) EvalProjectionSelected(bat, physical *batch.Batch,
 		defer projection.jsonFrame.End()
 	}
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
-	projection.projectBat.SkippedGroups, projection.projectBat.SkippedKeys = bat.SkippedGroups, bat.SkippedKeys
 	for i := range projection.ProjectExecutors {
 		vec, err := projection.ProjectExecutors[i].Eval(proc, []*batch.Batch{physical}, mask)
 		if err != nil {

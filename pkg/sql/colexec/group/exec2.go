@@ -484,7 +484,9 @@ func (group *Group) Call(
 				}
 			}
 
-			group.ctr.skippedGroups = r.Batch.SkippedGroups
+			if child, ok := group.GetChildren(0).(colexec.SkippedGroupCounter); ok {
+				group.ctr.skippedGroups = child.TakeSkippedGroups()
+			}
 
 			// build one batch.
 			var needSpill bool

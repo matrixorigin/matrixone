@@ -352,9 +352,6 @@ func (shuffle *Shuffle) waitLocalBatch(proc *process.Process) (handoff directHan
 func (shuffle *Shuffle) returnLocalBatch(proc *process.Process, bat *batch.Batch, fromPool bool) (vm.CallResult, error) {
 	shuffle.ctr.buf = bat
 	shuffle.ctr.bufFromPool = fromPool
-	if skipped := &shuffle.ctr.shufflePool.skippedGroups[shuffle.CurrentShuffleIdx]; skipped.Load() != 0 {
-		bat.SkippedGroups += skipped.Swap(0)
-	}
 	if err := shuffle.handleRuntimeFilter(proc); err != nil {
 		if !fromPool {
 			shuffle.ackDirectBatch()
@@ -493,8 +490,8 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		}
 
 		start := time.Now()
-		if bat.SkippedKeys != nil {
-			shuffle.countSkippedGroups(bat)
+		if scan, ok := shuffle.GetChildren(0).(colexec.SkippedGroupKeys); ok {
+			shuffle.countSkippedGroups(scan.TakeSkippedGroupKeys())
 		}
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
@@ -925,13 +922,27 @@ func (shuffle *Shuffle) takeLockWait() time.Duration {
 	return wait
 }
 
+var _ colexec.SkippedGroupCounter = (*Shuffle)(nil)
+
+// TakeSkippedGroups implements colexec.SkippedGroupCounter for the bucket of this
+// consumer.
+func (shuffle *Shuffle) TakeSkippedGroups() int64 {
+	pool := shuffle.ctr.shufflePool
+	if pool == nil || int(shuffle.CurrentShuffleIdx) >= len(pool.skippedGroups) {
+		return 0
+	}
+	// Mostly there is nothing: do not write to a shared cache line then.
+	if skipped := &pool.skippedGroups[shuffle.CurrentShuffleIdx]; skipped.Load() != 0 {
+		return skipped.Swap(0)
+	}
+	return 0
+}
+
 // countSkippedGroups counts the groups that the scan dropped for the buckets
 // they belong to. It routes their keys as it routes rows, and it runs before
-// the rows of bat are published: with a row, a bucket's consumer also gets the
-// count of all groups dropped before it.
-func (shuffle *Shuffle) countSkippedGroups(bat *batch.Batch) {
-	keys := bat.SkippedKeys
-	bat.SkippedGroups, bat.SkippedKeys = 0, nil
+// the rows of their batch are published: with a row, a bucket's consumer can
+// also take the count of all groups dropped before it.
+func (shuffle *Shuffle) countSkippedGroups(keys *vector.Vector) {
 	if keys == nil || keys.Length() == 0 {
 		return
 	}

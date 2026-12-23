@@ -29,9 +29,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// skippingScan stands for a scan that drops groups: skipped[i] are the keys of
+// the groups left out of its batch i, or nil.
+type skippingScan struct {
+	*colexec.MockOperator
+	skipped []*vector.Vector
+	next    int
+}
+
+func (s *skippingScan) Call(proc *process.Process) (vm.CallResult, error) {
+	s.next++
+	return s.MockOperator.Call(proc)
+}
+
+func (s *skippingScan) TakeSkippedGroupKeys() *vector.Vector {
+	if s.next > len(s.skipped) {
+		return nil
+	}
+	return s.skipped[s.next-1]
+}
 
 // Each skipped group is counted once, for the bucket of its key, wherever the
 // rows of its batch go.
@@ -45,12 +64,8 @@ func TestLocalShuffleKeepsSkippedGroups(t *testing.T) {
 		require.NoError(t, vector.AppendFixedList(vec, slices.Concat(keys...), nil, mp))
 		return vec
 	}
-	input := func(skipped *vector.Vector, keys ...[]int64) *batch.Batch {
-		bat := newKeyBatch(mp, slices.Concat(keys...))
-		if skipped != nil {
-			bat.SkippedGroups, bat.SkippedKeys = int64(skipped.Length()), skipped
-		}
-		return bat
+	input := func(keys ...[]int64) *batch.Batch {
+		return newKeyBatch(mp, slices.Concat(keys...))
 	}
 	zero, one := keysForBucket(0, 2, 40), keysForBucket(1, 2, 40)
 	skipped := []*vector.Vector{
@@ -59,12 +74,12 @@ func TestLocalShuffleKeepsSkippedGroups(t *testing.T) {
 		skippedKeys(zero[15:18], one[4:34]), // both, unevenly
 		skippedKeys(one[34:40]),
 	}
-	children := []*colexec.MockOperator{
-		colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-
-			input(skipped[0], zero[:4]), input(skipped[1], one[:4]),
-			input(skipped[2], zero[:4], one[:4]), input(nil, zero[:4], one[:4])}),
-		colexec.NewMockOperator().WithBatchs([]*batch.Batch{input(skipped[3], one[:4])}),
+	children := []*skippingScan{
+		{MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			input(zero[:4]), input(one[:4]), input(zero[:4], one[:4]), input(zero[:4], one[:4])}),
+			skipped: []*vector.Vector{skipped[0], skipped[1], skipped[2], nil}},
+		{MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{input(one[:4])}),
+			skipped: skipped[3:]},
 	}
 	pool := NewShufflePool(2, 2, false)
 	var got, rows [2]int64
@@ -81,8 +96,7 @@ func TestLocalShuffleKeepsSkippedGroups(t *testing.T) {
 				if err != nil || result.Batch == nil {
 					return
 				}
-				assert.Nil(t, result.Batch.SkippedKeys)
-				got[i] += result.Batch.SkippedGroups
+				got[i] += args[i].TakeSkippedGroups()
 				rows[i] += int64(result.Batch.RowCount())
 			}
 		})
@@ -157,8 +171,7 @@ func checkSkippedKeyRanges[T int16 | int32 | int64 | uint16 | uint32 | uint64](
 				} else {
 					counts[want.first] = int64(len(part))
 				}
-				rows.SkippedKeys = vec
-				arg.countSkippedGroups(rows)
+				arg.countSkippedGroups(vec)
 				for bucket := range counts {
 					require.Equal(t, counts[bucket], arg.ctr.shufflePool.skippedGroups[bucket].Swap(0))
 				}

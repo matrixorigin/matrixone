@@ -97,6 +97,14 @@ func TestGroupDirectIndexGivesHashTableResults(t *testing.T) {
 	}
 }
 
+// skippingChild leaves out the same number of groups before every batch.
+type skippingChild struct {
+	*colexec.MockOperator
+	skipped int64
+}
+
+func (c *skippingChild) TakeSkippedGroups() int64 { return c.skipped }
+
 // A scan that drops failing groups makes dense keys look sparse. With the
 // number of dropped groups the keys stay in the direct index, as without the
 // scan's help.
@@ -121,15 +129,14 @@ func TestGroupDirectIndexCountsSkippedGroups(t *testing.T) {
 				input := batch.NewWithSize(1)
 				input.Vecs[0] = testutil.MakeInt64Vector(values, nil, proc.Mp())
 				input.SetRowCount(rows)
-				input.SkippedGroups = tc.skipped
 				inputs = append(inputs, input)
 			}
 			key := colExpr(0, types.T_int64)
 			key.Typ.NotNullable = true
 			g := newGroupOp(proc, []*plan.Expr{key},
 				[]aggexec.AggFuncExecExpression{countStarAgg()})
-			g.AppendChild(colexec.NewMockOperator().WithBatchs(
-				append(inputs, batch.EmptyBatch)))
+			g.AppendChild(&skippingChild{colexec.NewMockOperator().WithBatchs(
+				append(inputs, batch.EmptyBatch)), tc.skipped})
 			require.NoError(t, g.Prepare(proc))
 			groups := 0
 			for _, result := range collectBatches(t, g, proc) {

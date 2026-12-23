@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -50,6 +51,8 @@ const (
 type groupHavingState struct {
 	keep    bitmap.Bitmap  // rows to keep, from the scan's output pool
 	keys    *vector.Vector // keys of the groups dropped from the batch
+	hasKeys bool           // keys belongs to the last batch and was not taken yet
+	groups  int64          // groups dropped and not taken yet, without SendKeys
 	off     bool           // no memory for keep
 	active  bool           // the last trial or batch dropped enough
 	skip    int            // batches to pass without a look
@@ -62,7 +65,7 @@ type groupHavingState struct {
 // the batch are the rows the aggregation gets.
 func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	s := &tableScan.ctr.having
-	tableScan.ctr.buf.SkippedGroups, tableScan.ctr.buf.SkippedKeys = 0, nil
+	s.hasKeys = false
 	if s.off {
 		return nil
 	}
@@ -119,9 +122,10 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 		return nil
 	}
 	s.dropped += int64(dropped)
-	bat.SkippedGroups = int64(groups)
 	if keysMP != nil {
-		bat.SkippedKeys = s.keys
+		s.hasKeys = true
+	} else {
+		s.groups += int64(groups)
 	}
 	// The vectors belong to the scan and shrink in place.
 	return shrinkPopulatedVecsByMask(bat, &s.keep, mp)
@@ -226,7 +230,31 @@ func copyFailedKeys[T runValue](dst, src *vector.Vector, n int, first []int32, p
 	}
 }
 
+// Their callers look for these interfaces at run time.
+var (
+	_ colexec.SkippedGroupCounter = (*TableScan)(nil)
+	_ colexec.SkippedGroupKeys    = (*TableScan)(nil)
+)
+
+// TakeSkippedGroups implements colexec.SkippedGroupCounter.
+func (tableScan *TableScan) TakeSkippedGroups() int64 {
+	groups := tableScan.ctr.having.groups
+	tableScan.ctr.having.groups = 0
+	return groups
+}
+
+// TakeSkippedGroupKeys implements colexec.SkippedGroupKeys.
+func (tableScan *TableScan) TakeSkippedGroupKeys() *vector.Vector {
+	s := &tableScan.ctr.having
+	if !s.hasKeys {
+		return nil
+	}
+	s.hasKeys = false
+	return s.keys
+}
+
 func (s *groupHavingState) freeKeys() {
+	s.hasKeys = false
 	if s.keys != nil {
 		s.keys.Free(s.keys.MPool())
 		s.keys = nil
@@ -291,6 +319,7 @@ func (tableScan *TableScan) resetGroupHaving() {
 		stats.AddExtraStat("ScanHavingDroppedRows", s.dropped)
 	}
 	s.off, s.active, s.skip, s.pause, s.tested, s.dropped = false, false, 0, 0, 0, 0
+	s.hasKeys, s.groups = false, 0
 }
 
 func (s *groupHavingState) free() {

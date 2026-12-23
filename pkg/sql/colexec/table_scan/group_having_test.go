@@ -100,7 +100,8 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(3, 4))
 	scan := newHavingScan(t, proc, 90)
 	dropped := 0
-	for range 400 {
+	for round := range 400 {
+		scan.GroupHaving.SendKeys = round%2 == 1
 		n := 1 + rnd.IntN(300)
 		keys, values := make([]int64, n), make([]int64, n)
 		best := map[int64]int64{}
@@ -128,7 +129,22 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 		for _, row := range want {
 			kept[row[0]] = true
 		}
-		require.Equal(t, int64(len(best)-len(kept)), scan.ctr.buf.SkippedGroups)
+		var skipped []int64
+		for i, k := range keys {
+			if !kept[k] && (i == 0 || keys[i-1] != k) {
+				skipped = append(skipped, k)
+			}
+		}
+		// The parent gets the keys or the number, once.
+		if sent := scan.TakeSkippedGroupKeys(); scan.GroupHaving.SendKeys && len(skipped) > 0 {
+			require.Equal(t, skipped, vector.MustFixedColNoTypeCheck[int64](sent))
+			skipped = nil
+		} else {
+			require.Nil(t, sent)
+		}
+		require.Equal(t, int64(len(skipped)), scan.TakeSkippedGroups())
+		require.Nil(t, scan.TakeSkippedGroupKeys())
+		require.Zero(t, scan.TakeSkippedGroups())
 	}
 	require.Positive(t, dropped)
 	require.Equal(t, int64(dropped), scan.ctr.having.dropped)
