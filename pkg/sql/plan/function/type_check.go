@@ -16,6 +16,7 @@ package function
 
 import (
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
@@ -231,6 +232,40 @@ func widenArithmeticDecimalIntegerTargets(s1, s2, left, right types.Type) (types
 func temporalArithmeticUsesFloat(left, right types.Type) bool {
 	return (left.Oid.IsDateRelate() && (right.Oid.IsFloat() || right.Oid.IsMySQLString())) ||
 		(right.Oid.IsDateRelate() && (left.Oid.IsFloat() || left.Oid.IsMySQLString()))
+}
+
+// enumOperandsAs makes check read an ENUM operand as its member number of type
+// target. An operand next to it that check cannot pair with target is read as
+// BIGINT UNSIGNED if it is BIT and as DOUBLE if it is FLOAT.
+func enumOperandsAs(
+	target types.T,
+	check func([]overload, []types.Type) checkResult,
+) func([]overload, []types.Type) checkResult {
+	replace := func(inputs []types.Type, from, to types.T) []types.Type {
+		inputs = slices.Clone(inputs)
+		for i := range inputs {
+			if inputs[i].Oid == from {
+				inputs[i] = to.ToType()
+			}
+		}
+		return inputs
+	}
+	return func(overloads []overload, inputs []types.Type) checkResult {
+		if !slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid == types.T_enum }) {
+			return check(overloads, inputs)
+		}
+		inputs = replace(inputs, types.T_enum, target)
+		result := check(overloads, inputs)
+		if result.status == failedFunctionParametersWrong {
+			inputs = replace(inputs, types.T_bit, types.T_uint64)
+			inputs = replace(inputs, types.T_float32, types.T_float64)
+			result = check(overloads, inputs)
+		}
+		if result.status == succeedMatched {
+			return newCheckResultWithCast(result.idx, inputs)
+		}
+		return result
+	}
 }
 
 // a fixed type cast rule for
@@ -1084,7 +1119,7 @@ func fixedDirectlyTypeMatch(overload []overload, inputs []types.Type) checkResul
 func unaryTildeTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
 		switch inputs[0].Oid {
-		case types.T_char, types.T_varchar, types.T_text:
+		case types.T_char, types.T_varchar, types.T_text, types.T_enum:
 			for i, overload := range overloads {
 				if len(overload.args) == 1 && overload.args[0] == types.T_int64 {
 					return newCheckResultWithCast(i, []types.Type{types.T_int64.ToType()})
