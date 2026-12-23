@@ -137,7 +137,23 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 				require.NoError(t, conn.QueryRowContext(ctx, "select id, 1/3 from src").Scan(&id, &quotient))
 				require.Equal(t, 7, id)
 				require.Equal(t, tc.want, quotient)
+				var negative string
+				require.NoError(t, conn.QueryRowContext(ctx, "select -1/3 from src").Scan(&negative))
+				require.Equal(t, "-"+tc.want, negative)
 			}
+		})
+		t.Run("signed division", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var positive, negative, divisor, outer string
+			var canceled, equivalent int
+			row := conn.QueryRowContext(ctx, "select +2/3, -2/3, 2/(-3), -(2/3), 2/3 + (-2)/3 = 0, 2/3 + (-(2/3)) = 0")
+			require.NoError(t, row.Scan(&positive, &negative, &divisor, &outer, &canceled, &equivalent))
+			require.Equal(t, "0.6667", positive)
+			require.Equal(t, "-0.6667", negative)
+			require.Equal(t, negative, divisor)
+			require.Equal(t, negative, outer)
+			require.Equal(t, 1, canceled)
+			require.Equal(t, 1, equivalent)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
@@ -148,6 +164,11 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
 			require.Equal(t, 100000000.0, boundary)
 			require.Equal(t, 1000000000.0, large)
+			require.False(t, zeroDivisor.Valid)
+			row = conn.QueryRowContext(ctx, "select -100000000/1, -id/3, 1/(-0) from src")
+			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
+			require.Equal(t, -100000000.0, boundary)
+			require.Equal(t, -7.0/3, large)
 			require.False(t, zeroDivisor.Valid)
 		})
 		t.Run("strict mode", func(t *testing.T) {

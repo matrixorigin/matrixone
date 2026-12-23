@@ -995,9 +995,9 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	case tree.DIV:
 		// Exact integer literals have zero input scale. Preserve DECIMAL metadata
 		// in the text and prepared statement protocols.
-		left, lok := astExpr.Left.(*tree.NumVal)
-		right, rok := astExpr.Right.(*tree.NumVal)
-		if lok && rok && left.Kind() == tree.Int && right.Kind() == tree.Int && b.builder != nil && b.builder.compCtx != nil {
+		dividend, dividendNegative, lok := integerLiteralMagnitude(astExpr.Left)
+		divisor, divisorNegative, rok := integerLiteralMagnitude(astExpr.Right)
+		if lok && rok && b.builder != nil && b.builder.compCtx != nil {
 			b.builder.hasUntrackedSessionDependency = true
 			scale := int32(4)
 			if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
@@ -1006,9 +1006,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 				}
 			}
 			resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
-			divisor, divisorNegative := integerLiteralMagnitude(right)
 			if divisor.B0_63 != 0 {
-				dividend, dividendNegative := integerLiteralMagnitude(left)
 				// A scaled uint64 may need 50 digits even when its quotient
 				// fits DECIMAL(38, scale). Round once, before narrowing.
 				scaled, err := dividend.Scale(scale)
@@ -1037,7 +1035,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 			// Keep division by zero on the existing path so that evaluation
 			// still observes SQL mode and short-circuit selection.
 			args := make([]*Expr, 2)
-			for i, node := range []tree.Expr{left, right} {
+			for i, node := range []tree.Expr{astExpr.Left, astExpr.Right} {
 				e, err := b.impl.BindExpr(node, depth, false)
 				if err != nil {
 					return nil, err
@@ -1070,13 +1068,36 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	return nil, moerr.NewNYIf(b.GetContext(), "'%v' operator", astExpr.Op.ToString())
 }
 
-func integerLiteralMagnitude(literal *tree.NumVal) (types.Decimal256, bool) {
-	v, _ := literal.Uint64()
-	negative := literal.ValType == tree.P_int64 && int64(v) < 0
-	if negative {
-		v = -v
+// Only signs and parentheses preserve an integer literal. Keep the magnitude
+// unsigned so negating MinInt64 or a large unsigned literal cannot overflow.
+func integerLiteralMagnitude(expr tree.Expr) (magnitude types.Decimal256, negative, ok bool) {
+	for {
+		switch n := expr.(type) {
+		case *tree.ParenExpr:
+			expr = n.Expr
+		case *tree.UnaryExpr:
+			switch n.Op {
+			case tree.UNARY_MINUS:
+				negative = !negative
+			case tree.UNARY_PLUS:
+			default:
+				return types.Decimal256{}, false, false
+			}
+			expr = n.Expr
+		case *tree.NumVal:
+			if n.Kind() != tree.Int {
+				return types.Decimal256{}, false, false
+			}
+			v, _ := n.Uint64()
+			if n.ValType == tree.P_int64 && int64(v) < 0 {
+				v = -v
+				negative = !negative
+			}
+			return types.Decimal256{B0_63: v}, negative, true
+		default:
+			return types.Decimal256{}, false, false
+		}
 	}
-	return types.Decimal256{B0_63: v}, negative
 }
 
 func isNumericBinaryOp(op tree.BinaryOp) bool {
