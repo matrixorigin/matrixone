@@ -448,10 +448,10 @@ var (
 
 	// AS and WITH may abut parentheses. Capture those delimiters so replacing
 	// the header and trailing CHECK OPTION does not discard part of the SELECT.
-	// A closing identifier quote is a token boundary even without whitespace.
+	// A closing string or identifier quote is a token boundary even without whitespace.
 	// Capture it like ')' so removing the suffix keeps the SELECT intact.
 	viewQuotedIdentifier = "(?:`(?:[^`]|``)*`|\"(?:[^\"]|\"\")*\")"
-	viewCheckBoundary    = "(?:[[:space:]]+|([)`\"]))"
+	viewCheckBoundary    = "(?:[[:space:]]+|([)''`\"]))"
 	viewCheckSuffix      = "[[:space:]]+check[[:space:]]+option[[:space:]]*;?[[:space:]]*$"
 	viewCheckPattern     = viewCheckBoundary + "with(?:[[:space:]]+(?:local|cascaded))?" + viewCheckSuffix
 	viewHeaderPattern    = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:" + viewQuotedIdentifier + "|[^`\"])*?(?:[[:space:]]|[)]|" + viewQuotedIdentifier + ")as(?:[[:space:]]+|([(]))"
