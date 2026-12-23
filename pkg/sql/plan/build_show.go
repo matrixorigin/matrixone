@@ -1471,7 +1471,7 @@ func buildShowSnapShots(stmt *tree.ShowSnapShots, ctx CompilerContext) (*Plan, e
 		return nil, err
 	}
 	defer outer.Free()
-	rows := tree.NewSelect(tree.NewUnionClause(tree.UNION, localRows.(*tree.Select), sysRows.(*tree.Select), true), nil, nil)
+	rows := tree.NewSelect(tree.NewUnionClause(tree.UNION, localRows.(*tree.Select).Select, sysRows.(*tree.Select).Select, true), nil, nil)
 	outer.(*tree.Select).Select.(*tree.SelectClause).From = tree.NewFrom(tree.TableExprs{tree.NewAliasedTableExpr(rows, "snaps", nil)})
 	return buildProtectionShow(ctx, outer.(*tree.Select), sysRows.(*tree.Select), catalog.MO_SNAPSHOTS, stmt.Where)
 }
