@@ -10693,7 +10693,23 @@ func insertBinaryResultLayout(source []byte, pos, remove int64, replacement []by
 	return start + len(replacement) + len(source) - end, start, end, false
 }
 
+const trimLeadingFirstOverload = 1
+
+// Trim removes the leading matches before the trailing ones, as MySQL does.
 func Trim(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
+	return trimWithBoth(ivecs, result, proc, length, trimBoth)
+}
+
+// trimLegacy evaluates persisted TRIM overload 0, which removes the trailing
+// matches first. The order matters only when both ends share bytes.
+func trimLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return trimWithBoth(ivecs, result, proc, length, trimBothLegacy)
+}
+
+func trimWithBoth(
+	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
+	both func(src, cuts string) string,
+) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
 	p2 := vector.GenerateFunctionStrParameter(ivecs[1])
 	p3 := vector.GenerateFunctionStrParameter(ivecs[2])
@@ -10714,7 +10730,7 @@ func Trim(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pro
 		var res string
 		switch v1Str {
 		case "both":
-			res = trimBoth(string(cut), string(src))
+			res = both(string(cut), string(src))
 		case "leading":
 			res = trimLeading(string(cut), string(src))
 		case "trailing":
@@ -10733,6 +10749,10 @@ func trimBoth(src, cuts string) string {
 	if len(cuts) == 0 {
 		return src
 	}
+	return trimTrailing(trimLeading(src, cuts), cuts)
+}
+
+func trimBothLegacy(src, cuts string) string {
 	return trimLeading(trimTrailing(src, cuts), cuts)
 }
 

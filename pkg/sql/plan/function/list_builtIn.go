@@ -5128,10 +5128,22 @@ var supportedStringBuiltIns = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    stringDomainFixedTypeMatch,
+		// Expressions stored with a table address overload 0.
+		bindingOverloads: []int{trimLeadingFirstOverload},
 
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return derivedStringReturnType(parameters, 2, types.T_varchar)
+				},
+				newOp: func() executeLogicOfOverload {
+					return trimLegacy
+				},
+			},
+			{
+				overloadId: trimLeadingFirstOverload,
 				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 2, types.T_varchar)

@@ -319,7 +319,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 								return false
 							}
 						}
-						bindingCtx := ctx
+						bindingCtx := function.WithBoundTrimBinding(ctx, f.Func.Obj)
 						if legacyPower {
 							bindingCtx = function.WithLegacyPowerForTableDump(ctx)
 						}
