@@ -2319,6 +2319,56 @@ func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
 	return rows
 }
 
+// fewKeysJoinRows bounds an INNER join whose smaller input has far fewer rows
+// than the larger input has distinct join keys: each row of the smaller input
+// matches only the rows that share its key, |L|*|R|/NDV(key) rows in all. The
+// general estimate divides by the smaller input's rows instead, as if its keys
+// covered the larger input's, and keeps nearly all of the larger input.
+//
+// The bound is as good as the smaller input's row count. When that count is an
+// underestimate (a skewed key, a chain of joins), the bound carries the error
+// to every join above it. Join ordering compares whole subtrees by these
+// counts, so it keeps the general estimate: an ordering built on a compounded
+// underestimate can read a large input with no filter at all. So do the
+// rewrites before it, which shape its input, including the order of the inputs
+// of INNER joins. The side recorded for an outer, SEMI or ANTI join, and the
+// decisions made after ordering (build side, shuffle, runtime filters,
+// aggregation placement) use the bound; each of them reads one join's inputs.
+//
+// DML plans keep the general estimate: index maintenance sizes its own key
+// filters from it.
+func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) float64 {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.orderingJoins {
+		return math.Inf(1)
+	}
+	large, small := 0, 1
+	if leftStats.Outcnt < rightStats.Outcnt {
+		large, small = 1, 0
+	}
+	stats := [2]*plan.Stats{leftStats, rightStats}
+	largeRows, smallRows := stats[large].Outcnt, stats[small].Outcnt
+	largeTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[large]) {
+		largeTags[tag] = true
+	}
+	ndv := 0.0
+	for _, pred := range node.OnList {
+		f := pred.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+			continue
+		}
+		for _, arg := range f.Args {
+			if containsOnlyTags(arg, largeTags) {
+				ndv = math.Max(ndv, math.Min(getExprNdv(arg, builder), largeRows))
+			}
+		}
+	}
+	if smallRows < 1 || ndv < smallRows*10 {
+		return math.Inf(1)
+	}
+	return largeRows * smallRows / ndv
+}
+
 // residualInequalityBuildCapacityBound separates join-order cardinality from the
 // capacity envelope used to select a spillable hash-build topology. Residual
 // inequality filters currently use a heuristic 5% selectivity, but != and <>
@@ -2436,9 +2486,13 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				if outcnt < rightStats.Outcnt && leftStats.Selectivity > 0.95 {
 					outcnt = rightStats.Outcnt
 				}
+				if builder.probeFilteredByOwnRuntimeFilter(node) {
+					outcnt = leftStats.Outcnt
+				}
 				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
 					outcnt = math.Min(outcnt, rows)
 				}
+				outcnt = math.Min(outcnt, fewKeysJoinRows(node, builder, leftStats, rightStats))
 			}
 			if exact, ok := estimateExactJoinRows(node, builder); ok {
 				outcnt = exact
@@ -3144,6 +3198,28 @@ func foldTableScanFilters(proc *process.Process, qry *Query, nodeId int32, foldI
 	}
 }
 
+// runtimeFilterScan is a scan a join's runtime filter scaled, and the rows
+// it was scaled to.
+type runtimeFilterScan struct {
+	scan *plan.Node
+	rows float64
+}
+
+// probeFilteredByOwnRuntimeFilter reports whether a join's probe input already
+// has the build side's filtering in its estimate: the join's runtime filter
+// scaled a scan of it by the build side's selectivity, and the scan still has
+// those rows. Each probe row left is one the build side keeps, so the join
+// must not apply that selectivity again. LDBC BI 11 estimated a person's
+// friendships at 313 rows from the 1,944 its filter left on the friendship
+// scan, a sixth of them.
+func (builder *QueryBuilder) probeFilteredByOwnRuntimeFilter(join *plan.Node) bool {
+	if builder.qry.StmtType != plan.Query_SELECT {
+		return false
+	}
+	s, ok := builder.runtimeFilterScans[join]
+	return ok && s.scan.Stats != nil && s.scan.Stats.Outcnt == s.rows
+}
+
 func recalcStatsByRuntimeFilter(scanNode *plan.Node, joinNode *plan.Node, builder *QueryBuilder) {
 	if scanNode.NodeType != plan.Node_TABLE_SCAN {
 		return
@@ -3176,6 +3252,10 @@ func recalcStatsByRuntimeFilter(scanNode *plan.Node, joinNode *plan.Node, builde
 	runtimeFilterSel := finiteOr(builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity, 1)
 	scanNode.Stats.Cost *= runtimeFilterSel
 	scanNode.Stats.Outcnt *= runtimeFilterSel
+	if builder.runtimeFilterScans == nil {
+		builder.runtimeFilterScans = make(map[*plan.Node]runtimeFilterScan)
+	}
+	builder.runtimeFilterScans[joinNode] = runtimeFilterScan{scan: scanNode, rows: scanNode.Stats.Outcnt}
 	if scanNode.Stats.Cost < 1 {
 		scanNode.Stats.Cost = 1
 	}
@@ -3584,6 +3664,33 @@ func (builder *QueryBuilder) groupKeyCeiling(node *plan.Node, key *plan.Expr) fl
 	return math.Inf(1)
 }
 
+// keepInnerProductOffBuildSide is the INNER counterpart of the fan-out check of
+// right-sided joins in determineBuildAndProbeSide. Outcnt does not model joins
+// on keys unique on neither side, so the ordinary comparison can build the hash
+// table on a product of such joins. When the build input is one, it becomes the
+// probe input if its fan-out aware size is still at least the other input's
+// largest possible size, and a hash table on it would take at least as much
+// memory. A size or width the statistics do not give keeps the ordinary
+// choice. SELECT only, like the estimates it reads.
+func (builder *QueryBuilder) keepInnerProductOffBuildSide(node *plan.Node) {
+	if builder.qry.StmtType != plan.Query_SELECT || len(node.Children) != 2 || !builder.IsEquiJoin(node) {
+		return
+	}
+	probe, build := node.Children[0], node.Children[1]
+	fanout := builder.fanoutAwareRows(build)
+	if !(fanout > builder.qry.Nodes[build].Stats.Outcnt) {
+		return
+	}
+	ceiling := builder.fanoutCeilingRows(probe)
+	if fanout*1.2 < ceiling {
+		return
+	}
+	node.Children[0], node.Children[1] = build, probe
+	if !builder.needsMoreBuildMemory(node, fanout*1.2, ceiling) {
+		node.Children[0], node.Children[1] = probe, build
+	}
+}
+
 // needsMoreBuildMemory reports whether a hash table on the left input of a join
 // takes at least as much memory as one on the right input, for the given rows.
 // Each row takes a cell, and its columns that the join or a node above it
@@ -3806,6 +3913,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		if leftChild.Stats.Outcnt*factor1 < rightChild.Stats.Outcnt*factor2 {
 			node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 		}
+		if node.JoinType == plan.Node_INNER {
+			builder.keepInnerProductOffBuildSide(node)
+		}
 		// FULL OUTER JOIN reuses the right-join code path in hashjoin to emit
 		// unmatched build (right) rows. Compile-time logic (e.g. forceOneCN)
 		// keys off node.IsRightJoin for full outer too.
@@ -3878,6 +3988,20 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 	if node.JoinType != plan.Node_ASOF && node.JoinType != plan.Node_ASOF_LEFT &&
 		builder.hasRecursiveScan(builder.qry.Nodes[node.Children[1]]) {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
+	}
+}
+
+// determineJoinSides runs determineBuildAndProbeSide on each join below
+// nodeID whose children it may swap (INNER and FULL OUTER) when swapping is
+// true, and on each other join when it is false.
+func (builder *QueryBuilder) determineJoinSides(nodeID int32, swapping bool) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.determineJoinSides(child, swapping)
+	}
+	if node.NodeType == plan.Node_JOIN &&
+		(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_OUTER) == swapping {
+		builder.determineBuildAndProbeSide(nodeID, false)
 	}
 }
 

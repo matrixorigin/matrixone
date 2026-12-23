@@ -64,6 +64,7 @@ func (ctx *hintedCompilerContext) ResolveVariable(name string, isSystemVar, isGl
 func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) existentialShape {
 	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
+	mock.isDml = true // keep Row_ID, as the engine does
 	statsCache := NewStatsCache()
 	for i, table := range []struct {
 		name string
@@ -81,8 +82,10 @@ func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) exis
 				{Name: "b", Typ: plan.Type{Id: int32(types.T_int64)}},
 				{Name: "d", Typ: plan.Type{Id: int32(types.T_datetime)}},
 				{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: catalog.Row_ID, Typ: plan.Type{Id: int32(types.T_Rowid), NotNullable: true}, Hidden: true},
 			},
-			Pkey: pkey,
+			Name2ColIndex: map[string]int32{"a": 0, "b": 1, "d": 2, "k": 3, catalog.Row_ID: 4},
+			Pkey:          pkey,
 		}
 		mock.objects[table.name] = &plan.ObjectRef{Obj: int64(id), ObjName: table.name, SchemaName: "tpch"}
 		statsCache.Set(id, &statsinfo.StatsInfo{TableName: table.name, TableCnt: table.rows,
@@ -163,6 +166,25 @@ func TestSmallOuterExistsUsesDistinctLeftJoin(t *testing.T) {
 			require.True(t, shape.distinct, "big must be joined through its distinct keys: %v", shape.joins)
 			require.True(t, shape.filtered, "the outer keys must filter the scan of big")
 		})
+	}
+}
+
+// A scalar aggregate correlated through a range groups by the marks below it
+// and passes them on.
+func TestSmallOuterExistsBelowScalarReaggregation(t *testing.T) {
+	const scalar = `(select min(r.b) from small r where r.a <= s.a)`
+	for _, inner := range []string{"bigpk", "big"} {
+		exists := `exists (select 1 from ` + inner + ` b where b.a = s.a)`
+		for _, sql := range []string{
+			`select ` + exists + ` e, ` + scalar + ` m from small s`,
+			`select ` + exists + ` e, not ` + exists + ` n, ` + scalar + ` m, ` + scalar + ` + 1 o from small s`,
+			`select s.a from small s where (s.b = 3 or ` + exists + `) and ` + scalar + ` > 1`,
+			`select e, count(*) from (select ` + exists + ` e, ` + scalar + ` m from small s) x where m > 1 group by e`,
+		} {
+			shape := existentialPlanShape(t, sql, inner)
+			require.Zero(t, shape.joins[plan.Node_MARK], "%v: %s", shape.joins, sql)
+			require.Equal(t, inner == "big", shape.distinct, sql)
+		}
 	}
 }
 

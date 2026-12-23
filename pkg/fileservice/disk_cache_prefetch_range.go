@@ -881,9 +881,10 @@ type cacheFill struct {
 	endedCh   chan struct{}
 	dropped   atomic.Bool
 
-	mu       sync.Mutex
-	download *objectDownload
-	holds    int
+	mu          sync.Mutex
+	download    *objectDownload
+	fileBacking bool // run selected the file path before it opens its download
+	holds       int
 	// retireDue is set once its download is done: it is retired once no hold is left.
 	retireDue   bool
 	stopOnClose func() bool
@@ -1089,6 +1090,19 @@ func (p *cacheFill) joinableDownload() *objectDownload {
 }
 
 // started gives p its download o, which reads can join from then.
+// canBufferForRecovery includes a range registered before its first admission.
+func (p *cacheFill) canBufferForRecovery() bool {
+	if p.whole || p.size() <= 0 || p.size() > p.d.memoryPrefetchMax || p.src.g == nil {
+		return false
+	}
+	if _, ok := p.src.g.raw.(rangeAttemptStorage); !ok {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.fileBacking && (p.download == nil || p.download.memory)
+}
+
 func (p *cacheFill) started(o *objectDownload) {
 	p.mu.Lock()
 	p.download = o
@@ -1202,11 +1216,14 @@ func (p *cacheFill) run(admitted func()) {
 		p.finish(nil)
 		return
 	}
+	p.mu.Lock()
+	p.fileBacking = true
+	p.mu.Unlock()
 	once()
 	d.downloadFile(p)
 }
 
-// runBuffered reads the bytes of p into a buffer in one request, once its request holds
+// runBuffered reads the bytes of p into a buffer, once its first request holds
 // room and the buffer fits the memory of the server, and caches them unless skipCache is
 // set. It reports false, with no error, when the buffer does not fit.
 func (p *cacheFill) runBuffered(admitted func()) (bool, error) {
@@ -1223,10 +1240,9 @@ func (p *cacheFill) runBuffered(admitted func()) (bool, error) {
 	o := newBufferDownload(getFlightBuf(n), d.server, charge, room.class)
 	p.started(o)
 	admitted()
-	ctx, idle := newIdleReader(p.ctx)
-	defer idle.Close()
-	defer o.idle.add(idle)()
-	_, err = p.src.g.doHeld(ctx, room, rangeRead{key: p.src.key, start: p.start, end: p.end, buf: o.buf, progress: fillProgress{download: o}, idle: idle})
+	err = p.src.g.readBufferedRange(p.ctx, p.closing, room, p.filePath, rangeRead{
+		key: p.src.key, start: p.start, end: p.end, buf: o.buf, progress: fillProgress{download: o},
+	})
 	written := o.writtenFrom(0)
 	failure := err
 	if err != nil && (sourceStopped(err) || p.ctx.Err() != nil) {

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -369,6 +370,69 @@ func TestCoverage_buildShowTables(t *testing.T) {
 		"show full tables from tpch where Table_type = 'VIEW'",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+type dumpClientContext struct {
+	CompilerContext
+	program string
+}
+
+func (ctx dumpClientContext) ClientProgramName() string { return ctx.program }
+
+func TestSequenceDumpMetadata(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	def := mock.tables["nation"]
+	def.TableType = catalog.SystemSequenceRel
+	def.Createsql = "CREATE SEQUENCE nation"
+	for _, tc := range []struct {
+		program string
+		sql     string
+		reject  bool
+	}{
+		{"mysqldump", "show create table nation", true},
+		{"mysqldump", "show fields from nation", true},
+		{"mysqldump", "show create table region", false},
+		{"mysqldump", "show fields from region", false},
+		{"mo-dump", "show create table nation", false},
+		{"", "show fields from nation", false},
+	} {
+		t.Run(tc.program+"/"+tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildPlan(dumpClientContext{mock, tc.program}, stmt, false, nil)
+			if tc.reject {
+				require.ErrorContains(t, err, "mysqldump cannot preserve sequence state; use mo-dump instead")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	sequenceStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "CREATE SEQUENCE seq_empty", 1)
+	require.NoError(t, err)
+	defer sequenceStmt.Free()
+	sequencePlan, err := BuildPlan(mock, sequenceStmt, false, nil)
+	require.NoError(t, err)
+
+	sequenceDef := DeepCopyTableDef(sequencePlan.GetDdl().GetCreateSequence().GetTableDef(), true)
+	sequenceDef.DbName = mock.DefaultDatabase()
+	sequenceDef.TableType = catalog.SystemSequenceRel
+	sequenceDef.Createsql = ""
+	mock.tables[sequenceDef.Name] = sequenceDef
+	mock.objects[sequenceDef.Name] = &ObjectRef{
+		SchemaName: mock.DefaultDatabase(),
+		ObjName:    sequenceDef.Name,
+	}
+
+	showStmt, err := mysql.ParseOne(t.Context(), "SHOW CREATE TABLE seq_empty", 1)
+	require.NoError(t, err)
+	defer showStmt.Free()
+	_, err = BuildPlan(mock, showStmt, false, nil)
+	require.ErrorContains(t, err, "sequence tpch.seq_empty has no create statement")
 }
 
 // Bootstrap discovers catalog tables before the privilege catalogs exist.

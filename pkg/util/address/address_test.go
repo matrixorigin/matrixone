@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAdjust(t *testing.T) {
@@ -85,6 +87,34 @@ func TestAdjust(t *testing.T) {
 	}
 }
 
+func TestAdjustServiceHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, listen, service, host, want string
+	}{
+		{name: "hostless listener", listen: ":19998", host: "cn.example", want: "cn.example:19998"},
+		{name: "bracketed listener", listen: "[::]:19998", host: "cn.example", want: "cn.example:19998"},
+		{name: "explicit service address and port", listen: "0.0.0.0:19998", service: "[::1]:20001", host: "2001:db8::2", want: "[2001:db8::2]:20001"},
+		{name: "bracketed IPv6 replacement", listen: "127.0.0.1:19998", host: "[2001:db8::2]", want: "[2001:db8::2]:19998"},
+		{name: "scoped IPv6 replacement", listen: ":19998", host: "fe80::1%eth0", want: "[fe80::1%eth0]:19998"},
+		{name: "bracketed scoped IPv6 replacement", listen: ":19998", host: "[fe80::1%eth0]", want: "[fe80::1%eth0]:19998"},
+		{name: "IPv4 replacement", listen: ":19998", host: "127.0.0.2", want: "127.0.0.2:19998"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := Address{ListenAddress: tc.listen, ServiceAddress: tc.service}
+			require.NotPanics(t, func() { addr.Adjust(tc.host, "127.0.0.1:8080") })
+			assert.Equal(t, tc.listen, addr.ListenAddress)
+			assert.Equal(t, tc.want, addr.ServiceAddress)
+		})
+	}
+}
+
+func TestAdjustTransportURLFallback(t *testing.T) {
+	addr := Address{ListenAddress: "tcp://127.0.0.1:19998"}
+	addr.Adjust("cn.example", "127.0.0.1:8080")
+	assert.Equal(t, "tcp://127.0.0.1:19998", addr.ListenAddress)
+	assert.Equal(t, "cn.example://127.0.0.1:19998", addr.ServiceAddress)
+}
+
 func TestAddressManager(t *testing.T) {
 	serviceAddr := "127.0.0.1"
 	portBase := 59320
@@ -119,6 +149,51 @@ func TestAddressManager(t *testing.T) {
 	p4 := m.Register(3)
 	assert.Equal(t, fmt.Sprintf("0.0.0.0:%d", p4), m.ListenAddress(3))
 	assert.Equal(t, fmt.Sprintf("127.0.0.1:%d", p4), m.ServiceAddress(3))
+}
+
+func TestPortBaseServiceAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, host string
+	}{
+		{name: "bare IPv6", input: "2001:db8::1", host: "2001:db8::1"},
+		{name: "scoped IPv6", input: "fe80::1%eth0", host: "fe80::1%eth0"},
+		{name: "bracketed IPv6", input: "[::1]", host: "::1"},
+		{name: "DNS", input: "cn.example", host: "cn.example"},
+		{name: "IPv4", input: "127.0.0.1", host: "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewAddressManager(tc.input, 59320)
+			port := manager.Register(1)
+			assert.Equal(t, port, manager.Register(1))
+			portText := strconv.Itoa(port)
+			endpoint := manager.ServiceAddress(1)
+			assert.Equal(t, net.JoinHostPort(tc.host, portText), endpoint)
+			host, servicePort, err := net.SplitHostPort(endpoint)
+			require.NoError(t, err)
+			assert.Equal(t, tc.host, host)
+			assert.Equal(t, portText, servicePort)
+			assert.Equal(t, "0.0.0.0:"+portText, manager.ListenAddress(1))
+
+			secondPort := manager.Register(2)
+			assert.NotEqual(t, port, secondPort)
+			secondEndpoint := manager.ServiceAddress(2)
+			assert.Equal(t, net.JoinHostPort(tc.host, strconv.Itoa(secondPort)), secondEndpoint)
+			secondHost, secondServicePort, err := net.SplitHostPort(secondEndpoint)
+			require.NoError(t, err)
+			assert.Equal(t, tc.host, secondHost)
+			assert.Equal(t, strconv.Itoa(secondPort), secondServicePort)
+		})
+	}
+}
+
+func TestAddressManagerUnregisteredSlot(t *testing.T) {
+	manager := NewAddressManager("127.0.0.1", 59320)
+	assert.PanicsWithValue(t, "slot 7 has not been registered yet", func() { manager.ServiceAddress(7) })
+	assert.PanicsWithValue(t, "slot 7 has not been registered yet", func() { manager.ListenAddress(7) })
+
+	zeroPortBase := NewAddressManager("127.0.0.1", 0)
+	assert.Zero(t, zeroPortBase.Register(7))
+	assert.PanicsWithValue(t, "slot 7 has not been registered yet", func() { zeroPortBase.ServiceAddress(7) })
 }
 
 func TestRemoteAddressAvail(t *testing.T) {

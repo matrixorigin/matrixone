@@ -1053,6 +1053,18 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
 
+	// Bind after the role-rule snapshot barrier on every attempt. Reject
+	// before taking the table lock: retaining it in an explicit transaction
+	// would block the autonomous NEXTVAL allocator. Lock conflicts below
+	// retry with a fresh relation before any rename request is applied.
+	// Standalone RENAME TABLE runs ALTER subscopes with its own implicit
+	// commit boundary, even when the session has autocommit disabled.
+	if !isTemp && alterTableHasRename(qry) && c.pn.GetDdl().GetRenameTable() == nil {
+		if err := checkSequenceRenameTxn(c.proc.Ctx, c.proc.GetTxnOperator(), rel); err != nil {
+			return err
+		}
+	}
+
 	tblId := rel.GetTableID(c.proc.Ctx)
 	extra := rel.GetExtraInfo()
 
@@ -6091,15 +6103,23 @@ func makeAlterSequenceVecs[T constraints.Integer](vecs []*vector.Vector, typ typ
 	return err
 }
 
+func getSequenceIncrement(ctx context.Context, minus bool, num any) (int64, error) {
+	incr, err := getSequenceValue[int64](ctx, "INCREMENT", minus, num)
+	if err != nil {
+		return 0, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
+	}
+	return incr, nil
+}
+
 func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.CreateSequence) (int64, T, T, T, error) {
 	var minValue, maxValue, startNum T
 	incrNum := int64(1)
 	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
+		var err error
+		incrNum, err = getSequenceIncrement(ctx, stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
+		if err != nil {
+			return 0, 0, 0, 0, err
 		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
 	}
 	if incrNum == 0 {
 		return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
@@ -6155,11 +6175,11 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	var minValue, maxValue T
 	incrNum := result[4].(int64)
 	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, 0, false, false, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
+		var err error
+		incrNum, err = getSequenceIncrement(ctx, stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
+		if err != nil {
+			return 0, 0, 0, 0, 0, false, false, err
 		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
 	}
 	if incrNum == 0 {
 		return 0, 0, 0, 0, 0, false, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")

@@ -7738,6 +7738,50 @@ func Test_statement_type(t *testing.T) {
 	})
 }
 
+func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
+	ses.SetDatabaseName("mo_catalog")
+
+	op := newTestTxnOp()
+	op.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	client := mock_frontend.NewMockTxnClient(ctrl)
+	client.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil)
+	pu := getPu(ses.GetService())
+	previous := pu.TxnClient
+	defer func() { pu.TxnClient = previous }()
+	pu.TxnClient = client
+	storage := mock_frontend.NewMockEngine(ctrl)
+	storage.EXPECT().New(gomock.Any(), op).Return(nil)
+	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	handler := ses.GetTxnHandler()
+	handler.storage = storage
+	handler.initAutocommit(false)
+	require.False(t, handler.InActiveTxn())
+
+	sql := "alter table rn rename to rn2"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	execCtx := &ExecCtx{
+		reqCtx: ctx, stmt: stmt, ses: ses, proc: ses.GetProc(),
+		input: &UserInput{sql: sql}, sqlOfStmt: sql,
+	}
+	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+	execCtx.txnOpt.activeTxnAtStartKnown = true
+	require.NoError(t, handler.Create(execCtx))
+	require.True(t, handler.InActiveTxn())
+	err = finishTxnFunc(ses, compile.ErrSequenceRenameInTxn, execCtx)
+	require.ErrorIs(t, err, compile.ErrSequenceRenameInTxn)
+	require.Equal(t, 1, op.rollbackCalls)
+	require.False(t, handler.InActiveTxn())
+	require.Nil(t, handler.GetTxn())
+}
+
 func TestLockTablesSessionState(t *testing.T) {
 	ses := &Session{}
 
@@ -14242,6 +14286,65 @@ func TestShowVariablesWherePreparedMarker(t *testing.T) {
 	require.True(t, ok)
 	_, escMarker := escComparison.Escape.(*tree.ParamExpr)
 	require.True(t, escMarker)
+}
+
+func TestShowLikeEscapedWildcards(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+	originalMode, err := ses.GetSessionSysVar("sql_mode")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", originalMode))
+	})
+
+	rows := func(sql string) [][]interface{} {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().Data
+	}
+
+	cases := []struct {
+		sql, name                    string
+		wantDefault, wantNoBackslash []string
+	}{
+		{`show variables like 'max\_allowed\_packet'`, "session escaped underscore", []string{"max_allowed_packet"}, []string{}},
+		{`show variables like 'max_allowed_packet'`, "session ordinary exact", []string{"max_allowed_packet"}, []string{"max_allowed_packet"}},
+		{`show collation like 'utf8mb4\_bin'`, "collation escaped underscore", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like '%4\_bin'`, "prior-percent backtracking", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like 'utf8mb4\%'`, "escaped percent nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4\_bix'`, "escaped underscore nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4%'`, "ordinary percent", []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+		{`show collation`, "no LIKE", []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+	}
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES", ""} {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", mode))
+		for _, tc := range cases {
+			gotRows := rows(tc.sql)
+			gotNames := make([]string, 0, len(gotRows))
+			for _, row := range gotRows {
+				gotNames = append(gotNames, row[0].(string))
+			}
+			want := tc.wantDefault
+			if mode == "NO_BACKSLASH_ESCAPES" {
+				want = tc.wantNoBackslash
+			}
+			require.Equal(t, want, gotNames, "%s in mode %q", tc.name, mode)
+		}
+	}
 }
 
 // The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL

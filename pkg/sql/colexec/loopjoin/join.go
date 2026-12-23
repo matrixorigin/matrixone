@@ -120,9 +120,11 @@ func (loopJoin *LoopJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			if err = loopJoin.build(proc, analyzer); err != nil {
 				return result, err
 			}
-			if ctr.mp == nil && (loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI) && !loopJoin.recursiveProbe {
+			if ctr.mp == nil && loopJoin.EmptyBuildSkipsProbe() && !loopJoin.recursiveProbe {
+				loopJoin.decideProbe(true)
 				ctr.state = End
 			} else {
+				loopJoin.decideProbe(false)
 				if loopJoin.JoinType == plan.Node_OUTER && ctr.mp != nil {
 					if err = ctr.initRightMatchedBitmap(loopJoin, proc); err != nil {
 						return result, err
