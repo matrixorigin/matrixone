@@ -109,10 +109,13 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		check("error behind the first condition", "count(*)", "", "count(*) > 6 and 9223372036854775807 + min(l) > 5", true)
 		check("error in a group that passes", "count(*)", "", "count(*) > 6 and 9223372036854775807 + max(l) > 5", true)
 
-		// Without statistics one thread does all the work. With them, a local
-		// shuffle sits between the scan and the aggregation.
-		require.NotContains(t, check("one thread", "count(*)", "", "count(*) > 6", true), "shuffle")
+		// With statistics, a local shuffle sits between the scan and the
+		// aggregation, unless one thread does all the work. Statistics can also
+		// arrive without ANALYZE, so the thread count is set.
 		execSQLDB(t, ctx, db, "analyze table t(k, l, v)")
+		execSQLDB(t, ctx, db, "set max_dop = 1")
+		require.NotContains(t, check("one thread", "count(*)", "", "count(*) > 6", true), "shuffle")
+		execSQLDB(t, ctx, db, "set max_dop = 0")
 		require.Contains(t, check("local shuffle", "count(*)", "", "count(*) > 6", true), "shuffle")
 		check("local shuffle, all groups fail", "count(*)", "", "count(*) > 7", true)
 
