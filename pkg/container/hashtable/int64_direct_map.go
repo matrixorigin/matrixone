@@ -349,8 +349,11 @@ func (dm *Int64DirectMap) planDirectory(
 	if within(base, end) {
 		return base, end - base, true
 	}
-	// The room for growth must not decide: without it, fewer keys never need a
-	// larger directory.
+	if dm.skipped == 0 {
+		return 0, 0, false
+	}
+	// The room that the directory has grown ahead must not decide here: only
+	// without it do fewer keys never need a larger directory.
 	base, end = minPage, maxPage+1
 	if dm.pageCnt > 0 {
 		base, end = min(base, dm.firstPage), max(end, dm.lastPage+1)
