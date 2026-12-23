@@ -374,7 +374,7 @@ func initServiceFileServices(
 		return nil, err
 	}
 	if err := clearSpillFiles(ctx, fs); err != nil {
-		return nil, err
+		logutil.Warn("cannot scan stale spill files", zap.Error(err))
 	}
 	if err = initTraceMetric(ctx, st, cfg, stopper, etlFS, nodeUUID); err != nil {
 		return nil, err
@@ -972,7 +972,7 @@ func clearSpillFiles(ctx context.Context, fs fileservice.FileService) error {
 			return listErr
 		}
 		if err := spillFS.Delete(ctx, entry.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("delete stale spill file %q: %w", entry.Name, err)
+			logutil.Warn("cannot delete stale spill file", zap.String("file", entry.Name), zap.Error(err))
 		}
 	}
 	return nil

@@ -391,11 +391,14 @@ func requireSpillFileMissing(t *testing.T, local *fileservice.LocalFS, name stri
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
 }
 
-func TestClearSpillFilesReturnsDeleteError(t *testing.T) {
+func TestClearSpillFilesContinuesAfterDeleteError(t *testing.T) {
 	local, services, _ := newLaunchTestLocalFS(t, "cn", t.TempDir())
 	// Removing a non-empty directory fails even when the test runs as root.
 	writeSpillFile(t, local, "blocked/file", []byte("spill"))
-	require.ErrorContains(t, clearSpillFiles(t.Context(), services), "blocked")
+	writeSpillFile(t, local, "stale", []byte("spill"))
+	require.NoError(t, clearSpillFiles(t.Context(), services))
+	requireSpillFile(t, local, "blocked/file", []byte("spill"))
+	requireSpillFileMissing(t, local, "stale")
 }
 
 func TestClearSpillFilesPreservesPeerCNLocalRoot(t *testing.T) {
