@@ -21,7 +21,7 @@ Unified PubSub management supporting sync/async and client/session executors.
 from datetime import datetime
 from typing import List, Optional
 
-from ._sql_literals import sql_literal, string_grammar_token
+from ._sql_literals import sql_identifier, sql_literal, string_grammar_token
 
 from .exceptions import PubSubError
 from ._utils import rows_from_result
@@ -450,6 +450,16 @@ class PubSubManager(BasePubSubManager):
         except Exception as e:
             raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}") from e
 
+    def drop_subscription(self, name: str) -> bool:
+        """Drop a subscription database, refusing ordinary databases."""
+        self.get_subscription(name)
+        try:
+            sql = f"DROP DATABASE {sql_identifier(name, force=True)}"
+            result = self._get_executor().execute(sql)
+            return result is not None
+        except Exception as e:
+            raise PubSubError(f"Failed to drop subscription '{name}': {e}") from e
+
     def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name"""
         try:
@@ -625,6 +635,16 @@ class AsyncPubSubManager(BasePubSubManager):
 
         except Exception as e:
             raise PubSubError(f"Failed to create subscription '{subscription_name}': {e}")
+
+    async def drop_subscription(self, name: str) -> bool:
+        """Drop a subscription database, refusing ordinary databases."""
+        await self.get_subscription(name)
+        try:
+            sql = f"DROP DATABASE {sql_identifier(name, force=True)}"
+            result = await self._get_executor().execute(sql)
+            return result is not None
+        except Exception as e:
+            raise PubSubError(f"Failed to drop subscription '{name}': {e}") from e
 
     async def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name asynchronously"""

@@ -528,6 +528,23 @@ func minusAllIntegerOperand(set, left, right *plan.Node, operand *plan.Expr) boo
 	return true
 }
 
+// normalizeScalarReaggFilters makes filters name the group slots of the scalar
+// reaggregation nodeID. The slots carry columns that also have older names: an
+// earlier scalar's output, or the column a removed projection forwarded.
+func (builder *QueryBuilder) normalizeScalarReaggFilters(nodeID, groupTag int32, filters []*plan.Expr) {
+	aliases := builder.scalarReaggAliases[nodeID]
+	if len(aliases) == 0 || len(filters) == 0 {
+		return
+	}
+	byRef := make(map[[2]int32]int32, len(aliases))
+	for _, alias := range aliases {
+		byRef[alias.ref] = alias.groupPos
+	}
+	for _, filter := range filters {
+		normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
+	}
+}
+
 func normalizeScalarReaggFilterRefs(expr *plan.Expr, groupTag int32, aliases map[[2]int32]int32) {
 	if expr == nil {
 		return
@@ -600,21 +617,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
-		// A scalar reaggregation groups earlier scalar outputs under this node's
-		// group tag. Normalize their old tags before deciding whether a filter
-		// belongs below the aggregate or in its HAVING list.
-		if aliases := builder.scalarReaggAliases[nodeID]; len(aliases) > 0 {
-			byRef := make(map[[2]int32]int32, len(aliases))
-			for _, alias := range aliases {
-				byRef[alias.ref] = alias.groupPos
-			}
-			for _, filter := range filters {
-				normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
-			}
-			for _, filter := range node.FilterList {
-				normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
-			}
-		}
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, filters)
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 
 		for _, filter := range filters {
 			if builder.filterPushdownBarrier(filter) {

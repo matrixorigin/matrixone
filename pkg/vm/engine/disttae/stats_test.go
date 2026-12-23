@@ -387,6 +387,37 @@ func TestUpdateStats(t *testing.T) {
 			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
 			require.NoError(t, err)
 			require.Equal(t, owned, borrowed)
+
+			// A TN commit can be ahead of the CN wall clock. At its logical
+			// timestamp the new object must count, and a later drop must not.
+			created := types.BuildTS(time.Now().Add(time.Hour).UnixNano(), 7)
+			ahead := logtailreplay.NewPartitionState("", true, tid, false)
+			ahead.UpdateDuration(types.TS{}, types.MaxTs())
+			obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(), CreateTime: created}
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(created)
+			current := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, current)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), current.TableCnt)
+			require.EqualValues(t, 1, current.AccurateObjectNumber)
+
+			obj.DeleteTime = created.Next()
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(obj.DeleteTime)
+			empty := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, empty)
+			require.True(t, updated)
+			require.Zero(t, empty.TableCnt)
+			require.Zero(t, empty.AccurateObjectNumber)
+			require.True(t, plan2.StatsInfoUsableForCache(empty))
+
+			// Explicit snapshots still see the object before the drop.
+			historical := plan2.NewStatsInfo()
+			req = newUpdateStatsRequest(item.ReadPlanTableDef(), ahead, fs, created, 1, historical)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, owned, historical)
 		})
 	})
 }

@@ -365,6 +365,14 @@ insert into t1 values (1),(2);
 create view v_name as select * from t1;
 create publication pubname7 database db7 account test_tenant_1 comment 'publication to test_tenant_1 tenant';
 CREATE SEQUENCE seq_id INCREMENT BY 1 MAXVALUE 1000 START with 1;
+drop publication if exists pub_seq;
+create publication pub_seq database db7 table seq_id account test_tenant_1;
+create publication pub_seq database db7 table t1,seq_id account test_tenant_1;
+create publication pub_seq database db7 table t1 account test_tenant_1;
+alter publication pub_seq table seq_id;
+alter publication pub_seq table t1,seq_id;
+select table_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'pub_seq';
+drop publication pub_seq;
 
 -- @session:id=2&user=test_tenant_1:test_account&password=111
 create database sub_db1 from sys publication pubname7;

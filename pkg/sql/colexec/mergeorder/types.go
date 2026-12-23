@@ -139,8 +139,7 @@ type container struct {
 	budget               *process.ExecutionResourceGeneration
 	growthParticipant    *process.ExecutionMemoryGrowthParticipant
 
-	inMemoryHeap    *inMemoryMergeHeap
-	inMemoryHeapPos []int
+	merger *runMerger // of batchList, for the in-memory merge
 
 	// spill support
 	spilling           bool
@@ -206,8 +205,7 @@ func (mergeOrder *MergeOrder) Reset(proc *process.Process, pipelineFailed bool, 
 	ctr.orderCols = ctr.orderCols[:0]
 	ctr.orderKeys = nil
 	ctr.indexList = nil
-	ctr.inMemoryHeap = nil
-	ctr.inMemoryHeapPos = nil
+	ctr.merger = nil
 	ctr.status = receiving
 	ctr.cleanupSpill(proc)
 
@@ -243,8 +241,7 @@ func (mergeOrder *MergeOrder) Free(proc *process.Process, pipelineFailed bool, e
 	ctr.orderCols = nil
 	ctr.orderKeys = nil
 	ctr.indexList = nil
-	ctr.inMemoryHeap = nil
-	ctr.inMemoryHeapPos = nil
+	ctr.merger = nil
 	ctr.cleanupSpill(proc)
 	for i := range ctr.executors {
 		if ctr.executors[i] != nil {

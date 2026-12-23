@@ -270,13 +270,12 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, hashbuild.TerminalBudgetError(proc.Ctx, err)
 			}
 
-			if ctr.mp == nil && ctr.spillEngine == nil && !hashJoin.EmitUnmatchedProbe() && !hashJoin.IsMark() && !hashJoin.recursiveProbe {
-				// TODO: early terminate the probe side for shuffle join
-				if !hashJoin.IsShuffle {
-					ctr.state = End
-					continue
-				}
+			if ctr.mp == nil && ctr.spillEngine == nil && hashJoin.EmptyBuildSkipsProbe() && !hashJoin.recursiveProbe {
+				hashJoin.decideProbe(true)
+				ctr.state = End
+				continue
 			}
+			hashJoin.decideProbe(false)
 
 			if hashJoin.CanSkipProbe && ctr.mp != nil && ctr.mp.PushedRuntimeFilterIn() && hashJoin.NonEqCond == nil {
 				ctr.skipProbe = true
