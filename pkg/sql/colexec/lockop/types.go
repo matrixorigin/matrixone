@@ -50,6 +50,7 @@ type FetchLockRowsFunc func(
 
 // LockOptions lock operation options
 type LockOptions struct {
+	skipLocked               bool
 	requireExactRows         bool
 	maxCountPerLock          int
 	lockWaitDeadline         int64
@@ -69,6 +70,7 @@ type LockOptions struct {
 
 // LockOp lock op argument.
 type LockOp struct {
+	SkipLocked bool
 	vm.OperatorBase
 
 	logger  *log.MOLogger

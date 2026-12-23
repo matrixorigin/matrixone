@@ -202,6 +202,7 @@ type Lexer struct {
 	lower                 int64
 	lastToken             int
 	previousToken         int
+	alterCheckName        tree.Identifier
 	topLevelSemicolonEnds []int
 	sqlMode               SQLModeFlags
 	parseFirst            bool
@@ -211,6 +212,7 @@ type Lexer struct {
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
+	pendingSkipLocked     bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -247,6 +249,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
+	l.alterCheckName = ""
 	l.topLevelSemicolonEnds = nil
 	l.sqlMode = sqlMode
 	l.parseFirst = false
@@ -256,6 +259,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
+	l.pendingSkipLocked = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -275,6 +279,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// LOCKED remains a valid identifier outside this contextual suffix.
+	if typ == UPDATE && l.lastToken == FOR {
+		snapshot := *l.scanner
+		if skip, _ := l.scanner.Scan(); skip == CONFLICT_SKIP {
+			if token, word := l.scanner.Scan(); token == ID && strings.EqualFold(word, "locked") && l.scanner.Pos >= len(word) && strings.EqualFold(l.scanner.buf[l.scanner.Pos-len(word):l.scanner.Pos], "locked") {
+				l.pendingSkipLocked = true
+				lval.pos = l.scanner.Pos
+			}
+		}
+		if !l.pendingSkipLocked {
+			*l.scanner = snapshot
+		}
+	}
 	// Disambiguate a user-variable target from INTO OUTFILE without
 	// consuming the variable or changing the grammar of nested SELECTs.
 	if typ == INTO {
@@ -321,6 +338,10 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ = ID
 	}
 
+	// Both ALTER CHECK and ALTER CONSTRAINT accept an identifier before ENFORCED or NOT ENFORCED.
+	if l.previousToken == ALTER && (l.lastToken == CHECK || l.lastToken == CONSTRAINT) {
+		l.alterCheckName = tree.Identifier(str)
+	}
 	l.previousToken = l.lastToken
 	l.lastToken = typ
 	lval.str = str
@@ -343,6 +364,16 @@ func bareCheckName(name string) string {
 		return name
 	}
 	return ""
+}
+
+func (l *Lexer) finishAlterOption(option tree.AlterTableOption) tree.AlterTableOption {
+	if check, ok := option.(*tree.AlterOptionAlterCheck); ok {
+		if check.Name == "" {
+			check.Name = l.alterCheckName
+		}
+		l.alterCheckName = ""
+	}
+	return option
 }
 
 func (l *Lexer) alterAccountConfigPhraseAhead() bool {
@@ -395,6 +426,10 @@ func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType
 		effects |= hasForUpdate
 	}
 	l.recordSelectEffects(effects)
+	if l.pendingSkipLocked && lockType == tree.SelectLockForUpdate {
+		l.pendingSkipLocked = false
+		return tree.SelectLockForUpdateSkipLocked
+	}
 	return lockType
 }
 

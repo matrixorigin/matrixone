@@ -53,7 +53,6 @@ func TestAutoIncrEpochFenceIsModeIndependent(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			ctx := context.Background()
 			h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
-			defer h.HandleClose(ctx)
 
 			schema := catalog.MockSchemaAll(3, 1)
 			schema.Name = "mode_fence"
@@ -101,7 +100,6 @@ func TestHandleSoftDeleteObjectMarksCNProvenance(t *testing.T) {
 	defer testutils.AfterTest(t)()
 	ctx := context.Background()
 	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
-	defer h.HandleClose(ctx)
 
 	schema := catalog.MockSchemaAll(1, 0)
 	schema.Name = "cn_soft_delete"
@@ -165,7 +163,6 @@ func TestHandle_HandleCommitPerformanceForS3Load(t *testing.T) {
 	ctx := context.Background()
 
 	handle := mockTAEHandle(ctx, t, opts)
-	defer handle.HandleClose(context.TODO())
 	fs := handle.db.Opts.Fs
 	IDAlloc := catalog.NewIDAllocator()
 
@@ -304,7 +301,6 @@ func TestHandle_MVCCVisibility(t *testing.T) {
 	ctx := context.Background()
 	opts := config.WithLongScanAndCKPOpts(nil)
 	handle := mockTAEHandle(ctx, t, opts)
-	defer handle.HandleClose(context.TODO())
 	IDAlloc := catalog.NewIDAllocator()
 	schema := catalog.MockSchemaAll(2, -1)
 	schema.Name = "tbtest"
@@ -635,8 +631,6 @@ func TestApplyDeltaloc(t *testing.T) {
 	ctx := context.Background()
 
 	h := mockTAEHandle(ctx, t, opts)
-	defer h.HandleClose(context.TODO())
-	defer opts.Fs.Close(ctx)
 
 	schema := catalog.MockSchema(2, 1)
 	schema.Name = "tbtest"

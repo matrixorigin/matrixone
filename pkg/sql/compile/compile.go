@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -246,6 +247,9 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.fill = fill
 	c.sql = sql
 	c.affectRows.Store(0)
+	if c.updateChanged != nil {
+		c.updateChanged.Store(0)
+	}
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -336,6 +340,7 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.affectRows.Store(0)
+	c.updateChanged = nil
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -1701,6 +1706,18 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			return nil, err
 		}
 		ss = c.compileProjection(node, ss)
+		if node.UpdateCountCtx != nil && !c.isInternal {
+			// One coordinator-local owner sees each accepted target row once.
+			// Publish only on EOF and discard the counter on a failed attempt.
+			if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
+				ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+			}
+			c.updateChanged = &atomic.Uint64{}
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.updateChanged.Store}
+			count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+			ss[0].setRootOperator(count)
+			c.anal.isFirst = false
+		}
 		return ss, nil
 	case plan.Node_VECTOR_QUERY_TOP:
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
@@ -6345,6 +6362,10 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 }
 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	skipLocked := node.ExtraOptions == plan2.LockSkipLocked
+	if skipLocked && !c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED requires pessimistic transactions")
+	}
 	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
 	if publisherSnapshotCheck {
 		if len(node.LockTargets) != 1 {
@@ -6390,7 +6411,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// The publisher snapshot check uses a statement-context marker. Keep
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
-		(publisherSnapshotCheck && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
+		((publisherSnapshotCheck || skipLocked) && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6400,6 +6421,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	if err != nil {
 		return nil, err
 	}
+	lockOpArg.SkipLocked = skipLocked
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)
 	c.anal.isFirst = false

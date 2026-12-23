@@ -87,7 +87,7 @@ func (r *ranges) setManual(
 		from, to := r.values[2*i], r.values[2*i+1]
 		allocatedAt := timestampAt(r.allocatedAt, i)
 		if to <= value {
-			skipped.add(from, to)
+			skipped.addWithTimestamp(from, to, allocatedAt)
 			continue
 		}
 		if from > value {
@@ -95,7 +95,7 @@ func (r *ranges) setManual(
 			newAllocatedAt = append(newAllocatedAt, allocatedAt)
 			continue
 		}
-		skipped.add(from, value)
+		skipped.addWithTimestamp(from, value, allocatedAt)
 		if value+1 < to {
 			newValues = append(newValues, value+1, to)
 			newAllocatedAt = append(newAllocatedAt, allocatedAt)

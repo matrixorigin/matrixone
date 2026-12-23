@@ -423,3 +423,72 @@ func startAdmissionHolder(t *testing.T, path string, slots int) {
 		return err == nil
 	}, 15*time.Second, 5*time.Millisecond, "admission helper did not become ready")
 }
+
+func TestCoverageAdmissionEvents(t *testing.T) {
+	for _, slots := range []int{1, 2} {
+		t.Run(strconv.Itoa(slots), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			owner := newManagerWithSlots(path, time.Millisecond, slots)
+			other := newManagerWithSlots(path, time.Millisecond, slots)
+			var events []string
+			owner.report = func(event string) { events = append(events, event) }
+			first, err := owner.acquire(context.Background())
+			require.NoError(t, err)
+			defer first.Release()
+			second, err := owner.acquire(context.Background())
+			require.NoError(t, err)
+			defer second.Release()
+			require.NoError(t, first.Release())
+			require.Equal(t, []string{"held"}, events)
+
+			// Cancel on the first contention event instead of relying on a timer.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			other.report = func(event string) {
+				events = append(events, event)
+				if event == "waiting" {
+					cancel()
+				}
+			}
+			_, err = other.acquireRunnerExclusive(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, second.Release())
+			require.Equal(t, []string{"held", "waiting", "idle", "idle"}, events)
+
+			blocker, err := owner.acquireRunnerExclusive(context.Background())
+			require.NoError(t, err)
+			defer blocker.Release()
+			other.report = func(event string) {
+				events = append(events, event)
+				if event == "waiting" {
+					require.NoError(t, blocker.Release())
+				}
+			}
+			ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			next, err := other.acquire(ctx)
+			require.NoError(t, err)
+			require.NoError(t, next.Release())
+			require.Equal(t, []string{"held", "waiting", "idle", "held", "idle"}, events[4:])
+		})
+	}
+}
+
+func TestCoverageAdmissionRecordBoundaries(t *testing.T) {
+	const probe = "MO_ADMISSION_RECORD_PROBE"
+	if os.Getenv(probe) == "1" {
+		_, err := os.Stdout.WriteString("progress...")
+		require.NoError(t, err)
+		lease, err := Acquire(t.Context())
+		require.NoError(t, err)
+		_, err = os.Stdout.WriteString("closing...")
+		require.NoError(t, err)
+		require.NoError(t, lease.Release())
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCoverageAdmissionRecordBoundaries$", "-test.timeout=15s")
+	cmd.Env = append(os.Environ(), probe+"=1", "MO_COVERAGE_ADMISSION_EVENTS=1", "TMPDIR="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "progress...\nMO_CLUSTER_ADMISSION held\nclosing...\nMO_CLUSTER_ADMISSION idle\n")
+}

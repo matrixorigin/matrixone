@@ -429,8 +429,8 @@ func (exec *txnExecutor) Exec(
 	if err := attachInheritedSchema(exec.ctx, stmts, statementOption); err != nil {
 		return executor.Result{}, err
 	}
-	if check := statementOption.GeneratedDecimalCheck(); check != nil {
-		if err := attachGeneratedDecimalCheck(exec.ctx, stmts, check); err != nil {
+	if check := statementOption.CatalogCheck(); check != nil {
+		if err := attachCatalogCheck(exec.ctx, stmts, check); err != nil {
 			return executor.Result{}, err
 		}
 	}
@@ -829,7 +829,10 @@ func (exec *txnExecutor) rollback(err error) error {
 	if exec.opts.ExistsTxn() {
 		return err
 	}
-	return errors.Join(err, exec.opts.Txn().Rollback(exec.ctx))
+	if rbErr := exec.opts.Txn().Rollback(exec.ctx); rbErr != nil {
+		return errors.Join(err, rbErr)
+	}
+	return err
 }
 
 func (exec *txnExecutor) getDatabase() string {
@@ -839,17 +842,34 @@ func (exec *txnExecutor) getDatabase() string {
 	return exec.opts.Database()
 }
 
-// attachGeneratedDecimalCheck replaces only the predicate placeholders in
-// the internal COUNT(CASE WHEN ... THEN 1 END) projection.
-func attachGeneratedDecimalCheck(ctx context.Context, stmts []tree.Statement, check *executor.GeneratedDecimalCheck) error {
+// Attach bound predicates to a violation filter or aggregate checks.
+func attachCatalogCheck(ctx context.Context, stmts []tree.Statement, check *executor.CatalogCheck) error {
+	if check == nil || len(check.Columns) == 0 || len(check.Predicates) == 0 {
+		return moerr.NewInternalError(ctx, "incomplete catalog check")
+	}
+	for _, predicate := range check.Predicates {
+		if predicate == nil {
+			return moerr.NewInternalError(ctx, "missing catalog predicate")
+		}
+	}
 	if len(stmts) != 1 {
-		return moerr.NewInternalError(ctx, "generated column check requires one SELECT")
+		return moerr.NewInternalError(ctx, "catalog check requires one SELECT")
 	}
 	stmt, ok := stmts[0].(*tree.Select)
 	if !ok {
-		return moerr.NewInternalError(ctx, "generated column check requires SELECT")
+		return moerr.NewInternalError(ctx, "catalog check requires SELECT")
 	}
 	selectClause, ok := stmt.Select.(*tree.SelectClause)
+	if ok && selectClause.Where != nil {
+		if len(check.Predicates) != 1 {
+			return moerr.NewInternalError(ctx, "invalid CHECK validation predicate")
+		}
+		// WHERE NOT selects only false. SQL NULL satisfies CHECK.
+		selectClause.Where.Expr = tree.NewNotExpr(&tree.CatalogBoundExpr{
+			Bound: check.Predicates[0], Columns: check.Columns, Label: "catalog_bound_check",
+		})
+		return nil
+	}
 	if !ok || len(selectClause.Exprs) != len(check.Predicates) {
 		return moerr.NewInternalError(ctx, "invalid generated column check projection")
 	}
