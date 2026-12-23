@@ -16,6 +16,7 @@ package morpc
 
 import (
 	"context"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type traceCodecIDGenerator struct {
@@ -96,6 +98,60 @@ func TestEncodeAndDecodeTrace(t *testing.T) {
 
 	span.Kind = trace.SpanKindRemote
 	assert.Equal(t, span, trace.SpanFromContext(msg.Ctx).SpanContext())
+}
+
+func TestTraceDecodeLength(t *testing.T) {
+	codec := &traceCodec{}
+	span := trace.SpanContextWithIDs(trace.TraceID{1}, trace.SpanID{2})
+	span.Kind = trace.SpanKindRemote
+	data := make([]byte, 1+255)
+	_, err := span.MarshalTo(data[1:])
+	require.NoError(t, err)
+
+	// Even with trailing bytes available, a short header cannot borrow them.
+	for _, size := range []byte{0, 1, 15, 16, 23} {
+		data[0] = size
+		msg := &RPCMessage{Ctx: context.Background()}
+		n, err := codec.Decode(msg, data)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "length %d", size)
+		require.Zero(t, n)
+		require.Equal(t, context.Background(), msg.Ctx)
+	}
+
+	// Extra bytes in an extended header must be skipped, including at 255.
+	for _, size := range []byte{24, 25, 254, 255} {
+		data[0] = size
+		msg := &RPCMessage{}
+		n, err := codec.Decode(msg, data)
+		require.NoError(t, err, "length %d", size)
+		require.Equal(t, 1+int(size), n)
+		require.Equal(t, span, trace.SpanFromContext(msg.Ctx).SpanContext())
+	}
+}
+
+func TestReadCustomHeadersTraceLength(t *testing.T) {
+	codec := &baseCodec{headerCodecs: []HeaderCodec{&traceCodec{}, &traceCodec{}}}
+	data := append([]byte{flagHasCustomHeader, 255}, make([]byte, 255)...)
+	msg := &RPCMessage{}
+	n, err := codec.readCustomHeaders(data[0], msg, data[:len(data)-1], 1)
+	require.ErrorIs(t, err, io.ErrShortBuffer)
+	require.Zero(t, n)
+	require.Nil(t, msg.Ctx)
+
+	// A distinct second trace verifies alignment after the maximum length.
+	data = append(data, 24, 42)
+	data = append(data, make([]byte, 23)...)
+	n, err = codec.readCustomHeaders(data[0], msg, data, 1)
+	require.NoError(t, err)
+	require.Equal(t, len(data)-1, n)
+	require.Equal(t, trace.TraceID{42}, trace.SpanFromContext(msg.Ctx).SpanContext().TraceID)
+
+	data[1] = 23
+	msg = &RPCMessage{}
+	n, err = codec.readCustomHeaders(data[0], msg, data, 1)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Zero(t, n)
+	require.Nil(t, msg.Ctx)
 }
 
 func TestGeneratedTraceContextSurvivesRPCCodec(t *testing.T) {

@@ -99,7 +99,7 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 			ratio = 1.0
 		}
 
-		if joinSide == JoinSideLeft {
+		if joinSide == JoinSideLeft && filtersCommuteWithLeftInput(joinNode.JoinType) {
 			siblingSelectivity := builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity
 			if activeSelectivity, ok := builder.getJoinActiveDomainSelectivity(joinNode.NodeId); ok {
 				siblingSelectivity = activeSelectivity
@@ -133,6 +133,22 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	}
 
 	return nodeID
+}
+
+// filtersCommuteWithLeftInput reports whether filtering the left input of a
+// join of this type gives the same rows as filtering its output on left
+// columns. Every output row must come from a left row. A FULL OUTER or RIGHT
+// join also outputs the right rows without a match: removing left rows below it
+// adds such rows, and the filter is no longer above the join to reject them.
+// Join types not listed are refused.
+func filtersCommuteWithLeftInput(joinType plan.Node_JoinType) bool {
+	switch joinType {
+	case plan.Node_INNER, plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK,
+		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		return true
+	default:
+		return false
+	}
 }
 
 // semiJoinKeepFraction estimates the share of its left input a SEMI join

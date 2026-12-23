@@ -120,3 +120,55 @@ func TestSemiJoinKeepFractionNeedsStatistics(t *testing.T) {
 		require.False(t, ok)
 	})
 }
+
+// A FULL OUTER or RIGHT join outputs the right rows without a match. A SEMI or
+// ANTI join moved to its left input removes left rows, which adds such output
+// rows, and no longer rejects them. However selective it is, it stays above.
+func TestSemiAntiPushdownNeedsLeftDrivenJoin(t *testing.T) {
+	leftDriven := map[plan.Node_JoinType]bool{
+		plan.Node_INNER: true, plan.Node_LEFT: true, plan.Node_SEMI: true, plan.Node_ANTI: true,
+		plan.Node_SINGLE: true, plan.Node_MARK: true, plan.Node_ASOF: true, plan.Node_ASOF_LEFT: true,
+	}
+	for value, name := range plan.Node_JoinType_name {
+		joinType := plan.Node_JoinType(value)
+		for _, filter := range []plan.Node_JoinType{plan.Node_SEMI, plan.Node_ANTI} {
+			t.Run(filter.String()+" over "+name, func(t *testing.T) {
+				builder := semiOverJoinBuilder(t, 68_000)
+				builder.qry.Nodes[2].JoinType = joinType
+				builder.qry.Nodes[6].JoinType = filter
+				// Selective by its build input alone, so the join type is all
+				// that decides, for ANTI too.
+				builder.qry.Nodes[5].Stats.Selectivity = 0.001
+
+				root := builder.pushdownSemiAntiJoins(6)
+				if leftDriven[joinType] {
+					require.Equal(t, int32(2), root)
+					require.Equal(t, []int32{6, 1}, builder.qry.Nodes[2].Children)
+					require.Equal(t, []int32{0, 5}, builder.qry.Nodes[6].Children)
+					return
+				}
+				require.Equal(t, int32(6), root)
+				require.Equal(t, []int32{2, 5}, builder.qry.Nodes[6].Children)
+				require.Equal(t, []int32{0, 1}, builder.qry.Nodes[2].Children)
+			})
+		}
+	}
+
+	t.Run("stops above a FULL OUTER join below an INNER join", func(t *testing.T) {
+		builder := semiOverJoinBuilder(t, 68_000)
+		inner := builder.qry.Nodes[2]
+		builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
+			NodeId: 7, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{7},
+			Stats: &plan.Stats{Outcnt: 100, Selectivity: 1},
+		}, &plan.Node{
+			NodeId: 8, NodeType: plan.Node_JOIN, JoinType: plan.Node_OUTER, Children: []int32{0, 7},
+			Stats: &plan.Stats{Outcnt: 3_600_000, Selectivity: 1},
+		})
+		inner.Children[0] = 8
+
+		require.Equal(t, int32(2), builder.pushdownSemiAntiJoins(6))
+		require.Equal(t, []int32{6, 1}, inner.Children)
+		require.Equal(t, []int32{8, 5}, builder.qry.Nodes[6].Children)
+		require.Equal(t, []int32{0, 7}, builder.qry.Nodes[8].Children)
+	})
+}
