@@ -8,24 +8,24 @@ select _binary 'A' label, count(k) n from src group by _binary 'a';
 create materialized view same_literal refresh fast on change as
 select _binary 'A' label, count(k) n from src group by _binary 'A';
 select count(*)=1 and hex(min(label))='41' and min(n)=1 as different_initial from different_literal;
-different_initial
+➤ different_initial[-6,8,0]  𝄀
 1
 select count(*)=1 and hex(min(label))='41' and min(n)=1 as same_initial from same_literal;
-same_initial
+➤ same_initial[-6,8,0]  𝄀
 1
 delete from src where id=1;
 select count(*)=0 as different_empty from different_literal;
-different_empty
+➤ different_empty[-6,8,0]  𝄀
 1
 select count(*)=0 as same_empty from same_literal;
-same_empty
+➤ same_empty[-6,8,0]  𝄀
 1
 insert into src values (2, _binary 'q');
 select count(*)=1 and hex(min(label))='41' and min(n)=1 as different_recreated from different_literal;
-different_recreated
+➤ different_recreated[-6,8,0]  𝄀
 1
 select count(*)=1 and hex(min(label))='41' and min(n)=1 as same_recreated from same_literal;
-same_recreated
+➤ same_recreated[-6,8,0]  𝄀
 1
 create table hex_src(id int primary key);
 insert into hex_src values (1);
@@ -37,23 +37,50 @@ refresh materialized view binary_hex;
 refresh materialized view numeric_hex;
 select count(*)=1 and sum(b.ip=inet_ntoa(_binary 0x31))=1 and min(b.ip)='0.0.0.1' as binary_hex_initial
 from binary_hex b join hex_src s on b.id=s.id;
-binary_hex_initial
+➤ binary_hex_initial[-6,8,0]  𝄀
 1
 select count(*)=1 and sum(n.ip=inet_ntoa(0x31))=1 and min(n.ip)='0.0.0.49' as numeric_hex_initial
 from numeric_hex n join hex_src s on n.id=s.id;
-numeric_hex_initial
+➤ numeric_hex_initial[-6,8,0]  𝄀
 1
 insert into hex_src values (2);
 refresh materialized view binary_hex;
 refresh materialized view numeric_hex;
 select count(*)=2 and sum(b.ip=inet_ntoa(_binary 0x31))=2 as binary_hex_refreshed
 from binary_hex b join hex_src s on b.id=s.id;
-binary_hex_refreshed
+➤ binary_hex_refreshed[-6,8,0]  𝄀
 1
 select count(*)=2 and sum(n.ip=inet_ntoa(0x31))=2 as numeric_hex_refreshed
 from numeric_hex n join hex_src s on n.id=s.id;
-numeric_hex_refreshed
+➤ numeric_hex_refreshed[-6,8,0]  𝄀
 1
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create materialized view backslash_binary refresh complete on demand as
+select id, _binary 'A\B' marker from hex_src;
+refresh materialized view backslash_binary;
+select count(*)=2 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_initial from backslash_binary;
+➤ backslash_initial[-6,8,0]  𝄀
+1
+show create view backslash_binary;
+➤ View[12,16,0]  ¦  Create View[12,150,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+backslash_binary  ¦  create materialized view `backslash_binary` refresh complete on demand as select `id`, _binary 0x415c42 as `marker` from `mv_binary_literal`.`hex_src`  ¦  utf8mb4  ¦  utf8mb4_general_ci
+create materialized view `backslash_binary_replay` refresh complete on demand as select `id`, _binary 0x415c42 as `marker` from `mv_binary_literal`.`hex_src`;
+refresh materialized view backslash_binary_replay;
+select count(*)=2 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_replayed from backslash_binary_replay;
+➤ backslash_replayed[-6,8,0]  𝄀
+1
+set sql_mode = default;
+insert into hex_src values (3);
+refresh materialized view backslash_binary;
+refresh materialized view backslash_binary_replay;
+select count(*)=3 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_refreshed from backslash_binary;
+➤ backslash_refreshed[-6,8,0]  𝄀
+1
+select count(*)=3 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_replay_refreshed from backslash_binary_replay;
+➤ backslash_replay_refreshed[-6,8,0]  𝄀
+1
+drop materialized view backslash_binary_replay;
+drop materialized view backslash_binary;
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

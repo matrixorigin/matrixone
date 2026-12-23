@@ -53,6 +53,27 @@ from binary_hex b join hex_src s on b.id=s.id;
 select count(*)=2 and sum(n.ip=inet_ntoa(0x31))=2 as numeric_hex_refreshed
 from numeric_hex n join hex_src s on n.id=s.id;
 
+-- Public DDL is replayed in its creation sql_mode. A backslash in a quoted
+-- binary literal must keep its bytes through SHOW CREATE replay and refresh.
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create materialized view backslash_binary refresh complete on demand as
+select id, _binary 'A\B' marker from hex_src;
+refresh materialized view backslash_binary;
+select count(*)=2 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_initial from backslash_binary;
+show create view backslash_binary;
+-- Replay the DDL returned above in the same sql_mode.
+create materialized view `backslash_binary_replay` refresh complete on demand as select `id`, _binary 0x415c42 as `marker` from `mv_binary_literal`.`hex_src`;
+refresh materialized view backslash_binary_replay;
+select count(*)=2 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_replayed from backslash_binary_replay;
+set sql_mode = default;
+insert into hex_src values (3);
+refresh materialized view backslash_binary;
+refresh materialized view backslash_binary_replay;
+select count(*)=3 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_refreshed from backslash_binary;
+select count(*)=3 and min(hex(marker))='415C42' and max(hex(marker))='415C42' as backslash_replay_refreshed from backslash_binary_replay;
+drop materialized view backslash_binary_replay;
+drop materialized view backslash_binary;
+
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

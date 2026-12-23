@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -2270,6 +2271,97 @@ func TestMaterializedViewPublicDDLReplaysBinaryHex(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, strings.Replace(publicDDL, name, name+"_replay", 1),
 				replayedDefinition.CreateSQL)
+		})
+	}
+}
+
+// Public MV DDL is replayed in its creation sql_mode by SHOW CREATE users and
+// snapshot restore. A quoted binary literal containing a backslash must keep
+// its bytes and implicit output name in both backslash modes.
+func TestMaterializedViewPublicDDLReplaysAcrossSQLModes(t *testing.T) {
+	binaryValue := func(t *testing.T, expr tree.Expr) []byte {
+		for {
+			paren, ok := expr.(*tree.ParenExpr)
+			if !ok {
+				break
+			}
+			expr = paren.Expr
+		}
+		num, ok := expr.(*tree.NumVal)
+		require.True(t, ok, "%T", expr)
+		switch num.ValType {
+		case tree.P_ScoreBinary:
+			return []byte(num.String())
+		case tree.P_ScoreBinaryHexnum:
+			value, err := hex.DecodeString(strings.TrimPrefix(strings.ToLower(num.String()), "0x"))
+			require.NoError(t, err)
+			return value
+		}
+		t.Fatalf("unexpected literal kind %v", num.ValType)
+		return nil
+	}
+	visibleColumns := func(def *plan.TableDef) []string {
+		var names []string
+		for _, col := range def.Cols {
+			if !col.Hidden {
+				names = append(names, col.Name)
+			}
+		}
+		return names
+	}
+	build := func(t *testing.T, mock *MockOptimizer, mode, sql string) (*tree.CreateView, *plan.TableDef, mvdefinition.Definition) {
+		stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, sql, 1, mode)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
+		require.NoError(t, err)
+		def := built.GetDdl().GetCreateView().GetTableDef()
+		definition, err := mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)
+		require.NoError(t, err)
+		return stmt.(*tree.CreateView), def, *definition
+	}
+	for _, tc := range []struct {
+		name, mode string
+		want       string
+	}{
+		{name: "default", mode: "", want: "AB"},
+		{name: "no_backslash_escapes", mode: "NO_BACKSLASH_ESCAPES", want: `A\B`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, def := range mock.ctxt.tables {
+				def.DbName = "tpch"
+				def.DbId = 1
+			}
+			mock.ctxt.SetSqlModeOverride(tc.mode)
+			name := "mv_mode_" + tc.name
+			created, createdDef, definition := build(t, mock, tc.mode,
+				"create materialized view "+name+" refresh complete on demand as select n_nationkey id, _binary 'A\\B', _binary 'A\\B' marker, inet_ntoa(_binary 0x31) ip from nation")
+			createdExprs := created.AsSource.Select.(*tree.SelectClause).Exprs
+			require.Equal(t, []byte(tc.want), binaryValue(t, createdExprs[1].Expr))
+			require.Contains(t, definition.CreateSQL, "_binary 0x31")
+
+			replayName := name + "_replay"
+			replayDDL := strings.Replace(definition.CreateSQL, name, replayName, 1)
+			replayed, replayedDef, replayedDefinition := build(t, mock, tc.mode, replayDDL)
+			replayedExprs := replayed.AsSource.Select.(*tree.SelectClause).Exprs
+			for _, i := range []int{1, 2} {
+				require.Equal(t, []byte(tc.want), binaryValue(t, replayedExprs[i].Expr), definition.CreateSQL)
+			}
+			require.Equal(t, visibleColumns(createdDef), visibleColumns(replayedDef))
+			require.Equal(t, replayDDL, replayedDefinition.CreateSQL)
+
+			// Refresh SQL is always parsed in the default mode. The original and
+			// replayed views must refresh the same bytes.
+			for _, refreshSQL := range []string{definition.RefreshSQL, replayedDefinition.RefreshSQL} {
+				refresh, err := parsers.ParseOne(t.Context(), dialect.MYSQL, refreshSQL, 1)
+				require.NoError(t, err)
+				refreshExprs := refresh.(*tree.Select).Select.(*tree.SelectClause).Exprs
+				for _, i := range []int{1, 2} {
+					require.Equal(t, []byte(tc.want), binaryValue(t, refreshExprs[i].Expr), refreshSQL)
+				}
+				refresh.Free()
+			}
 		})
 	}
 }

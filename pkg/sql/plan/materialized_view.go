@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -204,7 +203,11 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 	}
 	// Capture public DDL and refresh SQL with the same source databases.
 	// SHOW CREATE must never expose the refresh-only state projections.
-	d.CreateSQL = tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveBinaryHexLiterals())
+	// Public DDL is replayed in the creation sql_mode (SHOW CREATE, snapshot
+	// restore), so it uses the stable view formatting: literal values and
+	// implicit output names survive either backslash mode. Refresh SQL is
+	// always parsed in the default mode and keeps its own formatting.
+	d.CreateSQL = formatViewSQL(stmt, viewDefinitionSQLMode(ctx), tree.WithViewDefinition())
 	d.RefreshSQL = materializedViewRefreshSQL(stmt.AsSource)
 	if resolveDivPrecisionIncrement(ctx) != function.DefaultDivPrecisionIncrement {
 		division := false
