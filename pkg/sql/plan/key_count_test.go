@@ -21,6 +21,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestKeyedLookupAfterSum(t *testing.T) {
+	for _, ndv := range []float64{5, 10000} {
+		b, root := groupedSumTestBuilder(t)
+		fact, join, agg := b.qry.Nodes[0], b.qry.Nodes[2], b.qry.Nodes[3]
+		fk, pk := join.OnList[0].GetF().Args[0], join.OnList[0].GetF().Args[1]
+		b.syntheticNDVCols = map[[2]int32]struct{}{{fact.BindingTags[0], 0}: {}}
+		fk.Ndv = ndv
+		agg.GroupBy[0] = DeepCopyExpr(pk)
+		b.qry.Nodes[root].ProjectList[0].Typ = pk.Typ
+		join.Stats = &plan.Stats{Outcnt: fact.Stats.Outcnt}
+		agg.Stats = &plan.Stats{Outcnt: ndv}
+		b.pushDownGroupedMeasures(root)
+		if ndv == fact.Stats.Outcnt {
+			require.Same(t, fact, b.qry.Nodes[join.Children[0]], "no savings from a full-width unique key")
+			continue
+		}
+		project := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
+		require.Equal(t, plan.Node_PROJECT, project.NodeType)
+		require.Same(t, join, b.qry.Nodes[project.Children[0]], "the join still rejects orphans")
+		group := b.qry.Nodes[join.Children[0]]
+		require.Equal(t, plan.Node_AGG, group.NodeType)
+		require.Equal(t, fact.BindingTags[0], group.GroupBy[0].GetCol().RelPos)
+		require.Equal(t, group.BindingTags[1], project.ProjectList[1].GetCol().RelPos)
+		require.Equal(t, agg.AggList[0].Typ, project.ProjectList[1].Typ)
+	}
+}
+
 func TestKeyedLookupAfterCount(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
