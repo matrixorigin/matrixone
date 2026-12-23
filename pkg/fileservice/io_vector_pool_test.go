@@ -44,6 +44,15 @@ func TestIOVectorPooledEntries(t *testing.T) {
 	require.Equal(t, int64(7), w.Entries[0].Offset)
 	require.Equal(t, int64(8), w.Entries[0].Size)
 
+	// A copy made before the slice went back releases nothing either: what the
+	// slice holds now is not its own.
+	stale2 := IOVector{}
+	stale2.UsePooledEntries(2)
+	copied := stale2
+	stale2.RecycleEntries()
+	copied.Release()
+	require.Nil(t, copied.Entries)
+
 	// A vector without pooled entries is left as it is.
 	plain := IOVector{Entries: []IOEntry{{Offset: 3}}}
 	plain.RecycleEntries()
@@ -56,7 +65,11 @@ func TestIOVectorPooledEntries(t *testing.T) {
 	old := f.Entries
 	f.ForgetPooledEntries()
 	f.Entries = []IOEntry{{Offset: 9}}
-	require.Zero(t, old[0].Offset)
+	if poisonRecycledEntries {
+		require.Equal(t, int64(-1), old[0].Offset)
+	} else {
+		require.Zero(t, old[0].Offset)
+	}
 	f.RecycleEntries()
 	require.Len(t, f.Entries, 1)
 	w.RecycleEntries()

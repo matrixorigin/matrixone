@@ -85,9 +85,24 @@ func (i *IOVector) ForgetPooledEntries() {
 	}
 	box.gen++
 	entries := box.entries[:cap(box.entries)]
+	if poisonRecycledEntries {
+		// Test build: every later use of the slice fails loudly, and no other
+		// read ever gets it.
+		for idx := range entries {
+			entries[idx] = poisonedEntry()
+		}
+		return
+	}
 	clear(entries)
 	box.entries = entries[:0]
 	ioEntryPool.Put(box)
+}
+
+// ownsEntries reports whether Entries is still this vector's: false for a copy
+// of a vector whose pooled entry slice has been given back since, by the
+// original or by another copy.
+func (i *IOVector) ownsEntries() bool {
+	return i.entryBox == nil || i.entryBox.gen == i.entryGen
 }
 
 // RecycleEntries gives a pooled entry slice back after Release. The vector
@@ -111,6 +126,12 @@ func (i *IOVector) allDone() bool {
 }
 
 func (i *IOVector) Release() {
+	if !i.ownsEntries() {
+		// A copy of a vector that already gave its pooled entries back: they
+		// are another read's now, and what they held has been released.
+		i.Entries = nil
+		return
+	}
 	entries := i.Entries
 	for idx := range entries {
 		// Snapshot the owned resources, not the entire IOEntry. In particular,
