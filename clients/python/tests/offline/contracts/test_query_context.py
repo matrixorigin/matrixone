@@ -764,6 +764,13 @@ async def test_repeated_entity_and_cursor_dependent_projection(rows, owner):
             obj.amount = 99
             assert (await resolve(query.first()))[-1] is obj
             assert obj.amount == 99
+            for edit in (123, None):
+                owner.expire(obj, ['amount', 'parent_id'])
+                obj.amount = edit
+                assert (await resolve(query.first()))[-1] is obj
+                state = inspect(obj)
+                assert state.attrs.amount.history.has_changes() and obj.amount == edit
+                assert 'parent_id' not in state.unloaded and obj.parent_id == 1
         owner.expunge(obj)
 
 

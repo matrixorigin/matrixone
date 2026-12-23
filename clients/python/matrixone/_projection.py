@@ -152,12 +152,16 @@ class EntitySlot:
             identity = self.mapper.identity_key_from_primary_key(tuple(row[start + i] for i in self.primary))
             existing = session.identity_map.get(identity)
             if existing is not None:
-                # Preserve local edits, including under no_autoflush.
                 from sqlalchemy import inspect
 
-                expired = inspect(existing).expired_attributes
+                # Reassignment can leave the expiration marker in place.
+                # Only fill attributes that still have no local value.
+                state = inspect(existing)
+                if not state.expired_attributes:
+                    return existing
+                missing = state.expired_attributes & state.unloaded
                 for i, key in enumerate(self.keys):
-                    if key in expired:
+                    if key in missing:
                         set_committed_value(existing, key, row[start + i])
                 return existing
         obj = self.mapper.class_manager.new_instance()

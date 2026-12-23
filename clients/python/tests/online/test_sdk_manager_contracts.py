@@ -1139,7 +1139,11 @@ async def test_entity_rows_and_typed_cte_joins(client, async_client, kind):  # n
             results = await resolve(joined.order_by(Child.id).all())
             assert results[0][0] is results[1][0] is managed
             assert [(child.id, amount) for _, child, amount in results] == [(11, 10), (12, 10), (13, 20)]
-            obj.value = 99
+            session.expire(obj, ['value'])
+            with session.no_autoflush:
+                obj.value = 99
+                again, _, stored = await resolve(session.query(Parent, f'{p}.*').filter(Parent.id == 1).first())
+                assert again is obj and stored == 10 and obj.value == 99
             await resolve(session.commit())
         assert client.execute(f'SELECT amount FROM {p} WHERE id=1').scalar() == 99
     finally:
