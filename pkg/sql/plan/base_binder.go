@@ -1830,6 +1830,8 @@ type numericAstTypeScan struct {
 	hasVar         bool
 	hasUnknown     bool
 	incompatible   bool
+	// enumColumn is set for a column of type ENUM.
+	enumColumn bool
 }
 
 func (s numericAstTypeScan) merge(other numericAstTypeScan) numericAstTypeScan {
@@ -1861,7 +1863,7 @@ func numericAstTypedOperand(typ Type) numericAstTypeScan {
 		return numericAstTypeScan{temporalHints: []Type{makePlan2Type(&hint)}}
 	}
 	if !makeTypeByPlan2Type(typ).IsNumeric() {
-		return numericAstTypeScan{incompatible: true}
+		return numericAstTypeScan{incompatible: true, enumColumn: oid == types.T_enum}
 	}
 	return numericAstTypeScan{strong: []Type{typ}}
 }
@@ -2054,10 +2056,10 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
 			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
 			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
-			if b.isEnumColumnAst(expr.Left) {
+			if left.enumColumn && isColumnAst(expr.Left) {
 				left = bigint
 			}
-			if b.isEnumColumnAst(expr.Right) {
+			if right.enumColumn && isColumnAst(expr.Right) {
 				right = bigint
 			}
 		}
@@ -3635,13 +3637,9 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	return ok && isEnumOrSetPlanType(&typ)
 }
 
-func (b *baseBinder) isEnumColumnAst(expr tree.Expr) bool {
-	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
-	if !ok {
-		return false
-	}
-	typ, ok := b.numericColumnType(name)
-	return ok && types.T(typ.Id) == types.T_enum
+func isColumnAst(expr tree.Expr) bool {
+	_, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok
 }
 
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {

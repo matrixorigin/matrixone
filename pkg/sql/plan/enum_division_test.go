@@ -124,3 +124,28 @@ func TestEnumTildeInRowOrderComparison(t *testing.T) {
 		require.NoError(t, err, expr)
 	}
 }
+
+// The type of a DIV operand in a scalar subquery comes from the subquery's
+// column, also when the outer query has an ENUM column with the same name.
+func TestEnumDivInSubqueryUsesItsOwnColumn(t *testing.T) {
+	bind := func(t *testing.T, outer, inner planpb.Type) *planpb.Expr {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock.ctxt.tables["nation"].Cols[1].Typ = outer
+		mock.ctxt.tables["nation2"].Cols[1].Typ = inner
+		prepared, err := runOneStmt(mock, t,
+			"prepare p from 'select ? + (select n_name div 2 from nation2 limit 1) from nation'")
+		require.NoError(t, err)
+		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
+			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{sqlIntParam(3)})
+		require.NoError(t, err)
+		plus := findPlanFunctionExpr(filled, "+")
+		require.NotNil(t, plus)
+		return plus
+	}
+	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+	bigint := planpb.Type{Id: int32(types.T_int64)}
+	double := planpb.Type{Id: int32(types.T_float64)}
+	require.Equal(t, bind(t, bigint, double).Typ.Id, bind(t, enum, double).Typ.Id)
+	require.Equal(t, bind(t, double, bigint).Typ.Id, bind(t, double, enum).Typ.Id)
+	require.NotEqual(t, bind(t, bigint, double).Typ.Id, bind(t, double, bigint).Typ.Id)
+}
