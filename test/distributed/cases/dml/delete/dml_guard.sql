@@ -14,7 +14,17 @@ select * from pr order by id;
 create table tree(id int primary key,parent_id int,constraint fk_self foreign key(parent_id) references tree(id) on delete cascade);
 insert into tree values(1,null),(2,1),(3,2);
 delete from tree where id=1;
+delete from tree order by id limit 1;
 select * from tree order by id;
+
+-- A full delete covers every descendant but still has to check other tables.
+create table leaf(id int primary key,tid int,foreign key(tid) references tree(id) on delete restrict);
+insert into leaf values (1,3);
+delete from tree;
+select * from tree order by id;
+drop table leaf;
+delete from tree;
+select count(*) from tree;
 
 -- Reject unsafe operations on related tables and retain normal cascades.
 create table p(id int primary key,v int);

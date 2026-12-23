@@ -1252,6 +1252,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					// DELETE path would silently skip this action.
 					if fkSelfReferCond && !isUpdate && fk.OnDelete == plan.ForeignKeyDef_CASCADE &&
 						!delCtx.skipTargetDelete && !delCtx.selfCascadeExpanded {
+						// A single-table, unrestricted DELETE already selects every
+						// descendant. Skip only this FK, never checks on other tables.
+						// Row policies and tenant filtering can narrow a nominal full scan.
+						if delCtx.isDeleteWithoutFilters && !builder.roleRuleRowLocalWrite &&
+							!util.TableIsClusterTable(delCtx.tableDef.GetTableType()) {
+							continue
+						}
 						return moerr.NewNotSupported(ctx.GetContext(), "DELETE with self-referencing ON DELETE CASCADE")
 					}
 					if isUpdate && delCtx.checkMode == filterUpdateCheck {

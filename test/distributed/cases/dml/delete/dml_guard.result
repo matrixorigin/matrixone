@@ -17,11 +17,27 @@ create table tree(id int primary key,parent_id int,constraint fk_self foreign ke
 insert into tree values(1,null),(2,1),(3,2);
 delete from tree where id=1;
 not supported: DELETE with self-referencing ON DELETE CASCADE
+delete from tree order by id limit 1;
+not supported: DELETE with self-referencing ON DELETE CASCADE
 select * from tree order by id;
 ➤ id[4,32,0]  ¦  parent_id[4,32,0]  𝄀
 1  ¦  null  𝄀
 2  ¦  1  𝄀
 3  ¦  2
+create table leaf(id int primary key,tid int,foreign key(tid) references tree(id) on delete restrict);
+insert into leaf values (1,3);
+delete from tree;
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from tree order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+drop table leaf;
+delete from tree;
+select count(*) from tree;
+➤ count(*)[-5,64,0]  𝄀
+0
 create table p(id int primary key,v int);
 create table t(id int primary key,pid int,constraint fk foreign key(pid) references p(id) on delete restrict on update cascade);
 insert into p values(1,10),(2,20);
