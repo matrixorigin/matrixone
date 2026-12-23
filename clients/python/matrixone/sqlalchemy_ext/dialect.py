@@ -141,10 +141,32 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             algorithm = match['algo'].lower()
             spec['vector'] = dict(index_type=algorithm, **vector_options(options, algorithm))
         else:
-            parser = re.search(r"\bparser\s+['`]?(\w+)", options, re.I)
-            if parser:
-                spec['parser'] = parser[1]
+            spec['parser'], spec['fulltext'] = self._fulltext_options(options)
         return 'key', spec
+
+    def _fulltext_options(self, options):
+        # SHOW CREATE emits options in canonical order. Consume the entire
+        # suffix so words inside COMMENT can never become index options.
+        match = re.fullmatch(
+            rf'(?:INCLUDE\s*\(\s*(?P<include>{INDEX_COLUMNS})\s*\)\s*)?'
+            r"(?:WITH\s+PARSER\s+(?P<quote>['`]?)(?P<parser>\w+)(?P=quote)(?=\s|$)\s*)?"
+            r'(?:(?P<async>ASYNC)\b\s*)?(?:(?P<invisible>INVISIBLE)\b\s*)?'
+            r"(?:COMMENT\s+'(?P<comment>(?:''|[^'])*)')?",
+            options,
+            re.I,
+        )
+        if not match:
+            raise ValueError('Unsupported FULLTEXT index options')
+        extra = {flag: True for flag in ('async', 'invisible') if match[flag]}
+        if match['include']:
+            extra['include'] = tuple(index_columns(match['include']))
+        if match['comment'] is not None:
+            comment = match['comment'].replace("''", "'")
+            if self.dialect._backslash_escapes:
+                escapes = {'n': '\n', 'r': '\r', '0': '\0', '\\': '\\'}
+                comment = re.sub(r'\\([nr0\\])', lambda m: escapes[m[1]], comment)
+            extra['comment'] = comment
+        return match['parser'], extra
 
 
 class MatrixOneDialect(MySQLDialect):
@@ -217,7 +239,7 @@ class MatrixOneDialect(MySQLDialect):
     supports_statement_cache = True
 
     construct_arguments = [
-        (cls, dict(options, vector=None) if cls is sqlalchemy.Index else options)
+        (cls, dict(options, vector=None, fulltext=None) if cls is sqlalchemy.Index else options)
         for cls, options in MySQLDialect.construct_arguments
     ]
 
@@ -228,7 +250,7 @@ class MatrixOneDialect(MySQLDialect):
     def get_indexes(self, connection, table_name, schema=None, **kw):
         kw.setdefault("info_cache", {})
         state = self._parsed_state_or_create(connection, table_name, schema, **kw)
-        vectors = {key['name']: key['vector'] for key in state.keys if 'vector' in key}
+        keys = {key['name']: key for key in state.keys}
         indexes = super().get_indexes(connection, table_name, schema, **kw)
         for index in indexes:
             # Older MySQL DDL compilers read the parser under mysql even
@@ -236,8 +258,10 @@ class MatrixOneDialect(MySQLDialect):
             options = index.get('dialect_options', {})
             if 'matrixone_with_parser' in options:
                 options['mysql_with_parser'] = options['matrixone_with_parser']
-            if index['name'] in vectors:
-                index.setdefault('dialect_options', {})['matrixone_vector'] = vectors[index['name']]
+            key = keys.get(index['name'], {})
+            for kind in ('vector', 'fulltext'):
+                if key.get(kind):
+                    index.setdefault('dialect_options', {})['matrixone_' + kind] = key[kind]
         return indexes
 
     def get_table_names(self, connection, schema=None, **kw):
@@ -411,8 +435,7 @@ class MatrixOneDDLCompiler(MySQLDDLCompiler):
             (column,) = index.columns
             options = dict(vector)
             quantization = options.pop('quantization', None)
-            include = options.pop('include', ())
-            comment = options.pop('comment', None)
+            extra = {key: options.pop(key) for key in ('include', 'comment') if key in options}
             tuning = pop_tuning_sql(options)
             spec = VectorIndex(index.name, column.name, **options)
             spec.table = index.table
@@ -420,12 +443,20 @@ class MatrixOneDDLCompiler(MySQLDDLCompiler):
             ddl += tuning
             if quantization is not None:
                 ddl += ' QUANTIZATION ' + self.sql_compiler.render_literal_value(quantization, sqlalchemy.String())
-            if include:
-                ddl += ' INCLUDE (' + ', '.join(self.preparer.quote_identifier(name) for name in include) + ')'
-            if comment is not None:
-                ddl += ' COMMENT ' + self.sql_compiler.render_literal_value(comment, sqlalchemy.String())
-            return ddl
-        return super().visit_create_index(create, **kw)
+        else:
+            ddl = super().visit_create_index(create, **kw)
+            extra = index.kwargs.get('matrixone_fulltext')
+            if not extra:
+                return ddl
+        if extra.get('include'):
+            ddl += ' INCLUDE (' + ', '.join(self.preparer.quote_identifier(name) for name in extra['include']) + ')'
+        if extra.get('async'):
+            ddl += ' ASYNC'
+        if extra.get('invisible'):
+            ddl += ' INVISIBLE'
+        if extra.get('comment') is not None:
+            ddl += ' COMMENT ' + self.sql_compiler.render_literal_value(extra['comment'], sqlalchemy.String())
+        return ddl
 
     def get_column_specification(self, column, **kw):
         specification = super().get_column_specification(column, **kw)

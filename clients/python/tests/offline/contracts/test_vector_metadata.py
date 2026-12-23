@@ -130,3 +130,36 @@ def test_search_ignores_unrelated_options_but_never_guesses_the_metric():
         MatrixOneDialect()._tabledef_parser._parse_constraints(key)
     with pytest.raises(ValueError, match='operator'):
         handle._parse_index_info(ddl.replace("'vector_cosine_ops'", 'unrecognized'))
+
+
+def test_fulltext_options_are_distinct_from_comment_text():
+    import sqlalchemy as sa
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    dialect = MatrixOneDialect()
+    parse = dialect._tabledef_parser._parse_constraints
+    key = ' FULLTEXT `ft`(`body`)'
+    _, spec = parse(key + " COMMENT 'WITH PARSER ngram ASYNC'")
+    assert spec['parser'] is None
+    assert spec['fulltext'] == {'comment': 'WITH PARSER ngram ASYNC'}
+    _, spec = parse(key + " INCLUDE (`c,d`, `a``b`) WITH PARSER ngram ASYNC INVISIBLE COMMENT 'it''s ok',")
+    assert spec['parser'] == 'ngram'
+    assert spec['fulltext'] == {'include': ('c,d', 'a`b'), 'async': True, 'invisible': True, 'comment': "it's ok"}
+    table = sa.Table('t', sa.MetaData(), sa.Column('body', sa.Text))
+    idx = sa.Index('ft', table.c.body, matrixone_prefix='FULLTEXT', matrixone_fulltext=spec['fulltext'])
+    ddl = str(sa.schema.CreateIndex(idx).compile(dialect=dialect))
+    assert ddl.endswith(" INCLUDE (`c,d`, `a``b`) ASYNC INVISIBLE COMMENT 'it''s ok'")
+    for invalid in (" COMMENT 'unfinished", " WITH PARSER x WITH PARSER y", " UNKNOWN 1"):
+        with pytest.raises(ValueError, match='FULLTEXT'):
+            parse(key + invalid)
+
+
+@pytest.mark.parametrize('escapes', [True, False])
+def test_fulltext_comment_respects_sql_mode(escapes):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    dialect = MatrixOneDialect()
+    dialect._backslash_escapes = escapes
+    raw = r'path\\new\nend'
+    _, spec = dialect._tabledef_parser._parse_constraints(f" FULLTEXT `ft`(`body`) COMMENT '{raw}'")
+    assert spec['fulltext']['comment'] == ('path\\new\nend' if escapes else raw)

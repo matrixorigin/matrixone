@@ -978,3 +978,23 @@ async def test_tuned_index_search_and_clone(client, async_client, kind, algo, op
     original, copied = [client.execute('SHOW CREATE TABLE ' + t).rows[0][1] for t in (table, clone)]
     assert options.split()[0] in original.lower()
     assert original.partition('(')[2] == copied.partition('(')[2]
+
+
+@pytest.mark.parametrize('options', ["COMMENT 'parser ngram'", "WITH PARSER ngram ASYNC COMMENT 'note'"])
+def test_fulltext_index_options_roundtrip(client, options):
+    client.execute('SET experimental_fulltext_index = 1')
+    source, clone = name('ft_source_'), name('ft_clone_')
+    engine = client.get_sqlalchemy_engine()
+    client.execute(f'CREATE TABLE {source}(id BIGINT PRIMARY KEY, title TEXT, body TEXT)')
+    try:
+        client.execute(f'CREATE FULLTEXT INDEX ft ON {source}(title, body) {options}')
+        reflected = sa.inspect(engine).get_indexes(source)[0]['dialect_options']
+        assert reflected.get('matrixone_with_parser') == ('ngram' if options.startswith('WITH') else None)
+        table = sa.Table(source, sa.MetaData(), autoload_with=engine)
+        table.to_metadata(sa.MetaData(), name=clone).create(engine)
+        for target in (source, clone):
+            ddl = client.execute(f'SHOW CREATE TABLE {target}').rows[0][1]
+            assert ddl.split('FULLTEXT ', 1)[1].splitlines()[0] == f'`ft`(`title`,`body`) {options}'
+    finally:
+        for target in (clone, source):
+            client.execute(f'DROP TABLE IF EXISTS {target}')
