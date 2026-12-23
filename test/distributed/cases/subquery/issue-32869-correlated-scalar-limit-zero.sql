@@ -278,6 +278,30 @@ execute issue_32869_set_hex;
 -- @metacmp(true)
 select @hex_answer + 0 as hex_value, @scalar_answer + 0 as scalar_value, @computed_hex + 0 as computed_value, hex(@computed_hex) as computed_bytes;
 deallocate prepare issue_32869_set_hex;
+-- Runtime binary flags must survive the argument guard, including prepared
+-- values and the frontend's assignment metadata. Text and regular CASE are
+-- computed string values, even when they contain the same bytes.
+create function issue_32869_keep_string(x int, y varchar(1)) returns varchar(1) language sql as '$2';
+select cast(issue_32869_keep_string(4, @hex_answer) as double) as direct_number,
+       cast(issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) as double) as guarded_number,
+       cast(issue_32869_keep_string((select d from inner_rows where d = 4), @scalar_answer) as double) as text_number,
+       cast(case when true then @hex_answer end as double) as case_number;
+select if(true, cast(issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) as double), 0) as selected_number,
+       if(false, cast(issue_32869_keep_string((select d from inner_rows), @hex_answer) as double), 0) as skipped_number;
+prepare issue_32869_keep_param from 'select cast(issue_32869_keep_string(4, ?) as double) as direct_param, cast(issue_32869_keep_string((select d from inner_rows where d = 4), ?) as double) as guarded_param';
+execute issue_32869_keep_param using @hex_answer, @hex_answer;
+execute issue_32869_keep_param using @scalar_answer, @scalar_answer;
+execute issue_32869_keep_param using @hex_answer, @hex_answer;
+deallocate prepare issue_32869_keep_param;
+prepare issue_32869_set_variable from 'set @guarded_variable = issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer), @guarded_text = issue_32869_keep_string((select d from inner_rows where d = 4), @scalar_answer)';
+execute issue_32869_set_variable;
+select @guarded_variable + 0 as variable_value, @guarded_text + 0 as text_value;
+deallocate prepare issue_32869_set_variable;
+select issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) into @into_variable;
+select @into_variable + 0 as into_value;
+-- A HEX seconds value retains integral TIME precision across the guard.
+select cast(maketime(1, 1, issue_32869_hex(4)) as varchar) as direct_time,
+       cast(maketime(1, 1, issue_32869_hex((select d from inner_rows where d = 4))) as varchar) as guarded_time;
 prepare issue_32869_set_lazy from 'set @answer = case when exists(select 1 from outer_rows) then 7 else (select (select o.a from inner_rows i where i.d > o.a limit 0) from outer_rows o) end';
 execute issue_32869_set_lazy;
 select @answer;

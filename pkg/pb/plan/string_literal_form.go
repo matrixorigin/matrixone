@@ -2130,13 +2130,17 @@ func IsGuardedLiteralCase(fn *Function) bool {
 		int32(fn.Func.Obj) == GuardedLiteralCaseOverload && len(fn.Args) == 2
 }
 
-// NumericLiteralSource returns the literal behind a transparent UDF guard.
-// Only the marked overload is transparent. Ordinary value selectors, casts
-// and column references deliberately remain computed values. Callers that
-// replace a value must retain the guard's evaluation.
-func NumericLiteralSource(expr *Expr) *Literal {
+// GuardedValueSource returns the source value under any internal UDF argument
+// guards. Other value selectors and casts remain computed expressions.
+// Callers that replace a value must retain the guards' evaluation.
+func GuardedValueSource(expr *Expr) *Expr {
 	for expr != nil && IsGuardedLiteralCase(expr.GetF()) {
 		expr = expr.GetF().Args[1]
 	}
-	return expr.GetLit()
+	return expr
+}
+
+// NumericLiteralSource returns the literal behind a transparent UDF guard.
+func NumericLiteralSource(expr *Expr) *Literal {
+	return GuardedValueSource(expr).GetLit()
 }

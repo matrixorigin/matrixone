@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -54,10 +55,11 @@ func userVariableIsBin(proc *process.Process, name string, system, global bool) 
 // binary literal under the current execution's prepared parameters and user
 // variables. Without a process there are neither.
 func ExprIsBinLiteral(proc *process.Process, expr *plan.Expr) (bool, error) {
+	expr = plan.GuardedValueSource(expr)
 	if expr == nil {
 		return false, nil
 	}
-	if lit := plan.NumericLiteralSource(expr); lit != nil {
+	if lit := expr.GetLit(); lit != nil {
 		return LiteralIsBin(lit), nil
 	}
 	if proc == nil {
@@ -109,7 +111,18 @@ func isBinaryLiteralResult(executor ExpressionExecutor, vec *vector.Vector) bool
 			}
 			executor = cell.executor
 		case *FunctionExpressionExecutor:
-			return source.guardedBinaryLiteral && vec == source.resultVector.GetResultVector() && !vec.IsConstNull()
+			// The guard's selected value has already been evaluated. Follow its
+			// producer and actual returned vector, preserving runtime provenance
+			// without re-evaluating the body or caching it across executions.
+			if source.fid != function.CASE || int32(source.overloadID) != plan.GuardedLiteralCaseOverload ||
+				len(source.parameterExecutor) != 2 || vec != source.resultVector.GetResultVector() || vec.IsConstNull() {
+				return false
+			}
+			executor = source.parameterExecutor[1]
+			vec = source.parameterResults[1]
+			if vec == nil {
+				return false
+			}
 		case *FixedVectorExpressionExecutor:
 			return source.isBin && vec == source.resultVector
 		case *ParamExpressionExecutor:

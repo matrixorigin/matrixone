@@ -2808,6 +2808,8 @@ func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
 			}{
 				{"select bin(f_hex(4))", false},
 				{"select bin(f_hex((select r_regionkey from region)))", true},
+				{"select cast(f_keep_second(4, ?) as double)", false},
+				{"select cast(f_keep_second((select r_regionkey from region), ?) as double)", true},
 			} {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 				require.NoError(t, err)
@@ -2823,6 +2825,29 @@ func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.guarded, features.GuardedLiteralCase)
 			}
+		})
+	}
+}
+
+func TestSQLUDFGuardedMakeTimePrecision(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	databaseDefaultsProtocol(t, defines.MORPCVersion135)
+	for _, sql := range []string{
+		"select maketime(1, 1, f_hex(4))",
+		"select maketime(1, 1, f_hex((select r_regionkey from region)))",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, proc)}
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			projections := q.Nodes[q.Steps[q.MainOutputStep()]].ProjectList
+			require.Len(t, projections, 1)
+			require.Equal(t, int32(types.T_time), projections[0].Typ.Id)
+			require.Zero(t, projections[0].Typ.Scale)
+			require.Zero(t, projections[0].Typ.Width)
 		})
 	}
 }
