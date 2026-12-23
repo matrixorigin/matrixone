@@ -1,0 +1,15 @@
+select JSON_MEMBER_OF(1, cast('[1,2]' as json)) as hit, json_member_of('1', '[1,2]') as miss;
+select json_member_of(null, '[null]') as sql_null, json_member_of(cast('null' as json), '[null]') as json_null, json_member_of(1, null) as null_doc;
+select json_member_of(cast('[1,2]' as json), '[[1,2]]') as nested_hit, json_member_of(1, '[[1,2]]') as nested_miss;
+select JSON_GROUP_OBJECT('k','v') as obj, JSON_GROUP_ARRAY(1) as arr;
+select json_group_array(null) as arr, json_group_object('k', null) as obj;
+select g, json_group_array(distinct v) as arr, json_group_object(k, json_array(v)) as obj from (select 1 as g, 'a' as k, 2 as v union all select 1, 'b', 2 union all select 2, 'c', 3) t group by g order by g;
+select json_group_array(v) over (order by v) as arr, json_group_object(v, v) over (order by v) as obj from (select 1 as v union all select 2) t order by v;
+set @alias_num = 2;
+set @alias_doc = '[2,3]';
+prepare json_aliases from 'select json_member_of(?, ?) as hit, json_group_array(?) as arr, json_group_object(''k'', ?) as obj';
+execute json_aliases using @alias_num, @alias_doc, @alias_num, @alias_num;
+deallocate prepare json_aliases;
+select json_member_of(1, '[1');
+select json_member_of(1, 1);
+select json_group_object(null, 1);

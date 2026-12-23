@@ -3795,6 +3795,16 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Prepared parameters use the canonical JSON function name to preserve
+	// their SQL types. Keep the original spelling on the AST for formatting.
+	switch funcName {
+	case "json_member_of":
+		funcName = function.JsonMemberOfFunctionName
+	case "json_group_array":
+		funcName = "json_arrayagg"
+	case "json_group_object":
+		funcName = "json_objectagg"
+	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
 		return nil, err
