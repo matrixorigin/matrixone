@@ -998,3 +998,34 @@ def test_fulltext_index_options_roundtrip(client, options):
     finally:
         for target in (clone, source):
             client.execute(f'DROP TABLE IF EXISTS {target}')
+
+
+def test_search_index_comment_bytes_survive_clone(client):
+    engine = client.get_sqlalchemy_engine()
+    source, clone = name('comment_src_'), name('comment_copy_')
+    client.execute('SET experimental_fulltext_index = 1')
+    client.execute(f'CREATE TABLE {source}(id BIGINT PRIMARY KEY, body TEXT, v VECF32(2))')
+
+    def comments(table):
+        rows = client.execute(
+            'SELECT i.name, HEX(i.comment) FROM mo_catalog.mo_indexes i '
+            'JOIN mo_catalog.mo_tables t ON t.rel_id = i.table_id '
+            "WHERE t.reldatabase = DATABASE() AND t.relname = ? AND i.name IN ('ft', 'vi')",
+            (table,),
+        ).rows
+        return set(rows)
+
+    try:
+        # An old server and a current server can print the same backslashes
+        # for different values. Compare stored bytes, not just SHOW CREATE.
+        suffix = r" COMMENT 'C:\\\\new `a` abc\\\\xyz 100% 中文'"
+        client.execute(f'CREATE FULLTEXT INDEX ft ON {source}(body)' + suffix)
+        client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(v) lists 1 op_type 'vector_l2_ops'" + suffix)
+        expected = comments(source)
+        assert {key for key, value in expected if value} == {'ft', 'vi'}
+        table = sa.Table(source, sa.MetaData(), autoload_with=engine)
+        table.to_metadata(sa.MetaData(), name=clone).create(engine)
+        assert comments(clone) == expected
+    finally:
+        for target in (clone, source):
+            client.execute(f'DROP TABLE IF EXISTS {target}')

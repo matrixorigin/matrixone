@@ -161,12 +161,23 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
         if match['include']:
             extra['include'] = tuple(index_columns(match['include']))
         if match['comment'] is not None:
-            comment = match['comment'].replace("''", "'")
-            if self.dialect._backslash_escapes:
-                escapes = {'n': '\n', 'r': '\r', '0': '\0', '\\': '\\'}
-                comment = re.sub(r'\\([nr0\\])', lambda m: escapes[m[1]], comment)
-            extra['comment'] = comment
+            extra['comment'] = match['comment'].replace("''", "'")
         return match['parser'], extra
+
+
+def _decode_index_comment(comment, server_version, backslash_escapes):
+    """Undo SHOW CREATE formatting after the quoted literal has been parsed."""
+    from ..version import VersionInfo, VersionManager
+
+    versions = VersionManager()
+    version = versions._parse_matrixone_version(server_version)
+    if version and versions.parse_version(version) <= VersionInfo(4, 2, 9):
+        # Released formatStr doubles backticks but leaves backslashes raw.
+        return comment.replace('``', '`')
+    if not backslash_escapes:
+        return comment
+    escapes = {'n': '\n', 'r': '\r', '0': '\0', '\\': '\\'}
+    return re.sub(r'\\([nr0\\])', lambda m: escapes[m[1]], comment)
 
 
 class MatrixOneDialect(MySQLDialect):
@@ -260,8 +271,18 @@ class MatrixOneDialect(MySQLDialect):
                 options['mysql_with_parser'] = options['matrixone_with_parser']
             key = keys.get(index['name'], {})
             for kind in ('vector', 'fulltext'):
-                if key.get(kind):
-                    index.setdefault('dialect_options', {})['matrixone_' + kind] = key[kind]
+                if not key.get(kind):
+                    continue
+                # The parsed state is cached. Decode a copy exactly once per
+                # reflection using this physical connection's handshake.
+                details = key[kind].copy()
+                comment = details.get('comment', '')
+                if '\\' in comment or '``' in comment:
+                    driver = _physical_driver(connection.connection)
+                    details['comment'] = _decode_index_comment(
+                        comment, getattr(driver, 'server_version', ''), self._backslash_escapes
+                    )
+                index.setdefault('dialect_options', {})['matrixone_' + kind] = details
         return indexes
 
     def get_table_names(self, connection, schema=None, **kw):

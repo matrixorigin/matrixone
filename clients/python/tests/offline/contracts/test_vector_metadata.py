@@ -154,12 +154,22 @@ def test_fulltext_options_are_distinct_from_comment_text():
             parse(key + invalid)
 
 
-@pytest.mark.parametrize('escapes', [True, False])
-def test_fulltext_comment_respects_sql_mode(escapes):
-    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+@pytest.mark.parametrize(
+    'version, escapes, expected',
+    [
+        ('4.2.9', True, r'`path`\\new\nend'),
+        ('4.2.9-hotfix-20261219', False, r'`path`\\new\nend'),
+        ('4.2', True, '``path``\\new\nend'),
+        ('', True, '``path``\\new\nend'),
+        ('', False, r'``path``\\new\nend'),
+    ],
+)
+def test_index_comment_respects_server_format_and_sql_mode(version, escapes, expected):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect, _decode_index_comment
 
-    dialect = MatrixOneDialect()
-    dialect._backslash_escapes = escapes
-    raw = r'path\\new\nend'
-    _, spec = dialect._tabledef_parser._parse_constraints(f" FULLTEXT `ft`(`body`) COMMENT '{raw}'")
-    assert spec['fulltext']['comment'] == ('path\\new\nend' if escapes else raw)
+    raw = r'``path``\\new\nend'
+    parse = MatrixOneDialect()._tabledef_parser._parse_constraints
+    for kind, key in [('fulltext', 'FULLTEXT `ft`(`body`)'), ('vector', 'KEY `vi` USING ivfflat (`v`)')]:
+        _, spec = parse(f" {key} COMMENT '{raw}'")
+        assert spec[kind]['comment'] == raw
+        assert _decode_index_comment(raw, '8.0.30-MatrixOne-v' + version, escapes) == expected
