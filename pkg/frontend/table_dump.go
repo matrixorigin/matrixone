@@ -3109,6 +3109,13 @@ func createTableDumpTargetWithStorage(
 				}
 			}
 		}
+		if match.hash != "" && !verifiedRelease && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
+			// Run the same bounded recovery analysis before CREATE so an unknown-era
+			// binding cannot leave a new target or install any physical objects.
+			if _, _, recoverErr := sqlplan.RecoverTableDumpV1BindingsForEra(&compiler, def, match.randomBytesEra); recoverErr != nil {
+				return "", false, recoverErr
+			}
+		}
 		if match.hash != "" {
 			exec := ses.GetShareTxnBackgroundExec(ctx, false)
 			defer exec.Close()
