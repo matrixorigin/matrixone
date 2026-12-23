@@ -566,6 +566,28 @@ func TestPartitionCreateKeepsReplayableRegex(t *testing.T) {
 	defer child.Free()
 }
 
+func TestPartitionCreatePreservesCheckEnforcement(t *testing.T) {
+	def := &plan.TableDef{
+		Createsql: "create table t (id int, qty int check(qty < 10), constraint qty_ok check(qty >= 0)) partition by hash(id) partitions 2",
+		Checks:    []*plan.CheckDef{{Name: "__mo_chk_1", OriginSql: "qty < 10"}, {Name: "qty_ok", OriginSql: "qty >= 0"}},
+	}
+	def.SetCheckEnforced("__mo_chk_1", false)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	sql := getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"})
+	require.Contains(t, strings.ToUpper(sql), "NOT ENFORCED")
+	child := getCreateTableStatement(t, sql)
+	defer child.Free()
+	var states []bool
+	for _, item := range child.Defs {
+		if check, ok := item.(*tree.CheckIndex); ok {
+			states = append(states, check.Enforced)
+		}
+	}
+	require.Equal(t, []bool{false, true}, states)
+}
+
 func TestPartitionRowIDOffsetsAllOperands(t *testing.T) {
 	col := func(pos int32) *plan.Expr {
 		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}

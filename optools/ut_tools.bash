@@ -148,3 +148,28 @@ function run_plan_race_shards() (
 
     return "${shard_status}"
 )
+
+# The legacy Coverage workflow supplies its exact package scope and build tags.
+# Classify test binaries, including external tests and indirect fixture users.
+# Do not use -race here: Coverage builds the ordinary (non-race) variants.
+function list_embedded_cluster_test_packages() {
+    (( $# > 0 )) || return 2
+    local packages
+    local -a flags=(-buildvcs=false -test)
+    if [[ -n "${TAGS:-}" ]]; then
+        flags+=(-tags "${TAGS}")
+    fi
+    # Include direct admission users (e.g. service fixtures) as well as embed.
+    local template='
+        {{- if eq .ImportPath "github.com/matrixorigin/matrixone/pkg/embed.test" -}}
+            {{.ImportPath}}
+        {{- else if and (eq .Name "main") (not .ForTest) -}}
+            {{- range .Deps -}}
+                {{- if eq . "github.com/matrixorigin/matrixone/pkg/embed" "github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission" -}}
+                    {{$.ImportPath}}{{"\n"}}
+                {{- end -}}
+            {{- end -}}
+        {{- end -}}'
+    packages=$(go list ${GO_MODULE_MODE:-} "${flags[@]}" -f "$template" "$@") || return $?
+    printf '%s\n' "$packages" | sed -n 's/\.test$//p' | LC_ALL=C sort -u
+}

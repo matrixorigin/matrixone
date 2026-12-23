@@ -64,7 +64,14 @@ func TestUnfinishedIterationPreservesCompletedSiblings(t *testing.T) {
 	require.Equal(t, types.BuildTS(10, 0), previousWatermark(iter.fromTS))
 }
 
-type statusTestEngine struct{ engine.Engine }
+type statusTestEngine struct {
+	engine.Engine
+	barrierErr error
+}
+
+func (e statusTestEngine) AcquirePeerLogtailReadBarrier(context.Context) (timestamp.Timestamp, bool, error) {
+	return timestamp.Timestamp{PhysicalTime: 42}, true, e.barrierErr
+}
 
 func (statusTestEngine) LatestLogtailAppliedTime() timestamp.Timestamp { return timestamp.Timestamp{} }
 func (statusTestEngine) New(context.Context, client.TxnOperator) error { return nil }

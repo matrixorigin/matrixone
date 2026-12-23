@@ -137,6 +137,7 @@ func NewService(
 
 	options = append(options, WithBootstrapOptions(
 		bootstrap.WithUpgradeTenantBatch(cfg.UpgradeTenantBatchSize),
+		bootstrap.WithStartupTenantRepair(cfg.AutomaticUpgrade),
 		bootstrap.WithKek(cfg.Frontend.KeyEncryptionKey),
 	))
 

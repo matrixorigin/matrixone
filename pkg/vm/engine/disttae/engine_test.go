@@ -329,11 +329,12 @@ func TestEngineNodesExposesRuntimeStateToScheduler(t *testing.T) {
 	t.Run("default discovery", func(t *testing.T) {
 		e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 			CNStores: []logpb.CNStore{
-				newEngineNodesCNStore("working-cn", "working-pipeline", nil, metadata.WorkState_Working, version.CommitID),
-				newEngineNodesCNStore("draining-cn", "draining-pipeline", nil, metadata.WorkState_Draining, version.CommitID),
-				newEngineNodesCNStore("drained-cn", "drained-pipeline", nil, metadata.WorkState_Drained, version.CommitID),
-				newEngineNodesCNStore("unknown-cn", "unknown-pipeline", nil, metadata.WorkState_Unknown, version.CommitID),
+				newEngineNodesCNStore("working-cn", "working-pipeline", nil, metadata.WorkState_Working, version.CNCompatibilityID()),
+				newEngineNodesCNStore("draining-cn", "draining-pipeline", nil, metadata.WorkState_Draining, version.CNCompatibilityID()),
+				newEngineNodesCNStore("drained-cn", "drained-pipeline", nil, metadata.WorkState_Drained, version.CNCompatibilityID()),
+				newEngineNodesCNStore("unknown-cn", "unknown-pipeline", nil, metadata.WorkState_Unknown, version.CNCompatibilityID()),
 				newEngineNodesCNStore("old-binary-cn", "old-binary-pipeline", nil, metadata.WorkState_Working, "different-commit"),
+				newEngineNodesCNStore("unstamped-cn", "unstamped-pipeline", nil, metadata.WorkState_Working, ""),
 			},
 		})
 
@@ -359,10 +360,10 @@ func TestEngineNodesExposesRuntimeStateToScheduler(t *testing.T) {
 		}
 		e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 			CNStores: []logpb.CNStore{
-				newEngineNodesCNStore("working-cn", "working-pipeline", accountLabel, metadata.WorkState_Working, version.CommitID),
-				newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CommitID),
-				newEngineNodesCNStore("drained-cn", "drained-pipeline", accountLabel, metadata.WorkState_Drained, version.CommitID),
-				newEngineNodesCNStore("unknown-cn", "unknown-pipeline", accountLabel, metadata.WorkState_Unknown, version.CommitID),
+				newEngineNodesCNStore("working-cn", "working-pipeline", accountLabel, metadata.WorkState_Working, version.CNCompatibilityID()),
+				newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CNCompatibilityID()),
+				newEngineNodesCNStore("drained-cn", "drained-pipeline", accountLabel, metadata.WorkState_Drained, version.CNCompatibilityID()),
+				newEngineNodesCNStore("unknown-cn", "unknown-pipeline", accountLabel, metadata.WorkState_Unknown, version.CNCompatibilityID()),
 				newEngineNodesCNStore("old-binary-cn", "old-binary-pipeline", accountLabel, metadata.WorkState_Working, "different-commit"),
 			},
 		})
@@ -383,8 +384,8 @@ func TestEngineNodesExposesRuntimeStateToScheduler(t *testing.T) {
 		}
 		e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 			CNStores: []logpb.CNStore{
-				newEngineNodesCNStore("fallback-cn", "fallback-pipeline", nil, metadata.WorkState_Working, version.CommitID),
-				newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CommitID),
+				newEngineNodesCNStore("fallback-cn", "fallback-pipeline", nil, metadata.WorkState_Working, version.CNCompatibilityID()),
+				newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CNCompatibilityID()),
 			},
 		})
 
@@ -409,10 +410,10 @@ func TestEngineNodesExposesRuntimeStateToScheduler(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 					CNStores: []logpb.CNStore{
-						newEngineNodesCNStore("working-cn", "working-pipeline", accountLabel, metadata.WorkState_Working, version.CommitID),
-						newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CommitID),
-						newEngineNodesCNStore("drained-cn", "drained-pipeline", accountLabel, metadata.WorkState_Drained, version.CommitID),
-						newEngineNodesCNStore("unknown-cn", "unknown-pipeline", accountLabel, metadata.WorkState_Unknown, version.CommitID),
+						newEngineNodesCNStore("working-cn", "working-pipeline", accountLabel, metadata.WorkState_Working, version.CNCompatibilityID()),
+						newEngineNodesCNStore("draining-cn", "draining-pipeline", accountLabel, metadata.WorkState_Draining, version.CNCompatibilityID()),
+						newEngineNodesCNStore("drained-cn", "drained-pipeline", accountLabel, metadata.WorkState_Drained, version.CNCompatibilityID()),
+						newEngineNodesCNStore("unknown-cn", "unknown-pipeline", accountLabel, metadata.WorkState_Unknown, version.CNCompatibilityID()),
 						newEngineNodesCNStore("old-binary-cn", "old-binary-pipeline", accountLabel, metadata.WorkState_Working, "different-commit"),
 					},
 				})
@@ -439,9 +440,9 @@ func TestEngineQueryCandidateProvidersSeparateInventoryAndPool(t *testing.T) {
 	}
 	e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 		CNStores: []logpb.CNStore{
-			newEngineNodesCNStore("app-working", "app-working:6001", appLabel, metadata.WorkState_Working, version.CommitID),
-			newEngineNodesCNStore("app-draining", "app-draining:6001", appLabel, metadata.WorkState_Draining, version.CommitID),
-			newEngineNodesCNStore("sys-working", "sys-working:6001", sysLabel, metadata.WorkState_Working, version.CommitID),
+			newEngineNodesCNStore("app-working", "app-working:6001", appLabel, metadata.WorkState_Working, version.CNCompatibilityID()),
+			newEngineNodesCNStore("app-draining", "app-draining:6001", appLabel, metadata.WorkState_Draining, version.CNCompatibilityID()),
+			newEngineNodesCNStore("sys-working", "sys-working:6001", sysLabel, metadata.WorkState_Working, version.CNCompatibilityID()),
 			newEngineNodesCNStore("old-app", "old-app:6001", appLabel, metadata.WorkState_Working, "different-commit"),
 		},
 	})
@@ -476,7 +477,7 @@ func TestEngineCandidateDiscoveryExcludesIncompatibleCNBeforePoolFallback(t *tes
 	e := newEngineWithClusterDetails(t, logpb.ClusterDetails{
 		CNStores: []logpb.CNStore{
 			newEngineNodesCNStore("old-app", "old-app:6001", appLabel, metadata.WorkState_Working, "different-commit"),
-			newEngineNodesCNStore("compatible-fallback", "fallback:6001", nil, metadata.WorkState_Working, version.CommitID),
+			newEngineNodesCNStore("compatible-fallback", "fallback:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID()),
 		},
 	})
 
@@ -625,10 +626,10 @@ func TestEngineStrictPoolPreservesIneligibleExactMembersWithoutWidening(t *testi
 }
 
 func TestEngineCandidateDiscoveryUsesPerCNReportedCPU(t *testing.T) {
-	valid := newEngineNodesCNStore("valid", "valid:6001", nil, metadata.WorkState_Working, version.CommitID)
+	valid := newEngineNodesCNStore("valid", "valid:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID())
 	valid.Resource = logpb.Resource{CPUTotal: 12}
-	missing := newEngineNodesCNStore("missing", "missing:6001", nil, metadata.WorkState_Working, version.CommitID)
-	overflow := newEngineNodesCNStore("overflow", "overflow:6001", nil, metadata.WorkState_Working, version.CommitID)
+	missing := newEngineNodesCNStore("missing", "missing:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID())
+	overflow := newEngineNodesCNStore("overflow", "overflow:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID())
 	overflow.Resource = logpb.Resource{CPUTotal: ^uint64(0)}
 	e := newEngineWithClusterDetails(t, logpb.ClusterDetails{CNStores: []logpb.CNStore{valid, missing, overflow}})
 
@@ -657,8 +658,8 @@ func TestPreparedBinarySchedulingExcludesMixedVersionCN(t *testing.T) {
 		name       string
 		peerCommit string
 	}{
-		{name: "peer is older", peerCommit: "older-than-" + version.CommitID},
-		{name: "peer is newer", peerCommit: "newer-than-" + version.CommitID},
+		{name: "peer is older", peerCommit: "older-than-" + version.CNCompatibilityID()},
+		{name: "peer is newer", peerCommit: "newer-than-" + version.CNCompatibilityID()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -676,7 +677,7 @@ func TestPreparedBinarySchedulingExcludesMixedVersionCN(t *testing.T) {
 			t.Cleanup(proc.Free)
 
 			e := newEngineWithClusterDetails(t, logpb.ClusterDetails{CNStores: []logpb.CNStore{
-				newEngineNodesCNStore("compatible-cn", "compatible:6001", nil, metadata.WorkState_Working, version.CommitID),
+				newEngineNodesCNStore("compatible-cn", "compatible:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID()),
 				newEngineNodesCNStore("mixed-version-cn", "mixed-version:6001", nil, metadata.WorkState_Working, tc.peerCommit),
 			}})
 
@@ -684,7 +685,7 @@ func TestPreparedBinarySchedulingExcludesMixedVersionCN(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, candidates, 1)
 			require.Equal(t, "compatible-cn", candidates[0].Service.ServiceID)
-			require.Equal(t, version.CommitID, candidates[0].Service.CommitID)
+			require.Equal(t, version.CNCompatibilityID(), candidates[0].Service.CommitID)
 
 			pool, err := e.ResolveQueryCandidatePool(
 				context.Background(), candidates, engine.QueryCandidatePoolRequest{})
@@ -733,7 +734,7 @@ func TestEngineCandidateDiscoveryMarksOldCommitOutsideWorkingSet(t *testing.T) {
 	} {
 		t.Run(state.String(), func(t *testing.T) {
 			e := newEngineWithClusterDetails(t, logpb.ClusterDetails{CNStores: []logpb.CNStore{
-				newEngineNodesCNStore("current-cn", "current:6001", nil, metadata.WorkState_Working, version.CommitID),
+				newEngineNodesCNStore("current-cn", "current:6001", nil, metadata.WorkState_Working, version.CNCompatibilityID()),
 				newEngineNodesCNStore("old-cn", "old:6001", nil, state, "old-commit"),
 			}})
 

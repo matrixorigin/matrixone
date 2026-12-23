@@ -270,6 +270,56 @@ func TestUpdateStats(t *testing.T) {
 			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
 			require.NoError(t, err)
 			require.Equal(t, owned, borrowed)
+
+			// A TN commit can be ahead of the CN wall clock. At its logical
+			// timestamp the new object must count, and a later drop must not.
+			created := types.BuildTS(time.Now().Add(time.Hour).UnixNano(), 7)
+			ahead := logtailreplay.NewPartitionState("", true, tid, false)
+			ahead.UpdateDuration(types.TS{}, types.MaxTs())
+			obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(), CreateTime: created}
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(created)
+			current := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, current)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), current.TableCnt)
+			require.EqualValues(t, 1, current.AccurateObjectNumber)
+
+			obj.DeleteTime = created.Next()
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(obj.DeleteTime)
+			empty := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, empty)
+			require.True(t, updated)
+			require.Zero(t, empty.TableCnt)
+			require.Zero(t, empty.AccurateObjectNumber)
+			require.Equal(t, "events", empty.TableName)
+
+			// Explicit snapshots still see the object before the drop.
+			historical := plan2.NewStatsInfo()
+			req = newUpdateStatsRequest(item.ReadPlanTableDef(), ahead, fs, created, 1, historical)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, owned, historical)
+
+			// A drop ahead of the CN clock must also hide an older object
+			// that the wall clock alone would still consider visible.
+			older := logtailreplay.NewPartitionState("", true, tid, false)
+			older.UpdateDuration(types.TS{}, types.MaxTs())
+			obj.CreateTime = types.BuildTS(1, 0)
+			obj.DeleteTime = types.TS{}
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			beforeDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, beforeDrop)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), beforeDrop.TableCnt)
+			obj.DeleteTime = created
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			older.UpdateAppliedTo(obj.DeleteTime)
+			afterDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, afterDrop)
+			require.True(t, updated)
+			require.Zero(t, afterDrop.TableCnt)
 		})
 	})
 }
