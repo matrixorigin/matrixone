@@ -2350,6 +2350,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		likePattern = strings.ToLower(sv.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	rows := make([][]interface{}, 0, len(gSysVarsDefs))
 	for name, def := range gSysVarsDefs {
 		if hasLike {
@@ -2357,7 +2358,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}
@@ -3967,6 +3968,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		likePattern = strings.ToLower(sc.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	// Construct the rows.
 	rows := make([][]interface{}, 0, len(Collations))
 	for _, collation := range Collations {
@@ -3975,7 +3977,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}

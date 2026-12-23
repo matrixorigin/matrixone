@@ -534,6 +534,7 @@ type QueryBuilder struct {
 	// column information and with it the index-only scan.
 	projectAnchoredSorts   map[int32]struct{}
 	setBitmapByDisplayNode map[[2]int32]int32
+	usingMemberLists       memberLists
 	indexHintsByScan       map[int32]*indexHintSet
 	indexHintOwnerByNode   map[int32]int32
 	// normalizedForcedJoins records INNER joins whose forced table was moved
@@ -725,6 +726,11 @@ type QueryBuilder struct {
 	// before its input runs is sized for the larger of these and the final
 	// estimate: too small a filter passes most of what it should reject.
 	capacityRows map[*plan.Node]float64
+
+	// runtimeFilterScans holds, for each join whose runtime filter scaled a
+	// scan of its probe input, that scan and the rows it was scaled to. The
+	// join's estimate then must not apply the build side's filtering again.
+	runtimeFilterScans map[*plan.Node]runtimeFilterScan
 
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
