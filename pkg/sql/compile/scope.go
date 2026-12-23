@@ -845,6 +845,7 @@ func (c *Compile) collectMergeRunResults(
 // run before MergeRun waits for those siblings to exit.
 func (s *Scope) cancelMergeSiblingsOnError(err error) error {
 	if err != nil && s != nil && s.Proc != nil && s.Proc.Cancel != nil {
+		s.Proc.MarkFailed(err)
 		s.Proc.Cancel(err)
 	}
 	return err
