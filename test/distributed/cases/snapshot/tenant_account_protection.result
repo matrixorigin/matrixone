@@ -1,0 +1,71 @@
+drop snapshot if exists managed_snap;
+drop snapshot if exists ccpr_hidden;
+drop pitr if exists managed_policy;
+drop account if exists protected_a;
+drop account if exists protected_b;
+create account protected_a admin_name 'adm' identified by '111';
+create account protected_b admin_name 'adm' identified by '111';
+drop database if exists protected_db;
+create database protected_db;
+create table protected_db.t (id int primary key);
+insert into protected_db.t values (1);
+create pitr managed_policy for account protected_a range 2 'h';
+create snapshot managed_snap for account protected_a;
+create snapshot ccpr_hidden for account protected_a;
+show pitr;
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
+show snapshots;
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+restore account protected_b {snapshot='managed_snap'};
+internal error: find 0 snapshot records by name(managed_snap), expect only 1
+drop pitr if exists local_policy;
+create pitr local_policy for account range 1 'h';
+drop snapshot if exists local_snap;
+insert into protected_db.t values (2);
+create snapshot local_snap for account;
+show pitr;
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
+local_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    1    h
+managed_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    2    h
+show snapshots;
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+local_snap    2026-12-23 10:00:00    account    protected_a
+managed_snap    2026-12-23 10:00:00    account    protected_a
+show pitr where pitr_name = 'managed_policy';
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
+managed_policy    2026-12-23 10:00:00    2026-12-23 10:00:00    account    protected_a    *    *    2    h
+show snapshots where snapshot_name = 'managed_snap';
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+managed_snap    2026-12-23 10:00:00    account    protected_a
+drop snapshot managed_snap;
+internal error: snapshot managed_snap does not exist
+drop pitr managed_policy;
+internal error: pitr managed_policy does not exist
+alter pitr managed_policy range 3 'h';
+internal error: pitr managed_policy does not exist
+restore account protected_a {snapshot='ccpr_hidden'};
+internal error: find 0 snapshot records by name(ccpr_hidden), expect only 1
+select id from protected_db.t order by id;
+id
+1
+2
+restore account protected_a {snapshot='managed_snap'};
+select id from protected_db.t order by id;
+id
+1
+drop snapshot local_snap;
+drop pitr local_policy;
+drop database protected_db;
+drop account protected_a;
+create account protected_a admin_name 'adm' identified by '111';
+show pitr;
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
+show snapshots;
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+restore account protected_a {snapshot='managed_snap'};
+internal error: find 0 snapshot records by name(managed_snap), expect only 1
+drop snapshot ccpr_hidden;
+drop snapshot managed_snap;
+drop pitr managed_policy;
+drop account protected_a;
+drop account protected_b;

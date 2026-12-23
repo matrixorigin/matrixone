@@ -75,6 +75,7 @@ create pitr pitr16 for account range 1 'h';
 show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
 pitr16    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 create pitr pitr16 for account range 1 'h';
 internal error: pitr pitr16 already exists
 create pitr pitr16 if not exists range 1 'h';
@@ -86,6 +87,7 @@ internal error: only sys tenant can create tenant level pitr for other tenant
 show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
 pitr16    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 create database db01;
 drop pitr if exists pitr19;
 create pitr pitr19 for database db01 range 1 'h';
@@ -95,6 +97,7 @@ show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
 pitr16    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 pitr19    2024-12-25 16:34:55    2024-12-25 16:34:55    database    acc01    db01    *    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 create table db01.table01 (col1 int);
 drop pitr if exists pitr21;
 create pitr pitr21 for table db01 table01 range 1 'h';
@@ -105,6 +108,7 @@ PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATA
 pitr16    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 pitr19    2024-12-25 16:34:55    2024-12-25 16:34:55    database    acc01    db01    *    1    h
 pitr21    2024-12-25 16:34:55    2024-12-25 16:34:55    table    acc01    db01    table01    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 alter pitr pitr01 range 1 'h';
 alter pitr pitr100 range 1 'd';
 internal error: pitr pitr100 does not exist
@@ -147,6 +151,7 @@ PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATA
 pitr19    2024-12-25 16:34:55    2024-12-25 16:34:55    database    acc01    db01    *    1    h
 pitr21    2024-12-25 16:34:55    2024-12-25 16:34:55    table    acc01    db01    table01    1    h
 pitr16    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 drop pitr pitr16;
 drop pitr pitr100;
 internal error: pitr pitr100 does not exist
@@ -155,6 +160,7 @@ show pitr;
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT
 pitr19    2024-12-25 16:34:55    2024-12-25 16:34:55    database    acc01    db01    *    1    h
 pitr21    2024-12-25 16:34:55    2024-12-25 16:34:55    table    acc01    db01    table01    1    h
+pitr14    2024-12-25 16:34:55    2024-12-25 16:34:55    account    acc01    *    *    1    h
 drop pitr if exists pitr19;
 drop pitr if exists pitr21;
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';

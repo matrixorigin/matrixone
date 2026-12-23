@@ -66,6 +66,7 @@ internal error: only sys tenant can create cluster level snapshot
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
 snapshot_11    2025-07-19 05:51:15.313818    account    default_1        
+snapshot_09    2025-07-19 05:51:14.130629    account    default_1
 create user  efg identified by '111';
 create snapshot snapshot_14 for account default_1;
 internal error: do not have privilege to execute the statement

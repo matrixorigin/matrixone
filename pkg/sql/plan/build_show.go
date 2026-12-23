@@ -1436,33 +1436,57 @@ func buildShowStages(stmt *tree.ShowStages, ctx CompilerContext) (*Plan, error) 
 }
 
 func buildShowSnapShots(stmt *tree.ShowSnapShots, ctx CompilerContext) (*Plan, error) {
-	ddlType := plan.DataDefinition_SHOW_TARGET
-	// Filter out ccpr snapshots (snapshots with names starting with 'ccpr_')
-	// and branch-managed snapshots (mo_snapshots.kind = 'branch', inserted
-	// by `DATA BRANCH CREATE` to protect LCA-side history — they are an
-	// implementation detail and must stay invisible to users; see
-	// docs/design/data_branch_protect_snapshot.md §7.1).
-	sql := fmt.Sprintf(
-		"SELECT sname as `SNAPSHOT_NAME`, CAST_NANO_TO_TIMESTAMP(ts) as `TIMESTAMP`,  level as `SNAPSHOT_LEVEL`, account_name as `ACCOUNT_NAME`, database_name as `DATABASE_NAME`, table_name as `TABLE_NAME` FROM %s.mo_snapshots WHERE sname NOT LIKE 'ccpr_%%' AND kind != '%s' ORDER BY ts DESC",
-		MO_CATALOG_DB_NAME, databranchutils.BranchSnapshotKind,
-	)
-
-	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+	accountID, err := ctx.GetAccountId()
+	if err != nil {
+		return nil, err
 	}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// The two physical catalogs share this filter. Branch protection and
+	// CCPR snapshots are internal even when they cover the current account.
+	base := fmt.Sprintf("SELECT sname, ts, level, account_name, database_name, table_name FROM %s.mo_snapshots WHERE sname NOT LIKE 'ccpr_%%' AND kind != '%s'",
+		MO_CATALOG_DB_NAME, databranchutils.BranchSnapshotKind)
+	const projection = "SELECT sname as `SNAPSHOT_NAME`, CAST_NANO_TO_TIMESTAMP(ts) as `TIMESTAMP`, level as `SNAPSHOT_LEVEL`, account_name as `ACCOUNT_NAME`, database_name as `DATABASE_NAME`, table_name as `TABLE_NAME`"
+	if accountID == catalog.System_Account {
+		sql := projection + " FROM (" + base + ") snaps ORDER BY ts DESC"
+		if stmt.Where != nil {
+			return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, plan.DataDefinition_SHOW_TARGET)
+		}
+		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_TARGET)
+	}
+
+	// A recreated account cannot inherit a previous incarnation's snapshots.
+	managed := base + fmt.Sprintf(" AND level = 'account' AND obj_id = %d AND account_name = %s", accountID, sqlquote.String(ctx.GetAccountName()))
+	sysRows, err := getRewriteSQLStmt(ctx, managed)
+	if err != nil {
+		return nil, err
+	}
+	defer sysRows.Free()
+	localRows, err := getRewriteSQLStmt(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+	defer localRows.Free()
+	outer, err := getRewriteSQLStmt(ctx, projection+" ORDER BY ts DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer outer.Free()
+	rows := tree.NewSelect(tree.NewUnionClause(tree.UNION, localRows.(*tree.Select), sysRows.(*tree.Select), true), nil, nil)
+	outer.(*tree.Select).Select.(*tree.SelectClause).From = tree.NewFrom(tree.TableExprs{tree.NewAliasedTableExpr(rows, "snaps", nil)})
+	return buildProtectionShow(ctx, outer.(*tree.Select), sysRows.(*tree.Select), catalog.MO_SNAPSHOTS, stmt.Where)
 }
 
 func buildShowPitr(stmt *tree.ShowPitr, ctx CompilerContext) (*Plan, error) {
-	ddlType := plan.DataDefinition_SHOW_TARGET
 	curAccountId, err := ctx.GetAccountId()
 	if err != nil {
 		return nil, err
 	}
 
-	//offset := getOffsetFromUTC()
-
+	visible := fmt.Sprintf("create_account = %d", curAccountId)
+	if curAccountId != catalog.System_Account {
+		visible += fmt.Sprintf(" OR (create_account = %d AND level = 'account' AND account_id = %d AND obj_id = %d AND account_name = %s)",
+			catalog.System_Account, curAccountId, curAccountId, sqlquote.String(ctx.GetAccountName()))
+	}
 	sql := fmt.Sprintf(
 		"SELECT "+
 			"		pitr_name as `PITR_NAME`, "+
@@ -1475,22 +1499,44 @@ func buildShowPitr(stmt *tree.ShowPitr, ctx CompilerContext) (*Plan, error) {
 			"		pitr_length as `PITR_LENGTH`, "+
 			"		pitr_unit  as `PITR_UNIT` FROM %s.mo_pitr "+
 			"where "+
-			"	create_account = %d and pitr_name != '%s' "+
+			"	(%s) and pitr_name != '%s' "+
 			"ORDER BY "+
 			"	create_time DESC",
-		MO_CATALOG_DB_NAME, curAccountId, SYSMOCATALOGPITR)
+		MO_CATALOG_DB_NAME, visible, SYSMOCATALOGPITR)
 
-	newCtx := ctx.GetContext()
-	if curAccountId != catalog.System_Account {
-		newCtx = context.WithValue(newCtx, defines.TenantIDKey{}, catalog.System_Account)
+	if curAccountId == catalog.System_Account {
+		if stmt.Where != nil {
+			return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, plan.DataDefinition_SHOW_TARGET)
+		}
+		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_TARGET)
 	}
-	ctx.SetContext(newCtx)
-
-	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+	rows, err := getRewriteSQLStmt(ctx, sql)
+	if err != nil {
+		return nil, err
 	}
+	defer rows.Free()
+	return buildProtectionShow(ctx, rows.(*tree.Select), rows.(*tree.Select), catalog.MO_PITR, stmt.Where)
+}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+// Only the generated system catalog source gets the sys identity. In
+// particular, neither local snapshots nor user WHERE subqueries inherit it.
+func buildProtectionShow(ctx CompilerContext, rows, sysRows *tree.Select, table string, where *tree.Where) (*Plan, error) {
+	previous := ctx.GetContext()
+	parent := &ObjectRef{SchemaName: catalog.MO_CATALOG, PubInfo: &plan.PubInfo{TenantId: int32(catalog.System_Account)}}
+	sources, err := collectShowIndexGeneratedSources(previous, sysRows, catalog.MO_CATALOG, map[string]struct{}{table: {}}, parent)
+	if err != nil {
+		return nil, err
+	}
+	if where != nil {
+		rows = tree.NewSelect(&tree.SelectClause{
+			Exprs: tree.SelectExprs{{Expr: tree.StarExpr()}},
+			From:  tree.NewFrom(tree.TableExprs{tree.NewAliasedTableExpr(rows, "tbl", nil)}),
+			Where: where,
+		}, nil, nil)
+	}
+	ctx.SetContext(context.WithValue(previous, showIndexGeneratedSourcesKey{}, sources))
+	defer ctx.SetContext(previous)
+	return getReturnDdlBySelectStmt(ctx, rows, plan.DataDefinition_SHOW_TARGET)
 }
 
 func buildShowAccountUpgrade(stmt *tree.ShowAccountUpgrade, ctx CompilerContext) (*Plan, error) {

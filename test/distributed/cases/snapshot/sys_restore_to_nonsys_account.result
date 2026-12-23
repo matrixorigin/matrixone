@@ -26,6 +26,7 @@ SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME   
 sp01    2025-07-19 05:53:00.750633    account    acc01
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+sp01    2025-07-19 05:53:00.750633    account    acc01
 insert into s3t values (300001, 34, 23, 1);
 select count(*) from s3t;
 count(*)
