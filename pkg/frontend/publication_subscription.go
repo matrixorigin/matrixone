@@ -491,7 +491,7 @@ func preparePublicationCreate(
 	}
 	finish := func() error {
 		return finishPublicationCreate(ctx, bh, ifNotExists, sql, accountId, accountName, pubName,
-			dbName, tablesStr, comment, subAccounts, querySes, query, queryMeta, queryDef, queryReplay != nil)
+			dbId, dbName, tablesStr, comment, sessionLowerCaseTableNames, subAccounts, querySes, query, queryMeta, queryDef, queryReplay != nil)
 	}
 	if batch != nil {
 		batch.add(queryMeta, queryDef, finish)
@@ -505,7 +505,8 @@ func preparePublicationCreate(
 
 func finishPublicationCreate(
 	ctx context.Context, bh BackgroundExec, ifNotExists bool, sql string, accountId uint32,
-	accountName, pubName, dbName, tablesStr, comment string, subAccounts map[int32]*pubsub.AccountInfo,
+	accountName, pubName string, dbId uint64, dbName, tablesStr, comment string, lowerCaseTableNames int64,
+	subAccounts map[int32]*pubsub.AccountInfo,
 	querySes FeSession, query *tree.Select, queryMeta *plan.SubscriptionMeta, queryDef *pubsub.QueryPublicationDefinition, replay bool,
 ) (err error) {
 	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
@@ -537,6 +538,10 @@ func finishPublicationCreate(
 		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
 		sql = fmt.Sprintf("%s, %d, unhex('%s'));", strings.TrimSuffix(sql, ");"),
 			pubsub.PublicationScopeQuery, hex.EncodeToString(encoded))
+	} else {
+		if err = rejectEvolvedPublicationTables(ctx, bh, accountId, dbId, dbName, tablesStr, lowerCaseTableNames); err != nil {
+			return err
+		}
 	}
 
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
@@ -634,9 +639,16 @@ var lockPublicationSchemaEvolution = func(ctx context.Context, bh BackgroundExec
 			return err
 		}
 		defer keys.Vecs[0].Free(proc.Mp())
-		if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
-			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
-			return err
+		if useExclusiveSchemaEvolutionAdmission(ctx) {
+			if err := lockop.LockRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
+				keys, 0, *keys.Vecs[0].GetType(), lock.LockMode_Exclusive, lock.Sharding_None, catalog.System_Account); err != nil {
+				return err
+			}
+		} else {
+			if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
+				keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
+				return err
+			}
 		}
 		if barrier, ok := eng.(engine.LogtailReadBarrier); ok {
 			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
@@ -997,6 +1009,12 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 			databaseCtx, queryAlterSes, pub, queryAlterMeta, queryAlterDef,
 			queryAlterPrePhysicalIDs, queryAlterPreHealthy,
 		); err != nil {
+			return err
+		}
+	} else if !pub.IsQuery() && !pub.InvalidScope &&
+		(ap.DbName != "" || len(ap.Table) > 0 ||
+			(ap.AccountsSet != nil && !publicationAccountsReduceOnly(accountNamesStr, newSubAccounts, oldSubAccounts))) {
+		if err = rejectEvolvedPublicationTables(databaseCtx, bh, accountId, dbId, dbName, tablesStr, lowerCaseTableNames); err != nil {
 			return err
 		}
 	}

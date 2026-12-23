@@ -247,6 +247,12 @@ type Scope struct {
 	// roleRuleRenameAdmissionChecked certifies that a complete RENAME TABLE
 	// batch passed admission before any child rename mutates catalog state.
 	roleRuleRenameAdmissionChecked bool
+	// renamedEvolvedTarget records an evolved table renamed by alterTableInplace
+	// so doAlterTable / RenameTable verifies I1 after all D/T/physical locks.
+	renamedEvolvedTarget *SchemaEvolutionTarget
+	// renamedEvolvedBatch collects evolved targets across a multi-table
+	// RENAME TABLE statement so A is acquired once after all child renames.
+	renamedEvolvedBatch *[]SchemaEvolutionTarget
 
 	// resourceExecutedLocally distinguishes a planned remote scope that fell
 	// back to MergeRun from a scope that was actually dispatched. It is

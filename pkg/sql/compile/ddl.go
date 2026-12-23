@@ -1772,6 +1772,26 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				}
 			}
 
+			if !isTemp && !needSkipDbs[dbName] && newName != "" && newName != oldName &&
+				isRelationSchemaEvolved(c.proc.Ctx, rel, qry.TableDef) {
+				accountID, accErr := defines.GetAccountId(c.proc.Ctx)
+				if accErr != nil {
+					return accErr
+				}
+				logicalID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
+				if logicalID == 0 {
+					logicalID = plan2.SnapshotTableID(qry.TableDef)
+				}
+				s.renamedEvolvedTarget = &SchemaEvolutionTarget{
+					AccountID:  accountID,
+					DatabaseID: did,
+					Database:   dbName,
+					Table:      newName,
+					LogicalID:  logicalID,
+					PhysicalID: tid,
+				}
+			}
+
 			reqs = append(reqs, api.NewRenameTableReq(
 				did, tid,
 				oldName,
@@ -3361,9 +3381,11 @@ func (s *Scope) CreateView(c *Compile) error {
 		return err
 	}
 	if oldRelationID != 0 {
-		return c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID)
+		if err = c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
+			return err
+		}
 	}
-	return nil
+	return checkCreateViewSchemaEvolution(c, dbSource, dbName, viewName)
 }
 
 var checkIndexInitializable = func(dbName string, tblName string) bool {
@@ -5633,6 +5655,9 @@ func (s *Scope) TableClone(c *Compile) error {
 
 	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
 	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if err := checkClonedEvolvedTable(c, clonePlan); err != nil {
 		return err
 	}
 	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {

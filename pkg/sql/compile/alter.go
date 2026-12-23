@@ -3063,16 +3063,27 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
 
+	finishRenamedEvolved := func(alterErr error) error {
+		if alterErr != nil || s.renamedEvolvedTarget == nil {
+			return alterErr
+		}
+		if s.renamedEvolvedBatch != nil {
+			upsertRenamedEvolvedTarget(s.renamedEvolvedBatch, *s.renamedEvolvedTarget)
+			return nil
+		}
+		return checkRenamedEvolvedTargets(c, []SchemaEvolutionTarget{*s.renamedEvolvedTarget})
+	}
+
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		return s.doAlterTable(c, cleanup)
+		return finishRenamedEvolved(s.doAlterTable(c, cleanup))
 	}
 
 	if qry.AlterPartition == nil {
 		switch qry.AlgorithmType {
 		case plan.AlterTable_COPY:
-			return s.doAlterTable(c, cleanup)
+			return finishRenamedEvolved(s.doAlterTable(c, cleanup))
 		default:
 			// alter primary table
 			if err := s.doAlterTable(c, cleanup); err != nil {
@@ -3084,13 +3095,13 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				for _, ac := range qry.Actions {
 					if _, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok {
 						value := ac.Action.(*plan.AlterTable_Action_AlterName)
-						return ps.Rename(
+						return finishRenamedEvolved(ps.Rename(
 							c.proc.Ctx,
 							qry.TableDef.TblId,
 							value.AlterName.OldName,
 							value.AlterName.NewName,
 							c.proc.GetTxnOperator(),
-						)
+						))
 					}
 				}
 
@@ -3122,12 +3133,12 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				return moerr.NewParseError(c.proc.Ctx,
 					fmt.Sprintf("not an ALTER TABLE statement: %s", qry.RawSQL))
 			}
-			return c.alterPartitionTables(
+			return finishRenamedEvolved(c.alterPartitionTables(
 				alterPartitionStmt,
 				metadata.Partitions,
 				hasAlterAutoIncrementReset(qry.Actions),
 				cleanup,
-			)
+			))
 		}
 	}
 
@@ -3322,6 +3333,7 @@ func (s *Scope) RenameTable(c *Compile) (err error) {
 	if err = checkRoleRuleRenameAdmissionBatch(c, qry.AlterTables); err != nil {
 		return err
 	}
+	var renamedEvolved []SchemaEvolutionTarget
 	for _, alterTable := range qry.AlterTables {
 		plan := &plan.Plan{
 			Plan: &plan.Plan_Ddl{
@@ -3335,13 +3347,14 @@ func (s *Scope) RenameTable(c *Compile) (err error) {
 		}
 		subScope := newScope(AlterTable).withPlan(plan)
 		subScope.roleRuleRenameAdmissionChecked = true
+		subScope.renamedEvolvedBatch = &renamedEvolved
 		defer subScope.release()
 		err = subScope.AlterTable(c)
 		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return checkRenamedEvolvedTargets(c, renamedEvolved)
 }
 
 func reconcileAlterCopyChildForeignKeyReferences(

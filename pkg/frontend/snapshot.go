@@ -923,10 +923,10 @@ func shouldInvalidateTimestampSnapshotBindings(
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	opts := &BackgroundExecOption{forcePessimisticRC: true}
-	if stmt.Level != tree.RESTORELEVELTABLE {
-		// Publication replay can acquire admission in this restore transaction.
-		opts.txnUnlockWait = publicationTxnUnlockWait
+	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
+	opts := &BackgroundExecOption{
+		forcePessimisticRC: true,
+		txnUnlockWait:      publicationTxnUnlockWait,
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
@@ -1025,6 +1025,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err = restoreToCluster(ctx, ses, bh, snapshotName, snapshot.ts, &retiredMongoDBAccountIDs); err != nil {
 			return
 		}
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+			return stats, err
+		}
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s]restore cluster success", snapshotName))
 		return
 	}
@@ -1035,6 +1038,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 
 		err = restoreToAccountUsingCluster(ctx, ses, bh, stmt, *snapshot)
 		if err != nil {
+			return stats, err
+		}
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return stats, err
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
@@ -1218,9 +1224,18 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 
 	// A successful worker may deliberately skip a database (e.g. external
 	// foreign keys). Its live publications were not removed and must not replay.
+	pubReplayCtx := ctx
+	if evoBatch.HasEvolvedTables() {
+		pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+	}
 	if databaseRecreated {
 		if err = recreatePublicationsAfterDbRestoreTS(
-			ctx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
+			pubReplayCtx, ses.GetService(), bh, stmt.Level, dbName, restoreAccount, toAccountId, snapshot.ts, publicationOmittedViews(viewMap)); err != nil {
+			return stats, err
+		}
+	}
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
 			return stats, err
 		}
 	}
@@ -1229,9 +1244,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
-		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
 			return stats, err
 		}
+	}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		if err = flushSchemaEvolutionDeferredBatch(ctx, bh, evoBatch, parserLowerCaseTableNames(ses)); err != nil {
+			return stats, err
+		}
+	}
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = restoreSystemCatalogsAfterObjects(ctx, ses.GetService(), bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -4255,7 +4277,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
-		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshotTs, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+		pubReplayCtx := ctx
+		if batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && batch.HasEvolvedTables() {
+			pubReplayCtx = withSchemaEvolutionExclusiveAdmission(pubReplayCtx)
+		}
+		if err = createPubs(pubReplayCtx, ses.GetService(), bh, snapshotName, snapshotTs, accountPubs, publicationOmittedViews(viewMap)); err != nil {
 			return err
 		}
 		if err = restoreSystemCatalogsAfterObjects(
@@ -4545,6 +4571,9 @@ func restorePubsWithSnapshotName(
 		}
 	}
 
+	if batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && batch.HasEvolvedTables() {
+		ctx = withSchemaEvolutionExclusiveAdmission(ctx)
+	}
 	return createPubs(ctx, sid, bh, snapshotName, restoreTs, pubInfos, nil)
 }
 
