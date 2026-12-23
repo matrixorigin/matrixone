@@ -286,7 +286,7 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		var passRows, passBytes uint64
 		if workers > 1 {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows, held)
 		} else {
 			passRows, passBytes, _, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
 		}
@@ -390,7 +390,7 @@ func analyzeParallelBatchBytes(t types.Type) uint64 {
 		if t.Width <= 0 || t.Width > analyzeParallelMaxChars {
 			return 0
 		}
-		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width))
+		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width+types.RowidSize))
 	}
 	return 0
 }
@@ -429,13 +429,15 @@ func (c *analyzeDecisionCache) release() {
 // admitAnalyzeColumn picks the number of workers for a column. Only integers
 // and DECIMAL64 need a reservation to be scanned at all. Every other type may
 // fall back to one worker without one, and keeps the row decisions that later
-// columns use.
+// columns use. Several workers then reserve their batches for the whole scan: a
+// batch of strings can take 33 MiB, and concurrent statements must not count on
+// the same free memory.
 func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
 	batch := analyzeParallelBatchBytes(typ)
 	if typ.Oid.IsInteger() || typ.Oid == types.T_decimal64 {
-		return admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, reserve, memo)
+		return admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, false, reserve, memo)
 	}
-	n, held, err := admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, reserve, &analyzeDecisionCache{})
+	n, held, err := admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, true, reserve, &analyzeDecisionCache{})
 	if errors.Is(err, process.ErrExecutionResourceAdmission) {
 		return 1, nil, nil
 	}
@@ -446,7 +448,7 @@ func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks in
 	return n, held, err
 }
 
-func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch uint64, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
+func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch uint64, holdBatches bool, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
 	n := max(1, min(cpu, 8, blocks/16))
 	if dop > 0 {
 		n = min(n, dop)
@@ -459,7 +461,14 @@ func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch 
 		if n > 1 {
 			states++
 		} // coordinator merges while workers' sketches are live
-		r, err := reserve(uint64(states) * analyzeSketchCharge)
+		charge := uint64(states) * analyzeSketchCharge
+		if holdBatches {
+			charge += uint64(n) * workerBatch
+		}
+		r, err := reserve(charge)
+		if err == nil && holdBatches {
+			return n, r, nil
+		}
 		if err == nil {
 			// Probe headroom for reader batches without holding a second charge
 			// against the same buffers during execution. This isn't a hard RSS cap.
@@ -732,7 +741,7 @@ func selectAnalyzeRanges(
 // the memory range and merges partial columns only after all readers finish.
 // A worker that cannot allocate a batch stops at that block. The coordinator
 // then reads the blocks that are left, one at a time.
-func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *process.Process, data engine.RelData, selected []analyzeSelectedRange, states []analyzeColumnState, seed [32]byte, n int, decisions []analyzeRowDecisions) (uint64, uint64, error) {
+func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *process.Process, data engine.RelData, selected []analyzeSelectedRange, states []analyzeColumnState, seed [32]byte, n int, decisions []analyzeRowDecisions, held *process.ExecutionTransientMemoryReservation) (uint64, uint64, error) {
 	var rows, bytes uint64
 	var err error
 	first := 0
@@ -803,6 +812,8 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		if p.next == p.hi {
 			continue
 		}
+		// The workers' batches and states are gone.
+		held.Release()
 		logutil.Warn("manual-analyze-parallel-scan-out-of-memory",
 			zap.String("table", tbl.tableName),
 			zap.String("column", states[0].name),

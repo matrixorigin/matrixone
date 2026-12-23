@@ -306,8 +306,10 @@ DOP, block count and transient-memory admission. Other types are scanned
 serially. The string row sample keeps the rows with the smallest hash
 priorities, so merging the workers' samples gives the sample of a serial scan.
 Dates and strings fall back to one worker without a reservation when memory is
-not admitted. A worker that cannot allocate a batch during the scan stops at that
-block; what was read is kept, and one worker reads the remaining blocks. Scan the memory range once, serially. Each worker owns its reader,
+not admitted. Otherwise they reserve the workers' batches until the parallel scan
+ends. A worker that cannot allocate a batch during the scan stops at that block;
+what was read is kept, and one worker reads the remaining blocks. Scan the memory
+range once, serially. Each worker owns its reader,
 batch and partial state. Merge after all workers exit: every globally retained
 hash is retained in each shard that saw it. Sum its block counts, not its row
 counts. One coordinator publishes only after all passes succeed. Cancellation

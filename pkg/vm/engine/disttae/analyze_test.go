@@ -45,7 +45,7 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		require.NoError(t, cache.allocate(blocks, g.ReserveTransientMemory))
 		require.Equal(t, blocks != 4096, cache.held != nil)
 		require.Equal(t, uint64(len(cache.rows))*2048, g.Snapshot().Used)
-		workers, r, err := admitAnalyzeWorkers(t.Context(), 1, 1, blocks, analyzeFixedBatchBytes, g.ReserveTransientMemory, &cache)
+		workers, r, err := admitAnalyzeWorkers(t.Context(), 1, 1, blocks, analyzeFixedBatchBytes, false, g.ReserveTransientMemory, &cache)
 		require.NoError(t, err)
 		require.Equal(t, 1, workers)
 		require.Equal(t, blocks == 16, cache.held != nil)
@@ -67,7 +67,7 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 	}{
 		{"date", types.T_date.ToType(), 64 << 20, 8, false},
 		{"varchar", varchar, 64 << 20, 8, false},
-		{"varchar with room for two workers", varchar, 16 << 20, 2, false},
+		{"varchar with room for two workers", varchar, 18 << 20, 2, false},
 		{"varchar without memory", varchar, 1 << 20, 1, false},
 		{"date without memory", types.T_date.ToType(), 1 << 20, 1, false},
 		{"integer without memory", types.T_int32.ToType(), 1 << 20, 0, true},
@@ -89,6 +89,22 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 			require.Zero(t, g.Snapshot().Used)
 		})
 	}
+	// Two statements share the memory of a CN. The second one must not count on
+	// memory that the batches of the first one are using.
+	budget := process.MustNewExecutionResourceBudget(90<<20, 80<<20)
+	wide := types.New(types.T_varchar, 1024, 0)
+	var held [2]*process.ExecutionTransientMemoryReservation
+	for i, want := range []int{2, 1} {
+		g, err := budget.OpenGeneration(uint64(i + 1))
+		require.NoError(t, err)
+		var workers int
+		workers, held[i], err = admitAnalyzeColumn(t.Context(), wide, 2, 0, 256, g.ReserveTransientMemory, &analyzeDecisionCache{})
+		require.NoError(t, err)
+		require.Equal(t, want, workers)
+	}
+	require.Nil(t, held[1])
+	held[0].Release()
+	require.Zero(t, budget.AggregateUsed())
 	for _, typ := range []types.Type{
 		types.T_text.ToType(), types.New(types.T_varchar, 65535, 0), types.New(types.T_decimal128, 38, 2),
 	} {
