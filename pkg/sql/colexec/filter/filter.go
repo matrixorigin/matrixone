@@ -226,7 +226,7 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 func (filter *Filter) postpone(proc *process.Process, pos, i int, err error, bat *batch.Batch, mask *bitmap.Bitmap) bool {
 	static := i - len(filter.ctr.runtimeExecutors)
 	return static >= 0 && !filter.IsAssert &&
-		filter.ctr.retry.Postpone(proc, pos, err, filter.FilterExprs[static], filter.ctr.allExecutors[i], bat, mask)
+		filter.ctr.retry.Postpone(proc, pos, err, filter.FilterExprs, len(filter.ctr.runtimeExecutors), filter.ctr.allExecutors[i], bat, mask)
 }
 
 // predBitmap returns the filter's scratch bitmap for one predicate's TRUE

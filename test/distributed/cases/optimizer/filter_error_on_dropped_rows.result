@@ -174,4 +174,20 @@ select count(*) from blocks where abs(k) > 0 and id % 18000 <> 0;
 Data truncation: data out of range: data type int, '-9223372036854775808'
 select id from labels where cast(n as tinyint) > 0 and e = 'z';
 Data truncation: data out of range: data type int8, value '1000'
+create table one (k bigint not null, s varchar(10));
+insert into one values (2, 'a');
+select k from one where k > abs(-9223372036854775808) and cast(k as char) like '1%';
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select k from one where s regexp '[' and cast(k as char) like '1%';
+error parsing regexp: missing closing ]: `[`
+select k from one where regexp_instr(s, '[') > 0 and cast(k as char) like '1%';
+invalid argument regexp_instr have invalid regexp pattern arg, bad value [[]
+select get_lock('filter_error_on_dropped_rows_bvt', 0);
+➤ get_lock(filter_error_on_dropped_rows_bvt, 0)[-5,64,0]  𝄀
+1
+select k from small where abs(k) = 1 and release_lock('filter_error_on_dropped_rows_bvt') > 0;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+select release_lock('filter_error_on_dropped_rows_bvt');
+➤ release_lock(filter_error_on_dropped_rows_bvt)[-5,64,0]  𝄀
+1
 drop database filter_error_on_dropped_rows_bvt;

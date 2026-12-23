@@ -523,7 +523,7 @@ func (tableScan *TableScan) evalFilter(
 func (tableScan *TableScan) postponeFilter(proc *process.Process, at, i int, err error, bat *batch.Batch) bool {
 	static := i - len(tableScan.ctr.runtimeFilterExecutors)
 	return static >= 0 &&
-		tableScan.ctr.filterRetry.Postpone(proc, at, err, tableScan.FilterExprs[static], tableScan.ctr.allFilterExecutors[i], bat, nil)
+		tableScan.ctr.filterRetry.Postpone(proc, at, err, tableScan.FilterExprs, len(tableScan.ctr.runtimeFilterExecutors), tableScan.ctr.allFilterExecutors[i], bat, nil)
 }
 
 func (tableScan *TableScan) clearLoadedFilterColumns(

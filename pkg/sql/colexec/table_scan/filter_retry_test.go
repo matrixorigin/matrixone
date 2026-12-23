@@ -32,7 +32,7 @@ import (
 // big is the largest BIGINT, on which v + 1 overflows.
 const big = math.MaxInt64
 
-func retryTestExprs(t *testing.T, proc *process.Process) (overflowV, overflowW, idNot2, idNot3, idOver9, constant *plan.Expr) {
+func retryTestExprs(t *testing.T, proc *process.Process) (overflowV, overflowW, idNot2, idNot3, idOver9, constant, fixed *plan.Expr) {
 	bigint := types.T_int64.ToType().PlanType()
 	col := func(pos int32) *plan.Expr {
 		return &plan.Expr{Typ: bigint, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
@@ -44,7 +44,8 @@ func retryTestExprs(t *testing.T, proc *process.Process) (overflowV, overflowW, 
 		return orLikeOperatorBind(t, proc, ">", orLikeOperatorBind(t, proc, "+", arg, lit(1)), lit(0))
 	}
 	return overflow(col(1)), overflow(col(2)), orLikeOperatorBind(t, proc, "<>", col(0), lit(2)),
-		orLikeOperatorBind(t, proc, "<>", col(0), lit(3)), orLikeOperatorBind(t, proc, ">", col(0), lit(9)), overflow(lit(big))
+		orLikeOperatorBind(t, proc, "<>", col(0), lit(3)), orLikeOperatorBind(t, proc, ">", col(0), lit(9)), overflow(lit(big)),
+		orLikeOperatorBind(t, proc, "<", col(0), orLikeOperatorBind(t, proc, "+", lit(big), lit(1)))
 }
 
 func retryTestBatch(t *testing.T, mp *mpool.MPool, rows [][3]int64) *batch.Batch {
@@ -67,7 +68,7 @@ type retryTestCase struct {
 }
 
 func retryTestCases(t *testing.T, proc *process.Process) []retryTestCase {
-	v, w, not2, not3, over9, constant := retryTestExprs(t, proc)
+	v, w, not2, not3, over9, constant, fixed := retryTestExprs(t, proc)
 	bad2 := [][3]int64{{1, 1, 1}, {2, big, 1}, {3, 1, 1}, {4, 1, 1}}
 	bad23 := [][3]int64{{1, 1, 1}, {2, big, 1}, {3, 1, big}, {4, 1, 1}}
 	good := [][3]int64{{2, 5, 5}, {5, 5, 5}}
@@ -82,6 +83,7 @@ func retryTestCases(t *testing.T, proc *process.Process) []retryTestCase {
 		{"the others drop nothing", []*plan.Expr{v, over9}, [][][3]int64{{{10, big, 1}}}, nil},
 		{"one of two rows stays", []*plan.Expr{v, w, not2}, [][][3]int64{bad23}, nil},
 		{"alone", []*plan.Expr{v}, [][][3]int64{bad2}, nil},
+		{"a fixed part fails", []*plan.Expr{fixed, not2}, [][][3]int64{{{2, 1, 1}}}, nil},
 		{"no column", []*plan.Expr{constant, not2}, [][][3]int64{bad2}, nil},
 	}
 }

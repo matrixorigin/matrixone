@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -71,9 +72,9 @@ func (r *FilterRetry) Retried(i int) bool { return r.failedAt[i] >= 0 }
 // Postpone moves the filter at pos, which failed with err on bat's rows (those
 // mask selects), behind the others. It reports whether it did: position pos
 // then holds the next filter to evaluate. If not, err is the query's error.
-// expr is the filter's expression.
+// exprs are the expressions of the filters from first on.
 func (r *FilterRetry) Postpone(
-	proc *process.Process, pos int, err error, expr *plan.Expr,
+	proc *process.Process, pos int, err error, exprs []*plan.Expr, first int,
 	executor ExpressionExecutor, bat *batch.Batch, mask *bitmap.Bitmap,
 ) bool {
 	i := r.order[pos]
@@ -86,8 +87,15 @@ func (r *FilterRetry) Postpone(
 		!slices.ContainsFunc(r.order[pos+1:], func(j int) bool { return r.failedAt[j] != rows }) {
 		return false
 	}
-	if reads, again := canEvaluateAgain(expr); !reads || !again {
+	if reads, again := canEvaluateAgain(exprs[i-first]); !reads || !again {
 		return false
+	}
+	// The filters behind it now run although this one failed. One with an effect
+	// must not: the query may still fail, and the effect would remain.
+	for _, j := range r.order[pos+1:] {
+		if _, again := canEvaluateAgain(exprs[j-first]); !again {
+			return false
+		}
 	}
 	// The failed evaluation may have left warnings with the statement, and the
 	// next one would add them again: see whether it has any.
@@ -95,13 +103,30 @@ func (r *FilterRetry) Postpone(
 	child := proc.NewNoContextChildProc(0)
 	child.Ctx = proc.Ctx
 	child.WarningSink = probe
-	if _, again := executor.Eval(child, []*batch.Batch{bat}, mask); !isRowValueError(again) || probe.Warned() {
+	if _, again := executor.Eval(child, []*batch.Batch{bat}, mask); !isRowValueError(again) || probe.Warned() ||
+		failsWithoutRow(child, executor, bat) {
 		return false
 	}
 	r.failedAt[i], r.failed = rows, true
 	copy(r.order[pos:], r.order[pos+1:])
 	r.order[len(r.order)-1] = i
 	return true
+}
+
+// failsWithoutRow reports whether the filter fails even if all columns are NULL.
+// The error is then about a fixed part of the filter, such as an overflow
+// between literals or an invalid pattern, and no other filter can prevent it.
+func failsWithoutRow(proc *process.Process, executor ExpressionExecutor, bat *batch.Batch) bool {
+	nulls := batch.NewWithSize(len(bat.Vecs))
+	for i, vec := range bat.Vecs {
+		if vec != nil {
+			nulls.Vecs[i] = vector.NewConstNull(*vec.GetType(), 1, proc.Mp())
+		}
+	}
+	nulls.SetRowCount(1)
+	defer nulls.Clean(proc.Mp())
+	_, err := executor.Eval(proc, []*batch.Batch{nulls}, nil)
+	return err != nil
 }
 
 // isRowValueError reports whether err is about a value in a row, which another
