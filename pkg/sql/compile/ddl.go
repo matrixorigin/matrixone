@@ -5585,7 +5585,9 @@ func lockCatalogRow(c *Compile, catalogTable string, names []string, lockMode lo
 
 	// DDL and metadata prelocks in a maintenance transaction share one
 	// lock-key ledger. Keep both as exact rows when the ledger grows.
-	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance()
+	// Shared table names must use the same owner route as DML prelocks.
+	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance() ||
+		(catalogTable == catalog.MO_TABLES && lockMode == lock.LockMode_Shared)
 	return lockop.LockRows(c.e, proc, rel, rel.GetTableID(proc.Ctx), keys, 0,
 		*key.GetType(), lockMode, lock.Sharding_None, accountID, exactRows)
 }
