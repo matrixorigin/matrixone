@@ -984,6 +984,12 @@ func (s *pausedCurrentValueService) CurrentValueByIndex(ctx context.Context, tab
 	return s.AutoIncrementService.CurrentValueByIndex(ctx, tableID, index)
 }
 
+// The wrapper intercepts only metadata lookups. Forward rename lifecycle
+// calls so the catalog epoch and allocator generation advance together.
+func (s *pausedCurrentValueService) RenameColumn(ctx context.Context, tableID uint64, oldName, newName string, colIndex int, txn client.TxnOperator) error {
+	return incrservice.RenameColumn(ctx, s.AutoIncrementService, tableID, oldName, newName, colIndex, txn)
+}
+
 func TestAlterCheckCurrentValueRenameSnapshot(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)

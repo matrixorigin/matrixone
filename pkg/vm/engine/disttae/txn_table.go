@@ -1745,11 +1745,24 @@ func (tbl *txnTable) CreatedInCurrentTxn(ctx context.Context) (bool, error) {
 	return tbl.isCreatedInTxn(ctx)
 }
 
-func validateAutoIncrEpochAdvance(current uint32, resets uint64) error {
-	if uint64(current)+resets > math.MaxUint32 {
+func validateAutoIncrEpochAdvance(current uint32, advances uint64) error {
+	if uint64(current)+advances > math.MaxUint32 {
 		return moerr.NewInternalErrorNoCtx("AUTO_INCREMENT epoch exhausted")
 	}
 	return nil
+}
+
+func renameColumnAdvancesAutoIncrEpoch(tableDef *plan.TableDef, req *api.AlterTableReq) bool {
+	if tableDef == nil || req.GetRenameCol() == nil {
+		return false
+	}
+	rename := req.GetRenameCol()
+	for _, col := range tableDef.Cols {
+		if col != nil && col.Seqnum == rename.SequenceNum && col.Typ.AutoIncr {
+			return true
+		}
+	}
+	return false
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
@@ -1774,18 +1787,24 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
 	}
-	var autoIncrResetCount uint64
-	for _, req := range reqs {
-		if req.GetKind() == api.AlterKind_UpdateAutoIncrement {
-			autoIncrResetCount++
-		}
-	}
-	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrResetCount); err != nil {
-		return err
-	}
 	// Prepare the complete transaction-owned state before any DDL mutation.
 	oldSource := tbl.source
 	oldPlanner := tbl.tableDef
+	tableDef := tbl.GetTableDef(ctx)
+	var autoIncrEpochAdvances uint64
+	for _, req := range reqs {
+		switch req.GetKind() {
+		case api.AlterKind_UpdateAutoIncrement:
+			autoIncrEpochAdvances++
+		case api.AlterKind_RenameColumn:
+			if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+				autoIncrEpochAdvances++
+			}
+		}
+	}
+	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrEpochAdvances); err != nil {
+		return err
+	}
 	if oldSource.Valid() {
 		defs, err := tbl.internalDefs()
 		if err != nil {
@@ -1832,7 +1851,10 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			case api.AlterKind_ReplaceDef:
 				// Rollback for ReplaceDef is handled by restoring defs
 			case api.AlterKind_RenameColumn:
-				// RenameColumn takes effect in form of ReplaceDef
+				// RenameColumn takes effect in form of ReplaceDef.
+				if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+					tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
+				}
 			case api.AlterKind_UpdateAutoIncrement:
 				tbl.extraInfo.AutoIncrOffset = oldAutoIncrOffset
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
@@ -1901,6 +1923,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			hasReplaceDef = true
 			re := req.GetRenameCol()
 			renameColMap[re.OldName] = re.NewName
+			if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+				tbl.extraInfo.AutoIncrEpoch++
+			}
 		case api.AlterKind_UpdateAutoIncrement:
 			tbl.extraInfo.AutoIncrOffset = req.GetUpdateAutoIncrement().GetOffset()
 			tbl.extraInfo.AutoIncrEpoch++

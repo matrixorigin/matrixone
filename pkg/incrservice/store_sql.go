@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -28,7 +29,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -44,7 +47,7 @@ func (c AutoColumn) getInsertSQL() string {
 		values(%d, '%s', %d, %d, %d)`,
 		incrTableName,
 		c.TableID,
-		sqlquote.EscapeString(c.ColName),
+		sqlquote.EscapeString(sqlcompat.ToLower(c.ColName)),
 		c.ColIndex,
 		c.Offset,
 		c.Step)
@@ -54,6 +57,30 @@ type sqlStore struct {
 	ls          lockservice.LockService
 	exec        executor.SQLExecutor
 	waitLogtail func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+// A failed visibility wait cannot roll back an independent allocation.
+// Keep the grant and its waiter, never the transaction or caller context.
+type pendingAllocation struct {
+	*executor.CommitVisibilityError
+	from, to uint64
+	wait     func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+func (g *pendingAllocation) Unwrap() error { return g.CommitVisibilityError }
+
+func (g pendingAllocation) await(ctx context.Context) error {
+	if g.wait == nil {
+		return &g
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseAllocate)
+	defer cancel()
+	if _, err := g.wait(ctx, g.CommitTS); err != nil {
+		// The previous error may still be held by another waiter.
+		g.CommitVisibilityError = &executor.CommitVisibilityError{CommitTS: g.CommitTS, Err: moerr.AttachCause(ctx, err)}
+		return &g
+	}
+	return nil
 }
 
 func NewSQLStore(
@@ -136,6 +163,8 @@ func (s *sqlStore) allocate(
 	var current, next, step uint64
 	independent := txnOp == nil
 
+	view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	fenced = fenced && txnOp == nil
 	fetchSQL := fmt.Sprintf(`select offset, step from %s where table_id = %d and col_name = '%s' for update`,
 		incrTableName,
 		tableID,
@@ -151,13 +180,12 @@ func (s *sqlStore) allocate(
 		opts = opts.WithEnableTrace().WithDisableWaitPaused()
 	}
 
-	retry := false
 	retryCnt := 3
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, timestamp.Timestamp{}, err
 		}
-		retry = false
+		retry := false
 		ok := false
 		var recheck *planRecheckError
 		err := s.exec.ExecTxn(
@@ -176,6 +204,11 @@ func (s *sqlStore) allocate(
 				if rows != 1 {
 					if err := ctx.Err(); err != nil {
 						return err
+					}
+					// A background reservation can outlive the table replaced
+					// by COPY or DELETE. A missing row invalidates its lease.
+					if fenced && rows == 0 {
+						return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 					}
 					accountID, err := defines.GetAccountId(ctx)
 					if err != nil {
@@ -203,6 +236,14 @@ func (s *sqlStore) allocate(
 					}
 				}
 
+				// ALTER updates both the allocator row and mo_tables. Check after
+				// FOR UPDATE (including any snapshot refresh), in this transaction
+				// and on every retry, before consuming even one successor ID.
+				if fenced {
+					if err := checkAllocationEpoch(ctx, te, tableID, view.epoch); err != nil {
+						return err
+					}
+				}
 				next, err = plan(current, step)
 				if err != nil {
 					if independent && !txnOp.Txn().IsPessimistic() &&
@@ -255,6 +296,17 @@ func (s *sqlStore) allocate(
 			},
 			opts)
 		if err != nil {
+			committed, durable := errors.AsType[*executor.CommitVisibilityError](err)
+			if ok && !opts.HasExistsTxn() && durable && !committed.CommitTS.IsEmpty() {
+				from, to := getNextRange(current, next, int(step))
+				grant := pendingAllocation{CommitVisibilityError: committed, from: from, to: to, wait: s.waitLogtail}
+				// The caller may have canceled during the executor's wait.
+				// Retry only visibility, even if the original error is retryable.
+				if err := grant.await(context.WithoutCancel(ctx)); err != nil {
+					return 0, 0, timestamp.Timestamp{}, err
+				}
+				return from, to, committed.CommitTS, nil
+			}
 			// An exact plan failure confirms a clean rollback before any
 			// write could validate the stale snapshot. Other retryable
 			// errors also require a new transaction.
@@ -297,6 +349,36 @@ func (s *sqlStore) allocate(
 		commitTs = snapshotTs
 	}
 	return from, to, commitTs, nil
+}
+
+func checkAllocationEpoch(ctx context.Context, te executor.TxnExecutor, tableID uint64, expected uint32) error {
+	res, err := te.Exec(fmt.Sprintf("select extra_info from mo_tables where rel_id = %d", tableID),
+		executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	var extra api.SchemaExtra
+	var found bool
+	res.ReadRows(func(n int, cols []*vector.Vector) bool {
+		if n == 0 {
+			return true
+		}
+		if found || n != 1 || cols[0].IsNull(0) {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			return false
+		}
+		found = true
+		err = extra.Unmarshal(cols[0].GetBytesAt(0))
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	if !found || extra.AutoIncrEpoch != expected {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return nil
 }
 
 func readSingleOffsetStep(res executor.Result) (current, step uint64, rows int) {
@@ -400,7 +482,43 @@ func (s *sqlStore) ForceSetOffset(
 	if err != nil {
 		return err
 	}
-	defer res.Close()
+	if res.AffectedRows != 1 {
+		res.Close()
+		return moerr.NewInternalErrorf(ctx, "incrservice: AUTO_INCREMENT column %s not found for table %d", colName, tableID)
+	}
+	res.Close()
+	return nil
+}
+
+// RenameColumn keeps the durable allocator identity tied to col_index. A
+// column name is mutable under INSTANT RENAME, while table_id and col_index
+// remain the physical slot used by the allocator and COPY lineage.
+func (s *sqlStore) RenameColumn(
+	ctx context.Context,
+	tableID uint64,
+	oldName, newName string,
+	colIndex int,
+	txnOp client.TxnOperator) error {
+	newName = sqlcompat.ToLower(newName)
+	opts := executor.Options{}.
+		WithDatabase(database).
+		WithTxn(txnOp)
+	if txnOp == nil {
+		opts = opts.WithWaitCommittedLogApplied().WithEnableTrace().WithDisableWaitPaused()
+	} else {
+		opts = opts.WithDisableIncrStatement()
+	}
+	res, err := s.exec.Exec(ctx, fmt.Sprintf(
+		"update %s set col_name = '%s' where table_id = %d and col_index = %d",
+		incrTableName, sqlquote.EscapeString(newName), tableID, colIndex), opts)
+	if err != nil {
+		return err
+	}
+	if res.AffectedRows != 1 {
+		res.Close()
+		return moerr.NewInternalErrorf(ctx, "allocator rename missed table %d column slot %d", tableID, colIndex)
+	}
+	res.Close()
 	return nil
 }
 
@@ -494,10 +612,16 @@ func (s *sqlStore) GetColumns(
 	// one-based (GenColumnsFromDefs); allocator col_index is zero-based.
 	// ADD/DROP COLUMN use COPY and create new allocator rows. An INPLACE
 	// rename retains the ordinal and durable key even for legacy rows.
-	fetchSQL := fmt.Sprintf(`select col_name, col_index, offset, step, %s as fake_pk_hidden, c.atttyp, lower(c.attname)
+	epochSQL := ""
+	_, readEpoch := ctx.Value(readAllocatorEpochKey{}).(bool)
+	if readEpoch {
+		epochSQL = fmt.Sprintf(", (select extra_info from mo_tables where rel_id = %d)", tableID)
+	}
+	fetchSQL := fmt.Sprintf(`select col_name, col_index, offset, step, %s as fake_pk_hidden, c.atttyp, lower(c.attname)%s
 		from %s left join mo_columns c on c.att_relname_id = %d and c.attnum = col_index + 1 and c.att_is_auto_increment = 1
 		where table_id = %d order by col_index`,
 		internalSQL,
+		epochSQL,
 		incrTableName,
 		policyTableID,
 		tableID)
@@ -524,6 +648,7 @@ func (s *sqlStore) GetColumns(
 	var steps []uint64
 	var onDemand []bool
 	var catalogNames []string
+	var epoch uint32
 	var decodeErr error
 	var internalFakePK bool
 	var internalRead bool
@@ -545,6 +670,13 @@ func (s *sqlStore) GetColumns(
 		offsets = append(offsets, executor.GetFixedRows[uint64](cols[2])...)
 		steps = append(steps, executor.GetFixedRows[uint64](cols[3])...)
 		for i := 0; i < rows; i++ {
+			if readEpoch && !cols[7].IsNull(uint64(i)) {
+				var extra api.SchemaExtra
+				if decodeErr = extra.Unmarshal(cols[7].GetBytesAt(i)); decodeErr != nil {
+					return false
+				}
+				epoch = extra.AutoIncrEpoch
+			}
 			var typ types.Type
 			if cols[5].IsNull(uint64(i)) {
 				// Preserve the legacy allocator policy when catalog metadata
@@ -572,6 +704,7 @@ func (s *sqlStore) GetColumns(
 			ColName:     colName,
 			ColIndex:    int(indexes[idx]),
 			catalogName: catalogNames[idx],
+			epoch:       epoch,
 			Offset:      offsets[idx],
 			Step:        steps[idx],
 			isInternal:  colName == catalog.FakePrimaryKeyColName && internalFakePK,

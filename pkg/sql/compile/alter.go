@@ -1208,7 +1208,7 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if *statementErr == nil && cleanup.c.proc.Ctx != nil {
 		*statementErr = cleanup.c.proc.Ctx.Err()
 	}
-	if *statementErr == nil || len(cleanup.tableIDs) == 0 {
+	if len(cleanup.tableIDs) == 0 {
 		return
 	}
 
@@ -1219,12 +1219,16 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 		ctx = context.WithoutCancel(ctx)
 	}
 	svc := incrservice.GetAutoIncrementService(cleanup.c.proc.GetService())
+	statementFailed := *statementErr != nil
 	var cleanupErr error
 	for _, tableID := range cleanup.tableIDs {
-		cleanupErr = errors.Join(
-			cleanupErr,
-			svc.DiscardOffsetReset(ctx, tableID, cleanup.c.proc.GetTxnOperator()),
-		)
+		var err error
+		if statementFailed {
+			err = svc.DiscardOffsetReset(ctx, tableID, cleanup.c.proc.GetTxnOperator())
+		} else {
+			err = incrservice.CommitOffsetReset(ctx, svc, tableID, cleanup.c.proc.GetTxnOperator())
+		}
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	if cleanupErr == nil {
 		return
@@ -1232,7 +1236,7 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if _, ok := (*statementErr).(*moerr.Error); ok {
 		cleanup.c.proc.Error(
 			ctx,
-			"alter.table.copy.discard.auto.increment.reset",
+			"alter.table.discard.auto.increment.reset",
 			zap.Error(cleanupErr),
 		)
 		return
@@ -2098,8 +2102,19 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
+	// CHECK enforcement COPY publishes the source allocator's durable high-water
+	// mark. Its AUTO_INCREMENT option is a minimum for that replacement. An
+	// explicit reset on other COPY paths can abandon the prior reservation.
+	if !checkEnforcementChanged(qry.TableDef, qry.CopyTableDef) {
+		for _, action := range qry.Actions {
+			if action.GetAlterAutoIncrement() != nil {
+				sourceAutoCols = nil
+				break
+			}
+		}
+	}
 	if err = c.reconcileAlterCopyAutoIncrement(
-		dbName, qry.TableDef.TblId, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
+		dbName, qry.TableDef, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
 	); err != nil {
 		return err
 	}
@@ -2457,13 +2472,27 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	return nil
 }
 
+// checkEnforcementChanged identifies a CHECK-enforcement replacement whose
+// allocator high-water mark must remain durable across the COPY boundary.
+func checkEnforcementChanged(source, replacement *plan.TableDef) bool {
+	if source == nil || replacement == nil {
+		return false
+	}
+	for _, check := range source.Checks {
+		if check != nil && source.CheckEnforced(check.Name) != replacement.CheckEnforced(check.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // reconcileAlterCopyAutoIncrement publishes allocator state for the temporary
 // table only after copied rows are visible in the ALTER transaction. Retained
 // source columns are matched by stable planner column ID, never by position or
 // a reused name.
 func (c *Compile) reconcileAlterCopyAutoIncrement(
 	dbName string,
-	srcTableID uint64,
+	source *plan.TableDef,
 	sourceNames map[int32]string,
 	copyDef *plan.TableDef,
 	newRel engine.Relation,
@@ -2485,10 +2514,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 
 	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	sourceOffsets := make(map[string]uint64)
+	preserveDurable := checkEnforcementChanged(source, copyDef)
 	if len(sourceNames) > 0 {
 		sql := fmt.Sprintf(
 			"select col_index, offset from mo_catalog.mo_increment_columns where table_id = %d",
-			srcTableID,
+			source.TblId,
 		)
 		result, err := c.runSqlWithResultAndOptions(
 			sql,
@@ -2506,7 +2536,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 				offsets := vector.MustFixedColWithTypeCheck[uint64](cols[1])
 				for i := 0; i < rows; i++ {
 					if name, ok := sourceNames[colIndexes[i]]; ok {
-						sourceOffsets[name] = offsets[i]
+						offset := offsets[i]
+						if !preserveDurable {
+							offset = incrservice.AlterCopyOffset(svc, source.TblId, source.AutoIncrEpoch, colIndexes[i], offset)
+						}
+						sourceOffsets[name] = offset
 					}
 				}
 				return true
@@ -2515,39 +2549,18 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	}
 
 	tableID := newRel.GetTableID(c.proc.Ctx)
+	updates := make([]incrservice.AutoColumnOffset, 0, len(autoCols))
+	batchOffsets := incrservice.SupportsBatch(svc)
 	for _, col := range autoCols {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return err
 		}
-		colIdent := quoteAlterCopyIdentifier(col.ColName)
-		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
-			colIdent,
-			quoteAlterCopyTableName(dbName, copyDef.Name),
-		)
-		result, err := c.runSqlWithResultAndOptions(
-			maxSQL,
-			NoAccountId,
-			executor.StatementOption{}.WithDisableLog(),
-		)
+		name := sqlcompat.ToLower(col.ColName)
+		effectiveOffset, err := c.getAlterAutoIncrementOffset(dbName, copyDef.Name, col.ColName,
+			max(copyDef.AutoIncrOffset, sourceOffsets[name]))
 		if err != nil {
-			result.Close()
 			return err
 		}
-		var copiedMax uint64
-		func() {
-			defer result.Close()
-			result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-				if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-					copiedMax = executor.GetFixedRows[uint64](cols[0])[0]
-				}
-				return false
-			})
-		}()
-
-		name := sqlcompat.ToLower(col.ColName)
-		effectiveOffset := max(copyDef.AutoIncrOffset, copiedMax, sourceOffsets[name])
 		if err := incrservice.ValidateAutoColumnOffset(
 			c.proc.Ctx,
 			types.T(copyDef.Cols[col.ColIndex].Typ.Id),
@@ -2555,13 +2568,18 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		); err != nil {
 			return err
 		}
-		if err := svc.SetOffset(
-			c.proc.Ctx,
-			tableID,
-			col.ColName,
-			effectiveOffset,
-			c.proc.GetTxnOperator(),
-		); err != nil {
+		update := incrservice.AutoColumnOffset{ColName: col.ColName, Offset: effectiveOffset}
+		if batchOffsets {
+			updates = append(updates, update)
+		} else {
+			if err := incrservice.SetOffsets(c.proc.Ctx, svc, tableID, []incrservice.AutoColumnOffset{update}, c.proc.GetTxnOperator()); err != nil {
+				return err
+			}
+			cleanup.track(tableID)
+		}
+	}
+	if batchOffsets {
+		if err := incrservice.SetOffsets(c.proc.Ctx, svc, tableID, updates, c.proc.GetTxnOperator()); err != nil {
 			return err
 		}
 		cleanup.track(tableID)
@@ -2593,6 +2611,8 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	}
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	defer cleanup.finish(&err)
 
 	qry := s.Plan.GetDdl().GetAlterTable()
 
@@ -2608,16 +2628,16 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		return s.doAlterTable(c)
+		return s.doAlterTable(c, cleanup)
 	}
 
 	if qry.AlterPartition == nil {
 		switch qry.AlgorithmType {
 		case plan.AlterTable_COPY:
-			return s.doAlterTable(c)
+			return s.doAlterTable(c, cleanup)
 		default:
 			// alter primary table
-			if err := s.doAlterTable(c); err != nil {
+			if err := s.doAlterTable(c, cleanup); err != nil {
 				return err
 			}
 
@@ -2812,7 +2832,7 @@ func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
 	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
 }
 
-func (s *Scope) doAlterTable(c *Compile) error {
+func (s *Scope) doAlterTable(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 
 	var err error
@@ -2821,7 +2841,7 @@ func (s *Scope) doAlterTable(c *Compile) error {
 		// so its catalog statements are executed inside AlterTableCopy.
 		return s.AlterTableCopy(c)
 	} else {
-		err = s.AlterTableInplace(c)
+		err = s.alterTableInplace(c, cleanup)
 	}
 	if err != nil {
 		return err

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -36,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -103,9 +105,8 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		te := mock_executor.NewMockTxnExecutor(ctrl)
 		commitTS := timestamp.Timestamp{PhysicalTime: 17}
 		expectDeleteSQL(t, exec, te, 1, commitTS, nil)
-		// The waiter belongs to this synctest bubble. The production
-		// timestamp waiter pools channels across transactions, which cannot
-		// cross bubble boundaries when this test runs with -count > 1.
+		// Keep the visibility dependency inside this bubble. The production
+		// timestamp waiter pools channels globally across tests and iterations.
 		applied := make(chan struct{})
 		waitStarted := make(chan timestamp.Timestamp, 2)
 		store := &sqlStore{exec: exec, waitLogtail: func(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
@@ -136,7 +137,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		require.True(t, guarded, "cleanup retired an unapplied delete")
 		require.Len(t, waitStarted, 1)
 		require.Equal(t, commitTS, <-waitStarted)
-		_, err := s.getCommittedTableCache(t.Context(), 42)
+		_, err := s.acquireTableCacheForEpoch(t.Context(), 42, 0, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
 		// The first wait times out at the cleanup budget. The second attempt
@@ -149,7 +150,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		pending := s.mu.destroyed[42].commitTS
 		s.mu.Unlock()
 		require.Equal(t, commitTS, pending)
-		_, err = s.getCommittedTableCache(t.Context(), 42)
+		_, err = s.acquireTableCacheForEpoch(t.Context(), 42, 0, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
 		close(applied)
@@ -763,7 +764,7 @@ func TestSQLStoreSetOffset(t *testing.T) {
 	sqlExecutor := executor.NewMemExecutor2(
 		func(sql string) (executor.Result, error) {
 			executedSQLs = append(executedSQLs, sql)
-			return executor.Result{}, nil
+			return executor.Result{AffectedRows: 1}, nil
 		},
 		txnOp,
 	)
@@ -791,7 +792,7 @@ func TestSQLStoreSetOffsetEscapesColumnNameLiteral(t *testing.T) {
 	sqlExecutor := executor.NewMemExecutor2(
 		func(sql string) (executor.Result, error) {
 			executedSQLs = append(executedSQLs, sql)
-			return executor.Result{}, nil
+			return executor.Result{AffectedRows: 1}, nil
 		},
 		nil,
 	)
@@ -826,6 +827,41 @@ func TestSQLStoreSetOffsetReturnsExecError(t *testing.T) {
 	}
 
 	require.ErrorIs(t, s.SetOffset(ctx, 10, "auto_col", 99, nil), expected)
+}
+
+func TestSQLStoreForceSetOffsetAndRenameColumnAffectedRowsCheck(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 12)
+	for _, affected := range []uint64{0, 2} {
+		t.Run("affected_rows", func(t *testing.T) {
+			sqlExecutor := executor.NewMemExecutor2(
+				func(string) (executor.Result, error) {
+					return executor.Result{AffectedRows: affected}, nil
+				},
+				nil,
+			)
+			s := &sqlStore{exec: sqlExecutor}
+			err := s.ForceSetOffset(ctx, 10, "auto_col", 99, nil)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "not found")
+
+			err = s.RenameColumn(ctx, 10, "auto_col", "new_col", 0, nil)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "allocator rename missed")
+		})
+	}
+
+	var renamedSQL string
+	sqlExecutor := executor.NewMemExecutor2(
+		func(sql string) (executor.Result, error) {
+			renamedSQL = sql
+			return executor.Result{AffectedRows: 1}, nil
+		},
+		nil,
+	)
+	s := &sqlStore{exec: sqlExecutor}
+	require.NoError(t, s.RenameColumn(ctx, 10, "İD", "NewİD", 2, nil))
+	require.Contains(t, renamedSQL, "set col_name = 'newid'")
+	require.Contains(t, renamedSQL, "where table_id = 10 and col_index = 2")
 }
 
 func TestSQLStoreGetColumnsMarksInternalFakePK(t *testing.T) {
@@ -1109,12 +1145,10 @@ func TestSQLStoreOptimisticMixedBatchOverflow(t *testing.T) {
 						return err
 					})
 				store := &sqlStore{exec: exec, ls: &testLockService{}}
-				a := newValueAllocator(sid, store)
+				a := newValueAllocator(ctx, sid, store)
 				defer a.close()
-				col, err := newColumnCache(ctx, sid, 1,
-					AutoColumn{ColName: "id", Step: 1, onDemand: true},
-					Config{}, true, a, owner)
-				require.NoError(t, err)
+				col := newColumnCache(sid, AutoColumn{ColName: "id", Step: 1, onDemand: true}, Config{}, true, a)
+				require.NoError(t, col.reserve(ctx, 1, owner))
 				vec := vector.NewVec(types.T_int8.ToType())
 				defer vec.Free(mp)
 				require.NoError(t, vector.AppendFixed(vec, int8(0), true, mp))
@@ -1169,7 +1203,7 @@ func TestSQLStoreTraceEnabledRetirementProgress(t *testing.T) {
 				}
 				return executor.Result{AffectedRows: 1}, nil
 			}, &testTxnOperator{})}
-		a := newValueAllocator(sid, store).(*allocator)
+		a := newValueAllocator(ctx, sid, store).(*allocator)
 		defer a.close()
 		err = a.updateMinValue(ctx, 1, "id", 5, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
@@ -1196,4 +1230,241 @@ func TestSQLStoreTraceEnabledRetirementProgress(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(10), from)
 	})
+}
+
+func TestAllocateAfterReplacementDropsRow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	te := mock_executor.NewMockTxnExecutor(ctrl)
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error { return fn(te) })
+	te.EXPECT().Txn().Return(&testTxnOperator{})
+	te.EXPECT().Exec("select offset, step from mo_increment_columns where table_id = 42 and col_name = 'id' for update", gomock.Any()).Return(executor.Result{}, nil)
+	_, _, _, err := (&sqlStore{exec: exec}).Allocate(WithAutoIncrementEpoch(t.Context(), 2, nil), 42, "id", 1, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+}
+
+func TestAllocateChecksLockedCatalogEpoch(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		epoch   uint32
+		missing bool
+	}{
+		{"stale", 0, false},
+		{"missing table", 1, true},
+		{"matching", 1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			exec := mock_executor.NewMockSQLExecutor(ctrl)
+			te := mock_executor.NewMockTxnExecutor(ctrl)
+			op := &testTxnOperator{commitTS: timestamp.Timestamp{PhysicalTime: 7}}
+			exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error { return fn(te) })
+			te.EXPECT().Txn().Return(op)
+			mp := mpool.MustNewZero()
+			locked := te.EXPECT().Exec("select offset, step from mo_increment_columns where table_id = 42 and col_name = 'id' for update", gomock.Any()).DoAndReturn(
+				func(string, executor.StatementOption) (executor.Result, error) {
+					res := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{49}))
+					require.NoError(t, executor.AppendFixedRows(res, 1, []uint64{1}))
+					return res.GetResult(), nil
+				})
+			checked := te.EXPECT().Exec("select extra_info from mo_tables where rel_id = 42", gomock.Any()).After(locked).DoAndReturn(
+				func(string, executor.StatementOption) (executor.Result, error) {
+					if tt.missing {
+						return executor.Result{}, nil
+					}
+					res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+					res.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendBytesRows(res, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+					return res.GetResult(), nil
+				})
+			match := tt.epoch == 1 && !tt.missing
+			if match {
+				te.EXPECT().Exec(gomock.Any(), gomock.Any()).After(checked).DoAndReturn(
+					func(sql string, _ executor.StatementOption) (executor.Result, error) {
+						require.Equal(t, "update mo_increment_columns set offset = 10049 where table_id = 42 and col_name = 'id' and offset = 49", strings.Join(strings.Fields(sql), " "))
+						return executor.Result{AffectedRows: 1}, nil
+					})
+			}
+			ctx := WithAutoIncrementEpoch(t.Context(), tt.epoch, nil)
+			from, to, _, err := (&sqlStore{exec: exec}).Allocate(ctx, 42, "id", 10000, nil)
+			if match {
+				require.NoError(t, err)
+				require.Equal(t, uint64(50), from)
+				require.Equal(t, uint64(10050), to)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func expectIndependentGetColumns(exec *mock_executor.MockSQLExecutor, accountID uint32, result executor.Result) {
+	exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+			var err error
+			if !strings.HasPrefix(sql, "select col_name, col_index, offset, step,") || opts.HasExistsTxn() {
+				err = errors.New("expected an independent GetColumns transaction")
+			} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				err = moerr.NewInvalidInput(ctx, "txn operation context deadline not set")
+			} else if id, accountErr := defines.GetAccountId(ctx); accountErr != nil || id != accountID {
+				err = errors.New("GetColumns lost the caller's account ID")
+			}
+			if err != nil {
+				result.Close()
+				return executor.Result{}, err
+			}
+			return result, nil
+		})
+}
+
+func TestSQLStoreColdBuildGetColumnsDeadline(t *testing.T) {
+	const accountID = 12
+	ctx := defines.AttachAccountId(t.Context(), accountID)
+	exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+	// An empty result lets the cold build finish after the independent read.
+	expectIndependentGetColumns(exec, accountID, executor.Result{})
+	s := NewIncrService("", &sqlStore{exec: exec}, Config{})
+	defer s.Close()
+
+	_, err := s.GetLastAllocateTS(ctx, 42, 1, nil, "id")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+}
+
+func TestColdReservationSurvivesCommitVisibilityError(t *testing.T) {
+	t.Run("detached wait succeeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testReservationVisibility(t, false) })
+	})
+	t.Run("retry after detached wait fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testReservationVisibility(t, true) })
+	})
+}
+
+func testReservationVisibility(t *testing.T, failWait bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 12), defaultAllocateTimeout+10*time.Second)
+	defer cancel()
+	commitTS := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 1}
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	te := mock_executor.NewMockTxnExecutor(ctrl)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	cols := executor.NewMemResult([]types.Type{
+		types.T_varchar.ToType(), types.T_int32.ToType(), types.T_uint64.ToType(), types.T_uint64.ToType(),
+		types.T_bool.ToType(), types.T_varbinary.ToType(), types.T_varchar.ToType(),
+	}, mp)
+	cols.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(cols, 0, []string{"id"}))
+	require.NoError(t, executor.AppendFixedRows(cols, 1, []int32{0}))
+	require.NoError(t, executor.AppendFixedRows(cols, 2, []uint64{49}))
+	require.NoError(t, executor.AppendFixedRows(cols, 3, []uint64{1}))
+	require.NoError(t, executor.AppendFixedRows(cols, 4, []bool{false}))
+	typ := types.T_int64.ToType()
+	raw, err := typ.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, executor.AppendBytesRows(cols, 5, [][]byte{raw}))
+	require.NoError(t, executor.AppendStringRows(cols, 6, []string{"id"}))
+	expectIndependentGetColumns(exec, 12, cols.GetResult())
+	locked, lockMP := newOffsetStepResult(t, [][]uint64{{49}}, [][]uint64{{1}})
+	defer mpool.DeleteMPool(lockMP)
+	epoch := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+	epoch.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendBytesRows(epoch, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+	gomock.InOrder(
+		te.EXPECT().Txn().Return(&testTxnOperator{}),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(locked, nil),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(epoch.GetResult(), nil),
+		te.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(sql string, _ executor.StatementOption) (executor.Result, error) {
+			if !strings.Contains(sql, "set offset = 10049") {
+				return executor.Result{}, errors.New("unexpected allocation")
+			}
+			return executor.Result{AffectedRows: 1}, nil
+		}),
+	)
+	committed := make(chan struct{})
+	returnWaitError := make(chan struct{})
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+			if !opts.WaitCommittedLogApplied() || opts.HasExistsTxn() {
+				return errors.New("expected an independent allocation with a visibility wait")
+			}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				return moerr.NewInvalidInput(ctx, "txn operation context deadline not set")
+			}
+			if err := fn(te); err != nil {
+				return err
+			}
+			close(committed)
+			// Advance to the allocator's deadline while publication remains blocked.
+			<-ctx.Done()
+			<-returnWaitError
+			err := ctx.Err()
+			if err != context.DeadlineExceeded {
+				return errors.New("expected the allocation visibility wait to time out")
+			}
+			return &executor.CommitVisibilityError{CommitTS: commitTS, Err: err}
+		})
+	var waits atomic.Int32
+	waitErr := errors.New("logtail temporarily unavailable")
+	store := &sqlStore{exec: exec, waitLogtail: func(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+		if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || !ts.Equal(commitTS) {
+			return timestamp.Timestamp{}, errors.New("visibility retry needs a fresh deadline and the original commit timestamp")
+		}
+		if waits.Add(1) == 1 && failWait {
+			return timestamp.Timestamp{}, waitErr
+		}
+		return ts, nil
+	}}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+	defer s.Close()
+	release := sync.OnceFunc(func() { close(returnWaitError) })
+	defer release()
+	leader, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.GetLastAllocateTS(leader, 0, 1, nil, "id")
+		done <- err
+	}()
+	select {
+	case <-committed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waiter := waitForEpochPublication(t, ctx, s, "id")
+	stop()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	release()
+	if failWait {
+		err := <-waiter
+		require.ErrorIs(t, err, waitErr)
+		var visibility *executor.CommitVisibilityError
+		require.ErrorAs(t, err, &visibility)
+		require.Equal(t, commitTS, visibility.CommitTS)
+	} else {
+		require.NoError(t, <-waiter)
+	}
+	require.Equal(t, int32(1), waits.Load())
+	ts, err := s.GetLastAllocateTS(ctx, 0, 1, nil, "id")
+	require.NoError(t, err)
+	require.Equal(t, commitTS, ts)
+	require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	if failWait {
+		require.Equal(t, int32(2), waits.Load())
+	} else {
+		require.Equal(t, int32(1), waits.Load())
+	}
+	require.Zero(t, mp.CurrNB())
+	require.Zero(t, lockMP.CurrNB())
 }

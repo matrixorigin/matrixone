@@ -53,6 +53,19 @@ func TestValidateAutoIncrEpochAdvance(t *testing.T) {
 	require.Error(t, validateAutoIncrEpochAdvance(math.MaxUint32-1, 2))
 }
 
+func TestRenameColumnAdvancesAutoIncrEpoch(t *testing.T) {
+	def := &pbplan.TableDef{Cols: []*pbplan.ColDef{
+		{Name: "id", Seqnum: 3, Typ: pbplan.Type{AutoIncr: true}},
+		{Name: "v", Seqnum: 4},
+	}}
+	require.True(t, renameColumnAdvancesAutoIncrEpoch(def, api.NewRenameColumnReq(0, 1, "id", "id2", 3)))
+	require.True(t, renameColumnAdvancesAutoIncrEpoch(def, api.NewRenameColumnReq(0, 1, "id2", "id", 3)),
+		"ABA renames must advance again even when the original name returns")
+	require.False(t, renameColumnAdvancesAutoIncrEpoch(def, api.NewRenameColumnReq(0, 1, "v", "v2", 4)))
+	require.False(t, renameColumnAdvancesAutoIncrEpoch(def, api.NewRenameColumnReq(0, 1, "id", "id2", 4)))
+	require.False(t, renameColumnAdvancesAutoIncrEpoch(nil, api.NewRenameColumnReq(0, 1, "id", "id2", 3)))
+}
+
 func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	t.Run("matching production tuple is encoded", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)

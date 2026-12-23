@@ -89,7 +89,7 @@ func ReclaimUnusedOffset(
 func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) (uint64, bool) {
 	col.RLock()
 	defer col.RUnlock()
-	if (!col.committed && !allowUncommitted) || col.retired || col.allocating || col.overflow || col.col.Step != 1 {
+	if (!col.committed && !allowUncommitted) || col.retired || col.allocation != nil || col.pending != nil || col.overflow || col.col.Step != 1 {
 		return persisted, false
 	}
 	orig := persisted

@@ -1,0 +1,193 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAutoIncrementAlterCopyRenameAndUnicodeLiveSQL(t *testing.T) {
+	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
+	if cluster != nil {
+		defer func() {
+			if closeErr := cluster.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}()
+	}
+	require.NoError(t, err)
+
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	defer db.Close()
+
+	const testDB = "auto_incr_alter_live_r4"
+
+	verifyClean := func(ctx context.Context) {
+		t.Helper()
+		var dbCount, tblCount int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", testDB,
+		).Scan(&dbCount))
+		require.Zero(t, dbCount, "residual test database %s remained", testDB)
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ?", testDB,
+		).Scan(&tblCount))
+		require.Zero(t, tblCount, "residual test tables in %s remained", testDB)
+	}
+
+	runOnce := func(run int) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		conn2, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn2.Close()
+
+		execOn := func(c *sql.Conn, q string) {
+			t.Helper()
+			_, err := c.ExecContext(ctx, q)
+			require.NoError(t, err, "run %d failed SQL: %s", run, q)
+		}
+		queryIDs := func(c *sql.Conn, q string) []uint64 {
+			t.Helper()
+			rows, err := c.QueryContext(ctx, q)
+			require.NoError(t, err, "run %d query failed: %s", run, q)
+			defer rows.Close()
+			var out []uint64
+			for rows.Next() {
+				var v uint64
+				require.NoError(t, rows.Scan(&v))
+				out = append(out, v)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+
+		execOn(conn, "DROP DATABASE IF EXISTS "+testDB)
+		execOn(conn, "CREATE DATABASE "+testDB)
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer stop()
+			if _, dropErr := db.ExecContext(cleanupCtx, "DROP DATABASE IF EXISTS "+testDB); dropErr != nil {
+				t.Errorf("run %d cleanup drop database failed: %v", run, dropErr)
+			}
+		}()
+		execOn(conn, "USE "+testDB)
+		execOn(conn2, "USE "+testDB)
+
+		// 1a. Partitioned table + comments containing " partition by " / " cluster by " + Unicode İ under COPY AUTO_INCREMENT.
+		execOn(conn, "CREATE TABLE copy_part_t ("+
+			"id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT 'col partition by cluster by İ', "+
+			"v INT"+
+			") COMMENT='table partition by hash(id) cluster by (id) İ' "+
+			"PARTITION BY HASH(id) PARTITIONS 2")
+		execOn(conn, "INSERT INTO copy_part_t (v) VALUES (1)")
+		execOn(conn, "ALTER TABLE copy_part_t ADD COLUMN extra INT, AUTO_INCREMENT = 500")
+		execOn(conn, "INSERT INTO copy_part_t (v, extra) VALUES (2, 20)")
+		require.Equal(t, []uint64{1, 500}, queryIDs(conn, "SELECT id FROM copy_part_t ORDER BY id"))
+
+		// 1b. Clustered table + comments containing " cluster by " / " partition by " + Unicode İ under COPY AUTO_INCREMENT.
+		execOn(conn, "CREATE TABLE copy_cluster_t ("+
+			"id BIGINT AUTO_INCREMENT COMMENT 'col cluster by partition by İ', "+
+			"v INT"+
+			") COMMENT='table cluster by (id) partition by İ' "+
+			"CLUSTER BY (id)")
+		execOn(conn, "INSERT INTO copy_cluster_t (v) VALUES (1)")
+		execOn(conn, "ALTER TABLE copy_cluster_t ADD COLUMN extra INT, AUTO_INCREMENT = 700")
+		execOn(conn, "INSERT INTO copy_cluster_t (v, extra) VALUES (2, 20)")
+		require.Equal(t, []uint64{1, 700}, queryIDs(conn, "SELECT id FROM copy_cluster_t ORDER BY id"))
+
+		// 2. ADD COLUMN FIRST + INSTANT RENAME COLUMN (verifies TAE SeqNum check passes and allocator slot matches).
+		execOn(conn, "CREATE TABLE seqnum_t (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+		execOn(conn, "INSERT INTO seqnum_t (v) VALUES (10)")
+		execOn(conn, "ALTER TABLE seqnum_t ADD COLUMN x INT FIRST")
+		execOn(conn, "ALTER TABLE seqnum_t RENAME COLUMN id TO k")
+		execOn(conn, "INSERT INTO seqnum_t (x, v) VALUES (1, 20)")
+		execOn(conn, "ALTER TABLE seqnum_t AUTO_INCREMENT = 500")
+		execOn(conn, "INSERT INTO seqnum_t (x, v) VALUES (2, 30)")
+		require.Equal(t, []uint64{1, 2, 500}, queryIDs(conn, "SELECT k FROM seqnum_t ORDER BY k"))
+
+		// 3. Chained RENAME COLUMN id TO a, RENAME COLUMN a TO b in a single ALTER TABLE.
+		execOn(conn, "CREATE TABLE chained_t (x INT, id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+		execOn(conn, "INSERT INTO chained_t (x, v) VALUES (1, 10)")
+		execOn(conn, "ALTER TABLE chained_t RENAME COLUMN id TO a, RENAME COLUMN a TO b")
+		execOn(conn, "INSERT INTO chained_t (x, v) VALUES (2, 20)")
+		execOn(conn, "ALTER TABLE chained_t AUTO_INCREMENT = 300")
+		execOn(conn, "INSERT INTO chained_t (x, v) VALUES (3, 30)")
+		require.Equal(t, []uint64{1, 2, 300}, queryIDs(conn, "SELECT b FROM chained_t ORDER BY b"))
+
+		// 4. Repeated-rename rollback preserves committed resident cache and concurrent snapshot visibility.
+		execOn(conn, "CREATE TABLE rollback_t (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+		execOn(conn, "INSERT INTO rollback_t (v) VALUES (10)")
+		tx, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "ALTER TABLE rollback_t RENAME COLUMN id TO a")
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "ALTER TABLE rollback_t RENAME COLUMN a TO b")
+		require.NoError(t, err)
+
+		// Concurrent connection must still read the committed column name "id" and its next auto-increment value.
+		var snapNext uint64
+		require.NoError(t, conn2.QueryRowContext(ctx, "SELECT internal_auto_increment(?, ?)", testDB, "rollback_t").Scan(&snapNext))
+		require.Equal(t, uint64(2), snapNext)
+
+		require.NoError(t, tx.Rollback())
+		execOn(conn, "INSERT INTO rollback_t (v) VALUES (20)")
+		execOn(conn, "ALTER TABLE rollback_t AUTO_INCREMENT = 400")
+		execOn(conn, "INSERT INTO rollback_t (v) VALUES (30)")
+		require.Equal(t, []uint64{1, 2, 400}, queryIDs(conn, "SELECT id FROM rollback_t ORDER BY id"))
+
+		// 5. Unicode İ (U+0130) column name: CurrentValue via internal_auto_increment + INSTANT rename + reset.
+		execOn(conn, "CREATE TABLE unicode_t (pk INT PRIMARY KEY, `İD` BIGINT AUTO_INCREMENT, v INT)")
+		execOn(conn, "INSERT INTO unicode_t (pk, v) VALUES (1, 10)")
+		var gotNext uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT internal_auto_increment(?, ?)", testDB, "unicode_t").Scan(&gotNext))
+		require.Equal(t, uint64(2), gotNext)
+
+		execOn(conn, "ALTER TABLE unicode_t RENAME COLUMN `İD` TO `NewİD`")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT internal_auto_increment(?, ?)", testDB, "unicode_t").Scan(&gotNext))
+		require.Equal(t, uint64(2), gotNext)
+
+		execOn(conn, "ALTER TABLE unicode_t AUTO_INCREMENT = 600")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT internal_auto_increment(?, ?)", testDB, "unicode_t").Scan(&gotNext))
+		require.Equal(t, uint64(600), gotNext)
+
+		execOn(conn, "INSERT INTO unicode_t (pk, v) VALUES (2, 20)")
+		require.Equal(t, []uint64{1, 600}, queryIDs(conn, "SELECT `NewİD` FROM unicode_t ORDER BY pk"))
+	}
+
+	for run := 1; run <= 2; run++ {
+		t.Run(fmt.Sprintf("run_%d", run), func(t *testing.T) {
+			runOnce(run)
+			checkCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			verifyClean(checkCtx)
+		})
+	}
+}

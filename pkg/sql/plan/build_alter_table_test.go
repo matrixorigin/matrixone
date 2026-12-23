@@ -26,10 +26,125 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+func newAutoIncrementAlterOptimizer() *MockOptimizer {
+	mock := NewMockOptimizer(false)
+	mock.ctxt.objects["auto_incr_t"] = &ObjectRef{
+		SchemaName: "constraint_test",
+		ObjName:    "auto_incr_t",
+	}
+	mock.ctxt.tables["auto_incr_t"] = &TableDef{
+		TableType: catalog.SystemOrdinaryRel,
+		TblId:     24532,
+		Name:      "auto_incr_t",
+		Cols: []*ColDef{
+			{
+				ColId:   0,
+				Name:    "id",
+				Primary: true,
+				Typ: plan.Type{
+					Id:       int32(types.T_uint64),
+					AutoIncr: true,
+				},
+				Default: &plan.Default{},
+			},
+			{
+				ColId:   1,
+				Name:    "v",
+				Typ:     plan.Type{Id: int32(types.T_int32)},
+				Default: &plan.Default{},
+			},
+		},
+		Pkey: &plan.PrimaryKeyDef{
+			PkeyColName: "id",
+			Cols:        []uint64{0},
+			Names:       []string{"id"},
+		},
+	}
+	return mock
+}
+
+func TestAlterTableAutoIncrementPlan(t *testing.T) {
+	for _, tc := range []struct {
+		sql        string
+		wantOffset uint64
+		wantCopy   bool
+	}{
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 100;`, wantOffset: 99},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 0;`, wantOffset: 0},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 100, ALGORITHM = COPY;`, wantOffset: 99, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t ADD COLUMN c int, AUTO_INCREMENT = 100;`, wantOffset: 99, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t MODIFY COLUMN v BIGINT FIRST, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t CHANGE COLUMN v payload BIGINT, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := buildSingleStmt(newAutoIncrementAlterOptimizer(), t, tc.sql)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			if tc.wantCopy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+				require.Equal(t, tc.wantOffset, alter.CopyTableDef.AutoIncrOffset)
+				require.Len(t, alter.Actions, 1)
+				require.Equal(t, tc.wantOffset, alter.Actions[0].GetAlterAutoIncrement().NewOffset)
+				copied := DeepCopyPlan(p)
+				require.Equal(t, tc.wantOffset,
+					copied.GetDdl().GetAlterTable().Actions[0].GetAlterAutoIncrement().NewOffset)
+				return
+			}
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Len(t, alter.Actions, 1)
+			require.Equal(t, tc.wantOffset, alter.Actions[0].GetAlterAutoIncrement().NewOffset)
+			copied := DeepCopyPlan(p)
+			require.NotEmpty(t, alter.RawSQL)
+			require.Equal(t, alter.RawSQL, copied.GetDdl().GetAlterTable().RawSQL)
+			require.Equal(t, tc.wantOffset,
+				copied.GetDdl().GetAlterTable().Actions[0].GetAlterAutoIncrement().NewOffset)
+		})
+	}
+}
+
+func TestReviewAutoIncrementNoUserColumn(t *testing.T) {
+	for _, suffix := range []string{"", ", algorithm=copy", ", comment='keep'", ", add column extra int"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].Typ.AutoIncr = false
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t auto_increment=10"+suffix)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		for _, a := range alter.Actions {
+			require.Nil(t, a.GetAlterAutoIncrement())
+		}
+		switch suffix {
+		case ", add column extra int":
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			require.NotNil(t, FindColumn(alter.CopyTableDef.Cols, "extra"))
+		case ", comment='keep'":
+			require.Len(t, alter.Actions, 1)
+			require.Equal(t, "keep", alter.Actions[0].GetAlterComment().NewComment)
+		default:
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Empty(t, alter.Actions)
+		}
+	}
+}
+
+func TestReviewRenameAutoIncrementCopy(t *testing.T) {
+	for _, options := range []string{"rename column id to k, auto_increment=500", "auto_increment=500, rename column id to k"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].OriginName = "id"
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t "+options)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+		require.True(t, FindColumn(alter.CopyTableDef.Cols, "k").Typ.AutoIncr)
+		require.Equal(t, uint64(499), alter.CopyTableDef.AutoIncrOffset)
+		require.Contains(t, alter.InsertTmpDataSql, "`id`")
+	}
+}
 
 func TestAlterTable1(t *testing.T) {
 	//sql := "ALTER TABLE t1 ADD (d TIMESTAMP, e INT not null);"
@@ -1098,4 +1213,147 @@ func TestAlterPrimaryKeyDropControls(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildAlterTableCopyAutoIncrementStructuralDDL(t *testing.T) {
+	const (
+		tableComment = "contains partition by and cluster by İ marker"
+		colComment   = "col partition by hash(x) cluster by (y) İ"
+	)
+	for _, tc := range []struct {
+		name        string
+		partitioned bool
+		clustered   bool
+		unicodeCol  bool
+	}{
+		{name: "partitioned", partitioned: true},
+		{name: "clustered", clustered: true},
+		{name: "partitioned_clustered_comment_unicode", partitioned: true, clustered: true, unicodeCol: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			tbl := mock.ctxt.tables["auto_incr_t"]
+			tbl.Cols[0].OriginName = "id"
+			tbl.Cols[0].Comment = colComment
+			tbl.Cols[1].OriginName = "v"
+			if tc.unicodeCol {
+				tbl.Cols[1].Name = "i_partition by_cluster by"
+				tbl.Cols[1].OriginName = "İ_partition by_cluster by"
+			}
+			tbl.Defs = append(tbl.Defs, &plan.TableDef_DefType{
+				Def: &plan.TableDef_DefType_Properties{
+					Properties: &plan.PropertiesDef{
+						Properties: []*plan.Property{
+							{Key: catalog.SystemRelAttr_Comment, Value: tableComment},
+						},
+					},
+				},
+			})
+			if tc.partitioned {
+				tbl.Partition = &plan.Partition{}
+				mock.CurrentContext().GetProcess().Base.PartitionService = &partitionMetadataTestService{
+					meta: partition.PartitionMetadata{
+						Method:      partition.PartitionMethod_Hash,
+						Description: "hash(id)",
+						Partitions:  make([]partition.Partition, 2),
+					},
+				}
+			}
+			if tc.clustered {
+				tbl.ClusterBy = &plan.ClusterByDef{Name: "id"}
+			}
+
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 500, ALGORITHM = COPY;")
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+
+			stmt, err := mysql.ParseOne(context.Background(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err, "rendered COPY DDL must parse cleanly: %s", alter.CreateTmpTableSql)
+			defer stmt.Free()
+			createStmt, ok := stmt.(*tree.CreateTable)
+			require.True(t, ok)
+
+			var gotAutoIncr uint64
+			var gotComment string
+			for _, opt := range createStmt.Options {
+				switch o := opt.(type) {
+				case *tree.TableOptionAutoIncrement:
+					gotAutoIncr = o.Value
+				case *tree.TableOptionComment:
+					gotComment = o.Comment
+				}
+			}
+			require.Equal(t, uint64(500), gotAutoIncr, "DDL: %s", alter.CreateTmpTableSql)
+			require.Equal(t, tableComment, gotComment, "table comment must not be corrupted: %s", alter.CreateTmpTableSql)
+			if tc.partitioned {
+				require.NotNil(t, createStmt.PartitionOption)
+			}
+			if tc.clustered {
+				require.NotNil(t, createStmt.ClusterByOption)
+			}
+			if tc.unicodeCol {
+				foundUnicode := false
+				for _, def := range createStmt.Defs {
+					if colDef, ok := def.(*tree.ColumnTableDef); ok && colDef.Name.ColNameOrigin() == "İ_partition by_cluster by" {
+						foundUnicode = true
+					}
+				}
+				require.True(t, foundUnicode, "Unicode identifier corrupted in DDL: %s", alter.CreateTmpTableSql)
+			}
+		})
+	}
+}
+
+func TestAlterRenameColumnPreservesPhysicalSeqnumForTAE(t *testing.T) {
+	mock := newAutoIncrementAlterOptimizer()
+	// Simulate ADD COLUMN FIRST: logical index 0 has Seqnum=9, while AUTO_INCREMENT
+	// column "id" sits at logical index 1 with physical TAE Seqnum=3.
+	mock.ctxt.tables["auto_incr_t"].Cols = []*ColDef{
+		{
+			ColId:      99,
+			Seqnum:     9,
+			Name:       "x",
+			OriginName: "x",
+			Typ:        plan.Type{Id: int32(types.T_int32)},
+			Default:    &plan.Default{},
+		},
+		{
+			ColId:      7,
+			Seqnum:     3,
+			Name:       "id",
+			OriginName: "id",
+			Primary:    true,
+			Typ: plan.Type{
+				Id:       int32(types.T_uint64),
+				AutoIncr: true,
+			},
+			Default: &plan.Default{},
+		},
+	}
+	mock.ctxt.tables["auto_incr_t"].Pkey = &plan.PrimaryKeyDef{
+		PkeyColName: "id",
+		Cols:        []uint64{7},
+		Names:       []string{"id"},
+	}
+
+	p, err := buildSingleStmt(mock, t,
+		"ALTER TABLE constraint_test.auto_incr_t RENAME COLUMN id TO a, RENAME COLUMN a TO b;")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+
+	var renames []*plan.AlterRenameColumn
+	for _, action := range alter.Actions {
+		if rc := action.GetAlterRenameColumn(); rc != nil {
+			renames = append(renames, rc)
+		}
+	}
+	require.Len(t, renames, 2)
+	require.Equal(t, "id", renames[0].OldName)
+	require.Equal(t, "a", renames[0].NewName)
+	require.Equal(t, int32(3), renames[0].SequenceNum, "must carry physical ColDef.Seqnum for TAE ApplyAlterTable")
+	require.Equal(t, "a", renames[1].OldName)
+	require.Equal(t, "b", renames[1].NewName)
+	require.Equal(t, int32(3), renames[1].SequenceNum, "chained rename must retain physical ColDef.Seqnum for TAE")
 }
