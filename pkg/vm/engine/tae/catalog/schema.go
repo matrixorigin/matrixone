@@ -250,6 +250,12 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		if targetCol.SeqNum != uint16(rename.SequenceNum) {
 			return moerr.NewInternalErrorNoCtxf("unmatched seqnumn: %d != %d", targetCol.SeqNum, rename.SequenceNum)
 		}
+		if targetCol.AutoIncrement {
+			if s.Extra.AutoIncrEpoch == math.MaxUint32 {
+				return moerr.NewInternalErrorNoCtx("AUTO_INCREMENT epoch exhausted")
+			}
+			s.Extra.AutoIncrEpoch++
+		}
 		targetCol.Name = rename.NewName
 		s.NameMap[targetCol.Name] = targetCol.Idx
 		s.Extra.ColumnChanged = true
