@@ -541,32 +541,42 @@ func TestDAATSyntheticLoadedDocLenFallback(t *testing.T) {
 }
 
 func TestDAATOuterAndPhraseDFScratchBudget(t *testing.T) {
-	checkDAATPhraseDFBudget(t, 8, 4, 8)
+	checkDAATPhraseDFBudget(t, 8, 4, 8, false, "")
 }
 
 func TestDAATOuterAndPhraseDFThreadBudget(t *testing.T) {
-	checkDAATPhraseDFBudget(t, 2, 2, 2)
+	checkDAATPhraseDFBudget(t, 2, 2, 2, false, "")
 }
 
-func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int) {
+func TestDAATStreamPhraseDFThreadBudget(t *testing.T) {
+	checkDAATPhraseDFBudget(t, 9, 8, 2, true, "")
+	// Three prefix cursors limit the outer scans to five. Four DF walks fit.
+	checkDAATPhraseDFBudget(t, 9, 5, 2, true, " +北京 +上海 +南京")
+}
+
+func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream bool, prefixes string) {
 	t.Helper()
 	segments := make([]*Segment, nseg)
 	for si := range segments {
 		segments[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
-			{int64(2 * si), strings.Repeat("hot ", 100+si) + "narrow pair", nil},
+			{int64(2 * si), strings.Repeat("hot ", 100+si) + "narrow pair 北京市 上海市 南京市", nil},
 			{int64(2*si + 1), "unrelated", nil},
 		}))
 	}
 	idx := NewIndex(segments, nil)
 	idx.threadsSearch = nseg
-	pattern := `+"` + strings.TrimSpace(strings.Repeat("hot ", wideSlots)) + `" +"narrow pair"`
+	pattern := `+"` + strings.TrimSpace(strings.Repeat("hot ", wideSlots)) + `" +"narrow pair"` + prefixes
 	q := parseDAATTestQuery(t, pattern, ParserDefault, true)
-	require.Equal(t, workers, idx.daatWorkers(q))
 	require.Equal(t, nseg, idx.phraseDFWorkers(q.must[1].phrase))
 	gs := idx.newGlobalStats()
-	gs.parallelPhraseDF = true
-	gs.phraseDFReserved = workers - 1
-	gs.phraseDFSlots = daatPhraseSlots(q)
+	if stream {
+		require.Equal(t, workers, gs.streamDAATWorkers(q))
+	} else {
+		require.Equal(t, workers, idx.daatWorkers(q))
+		gs.parallelPhraseDF = true
+		gs.phraseDFReserved = workers - 1
+		gs.phraseDFSlots = daatPhraseSlots(q)
+	}
 
 	synctest.Test(t, func(t *testing.T) {
 		outer, count := make(chan struct{}), make(chan struct{})
@@ -620,8 +630,11 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int) {
 		synctest.Wait()
 		require.Equal(t, workers*wideSlots, before)
 		require.Equal(t, (workers-1)*wideSlots, during)
-		require.Equal(t, 1, inner)
-		require.LessOrEqual(t, workers-1+inner, nseg)
+		if stream {
+			require.Equal(t, 8, workers-1+inner)
+		} else {
+			require.Equal(t, 1, inner)
+		}
 		require.LessOrEqual(t, during+2*inner, 32)
 		require.True(t, ok)
 		require.Equal(t, nseg, df)
@@ -629,6 +642,25 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int) {
 
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 		want := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, nil)
+		if stream {
+			stop := errors.New("stop stream")
+			calls := 0
+			err := idx.StreamQuery([]byte(pattern), true, ParserDefault, algo, nil, false, func(*vectorindex.SearchOutput) error {
+				calls++
+				return stop
+			})
+			require.ErrorIs(t, err, stop)
+			require.Equal(t, 1, calls)
+			got, emit := collectStream(t)
+			require.NoError(t, idx.StreamQuery([]byte(pattern), true, ParserDefault, algo, nil, false, emit))
+			require.Len(t, want, nseg)
+			require.Len(t, got, nseg)
+			for _, hit := range want {
+				require.Contains(t, got, hit.Pk)
+				require.Equal(t, hit.Score, got[hit.Pk.(int64)])
+			}
+			continue
+		}
 		got, err := idx.SearchBoolean(q, algo, math.MaxInt32, nil)
 		require.NoError(t, err)
 		require.Len(t, got, nseg)

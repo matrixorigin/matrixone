@@ -283,6 +283,7 @@ type globalStats struct {
 	// worker releases its scratch on a cache miss before the DF walk starts.
 
 	parallelPhraseDF bool
+	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
 	phraseDFReserved int
 	phraseDFSlots    int
 	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
@@ -544,11 +545,14 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 		if gs.phraseDFReserved == 0 {
 			workers = idx.phraseDFWorkers(slots)
 		} else if len(slots) > 1 && exactPhraseSlots(slots) {
-			// Reserve both a thread and the widest clause's position buffers
-			// for each other outer scan. The caller can always count inline.
-			workers = max(1, min(idx.phraseWorkers(slots),
-				idx.positionWorkers(gs.phraseDFSlots))-gs.phraseDFReserved)
+			workers = min(idx.phraseWorkers(slots), idx.positionWorkers(gs.phraseDFSlots))
 		}
+		// Apply the stream ceiling before reserving a thread and position
+		// buffers for each peer. The initiating scan can count inline.
+		if gs.phraseDFLimit > 0 {
+			workers = min(workers, gs.phraseDFLimit)
+		}
+		workers = max(1, workers-gs.phraseDFReserved)
 	}
 	if scratch != nil && !singleExact {
 		scratch.close()
@@ -1053,6 +1057,16 @@ func (idx *Index) collectPhraseSegment(top *phraseTopK, si int, slots []phraseSl
 	}, mkAllow(seg, filter), offer)
 }
 
+func (gs *globalStats) streamDAATWorkers(q BoolQuery) int {
+	idx := gs.idx
+	gs.phraseDFLimit = idx.streamWorkers()
+	workers := min(gs.phraseDFLimit, idx.daatWorkers(q))
+	gs.parallelPhraseDF = true
+	gs.phraseDFReserved = workers - 1
+	gs.phraseDFSlots = daatPhraseSlots(q)
+	return workers
+}
+
 // streamBoolean emits live, WHERE-admitted matches in bounded batches.
 func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, sink *streamSink) error {
 	if idx.globalN == 0 {
@@ -1060,10 +1074,7 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 	}
 	gs := idx.newGlobalStats()
 	if idx.admitsPrefixCursors(q) && isDAATBoolean(q) {
-		workers := min(idx.streamWorkers(), idx.daatWorkers(q))
-		gs.parallelPhraseDF = true
-		gs.phraseDFReserved = workers - 1
-		gs.phraseDFSlots = daatPhraseSlots(q)
+		workers := gs.streamDAATWorkers(q)
 		return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
 			seg := idx.segments[si]
 			allow := idx.daatAllow(si, filter)

@@ -284,6 +284,7 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 	// Pass 1: distinct live phrase df (filter-independent, matching SearchPhrase's df).
 	gs := idx.newGlobalStats()
 	gs.parallelPhraseDF = true
+	gs.phraseDFLimit = idx.streamWorkers()
 	df := gs.phraseDf(slots)
 	if df == 0 {
 		return nil
@@ -291,7 +292,7 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 	idf2 := float32(idfSquared(idx.globalN, df))
 
 	// Pass 2: score + stream each live, WHERE-admitted match.
-	workers := min(idx.streamWorkers(), idx.phraseWorkers(slots))
+	workers := min(gs.phraseDFLimit, idx.phraseWorkers(slots))
 	return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
 		seg := idx.segments[si]
 		allow := mkAllow(seg, filter)
