@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 
@@ -232,4 +233,58 @@ func (p *daatPrefixPhrase) count(s *daatPositionScratch, stop func() bool) int {
 	}
 	lists[0], lists[p.anchor] = lists[p.anchor], lists[0]
 	return countPhrasePositions(lists[0].positions, lists[0].off, lists[1:])
+}
+
+// A single scoring phrase needs its live DF before the first heap push.
+// Keep one bounded batch per worker during that parallel count. Sparse
+// phrases can then replay the hits in dense order without opening the
+// postings twice. On overflow only the DF is reused by the ordered scan.
+func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilter, gs *globalStats, workers int, h *topKHeap) bool {
+	const batchSize = 64
+	type batch struct {
+		df   int
+		hits [batchSize]docTf // ord holds the packed segment/ordinal key
+	}
+	batches := make([]batch, workers)
+	fanOutSegments(len(idx.segments), workers, func(w, si int) {
+		b := &batches[w]
+		idx.segments[si].visitPhrase(c.phrase, func(ord int64, tf int) {
+			if !idx.isLive(si, ord) {
+				return
+			}
+			if b.df < batchSize {
+				b.hits[b.df] = docTf{segKey(si, ord), tf}
+			}
+			b.df++
+		})
+	})
+	df, overflow := 0, false
+	for i := range batches {
+		df += batches[i].df
+		overflow = overflow || batches[i].df > batchSize
+	}
+	if overflow {
+		// All workers have joined and the ranked scan has not started.
+		gs.phraseDfCache[slotsKey(c.phrase)] = df
+		return false
+	}
+	hits := make([]docTf, 0, df)
+	for i := range batches {
+		hits = append(hits, batches[i].hits[:batches[i].df]...)
+	}
+	slices.SortFunc(hits, func(a, b docTf) int { return cmp.Compare(a.ord, b.ord) })
+	idf := idfSquared(gs.n, df)
+	last := -1
+	var allow Membership
+	for _, hit := range hits {
+		si, ord := splitSegKey(hit.ord)
+		if si != last {
+			allow, last = mkAllow(idx.segments[si], filter), si
+		}
+		if allowed(allow, ord) {
+			score := 0 + c.weight*idx.segments[si].scoreTerm(algo, float64(hit.tf), idf, ord, gs.avgDocLen)
+			h.Push(hit.ord, -score)
+		}
+	}
+	return true
 }

@@ -1171,6 +1171,9 @@ func (idx *Index) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, filter *
 		// DF pass runs in parallel, after releasing the scan's positions.
 		gs.prefixDFWorkers = workers
 		h := newTopKHeap(k, idx.globalN)
+		if c, ok := singleBooleanPhrase(q); ok && idx.collectPrefixPhrase(c, algo, filter, gs, workers, h) {
+			return idx.mergeTopK([]*topKHeap{h}, k)
+		}
 		for si, seg := range idx.segments {
 			seg.scanBooleanDAATInto(q, algo, idx.daatAllow(si, filter), gs, h, si)
 		}

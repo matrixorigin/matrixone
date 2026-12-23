@@ -175,6 +175,11 @@ func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Me
 }
 
 func singleTopKPhrase(q BoolQuery) (clause, bool) {
+	c, ok := singleBooleanPhrase(q)
+	return c, ok && (exactPhraseSlots(c.phrase) || isLonePrefixPhrase(c.phrase))
+}
+
+func singleBooleanPhrase(q BoolQuery) (clause, bool) {
 	if len(q.must)+len(q.should) != 1 || len(q.mustNot) != 0 || len(q.adjust) != 0 {
 		return clause{}, false
 	}
@@ -183,7 +188,7 @@ func singleTopKPhrase(q BoolQuery) (clause, bool) {
 		clauses = q.should
 	}
 	c := clauses[0]
-	return c, c.kind == clausePhrase && (exactPhraseSlots(c.phrase) || isLonePrefixPhrase(c.phrase))
+	return c, c.kind == clausePhrase
 }
 
 // A positive finite weight preserves the ordering of the unscaled factors.

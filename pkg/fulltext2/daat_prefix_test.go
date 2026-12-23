@@ -323,3 +323,51 @@ func TestDAATPrefixStreamQuery(t *testing.T) {
 	require.Empty(t, gs.phraseDfCache)
 	require.Equal(t, len(want), gs.phraseDf(q.must[0].phrase))
 }
+
+// The acceptance suite also needs coverage of compound Boolean queries.
+// Keep an explicit Boolean operand so the ranked query exercises mixed DAAT.
+func TestDAATWikiBooleanPrefix(t *testing.T) {
+	q := parseDAATTestQuery(t, "+分布式计算项目Foldin* -zzexcluded", ParserGojieba, true)
+	seg := buildDAATTestSegment(t, ParserGojieba, []daatTestDoc{
+		{1, "分布式计算项目Folding", nil},
+		{2, "分布式计算项目Folding zzexcluded", nil},
+		{3, "分布式计算项目Folder", nil},
+	})
+	idx := NewIndex([]*Segment{seg}, nil)
+	_, mixed := positionalPrefixWorkers(q)
+	require.True(t, mixed)
+	_, single := singleTopKPhrase(q)
+	require.False(t, single)
+	require.True(t, idx.admitsPrefixCursors(q) && positionalPrefixesFit(q, idx.segments, nil))
+	got, err := idx.SearchBoolean(q, BM25, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, int64(1), got[0].Pk)
+	assertDAATResults(t, densePrefixRanked(t, idx, q, BM25, 10, nil), got)
+}
+
+func TestDAATPrefixReplayBoundary(t *testing.T) {
+	for _, n := range []int{64, 65} {
+		docs := make([]daatTestDoc, n)
+		for i := range docs {
+			docs[i] = daatTestDoc{int64(i + 1), "foo bark", nil}
+		}
+		docs[n-1].text = "foo bark foo bark"
+		seg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, docs))
+		idx := NewIndex([]*Segment{seg}, nil)
+		q := prefixBoolean(prefixPhraseCases(t)[1].slots)
+		q.should, q.must = q.must, nil
+		gs := idx.newGlobalStats()
+		h := newTopKHeap(3, idx.globalN)
+		require.Equal(t, n == 64, idx.collectPrefixPhrase(q.should[0], TfIdf, nil, gs, 1, h))
+		if n > 64 {
+			require.Zero(t, h.Len())
+			require.Equal(t, n, gs.phraseDfCache[slotsKey(q.should[0].phrase)])
+		}
+		got, err := idx.SearchBoolean(q, TfIdf, 3, nil)
+		require.NoError(t, err)
+		want := densePrefixRanked(t, idx, q, TfIdf, 3, nil)
+		require.Equal(t, pkslice(want), pkslice(got))
+		assertDAATResults(t, want, got)
+	}
+}
