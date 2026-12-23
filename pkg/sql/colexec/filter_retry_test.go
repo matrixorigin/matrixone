@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -138,6 +139,19 @@ func TestFilterRetry(t *testing.T) {
 			require.False(t, r.Postpone(proc, 0, tc.err, tc.expr, &failingExecutor{err: tc.err, warns: tc.warn}, rows(1), nil), name)
 			require.Equal(t, []int{0, 1}, order, name)
 		}
+	})
+	t.Run("invalid pattern", func(t *testing.T) {
+		_, err := regexp.Compile("[")
+		var r FilterRetry
+		r.Begin(2)
+		require.True(t, r.Postpone(proc, 0, err, column, &failingExecutor{err: err}, rows(1), nil))
+	})
+	t.Run("allocations", func(t *testing.T) {
+		require.LessOrEqual(t, testing.AllocsPerRun(10, func() {
+			var r FilterRetry
+			r.Begin(8)
+			r.Begin(8)
+		}), 2.0)
 	})
 	require.False(t, outer.Warned(), "the check for warnings must not add one")
 }

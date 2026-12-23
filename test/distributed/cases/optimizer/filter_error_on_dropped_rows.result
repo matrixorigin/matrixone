@@ -116,6 +116,16 @@ select id, e from labels where regexp_instr('x', if(e = 'z', '[', 'x')) > 0 and 
 1  ¦  x  𝄀
 2  ¦  y  𝄀
 4  ¦  x
+select id, e from labels where 'x' regexp if(e = 'z', '[', 'x') and e <> 'z' order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
+select id, e from labels where regexp_like('x', if(e = 'z', '[', 'x')) and e <> 'z' order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
+1  ¦  x  𝄀
+2  ¦  y  𝄀
+4  ¦  x
 select id, e from labels where regexp_instr('x', if(e + 0 = 3, '[', 'x')) > 0 and id + 0 <> 3 order by id;
 ➤ id[4,32,0]  ¦  e[1,1,0]  𝄀
 1  ¦  x  𝄀

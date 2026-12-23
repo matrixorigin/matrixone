@@ -1,6 +1,6 @@
 -- A filter that cannot be evaluated for a row, such as abs() of the smallest
--- BIGINT, fails the query only when the row passes all other filters of the same
--- scan or filter step. In which order the filters run must not matter.
+-- BIGINT, must not fail the query when another filter of the same scan or filter
+-- step drops the row, whichever of the two runs first.
 drop database if exists filter_error_on_dropped_rows_bvt;
 create database filter_error_on_dropped_rows_bvt;
 use filter_error_on_dropped_rows_bvt;
@@ -69,6 +69,8 @@ show count(*) warnings;
 create table labels (id int primary key, e enum('x', 'y', 'z'), st set('a', 'b', 'c'), n bigint);
 insert into labels values (1, 'x', 'a', 1), (2, 'y', 'a,c', 2), (3, 'z', 'b', 1000), (4, 'x', 'c', 3);
 select id, e from labels where regexp_instr('x', if(e = 'z', '[', 'x')) > 0 and e <> 'z' order by id;
+select id, e from labels where 'x' regexp if(e = 'z', '[', 'x') and e <> 'z' order by id;
+select id, e from labels where regexp_like('x', if(e = 'z', '[', 'x')) and e <> 'z' order by id;
 select id, e from labels where regexp_instr('x', if(e + 0 = 3, '[', 'x')) > 0 and id + 0 <> 3 order by id;
 select id, st from labels where regexp_instr('x', if(st = 'b', '[', 'x')) > 0 and st <> 'b' order by id;
 select id from labels where cast(n as tinyint) > 0 and id + 0 <> 3 order by id;

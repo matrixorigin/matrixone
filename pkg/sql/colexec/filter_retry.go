@@ -15,6 +15,8 @@
 package colexec
 
 import (
+	"errors"
+	"regexp/syntax"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -27,9 +29,11 @@ import (
 
 // FilterRetry is the evaluation order of an operator's filters. The order is
 // the given one until a filter fails on a row's value. That filter then moves
-// behind the others and is evaluated again on the rows they leave, so it fails
-// the query only for a row that passes all other filters. It stays behind for
-// the later batches, which likely hold such rows too.
+// behind the others and is evaluated again on the rows they leave. So a single
+// failing filter fails the query only for a row that passes all others. If
+// several fail, each on a row that only another failing one would drop, the
+// query fails, as it does in any order. A failed filter stays behind for the
+// later batches, which likely hold such rows too.
 //
 // The operator must narrow the batch only after a successful evaluation.
 type FilterRetry struct {
@@ -47,9 +51,9 @@ func (r *FilterRetry) Reset() { r.order = r.order[:0] }
 // changes the returned slice.
 func (r *FilterRetry) Begin(n int) []int {
 	if len(r.order) != n {
-		r.order, r.failedAt = r.order[:0], r.failedAt[:0]
+		r.order, r.failedAt = slices.Grow(r.order[:0], n)[:n], slices.Grow(r.failedAt[:0], n)[:n]
 		for i := range n {
-			r.order, r.failedAt = append(r.order, i), append(r.failedAt, -1)
+			r.order[i], r.failedAt[i] = i, -1
 		}
 		r.failed = false
 	} else if r.failed {
@@ -105,7 +109,9 @@ func (r *FilterRetry) Postpone(
 func isRowValueError(err error) bool {
 	code, ok := moerr.GetMoErrCode(err)
 	if !ok {
-		return false
+		// REGEXP and most regexp functions return the parser's error.
+		var pattern *syntax.Error
+		return errors.As(err, &pattern)
 	}
 	switch code {
 	case moerr.ErrDivByZero, moerr.ErrOutOfRange, moerr.ErrDataTruncated, moerr.ErrInvalidArg,
@@ -119,8 +125,8 @@ func isRowValueError(err error) bool {
 }
 
 // canEvaluateAgain reports whether expr reads a column, and whether it has no
-// effect besides its result. An error of an expression without a column does
-// not depend on the rows.
+// effect besides its result. An error of an expression that reads no column
+// does not depend on the rows.
 func canEvaluateAgain(expr *plan.Expr) (readsColumn, again bool) {
 	if expr == nil {
 		return false, false
