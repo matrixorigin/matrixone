@@ -32,6 +32,7 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -53,7 +54,14 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	if tenantInfo != nil {
 		tenantId = tenantInfo.GetTenantID()
 	}
-	incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	suppressFallbackAccounting := execCtx.suppressFallbackRollbackAccounting &&
+		plan2.IsInstantAddCopyFallback(execErr)
+	if !suppressFallbackAccounting && plan2.IsInstantAddCopyFallback(execErr) {
+		execErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+	}
+	if !suppressFallbackAccounting {
+		incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	}
 	/*
 		Cases    | set Autocommit = 1/0 | BEGIN statement |
 		---------------------------------------------------
@@ -81,6 +89,9 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		sessionRollsBackTxnOnError(ses, execErr)
 	txnErr := ses.GetTxnHandler().Rollback(execCtx)
 	if txnErr != nil {
+		if suppressFallbackAccounting {
+			incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+		}
 		ses.Error(execCtx.reqCtx, execErr.Error())
 		// A nested fatal error may already have sealed the cleanup owner. Keep
 		// the original typed failure for the client instead of masking it with
@@ -93,7 +104,9 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, txnErr)
 		return txnErr
 	}
-	logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	if !suppressFallbackAccounting {
+		logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	}
 	return execErr
 }
 
@@ -625,6 +638,21 @@ func (th *TxnHandler) nextTxnIsolationSnapshot() (pbtxn.TxnIsolation, bool) {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return th.nextTxnIsolation, th.hasNextTxnIsolation
+}
+
+func (th *TxnHandler) restoreNextTxnIsolation(isolation pbtxn.TxnIsolation, has bool) {
+	if th == nil {
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if has {
+		th.nextTxnIsolation = isolation
+		th.hasNextTxnIsolation = true
+		return
+	}
+	th.nextTxnIsolation = 0
+	th.hasNextTxnIsolation = false
 }
 
 // txnIsolationUnsafe returns the isolation override for the transaction being
