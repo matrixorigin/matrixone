@@ -3750,3 +3750,32 @@ func TestNormalizePrepareParamRefsNormalizesStringDomainSource(t *testing.T) {
 	require.Equal(t, int32(2), executable.GetP().Pos)
 	require.Equal(t, int32(2), witnessCopy.GetP().Pos, "witness copy must use the same zero-based ordinal as the executable tree")
 }
+
+// Filters derived from a DNF with equal costs keep the order they are derived
+// in, so planning the same query again must derive them in the same order.
+func TestDNFDerivedFilterOrderIsStable(t *testing.T) {
+	const query = `select sum(l_extendedprice) from lineitem, part
+where (p_partkey = l_partkey and p_brand = 'Brand#12' and p_container = 'SM CASE' and p_size = 1
+       and l_quantity = 1 and l_shipmode = 'AIR' and l_shipinstruct = 'NONE')
+   or (p_partkey = l_partkey and p_brand = 'Brand#23' and p_container = 'MED BAG' and p_size = 2
+       and l_quantity = 2 and l_shipmode = 'RAIL' and l_shipinstruct = 'COLLECT COD')`
+	scanFilters := func() map[string][]string {
+		stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, query)
+		require.NoError(t, err)
+		filters := make(map[string][]string)
+		for _, node := range stmt.GetQuery().Nodes {
+			if node.NodeType == plan.Node_TABLE_SCAN {
+				for _, filter := range node.FilterList {
+					filters[node.TableDef.Name] = append(filters[node.TableDef.Name], filter.String())
+				}
+			}
+		}
+		return filters
+	}
+	want := scanFilters()
+	require.Len(t, want["part"], 3)
+	require.Len(t, want["lineitem"], 3)
+	for range 20 {
+		require.Equal(t, want, scanFilters())
+	}
+}

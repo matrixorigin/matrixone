@@ -1024,7 +1024,7 @@ func buildGeneratedFkSharedLockTarget(
 			return nil, nil, nil, plan.Type{}, false, false, moerr.NewInternalErrorf(
 				builder.GetContext(), "missing foreign-key column for %s", fk.Name)
 		}
-		if !isSelfRef && !foreignKeyTimeTypesCanMatch(cCol.Typ, pCol.Typ) {
+		if !foreignKeyTypesCanMatch(cCol.Typ, pCol.Typ, isSelfRef) {
 			return nil, nil, nil, plan.Type{}, false, false, nil
 		}
 		referencedNames[i] = pCol.Name
@@ -1465,7 +1465,7 @@ func appendRecomputedGeneratedParentFkCheck(
 				lExpr := GetColExpr(cCol.Typ, leftRelPos, posByID[childColID])
 				rExpr := GetColExpr(pCol.Typ, rightKeyRelPos, int32(i))
 				lExpr.GetCol().Name, rExpr.GetCol().Name = cCol.Name, pCol.Name
-				if !isSelfRef && !foreignKeyTimeTypesCanMatch(cCol.Typ, pCol.Typ) {
+				if !foreignKeyTypesCanMatch(cCol.Typ, pCol.Typ, isSelfRef) {
 					joinConds[i] = MakeFalseExpr()
 					continue
 				}
