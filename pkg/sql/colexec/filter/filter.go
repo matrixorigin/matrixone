@@ -98,11 +98,12 @@ func (filter *Filter) Prepare(proc *process.Process) (err error) {
 
 	filter.ctr.allExecutors = append(filter.ctr.allExecutors, filter.ctr.runtimeExecutors...)
 	filter.ctr.allExecutors = append(filter.ctr.allExecutors, filter.ctr.executors...)
+	filter.ctr.retry.Reset()
 
 	return
 }
 
-func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
+func (filter *Filter) Call(proc *process.Process) (_ vm.CallResult, err error) {
 	analyzer := filter.OpAnalyzer
 	if filter.ctr.rejectWithoutInput {
 		filter.ctr.subjectReuseAdmissionDone = true
@@ -142,11 +143,14 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	rows := filter.ctr.predBitmap(proc)
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
-	for i := range filter.ctr.allExecutors {
+	order := filter.ctr.retry.Begin(len(filter.ctr.allExecutors))
+	defer filter.ctr.retry.FirstError(&err)
+	for pos := 0; pos < len(order); pos++ {
+		i := order[pos]
 		if filterBat.IsEmpty() {
 			break
 		}
-		if firstInvocation && !filter.OwnsConstantCastWarnings && i >= len(filter.ctr.runtimeExecutors) {
+		if firstInvocation && !filter.OwnsConstantCastWarnings && i >= len(filter.ctr.runtimeExecutors) && !filter.ctr.retry.Retried(i) {
 			staticIndex := i - len(filter.ctr.runtimeExecutors)
 			executor := colexec.ReuseFilterExpressionExecutor(filter.FilterExprs[staticIndex], filter.ctr.executors[staticIndex], filterBat.RowCount())
 			filter.ctr.executors[staticIndex] = executor
@@ -156,6 +160,10 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 		var vec *vector.Vector
 		vec, err = filter.ctr.allExecutors[i].Eval(proc, []*batch.Batch{filterBat}, nil)
 		if err != nil {
+			if filter.postpone(proc, pos, i, err, filterBat, nil) {
+				pos--
+				continue
+			}
 			return vm.CancelResult, err
 		}
 
@@ -211,6 +219,15 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 		result.Batch = filterBat
 	}
 	return result, nil
+}
+
+// postpone moves filter i, which failed at position pos, behind the others if
+// they may drop the row it failed on. An assertion reports its violation as an
+// error and is never postponed.
+func (filter *Filter) postpone(proc *process.Process, pos, i int, err error, bat *batch.Batch, mask *bitmap.Bitmap) bool {
+	static := i - len(filter.ctr.runtimeExecutors)
+	return static >= 0 && !filter.IsAssert &&
+		filter.ctr.retry.Postpone(proc, pos, err, filter.FilterExprs, len(filter.ctr.runtimeExecutors), filter.ctr.allExecutors[i], bat, mask)
 }
 
 // predBitmap returns the filter's scratch bitmap for one predicate's TRUE

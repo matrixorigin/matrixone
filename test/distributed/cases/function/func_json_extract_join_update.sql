@@ -16,6 +16,10 @@ select id, json_extract(doc, '$.a') is null as a_is_sql_null,
     json_unquote(json_extract(doc, '$.b')) as b
 from docs where id < 4 order by id;
 
+-- Issue #33637: same-arm paths must honor the CASE selection.
+select id, case when id < 4 then concat(json_unquote(json_extract(doc, '$.a')), '|', json_unquote(json_extract(doc, '$.b'))) end as v from docs order by id;
+select id, case when id = 4 then concat(json_unquote(json_extract(doc, '$.a')), '|', json_unquote(json_extract(doc, '$.b'))) end as v from docs order by id;
+
 -- Both projections can read the same document. Row 4 still joins but its
 -- malformed document is masked by both CASE branches.
 update tasks t join docs d on t.id = d.id
