@@ -15,6 +15,9 @@
 package objectio
 
 import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -108,4 +111,41 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 		benchExactScan(b, mp, []*vector.Vector{key, payload}, typs,
 			[]ExactScanPredicate{{Column: 0, Type: scaled, Op: ExactScanGE, Value: 250}}, false)
 	})
+	// TPC-H Q6: a date range that keeps part of the rows, then a range and a
+	// bound over dictionary-coded columns of 11 and 50 values.
+	date := types.T_date.ToType()
+	decimal := types.New(types.T_decimal64, 15, 2)
+	for _, share := range []uint64{100, 27, 12} {
+		b.Run(fmt.Sprintf("q6-dict/%d%%", share), func(b *testing.B) {
+			shipdate := vector.NewVec(date, mp)
+			b.Cleanup(func() { shipdate.Free(mp) })
+			discount, quantity := vector.NewVec(decimal, mp), vector.NewVec(decimal, mp)
+			r := rand.New(rand.NewPCG(1, 2))
+			for range 8192 {
+				if err := errors.Join(
+					vector.AppendFixed(shipdate, types.Date(r.IntN(100)), false, mp),
+					vector.AppendFixed(discount, types.Decimal64(r.IntN(11)), false, mp),
+					vector.AppendFixed(quantity, types.Decimal64(100*(1+r.IntN(50))), false, mp)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			columns := []*vector.Vector{shipdate}
+			for _, flat := range []*vector.Vector{discount, quantity} {
+				coded := vector.NewVec(decimal, mp)
+				if ok, err := vector.EncodeDict(coded, flat, mp); err != nil || !ok {
+					b.Fatal(ok, err)
+				}
+				flat.Free(mp)
+				b.Cleanup(func() { coded.Free(mp) })
+				columns = append(columns, coded)
+			}
+			benchExactScan(b, mp, columns, []types.Type{date, decimal, decimal}, []ExactScanPredicate{
+				{Column: 0, Type: date, Op: ExactScanGE, Value: 0},
+				{Column: 0, Type: date, Op: ExactScanLT, Value: share},
+				{Column: 1, Type: decimal, Op: ExactScanGE, Value: 5},
+				{Column: 1, Type: decimal, Op: ExactScanLE, Value: 7},
+				{Column: 2, Type: decimal, Op: ExactScanLT, Value: 2400},
+			}, true)
+		})
+	}
 }
