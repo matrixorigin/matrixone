@@ -520,6 +520,20 @@ func appendRangeSpillRow(dst **batch.Batch, src *batch.Batch, row int, mp *mpool
 	return nil
 }
 
+// Replay and object reads can carry different logical type metadata
+// (e.g. collation). Preserve each batch's schema. An EOB is signalled
+// before any column is appended, so flush and retry the very same row.
+func appendMergedSpillRow(dst **batch.Batch, src *batch.Batch, row int, mp *mpool.MPool, flush func() error) error {
+	err := appendRangeSpillRow(dst, src, row, mp)
+	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return appendRangeSpillRow(dst, src, row, mp)
+}
+
 func mergeRangeSpillRuns(
 	ctx context.Context,
 	input *rangeSpillFile,
@@ -610,7 +624,7 @@ func mergeRangeSpillRunPair(
 		if left.exhausted || (right != nil && !right.exhausted && rightTS.LT(&leftTS)) {
 			selected = right
 		}
-		if err := appendRangeSpillRow(&out, selected.bat, selected.row, mp); err != nil {
+		if err := appendMergedSpillRow(&out, selected.bat, selected.row, mp, flush); err != nil {
 			return err
 		}
 		if err := selected.next(); err != nil {
@@ -798,7 +812,7 @@ func mergeRangeSpillRunPairByPrimaryKey(
 			rangeSpillRowLessByPrimaryKey(right, pkIdx, left, pkIdx, rightPacker, leftPacker)) {
 			selected = right
 		}
-		if err := appendRangeSpillRow(&out, selected.bat, selected.row, mp); err != nil {
+		if err := appendMergedSpillRow(&out, selected.bat, selected.row, mp, flush); err != nil {
 			return err
 		}
 		if err := selected.next(); err != nil {
@@ -1037,7 +1051,9 @@ func (o *rangeNetEffectOutput) append(
 			return err
 		}
 	}
-	if err := appendRangeSpillRow(&o.batch, row.bat, 0, mp); err != nil {
+	if err := appendMergedSpillRow(&o.batch, row.bat, 0, mp, func() error {
+		return o.flush(ctx, config, mp)
+	}); err != nil {
 		return err
 	}
 	o.rows++
