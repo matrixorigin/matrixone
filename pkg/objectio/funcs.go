@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/util"
@@ -230,7 +231,9 @@ func readOneBlockWithMeta(
 			} else {
 				col := blkmeta.ColumnMeta(seqnum)
 				ext := col.Location()
-				ioVec.Entries = append(ioVec.Entries, newColumnIOEntry(ext, factory))
+				entry := newColumnIOEntry(ext, factory)
+				annotateColumnPrefetchBounds(meta, seqnum, policy, &entry)
+				ioVec.Entries = append(ioVec.Entries, entry)
 			}
 			continue
 		}
@@ -263,6 +266,7 @@ func readOneBlockWithMeta(
 			}
 			sharedPosition = -1
 		}
+		annotateColumnPrefetchBounds(meta, seqnum, policy, &entry)
 		ioVec.Entries = append(ioVec.Entries, entry)
 	}
 	if len(ioVec.Entries) > 0 {
@@ -325,6 +329,33 @@ func readOneBlockWithMeta(
 	}
 
 	return
+}
+
+func annotateColumnPrefetchBounds(meta *ObjectDataMeta, seqnum uint16, policy fileservice.Policy, entry *fileservice.IOEntry) {
+	if entry == nil {
+		return
+	}
+	entry.PrefetchBounds = fileservice.PrefetchRange{}
+	if meta == nil ||
+		!policy.Any(fileservice.BoundedColumnPrefetch) ||
+		!policy.Any(fileservice.ColumnPrefetch) ||
+		policy.Any(fileservice.ExactRead) {
+		return
+	}
+	if seqnum > meta.BlockHeader().MaxSeqnum() {
+		return
+	}
+	colExt := meta.MustGetColumn(seqnum).Location()
+	colOff, colLen := int64(colExt.Offset()), int64(colExt.Length())
+	if entry.Offset < 0 || entry.Size <= 0 || entry.Offset > math.MaxInt64-entry.Size {
+		return
+	}
+	if colOff < 0 || colLen <= 0 || colOff > math.MaxInt64-colLen {
+		return
+	}
+	if colOff <= entry.Offset && entry.Offset+entry.Size <= colOff+colLen {
+		entry.PrefetchBounds = fileservice.PrefetchRange{Offset: colOff, Size: colLen}
+	}
 }
 
 func ReadAllBlocksWithMeta(
