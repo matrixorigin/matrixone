@@ -11,8 +11,8 @@
 -- CDC consumer could never apply the delta.
 --
 -- Each index is built and maintained entirely by the CDC consumer (first iteration runs
--- the InitSQL build, later inserts/updates ride the delta path). After the build,
--- wait for each job to publish the DML commit before checking the ordered results.
+-- the InitSQL build, later inserts/updates ride the delta path). Wait for each snapshot
+-- and subsequent DML commit before checking the ordered results.
 --
 -- Two well-separated clusters [1..5]/[50..54] and cluster-center query points keep every
 -- top-k distance distinct (no ties) so the result is deterministic for every narrow type;
@@ -41,7 +41,14 @@ insert into nu8 values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,5
 create index xu8 using ivfflat on nu8(v) lists=2 op_type 'vector_l2_ops' ASYNC;
 
 -- 1) initial async build (CDC reindex InitSQL). Low cluster -> 1,2,3 ; high -> 6,5,4.
-select sleep(30);
+-- InitSQL can finish before the first nonempty snapshot watermark is published.
+-- @metacmp(false)
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and cast(substring_index(l.watermark, '-', 1) as unsigned) > 0
+and (t.relname, l.job_name) in (('nbf', 'index_xbf'), ('nhf', 'index_xhf'), ('ni8', 'index_xi8'), ('nu8', 'index_xu8')) order by t.relname;
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from nbf order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;

@@ -6,8 +6,8 @@
 --   * bf16 / float16 — lossless narrowing cast on the entry projection.
 -- Every async index is built and maintained entirely by the CDC consumer (the
 -- first iteration runs ALTER ... REINDEX ... FORCE_SYNC, later inserts/updates
--- ride the delta path). After the build,
--- wait for each job to publish the DML commit before checking the ordered results.
+-- ride the delta path). Wait for each snapshot
+-- and subsequent DML commit before checking the ordered results.
 --
 -- The queries are `ORDER BY l2_distance(v, q) LIMIT k` with NO secondary sort key,
 -- so the ivfflat index pushdown fires (the ivf_search table function), actually
@@ -36,7 +36,13 @@ insert into qf values (1,'[1,1,1,1]'),(2,'[3,3,3,3]'),(3,'[5,5,5,5]'),(4,'[50,50
 create index xf using ivfflat on qf(v) lists=2 op_type 'vector_l2_ops' quantization 'float16' ASYNC;
 
 -- 1) initial async build (CDC reindex InitSQL). Low cluster -> 1,2,3 ; high -> 6,5,4.
-select sleep(30);
+-- InitSQL can finish before the first nonempty snapshot watermark is published.
+-- @wait_expect(2, 60)
+select t.relname from mo_catalog.mo_iscp_log l join mo_catalog.mo_tables t on l.table_id = t.rel_id and l.account_id = t.account_id
+where l.account_id = current_account_id() and t.reldatabase = database() and l.drop_at is null
+and l.job_state = 3 and cast(json_extract(l.job_status, '$.ErrorCode') as unsigned) = 0
+and cast(substring_index(l.watermark, '-', 1) as unsigned) > 0
+and (t.relname, l.job_name) in (('qi8', 'index_xi8'), ('qu8', 'index_xu8'), ('qbf', 'index_xbf'), ('qf', 'index_xf')) order by t.relname;
 select a from qi8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 select a from qi8 order by l2_distance(v,'[54,54,54,54]') limit 3;
 select a from qu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
