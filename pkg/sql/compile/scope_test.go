@@ -80,6 +80,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/parquet-go/parquet-go"
@@ -4104,6 +4105,34 @@ func TestDependentSourceAppliesScanReadPolicy(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.want, op.ReadPolicy)
 			require.NoError(t, source.Close())
+		})
+	}
+}
+
+func TestScopePartialScanScopeContext(t *testing.T) {
+	baseCtx := context.Background()
+	c := &Compile{proc: &process.Process{Ctx: baseCtx}}
+	for _, tc := range []struct {
+		name        string
+		isRemote    bool
+		cnCnt       int32
+		wantPartial bool
+	}{
+		{name: "single_cn_local", isRemote: false, cnCnt: 1, wantPartial: false},
+		{name: "non_distributed_local_zero", isRemote: false, cnCnt: 0, wantPartial: false},
+		{name: "single_cn_remote_full_owner", isRemote: true, cnCnt: 1, wantPartial: false},
+		{name: "multi_cn_local_subset", isRemote: false, cnCnt: 2, wantPartial: true},
+		{name: "multi_cn_remote_subset", isRemote: true, cnCnt: 2, wantPartial: true},
+		{name: "remote_unknown_cn_count", isRemote: true, cnCnt: 0, wantPartial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scope{
+				IsRemote: tc.isRemote,
+				NodeInfo: engine.Node{CNCNT: tc.cnCnt},
+			}
+			require.Equal(t, tc.wantPartial, s.isPartialScanScope())
+			ctx := s.readerBuildContext(c)
+			require.Equal(t, tc.wantPartial, readutil.IsPartialScanScope(ctx))
 		})
 	}
 }

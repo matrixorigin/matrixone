@@ -1,0 +1,62 @@
+drop database if exists semi_anti_over_outer_join;
+create database semi_anti_over_outer_join;
+use semi_anti_over_outer_join;
+create table a(id int, v int);
+create table b(id int, v int);
+create table k1(id int);
+create table k2(id int);
+create table k3(id int, f int);
+insert into a select result, result from generate_series(1, 100) g;
+insert into b values (1, 1), (2, 2), (101, 101);
+insert into k1 values (1);
+insert into k2 values (1);
+insert into k3 select result, result from generate_series(1, 100) g;
+analyze table a(id, v);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_anti_over_outer_join.a  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  100  ¦  1  ¦  100  ¦  1  ¦  5600  ¦  OK  ¦  q=1/1
+analyze table b(id, v);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_anti_over_outer_join.b  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  3  ¦  1  ¦  3  ¦  1  ¦  168  ¦  OK  ¦  q=1/1
+analyze table k1(id);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_anti_over_outer_join.k1  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  28  ¦  OK  ¦  q=1/1
+analyze table k2(id);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_anti_over_outer_join.k2  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  28  ¦  OK  ¦  q=1/1
+analyze table k3(id, f);
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+semi_anti_over_outer_join.k3  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  100  ¦  1  ¦  100  ¦  1  ¦  5600  ¦  OK  ¦  q=1/1
+select a.id, b.id from a full outer join b on a.id = b.id
+where a.id in (select id from k1 union all select id from k2) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+select a.id, b.id from a full outer join b on a.id = b.id
+where exists (select 1 from k1 join k2 on k1.id = k2.id where k1.id = a.id) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+select a.id, b.id from a full outer join b on a.id = b.id
+where a.id in (select id from k3 where f = 1) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+select count(*), count(a.id), count(b.id) from a full outer join b on a.id = b.id
+where not exists (select 1 from k3 where k3.id = a.id and k3.f <= 2);
+➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.id)[-5,64,0]  𝄀
+99  ¦  98  ¦  1
+select a.id, b.id, c.id from a full outer join b on a.id = b.id join k3 c on c.id = b.id
+where a.id in (select id from k1 union all select id from k2) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  ¦  1
+insert into b values (2, 20), (null, 0);
+select a.id, b.id, b.v from a full outer join b on a.id = b.id
+where a.id in (select id from k1 union all select id from k2) order by a.id, b.id, b.v;
+➤ id[4,32,0]  ¦  id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  1
+select a.id, b.id from a right join b on a.id = b.id
+where a.id in (select id from k1 union all select id from k2) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+select a.id, b.id from a left join b on a.id = b.id
+where a.id in (select id from k1 union all select id from k2) order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+drop database semi_anti_over_outer_join;

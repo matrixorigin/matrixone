@@ -16,6 +16,7 @@ package readutil
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -538,4 +539,85 @@ func (relData *BlockListRelData) DataSlice(i, j int) engine.RelData {
 
 func (relData *BlockListRelData) DataCnt() int {
 	return relData.blklist.Len()
+}
+
+type partialScanScopeKey struct{}
+
+// WithPartialScanScope marks ctx as building readers for a subset of a larger
+// scan (such as one CN in a multi-CN scan or one partition of a multi-block
+// partitioned scan), so single-block column-prefetch contraction stays off.
+func WithPartialScanScope(ctx context.Context) context.Context {
+	if ctx == nil || IsPartialScanScope(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, partialScanScopeKey{}, struct{}{})
+}
+
+// IsPartialScanScope reports whether ctx belongs to a partial sub-scan.
+func IsPartialScanScope(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(partialScanScopeKey{}) != nil
+}
+
+// CountPersistedBlocksUpToTwo returns 0 when relData has no persisted blocks,
+// 1 when it reliably represents a single persisted block (excluding at most one
+// leading in-memory placeholder block), or 2 when it has more than one persisted
+// block, represents a multi-CN shuffled scope, or cannot be proven single-block.
+// For an unexpanded ObjListRelData it inspects Objlist counts without expanding.
+func CountPersistedBlocksUpToTwo(relData engine.RelData) int {
+	if relData == nil {
+		return 0
+	}
+	switch rd := relData.(type) {
+	case *EmptyRelationData:
+		return 0
+	case *ObjListRelData:
+		if rd == nil {
+			return 0
+		}
+		if rd.Rsp != nil && rd.Rsp.CNCNT > 1 {
+			return 2
+		}
+		if rd.expanded {
+			return CountPersistedBlocksUpToTwo(&rd.blocklistRelData)
+		}
+		var blocks uint32
+		for i := range rd.Objlist {
+			blocks += rd.Objlist[i].BlkCnt()
+			if blocks > 1 {
+				return 2
+			}
+		}
+		return int(blocks)
+	case *BlockListRelData:
+		if rd == nil {
+			return 0
+		}
+		switch rd.blklist.Len() {
+		case 0:
+			return 0
+		case 1:
+			if rd.blklist.Get(0).IsMemBlk() {
+				return 0
+			}
+			return 1
+		case 2:
+			if rd.blklist.Get(0).IsMemBlk() {
+				if rd.blklist.Get(1).IsMemBlk() {
+					return 0
+				}
+				return 1
+			}
+			return 2
+		default:
+			return 2
+		}
+	default:
+		return 2
+	}
+}
+
+// HasSinglePersistedBlock reports whether relData reliably represents a full
+// scan with exactly one persisted block.
+func HasSinglePersistedBlock(relData engine.RelData) bool {
+	return CountPersistedBlocksUpToTwo(relData) == 1
 }
