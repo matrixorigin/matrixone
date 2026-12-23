@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -75,5 +76,51 @@ func TestEnumDivisionAndTildeReadTheNumber(t *testing.T) {
 		require.NoError(t, err, expr)
 		require.Equal(t, oid, types.T(got.Typ.Id), expr)
 		require.False(t, containsEnumOrSetDisplayValue(got), expr)
+	}
+}
+
+// A prepared DIV next to an ENUM uses the types of a DIV next to a BIGINT, so
+// that a DECIMAL parameter stays exact.
+func TestPreparedEnumDivUsesBigintTypes(t *testing.T) {
+	argTypes := func(t *testing.T, column planpb.Type, expr string, param ParamValue) []types.T {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock.ctxt.tables["nation"].Cols[1].Typ = column
+		prepared, err := runOneStmt(mock, t, "prepare p from 'select "+expr+" from nation'")
+		require.NoError(t, err)
+		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
+			context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{param})
+		require.NoError(t, err)
+		div := findPlanFunctionExpr(filled, "div")
+		require.NotNil(t, div)
+		args := div.GetF().Args
+		return []types.T{types.T(args[0].Typ.Id), types.T(args[1].Typ.Id), types.T(div.Typ.Id)}
+	}
+	enum := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+	bigint := planpb.Type{Id: int32(types.T_int64)}
+	for name, param := range map[string]ParamValue{
+		"decimal": {Value: "0.07", SourceType: decimalParamType("0.07"), HasSourceType: true},
+		"integer": sqlIntParam(3),
+		"double":  {Value: "0.5", SourceType: types.T_float64.ToType(), HasSourceType: true},
+		"string":  {Value: "2", SourceType: types.T_varchar.ToType(), HasSourceType: true},
+	} {
+		for _, expr := range []string{"n_name div ?", "? div n_name", "(n_name div ?) + 1", "1 - (? div (n_name))"} {
+			t.Run(name+"/"+expr, func(t *testing.T) {
+				want := argTypes(t, bigint, expr, param)
+				require.Equal(t, want, argTypes(t, enum, expr, param))
+				if name == "decimal" {
+					require.True(t, want[0].IsDecimal() && want[1].IsDecimal())
+				}
+			})
+		}
+	}
+}
+
+func TestEnumTildeInRowOrderComparison(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock.ctxt.tables["nation"].Cols[1].Typ = planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+	for _, expr := range []string{"~n_name", "n_name div 2", "n_name / 2"} {
+		_, err := runOneStmt(mock, t, "select * from nation where (n_name, n_regionkey, "+expr+
+			") < (select r_name, r_regionkey, 1 from region limit 1)")
+		require.NoError(t, err, expr)
 	}
 }

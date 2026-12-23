@@ -2050,6 +2050,17 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 		if err != nil {
 			return numericAstTypeScan{}, err
 		}
+		if expr.Op == tree.INTEGER_DIV {
+			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
+			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
+			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
+			if b.isEnumColumnAst(expr.Left) {
+				left = bigint
+			}
+			if b.isEnumColumnAst(expr.Right) {
+				right = bigint
+			}
+		}
 		return left.merge(right), nil
 	case *tree.UnaryExpr:
 		if expr.Op == tree.UNARY_PLUS || expr.Op == tree.UNARY_MINUS {
@@ -3622,6 +3633,15 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	}
 	typ, ok := b.numericColumnType(name)
 	return ok && isEnumOrSetPlanType(&typ)
+}
+
+func (b *baseBinder) isEnumColumnAst(expr tree.Expr) bool {
+	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	if !ok {
+		return false
+	}
+	typ, ok := b.numericColumnType(name)
+	return ok && types.T(typ.Id) == types.T_enum
 }
 
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {

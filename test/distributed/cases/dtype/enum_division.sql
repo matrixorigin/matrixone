@@ -26,10 +26,25 @@ prepare p from 'select id, e / ?, e div ?, ? / e from t order by id';
 set @a = 2;
 execute p using @a, @a, @a;
 deallocate prepare p;
+-- a DECIMAL parameter of DIV stays exact
+create table w (id int primary key, e enum('a','b','c','d','e','f','g','h','i','j','k','l','m','n'));
+insert into w values (7, 'g'), (14, 'n');
+select id, e div 0.07, id div 0.07 from w order by id;
+prepare p from 'select id, e div ?, id div ?, (e div ?) + 1, ? div e from w order by id';
+set @a = 0.07;
+execute p using @a, @a, @a, @a;
+set @a = 3;
+execute p using @a, @a, @a, @a;
+deallocate prepare p;
+-- temporal operands, generated columns and CHECK
+create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
+insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
+insert into m (id, e) values (3, '2');
+select id, q, w, z, dt div e, tm div e, e div tm from m order by id;
 create table c as select id, e / 2 as q, e div 2 as w, ~e as z from t;
 show columns from c;
 select * from c order by id;
--- blocks written to storage are filtered by their smallest and largest value
+-- filters and sums over blocks in storage
 create table s (id int primary key, e enum('3','1','2'));
 insert into s select result, 1 + result % 3 from generate_series(1, 20000) g;
 -- @ignore:0

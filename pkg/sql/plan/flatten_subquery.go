@@ -1981,7 +1981,7 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 	}
 	args := fn.Args
 	switch fn.Func.ObjName {
-	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus":
+	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus", "unary_tilde":
 		numericConsumer = true
 	case "cast":
 		args = args[:min(len(args), 1)] // the second argument only carries the target type
