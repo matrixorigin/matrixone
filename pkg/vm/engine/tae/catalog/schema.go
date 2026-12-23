@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -206,7 +207,19 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		s.Extra.MinCnMergeSize = p.GetMinCnMergeSize()
 		s.Extra.Hints = p.GetHints()
 	case apipb.AlterKind_UpdateConstraint:
-		s.Constraint = req.GetUpdateCstr().GetConstraints()
+		update := req.GetUpdateCstr()
+		s.Constraint = update.GetConstraints()
+		if checks := update.GetChecks(); len(checks) > 0 {
+			s.Extra.Checks = make([]*plan.CheckDef, len(checks))
+			for i, check := range checks {
+				if check != nil {
+					s.Extra.Checks[i] = proto.Clone(check).(*plan.CheckDef)
+				}
+			}
+			s.Extra.NotEnforcedChecks = slices.Clone(update.GetNotEnforcedChecks())
+		} else if names := update.GetNotEnforcedChecks(); len(names) > 0 {
+			s.Extra.NotEnforcedChecks = slices.Clone(names)
+		}
 	case apipb.AlterKind_UpdateComment:
 		s.Comment = req.GetUpdateComment().GetComment()
 	case apipb.AlterKind_UpdateAutoIncrement:

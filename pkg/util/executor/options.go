@@ -667,13 +667,13 @@ func (opts StatementOption) GeneratedDecimalRepairGuard() func(*plan.AlterTable,
 	return opts.generatedDecimalRepairGuard
 }
 
-func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
-	opts.generatedDecimalCheck = check
+func (opts StatementOption) WithCatalogCheck(check *CatalogCheck) StatementOption {
+	opts.catalogCheck = check
 	return opts
 }
 
-func (opts StatementOption) GeneratedDecimalCheck() *GeneratedDecimalCheck {
-	return opts.generatedDecimalCheck
+func (opts StatementOption) CatalogCheck() *CatalogCheck {
+	return opts.catalogCheck
 }
 
 // WithLowerCaseTableNames overrides parsing for physical catalog identifiers.

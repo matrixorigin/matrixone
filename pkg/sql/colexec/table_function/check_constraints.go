@@ -524,7 +524,7 @@ func appendEncodedCheckConstraintRows(
 	checks := extra.GetChecks()
 	before := len(*rows)
 	if len(checks) != 0 {
-		appendCheckConstraintRows(rows, schema, table, checks)
+		appendCheckConstraintRows(rows, schema, table, checks, extra.GetNotEnforcedChecks())
 		if len(*rows) != before {
 			return nil
 		}
@@ -542,10 +542,18 @@ func appendCheckConstraintRows(
 	schema string,
 	table string,
 	checks []*planpb.CheckDef,
+	disabled []string,
 ) {
 	for _, check := range checks {
 		if check == nil {
 			continue
+		}
+		enforced := "YES"
+		for _, disabledName := range disabled {
+			if strings.EqualFold(disabledName, check.Name) {
+				enforced = "NO"
+				break
+			}
 		}
 		*rows = append(*rows, checkConstraintRow{
 			schema:         schema,
@@ -553,7 +561,7 @@ func appendCheckConstraintRows(
 			name:           check.Name,
 			clause:         check.OriginSql,
 			constraintType: "CHECK",
-			enforced:       "YES",
+			enforced:       enforced,
 		})
 	}
 }

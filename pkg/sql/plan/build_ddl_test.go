@@ -369,9 +369,15 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		require.ErrorContains(t, err, "session-dependent function")
 	})
 
-	t.Run("not enforced is explicit and unsupported", func(t *testing.T) {
-		_, err := build("create table t(a int check (a > 0) not enforced)", false)
-		require.ErrorContains(t, err, "NOT ENFORCED CHECK constraints")
+	t.Run("not enforced retains the bound expression", func(t *testing.T) {
+		def, err := build("create table t(a int check (a > 0) not enforced)", false)
+		require.NoError(t, err)
+		require.Len(t, def.Checks, 1)
+		require.NotNil(t, def.Checks[0].Check)
+		require.Empty(t, def.EnforcedChecks())
+		require.Contains(t, constructCheckDefs(def, false)[0], " NOT ENFORCED")
+		_, err = build("create table t(a int, check (missing > 0) not enforced)", false)
+		require.Error(t, err)
 	})
 
 	t.Run("external table column check is unsupported", func(t *testing.T) {
