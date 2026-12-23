@@ -25,10 +25,23 @@ from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
 from matrixone.exceptions import AccountError
+from ._sql_literals import identifier_parts, sql_identifier
 from ._utils import rows_from_result
 
 if TYPE_CHECKING:
     from matrixone.client import Client
+
+
+def _privilege_target(name):
+    """Only unquoted stars in privilege scopes are wildcards."""
+    parts = identifier_parts(name, qualified=True, preserve_quoting=True)
+
+    def wildcard(part):
+        return part == '*' and not getattr(part, 'quote', False)
+
+    if len(parts) == 2 and wildcard(parts[0]) and not wildcard(parts[1]):
+        raise ValueError('Invalid wildcard privilege scope')
+    return '.'.join('*' if wildcard(part) else sql_identifier(part, force=True) for part in parts)
 
 
 @dataclass
@@ -176,10 +189,6 @@ class BaseAccountManager:
             sql_parts.append(f"COMMENT {self._client._escape_string(comment)}")
         return " ".join(sql_parts)
 
-    def _build_get_account_sql(self) -> str:
-        """Build SQL to get account information"""
-        return "SHOW ACCOUNTS"
-
     def _build_list_accounts_sql(self) -> str:
         """Build SQL to list all accounts"""
         return "SHOW ACCOUNTS"
@@ -255,6 +264,13 @@ class BaseAccountManager:
     def _accounts_from_result(self, result):
         columns = self._account_result_columns(result)
         return [self._row_to_account(row, columns) for row in rows_from_result(result)]
+
+    def _find_account(self, result, name):
+        key = name.lower()
+        for account in self._accounts_from_result(result):
+            if account.name.lower() == key:
+                return account
+        raise AccountError(f"Account '{name}' not found")
 
     def _row_to_account(self, row: tuple, columns=None) -> Account:
         """Convert database row to Account object"""
@@ -439,15 +455,8 @@ class AccountManager(BaseAccountManager):
     def get_account(self, account_name: str) -> Account:
         """Get account by name"""
         try:
-            sql = self._build_get_account_sql()
-            result = self._get_executor().execute(sql)
-
-            for account in self._accounts_from_result(result):
-                if account.name == account_name:
-                    return account
-
-            raise AccountError(f"Account '{account_name}' not found") from None
-
+            result = self._get_executor().execute(self._build_list_accounts_sql())
+            return self._find_account(result, account_name)
         except Exception as e:
             raise AccountError(f"Failed to get account '{account_name}': {e}") from e
 
@@ -688,14 +697,10 @@ class AccountManager(BaseAccountManager):
             sql = "SHOW ROLES"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise AccountError(f"Role '{role_name}' not found") from None
-
-            for row in rows:
-                if row[0] == role_name:
+            key = role_name.lower()
+            for row in rows_from_result(result):
+                if row[0].lower() == key:
                     return self._row_to_role(row)
-
             raise AccountError(f"Role '{role_name}' not found") from None
 
         except Exception as e:
@@ -745,10 +750,8 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = to_user if to_user else to_role
 
-            sql_parts = [f"GRANT {privilege} ON {object_type} {self._client._escape_identifier(object_name)}"]
-            sql_parts.append(f"TO {self._client._escape_identifier(target)}")
-
-            sql = " ".join(sql_parts)
+            obj = _privilege_target(object_name)
+            sql = f"GRANT {privilege} ON {object_type} {obj} TO {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 
         except Exception as e:
@@ -770,10 +773,8 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = from_user if from_user else from_role
 
-            sql_parts = [f"REVOKE {privilege} ON {object_type} {self._client._escape_identifier(object_name)}"]
-            sql_parts.append(f"FROM {self._client._escape_identifier(target)}")
-
-            sql = " ".join(sql_parts)
+            obj = _privilege_target(object_name)
+            sql = f"REVOKE {privilege} ON {object_type} {obj} FROM {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 
         except Exception as e:
@@ -919,15 +920,8 @@ class AsyncAccountManager(BaseAccountManager):
     async def get_account(self, account_name: str) -> Account:
         """Get account by name asynchronously"""
         try:
-            sql = self._build_get_account_sql()
-            result = await self._get_executor().execute(sql)
-
-            for account in self._accounts_from_result(result):
-                if account.name == account_name:
-                    return account
-
-            raise AccountError(f"Account '{account_name}' not found")
-
+            result = await self._get_executor().execute(self._build_list_accounts_sql())
+            return self._find_account(result, account_name)
         except Exception as e:
             raise AccountError(f"Failed to get account '{account_name}': {e}")
 

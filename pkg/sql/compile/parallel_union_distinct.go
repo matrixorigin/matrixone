@@ -141,8 +141,32 @@ func canPreserveParallelUnionDistinctOwners(aggregate, union *plan.Node) bool {
 }
 
 func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, right []*Scope, keys []int32, dop int) []*Scope {
-	owners := c.newScopeListWithNode(dop, 2, c.cnList[0])
-	feeders := []*Scope{c.newMergeScope(left), c.newMergeScope(right)}
+
+	inputs := [][]*Scope{left, right}
+	// Every extra independent source carries both a routing and a handoff
+	// batch per destination. Accept a fanout only inside the stage budget.
+	n := len(left) + len(right)
+	if node.SpillMem == 0 && n > len(inputs) && n <= dop && c.workersAreOnlyCoordinator() {
+		var width int64
+		for _, e := range node.ProjectList {
+			width += int64(types.MustTypeFromPlan(e.Typ).TypeSize())
+		}
+		unit := colexec.AutoSpillTarget(0) + 2*int64(n)*objectio.BlockMaxRows*width
+		if bound := int(c.autoLocalSpillTarget() / unit); bound >= n {
+			dop = min(dop, bound)
+			inputs = make([][]*Scope, 0, n)
+			for _, side := range [][]*Scope{left, right} {
+				for i := range side {
+					inputs = append(inputs, side[i:i+1:i+1])
+				}
+			}
+		}
+	}
+	owners := c.newScopeListWithNode(dop, len(inputs), c.cnList[0])
+	feeders := make([]*Scope, len(inputs))
+	for i, ss := range inputs {
+		feeders[i] = c.newMergeScope(ss)
+	}
 	for i, source := range feeders {
 		router := shuffle.NewArgument()
 		router.ShuffleType = int32(plan.ShuffleType_Hash)

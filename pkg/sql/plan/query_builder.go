@@ -4674,6 +4674,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
+	if standaloneSelect {
+		builder.removeInSubquerySorts()
+	}
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4681,6 +4684,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
+			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
@@ -4688,9 +4692,16 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
+		var rangeExists *rangeExistsCandidate
+		if standaloneSelect {
+			rangeExists = builder.captureRangeExists(rootID)
+		}
 		var points compositePointCapture
 		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
+			return nil, err
+		}
+		if err = builder.rewriteRangeExists(rootID, rangeExists); err != nil {
 			return nil, err
 		}
 		// WHERE predicates are initially represented by a Filter between AGG
@@ -4892,6 +4903,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
@@ -6387,6 +6401,9 @@ func (builder *QueryBuilder) bindRecursiveCte(
 
 	//3. bind recursive parts
 	for i, r := range stmts {
+		if err = builder.checkPlanningCanceled(); err != nil {
+			return
+		}
 		memberParent := cteRef.declarationCtx
 		if bodyScope != nil {
 			memberParent = bodyScope
