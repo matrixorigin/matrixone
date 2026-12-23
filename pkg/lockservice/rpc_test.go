@@ -1100,33 +1100,54 @@ func TestRPCQueuedLockResponsesKeepSession(t *testing.T) {
 func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
 	runRPCTests(t, func(c Client, s Server) {
 		owner := &service{serviceID: "s1", logger: getLogger("")}
+		cached := lock.LockTable{Table: 1, ServiceID: owner.serviceID, Valid: true}
+		owner.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
+		owner.tableGroups.set(cached.Group, cached.Table, &localLockTable{bind: cached})
 		for method, handler := range map[lock.Method]RequestHandleFunc{
 			lock.Method_Lock:        owner.handleRemoteLock,
 			lock.Method_ForwardLock: owner.handleForwardLock,
 		} {
 			s.RegisterMethodHandler(method, func(ctx context.Context, cancel context.CancelFunc, req *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
+				if req.LockTable.Table == cached.Table {
+					// Cancel only the server request. Its response must still reach the waiting client.
+					var cancelRequest context.CancelFunc
+					ctx, cancelRequest = context.WithCancel(ctx)
+					cancelRequest()
+				}
 				handler(ctx, cancel, req, resp, queuedResponseSession{cs, 4 * time.Second})
 			})
 		}
 
 		expired := time.Now().Add(-time.Second).UnixNano()
+		bind := lock.LockTable{ServiceID: owner.serviceID}
+		canceled := moerr.ConvertGoError(context.Background(), context.Canceled).(*moerr.Error)
 		for _, tc := range []struct {
+			name    string
 			method  lock.Method
+			bind    lock.LockTable
 			options lock.LockOptions
 			want    *moerr.Error
 		}{
-			{lock.Method_Lock, lock.LockOptions{LockWaitDeadline: expired}, ErrLockTimeout},
-			{lock.Method_ForwardLock, lock.LockOptions{ForwardTo: "s1", LockWaitDeadline: expired}, ErrLockTimeout},
+			{"expired lock", lock.Method_Lock, bind, lock.LockOptions{LockWaitDeadline: expired}, ErrLockTimeout},
+			{"expired forward lock", lock.Method_ForwardLock, bind, lock.LockOptions{ForwardTo: "s1", LockWaitDeadline: expired}, ErrLockTimeout},
+			{"canceled lock", lock.Method_Lock, cached, lock.LockOptions{}, canceled},
+			{"canceled forward lock", lock.Method_ForwardLock, cached, lock.LockOptions{ForwardTo: "s1"}, canceled},
 		} {
-			ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
-			_, err := c.Send(ctx, &lock.Request{
-				Method:    tc.method,
-				LockTable: lock.LockTable{ServiceID: owner.serviceID},
-				Lock:      lock.LockRequest{Options: tc.options},
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+				defer cancel()
+				resp, err := c.Send(ctx, &lock.Request{
+					Method:    tc.method,
+					LockTable: tc.bind,
+					Lock:      lock.LockRequest{Options: tc.options},
+				})
+				if resp != nil {
+					defer releaseResponse(resp)
+				}
+				require.NoError(t, ctx.Err())
+				require.EqualError(t, err, tc.want.Error())
+				require.True(t, moerr.IsMoErrCode(err, tc.want.ErrorCode()), "got %v", err)
 			})
-			cancel()
-			require.EqualError(t, err, tc.want.Error(), "%s", tc.method)
-			require.True(t, moerr.IsMoErrCode(err, tc.want.ErrorCode()), "%s: %v", tc.method, err)
 		}
 	})
 }
