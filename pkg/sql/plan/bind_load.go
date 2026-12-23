@@ -250,6 +250,10 @@ func (builder *QueryBuilder) bindExternalScan(
 	}
 
 	noCompress := getCompressType(stmt.Param, fileName) == tree.NOCOMPRESS
+	// A prepared LOAD must bind a fresh object when EXECUTE runs.
+	if builder.isPrepareStatement {
+		stmt.Param.ParquetLoadIdentities = nil
+	}
 	offset, err := prepareLoadScan(stmt.Param, noCompress, ctx, tableDef)
 	if err != nil {
 		return -1, nil, err
@@ -257,10 +261,11 @@ func (builder *QueryBuilder) bindExternalScan(
 	terminated, enclosedBy, escapedBy := loadFieldDelimiters(stmt.Param.Tail.Fields)
 
 	externalScanNode := &plan.Node{
-		NodeType: plan.Node_EXTERNAL_SCAN,
-		Stats:    makeLoadExternalStats(stmt.Param, tableDef, offset, process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())),
-		ObjRef:   objRef,
-		TableDef: tableDef,
+		NotCacheable: len(stmt.Param.ParquetLoadIdentities) > 0,
+		NodeType:     plan.Node_EXTERNAL_SCAN,
+		Stats:        makeLoadExternalStats(stmt.Param, tableDef, offset, process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())),
+		ObjRef:       objRef,
+		TableDef:     tableDef,
 		ExternScan: &plan.ExternScan{
 			Type:           int32(plan.ExternType_LOAD),
 			LoadType:       int32(stmt.Param.ScanType),
