@@ -753,6 +753,8 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 		return buildShowColumns(stmt, ctx)
 	case *tree.ShowTableStatus:
 		return buildShowTableStatus(stmt, ctx)
+	case *tree.ShowCollation:
+		return buildShowCollation(stmt, ctx)
 	case *tree.ShowTarget:
 		return buildShowTarget(stmt, ctx)
 	case *tree.ShowIndex:

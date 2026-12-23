@@ -5961,3 +5961,25 @@ func TestNormalizeGroupingSetDistinctProjectsTypedNull(t *testing.T) {
 		"select distinct snapshot_id from mo_catalog.mo_snapshots group by snapshot_id with rollup")
 	require.NoError(t, err, "UUID grouping-set DISTINCT must build without an ANY-to-UUID cast")
 }
+
+func TestHavingBareRowAlias(t *testing.T) {
+	for _, stmt := range []string{
+		"select n_nationkey, (n_regionkey > 0) is not true as off from nation having off order by n_nationkey",
+		"select n_regionkey as flag from nation having (flag) limit 1",
+		"select distinct n_regionkey>0 as flag from nation having flag",
+		"select 0 as flag having flag",
+	} {
+		p, err := buildSingleStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err, stmt)
+		hasFilter := false
+		for _, n := range p.GetQuery().Nodes {
+			if !strings.Contains(stmt, "distinct") {
+				require.NotEqual(t, plan.Node_AGG, n.NodeType, stmt)
+			}
+			hasFilter = hasFilter || n.NodeType == plan.Node_FILTER
+		}
+		require.True(t, hasFilter, stmt)
+	}
+	_, err := buildSingleStmt(NewMockOptimizer(true), t, "select n_regionkey>0 as flag,count(*) from nation having flag")
+	require.Error(t, err)
+}

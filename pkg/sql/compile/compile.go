@@ -1550,7 +1550,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
-	case plan.Node_MINUS, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 		left, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
@@ -4673,8 +4673,9 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 		arg := intersect.NewArgument()
 		arg.HashKey = hashKey
 		op = arg
-	case plan.Node_INTERSECT_ALL:
+	case plan.Node_INTERSECT_ALL, plan.Node_MINUS_ALL:
 		arg := intersectall.NewArgument()
+		arg.Except = nodeType == plan.Node_MINUS_ALL
 		arg.HashKey = hashKey
 		op = arg
 	default:

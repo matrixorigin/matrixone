@@ -47,7 +47,7 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 			{"ILIKE", "show variables where value ilike '%matrixone%' and variable_name = 'version_comment'", [][][]string{{{"version_comment", "MatrixOne"}}}},
 			{"collation", "show collation where Charset = 'utf8mb4' and Collation like '%bin%'", [][][]string{{
 				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
-				{"utf8mb4_bin", "utf8mb4", "46", "YES", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
 			}}},
 			{"empty result", "show variables where variable_name like 'system%' and variable_name != 'system_time_zone'", [][][]string{nil}},
 			{"multi statement", "select 1; show variables where variable_name like 'version_comm%'; select 2; show variables where variable_name like 'version_comm%'", [][][]string{{{"1"}}, {{"version_comment", "MatrixOne"}}, {{"2"}}, {{"version_comment", "MatrixOne"}}}},
@@ -316,6 +316,88 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 			require.ErrorAs(t, err, &sqlErr)
 			require.Equal(t, uint16(moerr.ER_NO_SUCH_TABLE), sqlErr.Number)
 			require.Contains(t, sqlErr.Message, `table "mo_pitr" does not exist`, "a later direct query must use the tenant catalog")
+		}
+	})
+}
+
+func TestShowCollationTextAndPreparedFilters(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		read := func(t *testing.T, rows *sql.Rows) [][7]string {
+			t.Helper()
+			var result [][7]string
+			for rows.Next() {
+				var row [7]string
+				require.NoError(t, rows.Scan(&row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6]))
+				result = append(result, row)
+			}
+			return result
+		}
+		for _, tc := range []struct {
+			query string
+			want  [][7]string
+		}{
+			{"show collation like '%bin' where Charset = 'utf8mb4'", [][7]string{
+				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
+			}},
+			{"show collation where Collation = 'utf8mb4_0900_ai_ci'", [][7]string{
+				{"utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes", "Yes", "0", "NO PAD"},
+			}},
+			{"show collation like '%bin' where Collation = 'utf8mb4_0900_ai_ci'", nil},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				rows, err := db.QueryContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer rows.Close()
+				require.ElementsMatch(t, tc.want, read(t, rows))
+				require.NoError(t, rows.Err())
+				stmt, err := db.PrepareContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				preparedRows, err := stmt.QueryContext(ctx)
+				require.NoError(t, err)
+				defer preparedRows.Close()
+				require.ElementsMatch(t, tc.want, read(t, preparedRows))
+				require.NoError(t, preparedRows.Err())
+			})
+		}
+	})
+}
+
+func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
+		exec("create database prefix_headers")
+		defer exec("drop database prefix_headers")
+		exec("use prefix_headers")
+		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
+		exec("create table demo_index_plain(i int, key idx(i))")
+		for name, want := range map[string]int{"demo_index_log": 2, "demo_index_plain": 1, "__mo_index_": 0} {
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema='prefix_headers' and left(table_name,?)=?", len(name), name).Scan(&count))
+			require.Equal(t, want, count, name)
+		}
+		for i, sep := range []string{"", " "} {
+			name := fmt.Sprintf("view%d", i)
+			exec("CREATE VIEW \x60" + name + "\x60" + sep + "AS SELECT i AS k FROM demo_index_plain WITH LOCAL CHECK OPTION")
+			var def string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
+			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
 		}
 	})
 }

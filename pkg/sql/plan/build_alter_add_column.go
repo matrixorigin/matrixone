@@ -412,8 +412,8 @@ func DropColumn(
 		return err
 	}
 
-	if err := checkColumnWithGeneratedDependency(ctx.GetContext(), tableDef, colName); err != nil {
-		return err
+	if dep := generatedColumnDependent(tableDef, colName); dep != nil {
+		return moerr.NewDropGeneratedDependency(ctx.GetContext(), colName, dep.Name)
 	}
 
 	if err := handleDropColumnPosition(ctx.GetContext(), tableDef, column); err != nil {
@@ -758,11 +758,17 @@ func remapGeneratedColExprsAfterMove(tableDef *TableDef, from, to int32) {
 // checkColumnWithGeneratedDependency checks if the column is referenced
 // by any generated column expression. If so, the operation is rejected.
 func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef, colName string) error {
+	if col := generatedColumnDependent(tableDef, colName); col != nil {
+		return moerr.NewInvalidInputf(ctx, "Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+	}
+	return nil
+}
+
+func generatedColumnDependent(tableDef *TableDef, colName string) *ColDef {
 	for _, col := range tableDef.Cols {
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
 			if exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols) {
-				return moerr.NewInvalidInputf(ctx,
-					"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+				return col
 			}
 		}
 	}

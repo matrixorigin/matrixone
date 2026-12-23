@@ -424,6 +424,12 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		new  func() vm.Operator
 	}{
 		{"intersect", func() vm.Operator { op := intersect.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
+		{"except all", func() vm.Operator {
+			op := intersectall.NewArgument()
+			op.Except = true
+			op.HashKey = []int32{1, 3}
+			return op
+		}},
 		{"intersect all", func() vm.Operator { op := intersectall.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
 		{"minus", func() vm.Operator { op := minus.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
 	} {
@@ -449,10 +455,11 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 			}
 			require.Equal(t, original.OpType(), restored.OpType())
 			require.Equal(t, []int32{1, 3}, hashKey(restored))
+			require.Equal(t, original.OpType(), copied.OpType())
 			require.Equal(t, []int32{1, 3}, hashKey(copied))
 		})
 	}
-	for _, op := range []vm.OpType{vm.Intersect, vm.IntersectAll, vm.Minus} {
+	for _, op := range []vm.OpType{vm.Intersect, vm.IntersectAll, vm.Minus, vm.MinusAll} {
 		_, err := convertToVmOperator(&pipeline.Instruction{Op: int32(op)}, ctx, nil)
 		require.ErrorContains(t, err, "missing set-operation instruction")
 	}

@@ -3189,6 +3189,14 @@ func handleShowRecoveryWindow(ses FeSession, execCtx *ExecCtx, srw *tree.ShowRec
 	return err
 }
 
+// A prepared SHOW COLLATION has a compiled catalog query. Stream its rows
+// using the prepared column types instead of sending a text-protocol result.
+type preparedShowCollation struct{ *tree.ShowCollation }
+
+func (*preparedShowCollation) StmtKind() tree.StmtKind {
+	return tree.MakeStmtKind(tree.OUTPUT_RESULT_ROW, tree.RESP_STREAM_RESULT_ROW, tree.EXEC_IN_ENGINE)
+}
+
 // handleShowCollation lists the info of collation
 func handleShowCollation(ses FeSession, execCtx *ExecCtx, sc *tree.ShowCollation) error {
 	err := doShowCollation(ses.(*Session), execCtx, execCtx.proc, sc)
@@ -5444,6 +5452,9 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if sc, ok := execCtx.stmt.(*tree.ShowCollation); ok && ret != nil {
+		execCtx.stmt = &preparedShowCollation{sc}
+	}
 	if execCtx.input.isBinaryProtExecute {
 		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
 			return err

@@ -1459,3 +1459,18 @@ func TestDeclaredAutoIncrementSQLModes(t *testing.T) {
 	require.True(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=500`))
 	require.False(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) COMMENT='AUTO_INCREMENT=500'`))
 }
+
+func TestShowPluginsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show plugins", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)
+}

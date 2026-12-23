@@ -75,7 +75,7 @@ func TestInformationSchemaCharacterSetsData(t *testing.T) {
 	for _, expected := range []string{
 		"('binary','binary','Binary pseudo charset',1)",
 		"('utf8','utf8_bin','UTF-8 Unicode',4)",
-		"('utf8mb4','utf8mb4_bin','UTF-8 Unicode',4)",
+		"('utf8mb4','utf8mb4_0900_ai_ci','UTF-8 Unicode',4)",
 	} {
 		assert.Contains(t, InformationSchemaCharacterSetsData, expected)
 	}

@@ -331,7 +331,7 @@ var (
 	InformationSchemaCharacterSetsData = "INSERT INTO information_schema.CHARACTER_SETS VALUES " +
 		"('binary','binary','Binary pseudo charset',1)," +
 		"('utf8','utf8_bin','UTF-8 Unicode',4)," +
-		"('utf8mb4','utf8mb4_bin','UTF-8 Unicode',4)"
+		"('utf8mb4','utf8mb4_0900_ai_ci','UTF-8 Unicode',4)"
 
 	InformationSchemaTriggersDDL = "CREATE TABLE information_schema.TRIGGERS (" +
 		"TRIGGER_CATALOG varchar(64)," +
@@ -425,9 +425,9 @@ var (
 		"when `pt`.`partition_expression_str` like 'values in%' then " +
 		"  `pt`.`partition_expression_str` " +
 		"else `pt`.`partition_expression_str` end) AS `PARTITION_DESCRIPTION`," +
-		"mo_table_rows(`tbl`.`reldatabase`, `pt`.`partition_table_name`) AS `TABLE_ROWS`," +
+		"mo_table_rows(`tbl`.`reldatabase`, coalesce(`pt`.`partition_table_name`, `tbl`.`relname`)) AS `TABLE_ROWS`," +
 		"0 AS `AVG_ROW_LENGTH`," +
-		"mo_table_size(`tbl`.`reldatabase`, `pt`.`partition_table_name`) AS `DATA_LENGTH`," +
+		"mo_table_size(`tbl`.`reldatabase`, coalesce(`pt`.`partition_table_name`, `tbl`.`relname`)) AS `DATA_LENGTH`," +
 		"0 AS `MAX_DATA_LENGTH`," +
 		"0 AS `INDEX_LENGTH`," +
 		"0 AS `DATA_FREE`," +
@@ -439,16 +439,27 @@ var (
 		"'default' AS `NODEGROUP`," +
 		"NULL AS `TABLESPACE_NAME` " +
 		"FROM `mo_catalog`.`mo_tables` `tbl` " +
-		"JOIN `mo_catalog`.`mo_partition_metadata` `meta` ON `meta`.`table_id` = `tbl`.`rel_id` " +
-		"JOIN `mo_catalog`.`mo_partition_tables` `pt` ON `pt`.`primary_table_id` = `tbl`.`rel_id` " +
-		"WHERE `tbl`.`account_id` = current_account_id()"
+		"LEFT JOIN `mo_catalog`.`mo_partition_metadata` `meta` ON `meta`.`table_id` = `tbl`.`rel_id` " +
+		"LEFT JOIN `mo_catalog`.`mo_partition_tables` `pt` ON `pt`.`primary_table_id` = `tbl`.`rel_id` " +
+		"WHERE `tbl`.`account_id` = current_account_id()" +
+		" and tbl.relkind in ('r','v') and left(tbl.relname, 11) <> '" + catalog.IndexTableNamePrefix + "' " +
+		"and tbl.relname != '" + catalog.MO_ACCOUNT_LOCK + "' and " + catalog.NonTemporaryTableSQLPredicate("tbl") +
+		" and (tbl.partitioned = 0 or pt.primary_table_id is not null)"
+
+	// AS and WITH may abut parentheses. Capture those delimiters so replacing
+	// the header and trailing CHECK OPTION does not discard part of the SELECT.
+	viewCheckBoundary = "(?:[[:space:]]+|([)]))"
+	viewCheckSuffix   = "[[:space:]]+check[[:space:]]+option[[:space:]]*;?[[:space:]]*$"
+	viewCheckPattern  = viewCheckBoundary + "with(?:[[:space:]]+(?:local|cascaded))?" + viewCheckSuffix
+	viewHeaderPattern = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:`(?:[^`]|``)*`|[^`])*?(?:[[:space:]]|[)]|`(?:[^`]|``)*`)as(?:[[:space:]]+|([(]))"
 
 	InformationSchemaViewsDDL = "CREATE VIEW information_schema.VIEWS AS " +
 		"SELECT 'def' AS `TABLE_CATALOG`," +
 		"tbl.reldatabase AS `TABLE_SCHEMA`," +
 		"tbl.relname AS `TABLE_NAME`," +
-		"tbl.rel_createsql AS `VIEW_DEFINITION`," +
-		"'NONE' AS `CHECK_OPTION`," +
+		"regexp_replace(nullif(tbl.rel_createsql, ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '$1$2') AS `VIEW_DEFINITION`," +
+		"case when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckBoundary + "with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
+		"when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckPattern + "') then 'CASCADED' else 'NONE' end AS `CHECK_OPTION`," +
 		"'YES' AS `IS_UPDATABLE`," +
 		"usr.user_name + '@' + usr.user_host AS `DEFINER`," +
 		"'DEFINER' AS `SECURITY_TYPE`," +

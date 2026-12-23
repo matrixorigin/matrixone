@@ -1216,7 +1216,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := top.NewArgument().WithLimit(opr.Limit).WithFs(opr.OrderBy)
 		arg.TopValueTag = opr.TopValueTag
 		op = arg
-	case vm.Intersect, vm.IntersectAll, vm.Minus:
+	case vm.Intersect, vm.IntersectAll, vm.Minus, vm.MinusAll:
 		setOp := opr.GetSetOp()
 		if setOp == nil {
 			return nil, moerr.NewInternalErrorNoCtx("missing set-operation instruction")
@@ -1226,8 +1226,9 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg := intersect.NewArgument()
 			arg.HashKey = setOp.HashKey
 			op = arg
-		case vm.IntersectAll:
+		case vm.IntersectAll, vm.MinusAll:
 			arg := intersectall.NewArgument()
+			arg.Except = vm.OpType(opr.Op) == vm.MinusAll
 			arg.HashKey = setOp.HashKey
 			op = arg
 		case vm.Minus:

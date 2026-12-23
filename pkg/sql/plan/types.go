@@ -792,6 +792,7 @@ type GroupBinder struct {
 
 type HavingBinder struct {
 	baseBinder
+	rowAlias     *aliasItem
 	insideAgg    bool
 	rollupHaving bool
 }
