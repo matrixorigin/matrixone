@@ -1429,6 +1429,7 @@ func TestIntegerLiteralDivisionRoundsAtOutputScale(t *testing.T) {
 			require.Equal(t, int32(types.T_decimal128), bound.Typ.Id)
 			require.Equal(t, tc.scale, bound.Typ.Scale)
 			require.Equal(t, min(38, 20+tc.scale), bound.Typ.Width)
+			require.True(t, builder.hasUntrackedSessionDependency)
 
 			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, ctx.GetProcess(), false, true)
 			require.NoError(t, err)

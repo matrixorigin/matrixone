@@ -73,15 +73,17 @@ try {
     $db->exec("SET SESSION sql_mode=DEFAULT");
     $db->exec("CREATE TABLE par(i INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(24),
                utf8_s VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
-               utf8_ci VARCHAR(24) COLLATE utf8mb4_general_ci, utf8_ai VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)
+               utf8_ci VARCHAR(24) COLLATE utf8mb4_general_ci, utf8_ai VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+               utf8_b VARCHAR(20) COLLATE utf8_bin)
                AUTO_INCREMENT=500 DEFAULT CHARSET=latin1");
     $db->exec("INSERT INTO par(s) VALUES ('one'), ('two')");
     $ddl = $db->query("SHOW CREATE TABLE par")->fetchColumn(1);
     checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*502\b/i', $ddl), 'next id');
     checkValue([['s', 'latin1', 'latin1_swedish_ci'], ['utf8_s', 'utf8mb4', 'utf8mb4_bin'],
-                 ['utf8_ci', 'utf8mb4', 'utf8mb4_general_ci'], ['utf8_ai','utf8mb4','utf8mb4_0900_ai_ci']],
+                 ['utf8_ci', 'utf8mb4', 'utf8mb4_general_ci'], ['utf8_ai','utf8mb4','utf8mb4_0900_ai_ci'],
+                 ['utf8_b', 'utf8', 'utf8_bin']],
         $db->query("SELECT column_name,character_set_name,collation_name FROM information_schema.columns
-        WHERE table_schema=database() AND table_name='par' AND column_name IN ('s','utf8_s','utf8_ci','utf8_ai')
+        WHERE table_schema=database() AND table_name='par' AND column_name IN ('s','utf8_s','utf8_ci','utf8_ai','utf8_b')
         ORDER BY ordinal_position")->fetchAll(), 'inherited and explicit column charset');
 
     $db->exec("CREATE TABLE ai_mixed(IdNew INT AUTO_INCREMENT PRIMARY KEY, val INT) AUTO_INCREMENT=500");

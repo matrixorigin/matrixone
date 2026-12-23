@@ -461,7 +461,12 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 		defer cancel()
 		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
 		exec("create database prefix_headers")
-		defer exec("drop database prefix_headers")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists prefix_headers")
+			require.NoError(t, err)
+		}()
 		exec("use prefix_headers")
 		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
 		exec("create table demo_index_plain(i int, key idx(i))")
