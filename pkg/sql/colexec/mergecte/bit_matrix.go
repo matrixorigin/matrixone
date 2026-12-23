@@ -29,15 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// keySet holds the keys of the rows seen so far.
-type keySet interface {
-	// insert adds the n rows of vecs from start, at most hashmap.UnitLimit,
-	// and marks the new ones in inserted.
-	insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error
-	size() int64
-	free()
-}
-
 const (
 	// bitMatrixFloor is the size up to which a bit matrix is kept however
 	// sparse it is: a search starts with few pairs over many numbers.
@@ -170,7 +161,22 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	return k, nil
 }
 
+// insert adds the rows a unit at a time. Once the pairs have moved, packed
+// keys take the rest of the rows at once, so that they can split the work.
 func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		if k.packed != nil {
+			return k.packed.insert(vecs, start+i, n-i, inserted)
+		}
+		if err := k.insertUnit(vecs, start+i, min(n-i, hashmap.UnitLimit), inserted); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertUnit adds the n rows of vecs from start, at most hashmap.UnitLimit.
+func (k *bitMatrix) insertUnit(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if k.packed == nil && (k.columns[0].full(n, k.maxNumbers) || k.columns[1].full(n, k.maxNumbers)) {
 		if err := k.convert(); err != nil {
 			return err
@@ -542,6 +548,12 @@ func (k *bitMatrix) size() int64 {
 		return k.packed.size()
 	}
 	return 8*k.words + k.overhead()
+}
+
+// release frees the buffers of the packed keys the pairs moved to; the matrix
+// keeps none it could do without.
+func (k *bitMatrix) release() bool {
+	return k.packed != nil && k.packed.release()
 }
 
 func (k *bitMatrix) free() {

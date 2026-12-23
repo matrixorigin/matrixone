@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -41,6 +42,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	smithy "github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -797,6 +799,68 @@ func (a *AwsSDKv2) putObject(ctx context.Context, params *s3.PutObjectInput, opt
 		}
 	}
 	return output, err
+}
+
+func (*AwsSDKv2) rangeBackend() string { return "aws" }
+
+func (*AwsSDKv2) rangeRetryable() func(error, int) bool {
+	check := awsRetryable()
+	return func(err error, status int) bool {
+		if status >= 400 && status < 500 && status != nethttp.StatusRequestTimeout && status != nethttp.StatusTooManyRequests {
+			code, _ := objectStorageErrorCode(err)
+			if !retryableObjectStorageErrorCode(code) {
+				return false
+			}
+		}
+		if errors.Is(err, errRangeOpenTimeout) {
+			// The watchdog interrupted SDK decoding after the headers arrived.
+			err = &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &nethttp.Response{StatusCode: status}},
+				Err:      err,
+			}
+		}
+		if check(err) {
+			return true
+		}
+		// Some S3-compatible endpoints send a bare 429. Apply the SDK's
+		// throttling allowance even without a modeled error code.
+		return status == nethttp.StatusTooManyRequests &&
+			check(&smithy.GenericAPIError{Code: "Throttling"})
+	}
+}
+
+func (a *AwsSDKv2) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
+	params := &s3.GetObjectInput{Bucket: &a.bucket, Key: &key, Range: ptrTo(rangeHeader(start, end))}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		params.IfMatch = &ifMatch
+	} else if versionID != "" {
+		params.VersionId = &versionID
+	}
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Get.Add(1)
+	}, a.perfCounterSets...)
+	output, err := a.client.GetObject(ctx, params, func(opts *s3.Options) {
+		opts.Retryer = aws.NopRetryer{}
+		if a.readClient != nil {
+			opts.HTTPClient = a.readClient
+		}
+	})
+	if err != nil {
+		if expected != nil {
+			err = mapAWSConditionalReadError(err)
+		} else if capturedRangeStatus(ctx) == nethttp.StatusNotFound {
+			err = moerr.NewFileNotFoundNoCtx(key)
+		}
+		return nil, rangeAttemptResponse{}, a.mapError(err, key)
+	}
+	raw, ok := awsmiddleware.GetRawResponse(output.ResultMetadata).(*smithyhttp.Response)
+	if !ok || raw == nil || raw.Response == nil {
+		// The range reader closes even error responses before returning room.
+		return output.Body, rangeAttemptResponse{}, moerr.NewInternalErrorNoCtx("fileservice: S3 GET response metadata is unavailable")
+	}
+	// This bounded path closes the transport body directly. In particular it
+	// must not drain after cancellation, unlike ordinary S3 readers.
+	return output.Body, responseRange(raw.StatusCode, raw.Header, "x-amz-version-id", "x-amz-request-id"), nil
 }
 
 func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (io.ReadCloser, error) {

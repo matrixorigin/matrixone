@@ -244,6 +244,26 @@ class CDCWatermarkInfo:
     raw_row: Optional[Sequence[Any]] = field(default=None, repr=False)
 
 
+def _endpoint(value):
+    """Read SHOW CDC hex JSON and catalog JSON without exposing stored credentials."""
+    if not isinstance(value, str):
+        return value, None
+    if value.startswith("mysql://"):
+        return re.sub(r"^mysql://([^:@]+):.*@", r"mysql://\1:******@", value), None
+    try:
+        info = json.loads(value if value.lstrip().startswith("{") else bytes.fromhex(value))
+    except ValueError:
+        return value, None
+    if not isinstance(info, dict):
+        return value, None
+    kind = info.get("_") or info.get("sink_type")
+    user, host, port = info.get("user"), info.get("ip"), info.get("port")
+    if isinstance(user, str) and user and isinstance(host, str) and host and isinstance(port, int) and port:
+        user = quote(user, safe=":#")
+        return f"mysql://{user}:******@{host}:{port}", kind
+    return value, kind
+
+
 class BaseCDCManager:
     """Shared SQL builders and helpers for CDC managers.
 
@@ -487,8 +507,8 @@ class BaseCDCManager:
                 CDCTaskInfo(
                     task_id=task_id,
                     task_name=task_name,
-                    source_uri=source_uri,
-                    sink_uri=sink_uri,
+                    source_uri=_endpoint(source_uri)[0],
+                    sink_uri=_endpoint(sink_uri)[0],
                     sink_type=sink_type,
                     table_mapping=table_mapping,
                     state=state,
@@ -532,13 +552,8 @@ class BaseCDCManager:
             task_id, name, source_uri, sink_uri, state, err_msg, checkpoint, snapshot_ts = row
             if task_name is not None and name != task_name:
                 continue
-            sink_type = None
-            try:
-                sink_info = json.loads(sink_uri) if sink_uri else None
-                if isinstance(sink_info, dict):
-                    sink_type = sink_info.get("_") or sink_info.get("sink_type")
-            except (json.JSONDecodeError, TypeError):
-                pass
+            source_uri, _ = _endpoint(source_uri)
+            sink_uri, sink_type = _endpoint(sink_uri)
             tasks.append(
                 CDCTaskInfo(
                     task_id=task_id,

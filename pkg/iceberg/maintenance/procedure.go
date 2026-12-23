@@ -47,6 +47,15 @@ const (
 	ProcedureExpireSnapshots  = "iceberg_expire_snapshots"
 )
 
+var maintenanceControlOptions = map[string]struct{}{
+	"ref":             {},
+	"ref_type":        {},
+	"allow_tag_move":  {},
+	"snapshot_before": {},
+	"idempotency_key": {},
+	"job_id":          {},
+}
+
 type ParsedCall struct {
 	Operation Operation
 	Target    string
@@ -135,7 +144,11 @@ func ParseProcedureCall(name, target, options string) (ParsedCall, error) {
 	if err != nil {
 		return ParsedCall{}, err
 	}
-	return ParsedCall{Operation: operation, Target: target, TargetID: targetID, Options: parseOptions(options)}, nil
+	normalized, err := normalizeProcedureOptions(operation, parseOptions(options))
+	if err != nil {
+		return ParsedCall{}, err
+	}
+	return ParsedCall{Operation: operation, Target: target, TargetID: targetID, Options: normalized}, nil
 }
 
 func OperationForProcedure(name string) (Operation, error) {
@@ -403,10 +416,50 @@ func parseOptions(options string) map[string]string {
 		}
 		out[key] = strings.Trim(value, `'"`)
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
+}
+
+func normalizeProcedureOptions(operation Operation, options map[string]string) (map[string]string, error) {
+	normalized := make(map[string]string, len(options))
+	for key, value := range options {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		if _, exists := normalized[key]; exists {
+			return nil, api.NewError(api.ErrConfigInvalid, "Conflicting spellings of Iceberg maintenance option", map[string]string{
+				"operation": string(operation),
+				"option":    key,
+			})
+		}
+		normalized[key] = value
+	}
+	for key := range normalized {
+		if _, control := maintenanceControlOptions[key]; control {
+			continue
+		}
+		switch operation {
+		case OperationRewriteManifests:
+			return nil, unknownMaintenanceOption(operation, key)
+		case OperationExpireSnapshots:
+			if key != expireOptionOlderThan && key != expireOptionRetainLast {
+				return nil, unknownMaintenanceOption(operation, key)
+			}
+		case OperationRewriteDataFiles:
+			// The runner validates its own options. Catalog rewrites can pass through extensions.
+		}
+	}
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	return normalized, nil
+}
+
+func unknownMaintenanceOption(operation Operation, key string) error {
+	return api.NewError(api.ErrConfigInvalid, "Unknown Iceberg maintenance option", map[string]string{
+		"operation": string(operation),
+		"option":    key,
+	})
 }
 
 func TargetRef(options map[string]string) string {

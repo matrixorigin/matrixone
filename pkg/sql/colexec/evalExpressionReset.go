@@ -113,6 +113,7 @@ func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
 	expr.functionInformationForEval.reset()
 	expr.bindByteRoundTrip()
 	expr.freeIffNullResults()
+	expr.dictEval.free(expr.m)
 
 	// reset its parameters.
 	for i, param := range expr.parameterExecutor {

@@ -2382,6 +2382,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
+		// Projection cleanup can inline the projection whose binding tag a scalar
+		// reaggregation reuses, which renames this node's own HAVING refs too.
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
@@ -4622,6 +4625,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 }
 
 func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error) {
+	// An error return leaves the join-ordering estimate scope.
+	defer func() { builder.orderingJoins = false }()
 	defer func() { builder.queryCreated = true }()
 	if err := builder.qry.ValidateIntegerPrecision(); err != nil {
 		return nil, err
@@ -4746,8 +4751,17 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err != nil {
 			return nil, err
 		}
+		// Join ordering reads the order of the inputs of the INNER joins it is
+		// given, so they are ordered on its estimates (see fewKeysJoinRows).
+		// The sides chosen for the other joins only set flags, on the bound.
+		// Both read estimates made before any inputs are swapped.
 		ReCalcNodeStats(rootID, builder, true, false, true)
-		builder.determineBuildAndProbeSide(rootID, true)
+		builder.determineJoinSides(rootID, false)
+		// The rewrites from here to join ordering shape its input; they see
+		// the same estimates as the ordering itself.
+		builder.orderingJoins = true
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.determineJoinSides(rootID, true)
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
 		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
@@ -4763,6 +4777,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4779,6 +4794,10 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
 		rootID = builder.applyAssociativeLaw(rootID)
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.recordCapacityRows(rootID)
+		builder.orderingJoins = false
+		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
 		rootID = builder.pushDownGroupedMeasures(rootID)
@@ -5006,6 +5025,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			}
 			return stats.GetStats().NdvMap[column]
 		})
+		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
 	return builder.qry, nil
 }
@@ -19818,7 +19838,11 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 			}
 		} else if tsExpr.Type == tree.ASOFTIMESTAMP {
 			var ts int64
-			if ts, err = doResolveTimeStamp(lit.Sval); err != nil {
+			loc := time.Local
+			if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
+				loc = proc.GetSessionInfo().TimeZone
+			}
+			if ts, err = doResolveTimeStampInLocation(lit.Sval, loc); err != nil {
 				return
 			}
 			if err = builder.validateTimestampHint(ts, lit.Sval, false); err != nil {

@@ -27,8 +27,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -673,26 +675,130 @@ func TestAdaptiveLocalOperators(t *testing.T) {
 				require.Len(t, result[0].PreScopes, want)
 			}
 
-			agg := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, GroupBy: cols,
-				Stats: &planpb.Stats{Outcnt: 24_000_000, HashmapStats: &planpb.HashMapStats{}}, SpillMem: 512 << 20}
-			q.Nodes, q.Steps = []*planpb.Node{scan(), agg}, []int32{1}
-			partials := newDistinctSetTestScopes(c, 4)
-			for _, s := range partials {
-				s.NodeInfo.Addr = c.addr
-				g := group.NewArgument()
-				g.GroupBy = cols
-				s.setRootOperator(g)
+		})
+	}
+}
+
+// Both final-group paths use the same owner admission cap. Keep the input
+// lanes and memory large enough that only the per-query CPU budget limits
+// the split; no rows need to be materialized.
+func TestAdaptivePartitionFinalOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		spillMem int64
+		merge    bool
+	}{
+		{name: "distinct-explicit", spillMem: 512 << 20},
+		{name: "distinct-auto"},
+		{name: "merge-auto", merge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, budget := range []int32{0, 2, 1} {
+				t.Run(fmt.Sprintf("budget-%d", budget), func(t *testing.T) {
+					c, _ := newAdaptiveCompile(t, "")
+					c.execType, c.queryNCPU = plan2.ExecTypeAP_ONECN, budget
+					c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}}
+					c.pn = adaptivePlan(0, false)
+					setOwnedSetMembershipTestBudget(t, c, 8<<30)
+					want := int(budget)
+					if budget == 0 {
+						want = 4
+					}
+
+					key := plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)
+					key.Ndv = 1 << 20
+					cols := []*planpb.Expr{key}
+					child := &planpb.Node{ProjectList: cols}
+					agg := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, GroupBy: cols,
+						Stats: &planpb.Stats{Outcnt: 24_000_000, HashmapStats: &planpb.HashMapStats{}}, SpillMem: tc.spillMem}
+					q := c.pn.GetQuery()
+					q.Nodes, q.Steps = []*planpb.Node{child, agg}, []int32{1}
+					c.initAnalyzeModule(q)
+
+					var aggs []aggexec.AggFuncExecExpression
+					if tc.merge {
+						aggs = []aggexec.AggFuncExecExpression{
+							aggexec.MakeAggFunctionExpression(aggexec.AggIdOfCountColumn, false, cols, nil),
+						}
+					}
+					partials := newDistinctSetTestScopes(c, 4)
+					var final *Scope
+					t.Cleanup(func() {
+						if final != nil {
+							final.FreeOperator(c)
+							final.release()
+						} else {
+							for _, s := range partials {
+								s.FreeOperator(c)
+							}
+							ReleaseScopes(partials)
+						}
+					})
+					for _, s := range partials {
+						s.NodeInfo.Addr = c.addr
+						g := group.NewArgument()
+						g.GroupBy, g.Aggs = cols, aggs
+						s.setRootOperator(g)
+					}
+					if tc.merge {
+						final = c.tryPartitionFinalMerge(agg, child, partials, aggs, false, int32(group.H8), false)
+					} else {
+						final = c.tryPartitionFinalDistinct(agg, child, partials)
+					}
+					if want == 1 {
+						require.Nil(t, final)
+						for _, s := range partials {
+							require.False(t, s.IsEnd)
+							require.IsType(t, &group.Group{}, s.RootOp)
+						}
+					} else {
+						require.NotNil(t, final)
+						require.Len(t, final.PreScopes, want)
+						if tc.merge {
+							require.Len(t, final.PreScopes[0].PreScopes, want)
+						}
+					}
+					require.Equal(t, 4, c.ncpu)
+					require.Equal(t, 4, c.cnList[0].Mcpu)
+				})
 			}
-			final := c.tryPartitionFinalDistinct(agg, q.Nodes[0], partials)
-			if final == nil {
-				defer ReleaseScopes(partials)
-				require.Equal(t, 1, want)
-			} else {
-				defer final.release()
-				defer final.FreeOperator(c)
-				require.Greater(t, want, 1)
-				require.Len(t, final.PreScopes, want)
-			}
+		})
+	}
+}
+
+func TestAdaptiveRecursiveCTEDedupWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		budget int32
+		maxDop int32
+		want   int
+	}{
+		{want: 4},
+		{budget: 2, want: 2},
+		{budget: 1, want: 1},
+		{maxDop: 2, want: 2},
+	} {
+		t.Run(fmt.Sprintf("budget-%d-max-dop-%d", tc.budget, tc.maxDop), func(t *testing.T) {
+			c, _ := newAdaptiveCompile(t, "")
+			c.execType, c.queryNCPU = plan2.ExecTypeAP_ONECN, tc.budget
+			c.pn = adaptivePlan(tc.maxDop, false)
+			const cteIdx = 2
+			node := &planpb.Node{NodeType: planpb.Node_RECURSIVE_CTE, SourceStep: []int32{0, 1},
+				RecursiveUnionDistinct: true, RecursiveDedupKey: []int32{0}}
+			q := c.pn.GetQuery()
+			q.Nodes = []*planpb.Node{{NodeType: planpb.Node_SINK}, {NodeType: planpb.Node_SINK, RecursiveSink: true}, node}
+			q.Steps = []int32{0, 1, cteIdx}
+			c.initAnalyzeModule(q)
+			require.NoError(t, c.compileSinkScan(q, cteIdx))
+			scopes, err := c.compileRecursiveCte(node, cteIdx)
+			require.NoError(t, err)
+			t.Cleanup(func() { ReleaseScopes(scopes) })
+			require.Len(t, scopes, 1)
+			op, ok := scopes[0].RootOp.(*mergecte.MergeCTE)
+			require.True(t, ok)
+			require.True(t, op.Distinct)
+			require.Equal(t, []int32{0}, op.DedupKeys)
+			require.Equal(t, tc.want, op.Workers)
+			require.Equal(t, 4, c.ncpu)
 		})
 	}
 }

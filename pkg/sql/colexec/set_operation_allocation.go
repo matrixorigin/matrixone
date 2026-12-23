@@ -101,6 +101,22 @@ func (a *SetOperationAllocation) NewHashTable(proc *process.Process) (*hashtable
 	return table, nil
 }
 
+// NewIntHashTable returns a table of 64-bit hashes, charged as the hash maps
+// are.
+func (a *SetOperationAllocation) NewIntHashTable(proc *process.Process) (*hashtable.Int64HashMap, error) {
+	table := &hashtable.Int64HashMap{}
+	if err := table.InitWithAllocation(proc.Mp(), a.hash); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
+// NewRowHasher returns a hasher of rows as the maps of NewHashMap hash them,
+// its scratch charged as theirs.
+func (a *SetOperationAllocation) NewRowHasher(proc *process.Process) *hashmap.RowHasher {
+	return hashmap.NewRowHasher(proc.Mp(), a.iterator)
+}
+
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
 
 // AccountRoom returns how much more the bound account allows, and false

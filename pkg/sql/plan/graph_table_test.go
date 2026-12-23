@@ -31,7 +31,7 @@ import (
 // registerGraph stores a graph in the mock compiler's catalog as CREATE
 // PROPERTY GRAPH would, without checking the declaration, so that a test can
 // also query a graph whose declaration does not fit its tables.
-func registerGraph(t *testing.T, compiler *MockCompilerContext, ddl string) {
+func registerGraph(t testing.TB, compiler *MockCompilerContext, ddl string) {
 	t.Helper()
 	decl, err := ParseGraphDeclaration(context.Background(), ddl)
 	require.NoError(t, err, ddl)
@@ -733,6 +733,9 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"quantifier without an upper bound", "select * from graph_table(org_graph match (a)-[is reports_to]->{2,}(b) columns (b.name as n))", "quantifier {2,} without an upper bound"},
 		{"quantifier above the limit", "select * from graph_table(org_graph match (a)-[is reports_to]->{1,11}(b) columns (b.name as n))", "quantifier {1,11}: the upper bound must be at most 10"},
 		{"reversed bounds of a search", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
+		{"search with a lower bound above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,}(b) columns (b.name as n))", "quantifier {11,}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with both bounds above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,20}(b) columns (b.name as n))", "quantifier {11,20}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with a huge lower bound", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]-{1000000000,}(b) columns (b.name as n))", "the lower bound must be at most 10 in ANY SHORTEST"},
 		{"search without a quantifier", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->(b) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
 		{"search over two hops", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->*(b)-[is reports_to]->(c) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
 		{"search over a vertex", "select * from graph_table(org_graph match any shortest (a) columns (a.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},

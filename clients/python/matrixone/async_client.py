@@ -751,35 +751,32 @@ class AsyncClient(BaseMatrixOneClient):
 
         assert_not_in_hook(self)
         self._reset_compatibility()
-        if self._analytics is not None:
-            await self._analytics.disconnect()
-        if self._engine:
+        import asyncio
+        import inspect
+
+        engine, analytics = self._engine, self._analytics
+        self._engine = self._connection = self._fulltext_index = None
+        pool = getattr(engine, "_pool", None)
+        failure = None
+        for resource, method in (
+            (analytics, "disconnect"),
+            (pool, "close"),
+            (pool, "wait_closed"),
+            (engine, "dispose"),
+        ):
+            if resource is None:
+                continue
             try:
-                # First, try to close any active connections in the pool
-                if hasattr(self._engine, "_pool") and self._engine._pool is not None:
-                    # Close all connections in the pool
-                    await self._engine._pool.close()
-                    # Wait for all connections to be properly closed
-                    await self._engine._pool.wait_closed()
-
-                # Then dispose of the engine - this closes all connections in the pool
-                await self._engine.dispose()
-
-                # Force garbage collection to ensure connections are cleaned up
-                import gc
-
-                gc.collect()
-
-                self.logger.log_disconnection(success=True)
-            except Exception as e:
-                self.logger.log_disconnection(success=False)
-                self.logger.log_error(e, context="Async disconnection")
-            finally:
-                # Ensure all references are cleared
-                self._engine = None
-                self._connection = None
-                # Clear any cached managers
-                self._fulltext_index = None
+                result = getattr(resource, method)()
+                if inspect.isawaitable(result):
+                    await result
+            except (Exception, asyncio.CancelledError) as exc:
+                if failure is None or isinstance(exc, asyncio.CancelledError):
+                    failure = exc
+        if engine is not None:
+            self.logger.log_disconnection(success=failure is None)
+        if failure is not None:
+            raise failure
 
     def disconnect_sync(self):
         """Synchronous disconnect for cleanup when event loop is closed"""
@@ -1262,13 +1259,16 @@ class AsyncClient(BaseMatrixOneClient):
                         )
                         return async_result
                     else:
+                        from ._utils import affected_rows
+
+                        count = affected_rows(result, sql_or_stmt, params)
                         # INSERT/UPDATE/DELETE query
-                        async_result = AsyncResultSet([], [], affected_rows=result.rowcount)
+                        async_result = AsyncResultSet([], [], affected_rows=count)
                         execution_time = time.time() - start_time
                         self.logger.log_query(
                             f"<SQLAlchemy {type(sql_or_stmt).__name__}>",
                             execution_time,
-                            result.rowcount,
+                            count,
                             success=True,
                             log_mode=log_mode,
                         )

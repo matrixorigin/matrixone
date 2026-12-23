@@ -40,9 +40,16 @@ type decimalChainInput struct {
 	// when it delivered them instead (see NarrowDecimalEvaluator).
 	value      *vector.Vector
 	narrowVals []int64
-	// narrowBuf holds one chunk of a Decimal128 or Decimal256 leaf's
-	// values as int64, when they fit.
+	// narrowBuf holds one chunk of a leaf's values as int64: of a
+	// Decimal128 or Decimal256 leaf when they fit, or of a DICT leaf.
 	narrowBuf []int64
+	// dictCodes, when not nil, are the codes of the leaf's DICT result for
+	// the current evaluation, and dict holds its dictionary as int64
+	// coefficients: the int64 path reads the leaf through them instead of
+	// expanding its rows. dict is allocated with narrowBuf, once.
+	dictCodes []uint8
+	dict      *[256]int64
+	dictLen   int
 }
 type decimalChainNode struct {
 	left, right int
@@ -50,6 +57,13 @@ type decimalChainNode struct {
 	typ         types.Type
 	precision   int32
 	scratch     *vector.Vector
+	// On the int64 path, a node whose row-aligned operands all read one
+	// DICT result is evaluated once per dictionary entry: dictCodes are
+	// those codes for the current evaluation, dict[:dictLen] its result per
+	// entry. dict is allocated with the narrow buffers, once.
+	dictCodes []uint8
+	dict      *[256]int64
+	dictLen   int
 }
 
 // Negative references identify borrowed leaves; nonnegative references identify
@@ -265,9 +279,9 @@ func (e *decimalChainExecutor) prepareNarrow() {
 			return
 		}
 		switch input.typ.Oid {
-		case types.T_decimal64:
-		case types.T_decimal128, types.T_decimal256:
+		case types.T_decimal64, types.T_decimal128, types.T_decimal256:
 			input.narrowBuf = make([]int64, decimalChainRows)
+			input.dict = new([256]int64)
 		default:
 			e.narrowConst = nil
 			return
@@ -276,6 +290,7 @@ func (e *decimalChainExecutor) prepareNarrow() {
 	e.narrow = make([][]int64, len(e.nodes))
 	for i := range e.narrow {
 		e.narrow[i] = make([]int64, decimalChainRows)
+		e.nodes[i].dict = new([256]int64)
 	}
 }
 
@@ -284,6 +299,10 @@ func (e *decimalChainExecutor) prepareNarrow() {
 // when a leaf's value there does not fit int64.
 func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, int, bool) {
 	if ref >= 0 {
+		node := &e.nodes[ref]
+		if node.dictCodes != nil {
+			return gatherDictChunk(e.narrow[ref][:count], node.dict, node.dictCodes[start:start+count]), -1, true
+		}
 		return e.narrow[ref][:count], -1, true
 	}
 	i := -ref - 1
@@ -293,6 +312,9 @@ func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, in
 	}
 	if v.narrowVals != nil {
 		return v.narrowVals[start : start+count], -1, true
+	}
+	if v.dictCodes != nil {
+		return gatherDictChunk(v.narrowBuf[:count], v.dict, v.dictCodes[start:start+count]), -1, true
 	}
 	switch v.typ.Oid {
 	case types.T_decimal64:
@@ -317,6 +339,14 @@ func (e *decimalChainExecutor) narrowChunk(start, count int, last []int64) bool 
 	var bad uint64
 	for i := range e.nodes {
 		node := &e.nodes[i]
+		if node.dictCodes != nil {
+			// Its operands are read only through it; the last node's rows
+			// are gathered into last.
+			if i == len(e.nodes)-1 {
+				gatherDictChunk(last, node.dict, node.dictCodes[start:start+count])
+			}
+			continue
+		}
 		x, xm, ok := e.narrowOperand(node.left, start, count)
 		if !ok {
 			return false
@@ -360,8 +390,93 @@ func (e *decimalChainExecutor) loadLeaves(p *process.Process, b []*batch.Batch, 
 		if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
 			return false, err
 		}
+		if narrow && v.value.IsDict() {
+			v.loadDict()
+		}
+	}
+	if narrow {
+		e.evalDictNodes()
 	}
 	return true, nil
+}
+
+// gatherDictChunk sets buf[j] to table[codes[j]] and returns buf.
+func gatherDictChunk(buf []int64, table *[256]int64, codes []uint8) []int64 {
+	codes = codes[:len(buf)]
+	for j, c := range codes {
+		buf[j] = table[c]
+	}
+	return buf
+}
+
+// dictOperand returns ref's codes and its value per dictionary entry when
+// ref reads a DICT result through the int64 path, or its one value, with
+// nil codes, when ref is a constant. ok is false otherwise.
+func (e *decimalChainExecutor) dictOperand(ref int) (codes []uint8, vals []int64, ok bool) {
+	if ref >= 0 {
+		node := &e.nodes[ref]
+		return node.dictCodes, node.dict[:node.dictLen], node.dictCodes != nil
+	}
+	i := -ref - 1
+	v := &e.inputs[i]
+	if v.constant {
+		return nil, e.narrowConst[i : i+1], true
+	}
+	return v.dictCodes, v.dict[:v.dictLen], v.dictCodes != nil
+}
+
+// evalDictNodes evaluates, once per dictionary entry, each node whose
+// operands are constants and DICT reads of one result (the same codes),
+// with at least one such read. A node whose result for some entry does not
+// fit int64 is left to the rows, which may not hold that entry.
+func (e *decimalChainExecutor) evalDictNodes() {
+	for i := range e.nodes {
+		node := &e.nodes[i]
+		node.dictCodes = nil
+		xc, x, xok := e.dictOperand(node.left)
+		yc, y, yok := e.dictOperand(node.right)
+		if !xok || !yok || xc == nil && yc == nil {
+			continue
+		}
+		codes, ndv, xm, ym := xc, len(x), -1, -1
+		switch {
+		case xc == nil:
+			codes, ndv, xm = yc, len(y), 0
+		case yc == nil:
+			ym = 0
+		case len(xc) != len(yc) || len(x) != len(y) || len(xc) > 0 && &xc[0] != &yc[0]:
+			continue
+		}
+		if function.DecimalInt64Chunk(node.op, x, y, node.dict[:ndv], xm, ym) != 0 {
+			continue
+		}
+		node.dictCodes, node.dictLen = codes, ndv
+	}
+}
+
+// loadDict sets dictCodes and dict from v.value, a NULL-free DICT result,
+// when every dictionary entry fits int64; otherwise the leaf is read as
+// FLAT.
+func (v *decimalChainInput) loadDict() {
+	var table []int64
+	ok := false
+	switch v.typ.Oid {
+	case types.T_decimal64:
+		entries := vector.DictFixedEntries[int64](v.value)
+		table = v.dict[:len(entries)]
+		ok = copy(table, entries) == len(table)
+	case types.T_decimal128:
+		entries := vector.DictFixedEntries[types.Decimal128](v.value)
+		table = v.dict[:len(entries)]
+		ok = function.NarrowDecimal128Chunk(entries, table)
+	case types.T_decimal256:
+		entries := vector.DictFixedEntries[types.Decimal256](v.value)
+		table = v.dict[:len(entries)]
+		ok = function.NarrowDecimal256Chunk(entries, table)
+	}
+	if ok {
+		v.dictCodes, v.dictLen = v.value.DictCodes(), len(table)
+	}
 }
 
 func (e *decimalChainExecutor) loadLeafVector(p *process.Process, b []*batch.Batch, v *decimalChainInput, n int) (bool, error) {
@@ -373,27 +488,53 @@ func (e *decimalChainExecutor) loadLeafVector(p *process.Process, b []*batch.Bat
 	return decimalChainSource(value, v.typ, n), nil
 }
 
-// leafVectors gives every row-aligned leaf its vector, for the declared
-// path: a leaf that delivered int64 coefficients is evaluated again, which
-// for a shared result reuses its evaluation.
+// leafVectors gives every row-aligned leaf its vector in the declared
+// representation, for the declared path. It is the one point where an
+// evaluation leaves the int64 path: what that path borrowed from the leaves
+// is dropped first, because a DICT leaf is flattened here, in place, which
+// frees an owned leaf's codes. A leaf that delivered int64 coefficients is
+// evaluated again, which for a shared result reuses its evaluation.
 func (e *decimalChainExecutor) leafVectors(p *process.Process, b []*batch.Batch, n int) (bool, error) {
+	e.dropNarrowBorrows()
 	for i := range e.inputs {
 		v := &e.inputs[i]
-		if v.constant || v.value != nil {
+		if v.constant {
 			continue
 		}
-		if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
-			return false, err
+		if v.value == nil {
+			if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
+				return false, err
+			}
+		}
+		if v.value.IsDict() {
+			if err := v.value.Flatten(); err != nil {
+				return false, err
+			}
 		}
 	}
 	return true, nil
 }
 
-// dropLeaves forgets the borrowed leaf results after an evaluation.
-func (e *decimalChainExecutor) dropLeaves() {
+// dropNarrowBorrows forgets what the int64 path borrowed from the leaf
+// results: DICT codes, the per-entry results computed from them, and int64
+// coefficients.
+func (e *decimalChainExecutor) dropNarrowBorrows() {
 	for i := range e.inputs {
 		if !e.inputs[i].constant {
-			e.inputs[i].value, e.inputs[i].narrowVals = nil, nil
+			e.inputs[i].narrowVals, e.inputs[i].dictCodes = nil, nil
+		}
+	}
+	for i := range e.nodes {
+		e.nodes[i].dictCodes = nil
+	}
+}
+
+// dropLeaves forgets the borrowed leaf results after an evaluation.
+func (e *decimalChainExecutor) dropLeaves() {
+	e.dropNarrowBorrows()
+	for i := range e.inputs {
+		if !e.inputs[i].constant {
+			e.inputs[i].value = nil
 		}
 	}
 }
@@ -518,10 +659,12 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 	if out, err = e.resultVector(n); err != nil {
 		return nil, err
 	}
+	// Once a chunk takes the declared path, so does the rest: leafVectors has
+	// dropped the int64 path's borrowed state and may have flattened leaves.
 	declared := false
 	for start := 0; start < n; start += decimalChainRows {
 		count := min(decimalChainRows, n-start)
-		if e.narrow != nil {
+		if e.narrow != nil && !declared {
 			last := e.narrow[len(e.nodes)-1][:count]
 			if e.narrowChunk(start, count, last) && function.WidenInt64Chunk(last, out, start) {
 				continue
