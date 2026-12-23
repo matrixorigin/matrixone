@@ -95,6 +95,9 @@ type ObjectCopier interface {
 }
 
 type IOVector struct {
+	// versionedPath is internal to a source-validated range read. It is
+	// never accepted as a storage path or supplied by a caller.
+	versionedPath *Path
 
 	// FilePath indicates where to find the file
 	// a path has two parts, service name and file name, separated by ':'
@@ -219,6 +222,10 @@ type IOEntry struct {
 	// inPrefetchRange marks an entry read within a prefetch range the disk cache
 	// stores in its place.
 	inPrefetchRange bool
+
+	// A range can include both a new fill and bytes from an earlier read.
+	// Such a read is not a full hit, but its reused bytes need validation.
+	reusedRange bool
 
 	// PrefetchBounds, when Size > 0 and containing [Offset, Offset+Size), bounds a
 	// miss-time BoundedColumnPrefetch tile fetch strictly within this column range.
