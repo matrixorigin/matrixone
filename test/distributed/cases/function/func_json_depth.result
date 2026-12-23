@@ -40,9 +40,11 @@ DROP TABLE t_json_depth;
 SELECT JSON_DEPTH('not-json') AS result;
 Data truncation: Invalid JSON text in argument 1 to function json_depth: invalid JSON document.
 SELECT JSON_DEPTH(1) AS result;
-Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
+Data truncation: Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
+SELECT JSON_DEPTH(1.25) AS result;
+Data truncation: Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
 SELECT JSON_DEPTH(CAST('1' AS BINARY)) AS result;
-Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
 SELECT JSON_DEPTH(CONCAT(REPEAT('{"a":', 100), '1', REPEAT('}', 100))) AS result;
 ➤ result[-5,64,0]  𝄀
 101
@@ -55,10 +57,13 @@ EXECUTE json_depth_prepared USING @json_depth_input;
 3
 SET @json_depth_input = 42;
 EXECUTE json_depth_prepared USING @json_depth_input;
-Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
+Data truncation: Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
 SET @json_depth_input = CAST('{"a":[1]}' AS BINARY);
 EXECUTE json_depth_prepared USING @json_depth_input;
-Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+SET @json_depth_input = 43;
+EXECUTE json_depth_prepared USING @json_depth_input;
+Data truncation: Invalid data type for JSON data in argument 1 to function json_depth; a JSON string or JSON type is required.
 SET @json_depth_input = NULL;
 EXECUTE json_depth_prepared USING @json_depth_input;
 ➤ result[-5,64,0]  𝄀

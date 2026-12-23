@@ -978,11 +978,14 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 			if err := f.Sync(); err != nil {
 				return err
 			}
-			fadviseDontNeed(f, 0, 0)
 			if err := f.Close(); err != nil {
 				return err
 			}
-			_, err := stage.publish(nativePath, path.File)
+			staged := stagedFile(f.Name())
+			published, err := stage.publish(nativePath, path.File)
+			if published {
+				fadviseDontNeedPublished(nativePath, staged, 0, 0)
+			}
 			return err
 		}),
 	}, nil
