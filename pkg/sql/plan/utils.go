@@ -2891,6 +2891,9 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 }
 
 func InitInfileParam(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -2906,7 +2909,7 @@ func InitInfileParam(param *tree.ExternParam) error {
 			param.CompressType = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -2923,6 +2926,8 @@ func InitInfileParam(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -2931,6 +2936,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -2951,6 +2959,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 }
 
 func InitS3Param(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
@@ -2983,7 +2994,7 @@ func InitS3Param(param *tree.ExternParam) error {
 			param.S3Param.ExternalId = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3000,6 +3011,8 @@ func InitS3Param(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3008,6 +3021,9 @@ func InitS3Param(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -3135,6 +3151,9 @@ func GetCSVComment(param *tree.ExternParam) string {
 }
 
 func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	param.ScanType = tree.S3
 	param.S3Param = &tree.S3Parameter{}
@@ -3194,9 +3213,13 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			// InitInfileOrStageParam. Keep the raw option for show/serialization
 			// compatibility, but never let it override the resolved S3 prefix.
 			continue
+		case "compression":
+			if !param.HasMCAPOptions() {
+				return moerr.NewBadConfig(param.Ctx, "the keyword 'compression' is not support")
+			}
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3213,6 +3236,8 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3223,6 +3248,12 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		}
 	}
 
+	if param.Format == tree.MCAP {
+		if !validMCAPCompression(param.CompressType) {
+			return moerr.NewNotSupported(param.Ctx, "outer compression is not supported for MCAP")
+		}
+		param.CompressType = tree.NOCOMPRESS
+	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
 	}
@@ -3240,6 +3271,9 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 }
 
 func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	fpath := GetFilePathFromParam(param)
 	if param.StageFilepath != "" {

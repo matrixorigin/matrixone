@@ -463,6 +463,14 @@ func bindAndOptimizeLoadQuery(ctx CompilerContext, stmt *tree.Load, isPrepareStm
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	mcapParam, err := prepareMCAPLoadOptions(ctx.GetContext(), stmt)
+	if err != nil {
+		return nil, err
+	}
+	if mcapParam != nil {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "MCAP LOAD planning is not yet available")
+	}
+
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {

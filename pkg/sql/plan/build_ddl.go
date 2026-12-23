@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/stage"
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
@@ -2915,7 +2916,24 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // NullMap this payload keeps, so the statement keeps its expressions and the
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
+	if err := ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+		return "", err
+	}
 	copied := *param
+	if param.HasMCAPOptions() {
+		// Persist the user source, never a resolved Stage or execution handle.
+		copied.Filepath = GetFilePathFromParam(param)
+		if strings.HasPrefix(copied.Filepath, stage.STAGE_PROTOCOL+"://") {
+			copied.ScanType = tree.INFILE
+		}
+		copied.StageFilepath = ""
+		copied.S3Param = nil
+		copied.FileService = nil
+		copied.Ctx = nil
+		copied.FileSize = 0
+		copied.FileStartOff = 0
+		copied.Format = tree.MCAP
+	}
 	if copied.HiveStageAccountID != nil {
 		// Old coordinators and readers reject the unknown option rather than
 		// rebinding a publisher's Stage in another account.
@@ -3430,9 +3448,15 @@ func buildCreateTable(
 			},
 		})
 	} else if stmt.Param != nil {
+		if err := ValidateExternalMCAPOptions(ctx.GetContext(), stmt.Param); err != nil {
+			return nil, err
+		}
+		if stmt.Param.HasMCAPOptions() {
+			stmt.Param.Format = tree.MCAP
+		}
 		for i := 0; i < len(stmt.Param.Option); i += 2 {
 			switch strings.ToLower(stmt.Param.Option[i]) {
-			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
+			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", "topic", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
 			default:
 				return nil, moerr.NewBadConfigf(ctx.GetContext(), "the keyword '%s' is not support", strings.ToLower(stmt.Param.Option[i]))
 			}
