@@ -10,7 +10,7 @@ replace into pr partition(p0) values(4,999);
 delete from pr partition(p0);
 select * from pr order by id;
 
--- Preserve every generation when a self-referencing cascade is unsupported.
+-- A filtered self-cascade checks for children. Leaves are safe to delete.
 create table tree(id int primary key,parent_id int,constraint fk_self foreign key(parent_id) references tree(id) on delete cascade);
 insert into tree values(1,null),(2,1),(3,2);
 delete from tree where id=1;
@@ -23,8 +23,20 @@ insert into leaf values (1,3);
 delete from tree;
 select * from tree order by id;
 drop table leaf;
+delete from tree where id=3;
+select * from tree order by id;
 delete from tree;
 select count(*) from tree;
+
+-- A cascade from another table must check only the comments it would delete.
+create table accounts(id int primary key);
+create table comments(id int primary key,uid int,pid int,foreign key(uid) references accounts(id) on delete cascade,foreign key(pid) references comments(id) on delete cascade);
+insert into accounts values(1),(2),(3);
+insert into comments values(11,1,null),(12,2,11),(13,3,12);
+delete from accounts where id=3;
+delete from accounts where id=1;
+select * from accounts order by id;
+select * from comments order by id;
 
 -- Reject unsafe operations on related tables and retain normal cascades.
 create table p(id int primary key,v int);

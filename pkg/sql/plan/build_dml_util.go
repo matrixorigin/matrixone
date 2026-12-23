@@ -1248,18 +1248,20 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						}
 					}
 
-					// REPLACE has its own recursive descendant plan. The legacy
-					// DELETE path would silently skip this action.
-					if fkSelfReferCond && !isUpdate && fk.OnDelete == plan.ForeignKeyDef_CASCADE &&
+					refAction := fk.OnDelete
+					if isUpdate {
+						refAction = fk.OnUpdate
+					} else if fkSelfReferCond && refAction == plan.ForeignKeyDef_CASCADE &&
 						!delCtx.skipTargetDelete && !delCtx.selfCascadeExpanded {
-						// A single-table, unrestricted DELETE already selects every
-						// descendant. Skip only this FK, never checks on other tables.
-						// Row policies and tenant filtering can narrow a nominal full scan.
+						// An unrestricted DELETE covers all descendants unless a row
+						// policy or tenant filter can narrow the scan.
 						if delCtx.isDeleteWithoutFilters && !builder.roleRuleRowLocalWrite &&
 							!util.TableIsClusterTable(delCtx.tableDef.GetTableType()) {
 							continue
 						}
-						return moerr.NewNotSupported(ctx.GetContext(), "DELETE with self-referencing ON DELETE CASCADE")
+						// Only REPLACE expands self-cascades. For other deletes,
+						// allow leaves and reject referenced rows at execution time.
+						refAction = plan.ForeignKeyDef_RESTRICT
 					}
 					if isUpdate && delCtx.checkMode == filterUpdateCheck {
 						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
@@ -1384,13 +1386,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							}},
 						}
 						parentActionProjection[len(fk.Cols)] = rowIDExpr
-					}
-
-					var refAction plan.ForeignKeyDef_RefAction
-					if isUpdate {
-						refAction = fk.OnUpdate
-					} else {
-						refAction = fk.OnDelete
 					}
 
 					lastNodeId = appendDeleteSourceScan()
