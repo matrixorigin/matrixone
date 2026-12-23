@@ -45,7 +45,7 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 		"AlterDatabase":    {"defaults": 3},
 		"CreateTable":      {"database_defaults": 18, "ctas_execution_protocol_version": 19},
 		"DatabaseDefaults": {"collation_revision": 6},
-		"ColDef":           {"result_column_kind": 23, "integer_result_presentation": 24, "enum_set_result_type": 25},
+		"ColDef":           {"result_column_kind": 23, "integer_result_presentation": 24, "enum_set_result_type": 25, "multiple_key": 26},
 		"LockTarget":       {"no_wait": 18, "skip_locked": 19},
 	}
 	file := decodePlanDescriptor(t, proto.FileDescriptor("plan.proto"))

@@ -649,6 +649,7 @@ message ColDef {
   // Result publication only: the declared ENUM/SET domain of a label field.
   // typ remains the executable string type; this is not a schema attribute.
   Type enum_set_result_type = 25;
+  bool multiple_key = 26;
 }
 
 message Default {
