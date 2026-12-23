@@ -142,6 +142,7 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(expression, false)
 				instruction.native = func(proc *process.Process, allocation *mpool.MPool, args []ExpressionExecutor) (ExpressionExecutor, error) {
 					executor := NewFunctionExpressionExecutor()
+					executor.guardedBinaryLiteral = plan.NumericLiteralSource(expression).GetIsBin() && plan.IsGuardedLiteralCase(f)
 					executor.overloadID = overloadID
 					executor.fid = fid
 					executor.stringToNumericCast = stringToNumericCast

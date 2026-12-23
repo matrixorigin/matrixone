@@ -380,6 +380,8 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 		return &function.Udf{Body: "$1", Language: string(tree.SQL)}, nil
 	case "f_discard":
 		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
+	case "f_hex":
+		return &function.Udf{Body: "X'31'", Language: string(tree.SQL)}, nil
 	case "f_values_constant":
 		return &function.Udf{
 			Body:     "1 + 1",
@@ -2790,6 +2792,36 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 			} else {
 				require.Equal(t, tc.demand == "direct", queryHasReachableTable(q, "region"))
 				require.Empty(t, q.GetCorrelation().GetPrograms())
+			}
+		})
+	}
+}
+
+func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	for _, version := range []int64{defines.MORPCVersion134, defines.MORPCVersion135} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			databaseDefaultsProtocol(t, version)
+			for _, tc := range []struct {
+				sql     string
+				guarded bool
+			}{
+				{"select bin(f_hex(4))", false},
+				{"select bin(f_hex((select r_regionkey from region)))", true},
+			} {
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+				require.NoError(t, err)
+				ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, proc)}
+				q, err := NewBaseOptimizer(ctx).Optimize(stmt, true, nil)
+				stmt.Free()
+				if tc.guarded && version == defines.MORPCVersion134 {
+					require.ErrorContains(t, err, "protocol version 135")
+					continue
+				}
+				require.NoError(t, err)
+				features, err := plan.RequiredRemoteExpressionFeatures(q)
+				require.NoError(t, err)
+				require.Equal(t, tc.guarded, features.GuardedLiteralCase)
 			}
 		})
 	}

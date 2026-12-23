@@ -24,10 +24,9 @@ import (
 // A value is a "binary literal" when it was spelled as a hex/bit literal, or
 // comes from a binary-flagged prepared parameter or user variable. Vectors do
 // not carry this fact: the producer of a value knows it and hands it to its
-// consumer. Only leaf values qualify; a function result or a column reference
-// is never a binary literal. The rules below are the single definition used by
-// the expression executor (per kernel argument) and by the frontend (for a
-// bound SET/SELECT ... INTO expression).
+// consumer. Leaf values and the internal SQL UDF argument guard qualify. Ordinary
+// function results and column references do not carry this flag. The rules
+// below are shared by the expression executor and frontend SET/SELECT INTO.
 
 // LiteralIsBin reports whether a plan literal is a non-NULL binary literal.
 func LiteralIsBin(lit *plan.Literal) bool {
@@ -58,7 +57,7 @@ func ExprIsBinLiteral(proc *process.Process, expr *plan.Expr) (bool, error) {
 	if expr == nil {
 		return false, nil
 	}
-	if lit := expr.GetLit(); lit != nil {
+	if lit := plan.NumericLiteralSource(expr); lit != nil {
 		return LiteralIsBin(lit), nil
 	}
 	if proc == nil {
@@ -109,6 +108,8 @@ func isBinaryLiteralResult(executor ExpressionExecutor, vec *vector.Vector) bool
 				return false
 			}
 			executor = cell.executor
+		case *FunctionExpressionExecutor:
+			return source.guardedBinaryLiteral && vec == source.resultVector.GetResultVector() && !vec.IsConstNull()
 		case *FixedVectorExpressionExecutor:
 			return source.isBin && vec == source.resultVector
 		case *ParamExpressionExecutor:

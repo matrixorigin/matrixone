@@ -692,6 +692,7 @@ func newExpressionExecutorWithAllocation(
 		deferDiagnostic := scope.joinOwner != nil &&
 			function.IsStatementConstantInput(planExpr) && !function.ContainsRowScopedConversion(planExpr)
 		executor := NewFunctionExpressionExecutor()
+		executor.guardedBinaryLiteral = plan.NumericLiteralSource(planExpr).GetIsBin() && plan.IsGuardedLiteralCase(t.F)
 		{
 			// init function folding status.
 			executor.folded.reset(ownerMP)
@@ -919,10 +920,11 @@ type FunctionExpressionExecutor struct {
 	parameterExecutor []ExpressionExecutor
 	// argumentIsBin is the per-argument binary-literal flag published to the
 	// kernel through its result wrapper; nil while no argument is binary.
-	argumentIsBin  []bool
-	jsonProjection *jsonProjectionBinding
-	byteRoundTrip  byteRoundTripKind
-	iffNullResults [2]*vector.Vector
+	argumentIsBin        []bool
+	guardedBinaryLiteral bool
+	jsonProjection       *jsonProjectionBinding
+	byteRoundTrip        byteRoundTripKind
+	iffNullResults       [2]*vector.Vector
 	// absorbedParameter is an executor-owned, non-NULL placeholder for a
 	// proven-unobservable AND RHS or zero-count REPEAT source.
 	absorbedParameter *vector.Vector

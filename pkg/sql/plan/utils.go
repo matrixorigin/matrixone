@@ -7619,7 +7619,7 @@ func refreshPreparedPlanProjectionExprType(
 			// A projected aggregate can change from provisional TEXT to a
 			// numeric domain after its producer has been specialized. CAST7
 			// is text-only; select the numeric integer conversion here.
-			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), rebindArgs[0].GetLit().GetIsBin())
+			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), plan.NumericLiteralSource(rebindArgs[0]).GetIsBin())
 			rebound, err = appendIntegerArgument(ctx, rebindArgs[0], target, false)
 		}
 		if rebound == nil && err == nil {

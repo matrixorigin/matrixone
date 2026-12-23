@@ -2225,7 +2225,7 @@ func boundDecimalRadixAssignmentSource(source *Expr, target Type) *Expr {
 		return nil
 	}
 	lit := source.GetLit()
-	if lit.Isnull || lit.Src != nil {
+	if lit == nil || lit.Isnull || lit.Src != nil {
 		return nil
 	}
 	value, ok := lit.Value.(*plan.Literal_Sval)
