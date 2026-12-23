@@ -1140,7 +1140,11 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		if legacySchemaHash {
 			name = "`" + formatStr(check.Name) + "`"
 		}
-		checks = append(checks, fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql))
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql)
+		if !tableDef.CheckEnforced(check.Name) {
+			clause += " NOT ENFORCED"
+		}
+		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)

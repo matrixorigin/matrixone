@@ -996,10 +996,9 @@ func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-// Scale zero is shared by inherited columns and explicit utf8mb4_0900_ai_ci.
-// Consult the original DDL only when the table fallback would hide the latter.
-func declaredUTF8Defaults(ddl string) map[string]bool {
-	if !strings.Contains(strings.ToLower(ddl), "utf8mb4_0900_ai_ci") {
+// Resolve explicit collations sharing scale zero before inheriting latin1.
+func declaredUTF8Defaults(ddl string) map[string]int64 {
+	if !strings.Contains(strings.ToLower(ddl), "utf8") {
 		return nil
 	}
 	stmt := parsers.ParseCatalogDDL(context.Background(), ddl)
@@ -1011,12 +1010,17 @@ func declaredUTF8Defaults(ddl string) map[string]bool {
 	if !ok {
 		return nil
 	}
-	cols := make(map[string]bool)
+	cols := make(map[string]int64)
 	for _, def := range ct.Defs {
 		if c, ok := def.(*tree.ColumnTableDef); ok {
 			for _, attr := range c.Attributes {
-				if a, ok := attr.(*tree.AttributeCollate); ok && strings.EqualFold(a.Collate, "utf8mb4_0900_ai_ci") {
-					cols[strings.ToLower(c.Name.ColName())] = true
+				if a, ok := attr.(*tree.AttributeCollate); ok {
+					switch strings.ToLower(a.Collate) {
+					case "utf8_bin":
+						cols[strings.ToLower(c.Name.ColName())] = 0
+					case "utf8mb4_0900_ai_ci":
+						cols[strings.ToLower(c.Name.ColName())] = 1002
+					}
 				}
 			}
 		}
@@ -1026,7 +1030,7 @@ func declaredUTF8Defaults(ddl string) map[string]bool {
 func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var extraInfo, ddl, name vector.FunctionParameterWrapper[types.Varlena]
 	var lastDDL string
-	var explicit map[string]bool
+	var explicit map[string]int64
 	if len(parameters) >= 2 {
 		extraInfo = vector.GenerateFunctionStrParameter(parameters[1])
 	}
@@ -1076,8 +1080,8 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 									explicit = declaredUTF8Defaults(lastDDL)
 								}
 								col, _ := name.GetStrValue(i)
-								if explicit[strings.ToLower(string(col))] {
-									selector = 1002
+								if value, found := explicit[strings.ToLower(string(col))]; found {
+									selector = value
 								}
 							}
 						}

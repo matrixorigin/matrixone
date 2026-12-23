@@ -576,3 +576,36 @@ func TestCompilerContextGetDatabaseCreateSqlPropagatesDatabaseError(t *testing.T
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB))
 	require.Empty(t, got)
 }
+
+func TestInternalExecutorRollbackPreservesTypedError(t *testing.T) {
+	for _, rollbackFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollbackFails=%t", rollbackFails), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			engine := mock_frontend.NewMockEngine(ctrl)
+			txnClient.EXPECT().New(gomock.Any(), timestamp.Timestamp{}, gomock.Any(), gomock.Any()).Return(op, nil)
+			engine.EXPECT().New(gomock.Any(), op).Return(nil)
+			op.EXPECT().Txn().Return(txn.TxnMeta{})
+			var rollbackErr error
+			if rollbackFails {
+				rollbackErr = errors.New("rollback failed")
+			}
+			op.EXPECT().Rollback(gomock.Any()).Return(rollbackErr)
+
+			exec := &sqlExecutor{txnClient: txnClient, eng: engine}
+			bodyErr := moerr.NewTxnNeedRetryWithDefChanged(t.Context())
+			err := exec.ExecTxn(t.Context(), func(executor.TxnExecutor) error {
+				return bodyErr
+			}, executor.Options{})
+			if rollbackFails {
+				require.ErrorIs(t, err, rollbackErr)
+				require.ErrorIs(t, err, bodyErr)
+				require.False(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+			} else {
+				require.Same(t, bodyErr, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+			}
+		})
+	}
+}

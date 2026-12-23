@@ -88,10 +88,25 @@ func (m *MockAutoIncrementService) PeekCurrentValue(ctx context.Context, tableID
 	return ret0, ret1
 }
 
+// CurrentValueByIndex mocks base method.
+func (m *MockAutoIncrementService) CurrentValueByIndex(ctx context.Context, tableID uint64, colIndex int) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CurrentValueByIndex", ctx, tableID, colIndex)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
 // PeekCurrentValue indicates an expected call of PeekCurrentValue.
 func (mr *MockAutoIncrementServiceMockRecorder) PeekCurrentValue(ctx, tableID, autoIncrEpoch, txnOp, col interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeekCurrentValue", reflect.TypeOf((*MockAutoIncrementService)(nil).PeekCurrentValue), ctx, tableID, autoIncrEpoch, txnOp, col)
+}
+
+// CurrentValueByIndex indicates an expected call of CurrentValueByIndex.
+func (mr *MockAutoIncrementServiceMockRecorder) CurrentValueByIndex(ctx, tableID, colIndex interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentValueByIndex", reflect.TypeOf((*MockAutoIncrementService)(nil).CurrentValueByIndex), ctx, tableID, colIndex)
 }
 
 // Delete mocks base method.
@@ -526,6 +541,21 @@ func (m *MockIncrValueStore) Allocate(ctx context.Context, tableID uint64, col s
 func (mr *MockIncrValueStoreMockRecorder) Allocate(ctx, tableID, col, count, txnOp interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Allocate", reflect.TypeOf((*MockIncrValueStore)(nil).Allocate), ctx, tableID, col, count, txnOp)
+}
+
+// AllocateBatch mocks base method.
+func (m *MockIncrValueStore) AllocateBatch(ctx context.Context, tableID uint64, col string, plan func(uint64, uint64) (uint64, error), txnOp client.TxnOperator) (timestamp.Timestamp, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AllocateBatch", ctx, tableID, col, plan, txnOp)
+	ret0, _ := ret[0].(timestamp.Timestamp)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// AllocateBatch indicates an expected call of AllocateBatch.
+func (mr *MockIncrValueStoreMockRecorder) AllocateBatch(ctx, tableID, col, plan, txnOp interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AllocateBatch", reflect.TypeOf((*MockIncrValueStore)(nil).AllocateBatch), ctx, tableID, col, plan, txnOp)
 }
 
 // Close mocks base method.

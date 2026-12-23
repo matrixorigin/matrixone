@@ -15,8 +15,6 @@
 package function
 
 import (
-	"context"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -81,11 +79,10 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 			continue
 		}
 		autoIncrCol := getTableAutoIncrCol(tableDef)
-		if autoIncrCol != "" {
+		if autoIncrCol >= 0 {
 			tableID := relation.GetTableID(proc.Ctx)
-			autoIncrement, err := getCurrentValue(
+			autoIncrement, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValueByIndex(
 				proc.Ctx,
-				proc.GetService(),
 				tableID,
 				autoIncrCol,
 			)
@@ -116,11 +113,11 @@ func hasVisibleAutoIncrColumn(tableDef *plan.TableDef, name string) bool {
 	return false
 }
 
-func getTableAutoIncrCol(tableDef *plan.TableDef) string {
+func getTableAutoIncrCol(tableDef *plan.TableDef) int {
 	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
-		return ""
+		return -1
 	}
-	for _, col := range tableDef.Cols {
+	for i, col := range tableDef.Cols {
 		if col == nil || !col.Typ.AutoIncr {
 			continue
 		}
@@ -128,20 +125,8 @@ func getTableAutoIncrCol(tableDef *plan.TableDef) string {
 		if name == catalog.Row_ID {
 			continue
 		}
-		// Preserve 4.2 TableDefs ordering and names, including the implicit key.
-		return name
+		// Preserve 4.2 TableDefs ordering, including the implicit key.
+		return i
 	}
-	return ""
-}
-
-func getCurrentValue(
-	ctx context.Context,
-	sid string,
-	tableID uint64,
-	col string) (uint64, error) {
-	return incrservice.GetAutoIncrementService(sid).CurrentValue(
-		ctx,
-		tableID,
-		col,
-	)
+	return -1
 }

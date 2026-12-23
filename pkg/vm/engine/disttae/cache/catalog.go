@@ -1099,7 +1099,7 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 
 	// IsTemporary is session state, not a projection of the durable marker.
 	// The compiler sets it only after resolving a session's temporary alias.
-	return &plan.TableDef{
+	def := &plan.TableDef{
 		TblId:                  tblItem.Id,
 		Name:                   tblItem.Name,
 		DbName:                 tblItem.DatabaseName,
@@ -1125,6 +1125,10 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 		Checks:                 checks,
 		LogicalId:              tblItem.LogicalId,
 	}
+	for _, name := range tblItem.ExtraInfo.GetNotEnforcedChecks() {
+		def.SetCheckEnforced(name, false)
+	}
+	return def
 }
 
 // ReadPlanTableDef returns a read-only planner definition. Published items

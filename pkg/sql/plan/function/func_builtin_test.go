@@ -3304,13 +3304,13 @@ func TestBuiltInInternalCharacterSetUnmarkedOverride(t *testing.T) {
 	typ := types.T_varchar.ToType()
 	raw, err := typ.Marshal()
 	require.NoError(t, err)
-	ddl := `CREATE TABLE "t" (a VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) DEFAULT CHARSET=latin1`
+	ddl := `CREATE TABLE "t" (a VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, c VARCHAR(20) COLLATE utf8_bin) DEFAULT CHARSET=latin1`
 	check := NewFunctionTestCase(proc, []FunctionTestInput{
 		NewFunctionTestConstInput(typ, []string{string(raw)}, nil),
 		NewFunctionTestConstInput(typ, []string{string(data)}, nil),
-		NewFunctionTestInput(typ, []string{ddl, ddl, "CREATE TABLE t (b VARCHAR(20)) DEFAULT CHARSET=latin1"}, nil),
-		NewFunctionTestInput(typ, []string{"a", "B", "b"}, nil),
-	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1002, 1001}, nil), builtInInternalCharacterSet)
+		NewFunctionTestInput(typ, []string{ddl, ddl, ddl, "CREATE TABLE t (b VARCHAR(20)) DEFAULT CHARSET=latin1"}, nil),
+		NewFunctionTestInput(typ, []string{"a", "B", "C", "b"}, nil),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1001, 1002, 0, 1001}, nil), builtInInternalCharacterSet)
 	defer check.Free()
 	ok, diagnostic := check.Run()
 	require.True(t, ok, diagnostic)
