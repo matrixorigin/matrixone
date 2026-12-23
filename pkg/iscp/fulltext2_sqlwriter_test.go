@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
@@ -450,6 +451,92 @@ func TestFulltext2WriterNullDatalinkSiblingIsSkipped(t *testing.T) {
 	txt, err := w.rowText(context.Background(), []any{int64(1), nil, "right"})
 	require.NoError(t, err)
 	require.Equal(t, "right", txt)
+}
+
+func TestFulltext2WriterDatalinkJSON(t *testing.T) {
+	const url = "stage://docs/page.json"
+	const file = `{"stage":["azure coast","silverleaf"]}`
+	const varchar = `{"text":"textleaf"}`
+	const native = `{"native":"binaryleaf"}`
+	binary, err := bytejson.ParseFromString(native)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, parser string
+		noKeys       bool
+		wantText     string
+		queries      []string
+	}{
+		{name: "tuple", parser: fulltext2.ParserJSON},
+		{name: "flattened", parser: fulltext2.ParserJSON, noKeys: true,
+			wantText: "textleaf\nazure coast silverleaf\nbinaryleaf", queries: []string{"textleaf", "azure", "coast", "silverleaf", "binaryleaf"}},
+		{name: "value", parser: fulltext2.ParserJSONValue,
+			wantText: "textleaf\nazure coast\nsilverleaf\nbinaryleaf", queries: []string{"textleaf", "azure coast", "silverleaf", "binaryleaf"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFT2Writer(tc.parser)
+			w.cfg.JSONNoKeys = tc.noKeys
+			w.textPos = []int32{3, 2, 1, 4, 5}
+			w.textTypes = []int32{int32(types.T_varchar), int32(types.T_varchar), int32(types.T_datalink), int32(types.T_json), int32(types.T_datalink)}
+			calls := 0
+			w.datalinkResolver = func(_ context.Context, got string) ([]byte, error) {
+				calls++
+				require.Equal(t, url, got)
+				return []byte(file), nil
+			}
+			for _, link := range []any{url, []byte(url)} {
+				w.Reset()
+				require.NoError(t, w.Insert(t.Context(), []any{int64(1), link, nil, varchar, binary, nil}))
+			}
+			require.Equal(t, 2, calls, "only the non-NULL DATALINK column is resolved for each row")
+
+			cdc := writerCdc(t, w)
+			require.Len(t, cdc.Events, 1)
+			opt := w.cfg.JSONTermOptions()
+			segments := writerTailSegmentsWithJSONOptions(t, tc.parser, opt, cdc)
+			idx := fulltext2.NewIndex(segments, nil)
+			defer idx.Free()
+			if w.cfg.UsesJSONTupleTerms() {
+				var want []fulltext2.WordPos
+				for _, raw := range []string{varchar, file, native} {
+					terms, err := fulltext2.JSONTupleColumnTerms([]byte(raw), false, opt)
+					require.NoError(t, err)
+					for _, term := range terms {
+						want = append(want, fulltext2.WordPos{Word: term, Pos: int32(len(want))})
+					}
+				}
+				require.Equal(t, want, fulltext2.DecodeJSONTermCarrier(cdc.Events[0].Text))
+				for _, term := range want {
+					payload := []byte(fulltext2.EncodeJSONProbePayload([]string{term.Word}, nil))
+					got, err := idx.SearchJSONProbe(payload, fulltext2.BM25, 10, nil)
+					require.NoError(t, err)
+					require.Len(t, got, 1, "term %q", term.Word)
+					require.Equal(t, int64(1), got[0].Pk)
+				}
+			} else {
+				require.Equal(t, tc.wantText, cdc.Events[0].Text)
+				for _, query := range tc.queries {
+					got, err := idx.SearchQuery([]byte(query), false, tc.parser, fulltext2.BM25, 10, nil)
+					require.NoError(t, err)
+					require.Len(t, got, 1, query)
+					require.Equal(t, int64(1), got[0].Pk)
+				}
+				if tc.parser == fulltext2.ParserJSONValue {
+					got, err := idx.SearchQuery([]byte("azure"), false, tc.parser, fulltext2.BM25, 10, nil)
+					require.NoError(t, err)
+					require.Empty(t, got, "a substring of an atomic value is not a term")
+				}
+			}
+
+			// CREATE parses empty resolved bytes as JSON. load_text represents an
+			// empty file as SQL NULL, even though the indexed DATALINK is non-NULL.
+			for _, content := range [][]byte{nil, {}} {
+				w.datalinkResolver = func(context.Context, string) ([]byte, error) { return content, nil }
+				_, err := w.rowText(t.Context(), []any{int64(1), url, nil, varchar, binary, nil})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexInvalidJSON), "%v", err)
+				require.ErrorContains(t, err, "json text is empty")
+			}
+		})
+	}
 }
 
 func TestFulltext2WriterNullSiblingAcrossTextParsers(t *testing.T) {
