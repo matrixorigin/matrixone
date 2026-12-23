@@ -2619,13 +2619,6 @@ class Client(BaseMatrixOneClient):
             idx_embedding_ivf (ivfflat) - centroids: __mo_index_secondary_...
             idx_embedding_ivf (ivfflat) - entries: __mo_index_secondary_...
         """
-        # Use provided database_name or get current database from connection params
-        if database_name is None:
-            database_name = self._connection_params.get('database') if hasattr(self, '_connection_params') else None
-
-        if not database_name:
-            raise ValueError("Database name must be provided or set in connection parameters")
-
         # Query to get all index information
         sql = """
             SELECT
@@ -2645,7 +2638,8 @@ class Client(BaseMatrixOneClient):
             FROM mo_catalog.mo_indexes
             JOIN mo_catalog.mo_tables ON mo_indexes.table_id = mo_tables.rel_id
             WHERE mo_tables.relname = ?
-              AND mo_tables.reldatabase = ?
+              AND mo_tables.reldatabase = COALESCE(?, DATABASE())
+              AND mo_tables.account_id = CURRENT_ACCOUNT_ID()
               AND mo_indexes.type != 'PRIMARY'
               AND mo_indexes.index_table_name IS NOT NULL
             GROUP BY

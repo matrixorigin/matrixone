@@ -21,11 +21,15 @@ from functools import cached_property
 from typing import Any, List, Optional, Tuple
 
 
-def insert_row_values(row, columns):
-    """One batch policy: first-row columns, missing NULL, no extra fields."""
+def insert_row_values(row, columns, *, allow_missing=False):
+    """Align rows by name. Only chained builder values allow implicit NULL."""
     unexpected = set(row) - set(columns)
     if unexpected:
         raise ValueError('unexpected INSERT columns: ' + ', '.join(sorted(unexpected)))
+    if not allow_missing:
+        missing = set(columns) - set(row)
+        if missing:
+            raise ValueError('missing INSERT columns: ' + ', '.join(sorted(missing)))
     return [row.get(column) for column in columns]
 
 

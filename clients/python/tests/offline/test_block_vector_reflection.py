@@ -63,3 +63,16 @@ def test_reflected_block_types_do_not_share_a_compiled_cache_key(monkeypatch):
             assert sa.select(sa.column('v', clone))._generate_cache_key() is None
     assert str(types[0]) != str(types[1])
     engine.dispose()
+
+
+@pytest.mark.parametrize('kind', ['enum', 'set'])
+def test_escaped_member_roundtrip(kind):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    dialect = MatrixOneDialect()
+    members = r"('UP','O''Brien','Back\\slash','Back\\''quote','two\\\\slashes')"
+    ddl = f'CREATE TABLE `docs` (\n  `value` {kind}{members} DEFAULT NULL\n)'
+    dtype = dialect._tabledef_parser.parse(ddl, 'utf8mb4').columns[0]['type']
+    values = dtype.enums if kind == 'enum' else dtype.values
+    assert list(values) == ['UP', "O'Brien", r'Back\slash', r"Back\'quote", r'two\\slashes']
+    assert dtype.compile(dialect=dialect) == kind.upper() + members

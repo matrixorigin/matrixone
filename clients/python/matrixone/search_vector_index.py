@@ -213,17 +213,17 @@ class PineconeCompatibleIndex:
         primary, columns = self._schema_columns(result.rows)
         return [c for c in columns if c.lower() not in (primary.lower(), self.vector_column.lower())]
 
-    def _get_index_info(self):
+    def _get_index_info(self, *, for_upsert=False):
         result = self.client.execute('SHOW CREATE TABLE ' + sql_identifier(self.table_name, qualified=True))
         if not result.rows:
             raise ValueError('Table not found: ' + self.table_name)
-        return self._parse_index_info(result.rows[0][1])
+        return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
-    async def _get_index_info_async(self):
+    async def _get_index_info_async(self, *, for_upsert=False):
         result = await self.client.execute('SHOW CREATE TABLE ' + sql_identifier(self.table_name, qualified=True))
         if not result.rows:
             raise ValueError('Table not found: ' + self.table_name)
-        return self._parse_index_info(result.rows[0][1])
+        return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
     @staticmethod
     def _table_definitions(sql):
@@ -261,7 +261,7 @@ class PineconeCompatibleIndex:
             i += 1
         raise ValueError('Malformed SHOW CREATE TABLE definition')
 
-    def _parse_index_info(self, create_sql):
+    def _parse_index_info(self, create_sql, *, for_upsert=False):
         info = dict(algorithm=None, metric='l2', dimensions=None, parameters={})
         identifier = r'(?:`(?:``|[^`])+`|[A-Za-z_][\w$]*)'
         column_name = self.vector_column
@@ -312,7 +312,12 @@ class PineconeCompatibleIndex:
                 candidates.append(
                     dict(algorithm=algorithm.lower(), metric=metric, dimensions=info['dimensions'], parameters=parsed)
                 )
-        if len({item['metric'] for item in candidates}) > 1:
+        if for_upsert:
+            # A write needs an eligible index, not a unique search metric.
+            for candidate in candidates:
+                if candidate['algorithm'] in ('ivf', 'ivfflat'):
+                    return candidate
+        elif len({item['metric'] for item in candidates}) > 1:
             raise ValueError('Multiple vector indexes with different metrics; select an unambiguous vector column')
         return candidates[0] if candidates else info
 
@@ -842,7 +847,7 @@ class PineconeCompatibleIndex:
         if not isinstance(self.client, Client):
             raise ValueError('upsert requires a Client that owns its transaction')
         schema = self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
-        statements = self._prepare_upserts(vectors, schema.rows, self._get_index_info())
+        statements = self._prepare_upserts(vectors, schema.rows, self._get_index_info(for_upsert=True))
         with self.client.session() as session:
             for sql in statements:
                 session.execute(sql)
@@ -873,7 +878,7 @@ class PineconeCompatibleIndex:
 
         async def run():
             schema = await self.client.execute('DESCRIBE ' + sql_identifier(self.table_name, qualified=True))
-            info = await self._get_index_info_async()
+            info = await self._get_index_info_async(for_upsert=True)
             statements = self._prepare_upserts(vectors, schema.rows, info)
             async with self.client.session() as session:
                 for sql in statements:

@@ -666,7 +666,11 @@ async def test_computed_predicate_preserves_write_scope(client, async_client, ki
         assert [r.id for r in await resolve(inactive().all())] == [3]
         await resolve(inactive().update(marked=1).execute())
         assert client.execute(f'SELECT id, marked FROM {table} ORDER BY id').rows == [
-            (1, 0), (2, 0), (3, 1), (4, 0), (5, 0)
+            (1, 0),
+            (2, 0),
+            (3, 1),
+            (4, 0),
+            (5, 0),
         ]
         await resolve(inactive().delete())
         assert client.execute(f'SELECT id FROM {table} ORDER BY id').rows == [(1,), (2,), (4,), (5,)]
@@ -759,3 +763,67 @@ async def test_pick_uses_stored_key_not_display_text(client, async_client, kind)
         finally:
             for table in (src, dst):
                 client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_search_index_and_enum_clone(client):
+    client.execute("SET experimental_hnsw_index = 1")
+    client.execute("SET experimental_fulltext_index = 1")
+    source, clone = name('source_'), name('clone_')
+    engine = client.get_sqlalchemy_engine()
+    client.execute(
+        f"CREATE TABLE {source} (id BIGINT PRIMARY KEY, v vecf32(2), body TEXT, "
+        r"e ENUM('UP','O''Brien','Back\\slash','Back\\''quote'), "
+        r"s SET('UP','O''Brien','Back\\slash','Back\\''quote'))"
+    )
+    client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(v) lists=2 op_type 'vector_l2_ops'")
+    client.execute(f"CREATE INDEX vh USING hnsw ON {source}(v) M 16 EF_SEARCH 64 op_type 'vector_l2_ops'")
+    client.execute(f"CREATE FULLTEXT INDEX ft ON {source}(body) WITH PARSER ngram")
+    indexes = sa.inspect(engine).get_indexes(source)
+    assert {i['name']: i['column_names'] for i in indexes} == {'vi': ['v'], 'vh': ['v'], 'ft': ['body']}
+    table = sa.Table(source, sa.MetaData(), autoload_with=engine)
+    assert table.c.e.type.enums == ['UP', "O'Brien", r'Back\slash', r"Back\'quote"]
+    assert {i.name for i in table.indexes} == {'vi', 'vh', 'ft'}
+    table.to_metadata(sa.MetaData(), name=clone).create(engine)
+    cloned = sa.inspect(engine).get_indexes(clone)
+    assert {i['name']: i for i in cloned} == {i['name']: i for i in indexes}
+    ddl = client.execute('SHOW CREATE TABLE ' + clone).rows[0][1].lower()
+    assert 'with parser ngram' in ddl and 'ef_search = 64' in ddl and 'lists = 2' in ddl
+    assert list(table.c.s.type.values) == table.c.e.type.enums
+    columns = sa.inspect(engine).get_columns(clone)
+    assert columns[-2]['type'].enums == table.c.e.type.enums
+    assert columns[-1]['type'].values == table.c.s.type.values
+    for target in (source, clone):
+        client.execute(f"INSERT INTO {target} VALUES (1, '[1,0]', 'text', " + r"'Back\\''quote', 'Back\\slash')")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_mixed_vector_upsert_and_reserved_metadata(client, async_client, kind):
+    client.execute("SET experimental_hnsw_index = 1")
+    table = name('mixed_')
+    client.execute(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding vecf32(2), `order` VARCHAR(30))")
+    client.execute(f"INSERT INTO {table} VALUES (1, '[0,1]', 'before')")
+    c = client if kind == 'sync' else async_client
+    index = c.get_pinecone_index(table, 'embedding')
+    upsert = index.upsert if kind == 'sync' else index.upsert_async
+    query = index.query if kind == 'sync' else index.query_async
+    response = await resolve(query([1, 0], top_k=1, include_metadata=True))
+    assert response.matches[0].metadata == {'order': 'before'}
+    for algo in ('hnsw', 'ivfflat'):
+        client.execute(f"CREATE INDEX idx_{algo} USING {algo} ON {table}(embedding) op_type 'vector_l2_ops'")
+    await resolve(upsert([{'id': 1, 'embedding': [1, 0], 'order': 'after'}]))
+    assert client.execute(f"SELECT `order` FROM {table} WHERE id=1").rows == [('after',)]
+
+
+def test_index_detail_after_use(client, server):
+    db = name('other_')
+    client.execute(f'CREATE DATABASE {db}')
+    try:
+        client.execute('CREATE TABLE items (id INT PRIMARY KEY, a INT, KEY idx_a(a))')
+        client.execute(f'USE {db}')
+        client.execute('CREATE TABLE items (id INT PRIMARY KEY, b INT, KEY idx_b(b))')
+        assert [i['index_name'] for i in client.get_table_indexes_detail('items')] == ['idx_b']
+        assert [i['index_name'] for i in client.get_table_indexes_detail('items', server['database'])] == ['idx_a']
+    finally:
+        client.execute('USE ' + server['database'])
+        client.execute('DROP DATABASE ' + db)
