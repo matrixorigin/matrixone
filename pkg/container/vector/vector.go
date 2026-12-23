@@ -394,6 +394,13 @@ func (v *Vector) AllNull() bool {
 	return v.IsConstNull() || (v.length != 0 && v.nsp.Count() == v.length)
 }
 
+// IsNullOnlyAny checks the logical rows of a payload-free legacy column.
+// A reused bitmap may still have bits beyond the vector's current length.
+func (v *Vector) IsNullOnlyAny() bool {
+	return v.typ.Oid == types.T_any && (v.IsConstNull() ||
+		(!v.IsConst() && v.nsp.GetBitmap().CountRange(0, uint64(v.length)) == v.length))
+}
+
 func (v *Vector) GetIsBin() bool {
 	return v.isBin
 }
@@ -2005,7 +2012,7 @@ func (v *Vector) Shrink(sels []int64, negate bool) {
 
 	shrinkSortedCheckIfRaceDetectorEnabled(sels)
 
-	if v.IsConst() || (v.typ.Oid == types.T_any && v.AllNull()) {
+	if v.IsConst() || v.IsNullOnlyAny() {
 		// Flat NULL-only ANY columns have validity bits but no values.
 		if !v.IsConst() {
 			nulls.FilterInPlaceOrdered(&v.gsp, sels, negate)
@@ -2084,7 +2091,7 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64) {
 	if v.typ.IsVarlen() {
 		v.areaDisjoint = false
 	}
-	if v.IsConst() || (v.typ.Oid == types.T_any && v.AllNull()) {
+	if v.IsConst() || v.IsNullOnlyAny() {
 		// Flat NULL-only ANY columns have validity bits but no values.
 		if !v.IsConst() {
 			nulls.FilterByMaskInPlaceWithOffset(&v.gsp, sels, negate, offset)
@@ -2172,6 +2179,14 @@ func (v *Vector) Shuffle(sels []int64, mp *mpool.MPool) (err error) {
 	// sels can share the input data, so check before replacing it.
 	clearSorted := v.sorted && !slices.IsSorted(sels)
 	switch v.typ.Oid {
+	case types.T_any:
+		// Legacy NULL-only columns have validity and grouping bits but no values.
+		if !v.IsNullOnlyAny() {
+			return moerr.NewInternalErrorNoCtx("cannot shuffle non-NULL ANY values")
+		}
+		if err = v.remapShuffleBitmaps(sels, mp); err == nil {
+			v.length = len(sels)
+		}
 	case types.T_bool:
 		err = shuffleFixedNoTypeCheck[bool](v, sels, mp)
 	case types.T_bit:
@@ -2260,6 +2275,8 @@ func (v *Vector) ShuffleWithBuf(sels []int64, mp *mpool.MPool, buf *[]byte) (err
 
 	clearSorted := v.sorted && !slices.IsSorted(sels)
 	switch v.typ.Oid {
+	case types.T_any:
+		return v.Shuffle(sels, mp)
 	case types.T_bool:
 		err = shuffleFixedNoTypeCheckWithBuf[bool](v, sels, buf)
 	case types.T_bit:

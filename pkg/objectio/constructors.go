@@ -510,8 +510,9 @@ func copyCachedVector(
 	// A legacy CTAS column can still be ANY in the catalog after TN
 	// recovered its NULL-only WAL vector as TEXT. Copy just the validity
 	// bits. ANY has no physical value width and must never take TEXT data.
-	legacyNulls := toVec.GetType().Oid == types.T_any && source.GetType().Oid == types.T_text &&
-		source.AllNull() && (toVec.Length() == 0 || toVec.AllNull())
+	legacyNulls := toVec.IsNullOnlyAny() && source.GetType().Oid == types.T_text &&
+		(source.IsConstNull() || (!source.IsConst() && source.Length() > 0 &&
+			source.GetNulls().GetBitmap().CountRange(0, uint64(source.Length())) == source.Length()))
 	// Width, scale, and other logical metadata may legitimately differ across
 	// schema versions while the physical Vector representation remains the same.
 	// The OID is the compatibility boundary used by the existing Union paths.

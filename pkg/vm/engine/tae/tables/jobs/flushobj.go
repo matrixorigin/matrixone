@@ -223,7 +223,7 @@ func (task *flushObjTask) release() {
 func writeFlushBatch(writer *ioutil.BlockWriter, src *batch.Batch, schema *catalog.Schema, seqnums []uint16) error {
 	out := src
 	for i, v := range src.Vecs {
-		if v.GetType().Oid != types.T_any || !v.AllNull() || i >= len(seqnums) {
+		if !v.IsNullOnlyAny() || v.Length() == 0 || i >= len(seqnums) {
 			continue
 		}
 		idx, ok := schema.SeqnumMap[seqnums[i]]

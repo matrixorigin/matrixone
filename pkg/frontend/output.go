@@ -788,7 +788,7 @@ func convertBatchToSlices(ctx context.Context, ses FeSession, dataSet *batch.Bat
 func convertVectorToSlice(ctx context.Context, ses FeSession, vec *vector.Vector, i int, colSlices *ColumnSlices) error {
 	// A NULL-only column from a legacy CTAS can reach the client as
 	// flat ANY after sorting or WAL replay. There is no payload to decode.
-	if vec.IsConstNull() || (vec.GetType().Oid == types.T_any && vec.AllNull()) {
+	if vec.IsConstNull() || vec.IsNullOnlyAny() {
 		return nil
 	}
 

@@ -15,11 +15,57 @@
 package compare
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// CheckTopInput validates every input batch, including batches received after
+// the heap is full. Top also needs to copy columns outside the ORDER BY list.
+func CheckTopInput(vecs []*vector.Vector, cmps []Compare, spillKeys []int32) error {
+	for _, vec := range vecs {
+		if vec.GetType().Oid == types.T_any && !vec.IsNullOnlyAny() {
+			return moerr.NewInternalErrorNoCtx("cannot order non-NULL ANY values")
+		}
+	}
+	// A NULL comparator stays in the heap across batches. It cannot be
+	// reused for a later typed column, even when the physical width is zero.
+	for i, cmp := range cmps {
+		if _, ok := cmp.(*nullOrder); !ok {
+			continue
+		}
+		pos := i
+		if len(spillKeys) != 0 {
+			pos = int(spillKeys[i])
+		}
+		if pos >= len(vecs) || vecs[pos].GetType().Oid != types.T_any {
+			return moerr.NewInternalErrorNoCtx("ANY column changed type during top sort")
+		}
+	}
+	return nil
+}
+
+// NewTopOrder is used only after CheckTopInput. General comparisons must
+// not assume an untyped argument is a NULL-only vector.
+func NewTopOrder(typ types.Type, desc, nullsLast bool, collation string) Compare {
+	if typ.Oid == types.T_any {
+		return new(nullOrder)
+	}
+	return NewOrderWithCollation(typ, desc, nullsLast, collation)
+}
+
+// nullOrder is for legacy ANY columns validated by CheckTopInput. There is
+// no physical value to compare. Copy still transfers NULL and grouping bits.
+type nullOrder [2]*vector.Vector
+
+func (c *nullOrder) Set(i int, v *vector.Vector)      { c[i] = v }
+func (c *nullOrder) Vector() *vector.Vector           { return c[0] }
+func (*nullOrder) Compare(int, int, int64, int64) int { return 0 }
+func (c *nullOrder) Copy(from, to int, src, dst int64, proc *process.Process) error {
+	return c[to].Copy(c[from], dst, src, proc.Mp())
+}
 
 // New constructs the generic vector comparator used by equality and identity
 // consumers. SQL ORDER BY operators must use NewOrder.

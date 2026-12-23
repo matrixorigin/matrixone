@@ -154,6 +154,10 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 			}
 		}
 
+		if err := compare.CheckTopInput(bat.Vecs, ctr.cmps, nil); err != nil {
+			bat.Clean(proc.Mp())
+			return false, err
+		}
 		if len(ctr.cmps) == 0 {
 			mp := make(map[int]int, len(ctr.poses))
 			for i, pos := range ctr.poses {
@@ -186,7 +190,7 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewOrderWithCollation(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
+					compare.NewTopOrder(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
 				)
 			}
 

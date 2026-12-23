@@ -57,6 +57,9 @@ func TestFlushLegacyNullColumn(t *testing.T) {
 			src.GetNulls().Add(0)
 			if !tc.nonNull {
 				src.GetNulls().Add(1)
+			} else {
+				// A stale bit past the end cannot make row 1 NULL.
+				src.GetNulls().Add(2)
 			}
 			bat.Vecs[0] = src
 			bat.SetRowCount(2)

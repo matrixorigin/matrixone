@@ -218,3 +218,17 @@ func TestBlockRowIdsCompare(t *testing.T) {
 
 	})
 }
+
+func TestTopRejectsChangingNullOnlyColumn(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	legacy := vector.NewConstNull(types.T_any.ToType(), 2, mp)
+	typed := vector.NewConstNull(types.T_int64.ToType(), 2, mp)
+	defer legacy.Free(mp)
+	defer typed.Free(mp)
+	cmp := NewTopOrder(*legacy.GetType(), false, false, "")
+	require.NoError(t, CheckTopInput([]*vector.Vector{legacy}, []Compare{cmp}, nil))
+	require.Error(t, CheckTopInput([]*vector.Vector{typed}, []Compare{cmp}, nil))
+	require.NoError(t, CheckTopInput([]*vector.Vector{typed, legacy}, []Compare{cmp}, []int32{1}))
+	require.Error(t, CheckTopInput([]*vector.Vector{legacy, typed}, []Compare{cmp}, []int32{1}))
+}
