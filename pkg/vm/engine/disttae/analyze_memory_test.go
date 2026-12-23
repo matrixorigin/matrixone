@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -118,6 +119,7 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 		n, held, err := admitAnalyzeColumn(ctx, typ, workers, workers, blocks, g.ReserveTransientMemory, &analyzeDecisionCache{})
 		require.NoError(t, err)
 		require.Equal(t, workers, n)
+		admitted := g.Used()
 
 		// No worker gets a batch until a block is read again, which only the
 		// coordinator does after all workers have stopped.
@@ -139,6 +141,11 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 				}
 				reads[block]++
 				if reads[block] == 2 {
+					if analyzeNeedsReservation(typ) {
+						assert.Equal(t, admitted, g.Used())
+					} else {
+						assert.Zero(t, g.Used(), "one worker reads the rest without a reservation")
+					}
 					pool.Free(hog)
 					hog = nil
 				}
@@ -154,7 +161,7 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 		if n == 1 {
 			r.rows, r.bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data, selected, state, [32]byte{}, nil, nil, freeBlocks)
 		} else {
-			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held.workers)
+			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held)
 		}
 		require.NoError(t, err)
 		require.Len(t, reads, blocks)
@@ -165,10 +172,7 @@ func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
 				require.Equal(t, 1, n)
 			}
 		}
-		if exhaust {
-			require.Equal(t, uint64(analyzeSketchCharge), g.Used(), "only the coordinator's state is left")
-		}
-		held.release()
+		held.Release()
 		require.Zero(t, g.Used())
 		pool.Free(used)
 		require.Zero(t, pool.CurrNB())
