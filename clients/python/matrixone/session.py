@@ -22,10 +22,9 @@ vector operations, and fulltext search.
 
 from __future__ import annotations
 
-import asyncio
 from functools import wraps
 
-from ._connection_options import positive_timeout
+from ._connection_options import query_deadline
 from ._telemetry import observe, pool_wait
 from ._utils import result_returns_rows
 
@@ -645,8 +644,8 @@ def _session_deadline(operation):
     async def bounded(self, *args, **kwargs):
         if self.client is None:
             return await operation(self, *args, **kwargs)
-        timeout = positive_timeout(self.client.query_timeout, 'query_timeout')
-        return await asyncio.wait_for(operation(self, *args, **kwargs), timeout)
+        async with query_deadline(self.client.query_timeout):
+            return await operation(self, *args, **kwargs)
 
     return bounded
 

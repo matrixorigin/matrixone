@@ -1,6 +1,7 @@
 # Copyright 2026 Matrix Origin
 # Licensed under the Apache License, Version 2.0.
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -134,3 +135,33 @@ async def test_async_session_deadline_cancels_operation(monkeypatch, statement):
             else:
                 await session.execute(statement)
         assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner', ['client', 'session', 'driver'])
+async def test_cancel_at_statement_completion_stops_caller(monkeypatch, owner):
+    """A completed driver operation must not consume its caller's cancellation."""
+    client = AsyncClient(query_timeout=10)
+
+    async def complete(*args, **kwargs):
+        caller.cancel()
+        return SimpleNamespace(returns_rows=True)
+
+    async with AsyncSession(client=client) as session:
+        monkeypatch.setattr(client, '_execute', complete)
+        monkeypatch.setattr(SAAsyncSession, 'execute', complete)
+
+        async def connection():
+            return SimpleNamespace(exec_driver_sql=complete)
+
+        monkeypatch.setattr(session, 'connection', connection)
+
+        async def run():
+            execute = {'client': client.execute, 'session': session.execute, 'driver': session.execute_driver}[owner]
+            await execute('SELECT 1')
+            await asyncio.sleep(0)
+            pytest.fail("caller continued after cancellation")
+
+        caller = asyncio.create_task(run())
+        with pytest.raises(asyncio.CancelledError):
+            await caller

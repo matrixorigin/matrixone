@@ -883,19 +883,15 @@ class AsyncClient(BaseMatrixOneClient):
         from .connection_hooks import assert_not_in_hook
 
         assert_not_in_hook(self)
-        import asyncio
 
-        from ._connection_options import positive_timeout
+        from ._connection_options import query_deadline
         from ._utils import reject_unscoped_transaction
 
         reject_unscoped_transaction(sql_or_stmt)
-        timeout = positive_timeout(self.query_timeout, 'query_timeout')
-        operation = (
-            self._execute(sql_or_stmt, params, log_mode, _driver_bound=True)
-            if _driver_bound
-            else self._execute(sql_or_stmt, params, log_mode)
-        )
-        return await asyncio.wait_for(operation, timeout=timeout)
+        async with query_deadline(self.query_timeout):
+            if _driver_bound:
+                return await self._execute(sql_or_stmt, params, log_mode, _driver_bound=True)
+            return await self._execute(sql_or_stmt, params, log_mode)
 
     async def _execute(
         self, sql_or_stmt, params: Optional[Tuple] = None, log_mode: str = None, *, _driver_bound=False
