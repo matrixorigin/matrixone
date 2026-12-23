@@ -1282,6 +1282,7 @@ func (bat *Batch) CleanOnlyData() {
 			vec.CleanOnlyData()
 		}
 	}
+	bat.SkippedGroups = 0
 	bat.rowCount = 0
 	bat.selection = nil
 }

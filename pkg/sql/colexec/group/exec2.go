@@ -723,6 +723,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64
+		skippedGroups := bat.SkippedGroups
 		compactEligible := !group.ctr.portableStringGroups && !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -825,6 +826,12 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					group.ctr.cancelGroupByPreflights()
 				}
 				if err == nil {
+					if skippedGroups > 0 {
+						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok {
+							h.AddSkippedGroups(skippedGroups)
+						}
+						skippedGroups = 0
+					}
 					vals, more, insertErr := group.ctr.commitGroupByChunk(
 						group.ctr.groupByEvaluate.Vec, i, n, preview)
 					if insertErr != nil {

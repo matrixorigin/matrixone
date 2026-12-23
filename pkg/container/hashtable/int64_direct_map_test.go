@@ -191,6 +191,37 @@ func TestInt64DirectMapRefusesKeysTooSparseForIt(t *testing.T) {
 	require.Equal(t, []uint64{1, 2, 3}, found[:3])
 }
 
+// Two of every 1,024 dense keys arrive, as after a scan that dropped the others.
+// The index must stay as with all keys, but not for keys that nobody skipped.
+func TestInt64DirectMapCountsSkippedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		spread  uint64 // distance of two keys
+		skipped uint64
+		stays   bool
+	}{
+		{"dense, not counted", 1, 0, false},
+		{"dense", 1, 1022, true},
+		{"one key in seven slots", 7, 1022, true},
+		{"few skipped", 1, 30, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ht, dm := newTestDirectMap(t, nil)
+			defer ht.Free()
+			defer dm.Free()
+			published := true
+			for i := uint64(0); i < 4096 && published; i++ {
+				dm.AddSkipped(tc.skipped)
+				first := i * 1024 * tc.spread
+				var err error
+				_, published, err = insertDirect(t, dm, []uint64{first, first + 1023*tc.spread})
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.stays, published)
+		})
+	}
+}
+
 func TestInt64DirectMapFailedAllocationChangesNothing(t *testing.T) {
 	// Room for the first page and its directory, and less than two more.
 	registry, account, selection := newHashTableAllocation(t, 2*directPageBytes+1024, 64)

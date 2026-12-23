@@ -68,7 +68,7 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 			execSQLDB(t, ctx, db, fmt.Sprintf("select mo_ctl('dn','flush','%s.t')", name))
 		}
 
-		check := func(name, sel, where, having string, wantDrop bool) {
+		check := func(name, sel, where, having string, wantDrop bool) (plan string) {
 			t.Helper()
 			query := func(key string) string {
 				return fmt.Sprintf("select %s kk, %s from t %s group by %s having %s order by kk", key, sel, where, key, having)
@@ -78,17 +78,19 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 			require.Equal(t, wantErr == nil, gotErr == nil, "%s: %v, want %v", name, gotErr, wantErr)
 			require.Equal(t, want, got, name)
 			if gotErr != nil {
-				return
+				return ""
 			}
-			plan, err := havingTestRows(ctx, db, "explain phyplan analyze "+query("k"))
+			lines, err := havingTestRows(ctx, db, "explain phyplan analyze "+query("k"))
 			require.NoError(t, err)
+			plan = strings.Join(lines, "\n")
 			dropped := 0
-			for _, m := range havingDroppedRows.FindAllStringSubmatch(strings.Join(plan, "\n"), -1) {
+			for _, m := range havingDroppedRows.FindAllStringSubmatch(plan, -1) {
 				n, err := strconv.Atoi(m[1])
 				require.NoError(t, err)
 				dropped += n
 			}
 			require.Equal(t, wantDrop, dropped > 0, "%s: dropped %d", name, dropped)
+			return plan
 		}
 
 		check("sum", "sum(v)", "", "sum(v) > 180", true)
@@ -106,6 +108,13 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		// the first one, with and without the scan's help.
 		check("error behind the first condition", "count(*)", "", "count(*) > 6 and 9223372036854775807 + min(l) > 5", true)
 		check("error in a group that passes", "count(*)", "", "count(*) > 6 and 9223372036854775807 + max(l) > 5", true)
+
+		// Without statistics one thread does all the work. With them, a local
+		// shuffle sits between the scan and the aggregation.
+		require.NotContains(t, check("one thread", "count(*)", "", "count(*) > 6", true), "shuffle")
+		execSQLDB(t, ctx, db, "analyze table t(k, l, v)")
+		require.Contains(t, check("local shuffle", "count(*)", "", "count(*) > 6", true), "shuffle")
+		check("local shuffle, all groups fail", "count(*)", "", "count(*) > 7", true)
 
 		execSQLDB(t, ctx, db, "begin")
 		execSQLDB(t, ctx, db, "insert into t select k, 9, 1, 1 from t where l = 0")

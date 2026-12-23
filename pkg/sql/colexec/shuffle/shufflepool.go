@@ -101,6 +101,9 @@ type ShufflePool struct {
 	// closedCount counts the buckets closed so far, so a producer can tell in
 	// one load whether any closed since it last looked.
 	closedCount atomic.Int32
+	// skippedGroups holds, for each bucket, the skipped groups of batches
+	// whose rows went there, until the bucket's consumer takes them.
+	skippedGroups []atomic.Int64
 
 	// Recycle storage is sharded by the local holder bound, not by the global
 	// bucket count. This keeps lookup O(1), gives each concurrent holder two
@@ -185,6 +188,7 @@ func (sp *ShufflePool) initBuckets(selection *mpool.MPool) {
 	sp.batchLocks = make([]sync.Mutex, bucketNum)
 	sp.closed = make([]bool, bucketNum)
 	sp.closedHint = make([]atomic.Bool, bucketNum)
+	sp.skippedGroups = make([]atomic.Int64, bucketNum)
 	sp.batchWaiters = make([]chan bool, bucketNum)
 	sp.endingWaiters = make([]chan bool, bucketNum)
 	sp.batchPools = make([]shuffleBatchPoolShard, batchPoolShards)

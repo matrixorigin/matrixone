@@ -25,22 +25,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// applyHavingInScan lets the scans below an aggregation drop the rows of groups
+// applyHavingInScan lets the scan below an aggregation drop the rows of groups
 // that are complete in one block and fail the first HAVING condition. The
-// aggregation still computes every group it gets, so a scan without this step, for example one
-// that is sent to another CN, only leaves more work to it.
-func (c *Compile) applyHavingInScan(node, scan *plan.Node, ss []*Scope) {
-	spec := groupHavingOfScan(node, scan)
-	if spec == nil {
+// aggregation still computes every group it gets. It needs the number of
+// dropped groups to choose its hash table (batch.SkippedGroups), which only
+// arrives in the scan's own pipeline: directly, or through a local shuffle. The
+// callers build exactly these two plans.
+func (c *Compile) applyHavingInScan(node, scan *plan.Node, s *Scope) {
+	// Any operator above the scan could remove rows that the step has counted,
+	// for example a filter that cannot run inside the scan.
+	op, ok := s.RootOp.(*table_scan.TableScan)
+	if !ok || s.DataSource == nil || s.DataSource.node != scan {
 		return
 	}
-	for _, s := range ss {
-		// Any operator above the scan could remove rows that the step has
-		// counted, for example a filter that cannot run inside the scan.
-		if op, ok := s.RootOp.(*table_scan.TableScan); ok && s.DataSource != nil && s.DataSource.node == scan {
-			op.GroupHaving = spec
-			s.DataSource.markKeyRuns = true
-		}
+	if spec := groupHavingOfScan(node, scan); spec != nil {
+		op.GroupHaving = spec
+		s.DataSource.markKeyRuns = true
 	}
 }
 

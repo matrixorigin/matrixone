@@ -352,6 +352,9 @@ func (shuffle *Shuffle) waitLocalBatch(proc *process.Process) (handoff directHan
 func (shuffle *Shuffle) returnLocalBatch(proc *process.Process, bat *batch.Batch, fromPool bool) (vm.CallResult, error) {
 	shuffle.ctr.buf = bat
 	shuffle.ctr.bufFromPool = fromPool
+	if skipped := &shuffle.ctr.shufflePool.skippedGroups[shuffle.CurrentShuffleIdx]; skipped.Load() != 0 {
+		bat.SkippedGroups += skipped.Swap(0)
+	}
 	if err := shuffle.handleRuntimeFilter(proc); err != nil {
 		if !fromPool {
 			shuffle.ackDirectBatch()
@@ -919,7 +922,26 @@ func (shuffle *Shuffle) takeLockWait() time.Duration {
 	return wait
 }
 
+// noteSkippedGroups splits the skipped groups of a batch evenly among the
+// buckets that get its rows. It runs before the rows are published.
+func (shuffle *Shuffle) noteSkippedGroups(bat *batch.Batch) {
+	buckets := int64(0)
+	for _, sels := range shuffle.ctr.sels {
+		if len(sels) > 0 {
+			buckets++
+		}
+	}
+	for bucket, sels := range shuffle.ctr.sels {
+		if len(sels) > 0 {
+			shuffle.ctr.shufflePool.skippedGroups[bucket].Add(bat.SkippedGroups / buckets)
+		}
+	}
+}
+
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {
+	if bat.SkippedGroups > 0 {
+		shuffle.noteSkippedGroups(bat)
+	}
 	if shuffle.ctr.stages != nil {
 		shuffle.releaseClosedStages(proc)
 		if shuffle.canStage(bat) {
@@ -1180,6 +1202,9 @@ func (shuffle *Shuffle) routeSingleBucket(bat *batch.Batch, shuffleIdx int32, pr
 }
 
 func (shuffle *Shuffle) enqueueWholeBucket(bat *batch.Batch, shuffleIdx int32, proc *process.Process) error {
+	if bat.SkippedGroups > 0 {
+		shuffle.ctr.shufflePool.skippedGroups[shuffleIdx].Add(bat.SkippedGroups)
+	}
 	if shuffle.ctr.stages != nil {
 		shuffle.releaseClosedStages(proc)
 		if shuffle.canStage(bat) && !shuffle.ctr.shufflePool.bucketClosed(int(shuffleIdx)) {

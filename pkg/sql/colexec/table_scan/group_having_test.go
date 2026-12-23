@@ -124,6 +124,11 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 		require.NoError(t, scan.applyGroupHaving(proc))
 		require.Equal(t, want, scan.havingRows())
 		dropped += n - len(want)
+		kept := map[int64]bool{}
+		for _, row := range want {
+			kept[row[0]] = true
+		}
+		require.Equal(t, int64(len(best)-len(kept)), scan.ctr.buf.SkippedGroups)
 	}
 	require.Positive(t, dropped)
 	require.Equal(t, int64(dropped), scan.ctr.having.dropped)

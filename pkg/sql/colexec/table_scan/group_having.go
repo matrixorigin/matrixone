@@ -58,6 +58,7 @@ type groupHavingState struct {
 // the batch are the rows the aggregation gets.
 func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	s := &tableScan.ctr.having
+	tableScan.ctr.buf.SkippedGroups = 0
 	if s.off {
 		return nil
 	}
@@ -90,7 +91,7 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 
 	if !s.active {
 		trial := min(count, groupHavingTrialRows)
-		inner, dropped, ok := s.selectGroups(cond, key, arg, trial)
+		inner, dropped, _, ok := s.selectGroups(cond, key, arg, trial)
 		// Without a complete group in the trial only the batch can tell.
 		if !ok || inner > 0 && tooFewDropped(dropped, inner) {
 			s.tested += int64(trial)
@@ -100,7 +101,7 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 		s.keep.Clear()
 	}
 	s.tested += int64(count)
-	_, dropped, ok := s.selectGroups(cond, key, arg, count)
+	_, dropped, groups, ok := s.selectGroups(cond, key, arg, count)
 	if !ok || tooFewDropped(dropped, count) {
 		s.rest()
 	} else {
@@ -110,6 +111,7 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 		return nil
 	}
 	s.dropped += int64(dropped)
+	bat.SkippedGroups = int64(groups)
 	// The vectors belong to the scan and shrink in place.
 	return shrinkPopulatedVecsByMask(bat, &s.keep, mp)
 }
@@ -130,11 +132,11 @@ func (s *groupHavingState) rest() {
 }
 
 // selectGroups looks at the first count rows. It returns how many of them
-// belong to groups that are complete in these rows, and how many of those fail
-// the condition; s.keep gets all others. The groups of the first and the last
-// row may continue elsewhere, so they always stay. It returns false if the keys
-// are not in order.
-func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vector, count int) (inner, dropped int, ok bool) {
+// belong to groups that are complete in these rows (inner), and how many of
+// those rows and groups fail the condition; s.keep gets all other rows. The
+// groups of the first and the last row may continue elsewhere, so they always
+// stay. It returns false if the keys are not in order.
+func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vector, count int) (inner, dropped, groups int, ok bool) {
 	var (
 		bounds [groupHavingRuns + 1]int32 // first row of each run, then the end of the last one
 		pass   [groupHavingRuns]bool
@@ -142,7 +144,7 @@ func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vec
 	for start := 0; start < count; {
 		runs := findRuns(key, start, count, &bounds)
 		if runs == 0 || !cond.check(arg, bounds[:runs+1], pass[:runs]) {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		for run, ok := range pass[:runs] {
 			from, to := int(bounds[run]), int(bounds[run+1])
@@ -154,11 +156,12 @@ func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vec
 				s.keep.AddRange(uint64(from), uint64(to))
 			} else {
 				dropped += to - from
+				groups++
 			}
 		}
 		start = int(bounds[runs])
 	}
-	return inner, dropped, true
+	return inner, dropped, groups, true
 }
 
 // findRuns finds the runs of equal keys from start on, as many as fit. It

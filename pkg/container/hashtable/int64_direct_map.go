@@ -54,6 +54,9 @@ type Int64DirectMap struct {
 	basePage uint64
 	pageCnt  uint64
 	elemCnt  uint64
+	// skipped counts keys that were left out of the input and will never
+	// arrive; see AddSkipped.
+	skipped uint64
 }
 
 // NewInt64DirectMap creates an empty index in place of the empty ht, whose
@@ -82,7 +85,15 @@ func (dm *Int64DirectMap) Free() {
 		}
 	}
 	freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
-	dm.pages, dm.basePage, dm.pageCnt, dm.elemCnt = nil, 0, 0, 0
+	dm.pages, dm.basePage, dm.pageCnt, dm.elemCnt, dm.skipped = nil, 0, 0, 0, 0
+}
+
+// AddSkipped counts n more keys for the memory bound: keys between the others
+// that a scan has dropped before they got here. The index then stays exactly as
+// long as it would have with them. Otherwise dense keys look sparse, and the
+// keys that follow end up in a hash table that takes far more memory.
+func (dm *Int64DirectMap) AddSkipped(n uint64) {
+	dm.skipped += n
 }
 
 func (dm *Int64DirectMap) find(key uint64) uint64 {
@@ -291,7 +302,7 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 func (dm *Int64DirectMap) planDirectory(
 	minPage, maxPage, groups, needPages uint64,
 ) (base, length uint64, fits bool) {
-	limit := max(uint64(directFloorBytes), directBytesPerGroup*groups)
+	limit := max(uint64(directFloorBytes), directBytesPerGroup*(groups+dm.skipped))
 	within := func(base, end uint64) bool {
 		length := end - base
 		return length <= limit/directPointerBytes &&

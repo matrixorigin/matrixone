@@ -49,6 +49,10 @@ type Batch struct {
 	// For recursive CTE, 1 is last batch, 2 is end of batch
 	Recursive  int32
 	ShuffleIDX int32 //used only in shuffle
+	// SkippedGroups counts groups that the scan dropped because they fail the
+	// aggregation's HAVING, up to this batch. It only travels from the scan
+	// through a local shuffle to that aggregation and is never encoded.
+	SkippedGroups int64
 	// Vecs col data
 	Vecs []*vector.Vector
 
