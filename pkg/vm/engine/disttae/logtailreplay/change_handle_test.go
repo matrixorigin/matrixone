@@ -4056,3 +4056,85 @@ func writeTestVaryingWidthObjectWithCommitTS(
 	require.NoError(t, objectio.SetObjectStatsBlkCnt(&stats, uint32(len(blocks))))
 	return &objectio.ObjectEntry{ObjectStats: stats, CreateTime: types.BuildTS(150, 0)}, fs
 }
+
+func TestRangeWindowRestoresOnlyMissingColumnTags(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	enum := types.T_enum.ToType()
+	enum.SetEnumEncoding(types.EnumEncodingFramed)
+	enum.SetEnumCollation(types.EnumCollationUTF8Bin)
+	set := types.T_uint64.ToType()
+	set.SetEnumCollation(types.EnumCollationGeneralCI)
+	text := types.New(types.T_varchar, 24, 0)
+	text.Charset = types.CharsetUTF8
+	tags := rangeColumnTags([]uint16{9, 4, 6}, []types.Type{enum, set, text})
+	require.Empty(t, rangeColumnTags([]uint16{9}, nil))
+	require.Empty(t, rangeColumnTags([]uint16{9}, []types.Type{types.T_uint64.ToType()}))
+
+	// Sparse seqnums and a different physical order must not mislabel columns.
+	b := batch.NewWithSize(4)
+	defer b.Clean(mp)
+	b.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	b.Vecs[1] = vector.NewVec(types.New(types.T_varchar, 24, 0))
+	b.Vecs[2] = vector.NewVec(types.T_enum.ToType())
+	b.Vecs[3] = vector.NewVec(types.T_enum.ToType())
+	w := persistedBlockWindow{batch: b, seqnums: []uint16{4, 6, 9, 12}}
+	w.restoreColumnTypes(tags)
+	require.Equal(t, set, *b.Vecs[0].GetType())
+	require.Equal(t, text, *b.Vecs[1].GetType())
+	require.Equal(t, enum, *b.Vecs[2].GetType())
+	require.Equal(t, types.T_enum.ToType(), *b.Vecs[3].GetType())
+
+	for _, other := range []types.Type{
+		types.New(types.T_varchar, 16, 0), types.New(types.T_varchar, 24, 1),
+		types.New(types.T_char, 24, 0), {Oid: types.T_varchar, Size: text.Size, Width: 24, Charset: types.CharsetUTF8MB4Bin},
+	} {
+		b.Vecs[1].SetType(other)
+		w.restoreColumnTypes(tags)
+		require.Equal(t, other, *b.Vecs[1].GetType())
+	}
+	enum.SetEnumCollation(types.EnumCollationGeneralCI)
+	b.Vecs[2].SetType(enum)
+	w.restoreColumnTypes(tags)
+	require.Equal(t, enum, *b.Vecs[2].GetType())
+}
+
+func TestRangeInterleavedEnumRowsStayInOneSpillBatch(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	logical := types.T_enum.ToType()
+	logical.SetEnumEncoding(types.EnumEncodingFramed)
+	logical.SetEnumCollation(types.EnumCollationUTF8Bin)
+	tags := rangeColumnTags([]uint16{3}, []types.Type{logical})
+	object, replay := batch.NewWithSize(1), batch.NewWithSize(1)
+	defer object.Clean(mp)
+	defer replay.Clean(mp)
+	object.Vecs[0] = vector.NewVec(types.T_enum.ToType())
+	replay.Vecs[0] = vector.NewVec(logical)
+	require.NoError(t, vector.AppendFixed(object.Vecs[0], types.Enum(1), false, mp))
+	require.NoError(t, vector.AppendFixed(replay.Vecs[0], types.Enum(2), false, mp))
+	object.SetRowCount(1)
+	replay.SetRowCount(1)
+	w := persistedBlockWindow{batch: object, seqnums: []uint16{3}}
+	w.restoreColumnTypes(tags)
+	var out *batch.Batch
+	defer func() {
+		if out != nil {
+			out.Clean(mp)
+		}
+	}()
+	for i := 0; i < 64; i++ {
+		src := object
+		if i%2 == 1 {
+			src = replay
+		}
+		require.NoError(t, appendMergedSpillRow(&out, src, 0, mp, func() error {
+			t.Fatal("unexpected spill at a physical/logical type boundary")
+			return nil
+		}))
+	}
+	require.Equal(t, 64, out.RowCount())
+	for i, v := range vector.MustFixedColWithTypeCheck[types.Enum](out.Vecs[0]) {
+		require.Equal(t, types.Enum(1+i%2), v)
+	}
+}
