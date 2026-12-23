@@ -11191,6 +11191,10 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if name == "json_objectagg" && idx == 0 && argsType[idx].Oid == types.T_json {
+					// Member names use serialized JSON. An implicit cast would
+					// conflate the JSON string "10" with the number 10.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
 					// Only this value/default boundary needs JSON's serialized document.
 					// An implicit JSON string cast would remove quotes, while a JSON
