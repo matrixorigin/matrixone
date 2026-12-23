@@ -113,21 +113,28 @@ func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) str
 }
 
 // startAlias names the scan of the start vertex in the searches, which a
-// moved start condition reads. A table its subquery reads or declares under
-// that name would hide the scan, and a column qualified by that name would read
-// it, so the name avoids every table name, alias and qualifier in the
-// GRAPH_TABLE.
+// moved start condition reads, and the scans of the first edge and the vertex
+// it reaches next to it. A table its subquery reads or declares under such a
+// name would hide the scan, and a column qualified by that name would read it,
+// so the names avoid every table name, alias and qualifier in the GRAPH_TABLE.
 func (p *graphPatternPlanner) startAlias() string {
 	if p.start == "" {
-		p.collectNames()
-		const base = "start vertex"
-		name := base
-		for i := 1; p.relations[strings.ToLower(name)] || p.aliases[strings.ToLower(name)]; i++ {
-			name = base + " " + strconv.Itoa(i)
-		}
-		p.start = name
+		p.start = p.freeAlias("start vertex")
+		p.startEdge = p.freeAlias("start edge")
+		p.startArrival = p.freeAlias("start arrival")
 	}
 	return p.start
+}
+
+// freeAlias returns base, or base and a number, as a name that no table name,
+// alias or qualifier in the GRAPH_TABLE has.
+func (p *graphPatternPlanner) freeAlias(base string) string {
+	p.collectNames()
+	name := base
+	for i := 1; p.relations[strings.ToLower(name)] || p.aliases[strings.ToLower(name)]; i++ {
+		name = base + " " + strconv.Itoa(i)
+	}
+	return name
 }
 
 // collectNames collects, once, the names that generated names must avoid.
@@ -710,7 +717,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	// edge leads to. An edge without a target is not taken. An edge that is the row
 	// of the vertex itself, such as a message with the message it replies to, needs
 	// no scan of its own.
-	follow := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
+	// The scans of the anchor, where a moved start condition is bound, take
+	// the names startAlias chose; the recursive members bind no user subquery.
+	follow := func(tables tree.TableExpr, step graphSearchStep, alias, edgeAlias, arrivalAlias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
 		same, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, from.vertex, step.edge, from)
@@ -757,7 +766,8 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 
 	var body tree.SelectStatement
 	if first := s.first(); first != nil {
-		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias)
+		p.startAlias()
+		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias, p.startEdge, p.startArrival)
 		if err != nil {
 			return nil, err
 		}
@@ -784,7 +794,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
 		}
 		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
-		tables, where, end, err := follow(tables, step, vertexAlias)
+		tables, where, end, err := follow(tables, step, vertexAlias, edgeAlias, arrivalAlias)
 		if err != nil {
 			return nil, err
 		}

@@ -48,6 +48,61 @@ import (
 
 var _ plan2.ViewDependencyIdentityResolver = (*TxnCompilerContext)(nil)
 
+type sequenceShowContext struct {
+	plan2.CompilerContext
+	sessionCtx *TxnCompilerContext
+}
+
+func (c sequenceShowContext) ClientProgramName() string {
+	return c.sessionCtx.ClientProgramName()
+}
+
+func (c sequenceShowContext) Resolve(db, name string, snapshot *plan2.Snapshot, out *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	obj, def, err := c.CompilerContext.Resolve(db, name, snapshot, out)
+	if def != nil && name == "nation" {
+		def.TableType = catalog.SystemSequenceRel
+		def.Createsql = "CREATE SEQUENCE nation"
+	}
+	return obj, def, err
+}
+
+func TestSequenceShowSession(t *testing.T) {
+	fs := testutil.NewFS(nil)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	proc := testutil.NewProcess(t, testutil.WithFileService(fs))
+	mock := plan2.NewMockCompilerContext(false, proc)
+	client := func(program string) *Session {
+		ses := &Session{}
+		ses.setResponser(NewMysqlResp(&MysqlProtocolImpl{connectAttrs: map[string]string{"program_name": program}}))
+		return ses
+	}
+	for _, tc := range []struct {
+		name   string
+		ses    FeSession
+		reject bool
+	}{
+		{"background", &backSession{feSessionImpl: feSessionImpl{respr: defResper}}, false},
+		{"replay", &backSession{feSessionImpl: feSessionImpl{respr: &setReplayResponder{}}}, false},
+		{"mysql", client("mysql"), false},
+		{"mysqldump", client("mysqldump"), true},
+	} {
+		ctx := sequenceShowContext{mock, &TxnCompilerContext{execCtx: &ExecCtx{ses: tc.ses}}}
+		for _, sql := range []string{"show create table nation", "show fields from nation", "show columns from nation", "desc nation"} {
+			t.Run(tc.name+"/"+sql, func(t *testing.T) {
+				stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				_, err = plan2.BuildPlan(ctx, stmt, false, nil)
+				if tc.reject {
+					require.ErrorContains(t, err, "mysqldump cannot preserve sequence state")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 func TestTxnCompilerContextCurrentUserIdentity(t *testing.T) {
 	ses := &Session{tenant: &TenantInfo{User: "ru30467_a", UserID: 42}}
 	ctx := InitTxnCompilerContext("")
