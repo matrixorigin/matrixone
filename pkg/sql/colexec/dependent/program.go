@@ -58,7 +58,7 @@ type SourceFactory func(*process.Process, *mpool.MPool, *mpool.AllocationAccount
 type SourceCompiler func(*plan.Node) (SourceFactory, error)
 
 type nodeTemplate struct {
-	direct           []*plan.Expr // direct input columns, optionally preceded by a slot comparison
+	direct           []*plan.Expr // direct input columns, optionally preceded by filters that canFilterBatch
 	countFoundRows   bool
 	valuesWarningRow uint64
 	readerIDs        []int
@@ -1485,7 +1485,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 		}
 		// A reducer may stop after one row. Never advance past its demand
 		// or bypass the offset, limit and found-rows state below.
-		if c.template.direct != nil && r.template.owner != 0 && !r.existenceOnly &&
+		if c.template.direct != nil && !r.existenceOnly &&
 			c.template.bounds == nil && !c.template.countFoundRows && c.row == 0 &&
 			c.input.RowCount() <= t.maxRows && !c.input.HasSelection() {
 			if err := c.copyInput(); err != nil {
@@ -1620,39 +1620,24 @@ func (c *cursor) initOutput(noutputs int) error {
 	return nil
 }
 
-// Only direct projections and a single total comparison can bypass row
-// frames. Any expression that can throw, suspend or share a memo stays on
-// the demand-driven path.
+// Only direct projections, after filters that are safe for a whole batch, can
+// bypass row frames. Any expression that can throw, suspend or share a memo
+// stays on the demand-driven path.
 func canCopyInput(roots []*plan.Expr, filters int) bool {
-	if filters > 1 || len(roots) <= filters {
+	if len(roots) <= filters {
 		return false
+	}
+	for _, expr := range roots[:filters] {
+		if !canFilterBatch(expr) {
+			return false
+		}
 	}
 	for _, expr := range roots[filters:] {
 		if expr.GetCol() == nil || expr.AuxId < 0 {
 			return false
 		}
 	}
-	if filters == 0 {
-		return true
-	}
-	fn := roots[0].GetF()
-	if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
-		return false
-	}
-	a, b := fn.Args[0], fn.Args[1]
-	if a.GetSlot() != nil {
-		a, b = b, a
-	}
-	if a.GetCol() == nil || a.GetCol().RelPos != 0 || b.GetSlot() == nil ||
-		a.AuxId < 0 || b.AuxId < 0 || roots[0].AuxId < 0 || a.Typ.Id != b.Typ.Id || !types.T(a.Typ.Id).IsInteger() {
-		return false
-	}
-	id, _ := function.DecodeOverloadID(fn.Func.Obj)
-	switch id {
-	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL, function.LESS_THAN, function.LESS_EQUAL:
-		return true
-	}
-	return false
+	return true
 }
 
 func (c *cursor) copyInput() error {
@@ -1661,28 +1646,15 @@ func (c *cursor) copyInput() error {
 	roots := c.template.direct
 	rows := c.input.RowCount()
 	var mask bitmap.Bitmap
-	filtered := len(c.template.node.FilterList) > 0
+	filters := len(c.template.node.FilterList)
+	filtered := filters > 0
 	if filtered {
-		for _, arg := range roots[0].GetF().Args {
-			if col := arg.GetCol(); col != nil && (col.ColPos < 0 || int(col.ColPos) >= len(c.input.Vecs)) {
-				return moerr.NewInternalErrorNoCtx("dependent input row or column")
-			}
-		}
-		exec, err := colexec.NewExpressionExecutorWithAllocation(r.proc, roots[0], mp)
-		if err != nil {
-			return err
-		}
-		defer exec.Free()
-		v, err := exec.Eval(r.proc, []*batch.Batch{c.input}, nil)
-		if err != nil {
-			return err
-		}
 		defer mask.Free()
-		if err = colexec.InitBoolSelection(&mask, v, rows, mp); err != nil {
+		if err := c.selectBatch(roots[:filters], &mask); err != nil {
 			return err
 		}
 		rows = mask.Count()
-		roots = roots[1:]
+		roots = roots[filters:]
 	}
 	c.row = c.input.RowCount()
 	if rows == 0 {
