@@ -588,8 +588,13 @@ var _ lockservice.LockService = new(mockLockService)
 type mockLockService struct {
 }
 
-func (ml *mockLockService) GetServiceID() string          { return "" }
-func (ml *mockLockService) GetConfig() lockservice.Config { return lockservice.Config{} }
+func (ml *mockLockService) GetServiceID() string { return "" }
+func (ml *mockLockService) GetConfig() lockservice.Config {
+	// Real services validate a positive row budget. Zero forces every
+	// multi-key request into a range, which exact metadata locks reject.
+	// Use the smallest valid budget to exercise exact row batching.
+	return lockservice.Config{MaxLockRowCount: 1}
+}
 func (ml *mockLockService) Lock(ctx context.Context, tableID uint64, rows [][]byte,
 	txnID []byte, options lock.LockOptions) (lock.Result, error) {
 	return lock.Result{}, nil
