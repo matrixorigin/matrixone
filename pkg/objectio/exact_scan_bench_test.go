@@ -169,4 +169,41 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 			}, true)
 		})
 	}
+	// Shapes the shared pass must not make slower: a first condition that
+	// removes nothing, conditions on the column split by another column's,
+	// and a preceding filter that leaves 16 rows of every 64, the most the
+	// row-by-row lookup takes.
+	dictShape := func(b *testing.B) (*vector.Vector, *vector.Vector) {
+		row := benchInt64Column(b, mp, 8192, func(i int) int64 { return int64(i) })
+		flat := benchInt64Column(b, mp, 8192, func(i int) int64 { return int64(i*7919) % 50 })
+		coded := vector.NewVec(int64Type, mp)
+		b.Cleanup(func() { coded.Free(mp) })
+		if ok, err := vector.EncodeDict(coded, flat, mp); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+		return row, coded
+	}
+	b.Run("dict50/first-keeps-all", func(b *testing.B) {
+		row, coded := dictShape(b)
+		benchExactScan(b, mp, []*vector.Vector{row, coded}, typs, []ExactScanPredicate{
+			{Column: 1, Type: int64Type, Op: ExactScanGE, Value: 0},
+			{Column: 1, Type: int64Type, Op: ExactScanLT, Value: 25},
+		}, true)
+	})
+	b.Run("dict50/split", func(b *testing.B) {
+		row, coded := dictShape(b)
+		benchExactScan(b, mp, []*vector.Vector{row, coded}, typs, []ExactScanPredicate{
+			{Column: 1, Type: int64Type, Op: ExactScanGE, Value: 10},
+			{Column: 0, Type: int64Type, Op: ExactScanLT, Value: 8192},
+			{Column: 1, Type: int64Type, Op: ExactScanLT, Value: 40},
+		}, true)
+	})
+	b.Run("dict50/16-per-word", func(b *testing.B) {
+		row := benchInt64Column(b, mp, 8192, func(i int) int64 { return int64(i % 4) })
+		_, coded := dictShape(b)
+		benchExactScan(b, mp, []*vector.Vector{row, coded}, typs, []ExactScanPredicate{
+			{Column: 0, Type: int64Type, Op: ExactScanEQ, Value: 0},
+			{Column: 1, Type: int64Type, Op: ExactScanLT, Value: 25},
+		}, true)
+	})
 }
