@@ -26,8 +26,8 @@ import (
 // (appendOutputRow) copies such output one value per row and column; this
 // path copies it in batches instead, with the same rows, order and result
 // batch boundaries:
-//   - build columns take one gather per Find chunk, in which a row without a
-//     match is a NullSource entry;
+//   - build columns take one gather per Find chunk (UnionFromSourcesOrNull),
+//     in which a row without a match is a NullSource entry;
 //   - fixed-width probe columns take one range copy per result batch, in
 //     finishLeftUniqueBatch;
 //   - string probe columns take one range copy per Find chunk, as in
@@ -92,6 +92,12 @@ func (ctr *container) appendLeftUniqueChunk(hashJoin *HashJoin, resMP *mpool.MPo
 	return nil
 }
 
+// leftUniqueGatherRows is the fewest rows that take a batch copy: a probe
+// call with fewer rows left keeps the row path, and a smaller chunk takes the
+// row path's appends for its build values (as in appendBuildPayloadRows),
+// because a gather has a setup cost per column.
+const leftUniqueGatherRows = 8
+
 // appendLeftUniqueBuildRows appends the build values of count probe rows:
 // the row of each match, NULL for a row without one.
 func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool.MPool, count int) error {
@@ -112,13 +118,16 @@ func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool
 			continue
 		}
 		dst := ctr.resBat.Vecs[j]
-		if sources := ctr.mp.ColumnSources(int(rp.Pos)); sources != nil {
-			if err := dst.UnionFromSources(sources, batches[:count], rows[:count], resMP); err != nil {
-				return err
+		if count >= leftUniqueGatherRows {
+			if sources := ctr.mp.ColumnSources(int(rp.Pos)); sources != nil {
+				if err := dst.UnionFromSourcesOrNull(sources, batches[:count], rows[:count], resMP); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
 		}
-		// A constant or DICT build column: the row path's appends.
+		// A small chunk, or a constant or DICT build column: the row path's
+		// appends.
 		for i := range count {
 			var err error
 			if batches[i] == vector.NullSource {

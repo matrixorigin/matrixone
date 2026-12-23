@@ -94,16 +94,11 @@ func (s *RowSources) Add(w *Vector) bool {
 // Type returns the type of the sources.
 func (s *RowSources) Type() types.Type { return s.typ }
 
-// NullSource as an element of sources in UnionFromSources makes that output
-// row NULL; its element of rows is not read. A LEFT join's row without a
-// match takes it, so one gather serves rows with and without a match.
-const NullSource int64 = -1
-
 // UnionFromSources appends one row per element of rows: output row
-// v.Length()+i is row rows[i] of source sources[i] of s, or NULL where
-// sources[i] is NullSource. v must have the sources' type and must not be one
-// of them. NULLs move with their rows and varlena payloads are copied into v.
-// A source or row out of range is an error, and v is then unchanged.
+// v.Length()+i is row rows[i] of source sources[i] of s. v must have the
+// sources' type and must not be one of them. NULLs move with their rows and
+// varlena payloads are copied into v. A source or row out of range is an
+// error, and v is then unchanged.
 func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpool.MPool) error {
 	if len(sources) != len(rows) {
 		return moerr.NewInternalErrorNoCtxf("UnionFromSources: %d sources for %d rows", len(sources), len(rows))
@@ -118,12 +113,7 @@ func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpoo
 		return moerr.NewInternalErrorNoCtx("UnionFromSources: no sources")
 	}
 	n := int64(len(s.srcs))
-	nullRows := 0
 	for i, src := range sources {
-		if src == NullSource {
-			nullRows++
-			continue
-		}
 		if r := rows[i]; src < 0 || src >= n || r < 0 || r >= s.lens[src] {
 			return moerr.NewInternalErrorNoCtxf("UnionFromSources: row %d of source %d out of range", r, src)
 		}
@@ -132,25 +122,16 @@ func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpoo
 	// also a source take UnionOne row by row, as in UnionRowsFrom.
 	if v.typ != s.typ || slices.Contains(s.srcs, v) {
 		for i, src := range sources {
-			var err error
-			if src == NullSource {
-				err = v.UnionNull(mp)
-			} else {
-				err = v.UnionOne(s.srcs[src], rows[i], mp)
-			}
-			if err != nil {
+			if err := v.UnionOne(s.srcs[src], rows[i], mp); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	hasNulls := nullRows > 0
+	hasNulls := false
 	area := 0
 	for i, src := range sources {
 		r := rows[i]
-		if src == NullSource {
-			continue
-		}
 		if s.anyNull && s.nullable[src] && s.srcs[src].nsp.Contains(uint64(r)) {
 			hasNulls = true
 			continue
@@ -172,7 +153,7 @@ func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpoo
 		}
 		out := v.nsp.GetBitmap()
 		for i, src := range sources {
-			if src == NullSource || s.nullable[src] && s.srcs[src].nsp.Contains(uint64(rows[i])) {
+			if s.nullable[src] && s.srcs[src].nsp.Contains(uint64(rows[i])) {
 				out.Add(uint64(oldLen + i))
 			}
 		}
@@ -207,11 +188,6 @@ func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpoo
 	// Fixed width: copy every value, NULL rows included; a NULL row's value is
 	// never read.
 	target := v.data[oldLen*s.width : (oldLen+len(rows))*s.width]
-	if nullRows > 0 {
-		gatherOrNull(target, s.width, s.data, sources, rows)
-		v.setLengthAfterExtend(oldLen + len(rows))
-		return nil
-	}
 	switch s.width {
 	case 8:
 		gatherFromElems[uint64](target, s.data, sources, rows)
@@ -240,32 +216,4 @@ func (v *Vector) UnionFromSources(s *RowSources, sources, rows []int64, mp *mpoo
 
 func (s *RowSources) varlenaAt(src, r int64) *types.Varlena {
 	return varlenaAtElem(s.data[src], r)
-}
-
-// gatherOrNull is the fixed-width gather of UnionFromSources for a call with
-// NullSource elements; those rows get the zero value, as UnionNull writes.
-// Calls without one keep the loop that has no test per row.
-func gatherOrNull(target []byte, width int, data []elemPtr, sources, rows []int64) {
-	switch width {
-	case 8:
-		gatherFromElemsOrNull[uint64](target, data, sources, rows)
-	case 4:
-		gatherFromElemsOrNull[uint32](target, data, sources, rows)
-	case 2:
-		gatherFromElemsOrNull[uint16](target, data, sources, rows)
-	case 1:
-		gatherFromElemsOrNull[uint8](target, data, sources, rows)
-	case 12:
-		gatherFromElemsOrNull[types.TS](target, data, sources, rows)
-	case 16:
-		gatherFromElemsOrNull[types.Decimal128](target, data, sources, rows)
-	case 20:
-		gatherFromElemsOrNull[types.Blockid](target, data, sources, rows)
-	case 24:
-		gatherFromElemsOrNull[types.Rowid](target, data, sources, rows)
-	case 32:
-		gatherFromElemsOrNull[types.Decimal256](target, data, sources, rows)
-	default:
-		copyFromElemsOrNull(target, width, data, sources, rows)
-	}
 }
