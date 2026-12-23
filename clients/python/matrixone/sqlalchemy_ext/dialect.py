@@ -104,7 +104,18 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             if match and match['coltype'].lower() in ('enum', 'set') and match['arg']:
                 start, end = match.span('arg')
                 line = line[:start] + match['arg'].replace('\\\\', '\\') + line[end:]
+        before = len(state.columns)
         super()._parse_column(line, state)
+        if len(state.columns) > before:
+            column = state.columns[-1]
+            column['name'] = self.preparer._unescape_identifier(column['name'])
+
+    def _parse_keyexprs(self, identifiers):
+        # The MySQL parser leaves doubled identifier quotes in columns and keys.
+        return [
+            (self.preparer._unescape_identifier(name), length, modifiers)
+            for name, length, modifiers in super()._parse_keyexprs(identifiers)
+        ]
 
     def _parse_constraints(self, line):
         match = re.fullmatch(

@@ -40,12 +40,10 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         if self._source_selectable is not None:
             from sqlalchemy import table as sqlalchemy_table
             from sqlalchemy.sql.elements import _anonymous_label, quoted_name
-            from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
+            from sqlalchemy.sql.selectable import TableClause
             from ._query_compilation import compile_from
 
-            physical = self._source_selectable
-            while isinstance(physical, AliasedReturnsRows):
-                physical = physical.element
+            physical = self._physical_source()
             if not isinstance(physical, TableClause):
                 raise ValueError('Explicit database requires a physical table source')
             if physical.schema and physical.schema != self.database:
@@ -116,16 +114,21 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             return rows[0][0] if rows else 0
 
     async def _execute_current(self, sql, params):
-        mapper = self._mutation_mapper()
-        if mapper is None:
+        target = self._mutation_target()
+        if target is None:
             return await self._execute(sql, params)
         from ._connection_options import query_deadline
 
-        async with query_deadline(self.client.query_timeout):
+        async def mutate():
             await self.transaction_wrapper.flush()
             result = await self._execute(sql, params)
-            self._invalidate_mapper(mapper)
+            self._invalidate_target(target)
             return result
+
+        if self.client is None:
+            return await mutate()
+        async with query_deadline(self.client.query_timeout):
+            return await mutate()
 
     async def execute(self) -> Any:
         """Execute the query based on its type"""

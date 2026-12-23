@@ -1002,14 +1002,20 @@ class BaseMatrixOneQuery:
         return compile_expression(expression, self.model_class, self._table_alias, projection, **context)
 
     def _check_mutation_source(self):
-        from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
+        from sqlalchemy.sql.selectable import TableClause
 
         _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
+        source = self._physical_source()
+        if source is not None and not isinstance(source, TableClause):
+            raise ValueError('Derived query sources cannot mutate a physical table')
+
+    def _physical_source(self):
+        from sqlalchemy.sql.selectable import AliasedReturnsRows
+
         source = self._source_selectable
         while isinstance(source, AliasedReturnsRows):
             source = source.element
-        if source is not None and not isinstance(source, TableClause):
-            raise ValueError('Derived query sources cannot mutate a physical table')
+        return source
 
     def _execute(self, sql, params=None):
         """Execute SQL using either transaction wrapper or client"""
@@ -1018,36 +1024,62 @@ class BaseMatrixOneQuery:
         else:
             return self.client.execute(sql, params)
 
-    def _mutation_mapper(self):
-        if (
-            self.transaction_wrapper is None
-            or not self._is_sqlalchemy_model
-            or self._query_type not in ('UPDATE', 'DELETE')
-        ):
+    def _mutation_target(self):
+        """Resolve the physical write target independently of the query's mapper."""
+        if self.transaction_wrapper is None or self._query_type not in ('UPDATE', 'DELETE'):
             return None
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import Session
+
+        # Execute-only transaction wrappers have no ORM state to synchronize.
+        if not isinstance(self.transaction_wrapper, (Session, AsyncSession)):
+            return None
+        database = getattr(self, 'database', None)
+        source = self._physical_source()
+        if source is not None:
+            return database or source.schema, source.name
+        # A string target can refer to the same table as any loaded model.
+        try:
+            parts = identifier_parts(self._table_name.strip(), qualified=True, preserve_quoting=True)
+        except ValueError:
+            return ()  # Opaque SQL source, e.g. a quoted table followed by AS.
+        if any(not getattr(part, 'quote', False) and not part.replace('$', '_').isidentifier() for part in parts):
+            return ()
+        return (database, parts[0]) if len(parts) == 1 else parts
+
+    def _invalidate_target(self, target):
         from sqlalchemy import inspect
 
-        return inspect(self.model_class).mapper.base_mapper
-
-    def _invalidate_mapper(self, mapper):
-        # The builder supports SQL predicates, ORDER BY and LIMIT that cannot
-        # be evaluated in Python. Keep identity and let SQLAlchemy reload rows.
         session = self.transaction_wrapper
-        from sqlalchemy import inspect
+        if not target:
+            # Raw SQL table expressions have no reliable mapper boundary.
+            # Pending edits were flushed before execution.
+            session.expire_all()
+            return
+        schema, name = target
 
+        def matches(table):
+            # USE can change the default schema. Only exclude a same-named
+            # table when both sides specify different databases.
+            return table.name.casefold() == name.casefold() and (
+                not schema or not table.schema or table.schema.casefold() == schema.casefold()
+            )
+
+        # Multiple registries can map a table, even with different Table objects.
+        # Predicates, ORDER BY and LIMIT cannot be evaluated reliably in Python.
         for obj in session.identity_map.values():
             state = inspect(obj)
-            if state.mapper.base_mapper is mapper and state.persistent:
+            if state.persistent and any(matches(table) for table in state.mapper.tables):
                 session.expire(obj)
 
     def _execute_current(self, sql, params):
-        mapper = self._mutation_mapper()
-        if mapper is None:
+        target = self._mutation_target()
+        if target is None:
             return self._execute(sql, params)
         # Textual DML bypasses ORM autoflush and synchronize_session.
         self.transaction_wrapper.flush()
         result = self._execute(sql, params)
-        self._invalidate_mapper(mapper)
+        self._invalidate_target(target)
         return result
 
     def _build_current_sql(self):

@@ -76,3 +76,17 @@ def test_escaped_member_roundtrip(kind):
     values = dtype.enums if kind == 'enum' else dtype.values
     assert list(values) == ['UP', "O'Brien", r'Back\slash', r"Back\'quote", r'two\\slashes']
     assert dtype.compile(dialect=dialect) == kind.upper() + members
+
+
+def test_reflected_columns_and_keys_decode_identifier_quotes_once():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    ddl = """CREATE TABLE `docs` (
+  `i``d` bigint NOT NULL,
+  `v````x` vecf32(2) DEFAULT NULL,
+  PRIMARY KEY (`i``d`),
+  KEY `vi` USING ivfflat (`v````x`) lists = 2 op_type 'vector_l2_ops'
+)"""
+    state = MatrixOneDialect()._tabledef_parser.parse(ddl, 'utf8mb4')
+    assert [column['name'] for column in state.columns] == ['i`d', 'v``x']
+    assert [key['columns'][0][0] for key in state.keys] == ['i`d', 'v``x']

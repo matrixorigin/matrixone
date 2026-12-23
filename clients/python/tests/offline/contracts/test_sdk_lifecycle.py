@@ -218,10 +218,29 @@ async def test_cancellation_at_last_write_prevents_context_commit(tmp_path):
         await client._engine.dispose()
 
 
-def test_session_bulk_write_order_and_rollback():
+@pytest.fixture(params=['model', 'alias', 'other_mapper', 'table', 'qualified', 'raw_alias'])
+def bulk_target(request):
+    def target(item):
+        if request.param == 'alias':
+            return sa.orm.aliased(item, name='target'), 'value'
+        if request.param == 'other_mapper':
+            return model(declarative_base()), 'value'
+        if request.param == 'table':
+            return '`order`', 'stored'
+        if request.param == 'raw_alias':
+            return '`order` AS dst', 'stored'
+        if request.param == 'qualified':
+            return 'main.`order`', 'stored'
+        return item, 'value'
+
+    return target
+
+
+def test_session_bulk_write_order_and_rollback(bulk_target):
     client = Client()
     client._engine = sa.create_engine('sqlite://')
     item = model(client.Base)
+    target, field = bulk_target(item)
     client.create_all()
     with client.session() as session:
         session.add_all([item(id=1, value=10), item(id=2, value=30)])
@@ -229,14 +248,14 @@ def test_session_bulk_write_order_and_rollback():
         obj = session.query(item).filter_by(id=1).one()
         other = session.query(item).filter_by(id=2).one()
         other.value = 31
-        session.query(item).filter_by(id=1).update(value=20).execute()
+        session.query(target).filter_by(id=1).update(**{field: 20}).execute()
         again = session.query(item).filter_by(id=1).one()
         assert again is obj and again.value == 20
         again.value += 1
     with client.session() as session:
         obj = session.get(item, 1)
         assert obj.value == 21 and session.get(item, 2).value == 31
-        session.query(item).filter_by(id=1).delete()
+        session.query(target).filter_by(id=1).delete()
         assert session.get(item, 1) is None
         session.rollback()
         assert session.get(item, 1).value == 21
@@ -244,23 +263,53 @@ def test_session_bulk_write_order_and_rollback():
 
 
 @pytest.mark.asyncio
-async def test_async_session_bulk_write_order():
+async def test_async_session_bulk_write_order(bulk_target):
     client = AsyncClient()
     client._engine = create_async_engine('sqlite+aiosqlite://')
     item = model(client.Base)
+    target, field = bulk_target(item)
     try:
         await client.create_all()
         async with client.session() as session:
             obj = item(id=1, value=10)
             session.add(obj)
-            await session.query(item).filter_by(id=1).update(value=20).execute()
+            await session.query(target).filter_by(id=1).update(**{field: 20}).execute()
             again = await session.query(item).first()
             assert again is obj and again.value == 20
             again.value += 1
         async with client.session() as session:
             obj = await session.get(item, 1)
             assert obj.value == 21
-            await session.query(item).filter_by(id=1).delete()
+            await session.query(target).filter_by(id=1).delete()
             assert await session.get(item, 1) is None
     finally:
         await client._engine.dispose()
+
+
+def test_bulk_write_distinguishes_explicit_schemas():
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+
+    class Main(client.Base):
+        __tablename__ = 'items'
+        __table_args__ = {'schema': 'main'}
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column(sa.Integer)
+
+    class Aux(client.Base):
+        __tablename__ = 'items'
+        __table_args__ = {'schema': 'aux'}
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column(sa.Integer)
+
+    with client._engine.begin() as conn:
+        conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS aux")
+    client.create_all()
+    with client.session() as session:
+        main, aux = Main(id=1, value=1), Aux(id=1, value=2)
+        session.add_all([main, aux])
+        session.query('aux.items').update(value=3).execute()
+        assert not sa.inspect(main).expired
+        assert sa.inspect(aux).expired
+        assert (main.value, aux.value) == (1, 3)
+    client._engine.dispose()
