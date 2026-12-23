@@ -79,9 +79,9 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 			if c.wantType == byte(defines.MYSQL_TYPE_DATE) && actual == byte(defines.MYSQL_TYPE_STRING) {
 				packet[16] = c.wantType
 				packet = append(packet[:18], 4, 0xe8, 0x07, 2, 29) // 2024-02-29
-			} else if actual == byte(defines.MYSQL_TYPE_STRING) && (c.wantType == byte(defines.MYSQL_TYPE_BLOB) ||
+			} else if actual == byte(defines.MYSQL_TYPE_STRING) && (c.wantType == byte(defines.MYSQL_TYPE_BLOB) || c.wantType == byte(defines.MYSQL_TYPE_TIME) ||
 				c.wantType == byte(defines.MYSQL_TYPE_NEWDECIMAL) || c.wantType == byte(defines.MYSQL_TYPE_DECIMAL)) {
-				// All three use the driver's length-encoded string payload.
+				// Short TIME payloads and these strings use the driver's length-encoded string payload.
 				packet[16] = c.wantType
 			} else if actual != c.wantType {
 				return 0, fmt.Errorf("unexpected parameter type %d", actual)
@@ -157,6 +157,33 @@ func withJSONExecuteConn(t *testing.T, check func(context.Context, *sql.Conn, *j
 			t.Fatal(ctx.Err())
 		}
 		check(ctx, conn, wire)
+	})
+}
+
+func TestPreparedMemberOfTimeOverMySQLProtocol(t *testing.T) {
+	withJSONExecuteConn(t, func(ctx context.Context, conn *sql.Conn, wire *jsonDepthExecuteConn) {
+		stmt, err := conn.PrepareContext(ctx, "SELECT ? MEMBER OF (JSON_ARRAY(CAST('25:00:00' AS TIME), CAST('00:00:00' AS TIME), CAST('10:20:30' AS TIME), CAST('-25:00:00.123456' AS TIME(6))))")
+		require.NoError(t, err)
+		defer stmt.Close()
+		for _, tc := range []struct {
+			typ   byte
+			value string
+			want  int64
+		}{
+			{byte(defines.MYSQL_TYPE_TIME), "", 1},
+			{byte(defines.MYSQL_TYPE_TIME), string([]byte{0, 1, 0, 0, 0, 1, 0, 0}), 1},
+			{byte(defines.MYSQL_TYPE_TIME), string([]byte{0, 0, 0, 0, 0, 10, 20, 30}), 1},
+			{byte(defines.MYSQL_TYPE_TIME), string([]byte{1, 1, 0, 0, 0, 1, 0, 0, 0x40, 0xe2, 1, 0}), 1},
+			{byte(defines.MYSQL_TYPE_TIME), string([]byte{0, 0, 0, 0, 0, 1, 0, 0}), 0},
+			{byte(defines.MYSQL_TYPE_STRING), "25:00:00", 0},
+		} {
+			wire.mu.Lock()
+			wire.armed, wire.observed, wire.wantType = true, false, tc.typ
+			wire.mu.Unlock()
+			var got int64
+			require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&got))
+			require.Equal(t, tc.want, got, "%x", tc.value)
+		}
 	})
 }
 
