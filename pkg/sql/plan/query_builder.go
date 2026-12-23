@@ -14036,12 +14036,10 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectSemanticKeys = append(ctx.projectSemanticKeys, semanticKey)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := resultColumnDirectColRef(proj); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
@@ -18645,7 +18643,16 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 			bindingAlias.Alias = tree.Identifier(name)
 		}
-		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
+		// A scan that a GRAPH_TABLE generated is read through its alias only:
+		// every name the planner writes for it is qualified, and a name of a
+		// user's subquery must not find its columns.
+		generated := false
+		if builder.graphScans != nil {
+			if name, ok := tbl.Expr.(*tree.TableName); ok {
+				_, generated = builder.graphScans[name]
+			}
+		}
+		err = builder.addBindingWithColumns(nodeID, bindingAlias, ctx, sqlDatabase, !generated)
 		if err != nil {
 			return
 		}
@@ -18781,6 +18788,12 @@ func (builder *QueryBuilder) genNewMsgTag() (ret int32) {
 }
 
 func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string) error {
+	return builder.addBindingWithColumns(nodeID, alias, ctx, sqlDatabase, true)
+}
+
+// addBindingWithColumns adds the binding of a node; byColumn also makes its
+// columns readable without a qualifier.
+func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string, byColumn bool) error {
 	node := builder.qry.Nodes[nodeID]
 
 	var cols []string
@@ -19029,7 +19042,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		ctx.bindingByTable[binding.table] = binding
 	}
 
-	if bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
+	if byColumn && bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
 		for _, col := range binding.cols {
 			if _, ok := ctx.bindingByCol[col]; ok {
 				ctx.bindingByCol[col] = nil

@@ -401,3 +401,33 @@ func BenchmarkGraphShortestPlanning(b *testing.B) {
 		})
 	}
 }
+
+// Every branch of an expanded pattern reads the one search of an ANY
+// SHORTEST path, instead of binding its own copy (#35667).
+func TestGraphShortestSearchIsBoundOnce(t *testing.T) {
+	compiler := newGraphTestCompiler(t,
+		"create table va (id bigint primary key, x int, s varchar(8))",
+		"create table vb (id bigint primary key, x int, t varchar(8))",
+		"create table eaa (id bigint primary key, w int, src bigint, dst bigint)",
+		"create table eab (id bigint primary key, w int, src bigint, dst bigint)",
+		"create table eba (id bigint primary key, w int, src bigint, dst bigint)")
+	registerGraph(t, compiler, `create property graph g
+		vertex tables (va as va key (id) label A properties (id,x,s) label N properties (id,x),
+			vb as vb key (id) label B properties (id,x,t) label N properties (id,x))
+		edge tables (eaa as eaa key (id) source key (src) references va (id) destination key (dst) references va (id) label R properties (id, w) label E properties (id, w),
+			eab as eab key (id) source key (src) references va (id) destination key (dst) references vb (id) label S properties (id, w) label E properties (id, w),
+			eba as eba key (id) source key (src) references vb (id) destination key (dst) references va (id) label Q properties (id, w) label E properties (id, w))`)
+	plan := func(sql string) *pb.Query {
+		p, err := buildGraphPlan(t, compiler, sql)
+		require.NoError(t, err, sql)
+		return p.GetQuery()
+	}
+	alone := countNodes(plan("select count(*) from graph_table(g match any shortest (v3)-[]->*(v4) columns (v4.id b)) t"), pb.Node_RECURSIVE_CTE)
+	require.Positive(t, alone)
+	for _, quantifier := range []string{"{1,1}", "{1,2}"} {
+		q := plan("select count(*) from graph_table(g match (v0)-[]-(v1 is A)-[is R]-" + quantifier +
+			"(v2), any shortest (v3)-[]->*(v4) columns (v0.id a, v4.id b)) t")
+		require.Equal(t, alone, countNodes(q, pb.Node_RECURSIVE_CTE), quantifier)
+		require.Greater(t, countNodes(q, pb.Node_UNION_ALL), 1, quantifier)
+	}
+}

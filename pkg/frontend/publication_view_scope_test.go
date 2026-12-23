@@ -323,6 +323,15 @@ func TestValidatePublicationTableScope(t *testing.T) {
 			wantAccepted: true,
 		},
 		{
+			name: "explicit table list cannot include a sequence",
+			relations: [][]interface{}{
+				{"base", catalog.SystemOrdinaryRel, ""},
+				{"seq", catalog.SystemSequenceRel, ""},
+			},
+			tableNames: []string{"base", "seq"},
+			wantError:  "table 'seq' not exists",
+		},
+		{
 			name: "inherited table list naming a missing relation is rejected",
 			relations: [][]interface{}{
 				{"v_only", catalog.SystemViewRel, viewOnlyDef},

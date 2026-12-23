@@ -125,6 +125,14 @@ func (p *ScanPrefetch) Scan() *fileservice.PrefetchScan {
 	return p.scan
 }
 
+// InitializedForTest reports whether this scan's prefetch state has been
+// initialized and not yet cleared by End. It is intended for tests verifying
+// whether prefetch code paths were entered before reader Close cancels async
+// work.
+func (p *ScanPrefetch) InitializedForTest() bool {
+	return p.scan != nil || p.ahead != nil
+}
+
 // End ends the scan's prefetches and its pace: it stops the goroutine of its prefetches
 // ahead and waits for it.
 func (p *ScanPrefetch) End() {
