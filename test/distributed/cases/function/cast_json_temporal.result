@@ -1,0 +1,13 @@
+select cast(json_extract('{"d":"2024-02-29"}', '$.d') as date) as d, cast(cast('"12:34:56"' as json) as time) as tm;
+➤ d[91,64,0]  ¦  tm[92,64,0]  𝄀
+2024-02-29  ¦  12:34:56
+select cast(cast('"2026-01-31 01:02:03"' as json) as datetime) as dt, cast(cast('"2026-01-31 01:02:03"' as json) as timestamp) as ts;
+➤ dt[93,64,0]  ¦  ts[93,64,0]  𝄀
+2026-01-31 01:02:03  ¦  2026-01-31 01:02:03
+select cast(cast('null' as json) as date) as d, cast(json_extract('{}', '$.missing') as time) as tm;
+➤ d[91,64,0]  ¦  tm[92,64,0]  𝄀
+null  ¦  null
+select cast(cast('20240131' as json) as date);
+invalid argument operator cast, bad value [JSON -> DATE]
+select cast(cast('[]' as json) as timestamp);
+invalid argument operator cast, bad value [JSON -> TIMESTAMP]

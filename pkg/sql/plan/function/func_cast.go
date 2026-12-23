@@ -196,13 +196,6 @@ func explicitNumericToDecimalTarget[D types.FixedSizeTExceptStrType](
 	parseString func(string) (D, error), fromFloat func(float64) (D, error),
 	fromDatetime func(types.Datetime) (D, error), clamp func(bool) (D, error), strict, assignment bool,
 ) (bool, error) {
-	// Temporal DECIMAL256 casts are not part of the supported cast overloads.
-	if fromDatetime == nil {
-		switch from.GetType().Oid {
-		case types.T_date, types.T_datetime, types.T_timestamp, types.T_time:
-			return false, nil
-		}
-	}
 	finite := func(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
 	warnScaleLoss := func(value string) bool {
 		return assignment && DecimalAssignmentLosesScale(value, to.GetType().Scale)
@@ -377,7 +370,9 @@ func explicitNumericToDecimal(
 				}
 				return result, err
 			},
-			nil,
+			func(value types.Datetime) (types.Decimal256, error) {
+				return types.ParseDecimal256(packedDatetimeDecimalString(value), toType.Width, toType.Scale)
+			},
 			func(negative bool) (types.Decimal256, error) {
 				return clampDecimal256Value(negative, toType.Width, toType.Scale)
 			}, strict, assignment)
@@ -673,7 +668,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	types.T_date: {
 		types.T_bool, types.T_float64,
 		types.T_int32, types.T_int64, types.T_uint64,
-		types.T_decimal64, types.T_decimal128,
+		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_date, types.T_datetime,
 		types.T_time, types.T_timestamp, types.T_year,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
@@ -707,7 +702,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
-		types.T_decimal64, types.T_decimal128,
+		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_binary, types.T_varbinary,
 		types.T_bit,
 	},
@@ -870,6 +865,7 @@ var supportedTypeCast = map[types.T][]types.T{
 
 	types.T_json: {
 		types.T_json,
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_bool,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -912,7 +908,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
-		types.T_decimal64, types.T_decimal128,
+		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary,
 		types.T_date, types.T_datetime, types.T_timestamp, types.T_time,
@@ -1294,11 +1290,15 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	if mode.isAssignment() && canWidenDecimalDomain(*fromType, *toType) && decimalBatchFitsDeclaredPrecision(from, length) {
 		mode = castModeNormal
 	}
-	if toType.IsDecimal() &&
-		(mode == castModeExplicit ||
-			(mode.isAssignment() && (fromType.IsNumeric() || fromType.Oid == types.T_bool))) {
-		if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, mode == castModeStrictStringWidth, mode.isAssignment()); handled {
-			return err
+	if toType.IsDecimal() {
+		// DECIMAL256 reuses the packed temporal conversion for all modes.
+		// Only explicit temporal casts may clamp an out-of-range result.
+		wideTemporal := toType.Oid == types.T_decimal256 && isTemporalContextSource(fromType.Oid)
+		if wideTemporal || mode == castModeExplicit || (mode.isAssignment() && (fromType.IsNumeric() || fromType.Oid == types.T_bool)) {
+			strict := mode == castModeStrictStringWidth || (wideTemporal && mode != castModeExplicit)
+			if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, strict, mode.isAssignment()); handled {
+				return err
+			}
 		}
 	}
 	if mode == castModeExplicit && toType.Oid == types.T_uint64 {
@@ -1476,7 +1476,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	case types.T_json:
 		s := vector.GenerateFunctionStrParameter(from)
 		err = jsonToOthers(execProc, execProc.Ctx, s, *toType, result, length,
-			strictStringWidth, allowTrailingSpaceTrim, mode.isAssignment(), mode == castModeExplicit, reportDataTooLong)
+			mode, allowTrailingSpaceTrim, reportDataTooLong)
 	case types.T_enum:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](from)
 		if toType.Oid == types.T_bool && !MySQLConditionalBooleanContractsFromProcess(proc) {
@@ -1572,6 +1572,10 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 	case types.T_uint64:
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
 		return unsignedToDecimal256(s, rs, length)
+	case types.T_year:
+		return signedToDecimal256(vector.GenerateFunctionFixedTypeParameter[types.MoYear](from), rs, length)
+	case types.T_json:
+		return jsonToNumeric(proc.Ctx, vector.GenerateFunctionStrParameter(from), result, length, toType)
 	case types.T_enum:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](from)
 		return enumToOthers(proc.Ctx, s, toType, result, length)
@@ -3348,7 +3352,7 @@ func blockidToOthers(ctx context.Context,
 func jsonToOthers(proc *process.Process, ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Varlena],
 	toType types.Type, result vector.FunctionResultWrapper, length int,
-	strictStringWidth bool, allowTrailingSpaceTrim bool, assignment bool, explicitCast bool, reportDataTooLong bool) error {
+	mode castMode, allowTrailingSpaceTrim, reportDataTooLong bool) error {
 	switch toType.Oid {
 	case types.T_json:
 		rs := vector.MustFunctionResult[types.Varlena](result)
@@ -3362,7 +3366,30 @@ func jsonToOthers(proc *process.Process, ctx context.Context,
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return jsonToStr(proc, ctx, source, rs, length,
-			strictStringWidth, allowTrailingSpaceTrim, assignment, explicitCast, reportDataTooLong)
+			mode.strictStringWidth(), allowTrailingSpaceTrim, mode.isAssignment(), mode == castModeExplicit, reportDataTooLong)
+	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
+		// Only JSON strings have a temporal interpretation. Give the ordinary
+		// text casts the original mode so they own rounding, warnings and time zones.
+		text := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		defer text.Free(proc.Mp())
+		for i := uint64(0); i < uint64(length); i++ {
+			v, null := source.GetStrValue(i)
+			if !null {
+				bj := types.DecodeJson(v)
+				switch {
+				case bj.IsNull():
+					v, null = nil, true
+				case bj.Type == bytejson.TpCodeString:
+					v = bj.GetString()
+				default:
+					return jsonCastErr(ctx, toType.Oid)
+				}
+			}
+			if err := vector.AppendBytes(text, v, null, proc.Mp()); err != nil {
+				return err
+			}
+		}
+		return strTypeToOthers(proc, vector.GenerateFunctionStrParameter(text), toType, result, length, mode, allowTrailingSpaceTrim, reportDataTooLong)
 	case types.T_bool:
 		return jsonToBool(ctx, source, result, length)
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -3576,11 +3603,19 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 			if err := jsonAppendUint64(ctx, result, toType.Oid, value); err != nil {
 				return err
 			}
-		case types.T_decimal64, types.T_decimal128:
-			if text, exact := jsonIntegerText(bj); exact {
-				// An exact JSON integer converts through its digits, not a
-				// float64, so values above 2^53 keep every digit. Values the
-				// target cannot hold keep the float path's error below.
+		case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+			text, exact := jsonIntegerText(bj)
+			if toType.Oid == types.T_decimal256 && (bj.Type == bytejson.TpCodeString || bj.Type == bytejson.TpCodeDecimal) {
+				// Preserve all digits of textual numbers, including fractions beyond float64 precision.
+				text = string(bj.GetString())
+				if prefix, _, ok := scanDecimalPrefix(text, nil); !ok || prefix != text {
+					return jsonCastErr(ctx, toType.Oid)
+				}
+				exact = true
+			}
+			if exact {
+				// Keep integers above 2^53 exact. Narrow targets retain their
+				// existing float-path error on overflow.
 				if appended, err := jsonAppendDecimalText(result, toType, text); err != nil {
 					return err
 				} else if appended {
@@ -3645,6 +3680,12 @@ func jsonAppendDecimalText(result vector.FunctionResultWrapper, toType types.Typ
 			return false, nil
 		}
 		return true, vector.MustFunctionResult[types.Decimal128](result).Append(d, false)
+	case types.T_decimal256:
+		d, err := parseDecimal256CastString(text, toType.Width, toType.Scale)
+		if err != nil {
+			return false, err
+		}
+		return true, vector.MustFunctionResult[types.Decimal256](result).Append(d, false)
 	default:
 		return false, nil
 	}
