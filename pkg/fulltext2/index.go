@@ -279,7 +279,7 @@ type globalStats struct {
 	avgDocLen float64
 	idx       *Index
 	// DAAT and NL phrase streaming can opt in to parallel phrase DF. DAAT
-	// shares the position budget with its outer segment scans. The initiating
+	// shares thread and position budgets with its outer scans. The initiating
 	// worker releases its scratch on a cache miss before the DF walk starts.
 
 	parallelPhraseDF bool
@@ -544,10 +544,10 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 		if gs.phraseDFReserved == 0 {
 			workers = idx.phraseDFWorkers(slots)
 		} else if len(slots) > 1 && exactPhraseSlots(slots) {
-			// The other outer scans can hold buffers for the widest clause,
-			// even while DF is counting a narrower one.
-			workers = min(idx.phraseWorkers(slots),
-				max(1, idx.positionWorkers(gs.phraseDFSlots)-gs.phraseDFReserved))
+			// Reserve both a thread and the widest clause's position buffers
+			// for each other outer scan. The caller can always count inline.
+			workers = max(1, min(idx.phraseWorkers(slots),
+				idx.positionWorkers(gs.phraseDFSlots))-gs.phraseDFReserved)
 		}
 	}
 	if scratch != nil && !singleExact {

@@ -541,7 +541,15 @@ func TestDAATSyntheticLoadedDocLenFallback(t *testing.T) {
 }
 
 func TestDAATOuterAndPhraseDFScratchBudget(t *testing.T) {
-	const nseg, workers, wideSlots = 8, 4, 8
+	checkDAATPhraseDFBudget(t, 8, 4, 8)
+}
+
+func TestDAATOuterAndPhraseDFThreadBudget(t *testing.T) {
+	checkDAATPhraseDFBudget(t, 2, 2, 2)
+}
+
+func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int) {
+	t.Helper()
 	segments := make([]*Segment, nseg)
 	for si := range segments {
 		segments[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
@@ -564,7 +572,7 @@ func TestDAATOuterAndPhraseDFScratchBudget(t *testing.T) {
 		outer, count := make(chan struct{}), make(chan struct{})
 		parked := make(chan struct{}, nseg)
 		var checks atomic.Int32
-		var scratch [workers]daatPositionScratch
+		scratch := make([]daatPositionScratch, workers)
 		var df int
 		var ok bool
 		for w := range workers {
@@ -613,6 +621,7 @@ func TestDAATOuterAndPhraseDFScratchBudget(t *testing.T) {
 		require.Equal(t, workers*wideSlots, before)
 		require.Equal(t, (workers-1)*wideSlots, during)
 		require.Equal(t, 1, inner)
+		require.LessOrEqual(t, workers-1+inner, nseg)
 		require.LessOrEqual(t, during+2*inner, 32)
 		require.True(t, ok)
 		require.Equal(t, nseg, df)
