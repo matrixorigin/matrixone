@@ -113,8 +113,9 @@ func TestFilterRetriesFailedFilter(t *testing.T) {
 							break
 						}
 						require.NoError(t, err)
-						got := []int64{}
-						for _, row := range rowsOf(res.Batch) {
+						kept := rowsOf(res.Batch)
+						got := make([]int64, 0, len(kept))
+						for _, row := range kept {
 							id, err := strconv.ParseInt(row[0], 10, 64)
 							require.NoError(t, err)
 							got = append(got, id)
