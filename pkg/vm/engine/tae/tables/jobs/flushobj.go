@@ -17,9 +17,13 @@ package jobs
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -158,7 +162,7 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	}
 	dataRows := cnBatch.RowCount()
 	inst := time.Now()
-	_, err = writer.WriteBatch(cnBatch)
+	err = writeFlushBatch(writer, cnBatch, task.meta.GetSchema(), task.seqnums)
 	if err != nil {
 		return err
 	}
@@ -209,4 +213,38 @@ func (task *flushObjTask) release() {
 		// Only pending data can be released here; running tasks own their data.
 		data.Close()
 	}
+}
+
+// Old CTAS could persist a nullable ANY column for a NULL-only window.
+// Its WAL rows cannot be drained by rejecting every flush, even after DROP.
+// Only materialize proven NULLs from such a column. Never reinterpret a
+// value, a key, or an untyped vector from a concrete schema. The writer
+// rejects any unresolved type left over. Both flush outputs use this path.
+func writeFlushBatch(writer *ioutil.BlockWriter, src *batch.Batch, schema *catalog.Schema, seqnums []uint16) error {
+	out := src
+	for i, v := range src.Vecs {
+		if v.GetType().Oid != types.T_any || !v.AllNull() || i >= len(seqnums) {
+			continue
+		}
+		idx, ok := schema.SeqnumMap[seqnums[i]]
+		if !ok {
+			continue
+		}
+		col := schema.ColDefs[idx]
+		if col.Type.Oid != types.T_any || col.Primary || col.SortKey || col.Hidden {
+			continue
+		}
+		if out == src {
+			out = &batch.Batch{Vecs: slices.Clone(src.Vecs), Attrs: src.Attrs}
+			out.SetRowCount(src.RowCount())
+		}
+		nulls := vector.NewVec(types.T_text.ToType())
+		defer nulls.Free(common.DefaultAllocator)
+		if err := vector.AppendMultiBytes(nulls, nil, true, v.Length(), common.DefaultAllocator); err != nil {
+			return err
+		}
+		out.Vecs[i] = nulls
+	}
+	_, err := writer.WriteBatch(out)
+	return err
 }

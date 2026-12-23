@@ -473,7 +473,9 @@ func (v *Vector) GetRawBytesAt(i int) []byte {
 }
 
 func (v *Vector) CleanOnlyData() {
-	if v.data != nil {
+	// A flat ANY column has no payload. Retaining its length on reuse
+	// makes an exhausted in-memory reader report the last batch forever.
+	if v.data != nil || (v.typ.Oid == types.T_any && !v.IsConst()) {
 		v.length = 0
 	}
 	if v.area != nil {
@@ -2003,7 +2005,12 @@ func (v *Vector) Shrink(sels []int64, negate bool) {
 
 	shrinkSortedCheckIfRaceDetectorEnabled(sels)
 
-	if v.IsConst() {
+	if v.IsConst() || (v.typ.Oid == types.T_any && v.AllNull()) {
+		// Flat NULL-only ANY columns have validity bits but no values.
+		if !v.IsConst() {
+			nulls.FilterInPlaceOrdered(&v.gsp, sels, negate)
+			nulls.FilterInPlaceOrdered(&v.nsp, sels, negate)
+		}
 		if negate {
 			v.length -= len(sels)
 		} else {
@@ -2011,7 +2018,6 @@ func (v *Vector) Shrink(sels []int64, negate bool) {
 		}
 		return
 	}
-
 	switch v.typ.Oid {
 	case types.T_bool:
 		shrinkFixed[bool](v, sels, negate)
@@ -2078,7 +2084,12 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64) {
 	if v.typ.IsVarlen() {
 		v.areaDisjoint = false
 	}
-	if v.IsConst() {
+	if v.IsConst() || (v.typ.Oid == types.T_any && v.AllNull()) {
+		// Flat NULL-only ANY columns have validity bits but no values.
+		if !v.IsConst() {
+			nulls.FilterByMaskInPlaceWithOffset(&v.gsp, sels, negate, offset)
+			nulls.FilterByMaskInPlaceWithOffset(&v.nsp, sels, negate, offset)
+		}
 		if negate {
 			v.length -= sels.Count()
 		} else {
@@ -2086,7 +2097,6 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64) {
 		}
 		return
 	}
-
 	switch v.typ.Oid {
 	case types.T_bool:
 		shrinkFixedByMask[bool](v, sels, negate, offset)

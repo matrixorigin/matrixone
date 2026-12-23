@@ -4138,3 +4138,23 @@ func TestCloneWindowToConstNullBorrowedData(t *testing.T) {
 	owner.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestShrinkLegacyNullColumn(t *testing.T) {
+	for _, negate := range []bool{false, true} {
+		v := NewVec(types.T_any.ToType())
+		v.SetLength(4)
+		v.GetNulls().AddRange(0, 4)
+		v.Shrink([]int64{1, 3}, negate)
+		require.Equal(t, 2, v.Length())
+		require.True(t, v.AllNull())
+		var mask bitmap.Bitmap
+		mask.InitWithSize(2)
+		mask.Add(1)
+		v.ShrinkByMask(&mask, negate, 0)
+		require.Equal(t, 1, v.Length())
+		require.True(t, v.AllNull())
+		v.CleanOnlyData()
+		require.Zero(t, v.Length())
+		require.False(t, v.HasNull())
+	}
+}

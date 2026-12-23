@@ -623,3 +623,11 @@ func TestColumnSlicesGetDatetime(t *testing.T) {
 		require.Equal(t, "0000-00-00 00:00:00.000000000", got)
 	})
 }
+
+func TestLegacyNullColumnOutput(t *testing.T) {
+	vec := vector.NewVec(types.T_any.ToType())
+	vec.SetLength(2)
+	vec.GetNulls().Add(0)
+	vec.GetNulls().Add(1)
+	require.NoError(t, convertVectorToSlice(context.Background(), nil, vec, 0, nil))
+}
