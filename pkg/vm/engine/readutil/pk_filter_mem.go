@@ -78,7 +78,8 @@ type MemPKFilter struct {
 	TS        types.TS
 
 	exact struct {
-		hit bool
+		expanded bool // one logical point encoded as the two adjacent signed zeros
+		hit      bool
 	}
 
 	FilterHint engine.FilterHint
@@ -228,6 +229,7 @@ func NewMemPKFilter(
 		return
 	}
 	filter.SetFullData(op, isVec, packed...)
+	filter.exact.expanded = basePKFilter.Op == function.EQUAL && op == function.BETWEEN
 
 	return
 }
@@ -571,6 +573,8 @@ func (f *MemPKFilter) SetFullData(op int, isVec bool, val ...[]byte) {
 	f.packed = append(f.packed[:0], val...)
 	f.op = op
 	f.isVec = isVec
+	f.exact.expanded = false
+	f.exact.hit = false
 	f.isValid = true
 	f.lookup = nil
 	f.prefixes = nil
@@ -756,17 +760,16 @@ func (f *MemPKFilter) HasMemberFilter() bool {
 	return f.HasBF && f.BFSeqNum != -1
 }
 
-// ExactPointKey returns the single encoded key when this filter is a valid
-// exact single-key point probe (EQUAL with no disjuncts). Callers use it to
-// answer batches through per-batch key indexes instead of filtering every row.
-func (f *MemPKFilter) ExactPointKey() ([]byte, bool) {
+// PointKeys returns all physical keys for one equality probe. Unlike Exact,
+// it does not imply that a reader can stop after the first match.
+func (f *MemPKFilter) PointKeys() [][]byte {
 	if !f.isValid || len(f.disjuncts) > 0 {
-		return nil, false
+		return nil
 	}
-	if f.op != function.EQUAL || len(f.packed) != 1 {
-		return nil, false
+	if exact, _ := f.Exact(); exact || f.exact.expanded {
+		return f.packed
 	}
-	return f.packed[0], true
+	return nil
 }
 
 // MayMatchKeyRange reports whether any canonical-encoded primary key in the

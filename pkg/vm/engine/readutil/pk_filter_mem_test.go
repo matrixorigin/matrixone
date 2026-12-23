@@ -996,8 +996,8 @@ func checkSignedZeroFilter[T float32 | float64](t *testing.T, oid types.T) {
 		}
 		require.Equal(t, want, got, "type %v op %d", oid, base.Op)
 		if base.Op == function.EQUAL {
-			_, point := f.ExactPointKey()
-			require.Equal(t, len(want) == 1, point)
+			require.Len(t, f.PointKeys(), len(want))
+			require.Equal(t, len(want) == 1, f.RecordExactHit())
 		}
 	}
 	check(BasePKFilter{Op: function.EQUAL, LB: types.EncodeFixed(T(1))}, []int{3})
