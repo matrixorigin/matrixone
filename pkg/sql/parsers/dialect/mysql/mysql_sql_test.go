@@ -2602,6 +2602,31 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.Nil(t, diffStmt.OutputOpt)
 }
 
+func TestJSONAggregateAliasRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		quote bool
+	}{
+		{"select json_group_array(distinct v), json_group_object(distinct k, v) from t", false},
+		{"select json_group_array, json_group_object from json_group_array", false},
+		{"show create table `json_group_array`.`json_group_object`", true},
+		{"create database `json_group_object` clone `json_group_array`", true},
+	} {
+		var opts []tree.FmtCtxOption
+		if tc.quote {
+			opts = append(opts, tree.WithQuoteIdentifier())
+		}
+		sql := tc.sql
+		for range 2 {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err, sql)
+			sql = tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+			stmt.Free()
+			require.Equal(t, tc.sql, sql)
+		}
+	}
+}
+
 var (
 	partitionSQL = struct {
 		input  string
