@@ -621,16 +621,18 @@ func (s *graphSearch) nodes() int {
 	return nodes
 }
 
-// stepColumns is the number of key columns in the select lists of all steps.
-// It grows with the product of steps and tables, which nodes does not count.
-// A key counts as MaxKeyParts columns at most, so that the budget only stops
-// searches of more pairs of a step and a table than graphCandidateBudget.
+// stepColumns is the number of key columns in the select lists of all steps:
+// each has those of the start and of every table of the search. It grows with
+// the product of steps and tables, which nodes does not count. A step counts
+// as MaxKeyParts columns for each table at most, however wide the keys are, so
+// that the budget allows every search that graphCandidateBudget allows when
+// every table inspects every edge.
 func (s *graphSearch) stepColumns() int {
-	columns := 0
+	columns := len(s.start.key)
 	for _, table := range s.tables {
-		columns += min(len(table.key), MaxKeyParts)
+		columns += len(table.key)
 	}
-	return len(s.steps) * columns
+	return len(s.steps) * min(columns, MaxKeyParts*len(s.tables))
 }
 
 // keepsKeys reports whether the key of every vertex the step arrives at keeps
@@ -731,6 +733,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	// of the vertex itself, such as a message with the message it replies to, needs
 	// no scan of its own.
 	follow := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
 		same, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, from.vertex, step.edge, from)

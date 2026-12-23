@@ -490,9 +490,27 @@ func TestGraphShortestSearchColumnBudget(t *testing.T) {
 		_, err := b.bindGraphTable(g, NewBindContext(b, nil))
 		return err
 	}
-	// Eight steps with the keys of nine tables.
-	require.NoError(t, plan(8*9))
-	require.ErrorContains(t, plan(8*9-1), "search column budget exceeded")
+	// Eight steps with the keys of the start and of nine tables.
+	require.NoError(t, plan(8*10))
+	require.ErrorContains(t, plan(8*10-1), "search column budget exceeded")
+
+	search := func(steps, tables, startKey, otherKey int) *graphSearch {
+		s := &graphSearch{steps: make([]graphSearchStep, steps)}
+		for i := 0; i < tables; i++ {
+			width := otherKey
+			if i == 0 {
+				width = startKey
+			}
+			s.tables = append(s.tables, &GraphElementTable{key: make([]string, width)})
+		}
+		s.start = s.tables[0]
+		return s
+	}
+	// One wide key among narrow ones counts in full.
+	require.Greater(t, search(1024, 49, 128, 1).stepColumns(), graphSearchColumnBudget)
+	// Whatever the keys are, a search that the candidate budget allowed when
+	// every table inspected every edge stays allowed.
+	require.LessOrEqual(t, search(64, 64, 512, 512).stepColumns(), graphSearchColumnBudget)
 }
 
 // cancelingGraphCompiler cancels its context when it resolves its table number
@@ -511,26 +529,42 @@ func (c *cancelingGraphCompiler) Resolve(db, table string, snapshot *Snapshot, o
 	return c.MockCompilerContext.Resolve(db, table, snapshot, output)
 }
 
-// A statement canceled while the steps of its search are bound binds no
-// further step.
-func TestGraphShortestBindingObservesCancellation(t *testing.T) {
-	base := graphChain(t, 33)
-	const sql = "select * from graph_table(chain match any shortest (a is v0)-[is next]->*(b is v32) columns (a.id as a)) t"
-	plan := func(cancelAt int) (int, error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		base.SetContext(ctx)
-		defer base.SetContext(context.Background())
-		compiler := &cancelingGraphCompiler{MockCompilerContext: base, cancel: cancel, cancelAt: cancelAt}
-		_, err := BuildPlan(compiler, parseGraphStatement(t, base, sql), false, nil)
-		return compiler.resolved, err
+// Canceling a statement stops the planning of its search at the next step,
+// both while the search is built, which resolves the vertex tables that hold
+// their own edges, and while it is bound.
+func TestGraphShortestPlanningObservesCancellation(t *testing.T) {
+	const tables = 17
+	var vertices, edges []string
+	for i := 0; i < tables; i++ {
+		vertices = append(vertices, fmt.Sprintf("vx as v%d key (id) label v%d properties (id)", i, i))
 	}
-	all, err := plan(0)
-	require.NoError(t, err)
-	// The 32 steps resolve a vertex and an edge table each, and are the last
-	// but the two ends of the path.
-	canceledAt := all - 40
-	resolved, err := plan(canceledAt)
-	require.ErrorIs(t, err, context.Canceled)
-	require.LessOrEqual(t, resolved, canceledAt+2)
+	for i := 0; i < tables-1; i++ {
+		edges = append(edges, fmt.Sprintf("vx as e%d key (id) source key (id) references v%d (id) destination key (dst) references v%d (id) label next properties (id)", i, i, i+1))
+	}
+	vertexRows := newGraphTestCompiler(t, "create table vx (id bigint primary key, dst bigint)")
+	registerGraph(t, vertexRows, fmt.Sprintf("create property graph chain vertex tables (%s) edge tables (%s)",
+		strings.Join(vertices, ", "), strings.Join(edges, ", ")))
+
+	sql := fmt.Sprintf("select * from graph_table(chain match any shortest (a is v0)-[is next]->*(b is v%d) columns (a.id as a)) t", tables-1)
+	for name, base := range map[string]*MockCompilerContext{"edge tables": graphChain(t, tables), "vertex rows": vertexRows} {
+		plan := func(cancelAt int) (int, error) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			base.SetContext(ctx)
+			defer base.SetContext(context.Background())
+			compiler := &cancelingGraphCompiler{MockCompilerContext: base, cancel: cancel, cancelAt: cancelAt}
+			_, err := BuildPlan(compiler, parseGraphStatement(t, base, sql), false, nil)
+			return compiler.resolved, err
+		}
+		all, err := plan(0)
+		require.NoError(t, err, name)
+		// Loading the graph resolves the graph and each of its elements first.
+		loaded := 1 + tables + tables - 1
+		require.Greater(t, all, loaded+tables, name)
+		for cancelAt := loaded; cancelAt <= all; cancelAt++ {
+			resolved, err := plan(cancelAt)
+			require.ErrorIs(t, err, context.Canceled, "%s, %d of %d", name, cancelAt, all)
+			require.LessOrEqual(t, resolved, cancelAt+2, "%s, %d of %d", name, cancelAt, all)
+		}
+	}
 }
