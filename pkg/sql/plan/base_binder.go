@@ -1008,12 +1008,19 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 			resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
 			if divisor.B0_63 != 0 {
 				// A scaled uint64 may need 50 digits even when its quotient
-				// fits DECIMAL(38, scale). Round once, before narrowing.
+				// fits DECIMAL(38, scale).
 				scaled, err := dividend.Scale(scale)
 				if err != nil {
 					return nil, err
 				}
-				wide, err := scaled.Div256(divisor)
+				// MySQL computes fractional digits in groups of nine. At a
+				// group boundary no guard digit remains for display rounding.
+				var wide types.Decimal256
+				if scale%9 == 0 {
+					wide, err = scaled.Div256Trunc(divisor)
+				} else {
+					wide, err = scaled.Div256(divisor)
+				}
 				if err != nil {
 					return nil, err
 				}
