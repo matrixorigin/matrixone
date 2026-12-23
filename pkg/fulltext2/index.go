@@ -659,17 +659,21 @@ func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOut
 	} else {
 		var next atomic.Int64
 		var wg sync.WaitGroup
-		for worker := range min(workers, n) {
-			wg.Go(func() {
-				for {
-					i := int(next.Add(1) - 1)
-					if i >= n {
-						return
-					}
-					run(worker, i)
+		walk := func(worker int) {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
 				}
-			})
+				run(worker, i)
+			}
 		}
+		// A nested phrase count already owns the initiating scan's worker.
+		// Reuse it so a waiting caller never adds an extra search goroutine.
+		for worker := 1; worker < min(workers, n); worker++ {
+			wg.Go(func() { walk(worker) })
+		}
+		walk(0)
 		wg.Wait()
 	}
 	if capture {

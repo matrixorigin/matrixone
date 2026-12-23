@@ -546,12 +546,29 @@ func TestDAATOuterAndPhraseDFScratchBudget(t *testing.T) {
 
 func TestDAATOuterAndPhraseDFThreadBudget(t *testing.T) {
 	checkDAATPhraseDFBudget(t, 2, 2, 2, false, "")
+	checkDAATPhraseDFBudget(t, 9, 5, 2, false, " +北京 +上海 +南京")
 }
 
 func TestDAATStreamPhraseDFThreadBudget(t *testing.T) {
 	checkDAATPhraseDFBudget(t, 9, 8, 2, true, "")
 	// Three prefix cursors limit the outer scans to five. Four DF walks fit.
 	checkDAATPhraseDFBudget(t, 9, 5, 2, true, " +北京 +上海 +南京")
+}
+
+// Only a walk running on the initiating scan has phraseDfWithScratch
+// on its stack. Counting it once avoids relying on process-wide goroutine counts.
+func onPhraseDFCaller() bool {
+	var pcs [32]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs[:])])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, ".phraseDfWithScratch") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream bool, prefixes string) {
@@ -565,9 +582,12 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream 
 	}
 	idx := NewIndex(segments, nil)
 	idx.threadsSearch = nseg
+	if !stream && prefixes != "" {
+		idx.threadsSearch = 8
+	}
 	pattern := `+"` + strings.TrimSpace(strings.Repeat("hot ", wideSlots)) + `" +"narrow pair"` + prefixes
 	q := parseDAATTestQuery(t, pattern, ParserDefault, true)
-	require.Equal(t, nseg, idx.phraseDFWorkers(q.must[1].phrase))
+	require.Equal(t, idx.threadsSearch, idx.phraseDFWorkers(q.must[1].phrase))
 	gs := idx.newGlobalStats()
 	if stream {
 		require.Equal(t, workers, gs.streamDAATWorkers(q))
@@ -582,6 +602,7 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream 
 		outer, count := make(chan struct{}), make(chan struct{})
 		parked := make(chan struct{}, nseg)
 		var checks atomic.Int32
+		var inline atomic.Bool
 		scratch := make([]daatPositionScratch, workers)
 		var df int
 		var ok bool
@@ -599,6 +620,9 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream 
 							select {
 							case <-outer:
 							default:
+								if onPhraseDFCaller() {
+									inline.Store(true)
+								}
 								parked <- struct{}{}
 								<-outer
 							}
@@ -626,11 +650,16 @@ func checkDAATPhraseDFBudget(t *testing.T, nseg, workers, wideSlots int, stream 
 		close(count)
 		synctest.Wait()
 		during, inner := activeSlots(), len(parked)
+		live := workers + inner
+		if inline.Load() {
+			live--
+		}
 		close(outer)
 		synctest.Wait()
 		require.Equal(t, workers*wideSlots, before)
 		require.Equal(t, (workers-1)*wideSlots, during)
-		if stream {
+		require.LessOrEqual(t, live, min(idx.threadsSearch, 8))
+		if stream || prefixes != "" {
 			require.Equal(t, 8, workers-1+inner)
 		} else {
 			require.Equal(t, 1, inner)

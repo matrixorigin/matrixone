@@ -146,14 +146,18 @@ func BenchmarkDAATParallelAndStream(b *testing.B) {
 	}
 
 	streamCases := []struct {
-		name    string
-		idx     *Index
-		parser  string
-		pattern string
-		stopAt  int // 0 = consume all
+		name     string
+		idx      *Index
+		parser   string
+		pattern  string
+		stopAt   int // 0 = consume all
+		wantRows int
 	}{
 		{name: "stream/conjunctive-terms", idx: defaultIdx, parser: ParserDefault, pattern: "+alpha +beta"},
 		{name: "stream/terms-must-not", idx: defaultIdx, parser: ParserDefault, pattern: "+alpha +beta -gamma"},
+		// Per segment, alpha occurs every 7 docs and beta gamma every 23
+		// or 55 docs, including doc zero. The two sets overlap only at zero.
+		{name: "stream/phrase-must", wantRows: numSegs * (1 + (docsPerSeg-1)/(7*23) + (docsPerSeg-1)/(7*55)), idx: defaultIdx, parser: ParserDefault, pattern: `+alpha +"beta gamma"`},
 		{name: "stream/ngram-4char-must", idx: ngramIdx, parser: ParserNgram, pattern: "+机器学习 +深度学习"},
 		{name: "stream/early-stop", idx: defaultIdx, parser: ParserDefault, pattern: "+alpha +beta", stopAt: 64},
 	}
@@ -180,6 +184,9 @@ func BenchmarkDAATParallelAndStream(b *testing.B) {
 					return total
 				}
 				got := countOne()
+				if tc.wantRows > 0 && got != tc.wantRows {
+					b.Fatalf("stream %q returned %d rows, want %d", tc.pattern, got, tc.wantRows)
+				}
 				if got == 0 || (tc.stopAt > 0 && got < tc.stopAt) {
 					b.Fatalf("stream %q returned %d rows", tc.pattern, got)
 				}
