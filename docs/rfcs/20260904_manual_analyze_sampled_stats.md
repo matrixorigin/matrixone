@@ -307,7 +307,8 @@ serially. The string row sample keeps the rows with the smallest hash
 priorities, so merging the workers' samples gives the sample of a serial scan.
 Dates and strings fall back to one worker without a reservation when memory is
 not admitted. Otherwise they reserve the workers' batches until the parallel scan
-ends. A worker that cannot allocate a batch during the scan stops at that block;
+ends. A worker frees the strings of a block before it reads the next one, so a
+batch never holds more than one block needs. A worker that cannot allocate a batch during the scan stops at that block;
 what was read is kept, and one worker reads the remaining blocks. Scan the memory
 range once, serially. Each worker owns its reader,
 batch and partial state. Merge after all workers exit: every globally retained

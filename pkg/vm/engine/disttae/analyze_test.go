@@ -49,7 +49,7 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, workers)
 		require.Equal(t, blocks == 16, cache.held != nil)
-		r.Release()
+		r.release()
 		cache.release()
 		require.Zero(t, g.Snapshot().Used)
 		require.Zero(t, budget.AggregateUsed())
@@ -82,9 +82,15 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 			workers, held, err := admitAnalyzeColumn(t.Context(), test.typ, 8, 0, 256, g.ReserveTransientMemory, &cache)
 			require.Equal(t, test.fails, err != nil)
 			require.Equal(t, test.workers, workers)
-			require.Equal(t, test.workers > 1, held != nil)
+			require.Equal(t, test.workers > 1, held.workers != nil)
 			require.Equal(t, memoized && !test.fails, cache.held != nil, "row decisions stay for later columns")
-			held.Release()
+			if held.workers != nil {
+				// The coordinator's state outlives the workers.
+				held.workers.Release()
+				cache.release()
+				require.Equal(t, uint64(analyzeSketchCharge), g.Snapshot().Used)
+			}
+			held.release()
 			cache.release()
 			require.Zero(t, g.Snapshot().Used)
 		})
@@ -93,7 +99,7 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 	// memory that the batches of the first one are using.
 	budget := process.MustNewExecutionResourceBudget(90<<20, 80<<20)
 	wide := types.New(types.T_varchar, 1024, 0)
-	var held [2]*process.ExecutionTransientMemoryReservation
+	var held [2]analyzeReservation
 	for i, want := range []int{2, 1} {
 		g, err := budget.OpenGeneration(uint64(i + 1))
 		require.NoError(t, err)
@@ -102,8 +108,8 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, workers)
 	}
-	require.Nil(t, held[1])
-	held[0].Release()
+	require.Zero(t, held[1])
+	held[0].release()
 	require.Zero(t, budget.AggregateUsed())
 	for _, typ := range []types.Type{
 		types.T_text.ToType(), types.New(types.T_varchar, 65535, 0), types.New(types.T_decimal128, 38, 2),
