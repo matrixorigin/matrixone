@@ -102,6 +102,21 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 
 	// The group list without the deferred columns; references to them move
 	// to the second scan of D.
+	newPos := make([]int32, len(agg.GroupBy))
+	groupBy := make([]*plan.Expr, 0, len(agg.GroupBy)-len(deferred))
+	var groupingFlag []bool
+	for i, expr := range agg.GroupBy {
+		if _, isDeferred := deferred[int32(i)]; isDeferred {
+			newPos[i] = -1
+			continue
+		}
+		newPos[i] = int32(len(groupBy))
+		groupBy = append(groupBy, expr)
+		if len(agg.GroupingFlag) == len(agg.GroupBy) {
+			groupingFlag = append(groupingFlag, agg.GroupingFlag[i])
+		}
+	}
+
 	fetch := DeepCopyNode(scan)
 	fetchTag := builder.genNewBindTag()
 	fetch.BindingTags = []int32{fetchTag}
@@ -113,43 +128,10 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	fetch.Limit, fetch.Offset = nil, nil
 	fetch.ProjectList = nil
 	fetch.SendMsgList, fetch.RecvMsgList = nil, nil
+	// Its columns stand for group outputs: result metadata does not trace them
+	// to the table, as it does not trace a group output.
+	fetch.LateGroupFetch = true
 
-	newPos := make([]int32, len(agg.GroupBy))
-	moved := make([]*plan.Expr, len(agg.GroupBy))
-	groupBy := make([]*plan.Expr, 0, len(agg.GroupBy)-len(deferred))
-	var groupingFlag []bool
-	for i, expr := range agg.GroupBy {
-		if _, isDeferred := deferred[int32(i)]; isDeferred {
-			newPos[i] = -1
-			col := expr.GetCol()
-			moved[i] = &plan.Expr{
-				Typ:  expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: fetchTag, ColPos: col.ColPos, Name: col.Name}},
-			}
-			continue
-		}
-		newPos[i] = int32(len(groupBy))
-		groupBy = append(groupBy, expr)
-		if len(agg.GroupingFlag) == len(agg.GroupBy) {
-			groupingFlag = append(groupingFlag, agg.GroupingFlag[i])
-		}
-	}
-	remap := func(e *plan.Expr) {
-		walkLocalCTEExpr(e, func(expr *plan.Expr) {
-			col := expr.GetCol()
-			if col == nil || col.RelPos != groupTag {
-				return
-			}
-			if m := moved[col.ColPos]; m != nil {
-				expr.Typ = m.Typ
-				expr.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: fetchTag, ColPos: m.GetCol().ColPos, Name: col.Name}}
-				return
-			}
-			col.ColPos = newPos[col.ColPos]
-		})
-	}
-	// The join condition is bound before anything changes, so a failure
-	// leaves main's plan as it is.
 	pkType := agg.GroupBy[pkPos].Typ
 	pkCol := agg.GroupBy[pkPos].GetCol()
 	cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
@@ -158,6 +140,66 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	})
 	if err != nil {
 		return
+	}
+
+	// The exact filter of LIMIT keys is the last condition: without it the
+	// second scan reads the whole table. The scan and the join are appended to
+	// try it, and taken back when it cannot be made, before anything of main's
+	// plan has changed.
+	nodeCount := len(builder.qry.Nodes)
+	// The second scan is named as the first, alias included.
+	scanTag := scan.BindingTags[0]
+	builder.tag2Table[fetchTag] = fetch.TableDef
+	for i := range fetch.TableDef.Cols {
+		if name, ok := builder.nameByColRef[[2]int32{scanTag, int32(i)}]; ok {
+			builder.nameByColRef[[2]int32{fetchTag, int32(i)}] = name
+		}
+	}
+	fetchID := builder.appendNode(fetch, builder.ctxByNode[scanID])
+	joinID := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_JOIN,
+		JoinType: plan.Node_INNER,
+		Children: []int32{fetchID, sortID},
+		OnList:   []*plan.Expr{cond},
+	}, builder.ctxByNode[sortID])
+	builder.generateNodeRuntimeFilter(joinID, float64(limit))
+	if len(builder.qry.Nodes[joinID].RuntimeFilterBuildList) != 1 ||
+		len(builder.qry.Nodes[fetchID].RuntimeFilterProbeList) != 1 {
+		builder.qry.Nodes = builder.qry.Nodes[:nodeCount]
+		builder.ctxByNode = builder.ctxByNode[:nodeCount]
+		delete(builder.tag2NodeID, fetchTag)
+		delete(builder.tag2Table, fetchTag)
+		for i := range fetch.TableDef.Cols {
+			delete(builder.nameByColRef, [2]int32{fetchTag, int32(i)})
+		}
+		return
+	}
+
+	// Commit: shorten the group list and point every reference above the
+	// aggregate at the new group positions or at the second scan.
+	replace := make(map[[2]int32]*plan.Expr, len(agg.GroupBy))
+	names := make([]string, len(agg.GroupBy))
+	for i, expr := range agg.GroupBy {
+		key := [2]int32{groupTag, int32(i)}
+		names[i] = builder.nameByColRef[key]
+		delete(builder.nameByColRef, key)
+		if newPos[i] < 0 {
+			col := expr.GetCol()
+			replace[key] = &plan.Expr{
+				Typ:  expr.Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: fetchTag, ColPos: col.ColPos, Name: col.Name}},
+			}
+		} else if newPos[i] != int32(i) {
+			replace[key] = &plan.Expr{
+				Typ:  expr.Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: groupTag, ColPos: newPos[i], Name: names[i]}},
+			}
+		}
+	}
+	for i, name := range names {
+		if newPos[i] >= 0 {
+			builder.nameByColRef[[2]int32{groupTag, newPos[i]}] = name
+		}
 	}
 	agg.GroupBy = groupBy
 	agg.GroupingFlag = groupingFlag
@@ -176,33 +218,16 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	if agg.Stats != nil && agg.Stats.HashmapStats != nil && agg.Stats.HashmapStats.Shuffle {
 		agg.Stats.HashmapStats.ShuffleColIdx = newPos[agg.Stats.HashmapStats.ShuffleColIdx]
 	}
-	for _, e := range agg.FilterList {
-		remap(e)
-	}
+	replaceColumnsForExprList(agg.FilterList, replace)
 	for _, o := range sortNode.OrderBy {
-		remap(o.Expr)
+		o.Expr = replaceColumnsForExpr(o.Expr, replace)
 	}
-	for _, e := range project.ProjectList {
-		remap(e)
-	}
+	replaceColumnsForExprList(project.ProjectList, replace)
 
-	builder.tag2Table[fetchTag] = fetch.TableDef
-	builder.addNameByColRef(fetchTag, fetch.TableDef)
-	fetchID := builder.appendNode(fetch, builder.ctxByNode[scanID])
-
-	joinID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_JOIN,
-		JoinType: plan.Node_INNER,
-		Children: []int32{fetchID, sortID},
-		OnList:   []*plan.Expr{cond},
-	}, builder.ctxByNode[sortID])
-	builder.generateNodeRuntimeFilter(joinID, float64(limit))
-
-	orderBy := DeepCopyOrderBySpecList(sortNode.OrderBy)
 	upperID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_SORT,
 		Children: []int32{joinID},
-		OrderBy:  orderBy,
+		OrderBy:  DeepCopyOrderBySpecList(sortNode.OrderBy),
 	}, builder.ctxByNode[sortID])
 	project.Children[0] = upperID
 }
@@ -296,7 +321,7 @@ func (builder *QueryBuilder) lateGroupFetchColumnKeepsType(expr *plan.Expr) bool
 func (builder *QueryBuilder) lateGroupFetchScanIsPlain(scanID int32) bool {
 	scan := builder.qry.Nodes[scanID]
 	def := scan.TableDef
-	return len(scan.BindingTags) == 1 && def != nil && scan.ObjRef != nil &&
+	return len(scan.BindingTags) == 1 && def != nil && scan.ObjRef != nil && !scan.LateGroupFetch &&
 		def.TableType == catalog.SystemOrdinaryRel && def.Partition == nil &&
 		len(scan.FilterList) == 0 && len(scan.BlockFilterList) == 0 &&
 		len(scan.RuntimeFilterProbeList) == 0 && scan.Limit == nil && scan.Offset == nil &&

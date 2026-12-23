@@ -43,10 +43,10 @@ Project  𝄀
         Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
-              Join Cond: (cust.id = c.id)  𝄀
+              Join Cond: (c.id = c.id)  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on late_group_fetch.cust  𝄀
-                    Runtime Filter Probe: cust.id  𝄀
+                    Runtime Filter Probe: c.id  𝄀
               ->  Sort  𝄀
                     Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
                     Limit: 2  𝄀

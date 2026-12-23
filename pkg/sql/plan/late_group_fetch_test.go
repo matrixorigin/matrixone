@@ -288,3 +288,62 @@ func TestLateGroupFetchShapes(t *testing.T) {
 		})
 	}
 }
+
+func lateGroupFetchColNames(exprs []*planpb.Expr) []string {
+	var names []string
+	for _, e := range exprs {
+		walkLocalCTEExpr(e, func(expr *planpb.Expr) {
+			if col := expr.GetCol(); col != nil {
+				names = append(names, col.Name)
+			}
+		})
+	}
+	return names
+}
+
+func lateGroupFetchMainSort(q *planpb.Query) *planpb.Node {
+	for _, n := range q.Nodes {
+		if n.NodeType == planpb.Node_SORT && n.Limit != nil {
+			return n
+		}
+	}
+	return nil
+}
+
+// The deferred columns stand for group outputs: the client sees the same
+// result metadata as on main (no source table or key flags), and EXPLAIN names
+// every column as main does, also when a deferred column precedes the key in
+// the group list and when the table has an alias.
+func TestLateGroupFetchKeepsResultColumns(t *testing.T) {
+	for _, sql := range []string{
+		lateGroupFetchTPCHQuery(t, 10),
+		"select c_custkey, c_comment as x from customer join orders on c_custkey = o_custkey group by c_comment, c_custkey order by c_custkey limit 1",
+		"select c.c_custkey, c.c_name, sum(o.o_totalprice) t, c.c_address, n.n_name from customer c, orders o, nation n where c.c_custkey = o.o_custkey and c.c_nationkey = n.n_nationkey group by c.c_name, n.n_name, c.c_custkey, c.c_address order by t desc, c.c_custkey limit 20",
+	} {
+		main := lateGroupFetchTPCHPlan(t, sql, 10, lateGroupFetchOff)
+		late := lateGroupFetchTPCHPlan(t, sql, 10, "")
+		require.True(t, lateGroupFetchApplied(late), sql)
+		require.Equal(t,
+			GetResultColumnsFromPlan(&planpb.Plan{Plan: &planpb.Plan_Query{Query: main}}),
+			GetResultColumnsFromPlan(&planpb.Plan{Plan: &planpb.Plan_Query{Query: late}}), sql)
+		require.Equal(t,
+			lateGroupFetchColNames(main.Nodes[main.Steps[0]].ProjectList),
+			lateGroupFetchColNames(late.Nodes[late.Steps[0]].ProjectList), sql)
+		mainSort, lateSort := lateGroupFetchMainSort(main), lateGroupFetchMainSort(late)
+		for i := range mainSort.OrderBy {
+			require.Equal(t,
+				lateGroupFetchColNames([]*planpb.Expr{mainSort.OrderBy[i].Expr}),
+				lateGroupFetchColNames([]*planpb.Expr{lateSort.OrderBy[i].Expr}), sql)
+		}
+	}
+}
+
+// Without the exact filter of LIMIT keys the second scan would read the whole
+// table: the rule leaves main's plan as it is.
+func TestLateGroupFetchNeedsTheExactFilter(t *testing.T) {
+	q10 := lateGroupFetchTPCHQuery(t, 10)
+	main := lateGroupFetchTPCHPlan(t, q10, 10, "runtimeFilter=1,"+lateGroupFetchOff)
+	late := lateGroupFetchTPCHPlan(t, q10, 10, "runtimeFilter=1")
+	require.False(t, lateGroupFetchApplied(late))
+	require.Equal(t, lateGroupFetchPlanText(main), lateGroupFetchPlanText(late))
+}

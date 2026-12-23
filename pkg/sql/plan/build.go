@@ -1320,6 +1320,12 @@ func findResultColumnSourceAtNode(
 		return resultColumnSourceFromIndexSearchScan(node.IndexSearchScan, node.TableDef, vectorRef.ColPos)
 	}
 
+	if node.NodeType == plan.Node_TABLE_SCAN && node.LateGroupFetch {
+		// The columns of a late group fetch stand for group outputs, which
+		// have no source column (fetchGroupColumnsLate).
+		return nil
+	}
+
 	if node.TableDef != nil && isResultColumnSourceNode(node.NodeType) {
 		if len(node.ProjectList) > 0 {
 			if sourceExpr := resultColumnProjectionByIdentity(node, ref); sourceExpr != nil {
