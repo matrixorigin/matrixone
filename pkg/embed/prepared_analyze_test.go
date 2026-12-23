@@ -104,17 +104,24 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		exec("create table analyze_worker_test.no_rows(d date, s varchar(20))")
 		exec("analyze table analyze_worker_test.no_rows")
 
-		// A worker without memory for its batch: one worker repeats the scan.
-		serial := columnStats("s", 1)
-		func() {
-			if fault.Enable() {
-				defer fault.Disable()
+		// Workers without memory for a batch: one worker reads what is left.
+		// It must not matter where they stop, and whether one or all of them do.
+		for _, column := range []string{"v", "d", "s", "w"} {
+			serial := columnStats(column, 1)
+			for block := int64(1); block <= 3; block++ {
+				for _, freq := range []string{"1:1::", ":::"} {
+					func() {
+						if fault.Enable() {
+							defer fault.Disable()
+						}
+						const point = "analyze_parallel_read_error"
+						require.NoError(t, fault.AddFaultPoint(ctx, point, freq, "echo", block, "worker_visibility", false))
+						defer fault.RemoveFaultPoint(ctx, point)
+						require.Equal(t, serial, columnStats(column, 2), "%s %d %s", column, block, freq)
+					}()
+				}
 			}
-			const point = "analyze_parallel_read_error"
-			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", 1, "worker_visibility", false))
-			defer fault.RemoveFaultPoint(ctx, point)
-			require.Equal(t, serial, columnStats("s", 2))
-		}()
+		}
 		exec("set session max_dop=2")
 		exec(analyze)
 
