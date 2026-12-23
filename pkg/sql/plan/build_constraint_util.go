@@ -166,7 +166,7 @@ func appendCheckConstraintPlanWithColLookup(
 	lookupColPos func(name string, tablePos int32) (int32, bool),
 	ignoreMode bool,
 ) (int32, error) {
-	if len(tableDef.Checks) == 0 {
+	if len(tableDef.EnforcedChecks()) == 0 {
 		return lastNodeID, nil
 	}
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
@@ -2638,7 +2638,7 @@ func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableC
 		}
 	}
 	filterList := make([]*plan.Expr, 0, len(tableDef.Checks))
-	for _, check := range tableDef.Checks {
+	for _, check := range tableDef.EnforcedChecks() {
 		if check == nil || check.Check == nil {
 			return nil, moerr.NewInternalError(builder.GetContext(), "missing CHECK expression")
 		}

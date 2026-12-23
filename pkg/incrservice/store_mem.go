@@ -53,11 +53,18 @@ func (s *memStore) Create(
 	tableID uint64,
 	cols []AutoColumn,
 	txnOp client.TxnOperator) error {
+	txnKey, err := s.prepareTxnMap(ctx, txnOp, tableID, true)
+	if err != nil {
+		return err
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.getOrCreateTxnMapLocked(txnOp)
+		m = s.uncommitted[txnKey]
+		if m == nil {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
 	}
 
 	caches := m[tableID]
@@ -77,46 +84,90 @@ func (s *memStore) Create(
 	return nil
 }
 
-func (s *memStore) getOrCreateTxnMapLocked(txnOp client.TxnOperator) map[uint64][]AutoColumn {
-	txnKey := string(txnOp.Txn().ID)
-	if m, ok := s.uncommitted[txnKey]; ok {
-		return m
+// Register outside the store lock: ClosedEvent runs under the transaction
+// lock and takes the store lock to publish or discard its private counters.
+func (s *memStore) prepareTxnMap(
+	ctx context.Context,
+	txnOp client.TxnOperator,
+	tableID uint64,
+	creating bool,
+) (key string, err error) {
+	if txnOp == nil {
+		return "", nil
 	}
-	m := make(map[uint64][]AutoColumn)
-	s.uncommitted[txnKey] = m
+	key = string(txnOp.Txn().ID)
+	s.Lock()
+	exists := s.uncommitted[key] != nil
+	_, committed := s.caches[tableID]
+	s.Unlock()
+	if exists {
+		return key, nil
+	}
+	if !creating && !committed {
+		return "", moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+
+	// Rollback may win before registration. AppendEventCallback rejects a
+	// closed transaction; never publish a new private map in that case.
+	defer func() {
+		if recover() != nil {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+	}()
+	closed := false
 	txnOp.AppendEventCallback(
 		client.ClosedEvent,
 		client.NewTxnEventCallback(
-			func(ctx context.Context, txnOp client.TxnOperator, event client.TxnEvent, v any) error {
-				txnMeta := event.Txn
+			func(_ context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
 				s.Lock()
 				defer s.Unlock()
-				delete(s.uncommitted, string(txnMeta.ID))
-				if txnMeta.Status == txn.TxnStatus_Committed {
+				closed = true
+				m := s.uncommitted[key]
+				delete(s.uncommitted, key)
+				if event.Txn.Status == txn.TxnStatus_Committed {
 					for k, v := range m {
 						s.caches[k] = v
 					}
 				}
 				return nil
 			}))
-	return m
+	s.Lock()
+	defer s.Unlock()
+	if closed {
+		return "", moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if s.uncommitted[key] == nil {
+		// A peer may have removed the table while we registered the
+		// callback. Do not publish a private map for a failed lookup.
+		m := make(map[uint64][]AutoColumn)
+		if !creating {
+			cols, committed := s.caches[tableID]
+			if !committed {
+				return "", moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			m[tableID] = append([]AutoColumn(nil), cols...)
+		}
+		s.uncommitted[key] = m
+	}
+	return key, nil
 }
 
 func (s *memStore) getOrCloneTxnTableLocked(
 	ctx context.Context,
 	tableID uint64,
-	txnOp client.TxnOperator,
+	txnKey string,
 ) (map[uint64][]AutoColumn, error) {
-	if m, ok := s.uncommitted[string(txnOp.Txn().ID)]; ok {
-		if _, exists := m[tableID]; exists {
-			return m, nil
-		}
+	m := s.uncommitted[txnKey]
+	if m == nil {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if _, exists := m[tableID]; exists {
+		return m, nil
 	}
 	cols, ok := s.caches[tableID]
 	if !ok {
-		return nil, moerr.NewInternalErrorf(ctx, "incrservice: table %d not found in memStore", tableID)
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	m := s.getOrCreateTxnMapLocked(txnOp)
 	m[tableID] = append([]AutoColumn(nil), cols...)
 	return m, nil
 }
@@ -125,13 +176,17 @@ func (s *memStore) GetColumns(
 	ctx context.Context,
 	tableID uint64,
 	txnOp client.TxnOperator) ([]AutoColumn, error) {
+	var txnKey string
+	if txnOp != nil {
+		txnKey = string(txnOp.Txn().ID)
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.uncommitted[string(txnOp.Txn().ID)]
+		m = s.uncommitted[txnKey]
 	}
-	return m[tableID], nil
+	return append([]AutoColumn(nil), m[tableID]...), nil
 }
 
 func (s *memStore) Allocate(
@@ -140,16 +195,43 @@ func (s *memStore) Allocate(
 	key string,
 	count int,
 	txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	return s.allocate(ctx, tableID, key, func(current, step uint64) (uint64, error) {
+		return getNext(current, count, int(step)), nil
+	}, txnOp)
+}
+
+func (s *memStore) AllocateBatch(
+	ctx context.Context,
+	tableID uint64,
+	key string,
+	plan func(uint64, uint64) (uint64, error),
+	txnOp client.TxnOperator,
+) (timestamp.Timestamp, error) {
+	_, _, ts, err := s.allocate(ctx, tableID, key, plan, txnOp)
+	return ts, err
+}
+
+func (s *memStore) allocate(
+	ctx context.Context,
+	tableID uint64,
+	key string,
+	plan func(uint64, uint64) (uint64, error),
+	txnOp client.TxnOperator,
+) (uint64, uint64, timestamp.Timestamp, error) {
+	var txnKey string
+	if txnOp != nil {
+		txnKey = string(txnOp.Txn().ID)
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.uncommitted[string(txnOp.Txn().ID)]
+		m = s.uncommitted[txnKey]
 	}
 
 	cols, ok := m[tableID]
 	if !ok {
-		panic("missing incr column record")
+		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
 	var c *AutoColumn
@@ -159,11 +241,14 @@ func (s *memStore) Allocate(
 		}
 	}
 	if c == nil {
-		panic("missing incr column record")
+		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
 	curr := c.Offset
-	next := getNext(curr, count, int(c.Step))
+	next, err := plan(curr, c.Step)
+	if err != nil {
+		return 0, 0, timestamp.Timestamp{}, err
+	}
 	c.Offset = next
 	from, to := getNextRange(curr, next, int(c.Step))
 	time.Sleep(time.Millisecond * 10)
@@ -176,16 +261,20 @@ func (s *memStore) UpdateMinValue(
 	col string,
 	minValue uint64,
 	txnOp client.TxnOperator) error {
+	var txnKey string
+	if txnOp != nil {
+		txnKey = string(txnOp.Txn().ID)
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.uncommitted[string(txnOp.Txn().ID)]
+		m = s.uncommitted[txnKey]
 	}
 
 	cols, ok := m[tableID]
 	if !ok {
-		panic("missing incr column record")
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
 	var c *AutoColumn
@@ -195,7 +284,7 @@ func (s *memStore) UpdateMinValue(
 		}
 	}
 	if c == nil {
-		panic("missing incr column record")
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
 	if c.Offset < minValue {
@@ -211,12 +300,15 @@ func (s *memStore) SetOffset(
 	offset uint64,
 	txnOp client.TxnOperator,
 ) error {
+	txnKey, err := s.prepareTxnMap(ctx, txnOp, tableID, false)
+	if err != nil {
+		return err
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		var err error
-		m, err = s.getOrCloneTxnTableLocked(ctx, tableID, txnOp)
+		m, err = s.getOrCloneTxnTableLocked(ctx, tableID, txnKey)
 		if err != nil {
 			return err
 		}
@@ -246,12 +338,15 @@ func (s *memStore) ForceSetOffset(
 	offset uint64,
 	txnOp client.TxnOperator,
 ) error {
+	txnKey, err := s.prepareTxnMap(ctx, txnOp, tableID, false)
+	if err != nil {
+		return err
+	}
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		var err error
-		m, err = s.getOrCloneTxnTableLocked(ctx, tableID, txnOp)
+		m, err = s.getOrCloneTxnTableLocked(ctx, tableID, txnKey)
 		if err != nil {
 			return err
 		}
@@ -274,7 +369,17 @@ func (s *memStore) Delete(
 	tableID uint64, _ timestamp.Timestamp) (timestamp.Timestamp, error) {
 	s.Lock()
 	defer s.Unlock()
+	// Physical IDs are never reused. Retire private copies of this
+	// generation too, so a later transaction callback cannot resurrect it.
 	delete(s.caches, tableID)
+	for key, tables := range s.uncommitted {
+		if _, exists := tables[tableID]; exists {
+			delete(tables, tableID)
+			if len(tables) == 0 {
+				delete(s.uncommitted, key)
+			}
+		}
+	}
 	return timestamp.Timestamp{}, nil
 }
 

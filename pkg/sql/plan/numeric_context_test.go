@@ -781,3 +781,24 @@ func collectExprEffectiveParamTypes(expr *planpb.Expr, inherited types.T, collec
 		}
 	}
 }
+
+func TestQuotedDecimalAddition(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want types.T
+	}{
+		{"select '4'+'4'", types.T_float64},
+		{"select ' -1.5 '+'2e1'", types.T_float64},
+		{"select '4x'+'4'", types.T_varchar},
+		{"select 'a'+'b'", types.T_varchar},
+		{"select 'NaN'+'2'", types.T_varchar},
+	} {
+		ctx := NewMockOptimizer(false).CurrentContext()
+		stmts, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
+		require.NoError(t, err)
+		p, err := BuildPlan(ctx, stmts[0], false)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		require.Equal(t, tc.want, types.T(q.Nodes[q.Steps[0]].ProjectList[0].Typ.Id), tc.sql)
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -37,6 +38,31 @@ func (*nilReplayDataFactory) MakeTableFactory() TableDataFactory {
 
 func (*nilReplayDataFactory) MakeObjectFactory() ObjectDataFactory {
 	return func(*ObjectEntry) data.Object { return nil }
+}
+
+func TestAlterCheckEnforcementMetadata(t *testing.T) {
+	schema := NewEmptySchema("t")
+	schema.Extra.AutoIncrOffset, schema.Extra.AutoIncrEpoch = 123, 5
+	schema.Extra.Checks = []*planpb.CheckDef{{Name: "qty", OriginSql: "qty > 0"}}
+	req := apipb.NewUpdateConstraintReq(1, 2, "constraints")
+	req.GetUpdateCstr().Checks = schema.Extra.Checks
+	req.GetUpdateCstr().NotEnforcedChecks = []string{"qty", "cap"}
+	payload, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded apipb.AlterTableReq
+	require.NoError(t, decoded.Unmarshal(payload))
+	require.NoError(t, schema.ApplyAlterTable(&decoded))
+	decoded.GetUpdateCstr().NotEnforcedChecks[0] = "mutated"
+	require.NoError(t, schema.ApplyAlterTable(apipb.NewUpdateConstraintReq(1, 2, "updated")))
+	require.Equal(t, []string{"qty", "cap"}, schema.Extra.NotEnforcedChecks)
+	require.Equal(t, "qty > 0", schema.Extra.Checks[0].OriginSql)
+	require.EqualValues(t, 123, schema.Extra.AutoIncrOffset)
+	require.EqualValues(t, 5, schema.Extra.AutoIncrEpoch)
+
+	clear := apipb.NewUpdateConstraintReq(1, 2, "constraints")
+	clear.GetUpdateCstr().Checks = schema.Extra.Checks
+	require.NoError(t, schema.ApplyAlterTable(clear))
+	require.Empty(t, schema.Extra.NotEnforcedChecks)
 }
 
 func TestTableObjectStats(t *testing.T) {
