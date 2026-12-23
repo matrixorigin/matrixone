@@ -1552,6 +1552,8 @@ class AsyncClient(BaseMatrixOneClient):
         Directly constructed or wrapped sessions retain their caller's transaction
         ownership; use the client context for explicit server BEGIN and cleanup.
         """
+        import asyncio
+
         from .connection_hooks import assert_not_in_hook
 
         assert_not_in_hook(self)
@@ -1567,6 +1569,8 @@ class AsyncClient(BaseMatrixOneClient):
             connection = await tx_wrapper.connection()
             await connection.exec_driver_sql('BEGIN')
             yield tx_wrapper
+            # Deliver pending cancellation before the driver can send COMMIT.
+            await asyncio.sleep(0)
             await tx_wrapper.commit()
         except BaseException:
             failed = True

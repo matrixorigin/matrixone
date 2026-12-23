@@ -165,3 +165,54 @@ async def test_cancel_at_statement_completion_stops_caller(monkeypatch, owner):
         caller = asyncio.create_task(run())
         with pytest.raises(asyncio.CancelledError):
             await caller
+
+
+@pytest.mark.asyncio
+async def test_full_model_loads_deferred_columns_without_lazy_io():
+    client = AsyncClient()
+    client._engine = create_async_engine('sqlite+aiosqlite://')
+
+    class Document(client.Base):
+        __tablename__ = 'documents'
+        id = sa.Column(sa.Integer, primary_key=True)
+        body = sa.orm.deferred(sa.Column('content', sa.String))
+
+    try:
+        await client.create_all()
+        async with client.session() as session:
+            session.add(Document(id=1, body='original'))
+        async with client.session() as session:
+            obj = (await session.execute(sa.select(Document))).scalar_one()
+            assert 'body' in sa.inspect(obj).unloaded
+            assert await session.query(Document).first() is obj
+            assert 'body' not in sa.inspect(obj).unloaded
+            assert obj.body == 'original'
+            obj.body = 'changed'
+        async with client.session() as session:
+            alias = sa.orm.aliased(Document)
+            assert (await session.query(alias).first()).body == 'changed'
+    finally:
+        await client._engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_at_last_write_prevents_context_commit(tmp_path):
+    client = AsyncClient()
+    client._engine = create_async_engine('sqlite+aiosqlite:///' + str(tmp_path / 'cancel.sqlite'))
+    commits = []
+    try:
+        await client.execute('CREATE TABLE writes (id INTEGER PRIMARY KEY)')
+
+        async def write():
+            async with client.session() as session:
+                sa.event.listen(session.sync_session, 'before_commit', commits.append)
+                await session.execute('INSERT INTO writes VALUES (1)')
+                asyncio.current_task().cancel()
+
+        task = asyncio.create_task(write())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not commits
+        assert (await client.execute('SELECT count(*) FROM writes')).scalar() == 0
+    finally:
+        await client._engine.dispose()

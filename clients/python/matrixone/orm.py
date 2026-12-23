@@ -1528,13 +1528,16 @@ class BaseMatrixOneQuery:
             return None
 
         from sqlalchemy import select
+        from sqlalchemy.orm import undefer
         from ._session_execution import session_literal, deferred_literal_options
 
         literal = session_literal(self.client, sql, params)
         # Match the builder's SELECT list positionally, including renamed
         # attributes. SQLAlchemy owns loading, type conversion and identity.
         source = literal.columns(*self._columns.values())
-        statement = select(self.model_class).from_statement(source)
+        # The builder selected every mapped column. Consume deferred values
+        # here as well, without implicit IO on later async attribute access.
+        statement = select(self.model_class).options(undefer('*')).from_statement(source)
         return statement.execution_options(**deferred_literal_options(literal).get('execution_options', {}))
 
     def _materialize(self, result):
