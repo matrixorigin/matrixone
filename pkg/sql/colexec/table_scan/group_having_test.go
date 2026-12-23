@@ -98,7 +98,8 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
 	rnd := rand.New(rand.NewPCG(3, 4))
-	scan := newHavingScan(t, proc, 90)
+	const limit = 97
+	scan := newHavingScan(t, proc, limit)
 	dropped := 0
 	for round := range 400 {
 		scan.GroupHaving.SendKeys = round%2 == 1
@@ -114,10 +115,16 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 			best[k] = max(best[k], values[i])
 		}
 		var want [][2]int64
+		all := make([][2]int64, 0, n)
 		for i, k := range keys {
-			if k == keys[0] || k == keys[n-1] || best[k] > 90 {
+			all = append(all, [2]int64{k, values[i]})
+			if k == keys[0] || k == keys[n-1] || best[k] > limit {
 				want = append(want, [2]int64{k, values[i]})
 			}
+		}
+		// A batch that would lose too few rows stays as it is.
+		if tooFewDropped(n-len(want), n) {
+			want = all
 		}
 		// Look at every batch, whatever the last one dropped.
 		scan.ctr.having.skip, scan.ctr.having.active = 0, true
@@ -153,7 +160,7 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 func TestGroupHavingLeavesUnprovenBatches(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	keys, values := []int64{1, 2, 3, 4}, []int64{0, 0, 0, 0}
+	keys, values := []int64{1, 2, 3, 4, 5, 6, 7, 8}, make([]int64, 8)
 	for name, tc := range map[string]struct {
 		keys    []int64
 		nullKey int
@@ -161,11 +168,12 @@ func TestGroupHavingLeavesUnprovenBatches(t *testing.T) {
 		want    int
 	}{
 		"complete groups fail": {keys, -1, &keyRunTestReader{runs: true}, 2},
-		"no claim":             {keys, -1, &keyRunTestReader{}, 4},
-		"other reader":         {keys, -1, &localDomainTestReader{}, 4},
-		"unordered keys":       {[]int64{1, 3, 2, 4}, -1, &keyRunTestReader{runs: true}, 4},
-		"null key":             {keys, 1, &keyRunTestReader{runs: true}, 4},
-		"two groups":           {[]int64{1, 1, 2, 2}, -1, &keyRunTestReader{runs: true}, 4},
+		"no claim":             {keys, -1, &keyRunTestReader{}, 8},
+		"other reader":         {keys, -1, &localDomainTestReader{}, 8},
+		"unordered keys":       {[]int64{1, 3, 2, 4, 5, 6, 7, 8}, -1, &keyRunTestReader{runs: true}, 8},
+		"null key":             {keys, 1, &keyRunTestReader{runs: true}, 8},
+		"two groups":           {[]int64{1, 1, 1, 1, 2, 2, 2, 2}, -1, &keyRunTestReader{runs: true}, 8},
+		"too few rows":         {[]int64{1, 2, 3, 4, 5, 6, 7, 7}, -1, &keyRunTestReader{runs: true}, 8},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scan := newHavingScan(t, proc, 90)
@@ -212,8 +220,8 @@ func TestGroupHavingPausesWithoutGain(t *testing.T) {
 	require.Positive(t, apply(9))
 	require.True(t, scan.ctr.having.active)
 	require.Zero(t, scan.ctr.having.pause)
-	// One batch that drops too little still loses its rows, then the step rests.
-	require.Positive(t, apply(1))
+	// A batch that would lose too little stays whole, then the step rests.
+	require.Zero(t, apply(1))
 	require.Zero(t, apply(9))
 
 	// The next execution starts afresh.
@@ -274,7 +282,34 @@ func TestGroupHavingMemory(t *testing.T) {
 	used := account.Snapshot().Used - before
 	require.Positive(t, used)
 	require.LessOrEqual(t, used, uint64(4096))
+
+	// Memory for some of the keys only: the batch passes, and nothing stays
+	// allocated that the next batches might need.
+	scan.resetGroupHaving()
 	scan.ctr.having.free()
+	scan.GroupHaving.SendKeys = true
+	scan.ctr.buf.Clean(mp)
+	scan.ctr.buf = nil
+	scan.setHavingInput(t, proc, keys, values, -1)
+	before = account.Snapshot().Used
+	rest, err = mp.Alloc(int(1<<20-before-24<<10), true)
+	require.NoError(t, err)
+	held := account.Snapshot().Used
+	require.NoError(t, scan.applyGroupHaving(proc))
+	require.Equal(t, rows, scan.ctr.buf.RowCount())
+	require.True(t, scan.ctr.having.off)
+	require.Nil(t, scan.TakeSkippedGroupKeys())
+	require.Equal(t, held, account.Snapshot().Used)
+	mp.Free(rest)
+
+	// The same while the step rests.
+	scan.resetGroupHaving()
+	pass, ok := NewRunCondition(RunMax, 1, 0, RunGreater, bigDecimal(big.NewInt(-1)), 0)
+	require.True(t, ok)
+	scan.GroupHaving.Cond = pass
+	require.NoError(t, scan.applyGroupHaving(proc))
+	require.Positive(t, scan.ctr.having.skip)
+	require.Equal(t, before, account.Snapshot().Used)
 	require.Equal(t, before, account.Snapshot().Used)
 	scan.ctr.buf.Clean(mp)
 	scan.ctr.buf = nil

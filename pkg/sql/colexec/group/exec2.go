@@ -484,6 +484,7 @@ func (group *Group) Call(
 				}
 			}
 
+			group.ctr.skippedGroups = 0
 			if child, ok := group.GetChildren(0).(colexec.SkippedGroupCounter); ok {
 				group.ctr.skippedGroups = child.TakeSkippedGroups()
 			}

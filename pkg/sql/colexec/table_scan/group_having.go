@@ -93,6 +93,7 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	if err := s.keep.InitWithSize(int64(count), mp); err != nil {
 		// The statement can do without the step.
 		s.off = true
+		s.rest()
 		return nil
 	}
 
@@ -115,12 +116,9 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	_, dropped, groups, ok := s.selectGroups(cond, key, arg, count, keysMP)
 	if !ok || tooFewDropped(dropped, count) {
 		s.rest()
-	} else {
-		s.active, s.pause = true, 0
-	}
-	if !ok || dropped == 0 {
 		return nil
 	}
+	s.active, s.pause = true, 0
 	s.dropped += int64(dropped)
 	if keysMP != nil {
 		s.hasKeys = true
@@ -140,7 +138,10 @@ func tooFewDropped(dropped, rows int) bool {
 	return 4*dropped < groupHavingMinDropQuarters*rows
 }
 
+// rest passes the next batches without a look. The step only keeps memory while
+// it drops rows, so that a scan it does not help needs no more than without it.
 func (s *groupHavingState) rest() {
+	s.free()
 	s.active = false
 	s.pause = min(max(2*s.pause, groupHavingFirstPause), groupHavingMaxPause)
 	s.skip = s.pause

@@ -26,7 +26,7 @@ import "github.com/matrixorigin/matrixone/pkg/container/vector"
 type SkippedGroupCounter interface {
 	// TakeSkippedGroups returns the number of groups left out since the last
 	// call. After a Call it covers every group left out before the rows of the
-	// returned batch.
+	// returned batch. Groups left out after the last batch may never be taken.
 	TakeSkippedGroups() int64
 }
 
