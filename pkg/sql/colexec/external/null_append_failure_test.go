@@ -51,8 +51,8 @@ func TestExternalNullAppendFailureIsReturned(t *testing.T) {
 			param := &ExternalParam{ExParamConst: ExParamConst{
 				Ctx: context.Background(), ColumnListLen: 2,
 				Cols: []*plan.ColDef{
-					{Name: "a", Typ: plan.Type{Id: int32(types.T_varchar)}},
-					{Name: "b", Typ: plan.Type{Id: int32(types.T_varchar)}},
+					{Name: "a", Typ: plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}},
+					{Name: "b", Typ: plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}},
 				},
 				Attrs: []plan.ExternAttr{
 					{ColName: "a", ColIndex: 0, ColFieldIndex: 0},

@@ -83,13 +83,19 @@ def execute(rows, query):
 def connect_owner_to_rows(owner, rows):
     calls = []
 
-    def dispatch(sql, parameters=None):
+    def dispatch(sql, parameters=None, **kwargs):
         calls.append(sql)
+        if not isinstance(sql, str):
+            # ORM loads need a real identity map, including for async callers
+            # using this synchronous SQLite fixture.
+            session = owner.sync_session if isinstance(owner, AsyncSession) else owner
+            session.bind = rows
+            return type(session).execute(session, sql)
         result = rows.exec_driver_sql(sql, tuple(parameters or ()))
         return ResultSet(list(result.keys()), result.all())
 
-    async def async_dispatch(sql, parameters=None):
-        return dispatch(sql, parameters)
+    async def async_dispatch(sql, parameters=None, **kwargs):
+        return dispatch(sql, parameters, **kwargs)
 
     owner.execute = async_dispatch if isinstance(owner, (AsyncClient, AsyncSession)) else dispatch
     return calls
@@ -165,8 +171,8 @@ def test_derived_alias_shares_bind_and_isolates_reentrant_query(rows):
     parent = aliased(Parent, select(Parent).where(Parent.id > shared).subquery('derived'))
     query = client.query(parent, shared.label('value')).order_by(parent.id)
     assert calls == inner_values == []
-    assert [tuple(row) for row in query.all()] == [(2, 1), (3, 1)]
-    assert [tuple(row) for row in query.all()] == [(3, 2)]
+    assert [(obj.id, value) for obj, value in query.all()] == [(2, 1), (3, 1)]
+    assert [(obj.id, value) for obj, value in query.all()] == [(3, 2)]
     assert calls == [1, 2] and inner_values == [9, 9]
 
 
@@ -702,3 +708,80 @@ async def test_inherited_completed_compilation_scope_is_not_reused():
     finally:
         await asyncio.gather(*tasks, return_exceptions=True)
     assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_entity_slots_keep_join_cardinality_and_identity(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    mixed = owner.query(Child, Child.id).order_by(Child.id)
+    child, extra = await resolve(mixed.first())
+    assert isinstance(child, Child) and (child.id, child.amount, extra) == (10, 2, 10)
+    other = aliased(Child, name='other')
+    query = owner.query(Parent, other).outerjoin(other, Parent.id == other.parent_id).order_by(Parent.id, other.id)
+    pairs = await resolve(query.all())
+    assert [(p.id, c.id if c is not None else None) for p, c in pairs] == [(1, 10), (1, 11), (2, 12), (3, None)]
+    assert isinstance(pairs[2][1], Child) and pairs[2][1].amount is None
+    if isinstance(owner, (Session, AsyncSession)):
+        assert pairs[0][0] is pairs[1][0]
+        assert pairs[0][1] is child
+        from sqlalchemy import text
+
+        for expression in ('1 AS extra', text('1 AS extra')):
+            obj, value = await resolve(owner.query(Child, expression).order_by(Child.id).first())
+            assert obj is child and value == 1
+    counts = owner.query(Parent, func.count(Child.id).label('n')).join(Child).group_by(Parent.id).order_by(Parent.id)
+    assert [(parent.id, n) for parent, n in await resolve(counts.all())] == [(1, 2), (2, 1)]
+
+
+@pytest.mark.asyncio
+async def test_typed_cte_join_uses_only_declared_outputs(rows, owner):
+    calls = connect_owner_to_rows(owner, rows)
+    stats = owner.query(Child).filter(Child.amount >= 2).cte('order')
+    assert stats.id is stats.c.id and isinstance(stats.c.id.type, Integer)
+    assert calls == []
+    query = owner.query(Parent.id, stats.c.amount).with_cte(stats).join(stats, Parent.id == stats.parent_id)
+    assert [tuple(row) for row in await resolve(query.order_by(stats.id).all())] == [(1, 2), (1, 3)]
+    totals = owner.query(Child.parent_id, func.sum(Child.amount).label('total')).group_by(Child.parent_id).cte('totals')
+    with pytest.raises(AttributeError):
+        _ = totals.id
+    joined = owner.query(Parent).with_cte(totals).join(totals, Parent.id == totals.c.parent_id).filter(totals.total > 2)
+    assert [obj.id for obj in await resolve(joined.all())] == [1]
+
+
+@pytest.mark.asyncio
+async def test_repeated_entity_and_cursor_dependent_projection(rows, owner):
+    from sqlalchemy import inspect
+
+    connect_owner_to_rows(owner, rows)
+    query = owner.query('context_child.*', Child).filter(Child.id == 10)
+    key, parent, amount, obj = await resolve(query.first())
+    assert (key, parent, amount, obj.id, obj.amount) == (10, 1, 2, 10, 2)
+    first, second, value = await resolve(owner.query(Child, Child, Child.amount).filter(Child.id == 10).first())
+    assert (first.id, second.id, value) == (10, 10, 2)
+    if isinstance(owner, (Session, AsyncSession, LegacySession)):
+        assert inspect(obj).persistent and first is second is obj
+        with owner.no_autoflush:
+            obj.amount = 99
+            assert (await resolve(query.first()))[-1] is obj
+            assert obj.amount == 99
+            for edit in (123, None):
+                owner.expire(obj, ['amount', 'parent_id'])
+                obj.amount = edit
+                assert (await resolve(query.first()))[-1] is obj
+                state = inspect(obj)
+                assert state.attrs.amount.history.has_changes() and obj.amount == edit
+                assert 'parent_id' not in state.unloaded and obj.parent_id == 1
+        owner.expunge(obj)
+
+
+@pytest.mark.asyncio
+async def test_cte_function_outputs_have_real_sql_names(rows, owner):
+    connect_owner_to_rows(owner, rows)
+    query = owner.query(func.sum(Child.amount), func.sum(Child.id), func.max(Child.id).label('sum_1'))
+    before = query._build_sql()
+    stats = query.cte('stats')
+    assert query._build_sql() == before
+    result = (
+        owner.query(Parent.id, stats.c.sum, stats.c.sum_2, stats.c.sum_1).with_cte(stats).join(stats, Parent.id == 1)
+    )
+    assert tuple(await resolve(result.first())) == (1, 12, 46, 13)

@@ -63,3 +63,30 @@ def test_reflected_block_types_do_not_share_a_compiled_cache_key(monkeypatch):
             assert sa.select(sa.column('v', clone))._generate_cache_key() is None
     assert str(types[0]) != str(types[1])
     engine.dispose()
+
+
+@pytest.mark.parametrize('kind', ['enum', 'set'])
+def test_escaped_member_roundtrip(kind):
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    dialect = MatrixOneDialect()
+    members = r"('UP','O''Brien','Back\\slash','Back\\''quote','two\\\\slashes')"
+    ddl = f'CREATE TABLE `docs` (\n  `value` {kind}{members} DEFAULT NULL\n)'
+    dtype = dialect._tabledef_parser.parse(ddl, 'utf8mb4').columns[0]['type']
+    values = dtype.enums if kind == 'enum' else dtype.values
+    assert list(values) == ['UP', "O'Brien", r'Back\slash', r"Back\'quote", r'two\\slashes']
+    assert dtype.compile(dialect=dialect) == kind.upper() + members
+
+
+def test_reflected_columns_and_keys_decode_identifier_quotes_once():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    ddl = """CREATE TABLE `docs` (
+  `i``d` bigint NOT NULL,
+  `v````x` vecf32(2) DEFAULT NULL,
+  PRIMARY KEY (`i``d`),
+  KEY `vi` USING ivfflat (`v````x`) lists = 2 op_type 'vector_l2_ops'
+)"""
+    state = MatrixOneDialect()._tabledef_parser.parse(ddl, 'utf8mb4')
+    assert [column['name'] for column in state.columns] == ['i`d', 'v``x']
+    assert [key['columns'][0][0] for key in state.keys] == ['i`d', 'v``x']

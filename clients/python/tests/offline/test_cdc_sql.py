@@ -6,7 +6,6 @@ import datetime
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import List, Optional
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -231,7 +230,7 @@ class TestCDCManagerSQLGeneration:
         # Configure list() to return the CDCTaskInfo objects corresponding to our cases
         tasks = [
             CDCTaskInfo(
-                task_id=f"task-{case['task_name']}",
+                task_id=case["watermarks"][0][0],
                 task_name=case["task_name"],
                 source_uri="mysql://src",
                 sink_uri="mysql://sink",
@@ -247,25 +246,21 @@ class TestCDCManagerSQLGeneration:
         ]
 
         self.mock_client.execute.reset_mock()
-        # Mock list() and list_watermarks() helpers to test operational helpers
+        # Exercise the catalog watermark path with matching task IDs.
         manager = CDCManager(self.mock_client)
         manager.list = Mock(return_value=tasks)  # type: ignore
 
-        def _fake_list_watermarks(task_name: Optional[str] = None) -> List[CDCWatermarkInfo]:
-            items: List[CDCWatermarkInfo] = []
-            for case in cases:
-                if task_name and case["task_name"] != task_name:
-                    continue
-                items.extend(CDCWatermarkInfo(*row) for row in case["watermarks"])
-            return items
-
-        manager.list_watermarks = Mock(side_effect=_fake_list_watermarks)  # type: ignore
+        self.mock_client.execute.side_effect = [
+            SimpleNamespace(rows=[row for case in cases for row in case["watermarks"]]),
+            SimpleNamespace(rows=cases[-1]["watermarks"]),
+        ]
 
         failing = manager.list_failing_tasks()
         assert {task.task_name for task in failing} == {"table_gamma"}
 
         stuck = manager.list_stuck_tasks()
         assert {task.task_name for task in stuck} == {"table_gamma"}
+        self.mock_client.execute.assert_called_once_with(manager._build_select_watermarks_sql())
 
         late = manager.list_late_table_watermarks(task_name="table_gamma")
         assert {mark.table for mark in late} == {"events"}
@@ -364,7 +359,7 @@ class TestCDCManagerSQLGeneration:
 
         calls = self.mock_client.execute.call_args_list
         assert len(calls) == 2
-        assert f"task_name = '{task_name.replace(chr(39), chr(39) * 2)}'" in calls[0].args[0]
+        assert f"task_name = '{task_name.lower().replace(chr(39), chr(39) * 2)}'" in calls[0].args[0]
         assert calls[1] == call("SHOW CDC ALL")
 
     @pytest.mark.parametrize("task_name", ["", None])

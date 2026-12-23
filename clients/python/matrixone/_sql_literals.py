@@ -80,6 +80,55 @@ def sql_identifier(name, qualified=False, *, force=False) -> str:
     return '.'.join(quoted)
 
 
+# SHOW CREATE uses doubled backticks. Delimiters inside names are data.
+INDEX_IDENTIFIER = r'(?:`(?:``|[^`])+`|[A-Za-z_][\w$]*)'
+INDEX_COLUMNS = rf'{INDEX_IDENTIFIER}(?:\s*,\s*{INDEX_IDENTIFIER})*'
+
+
+def split_table_ddl(sql, *, backslash_escapes=False):
+    """Split SHOW CREATE's outer definition list, respecting quoted tokens."""
+    depth = 0
+    quote = None
+    start = None
+    definitions = []
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(sql) and sql[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            elif backslash_escapes and ch == '\\' and quote != '`':
+                i += 2
+                continue
+        elif ch in ("'", '"', '`'):
+            quote = ch
+        elif ch == '(':
+            depth += 1
+            if depth == 1:
+                start = i + 1
+                header = sql[:start]
+        elif ch == ')':
+            depth -= 1
+            if depth == 0 and start is not None:
+                definitions.append(sql[start:i].strip())
+                return header, definitions, sql[i:]
+        elif ch == ',' and depth == 1:
+            definitions.append(sql[start:i].strip())
+            start = i + 1
+        i += 1
+    raise ValueError('Malformed SHOW CREATE TABLE definition')
+
+
+def index_columns(text):
+    return [
+        token[1:-1].replace('``', '`') if token.startswith('`') else token
+        for token in re.findall(INDEX_IDENTIFIER, text)
+    ]
+
+
 def identifier_parts(name, qualified=False, *, preserve_quoting=False, max_parts=2):
     """Normalize complete legacy quoted names, never trailing SQL fragments."""
     if not isinstance(name, str):
