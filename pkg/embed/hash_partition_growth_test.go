@@ -226,14 +226,7 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 	})
 }
 
-func TestHashKeyPartitionGrowthWarmTinyIntLimit(t *testing.T) {
-	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+func testHashKeyPartitionGrowthWarmTinyIntLimit(t *testing.T, cn ServiceOperator) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
