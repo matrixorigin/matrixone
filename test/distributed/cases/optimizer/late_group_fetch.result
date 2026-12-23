@@ -1,0 +1,222 @@
+drop database if exists late_group_fetch;
+create database late_group_fetch;
+use late_group_fetch;
+create table cust (id int primary key, name varchar(40), addr varchar(60), nk int, cm varchar(100));
+create table nat (nk int primary key, nn varchar(25));
+create table ord (oid int primary key, cid int, amt decimal(15, 2));
+insert into nat select result, concat('nation-', result) from generate_series(0, 9) g;
+insert into cust select result, if(result % 7 = 0, null, concat('name-', result)), concat('addr-', result % 50),
+if(result % 11 = 0, null, result % 10), if(result % 5 = 0, null, repeat('c', result % 30))
+from generate_series(1, 40000) g;
+insert into ord select result, if(result % 13 = 0, null, if(result % 17 = 0, 99999, (result * 7) % 39000 + 1)),
+(result % 97) * 1.5 from generate_series(1, 120000) g;
+select mo_ctl('dn', 'flush', 'late_group_fetch.cust');
+➤ mo_ctl(dn, flush, late_group_fetch.cust)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'late_group_fetch.ord');
+➤ mo_ctl(dn, flush, late_group_fetch.ord)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select table_name, table_cnt from table_stats('late_group_fetch.cust') g;
+➤ table_name[12,65535,0]  ¦  table_cnt[8,53,31]  𝄀
+late_group_fetch.cust  ¦  40000.0
+explain select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.id limit 2;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (cust.id = c.id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on late_group_fetch.cust  𝄀
+                    Runtime Filter Probe: cust.id  𝄀
+              ->  Sort  𝄀
+                    Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
+                    Limit: 2  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: c.id, n.nn  𝄀
+                          Aggregate Functions: sum(o.amt)  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER   hashOnPK  𝄀
+                                Join Cond: (o.cid = c.id)  𝄀
+                                ->  Table Scan on late_group_fetch.ord  𝄀
+                                ->  Join  𝄀
+                                      Join Type: INNER   hashOnPK  𝄀
+                                      Join Cond: (c.nk = n.nk)  𝄀
+                                      ->  Table Scan on late_group_fetch.cust  𝄀
+                                      ->  Table Scan on late_group_fetch.nat
+explain select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.id limit 3;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Aggregate  𝄀
+              Group Key: c.id, c.name, n.nn, c.addr, c.cm  𝄀
+              Hash Key: c.id, n.nn  𝄀
+              Aggregate Functions: sum(o.amt)  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER   hashOnPK  𝄀
+                    Join Cond: (o.cid = c.id)  𝄀
+                    ->  Table Scan on late_group_fetch.ord  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (c.nk = n.nk)  𝄀
+                          ->  Table Scan on late_group_fetch.cust  𝄀
+                          ->  Table Scan on late_group_fetch.nat
+explain select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.name limit 2;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: sum(o.amt) DESC, c.name INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Aggregate  𝄀
+              Group Key: c.id, c.name, n.nn, c.addr, c.cm  𝄀
+              Hash Key: c.id, n.nn  𝄀
+              Aggregate Functions: sum(o.amt)  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER   hashOnPK  𝄀
+                    Join Cond: (o.cid = c.id)  𝄀
+                    ->  Table Scan on late_group_fetch.ord  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (c.nk = n.nk)  𝄀
+                          ->  Table Scan on late_group_fetch.cust  𝄀
+                          ->  Table Scan on late_group_fetch.nat
+explain select c.id, c.name, c.addr, count(o.oid) k from ord o left join cust c on c.id = o.cid
+group by c.id, c.name, c.addr order by k desc, c.id limit 2;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: count(o.oid) DESC, c.id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Aggregate  𝄀
+              Group Key: c.id, c.name, c.addr  𝄀
+              Hash Key: c.id  𝄀
+              Aggregate Functions: count(o.oid)  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT   hashOnPK  𝄀
+                    Join Cond: (o.cid = c.id)  𝄀
+                    ->  Table Scan on late_group_fetch.ord  𝄀
+                    ->  Table Scan on late_group_fetch.cust
+set optimizer_hints = 'lateGroupFetch=1';
+explain select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.id limit 2;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: sum(o.amt) DESC, c.id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Aggregate  𝄀
+              Group Key: c.id, c.name, n.nn, c.addr, c.cm  𝄀
+              Hash Key: c.id, n.nn  𝄀
+              Aggregate Functions: sum(o.amt)  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER   hashOnPK  𝄀
+                    Join Cond: (o.cid = c.id)  𝄀
+                    ->  Table Scan on late_group_fetch.ord  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (c.nk = n.nk)  𝄀
+                          ->  Table Scan on late_group_fetch.cust  𝄀
+                          ->  Table Scan on late_group_fetch.nat
+set optimizer_hints = '';
+select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.id limit 2;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  addr[12,60,0]  ¦  cm[12,100,0]  𝄀
+1226  ¦  name-1226  ¦  522.00  ¦  nation-6  ¦  addr-26  ¦  cccccccccccccccccccccccccc  𝄀
+2584  ¦  name-2584  ¦  522.00  ¦  nation-4  ¦  addr-34  ¦  cccc
+select c.id, c.name, sum(o.amt) t, c.addr from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, c.addr, n.nn order by t desc, c.id limit 2 offset 5;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  addr[12,60,0]  𝄀
+5300  ¦  name-5300  ¦  522.00  ¦  addr-0  𝄀
+5979  ¦  name-5979  ¦  522.00  ¦  addr-29
+select c.id, upper(c.name), c.name, concat(c.addr, '/', c.cm), count(*) k from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, c.addr, c.cm, n.nn having count(*) > 3 order by k desc, c.id limit 2;
+➤ id[4,32,0]  ¦  upper(c.name)[12,40,0]  ¦  name[12,40,0]  ¦  concat(c.addr, /, c.cm)[12,161,0]  ¦  k[-5,64,0]  𝄀
+8  ¦  NAME-8  ¦  name-8  ¦  addr-8/cccccccc  ¦  4  𝄀
+15  ¦  NAME-15  ¦  name-15  ¦  null  ¦  4
+select c.id, c.cm, c.name, n.nn, min(o.amt) m from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.cm, c.name, n.nn order by m, c.id limit 2;
+➤ id[4,32,0]  ¦  cm[12,100,0]  ¦  name[12,40,0]  ¦  nn[12,25,0]  ¦  m[3,15,2]  𝄀
+2  ¦  cc  ¦  name-2  ¦  nation-2  ¦  0.00  𝄀
+86  ¦  cccccccccccccccccccccccccc  ¦  name-86  ¦  nation-6  ¦  0.00
+select c1.id, c1.name, c1.addr, c2.cm, n.nn, sum(o.amt) t from cust c1, cust c2, ord o, nat n
+where c1.id = o.cid and c2.id = o.cid and c1.nk = n.nk group by c1.id, c1.name, c1.addr, c2.cm, n.nn order by t desc, c1.id limit 1;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  addr[12,60,0]  ¦  cm[12,100,0]  ¦  nn[12,25,0]  ¦  t[3,37,2]  𝄀
+1226  ¦  name-1226  ¦  addr-26  ¦  cccccccccccccccccccccccccc  ¦  nation-6  ¦  522.00
+set optimizer_hints = 'lateGroupFetch=1';
+select c.id, c.name, sum(o.amt) t, n.nn, c.addr, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr, c.cm order by t desc, c.id limit 2;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  addr[12,60,0]  ¦  cm[12,100,0]  𝄀
+1226  ¦  name-1226  ¦  522.00  ¦  nation-6  ¦  addr-26  ¦  cccccccccccccccccccccccccc  𝄀
+2584  ¦  name-2584  ¦  522.00  ¦  nation-4  ¦  addr-34  ¦  cccc
+select c.id, c.name, sum(o.amt) t, c.addr from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, c.addr, n.nn order by t desc, c.id limit 2 offset 5;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  addr[12,60,0]  𝄀
+5300  ¦  name-5300  ¦  522.00  ¦  addr-0  𝄀
+5979  ¦  name-5979  ¦  522.00  ¦  addr-29
+select c.id, upper(c.name), c.name, concat(c.addr, '/', c.cm), count(*) k from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, c.addr, c.cm, n.nn having count(*) > 3 order by k desc, c.id limit 2;
+➤ id[4,32,0]  ¦  upper(c.name)[12,40,0]  ¦  name[12,40,0]  ¦  concat(c.addr, /, c.cm)[12,161,0]  ¦  k[-5,64,0]  𝄀
+8  ¦  NAME-8  ¦  name-8  ¦  addr-8/cccccccc  ¦  4  𝄀
+15  ¦  NAME-15  ¦  name-15  ¦  null  ¦  4
+select c.id, c.cm, c.name, n.nn, min(o.amt) m from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.cm, c.name, n.nn order by m, c.id limit 2;
+➤ id[4,32,0]  ¦  cm[12,100,0]  ¦  name[12,40,0]  ¦  nn[12,25,0]  ¦  m[3,15,2]  𝄀
+2  ¦  cc  ¦  name-2  ¦  nation-2  ¦  0.00  𝄀
+86  ¦  cccccccccccccccccccccccccc  ¦  name-86  ¦  nation-6  ¦  0.00
+select c1.id, c1.name, c1.addr, c2.cm, n.nn, sum(o.amt) t from cust c1, cust c2, ord o, nat n
+where c1.id = o.cid and c2.id = o.cid and c1.nk = n.nk group by c1.id, c1.name, c1.addr, c2.cm, n.nn order by t desc, c1.id limit 1;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  addr[12,60,0]  ¦  cm[12,100,0]  ¦  nn[12,25,0]  ¦  t[3,37,2]  𝄀
+1226  ¦  name-1226  ¦  addr-26  ¦  cccccccccccccccccccccccccc  ¦  nation-6  ¦  522.00
+set optimizer_hints = '';
+begin;
+update cust set name = concat('upd-', id), cm = 'changed' where id % 3 = 0 or id = 1226;
+delete from cust where id % 19 = 0;
+insert into cust values (40001, 'new-40001', 'a', 1, 'x');
+insert into ord select 200000 + result, 40001, 900 from generate_series(1, 5) g;
+select c.id, c.name, sum(o.amt) t, n.nn, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.cm order by t desc, c.id limit 2;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  cm[12,100,0]  𝄀
+40001  ¦  new-40001  ¦  4500.00  ¦  nation-1  ¦  x  𝄀
+1226  ¦  upd-1226  ¦  522.00  ¦  nation-6  ¦  changed
+set optimizer_hints = 'lateGroupFetch=1';
+select c.id, c.name, sum(o.amt) t, n.nn, c.cm from cust c, ord o, nat n
+where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.cm order by t desc, c.id limit 2;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  cm[12,100,0]  𝄀
+40001  ¦  new-40001  ¦  4500.00  ¦  nation-1  ¦  x  𝄀
+1226  ¦  upd-1226  ¦  522.00  ¦  nation-6  ¦  changed
+set optimizer_hints = '';
+rollback;
+prepare s from 'select c.id, c.name, sum(o.amt) t, n.nn, c.addr from cust c, ord o, nat n where c.id = o.cid and c.nk = n.nk group by c.id, c.name, n.nn, c.addr order by t desc, c.id limit 2';
+execute s;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  addr[12,60,0]  𝄀
+1226  ¦  name-1226  ¦  522.00  ¦  nation-6  ¦  addr-26  𝄀
+2584  ¦  name-2584  ¦  522.00  ¦  nation-4  ¦  addr-34
+delete from cust where id > 100;
+execute s;
+➤ id[4,32,0]  ¦  name[12,40,0]  ¦  t[3,37,2]  ¦  nn[12,25,0]  ¦  addr[12,60,0]  𝄀
+80  ¦  name-80  ¦  405.00  ¦  nation-0  ¦  addr-30  𝄀
+73  ¦  name-73  ¦  400.50  ¦  nation-3  ¦  addr-23
+deallocate prepare s;
+drop database late_group_fetch;

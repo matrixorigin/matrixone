@@ -4892,6 +4892,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
