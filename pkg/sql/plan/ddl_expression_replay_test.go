@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
@@ -122,4 +123,276 @@ func TestPersistedDDLReplayRebindsChangedOwningAssignmentTarget(t *testing.T) {
 	require.NotNil(t, replay.columns["v"].defaultExpr)
 	require.NotNil(t, replay.columns["v"].generated)
 	require.NotNil(t, replay.columns["v"].onUpdate)
+}
+
+func legacyBinaryReplayTable(width int32) *planpb.TableDef {
+	sourceType := planpb.Type{Id: int32(types.T_varchar), Width: width, Charset: uint32(types.CharsetUTF8)}
+	resultType := planpb.Type{Id: int32(types.T_binary), Width: 255, Charset: uint32(types.CharsetBinary)}
+	source := &planpb.Expr{Typ: sourceType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
+	binary := &planpb.Expr{Typ: resultType, Expr: &planpb.Expr_F{F: &planpb.Function{
+		Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.BINARY, 0), ObjName: "binary"},
+		Args: []*planpb.Expr{source},
+	}}}
+	return &planpb.TableDef{Name: "legacy_binary", Cols: []*planpb.ColDef{
+		{ColId: 1, Name: "src", Typ: sourceType},
+		{ColId: 2, Name: "g", Typ: resultType, GeneratedCol: &planpb.GeneratedCol{Expr: binary}},
+	}}
+}
+
+func TestPersistedDDLReplayLegacyBinaryVarcharWidening(t *testing.T) {
+	original := legacyBinaryReplayTable(256)
+	target := DeepCopyTableDef(original, true)
+	target.Cols[0].Typ.Width = 512
+	originalBefore, err := original.Marshal()
+	require.NoError(t, err)
+	targetBefore, err := target.Marshal()
+	require.NoError(t, err)
+
+	replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+	require.NotNil(t, replay)
+	require.NoError(t, replay.err)
+	generated := replay.columns["g"].generated
+	require.NotNil(t, generated, "compatible VARCHAR widening must retain the released BINARY binding")
+	fn := generated.Expr.GetF()
+	require.Equal(t, function.EncodeOverloadID(function.BINARY, 0), fn.Func.Obj)
+	require.Equal(t, int32(types.T_binary), generated.Expr.Typ.Id)
+	require.Equal(t, int32(255), generated.Expr.Typ.Width)
+	require.Equal(t, int32(512), fn.Args[0].Typ.Width)
+
+	originalAfter, err := original.Marshal()
+	require.NoError(t, err)
+	targetAfter, err := target.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, originalBefore, originalAfter, "replay must not mutate the catalog source")
+	require.Equal(t, targetBefore, targetAfter, "replay must not mutate the replacement definition")
+}
+
+func TestPersistedDDLReplayLegacyBinaryRejectsSemanticTypeChange(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*planpb.Type)
+	}{
+		{name: "narrowing", mutate: func(typ *planpb.Type) { typ.Width = 128 }},
+		{name: "different string OID", mutate: func(typ *planpb.Type) {
+			typ.Id = int32(types.T_text)
+			typ.Width = 0
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			original := legacyBinaryReplayTable(256)
+			target := DeepCopyTableDef(original, true)
+			test.mutate(&target.Cols[0].Typ)
+			replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+			require.NotNil(t, replay)
+			require.Nil(t, replay.columns["g"].generated, "an incompatible source change must not retain or silently rebind legacy BINARY")
+			require.Equal(t, int32(256), original.Cols[0].Typ.Width)
+		})
+	}
+}
+
+func TestRetainedGeneratedBinaryOverloadControl(t *testing.T) {
+	legacy := legacyBinaryReplayTable(256)
+	require.True(t, retainedGeneratedBinary(legacy.Cols[1]))
+	fresh := DeepCopyTableDef(legacy, true)
+	fresh.Cols[1].GeneratedCol.Expr.GetF().Func.Obj = function.EncodeOverloadID(function.BINARY, 1)
+	require.False(t, retainedGeneratedBinary(fresh.Cols[1]), "fresh overloads must keep their ordinary replay/fallback behavior")
+	require.ErrorContains(t, retainedGeneratedBinaryReplayError(context.Background(), "g"), "legacy BINARY")
+}
+
+func downgradeBinaryForLegacyReplayTest(expr *planpb.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if fn := expr.GetF(); fn != nil {
+		fid, _ := function.DecodeOverloadID(fn.Func.GetObj())
+		if fid == function.BINARY {
+			fn.Func.Obj = function.EncodeOverloadID(function.BINARY, 0)
+			expr.Typ = planpb.Type{Id: int32(types.T_binary), Width: 255, Charset: uint32(types.CharsetBinary)}
+			return true
+		}
+		for _, arg := range fn.Args {
+			if downgradeBinaryForLegacyReplayTest(arg) {
+				return true
+			}
+		}
+	}
+	if list := expr.GetList(); list != nil {
+		for _, item := range list.List {
+			if downgradeBinaryForLegacyReplayTest(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestAlterRetainedReleasedBinaryGeneratedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		expression string
+		alter      string
+		legacy     bool
+		wantLegacy bool
+		rejected   bool
+	}{
+		// Compatible widening is covered by TestPersistedDDLReplayLegacyBinaryVarcharWidening.
+		{name: "same width collation change", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin", legacy: true, rejected: true},
+		{name: "nested legacy argument", expression: "lower(binary b)", alter: "modify column b varchar(256) collate utf8mb4_bin", legacy: true, rejected: true},
+		{name: "fresh overload control", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin"},
+		{name: "explicit redefinition", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin, modify column g varbinary(255) generated always as (binary b) stored", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, b varchar(256), g varbinary(255) generated always as ("+tc.expression+") stored)")
+			source := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
+			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
+			sourcePos := int32(-1)
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+				if col.Name == "b" {
+					sourcePos = int32(i)
+				}
+			}
+			require.GreaterOrEqual(t, sourcePos, int32(0))
+			if tc.legacy {
+				generated := FindColumn(source.Cols, "g")
+				if tc.expression == "binary b" {
+					expr := legacyBinaryReplayTable(256).Cols[1].GeneratedCol.Expr
+					expr.GetF().Args[0].GetCol().ColPos = sourcePos
+					generated.GeneratedCol.Expr = expr
+					generated.Typ = expr.Typ
+				} else {
+					require.True(t, downgradeBinaryForLegacyReplayTest(generated.GeneratedCol.Expr))
+				}
+			}
+			mock.ctxt.tables["check_t"] = source
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+tc.alter)
+			if err == nil {
+				alter := p.GetDdl().GetAlterTable()
+				var parent context.Context
+				parent, err = WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+				if err == nil {
+					mock.ctxt.SetContext(parent)
+					var rebuilt *Plan
+					rebuilt, err = runOneStmt(mock, t, alter.CreateTmpTableSql)
+					if err == nil {
+						def := rebuilt.GetDdl().GetCreateTable().TableDef
+						require.Equal(t, tc.wantLegacy, retainedGeneratedBinary(FindColumn(def.Cols, "g")))
+					}
+				}
+			}
+			if tc.rejected {
+				require.ErrorContains(t, err, "changing a generated column with legacy BINARY requires explicitly redefining column 'g'")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAlterRetainedReleasedBinaryCheckMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		expression string
+		alter      string
+		legacy     bool
+		wantLegacy bool
+		rejected   bool
+	}{
+		{name: "compatible widening", expression: "length(binary b) <= 255", alter: "modify column b varchar(512), algorithm=copy", legacy: true, wantLegacy: true},
+		{name: "same width collation change", expression: "length(binary b) <= 255", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", legacy: true, wantLegacy: true, rejected: true},
+		{name: "nested legacy collation change", expression: "length(lower(binary b)) <= 255", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", legacy: true, wantLegacy: true, rejected: true},
+		{name: "fresh overload control", expression: "length(binary b) <= 255", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", wantLegacy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, b varchar(256), constraint binary_width check ("+tc.expression+"))")
+			source := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
+			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+			}
+			require.Len(t, source.Checks, 1)
+			if tc.legacy {
+				require.True(t, downgradeBinaryForLegacyReplayTest(source.Checks[0].Check))
+			}
+			mock.ctxt.tables["check_t"] = source
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+tc.alter)
+			if err == nil {
+				alter := p.GetDdl().GetAlterTable()
+				var parent context.Context
+				parent, err = WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+				if err == nil {
+					mock.ctxt.SetContext(parent)
+					var rebuilt *Plan
+					rebuilt, err = runOneStmt(mock, t, alter.CreateTmpTableSql)
+					if err == nil {
+						def := rebuilt.GetDdl().GetCreateTable().TableDef
+						require.Len(t, def.Checks, 1)
+						require.Equal(t, tc.wantLegacy, containsLegacyBinary(def.Checks[0].Check), "fresh name binding must not replace the released CHECK overload")
+					}
+				}
+			}
+			if tc.rejected {
+				require.ErrorContains(t, err, "changing a check constraint with legacy BINARY requires explicitly redefining the constraint")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAlterRetainedReleasedBinaryDefaultMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		expression string
+		alter      string
+		legacy     bool
+		wantLegacy bool
+		rejected   bool
+	}{
+		{name: "compatible widening", expression: "binary b", alter: "modify column b varchar(512), algorithm=copy", legacy: true, wantLegacy: true},
+		{name: "same width collation change", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", legacy: true, wantLegacy: true, rejected: true},
+		{name: "nested legacy collation change", expression: "lower(binary b)", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", legacy: true, wantLegacy: true, rejected: true},
+		{name: "fresh overload control", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin, algorithm=copy", wantLegacy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, b varchar(256), d varbinary(512) default ("+tc.expression+"))")
+			source := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
+			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+			}
+			defaultCol := FindColumn(source.Cols, "d")
+			require.NotNil(t, defaultCol.GetDefault().GetExpr())
+			if tc.legacy {
+				require.True(t, downgradeBinaryForLegacyReplayTest(defaultCol.Default.Expr))
+			}
+			mock.ctxt.tables["check_t"] = source
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+tc.alter)
+			if err == nil {
+				alter := p.GetDdl().GetAlterTable()
+				var parent context.Context
+				parent, err = WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+				if err == nil {
+					mock.ctxt.SetContext(parent)
+					var rebuilt *Plan
+					rebuilt, err = runOneStmt(mock, t, alter.CreateTmpTableSql)
+					if err == nil {
+						def := rebuilt.GetDdl().GetCreateTable().TableDef
+						require.Equal(t, tc.wantLegacy, containsLegacyBinary(FindColumn(def.Cols, "d").GetDefault().GetExpr()), "fresh name binding must not replace the released DEFAULT overload")
+					}
+				}
+			}
+			if tc.rejected {
+				require.ErrorContains(t, err, "changing a default expression with legacy BINARY requires explicitly redefining column 'd'")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

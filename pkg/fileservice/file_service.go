@@ -262,6 +262,7 @@ type DirEntry struct {
 	Name  string
 	IsDir bool
 	Size  int64
+	etag  string // Optional object LIST metadata, in the provider's wire format.
 }
 
 type CostItem uint8
