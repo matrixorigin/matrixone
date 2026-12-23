@@ -716,6 +716,23 @@ type QueryBuilder struct {
 	// Only records when optimizations actually change the plan structure
 	optimizationHistory []string
 
+	// orderingJoins is set from the start of a step's optimization until its
+	// joins are ordered and rotated. Estimates that are right on average but
+	// compound an input's underestimate are left out then: see
+	// fewKeysJoinRows.
+	orderingJoins bool
+
+	// capacityRows holds each node's output rows under the estimate join
+	// ordering uses, recorded once its joins are ordered. A filter sized
+	// before its input runs is sized for the larger of these and the final
+	// estimate: too small a filter passes most of what it should reject.
+	capacityRows map[*plan.Node]float64
+
+	// runtimeFilterScans holds, for each join whose runtime filter scaled a
+	// scan of its probe input, that scan and the rows it was scaled to. The
+	// join's estimate then must not apply the build side's filtering again.
+	runtimeFilterScans map[*plan.Node]runtimeFilterScan
+
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
 	// producer boundaries.
