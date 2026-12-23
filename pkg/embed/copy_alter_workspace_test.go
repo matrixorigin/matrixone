@@ -30,19 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCopyAlterCompactsBackfillInSameTransaction(t *testing.T) {
-	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
-	if cluster != nil {
-		defer func() {
-			if closeErr := cluster.Close(); closeErr != nil {
-				t.Error(closeErr)
-			}
-		}()
-	}
-	require.NoError(t, err)
-
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+func testCopyAlterCompactsBackfillInSameTransaction(t *testing.T, cn ServiceOperator) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
