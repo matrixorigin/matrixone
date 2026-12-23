@@ -474,3 +474,63 @@ func TestGraphShortestInspectsEachEdgeOnce(t *testing.T) {
 		require.Equal(t, 66+1+64, graphCandidateBudget-budget.extensions, start)
 	}
 }
+
+// The key columns in the steps of a search have a budget of their own, which
+// is checked before the search is built: they grow with the product of steps
+// and tables, which the plan nodes do not.
+func TestGraphShortestSearchColumnBudget(t *testing.T) {
+	compiler := graphChain(t, 9)
+	g := firstGraphTable(t, parseGraphStatement(t, compiler,
+		"select * from graph_table(chain match any shortest (a is v0)-[is next]->*(b is v8) columns (a.id as a)) t"))
+	plan := func(columns int) error {
+		budget := newGraphPlanBudget()
+		budget.searchColumns = columns
+		b := NewQueryBuilder(pb.Query_SELECT, compiler, false, true)
+		b.graphBudget = &budget
+		_, err := b.bindGraphTable(g, NewBindContext(b, nil))
+		return err
+	}
+	// Eight steps with the keys of nine tables.
+	require.NoError(t, plan(8*9))
+	require.ErrorContains(t, plan(8*9-1), "search column budget exceeded")
+}
+
+// cancelingGraphCompiler cancels its context when it resolves its table number
+// cancelAt, and still resolves the tables after it.
+type cancelingGraphCompiler struct {
+	*MockCompilerContext
+	cancel             context.CancelFunc
+	resolved, cancelAt int
+}
+
+func (c *cancelingGraphCompiler) Resolve(db, table string, snapshot *Snapshot, output *TableResolution) (*ObjectRef, *TableDef, error) {
+	c.resolved++
+	if c.resolved == c.cancelAt {
+		c.cancel()
+	}
+	return c.MockCompilerContext.Resolve(db, table, snapshot, output)
+}
+
+// A statement canceled while the steps of its search are bound binds no
+// further step.
+func TestGraphShortestBindingObservesCancellation(t *testing.T) {
+	base := graphChain(t, 33)
+	const sql = "select * from graph_table(chain match any shortest (a is v0)-[is next]->*(b is v32) columns (a.id as a)) t"
+	plan := func(cancelAt int) (int, error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		base.SetContext(ctx)
+		defer base.SetContext(context.Background())
+		compiler := &cancelingGraphCompiler{MockCompilerContext: base, cancel: cancel, cancelAt: cancelAt}
+		_, err := BuildPlan(compiler, parseGraphStatement(t, base, sql), false, nil)
+		return compiler.resolved, err
+	}
+	all, err := plan(0)
+	require.NoError(t, err)
+	// The 32 steps resolve a vertex and an edge table each, and are the last
+	// but the two ends of the path.
+	canceledAt := all - 40
+	resolved, err := plan(canceledAt)
+	require.ErrorIs(t, err, context.Canceled)
+	require.LessOrEqual(t, resolved, canceledAt+2)
+}

@@ -204,7 +204,11 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
-	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
+	budget := p.builder.graphBudget
+	if err := budget.charge(ctx, &budget.nodes, s.nodes(), "plan node"); err != nil {
+		return nil, err
+	}
+	if err := budget.charge(ctx, &budget.searchColumns, s.stepColumns(), "search column"); err != nil {
 		return nil, err
 	}
 	startAlias := p.startAlias()
@@ -615,6 +619,18 @@ func (s *graphSearch) nodes() int {
 		}
 	}
 	return nodes
+}
+
+// stepColumns is the number of key columns in the select lists of all steps.
+// It grows with the product of steps and tables, which nodes does not count.
+// A key counts as MaxKeyParts columns at most, so that the budget only stops
+// searches of more pairs of a step and a table than graphCandidateBudget.
+func (s *graphSearch) stepColumns() int {
+	columns := 0
+	for _, table := range s.tables {
+		columns += min(len(table.key), MaxKeyParts)
+	}
+	return len(s.steps) * columns
 }
 
 // keepsKeys reports whether the key of every vertex the step arrives at keeps

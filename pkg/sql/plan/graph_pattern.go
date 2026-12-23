@@ -28,12 +28,15 @@ const (
 	graphCandidateBudget = 4096 // candidate inspections during enumeration
 	graphBranchBudget    = 256  // completed assignments, one UNION ALL branch each
 	graphNodeBudget      = 8192 // graph-generated relational plan nodes
+	// Key columns in the select lists of all steps of the path searches. Each
+	// step has the key columns of every table its search reaches.
+	graphSearchColumnBudget = graphCandidateBudget * MaxKeyParts
 )
 
-type graphPlanBudget struct{ extensions, branches, nodes int }
+type graphPlanBudget struct{ extensions, branches, nodes, searchColumns int }
 
 func newGraphPlanBudget() graphPlanBudget {
-	return graphPlanBudget{extensions: graphCandidateBudget, branches: graphBranchBudget, nodes: graphNodeBudget}
+	return graphPlanBudget{extensions: graphCandidateBudget, branches: graphBranchBudget, nodes: graphNodeBudget, searchColumns: graphSearchColumnBudget}
 }
 
 // charge reserves cost units from one budget before the work is done. It also
