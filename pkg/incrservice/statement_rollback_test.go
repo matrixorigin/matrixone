@@ -16,12 +16,14 @@ package incrservice
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -37,21 +39,26 @@ import (
 type statementTestWorkspace struct {
 	client.Workspace
 	mu   sync.Mutex
-	undo map[any]func()
+	keys map[any]struct{}
+	undo []func()
 }
 
 func (w *statementTestWorkspace) RegisterStatementRollback(key any, capture func() func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.undo == nil {
-		w.undo = make(map[any]func())
+	if w.keys == nil {
+		w.keys = make(map[any]struct{})
 	}
-	if _, exists := w.undo[key]; !exists {
-		w.undo[key] = capture()
+	if _, exists := w.keys[key]; !exists {
+		w.keys[key] = struct{}{}
+		w.undo = append(w.undo, capture())
 	}
 }
 
-func (w *statementTestWorkspace) nextStatement() { w.undo = nil }
+func (w *statementTestWorkspace) nextStatement() {
+	w.keys = nil
+	w.undo = nil
+}
 
 type statementTestTxn struct {
 	client.TxnOperator
@@ -68,19 +75,19 @@ func (op *statementTestTxn) checkpoint(store *memStore) func() {
 	op.workspace.nextStatement()
 	key := string(op.Txn().ID)
 	store.Lock()
-	before := slices.Clone(store.uncommitted[key][0])
+	before := maps.Clone(store.uncommitted[key])
+	for id, cols := range before {
+		before[id] = slices.Clone(cols)
+	}
 	store.Unlock()
 	return func() {
 		store.Lock()
 		if m := store.uncommitted[key]; m != nil {
-			if before == nil {
-				delete(m, 0)
-			} else {
-				m[0] = before
-			}
+			clear(m)
+			maps.Copy(m, before)
 		}
 		store.Unlock()
-		for _, undo := range op.workspace.undo {
+		for _, undo := range slices.Backward(op.workspace.undo) {
 			if undo != nil {
 				undo()
 			}
@@ -334,6 +341,173 @@ func TestR4StatementRollbackPrivateGrants(t *testing.T) {
 					require.Greater(t, coldIDs[1], coldIDs[0])
 				})
 			}
+		}
+	})
+}
+
+func TestR5StatementRollbackReloadCreator(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, scenario := range []string{"before-capture", "after-capture", "after-capture-replacement"} {
+			for _, ending := range []string{"commit", "rollback", "close"} {
+				t.Run(scenario+"/"+ending, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+					defer cancel()
+					store := NewMemStore().(*memStore)
+					s := NewIncrService("", store, Config{CountPerAllocate: 4}).(*service)
+					defer s.Close()
+					raw, err := tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer raw.Rollback(ctx)
+					op := &statementTestTxn{raw, &statementTestWorkspace{}}
+					cols := []AutoColumn{{ColName: "id", Step: 1}, {ColName: "b", ColIndex: 1, Step: 1}}
+					require.NoError(t, s.Create(ctx, 0, cols, op))
+					original := s.getTableCache(0)
+					require.NotNil(t, original)
+
+					undo := op.checkpoint(store)
+					if scenario != "before-capture" {
+						_, err := r4InsertPair(ctx, s, op, 0, 1, false, types.T_int64)
+						require.NoError(t, err)
+					}
+					require.NoError(t, s.Reload(ctx, 0))
+					require.Nil(t, s.getTableCache(0))
+					_, err = r4InsertPair(ctx, s, op, 0, 1, false, types.T_int64)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+
+					var replacement incrTableCache
+					if scenario == "after-capture-replacement" {
+						require.NoError(t, s.RenameColumn(WithAutoIncrementRenameEpoch(ctx, 0, 1, op), 0, "id", "renamed", 0, op))
+						replacement = s.getTableCache(0)
+						require.NotNil(t, replacement)
+					}
+					undo()
+					// The creator remains registered, but Reload must leave the
+					// table cache absent even when the statement is undone.
+					s.mu.Lock()
+					_, present := s.mu.tables[0]
+					owner := s.mu.creators[0]
+					s.mu.Unlock()
+					require.Equal(t, string(raw.Txn().ID), owner)
+					require.False(t, present, "statement undo reinstalled a reloaded cache or stored a nil entry")
+					if replacement != nil {
+						require.True(t, replacement.(*tableCache).lifecycle.retired)
+					}
+					require.True(t, original.(*tableCache).lifecycle.retired)
+					switch ending {
+					case "commit":
+						require.NoError(t, raw.Commit(ctx))
+					case "rollback":
+						require.NoError(t, raw.Rollback(ctx))
+					case "close":
+						s.Close()
+					}
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					require.NotContains(t, s.mu.tables, uint64(0))
+					for _, cache := range s.mu.tables {
+						require.NotNil(t, cache)
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestR5StatementRollbackListBoundaries(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, scenario := range []string{"rollback-empty", "rollback-prefix", "commit-prefix"} {
+			t.Run(scenario, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore().(*memStore)
+				s := NewIncrService("", store, Config{CountPerAllocate: 4}).(*service)
+				defer s.Close()
+				raw, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer raw.Rollback(ctx)
+				op := &statementTestTxn{raw, &statementTestWorkspace{}}
+				key := string(raw.Txn().ID)
+				cols := []AutoColumn{{ColName: "id", Step: 1}}
+				var priorCreates []uint64
+				var priorDeletes []deleteCtx
+				if scenario != "rollback-empty" {
+					priorCreates = []uint64{0, 201}
+					for _, id := range priorCreates {
+						require.NoError(t, s.Create(ctx, id, cols, op))
+					}
+					// A prior CREATE + DROP, with an additional deletion
+					// repeated in the next statement.
+					for _, id := range []uint64{201, 1} {
+						require.NoError(t, s.Delete(ctx, id, op))
+						priorDeletes = append(priorDeletes, deleteCtx{tableID: id, accountID: catalog.System_Account})
+					}
+				}
+
+				undo := op.checkpoint(store)
+				// One replacement is dropped in this statement, the other is
+				// kept. The 200 deletions include prior and new creator IDs.
+				for _, id := range []uint64{99, 200} {
+					require.NoError(t, s.Create(ctx, id, cols, op))
+				}
+				wantCreates := append(slices.Clone(priorCreates), 99, 200)
+				wantDeletes := slices.Clone(priorDeletes)
+				for id := uint64(0); id < 200; id++ {
+					require.NoError(t, s.Delete(ctx, id, op))
+					wantDeletes = append(wantDeletes, deleteCtx{tableID: id, accountID: catalog.System_Account})
+				}
+				checkLists := func(creates []uint64, deletes []deleteCtx) {
+					t.Helper()
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					require.Equal(t, creates, s.mu.creates[key])
+					require.Equal(t, deletes, s.mu.deletes[key])
+					if len(creates) == 0 {
+						require.NotContains(t, s.mu.creates, key)
+					}
+					if len(deletes) == 0 {
+						require.NotContains(t, s.mu.deletes, key)
+					}
+				}
+				checkLists(wantCreates, wantDeletes)
+
+				// A single list checkpoint plus one checkpoint per touched
+				// table (0..199 and the additional creator 200).
+				require.Len(t, op.workspace.keys, 202)
+				require.Contains(t, op.workspace.keys, statementListsKey{s, key})
+
+				if scenario != "commit-prefix" {
+					undo()
+					checkLists(priorCreates, priorDeletes)
+					require.Nil(t, s.getTableCache(99))
+					require.Nil(t, s.getTableCache(200))
+					for _, id := range priorCreates {
+						require.NotNil(t, s.getTableCache(id))
+					}
+					if scenario == "rollback-prefix" {
+						// Earlier CREATE + DROP still commits, while the
+						// surviving earlier creator remains available.
+						require.NoError(t, raw.Commit(ctx))
+						require.NotNil(t, s.getTableCache(0))
+						require.Nil(t, s.getTableCache(201))
+					} else {
+						require.NoError(t, raw.Rollback(ctx))
+					}
+				} else {
+					op.workspace.nextStatement()
+					checkLists(wantCreates, wantDeletes)
+					require.NoError(t, raw.Commit(ctx))
+					require.Nil(t, s.getTableCache(0))
+					require.Nil(t, s.getTableCache(99))
+					require.Nil(t, s.getTableCache(201))
+					require.NotNil(t, s.getTableCache(200))
+				}
+				checkLists(nil, nil)
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				require.Empty(t, s.mu.creators)
+				require.Empty(t, s.mu.creatorReady)
+				require.Empty(t, s.mu.creatorReloads)
+			})
 		}
 	})
 }

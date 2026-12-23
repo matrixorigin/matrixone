@@ -202,6 +202,7 @@ type service struct {
 		createdResets    map[privateResetKey]incrTableCache
 		creators         map[uint64]string
 		creatorReady     map[uint64]chan struct{}
+		creatorReloads   map[uint64]uint64
 		renameStates     map[privateResetKey]*privateRenameState
 		creates          map[string][]uint64
 		deletes          map[string][]deleteCtx
@@ -236,6 +237,7 @@ func NewIncrService(
 	s.mu.renameStates = make(map[privateResetKey]*privateRenameState)
 	s.mu.creators = make(map[uint64]string)
 	s.mu.creatorReady = make(map[uint64]chan struct{})
+	s.mu.creatorReloads = make(map[uint64]uint64)
 	s.mu.creates = make(map[string][]uint64, 1024)
 	s.mu.deletes = make(map[string][]deleteCtx, 1024)
 	if err := s.stopper.RunTask(s.destroyTables); err != nil {
@@ -254,7 +256,7 @@ func (s *service) Create(
 	cols []AutoColumn,
 	txnOp client.TxnOperator,
 ) error {
-	s.checkpointStatement(tableID, txnOp)
+	s.checkpointStatement(tableID, txnOp, true)
 	s.logger.Info(
 		"incrservice.create.table",
 		zap.Uint64("table-id", tableID),
@@ -378,7 +380,7 @@ func (s *service) Delete(
 	ctx context.Context,
 	tableID uint64,
 	txnOp client.TxnOperator) error {
-	s.checkpointStatement(tableID, txnOp)
+	s.checkpointStatement(tableID, txnOp, true)
 	txnMeta := txnOp.Txn()
 	s.logger.Info("delete auto increment table",
 		zap.Uint64("table-id", tableID),
@@ -814,16 +816,18 @@ func (s *service) Reload(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	s.bumpGenerationLocked(tableID)
-	c, ok := s.mu.tables[tableID]
-	if !ok {
-		s.mu.Unlock()
-		return nil
+	// Builder generations are recycled when builds drain. Keep a separate
+	// reload counter for live creators so statement undo cannot resurrect
+	// their invalidated cache, even if a later mutation builds a replacement.
+	if _, creating := s.mu.creators[tableID]; creating {
+		s.mu.creatorReloads[tableID]++
 	}
-
-	// drop cache, will be reloaded when next query
+	c := s.mu.tables[tableID]
 	delete(s.mu.tables, tableID)
 	s.mu.Unlock()
-	c.retire()
+	if c != nil {
+		c.retire()
+	}
 	return nil
 }
 
@@ -859,7 +863,7 @@ func (s *service) RenameColumn(
 	if !ok {
 		return moerr.NewNotSupported(ctx, "auto-increment store cannot reconcile column rename")
 	}
-	s.checkpointStatement(tableID, txnOp)
+	s.checkpointStatement(tableID, txnOp, false)
 	if err := renamer.RenameColumn(ctx, tableID, oldName, newName, colIndex, txnOp); err != nil {
 		return err
 	}
@@ -1285,7 +1289,7 @@ func (s *service) SetOffsets(
 	if txnOp != nil && !client.RequireAutoIncrEpochFenceCommit(txnOp) {
 		return moerr.NewNotSupported(ctx, "transaction operator cannot enforce AUTO_INCREMENT epochs")
 	}
-	s.checkpointStatement(tableID, txnOp)
+	s.checkpointStatement(tableID, txnOp, false)
 	var (
 		txnKey           string
 		ownedCreate      bool
@@ -1786,11 +1790,14 @@ func (s *service) Close() {
 		close(ready)
 	}
 	s.mu.creatorReady = make(map[uint64]chan struct{})
+	s.mu.creatorReloads = make(map[uint64]uint64)
 	s.mu.generation = make(map[uint64]uint64)
 	s.mu.generationBuilds = make(map[uint64]generationBuilds)
 	s.mu.Unlock()
 	for _, tc := range tables {
-		tc.retire()
+		if tc != nil {
+			tc.retire()
+		}
 	}
 
 	s.allocator.close()
@@ -2125,7 +2132,7 @@ func (s *service) acquireTableCacheForEpoch(
 		// are independently durable and need no statement checkpoint.
 		if s.mu.private[rkey] != nil || s.mu.renameStates[rkey] != nil || s.ownsCreateLocked(txnID, tableID) {
 			s.mu.Unlock()
-			s.checkpointStatement(tableID, txnOp)
+			s.checkpointStatement(tableID, txnOp, false)
 			s.mu.Lock()
 			if s.mu.closed {
 				s.mu.Unlock()
@@ -2157,9 +2164,9 @@ func (s *service) acquireTableCacheForEpoch(
 		s.mu.Unlock()
 		return cache, nil
 	}
-	c, ok := s.mu.tables[tableID]
+	c := s.mu.tables[tableID]
 	var partial *tableCache
-	if ok && c.epoch() == autoIncrEpoch {
+	if c != nil && c.epoch() == autoIncrEpoch {
 		if tc, ok := c.(*tableCache); ok && tc.reserved < len(tc.cols) {
 			partial = tc
 		} else {
@@ -2168,7 +2175,7 @@ func (s *service) acquireTableCacheForEpoch(
 			return c, nil
 		}
 	}
-	if ok && c.epoch() > autoIncrEpoch {
+	if c != nil && c.epoch() > autoIncrEpoch {
 		s.mu.Unlock()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
@@ -2573,6 +2580,7 @@ func (s *service) handleCreatesLocked(txnMeta txn.TxnMeta) {
 
 	for _, id := range tables {
 		delete(s.mu.creators, id)
+		delete(s.mu.creatorReloads, id)
 		if ready := s.mu.creatorReady[id]; ready != nil {
 			close(ready)
 			delete(s.mu.creatorReady, id)
@@ -2582,7 +2590,7 @@ func (s *service) handleCreatesLocked(txnMeta txn.TxnMeta) {
 			previous.retire()
 			delete(s.mu.createdResets, resetKey)
 		}
-		if tc, ok := s.mu.tables[id]; ok {
+		if tc := s.mu.tables[id]; tc != nil {
 			if txnMeta.Status == txn.TxnStatus_Committed {
 				tc.commit()
 			} else {
@@ -2616,7 +2624,7 @@ func (s *service) handleDeletesLocked(txnMeta txn.TxnMeta) {
 			if _, exists := s.mu.destroyed[ctx.tableID]; !exists {
 				s.mu.destroyed[ctx.tableID] = ctx
 			}
-			if tc, ok := s.mu.tables[ctx.tableID]; ok {
+			if tc := s.mu.tables[ctx.tableID]; tc != nil {
 				tc.retire()
 				delete(s.mu.tables, ctx.tableID)
 				s.logger.Info(
@@ -2635,7 +2643,9 @@ func (s *service) handleDeletesLocked(txnMeta txn.TxnMeta) {
 			}
 			for key, cache := range s.mu.createdResets {
 				if key.tableID == ctx.tableID {
-					cache.retire()
+					if cache != nil {
+						cache.retire()
+					}
 					delete(s.mu.createdResets, key)
 				}
 			}

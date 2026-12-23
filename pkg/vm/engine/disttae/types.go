@@ -450,8 +450,9 @@ type Transaction struct {
 	statementID int
 	// Statement-owned non-workspace state. Independent of txn.Lock so
 	// registrations and undo never acquire cache locks under txn.Lock.
-	statementRollbackMu sync.Mutex
-	statementRollback   map[any]func()
+	statementRollbackMu   sync.Mutex
+	statementRollbackKeys map[any]struct{}
+	statementRollback     []func()
 	//offsets of the txn.writes for statements in a txn.
 	offsets    []int
 	savepoints []workspaceSavepoint
@@ -917,19 +918,22 @@ func (txn *Transaction) PPString() string {
 func (txn *Transaction) RegisterStatementRollback(key any, capture func() func()) {
 	txn.statementRollbackMu.Lock()
 	defer txn.statementRollbackMu.Unlock()
-	if txn.statementRollback == nil {
-		txn.statementRollback = make(map[any]func())
+	if txn.statementRollbackKeys == nil {
+		txn.statementRollbackKeys = make(map[any]struct{})
 	}
-	if _, exists := txn.statementRollback[key]; !exists {
-		txn.statementRollback[key] = capture()
+	if _, exists := txn.statementRollbackKeys[key]; !exists {
+		undo := capture()
+		txn.statementRollbackKeys[key] = struct{}{}
+		txn.statementRollback = append(txn.statementRollback, undo)
 	}
 }
 
-func (txn *Transaction) takeStatementRollback() map[any]func() {
+func (txn *Transaction) takeStatementRollback() []func() {
 	txn.statementRollbackMu.Lock()
 	defer txn.statementRollbackMu.Unlock()
 	callbacks := txn.statementRollback
 	txn.statementRollback = nil
+	txn.statementRollbackKeys = nil
 	return callbacks
 }
 
@@ -1363,7 +1367,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	rolledBack := false
 	defer func() {
 		if rolledBack {
-			for _, undo := range txn.takeStatementRollback() {
+			for _, undo := range slices.Backward(txn.takeStatementRollback()) {
 				if undo != nil {
 					undo()
 				}

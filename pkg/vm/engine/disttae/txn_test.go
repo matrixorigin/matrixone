@@ -2677,3 +2677,65 @@ func TestForEachTableWrites_StaleOffsetBeyondLengthIsSafe(t *testing.T) {
 	})
 	require.Equal(t, 1, seen)
 }
+
+func TestR5StatementRollbackLIFO(t *testing.T) {
+	proc := testutil.NewProc(t)
+	op := newTxnOperatorForTest(t)
+	colexec.NewServer("")
+	txn := &Transaction{
+		op:                      op,
+		proc:                    proc,
+		engine:                  &Engine{},
+		tableCache:              new(sync.Map),
+		tableOps:                newTableOps(),
+		databaseOps:             newDbOps(),
+		deletedBlocks:           &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
+		writeWorkspaceThreshold: 1,
+		isCCPRTxn:               true,
+	}
+	var captured, undone []string
+	register := func(key string) {
+		txn.RegisterStatementRollback(key, func() func() {
+			captured = append(captured, key)
+			return func() {
+				require.True(t, txn.TryLock(), "undo must run outside the workspace lock")
+				txn.Unlock()
+				undone = append(undone, key)
+			}
+		})
+	}
+	register("A")
+	op.EXPECT().EnterIncrStmt()
+	op.EXPECT().ExitIncrStmt()
+	txn.StartStatement()
+	require.NoError(t, txn.IncrStatementID(t.Context(), false))
+	txn.EndStatement()
+	require.Nil(t, txn.statementRollbackKeys)
+	require.Nil(t, txn.statementRollback)
+	require.Empty(t, undone)
+
+	register("A")
+	register("B")
+	register("C")
+	register("B")
+	txn.RegisterStatementRollback("nil", func() func() { return nil })
+	txn.RegisterStatementRollback("nil", func() func() {
+		t.Fatal("nil undo must still deduplicate its key")
+		return nil
+	})
+	require.Equal(t, []string{"A", "A", "B", "C"}, captured)
+	op.EXPECT().EnterRollbackStmt()
+	op.EXPECT().ExitRollbackStmt()
+	require.NoError(t, txn.RollbackLastStatement(t.Context()))
+	require.Equal(t, []string{"C", "B", "A"}, undone)
+	require.Nil(t, txn.statementRollbackKeys)
+	require.Nil(t, txn.statementRollback)
+
+	register("A")
+	require.Equal(t, []string{"A", "A", "B", "C", "A"}, captured)
+	txn.delTransaction()
+	require.True(t, txn.removed)
+	require.Nil(t, txn.statementRollbackKeys)
+	require.Nil(t, txn.statementRollback)
+	require.Equal(t, []string{"C", "B", "A"}, undone)
+}

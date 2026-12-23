@@ -20,6 +20,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
+type statementListsKey struct {
+	service *service
+	txnID   string
+}
+
 type statementCacheKey struct {
 	service *service
 	owner   privateResetKey
@@ -28,7 +33,7 @@ type statementCacheKey struct {
 // Checkpoint before the first mutation of this table in a statement. The
 // workspace owns the checkpoint's lifetime and deduplicates concurrent
 // preinsert operators. No transaction or workspace lock is acquired under s.mu.
-func (s *service) checkpointStatement(tableID uint64, op client.TxnOperator) {
+func (s *service) checkpointStatement(tableID uint64, op client.TxnOperator, trackLists bool) {
 	if op == nil {
 		return
 	}
@@ -37,6 +42,20 @@ func (s *service) checkpointStatement(tableID uint64, op client.TxnOperator) {
 		return
 	}
 	key := privateResetKey{txnID: string(op.Txn().ID), tableID: tableID}
+	if trackLists {
+		// CREATE and DELETE only append to these transaction lists. Capture
+		// their shared boundary once, before the first append of the statement.
+		workspace.RegisterStatementRollback(statementListsKey{s, key.txnID}, func() func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.mu.closed {
+				return nil
+			}
+			createsLen := len(s.mu.creates[key.txnID])
+			deletesLen := len(s.mu.deletes[key.txnID])
+			return func() { s.restoreStatementLists(key.txnID, createsLen, deletesLen) }
+		})
+	}
 	workspace.RegisterStatementRollback(statementCacheKey{s, key}, func() func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -48,16 +67,36 @@ func (s *service) checkpointStatement(tableID uint64, op client.TxnOperator) {
 	})
 }
 
+func (s *service) restoreStatementLists(txnID string, createsLen, deletesLen int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mu.closed {
+		return
+	}
+	// Both slices contain only values, so truncating them requires no
+	// element cleanup. The per-table callbacks restore cache ownership.
+	if createsLen == 0 {
+		delete(s.mu.creates, txnID)
+	} else {
+		s.mu.creates[txnID] = s.mu.creates[txnID][:createsLen]
+	}
+	if deletesLen == 0 {
+		delete(s.mu.deletes, txnID)
+	} else {
+		s.mu.deletes[txnID] = s.mu.deletes[txnID][:deletesLen]
+	}
+}
+
 type statementCacheSnapshot struct {
 	creator            bool
 	creatorCache       incrTableCache
+	creatorReloads     uint64
 	createdReset       incrTableCache
 	rename             *privateRenameState
 	renameBefore       privateRenameState
 	registration       *privateResetRegistration
 	registrationBefore privateResetRegistration
 	private            incrTableCache
-	deletes            int
 }
 
 func (s *service) snapshotStatementLocked(key privateResetKey) statementCacheSnapshot {
@@ -70,6 +109,7 @@ func (s *service) snapshotStatementLocked(key privateResetKey) statementCacheSna
 	}
 	if before.creator {
 		before.creatorCache = snapshotPrivateCache(s.mu.tables[key.tableID])
+		before.creatorReloads = s.mu.creatorReloads[key.tableID]
 	}
 	if rs := before.rename; rs != nil {
 		before.renameBefore = *rs
@@ -82,11 +122,6 @@ func (s *service) snapshotStatementLocked(key privateResetKey) statementCacheSna
 		for i := range before.registrationBefore.previous {
 			generation := &before.registrationBefore.previous[i]
 			generation.cache = snapshotPrivateCache(generation.cache)
-		}
-	}
-	for _, entry := range s.mu.deletes[key.txnID] {
-		if entry.tableID == key.tableID {
-			before.deletes++
 		}
 	}
 	return before
@@ -104,27 +139,25 @@ func (s *service) restoreStatement(key privateResetKey, before statementCacheSna
 	}
 	id := key.tableID
 	var retired []incrTableCache
+	creatorReloaded := s.mu.creatorReloads[id] != before.creatorReloads
 	if s.ownsCreateLocked(key.txnID, id) {
 		retired = append(retired, s.mu.tables[id])
-		if before.creator {
+		if before.creator && before.creatorCache != nil && !creatorReloaded {
 			s.mu.tables[id] = before.creatorCache
 		} else {
 			delete(s.mu.tables, id)
+		}
+		if !before.creator {
 			delete(s.mu.creators, id)
+			delete(s.mu.creatorReloads, id)
 			close(s.mu.creatorReady[id])
 			delete(s.mu.creatorReady, id)
-			creates := slices.DeleteFunc(s.mu.creates[key.txnID], func(table uint64) bool { return table == id })
-			if len(creates) == 0 {
-				delete(s.mu.creates, key.txnID)
-			} else {
-				s.mu.creates[key.txnID] = creates
-			}
 		}
 		s.bumpGenerationLocked(id)
 	}
 	retired = append(retired, s.mu.createdResets[key])
 	delete(s.mu.createdResets, key)
-	if before.createdReset != nil && s.ownsCreateLocked(key.txnID, id) {
+	if before.createdReset != nil && !creatorReloaded && s.ownsCreateLocked(key.txnID, id) {
 		s.mu.createdResets[key] = before.createdReset
 	}
 
@@ -166,23 +199,6 @@ func (s *service) restoreStatement(key privateResetKey, before statementCacheSna
 		}
 	}
 
-	deletes := s.mu.deletes[key.txnID]
-	remaining := before.deletes
-	deletes = slices.DeleteFunc(deletes, func(entry deleteCtx) bool {
-		if entry.tableID != id {
-			return false
-		}
-		if remaining > 0 {
-			remaining--
-			return false
-		}
-		return true
-	})
-	if len(deletes) == 0 {
-		delete(s.mu.deletes, key.txnID)
-	} else {
-		s.mu.deletes[key.txnID] = deletes
-	}
 	s.mu.Unlock()
 	for _, cache := range retired {
 		if cache != nil {
