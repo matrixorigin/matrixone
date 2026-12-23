@@ -846,6 +846,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	batchLeftUnique := ctr.probeLeftUnique && ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		len(areas) == 0 && !batchMembership && leftRowCnt-ctr.lastIdx >= leftUniqueGatherRows
 	ctr.leftUniqueFirst, ctr.leftUniqueRows = ctr.lastIdx, 0
+	// One test per row on the row path, as before the LEFT join path: the
+	// three chunk paths exclude one another.
+	batchChunks := batchUnique || batchMembership || batchLeftUnique
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -902,23 +905,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.probeState = psNextBatch
 				continue
 			}
-			if batchLeftUnique {
-				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
-				if count == 0 {
-					break
-				}
-				if err = ctr.appendLeftUniqueChunk(hashJoin, resMP, count); err != nil {
-					return err
-				}
-				ctr.lastIdx += count
-				ctr.vsIdx += count
-				resRowCnt += count
-				if ctr.vsIdx == len(ctr.vs) {
-					ctr.probeState = psNextBatch
-				}
-				continue
-			}
-			if batchUnique || batchMembership {
+			if batchChunks {
 				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
 				if len(areas) > 0 {
 					count, full = ctr.fitFindOutput(hashJoin, areas, count, resRowCnt, batchMembership)
@@ -926,11 +913,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				if count == 0 {
 					break
 				}
-				var matched int
+				matched := count
 				var err error
-				if batchMembership {
+				switch {
+				case batchLeftUnique:
+					err = ctr.appendLeftUniqueChunk(hashJoin, resMP, count)
+				case batchMembership:
 					matched, err = ctr.appendMembershipMatches(hashJoin, proc, count)
-				} else {
+				default:
 					matched, err = ctr.appendUniqueMatches(hashJoin, proc, count)
 				}
 				if err != nil {
