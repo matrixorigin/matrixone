@@ -48,7 +48,7 @@ func (p *repeatedProbe) Call(*process.Process) (vm.CallResult, error) {
 // build of many batches.
 func BenchmarkHashJoinLeftUniqueProbe(b *testing.B) {
 	for _, buildBatches := range []int{1, 512} {
-		for _, probeRows := range []int{1, 4, 16, 256, 8192} {
+		for _, probeRows := range []int{1, 4, 8, 12, 16, 256, 8192} {
 			for _, match := range []bool{false, true} {
 				for _, residual := range []bool{false, true} {
 					if residual && (buildBatches == 1 || probeRows > 4) {
@@ -56,7 +56,7 @@ func BenchmarkHashJoinLeftUniqueProbe(b *testing.B) {
 					}
 					name := fmt.Sprintf("build%d/probe%d/match%v/residual%v", buildBatches, probeRows, match, residual)
 					b.Run(name, func(b *testing.B) {
-						benchmarkLeftUniqueProbe(b, buildBatches, probeRows, match, residual)
+						benchmarkUniqueProbe(b, plan.Node_LEFT, buildBatches, probeRows, match, residual)
 					})
 				}
 			}
@@ -64,7 +64,19 @@ func BenchmarkHashJoinLeftUniqueProbe(b *testing.B) {
 	}
 }
 
-func benchmarkLeftUniqueProbe(b *testing.B, buildBatches, probeRows int, match, residual bool) {
+// BenchmarkHashJoinInnerUniqueProbe is the same shape as an INNER join: a
+// control, as the batch path of LEFT joins does not reach it.
+func BenchmarkHashJoinInnerUniqueProbe(b *testing.B) {
+	for _, buildBatches := range []int{1, 512} {
+		for _, probeRows := range []int{4, 256, 8192} {
+			b.Run(fmt.Sprintf("build%d/probe%d", buildBatches, probeRows), func(b *testing.B) {
+				benchmarkUniqueProbe(b, plan.Node_INNER, buildBatches, probeRows, true, false)
+			})
+		}
+	}
+}
+
+func benchmarkUniqueProbe(b *testing.B, join plan.Node_JoinType, buildBatches, probeRows int, match, residual bool) {
 	typ := types.T_int64.ToType()
 	tc := newTestCase(b, []types.Type{typ},
 		[]colexec.ResultPos{
@@ -72,7 +84,7 @@ func benchmarkLeftUniqueProbe(b *testing.B, buildBatches, probeRows int, match, 
 			colexec.NewResultPos(1, 1), colexec.NewResultPos(1, 2), colexec.NewResultPos(1, 3), colexec.NewResultPos(1, 4),
 		},
 		[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
-	tc.arg.JoinType = plan.Node_LEFT
+	tc.arg.JoinType = join
 	if !residual {
 		tc.arg.NonEqCond = nil
 	}
