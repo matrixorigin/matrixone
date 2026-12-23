@@ -609,7 +609,7 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 	}
 
 	leftCols := make([]*plan.Expr_Col, len(join.OnList))
-	leftColPos := make([]int32, len(join.OnList))
+	rightColPos := make([]int32, len(join.OnList))
 	rightCols := make([]*plan.Expr_Col, len(join.OnList))
 	groupColsInAgg := make([]*plan.Expr_Col, len(join.OnList))
 
@@ -624,10 +624,12 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 		}
 		leftCols[i] = leftCol
 		rightCols[i] = rightCol
-		leftColPos[i] = leftCol.Col.ColPos
+		rightColPos[i] = rightCol.Col.ColPos
 		groupColsInAgg[i] = groupColInAgg
 	}
-	if !containsAllPKs(leftColPos, rightScan.TableDef) {
+	// Only the scan's join columns prove that each group matches at
+	// most one row. Group output ordinals belong to a different schema.
+	if !containsAllPKs(rightColPos, rightScan.TableDef) {
 		return false
 	}
 

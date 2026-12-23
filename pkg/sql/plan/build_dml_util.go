@@ -122,6 +122,7 @@ type dmlPlanCtx struct {
 	// whose base-table delete is owned by another operator (modern REPLACE).
 	// Recursive child actions still build their normal delete/update branches.
 	skipTargetDelete               bool
+	selfCascadeExpanded            bool
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
 	asyncDatalinkAdmitted          bool
@@ -816,8 +817,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				continue
 			}
 			seenChild[tableId] = true
-			// stmt: delete p, c from child_tbl c join parent_tbl p on c.pid = p.id , skip
-			if _, existInDelTable := delCtx.allDelTableIDs[tableId]; existInDelTable {
+			// A joined DELETE may select only some of the referencing rows.
+			// Skipping checks merely because the child is another target can
+			// leave surviving children without a parent.
+			if _, target := delCtx.allDelTableIDs[tableId]; target {
+				if !isUpdate && !delCtx.skipTargetDelete && tableId != delCtx.tableDef.TblId {
+					return moerr.NewNotSupported(ctx.GetContext(), "multi-table DELETE targeting both sides of a foreign key")
+				}
 				continue
 			}
 
@@ -1239,6 +1245,18 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						}
 						if len(updateRefColumn) == 0 {
 							continue
+						}
+					}
+
+					// REPLACE has its own recursive descendant plan. The legacy
+					// DELETE path would silently skip this action.
+					if fkSelfReferCond && !isUpdate && fk.OnDelete == plan.ForeignKeyDef_CASCADE &&
+						!delCtx.skipTargetDelete && !delCtx.selfCascadeExpanded {
+						return moerr.NewNotSupported(ctx.GetContext(), "DELETE with self-referencing ON DELETE CASCADE")
+					}
+					if isUpdate && delCtx.checkMode == filterUpdateCheck {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return err
 						}
 					}
 
@@ -1724,6 +1742,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.rowIdPos = childRowIdPos
 								upPlanCtx.sourceStep = newSourceStep
 								upPlanCtx.sourceTag = childActionTag
+								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && delCtx.skipTargetDelete
 								upPlanCtx.beginIdx = 0
 								upPlanCtx.allDelTableIDs = allDelTableIDs
 								upPlanCtx.isFkRecursionCall = true
