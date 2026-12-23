@@ -29,36 +29,39 @@ func TestGeneratedJSONIndex(t *testing.T) {
 		ctx.objects[def.Name] = &ObjectRef{ObjName: def.Name, SchemaName: "tpch"}
 	}
 	for _, tc := range []struct {
-		pred string
-		want bool
+		pred  string
+		op    string
+		bound int32
 	}{
-		{"json_extract(doc,'$.user.id')=42", true},
-		{"42=doc->'$.user.id'", true},
-		{"json_extract(doc,'$.user.id')<42", true},
-		{"json_extract(doc,'$.user.id') < -42", true},
-		{"42>=doc->'$.user.id'", true},
-		{"json_extract(doc,'$.user.id')>42", false},
-		{"42<=doc->'$.user.id'", false},
-		{"json_extract(doc,'$.user.id')<=2147483647", false},
-		{"json_extract(doc,'$.user.id')=42e0", false},
-		{"json_extract(doc,'$.user.id')='42'", false},
-		{"json_extract(doc,'$.user.id')=42 and rand()>0", false},
-		{"json_extract(other,'$.user.id')=42", false},
-		{"json_extract(doc,'$.other.id')=42", false},
-		{"json_extract(doc,'$.user.id')=42.5", false},
-		{"json_extract(doc,'$.user.id')=2147483648", false},
-		{"doc->>'$.user.id'='42'", false},
+		{"json_extract(doc,'$.user.id')=42", "prefix_eq", 42},
+		{"42=doc->'$.user.id'", "prefix_eq", 42},
+		{"json_extract(doc,'$.user.id')<42", "<", 43},
+		{"json_extract(doc,'$.user.id')<=42", "<", 43},
+		{"json_extract(doc,'$.user.id') < -42", "<", -41},
+		{"42>=doc->'$.user.id'", "<", 43},
+		{"json_extract(doc,'$.user.id')>42", "", 0},
+		{"42<=doc->'$.user.id'", "", 0},
+		{"json_extract(doc,'$.user.id')<=2147483647", "", 0},
+		{"json_extract(doc,'$.user.id')=42e0", "", 0},
+		{"json_extract(doc,'$.user.id')='42'", "", 0},
+		{"json_extract(doc,'$.user.id')=42 and rand()>0", "", 0},
+		{"json_extract(other,'$.user.id')=42", "", 0},
+		{"json_extract(doc,'$.other.id')=42", "", 0},
+		{"json_extract(doc,'$.user.id')=42.5", "", 0},
+		{"json_extract(doc,'$.user.id')=2147483648", "", 0},
+		{"doc->>'$.user.id'='42'", "", 0},
 	} {
 		t.Run(tc.pred, func(t *testing.T) {
 			qp, err := issue32437Build(t, ctx, "select id from fi where "+tc.pred)
 			require.NoError(t, err)
-			var index, residual bool
+			var probes []*Expr
+			var residual bool
 			for _, n := range qp.GetQuery().Nodes {
 				if n.NodeType != pb.Node_TABLE_SCAN || n.TableDef == nil {
 					continue
 				}
-				if n.TableDef.Name == table.Indexes[0].IndexTableName && len(n.FilterList) > 0 {
-					index = true
+				if n.TableDef.Name == table.Indexes[0].IndexTableName {
+					probes = append(probes, n.FilterList...)
 				}
 				if n.TableDef.Name == table.Name {
 					for _, filter := range n.FilterList {
@@ -67,7 +70,21 @@ func TestGeneratedJSONIndex(t *testing.T) {
 				}
 			}
 			require.True(t, residual, "the base row must still pass the original JSON predicate")
-			require.Equal(t, tc.want, index)
+			if tc.op == "" {
+				require.Empty(t, probes)
+				return
+			}
+			require.Len(t, probes, 1)
+			probe := probes[0].GetF()
+			require.NotNil(t, probe)
+			require.Equal(t, tc.op, probe.Func.ObjName)
+			require.Len(t, probe.Args, 2)
+			require.NotNil(t, probe.Args[0].GetCol())
+			key := probe.Args[1].GetF()
+			require.NotNil(t, key)
+			require.Equal(t, "serial", key.Func.ObjName)
+			require.Len(t, key.Args, 1)
+			require.Equal(t, tc.bound, key.Args[0].GetLit().GetI32Val())
 		})
 	}
 }

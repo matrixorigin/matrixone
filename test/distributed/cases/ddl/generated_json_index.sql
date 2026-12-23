@@ -22,6 +22,19 @@ select id from edge ignore index (jx) where json_extract(j,'$.other.id') = 42 or
 select id from edge force index (jx) where json_extract(j,'$.other.id') = 42 order by id;
 select id from edge ignore index (jx) where json_extract(j,'$.user.id') < -42 order by id;
 select id from edge force index (jx) where json_extract(j,'$.user.id') < -42 order by id;
+-- ORDER BY with FORCE INDEX can select an unfiltered lookup. Let the runner compare unordered rows here.
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') = 42;
+select id from edge force index (jx) where json_extract(j,'$.user.id') = 42;
+select id from edge ignore index (jx) where 42 = j->'$.user.id';
+select id from edge force index (jx) where 42 = j->'$.user.id';
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') < 42;
+select id from edge force index (jx) where json_extract(j,'$.user.id') < 42;
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') <= 42;
+select id from edge force index (jx) where json_extract(j,'$.user.id') <= 42;
+select id from edge ignore index (jx) where 42 >= j->'$.user.id';
+select id from edge force index (jx) where 42 >= j->'$.user.id';
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') < -42;
+select id from edge force index (jx) where json_extract(j,'$.user.id') < -42;
 create table words(id int primary key, j json, txt varchar(32) as (j->>'$.user.id'), index jt(txt));
 insert into words(id,j) select id,j from edge;
 select id from words ignore index (jt) where j->>'$.user.id' = '42' order by id;

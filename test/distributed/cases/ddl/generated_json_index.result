@@ -80,6 +80,66 @@ id
 select id from edge force index (jx) where json_extract(j,'$.user.id') < -42 order by id;
 id
 11
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') = 42;
+id
+1
+4
+select id from edge force index (jx) where json_extract(j,'$.user.id') = 42;
+id
+1
+4
+select id from edge ignore index (jx) where 42 = j->'$.user.id';
+id
+1
+4
+select id from edge force index (jx) where 42 = j->'$.user.id';
+id
+1
+4
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') < 42;
+id
+10
+11
+12
+select id from edge force index (jx) where json_extract(j,'$.user.id') < 42;
+id
+10
+11
+12
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') <= 42;
+id
+1
+4
+10
+11
+12
+select id from edge force index (jx) where json_extract(j,'$.user.id') <= 42;
+id
+1
+4
+10
+11
+12
+select id from edge ignore index (jx) where 42 >= j->'$.user.id';
+id
+1
+4
+10
+11
+12
+select id from edge force index (jx) where 42 >= j->'$.user.id';
+id
+1
+4
+10
+11
+12
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') < -42;
+id
+11
+select id from edge force index (jx) where json_extract(j,'$.user.id') < -42;
+id
+11
 create table words(id int primary key, j json, txt varchar(32) as (j->>'$.user.id'), index jt(txt));
 insert into words(id,j) select id,j from edge;
 select id from words ignore index (jt) where j->>'$.user.id' = '42' order by id;
