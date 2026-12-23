@@ -22,10 +22,10 @@ import (
 )
 
 // Keep syntax that the aggregate binder can erase, especially DISTINCT.
-func (ctx *BindContext) recordGroupedAnyValueHaving(group *tree.GroupByClause, having *tree.Where) {
+func (bc *BindContext) recordGroupedAnyValueHaving(group *tree.GroupByClause, having *tree.Where) {
 	if group == nil || group.Rollup || group.Cube || group.GroupingSets || having == nil ||
-		having.RollupHaving || ctx.isDistinct || ctx.isGroupingSet || ctx.groupingFuncAllowed ||
-		ctx.timeTag > 0 || len(ctx.windows) != 0 || len(ctx.groups) != 1 || len(ctx.aggregates) != 1 ||
+		having.RollupHaving || bc.isDistinct || bc.isGroupingSet || bc.groupingFuncAllowed ||
+		bc.timeTag > 0 || len(bc.windows) != 0 || len(bc.groups) != 1 || len(bc.aggregates) != 1 ||
 		len(group.GroupByExprsList) != 1 || len(group.GroupByExprsList[0]) != 1 {
 		return
 	}
@@ -42,7 +42,7 @@ func (ctx *BindContext) recordGroupedAnyValueHaving(group *tree.GroupByClause, h
 		len(call.OrderBy) != 0 || len(call.Exprs) != 1 {
 		return
 	}
-	_, ctx.groupedAnyValueHaving = unwrapParenExpr(call.Exprs[0]).(*tree.UnresolvedName)
+	_, bc.groupedAnyValueHaving = unwrapParenExpr(call.Exprs[0]).(*tree.UnresolvedName)
 }
 
 // In an ordinary group, every row has the same signed BIGINT key. ANY_VALUE
