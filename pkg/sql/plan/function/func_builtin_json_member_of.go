@@ -55,6 +55,12 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 		// The prepared transport is text, not necessarily the SQL scalar type.
 		kind := v.GetPrepareParamKind()
 		switch kind {
+		case vector.PrepareParamDate:
+			return newTypedByteJson(bytejson.TpCodeDate, string(v.GetBytesAt(row))), nil
+		case vector.PrepareParamTime:
+			return newTypedByteJson(bytejson.TpCodeTime, string(v.GetBytesAt(row))), nil
+		case vector.PrepareParamDatetime:
+			return newTypedByteJson(bytejson.TpCodeDatetime, string(v.GetBytesAt(row))), nil
 		case vector.PrepareParamBinaryString:
 			return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), nil
 		case vector.PrepareParamDecimal:

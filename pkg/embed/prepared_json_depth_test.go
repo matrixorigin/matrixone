@@ -160,6 +160,34 @@ func withJSONExecuteConn(t *testing.T, check func(context.Context, *sql.Conn, *j
 	})
 }
 
+func TestPreparedMemberOfDateOverMySQLProtocol(t *testing.T) {
+	withJSONExecuteConn(t, func(ctx context.Context, conn *sql.Conn, wire *jsonDepthExecuteConn) {
+		stmt, err := conn.PrepareContext(ctx, "SELECT ? MEMBER OF ('[\"2024-02-29\"]')")
+		require.NoError(t, err)
+		defer stmt.Close()
+		for _, tc := range []struct {
+			typ   byte
+			value string
+			want  int64
+		}{
+			{byte(defines.MYSQL_TYPE_DATE), "2024-02-29", 0},
+			{byte(defines.MYSQL_TYPE_STRING), "2024-02-29", 1},
+			{byte(defines.MYSQL_TYPE_DATE), "2024-02-29", 0},
+		} {
+			wire.mu.Lock()
+			wire.armed, wire.observed, wire.wantType = true, false, tc.typ
+			wire.mu.Unlock()
+			var got int64
+			require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&got))
+			wire.mu.Lock()
+			observed := wire.observed
+			wire.mu.Unlock()
+			require.True(t, observed)
+			require.Equal(t, tc.want, got, tc.value)
+		}
+	})
+}
+
 func TestPreparedMemberOfDecimalOverMySQLProtocol(t *testing.T) {
 	withJSONExecuteConn(t, func(ctx context.Context, conn *sql.Conn, wire *jsonDepthExecuteConn) {
 		stmt, err := conn.PrepareContext(ctx, "SELECT ? MEMBER OF ('[9007199254740993,0.5]')")
