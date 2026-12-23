@@ -437,16 +437,7 @@ class TestSQLEscapingEdgeCases:
 
         sql = client._build_batch_insert_sql("my_table", data_list)
 
-        # Expected format
-        expected = "INSERT INTO my_table (id, json_col) VALUES (1, '{\"key\":\"value\"}')"
-
-        # Verify structure
-        assert "INSERT INTO my_table (id, json_col) VALUES" in sql
-        assert sql == expected
-        assert 'key' in sql and 'value' in sql
-
-        print(f"Generated SQL:\n{sql}")
-        print(f"\nExpected pattern:\n{expected}\n")
+        assert sql == "INSERT INTO my_table (`id`, `json_col`) VALUES (1, '{\"key\":\"value\"}')"
 
     def test_batch_preserves_scalar_types_and_text_encoding(self):
         from decimal import Decimal
@@ -466,7 +457,7 @@ class TestSQLEscapingEdgeCases:
             'missing': None,
         }
         assert BaseMatrixOneClient()._build_batch_insert_sql('t', [row]) == (
-            'INSERT INTO t (`integer`, floating, precise, flag, numpy_flag, text, quoted, json, vector, missing) '
+            'INSERT INTO t (`integer`, `floating`, `precise`, `flag`, `numpy_flag`, `text`, `quoted`, `json`, `vector`, `missing`) '
             'VALUES (7, 1.0, 12345678901234567890.125, 1, 0, '
             "'1.0', 'O''Brien', '{\"name\": \"O''Brien\"}', '[1,2]', NULL)"
         )

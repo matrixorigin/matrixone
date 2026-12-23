@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,18 +38,23 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
@@ -249,6 +255,11 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			"/bucket/content.txt":       []byte("matrixone stage content"),
 			"/bucket/json.txt":          []byte("[1]"),
 			"/bucket/external-auth.csv": []byte("7,seven\n"),
+			"/bucket/build.json":        []byte(`{"term":"buildleaf"}`),
+			"/bucket/insert.json":       []byte(`{"term":"insertleaf"}`),
+			"/bucket/old.json":          []byte(`{"term":"oldleaf"}`),
+			"/bucket/update.json":       []byte(`{"term":"updateleaf"}`),
+			"/bucket/malformed.json":    []byte(`{bad`),
 		}
 		for _, name := range []string{"mo.pdf", "chinese.pdf", "file-sample_100kB.docx"} {
 			data, err := os.ReadFile(filepath.Join("..", "..", "test", "distributed", "resources", "fulltext", name))
@@ -259,7 +270,9 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			remoteObjects["/bucket/"+name] = []byte(name)
 		}
 		var objectsMu sync.Mutex
+		var storageRequests atomic.Int64
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			storageRequests.Add(1)
 			objectsMu.Lock()
 			defer objectsMu.Unlock()
 			if r.Method == http.MethodDelete {
@@ -351,6 +364,37 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			require.ErrorContains(t, err, "do not have privilege")
 			require.NoError(t, publicDB.QueryRow("select id from external_auth_control").Scan(&controlID))
 			require.Equal(t, 1, controlID)
+		})
+		t.Run("external table stage resolution error", func(t *testing.T) {
+			const table = dbName + ".external_stage_resolution"
+			mustExec(t, tenant, "create external table "+table+` (id int, label varchar(32))
+				infile{'filepath'='stage://sql_file_access_stage/external-auth.csv','format'='csv',
+				'write_file_pattern'='stage://sql_file_access_stage/external-auth_%U.csv'}
+				fields terminated by ','`)
+			defer mustExec(t, tenant, "drop table "+table)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			const read = "select id, label from " + table
+			before := storageRequests.Load()
+			var id int
+			var label string
+			require.NoError(t, tenant.QueryRowContext(ctx, read).Scan(&id, &label))
+			require.Equal(t, 7, id)
+			require.Equal(t, "seven", label)
+			require.Greater(t, storageRequests.Load(), before, "the enabled Stage must reach the mock storage")
+
+			// Reject a normal path at the resolver by disabling its backing Stage.
+			mustExec(t, tenant, "alter stage sql_file_access_stage set enable = false")
+			defer mustExec(t, tenant, "alter stage sql_file_access_stage set enable = true")
+			for _, stmt := range []string{read, "insert into " + table + " values (8, 'eight')"} {
+				before := storageRequests.Load()
+				_, err := tenant.ExecContext(ctx, stmt)
+				var clientErr *mysql.MySQLError
+				require.ErrorAs(t, err, &clientErr, stmt)
+				require.Equal(t, "invalid configuration: stage sql_file_access_stage is disabled", clientErr.Message, stmt)
+				require.Equal(t, before, storageRequests.Load(), "statement contacted storage: %s", stmt)
+			}
 		})
 		if !t.Run("async source admission and local TEXT CDC", func(t *testing.T) {
 			testAsyncDatalinkSourceAdmission(t, c, admin, server.URL, dir)
@@ -663,6 +707,141 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		require.NoError(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('Nulla facilisi' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(4), documentID)
 		require.ErrorIs(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('matrixone')").Scan(&documentID), sql.ErrNoRows)
+
+		for _, parser := range []string{fulltext2.ParserJSONValue, fulltext2.ParserJSON} {
+			t.Run("DATALINK_"+parser, func(t *testing.T) {
+				table := "stage_" + parser
+				const stage = "stage://sql_file_access_stage/"
+				link := func(name string) string { return sqlquote.String(stage + name + ".json") }
+				maintenanceStarted := time.Now()
+				mustExec(t, tenant, "create table "+table+" (id bigint primary key, fpath datalink, sibling text)")
+				defer func() { _, _ = tenant.Exec("drop table if exists " + table) }()
+				mustExec(t, tenant, "insert into "+table+" values (1,"+link("build")+",NULL)")
+				ddl := "create fulltext2 index stage_ftidx on " + table + "(fpath,sibling) with parser " + parser
+				if parser == fulltext2.ParserJSON {
+					ddl += " max_bad_records 2"
+				}
+				mustExec(t, tenant, ddl)
+
+				indexTable := func(kind string) string {
+					t.Helper()
+					var name string
+					require.NoError(t, tenant.QueryRowContext(t.Context(), "select index_table_name from mo_catalog.mo_indexes where name='stage_ftidx' and algo_table_type=? and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname=?)", kind, table).Scan(&name))
+					return name
+				}
+				store := indexTable("ftv2_index")
+				stageTailSQL := "select coalesce(max(chunk_id),-1) from " + sqlquote.QualifiedIdent(dbName, store) + " where index_id='cdc_tail' and tag=1"
+				waitTail := func(after int64) int64 {
+					t.Helper()
+					var tail int64
+					require.Eventually(t, func() bool {
+						return readPhysical(stageTailSQL, &tail) == nil && tail > after
+					}, 30*time.Second, 250*time.Millisecond, "durable CDC tail for %s after %d", table, after)
+					return tail
+				}
+				mustExec(t, tenant, "insert into "+table+" values (2,"+link("insert")+",NULL),(3,"+link("old")+",NULL)")
+				beforeUpdate := waitTail(-1)
+				tx, err := tenant.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = tx.ExecContext(t.Context(), "update "+table+" set fpath="+link("update")+" where id=3")
+				require.NoError(t, err)
+				if parser == fulltext2.ParserJSON {
+					_, err := tx.ExecContext(t.Context(), "insert into "+table+" values (4,"+link("malformed")+",NULL),(5,"+link("missing")+",NULL)")
+					require.NoError(t, err)
+				}
+				require.NoError(t, tx.Commit())
+				waitTail(beforeUpdate)
+				maintenanceSeconds := time.Since(maintenanceStarted).Seconds()
+
+				terms := []string{"buildleaf", "insertleaf", "updateleaf", "oldleaf"}
+				if parser == fulltext2.ParserJSONValue {
+					assertMatches := func() {
+						t.Helper()
+						query := "select count(*), coalesce(min(id),0) from " + table + " where match(fpath,sibling) against(? in natural language mode)"
+						queryStarted := time.Now()
+						for i, term := range terms {
+							var count, id int64
+							require.NoError(t, tenant.QueryRowContext(t.Context(), query, term).Scan(&count, &id), term)
+							if term == "oldleaf" {
+								require.Zero(t, count, term)
+								continue
+							}
+							require.Equal(t, int64(1), count, term)
+							require.Equal(t, int64(i+1), id, term)
+						}
+						querySeconds := time.Since(queryStarted).Seconds()
+						var indexBytes int64
+						meta := sqlquote.QualifiedIdent(dbName, indexTable("ftv2_meta"))
+						require.NoError(t, tenant.QueryRow("select coalesce(sum(filesize),0) from "+meta).Scan(&indexBytes))
+						t.Logf("FULLTEXT2 acceptance parser=%s query_count=%d query_seconds=%.6f qps=%.2f maintenance_seconds=%.6f index_size_bytes=%d", parser, len(terms), querySeconds, float64(len(terms))/querySeconds, maintenanceSeconds, indexBytes)
+					}
+					assertMatches()
+					mustExec(t, tenant, "alter table "+table+" alter reindex stage_ftidx fulltext2 force_sync")
+					var tail int64
+					require.NoError(t, readPhysical(stageTailSQL, &tail))
+					require.Equal(t, int64(-1), tail, "the synchronous rebuild absorbed the CDC tail")
+					assertMatches()
+					return
+				}
+
+				// Probe the persisted tuple terms directly. MATCH tokenizes query text,
+				// and JSON extraction from the source DATALINK would read its URL.
+				cfg := fulltext2.TableConfig{DbName: dbName, IndexTable: store, MetadataTable: indexTable("ftv2_meta"), Parser: parser}
+				probeStarted := time.Now()
+				require.NoError(t, indexExec.ExecTxn(tailCtx, func(tx executor.TxnExecutor) error {
+					mp, err := mpool.NewMPool("stage_json_probe", 0, mpool.NoFixed)
+					if err != nil {
+						return err
+					}
+					defer mpool.DeleteMPool(mp)
+					proc := process.NewTopProcess(tailCtx, mp, nil, tx.Txn(), nil,
+						lockservice.GetLockServiceByServiceID(cn.ServiceID()), nil, nil, nil, nil, nil)
+					defer proc.Free()
+					proc.GetSessionInfo().StorageEngine = cn.RawService().(cnservice.Service).GetEngine()
+					sqlproc := sqlexec.NewSqlProcess(proc)
+					search := fulltext2.NewFulltext2Search(cfg)
+					defer search.Destroy()
+					if err := search.Load(sqlproc); err != nil {
+						return err
+					}
+					for i, term := range terms {
+						payload := fulltext2.EncodeJSONProbePayload([]string{fulltext2.JSONStringTerm("term", term)}, nil)
+						result, _, err := search.Search(sqlproc, fulltext2.Fulltext2Query{Pattern: []byte(payload), JSONProbe: true, Algo: fulltext2.BM25}, vectorindex.RuntimeConfig{})
+						if err != nil {
+							return err
+						}
+						want := []any{int64(i + 1)}
+						if term == "oldleaf" {
+							want = nil
+						}
+						if keys := result.([]any); !slices.Equal(keys, want) {
+							return fmt.Errorf("tuple probe %q returned %v, want %v", term, keys, want)
+						}
+					}
+					return nil
+				}, indexOpts))
+				probeSeconds := time.Since(probeStarted).Seconds()
+				var indexBytes int64
+				meta := sqlquote.QualifiedIdent(dbName, cfg.MetadataTable)
+				require.NoError(t, tenant.QueryRow("select coalesce(sum(filesize),0) from "+meta).Scan(&indexBytes))
+				t.Logf("FULLTEXT2 acceptance parser=%s query_count=%d query_seconds=%.6f qps=%.2f maintenance_seconds=%.6f index_size_bytes=%d", parser, len(terms), probeSeconds, float64(len(terms))/probeSeconds, maintenanceSeconds, indexBytes)
+
+				rows, err := tenant.QueryContext(t.Context(), "show index ignored from "+table)
+				require.NoError(t, err)
+				defer rows.Close()
+				ignored := make(map[string]uint16)
+				for rows.Next() {
+					var index, pk, reason, at string
+					var code uint16
+					require.NoError(t, rows.Scan(&index, &pk, &code, &reason, &at))
+					require.Equal(t, "stage_ftidx", index)
+					ignored[pk] = code
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, map[string]uint16{"4": moerr.ErrIndexInvalidJSON, "5": moerr.ErrIndexDatalink}, ignored)
+			})
+		}
 
 		// Exercise the server-owned spill-file path with a non-empty CREATE and a
 		// later compaction. Owned artifacts are persisted as binary parameters
