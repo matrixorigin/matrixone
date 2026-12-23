@@ -102,6 +102,27 @@ select count(*)=4 and max(hex(x))='41' and max(hex(y))='41' as distinct_replay_m
 1
 drop materialized view distinct_literals_replay;
 drop materialized view distinct_literals;
+create materialized view grouped_literals refresh fast on change as
+select id k, _binary 'A' x, _binary 0x41 y, count(*) n from hex_src group by id, _binary 'A', _binary 0x41;
+select count(*)=4 and min(hex(x))='41' and min(hex(y))='41' and sum(n)=4 as grouped_initial from grouped_literals;
+➤ grouped_initial[-6,8,0]  𝄀
+1
+show create view grouped_literals;
+➤ View[12,16,0]  ¦  Create View[12,224,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+grouped_literals  ¦  create materialized view `grouped_literals` refresh fast on change as select `id` as `k`, _binary 0x41 as `x`, _binary 0x41 as `y`, count(*) as `n` from `mv_binary_literal`.`hex_src` group by `id`, _binary 0x41, _binary 0x41  ¦  utf8mb4  ¦  utf8mb4_general_ci
+create materialized view `grouped_literals_replay` refresh fast on change as select `id` as `k`, _binary 0x41 as `x`, _binary 0x41 as `y`, count(*) as `n` from `mv_binary_literal`.`hex_src` group by `id`, _binary 0x41, _binary 0x41;
+select count(*)=4 and min(hex(x))='41' and min(hex(y))='41' and sum(n)=4 as grouped_replay_initial from grouped_literals_replay;
+➤ grouped_replay_initial[-6,8,0]  𝄀
+1
+insert into hex_src values (5);
+select count(*)=5 and sum(n)=5 as grouped_maintained from grouped_literals;
+➤ grouped_maintained[-6,8,0]  𝄀
+1
+select count(*)=5 and sum(n)=5 as grouped_replay_maintained from grouped_literals_replay;
+➤ grouped_replay_maintained[-6,8,0]  𝄀
+1
+drop materialized view grouped_literals_replay;
+drop materialized view grouped_literals;
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

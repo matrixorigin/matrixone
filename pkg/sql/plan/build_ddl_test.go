@@ -2776,6 +2776,64 @@ func TestMaterializedViewDistinctEquivalentLiteralsReplay(t *testing.T) {
 	}
 }
 
+// Ordinary GROUP BY matches projections by expression. Equivalent literals
+// that format identically must still bind to separate groups on replay.
+func TestMaterializedViewGroupedEquivalentLiteralsReplay(t *testing.T) {
+	incremental := func(t *testing.T, definition *mvdefinition.Definition) map[string]string {
+		require.NotEmpty(t, definition.Incremental)
+		desc, err := mvdefinition.DecodeIncremental(definition.Incremental)
+		require.NoError(t, err)
+		groups := make(map[string]string, len(desc.Groups))
+		for _, group := range desc.Groups {
+			groups[group.OutputColumn] = group.Expression
+		}
+		return groups
+	}
+	for _, tc := range []struct{ name, query string }{
+		{name: "equivalent", query: "select n_nationkey k, _binary 'A' x, _binary 0x41 y, count(*) n from nation group by n_nationkey, _binary 'A', _binary 0x41"},
+		{name: "distinct_value", query: "select n_nationkey k, _binary 'A' x, _binary 0x42 y, count(*) n from nation group by n_nationkey, _binary 'A', _binary 0x42"},
+		{name: "reordered", query: "select n_nationkey k, _binary 'A' x, _binary 0x41 y, count(*) n from nation group by _binary 0x41, n_nationkey, _binary 'A'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, def := range mock.ctxt.tables {
+				def.DbName = "tpch"
+				def.DbId = 1
+			}
+			name := "mv_grouped_" + tc.name
+			created, err := runOneStmt(mock, t, "create materialized view "+name+" refresh fast on change as "+tc.query)
+			require.NoError(t, err)
+			definition, err := mvdefinition.Decode(mvdefinition.PropertyValue(created.GetDdl().GetCreateView().GetTableDef(), mvdefinition.Property), false)
+			require.NoError(t, err)
+			groups := incremental(t, definition)
+			require.Len(t, groups, 3)
+			for _, output := range []string{"k", "x", "y"} {
+				require.Contains(t, groups, output)
+			}
+
+			replayDDL := strings.Replace(definition.CreateSQL, name, name+"_replay", 1)
+			replayed, err := runOneStmt(mock, t, replayDDL)
+			require.NoError(t, err, replayDDL)
+			replayedDefinition, err := mvdefinition.Decode(mvdefinition.PropertyValue(replayed.GetDdl().GetCreateView().GetTableDef(), mvdefinition.Property), false)
+			require.NoError(t, err)
+			require.Len(t, incremental(t, replayedDefinition), 3)
+		})
+	}
+	// A different binary value is not a group expression for the projection.
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
+	}
+	_, err := runOneStmt(mock, t, "create materialized view mv_grouped_mismatch refresh fast on change as "+
+		"select n_nationkey k, _binary 'A' x, count(*) n from nation group by n_nationkey, _binary 0x42")
+	require.Error(t, err)
+	// A projection repeating an already bound group expression is not admitted.
+	_, err = runOneStmt(mock, t, "create materialized view mv_grouped_repeat refresh fast on change as "+
+		"select n_nationkey k, n_nationkey k2, count(*) n from nation group by n_nationkey")
+	require.Error(t, err)
+}
+
 func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
 		"select distinct service, 42 tag from events", 1)

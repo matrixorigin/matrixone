@@ -92,6 +92,24 @@ select count(*)=4 and max(hex(x))='41' and max(hex(y))='41' as distinct_replay_m
 drop materialized view distinct_literals_replay;
 drop materialized view distinct_literals;
 
+-- Ordinary GROUP BY must also bind equivalent literals to separate groups
+-- after public DDL replay.
+create materialized view grouped_literals refresh fast on change as
+select id k, _binary 'A' x, _binary 0x41 y, count(*) n from hex_src group by id, _binary 'A', _binary 0x41;
+-- @wait_expect(2, 30)
+select count(*)=4 and min(hex(x))='41' and min(hex(y))='41' and sum(n)=4 as grouped_initial from grouped_literals;
+show create view grouped_literals;
+create materialized view `grouped_literals_replay` refresh fast on change as select `id` as `k`, _binary 0x41 as `x`, _binary 0x41 as `y`, count(*) as `n` from `mv_binary_literal`.`hex_src` group by `id`, _binary 0x41, _binary 0x41;
+-- @wait_expect(2, 30)
+select count(*)=4 and min(hex(x))='41' and min(hex(y))='41' and sum(n)=4 as grouped_replay_initial from grouped_literals_replay;
+insert into hex_src values (5);
+-- @wait_expect(2, 30)
+select count(*)=5 and sum(n)=5 as grouped_maintained from grouped_literals;
+-- @wait_expect(2, 30)
+select count(*)=5 and sum(n)=5 as grouped_replay_maintained from grouped_literals_replay;
+drop materialized view grouped_literals_replay;
+drop materialized view grouped_literals;
+
 drop materialized view binary_hex;
 drop materialized view numeric_hex;
 drop materialized view different_literal;

@@ -99,7 +99,10 @@ func buildMaterializedViewIncrementalBranchPlan(
 
 	collector := &materializedViewIncrementalColumnCollector{}
 	groups := make([]materializedViewIncrementalGroup, 0)
-	groupBySQL := make(map[string]int)
+	// Equivalent group expressions can format identically, for example two
+	// spellings of one binary literal. Keep every position so each projection
+	// consumes a distinct group.
+	groupBySQL := make(map[string][]int)
 	groupExprLists := []tree.Exprs(nil)
 	if selectDistinct {
 		distinctExprs := make(tree.Exprs, len(clause.Exprs))
@@ -124,7 +127,7 @@ func buildMaterializedViewIncrementalBranchPlan(
 			sql := materializedViewIncrementalExprSQL(expr)
 			// Keep literal bytes intact. Lowercasing the formatted SQL makes
 			// distinct binary literals appear to be the same group expression.
-			groupBySQL[sql] = len(groups)
+			groupBySQL[sql] = append(groupBySQL[sql], len(groups))
 			groups = append(groups, materializedViewIncrementalGroup{Expression: sql})
 		}
 	}
@@ -194,11 +197,15 @@ func buildMaterializedViewIncrementalBranchPlan(
 			spec.Groups[i].OutputColumn = outputName
 			continue
 		}
-		if groupIdx, found := groupBySQL[materializedViewIncrementalExprSQL(selectExpr.Expr)]; found {
-			if spec.Groups[groupIdx].OutputColumn != "" {
+		exprSQL := materializedViewIncrementalExprSQL(selectExpr.Expr)
+		if positions, found := groupBySQL[exprSQL]; found {
+			// Consume matching groups in GROUP BY order. A projection that
+			// repeats an already bound group expression is not a group output.
+			if len(positions) == 0 {
 				return nil, nil, ""
 			}
-			spec.Groups[groupIdx].OutputColumn = outputName
+			spec.Groups[positions[0]].OutputColumn = outputName
+			groupBySQL[exprSQL] = positions[1:]
 			continue
 		}
 		if selectDistinct {
