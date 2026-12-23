@@ -2266,6 +2266,20 @@ func calcSamplingThreshold(ratio float64) uint64 {
 	return uint64(ratio * float64(math.MaxUint64))
 }
 
+// autoSamplingRatio samples a table only when more objects than the sampling
+// threshold are visible. The approximate count also holds the objects that a
+// merge has replaced, so a freshly merged small table could look large and miss
+// its smallest or largest keys in the sample (#35733).
+func autoSamplingRatio(req *updateStatsRequest) float64 {
+	ratio := calcSamplingRatio(req.approxObjectNum)
+	if ratio < 1.0 && req.partitionState != nil {
+		if few, err := req.partitionState.VisibleDataObjectsAtMost(req.ts, SamplingThreshold); err == nil && few {
+			return 1.0
+		}
+	}
+	return ratio
+}
+
 // calcSamplingRatio calculates the sampling ratio based on object count.
 // Sample count = clamp(sqrt(objectCount), MinSampleObjects, MaxSampleObjects)
 func calcSamplingRatio(approxObjectNum int64) float64 {
@@ -2314,7 +2328,7 @@ func collectTableStats(
 		samplingRatio = 1.0
 	default:
 		// "auto" or empty: use default logic
-		samplingRatio = calcSamplingRatio(req.approxObjectNum)
+		samplingRatio = autoSamplingRatio(req)
 	}
 
 	isSampling := samplingRatio < 1.0

@@ -433,6 +433,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		RollupFilter:           node.RollupFilter,
 		RecursiveUnionDistinct: node.RecursiveUnionDistinct,
 		RecursiveDedupKey:      slices.Clone(node.RecursiveDedupKey),
+		LateGroupFetch:         node.LateGroupFetch,
 		FilterIsBarrier:        node.FilterIsBarrier,
 		QueryPublicationRef:    node.QueryPublicationRef,
 		PartitionByCount:       node.PartitionByCount,

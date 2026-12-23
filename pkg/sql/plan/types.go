@@ -475,6 +475,7 @@ type QueryBuilder struct {
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
 	discardedExistenceAggs  map[[2]int32]bool
+	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}
@@ -905,6 +906,9 @@ type OptimizerHints struct {
 	// rollupSort: 1 forces the sort rollup path, 2 forces the legacy hash/
 	// grouping-set path, and 0 selects using the ROLLUP cost model.
 	rollupSort int
+	// lateGroupFetch: non-zero keeps the wide group columns of a table in
+	// GROUP BY instead of reading them after ORDER BY ... LIMIT.
+	lateGroupFetch int
 }
 
 // cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
