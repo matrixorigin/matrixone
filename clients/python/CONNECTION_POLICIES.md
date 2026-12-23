@@ -28,7 +28,9 @@ and passes its driver connect timeout. `AsyncClient.execute()` applies query_tim
 to the full call (pool wait, execution, fetch and transaction completion).
 Cancellation propagates and SQLAlchemy releases/invalidates the interrupted
 connection. This is a client deadline, not a guaranteed server-side KILL operation.
-Independently managed Session calls retain their own transaction/deadline scope.
+Each SDK `AsyncSession.execute()` and `execute_driver()` call uses the client's
+`query_timeout` independently. The surrounding transaction has no combined
+deadline. Let a timeout exit the session context so it can roll back and close.
 
 A timed-out write can have an unknown commit outcome. Reconcile before retry;
 TimeoutError or cancellation is not proof of rollback. No automatic retry is added.

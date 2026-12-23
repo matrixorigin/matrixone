@@ -211,6 +211,19 @@ class BasePubSubManager:
             comments=row[7] if len(row) > 7 else None,
         )
 
+    def _find_subscription(self, result, name):
+        # SHOW SUBSCRIPTIONS can include publications without a local database.
+        key = name.lower()
+        normalized = None
+        for row in rows_from_result(result):
+            if row[6] == name:
+                return self._row_to_subscription(row)
+            if row[6] == key:
+                normalized = row
+        if normalized is not None:
+            return self._row_to_subscription(normalized)
+        raise PubSubError(f"Subscription '{name}' not found")
+
     def _row_to_subscription(self, row: tuple) -> Subscription:
         """Convert database row to Subscription object"""
         return Subscription(
@@ -452,9 +465,9 @@ class PubSubManager(BasePubSubManager):
 
     def drop_subscription(self, name: str) -> bool:
         """Drop a subscription database, refusing ordinary databases."""
-        self.get_subscription(name)
+        subscription = self.get_subscription(name)
         try:
-            sql = f"DROP DATABASE {sql_identifier(name, force=True)}"
+            sql = f"DROP DATABASE {sql_identifier(subscription.sub_name, force=True)}"
             result = self._get_executor().execute(sql)
             return result is not None
         except Exception as e:
@@ -463,21 +476,8 @@ class PubSubManager(BasePubSubManager):
     def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name"""
         try:
-            # SHOW SUBSCRIPTIONS doesn't support WHERE clause
-            sql = "SHOW SUBSCRIPTIONS"
-            result = self._get_executor().execute(sql)
-
-            rows = rows_from_result(result)
-            if not rows:
-                raise PubSubError(f"Subscription '{name}' not found")
-
-            # Find subscription with matching name
-            for row in rows:
-                if row[6] == name:  # sub_name is in 7th column (index 6)
-                    return self._row_to_subscription(row)
-
-            raise PubSubError(f"Subscription '{name}' not found")
-
+            result = self._get_executor().execute("SHOW SUBSCRIPTIONS")
+            return self._find_subscription(result, name)
         except Exception as e:
             raise PubSubError(f"Failed to get subscription '{name}': {e}") from e
 
@@ -638,9 +638,9 @@ class AsyncPubSubManager(BasePubSubManager):
 
     async def drop_subscription(self, name: str) -> bool:
         """Drop a subscription database, refusing ordinary databases."""
-        await self.get_subscription(name)
+        subscription = await self.get_subscription(name)
         try:
-            sql = f"DROP DATABASE {sql_identifier(name, force=True)}"
+            sql = f"DROP DATABASE {sql_identifier(subscription.sub_name, force=True)}"
             result = await self._get_executor().execute(sql)
             return result is not None
         except Exception as e:
@@ -649,21 +649,8 @@ class AsyncPubSubManager(BasePubSubManager):
     async def get_subscription(self, name: str) -> Subscription:
         """Get subscription by name asynchronously"""
         try:
-            # SHOW SUBSCRIPTIONS doesn't support WHERE clause
-            sql = "SHOW SUBSCRIPTIONS"
-            result = await self._get_executor().execute(sql)
-
-            rows = rows_from_result(result)
-            if not rows:
-                raise PubSubError(f"Subscription '{name}' not found")
-
-            # Find subscription with matching name
-            for row in rows:
-                if row[6] == name:  # sub_name is in 7th column (index 6)
-                    return self._row_to_subscription(row)
-
-            raise PubSubError(f"Subscription '{name}' not found")
-
+            result = await self._get_executor().execute("SHOW SUBSCRIPTIONS")
+            return self._find_subscription(result, name)
         except Exception as e:
             raise PubSubError(f"Failed to get subscription '{name}': {e}")
 
