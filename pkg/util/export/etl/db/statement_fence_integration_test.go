@@ -83,10 +83,14 @@ func TestStatementFenceIntegration(t *testing.T) {
 		require.NoError(t, err)
 		return tx
 	}
+	fenceTableID := func(row []string) string {
+		return strconv.FormatUint((1<<62)+256+uint64(statementFenceShard(row[0])), 10)
+	}
 	awaitBlocked := func(t *testing.T, row []string, ch <-chan error) string {
 		// Observe the waiter on this shard, rather than inferring it from a
 		// timeout that could expire before the competing goroutine runs.
-		tableID := strconv.FormatUint((1<<62)+256+uint64(statementFenceShard(row[0])), 10)
+		// mo_locks() reports the holder in txn_id and the waiter in lock_wait.
+		tableID := fenceTableID(row)
 		waitCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
 		ticker := time.NewTicker(20 * time.Millisecond)
@@ -99,7 +103,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 			}
 			var waiterID string
 			err := db.QueryRowContext(waitCtx,
-				"SELECT COALESCE(MIN(txn_id), '') FROM mo_locks() WHERE table_id = ? AND lock_wait <> ''", tableID).Scan(&waiterID)
+				"SELECT COALESCE(MIN(lock_wait), '') FROM mo_locks() l WHERE table_id = ? AND lock_wait <> ''", tableID).Scan(&waiterID)
 			require.NoError(t, err)
 			if waiterID != "" {
 				return waiterID
@@ -137,13 +141,20 @@ func TestStatementFenceIntegration(t *testing.T) {
 		require.Error(t, <-done)
 
 		// The failed first acquisition had no successful lock-table binding.
-		// Client cancellation may return before the server removes its waiter.
+		// Client cancellation may return before the server removes its waiter,
+		// so poll until the observed waiter leaves this shard while the holder
+		// still owns the fence.
+		tableID := fenceTableID(row)
 		require.Eventually(t, func() bool {
-			var locks int
+			var waiters int
 			err := db.QueryRowContext(ctx,
-				"SELECT count(*) FROM mo_locks() WHERE txn_id = ?", waiterID).Scan(&locks)
-			return err == nil && locks == 0
+				"SELECT count(*) FROM mo_locks() l WHERE table_id = ? AND lock_wait = ?", tableID, waiterID).Scan(&waiters)
+			return err == nil && waiters == 0
 		}, 5*time.Second, 20*time.Millisecond)
+		var holders int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT count(*) FROM mo_locks() l WHERE table_id = ? AND txn_id <> ''", tableID).Scan(&holders))
+		require.NotZero(t, holders, "holder must still own the fence after the waiter is removed")
 
 		require.NoError(t, tx.Commit())
 		require.NoError(t, merge(ctx, row, eof))
