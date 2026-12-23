@@ -1,0 +1,93 @@
+set @saved_mode_35135 = @@session.sql_mode;
+set session sql_mode = '';
+show variables like 'max\_allowed\_packet';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+show global variables like 'interactive\_timeout';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+interactive_timeout  ¦  86400
+show collation like 'utf8mb4\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show variables like 'max_allowed_packet';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+show global variables like 'interactive_timeout';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+interactive_timeout  ¦  86400
+show collation like 'utf8mb4_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation like '%4\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation like 'utf8mb4\%';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like 'utf8mb4\_bix';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like 'utf8mb4\\\\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like 'utf8mb4_bin\\';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like 'utf8mb4______ai_ci';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_0900_ai_ci  ¦  utf8mb4  ¦  255  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation like 'utf8mb4%';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_0900_ai_ci  ¦  utf8mb4  ¦  255  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_unicode_ci  ¦  utf8mb4  ¦  224  ¦    ¦  Yes  ¦  8  ¦  PAD SPACE
+show collation;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+binary  ¦  binary  ¦  63  ¦  YES  ¦  Yes  ¦  1  ¦  NO PAD  𝄀
+utf8_bin  ¦  utf8  ¦  83  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8_general_ci  ¦  utf8  ¦  33  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8_unicode_ci  ¦  utf8  ¦  192  ¦    ¦  Yes  ¦  8  ¦  PAD SPACE  𝄀
+utf8mb4_0900_ai_ci  ¦  utf8mb4  ¦  255  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_unicode_ci  ¦  utf8mb4  ¦  224  ¦    ¦  Yes  ¦  8  ¦  PAD SPACE
+prepare pv_35135 from 'show variables like ''max\_allowed\_packet''';
+execute pv_35135;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+prepare pc_35135 from 'show collation like ''utf8mb4\_bin''';
+execute pc_35135;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+set session sql_mode = 'NO_BACKSLASH_ESCAPES';
+show variables like 'max\_allowed\_packet';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+show global variables like 'interactive\_timeout';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+show collation like 'utf8mb4\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like '%4\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+execute pv_35135;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+execute pc_35135;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation like 'utf8mb4%';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_0900_ai_ci  ¦  utf8mb4  ¦  255  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE  𝄀
+utf8mb4_unicode_ci  ¦  utf8mb4  ¦  224  ¦    ¦  Yes  ¦  8  ¦  PAD SPACE
+set session sql_mode = '';
+show variables like 'max\_allowed\_packet';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+show collation like 'utf8mb4\_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+execute pv_35135;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+execute pc_35135;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+deallocate prepare pv_35135;
+deallocate prepare pc_35135;
+set session sql_mode = @saved_mode_35135;
