@@ -785,6 +785,12 @@ A full model loaded by `session.query(Model).first()` or `.all()` participates i
 the session identity map. Changes are flushed on commit. Projections and
 historical snapshot reads stay outside that identity map.
 
+Bulk updates and deletes through `session.query(Model)` flush pending work first.
+On success, the SDK expires loaded instances of that mapping (including aliases)
+because SQL predicates and limits can select arbitrary rows. In async code,
+await a fresh query or `session.refresh(obj)` before reading expired attributes.
+For raw SQL writes, manage ORM refresh explicitly.
+
 Iteration, `fetchone()`, `fetchmany()` and `fetchall()` share one forward-only
 position on SDK result sets. Use `result.rows` to revisit the buffered rows.
 

@@ -115,10 +115,22 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             rows = result.fetchall()
             return rows[0][0] if rows else 0
 
+    async def _execute_current(self, sql, params):
+        mapper = self._mutation_mapper()
+        if mapper is None:
+            return await self._execute(sql, params)
+        from ._connection_options import query_deadline
+
+        async with query_deadline(self.client.query_timeout):
+            await self.transaction_wrapper.flush()
+            result = await self._execute(sql, params)
+            self._invalidate_mapper(mapper)
+            return result
+
     async def execute(self) -> Any:
         """Execute the query based on its type"""
         sql, params = self._build_current_sql()
-        return await self._execute(sql, params)
+        return await self._execute_current(sql, params)
 
     async def explain(self, verbose=False):
         """Explain the current statement, including UPDATE/DELETE when supported."""
@@ -129,4 +141,4 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         """Execute EXPLAIN ANALYZE; mutations can modify data."""
         sql, params = self._build_current_sql()
         prefix = 'EXPLAIN ANALYZE VERBOSE ' if verbose else 'EXPLAIN ANALYZE '
-        return await self._execute(prefix + sql, params)
+        return await self._execute_current(prefix + sql, params)

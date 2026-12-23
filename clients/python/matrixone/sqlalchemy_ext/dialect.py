@@ -31,6 +31,7 @@ from sqlalchemy.dialects.mysql.base import (
 
 from .vector_type import VectorType, VectorPrecision
 from .._local_infile import _physical_driver
+from .._sql_literals import INDEX_COLUMNS, index_columns
 
 
 class _Vecf32Type(VectorType):
@@ -108,7 +109,8 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
     def _parse_constraints(self, line):
         match = re.fullmatch(
             r'\s*(?:KEY\s+(?P<vector>`(?:``|[^`])+`)\s+USING\s+(?P<algo>ivfflat|hnsw)'
-            r'|FULLTEXT\s+(?P<text>`(?:``|[^`])+`))\s*\((?P<columns>.+?)\)\s*(?P<options>.*?)\s*,?\s*',
+            rf'|FULLTEXT\s+(?P<text>`(?:``|[^`])+`))\s*\(\s*(?P<columns>{INDEX_COLUMNS})\s*\)'
+            r'\s*(?P<options>.*?)\s*,?\s*',
             line,
             re.I,
         )
@@ -117,7 +119,7 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
         name = match['vector'] or match['text']
         spec = dict(
             name=name[1:-1].replace('``', '`'),
-            columns=self._parse_keyexprs(match['columns']),
+            columns=[(column, None, '') for column in index_columns(match['columns'])],
             type=None if match['algo'] else 'FULLTEXT',
             parser=None,
         )

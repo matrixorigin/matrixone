@@ -771,15 +771,15 @@ def test_search_index_and_enum_clone(client):
     source, clone = name('source_'), name('clone_')
     engine = client.get_sqlalchemy_engine()
     client.execute(
-        f"CREATE TABLE {source} (id BIGINT PRIMARY KEY, v vecf32(2), body TEXT, "
+        f"CREATE TABLE {source} (id BIGINT PRIMARY KEY, `v)x` vecf32(2), body TEXT, "
         r"e ENUM('UP','O''Brien','Back\\slash','Back\\''quote'), "
         r"s SET('UP','O''Brien','Back\\slash','Back\\''quote'))"
     )
-    client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(v) lists=2 op_type 'vector_l2_ops'")
-    client.execute(f"CREATE INDEX vh USING hnsw ON {source}(v) M 16 EF_SEARCH 64 op_type 'vector_l2_ops'")
+    client.execute(f"CREATE INDEX vi USING ivfflat ON {source}(`v)x`) lists=2 op_type 'vector_l2_ops'")
+    client.execute(f"CREATE INDEX vh USING hnsw ON {source}(`v)x`) M 16 EF_SEARCH 64 op_type 'vector_l2_ops'")
     client.execute(f"CREATE FULLTEXT INDEX ft ON {source}(body) WITH PARSER ngram")
     indexes = sa.inspect(engine).get_indexes(source)
-    assert {i['name']: i['column_names'] for i in indexes} == {'vi': ['v'], 'vh': ['v'], 'ft': ['body']}
+    assert {i['name']: i['column_names'] for i in indexes} == {'vi': ['v)x'], 'vh': ['v)x'], 'ft': ['body']}
     table = sa.Table(source, sa.MetaData(), autoload_with=engine)
     assert table.c.e.type.enums == ['UP', "O'Brien", r'Back\slash', r"Back\'quote"]
     assert {i.name for i in table.indexes} == {'vi', 'vh', 'ft'}
@@ -827,3 +827,14 @@ def test_index_detail_after_use(client, server):
     finally:
         client.execute('USE ' + server['database'])
         client.execute('DROP DATABASE ' + db)
+
+
+def test_privilege_wildcard_scope(client, server):
+    role = name('reader_')
+    client.execute('CREATE ROLE ' + role)
+    try:
+        scope = server['database'] + '.*'
+        client.account.grant_privilege('SELECT', 'TABLE', scope, to_role=role)
+        client.account.revoke_privilege('SELECT', 'TABLE', scope, from_role=role)
+    finally:
+        client.execute('DROP ROLE ' + role)

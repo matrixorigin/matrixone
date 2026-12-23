@@ -80,6 +80,18 @@ def sql_identifier(name, qualified=False, *, force=False) -> str:
     return '.'.join(quoted)
 
 
+# SHOW CREATE uses doubled backticks. Delimiters inside names are data.
+INDEX_IDENTIFIER = r'(?:`(?:``|[^`])+`|[A-Za-z_][\w$]*)'
+INDEX_COLUMNS = rf'{INDEX_IDENTIFIER}(?:\s*,\s*{INDEX_IDENTIFIER})*'
+
+
+def index_columns(text):
+    return [
+        token[1:-1].replace('``', '`') if token.startswith('`') else token
+        for token in re.findall(INDEX_IDENTIFIER, text)
+    ]
+
+
 def identifier_parts(name, qualified=False, *, preserve_quoting=False, max_parts=2):
     """Normalize complete legacy quoted names, never trailing SQL fragments."""
     if not isinstance(name, str):

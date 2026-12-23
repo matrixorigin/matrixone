@@ -25,11 +25,23 @@ from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
 from matrixone.exceptions import AccountError
-from ._sql_literals import sql_object_name
+from ._sql_literals import identifier_parts, sql_identifier
 from ._utils import rows_from_result
 
 if TYPE_CHECKING:
     from matrixone.client import Client
+
+
+def _privilege_target(name):
+    """Only unquoted stars in privilege scopes are wildcards."""
+    parts = identifier_parts(name, qualified=True, preserve_quoting=True)
+
+    def wildcard(part):
+        return part == '*' and not getattr(part, 'quote', False)
+
+    if len(parts) == 2 and wildcard(parts[0]) and not wildcard(parts[1]):
+        raise ValueError('Invalid wildcard privilege scope')
+    return '.'.join('*' if wildcard(part) else sql_identifier(part, force=True) for part in parts)
 
 
 @dataclass
@@ -738,7 +750,7 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = to_user if to_user else to_role
 
-            obj = sql_object_name(object_name, qualified=True, force=True)
+            obj = _privilege_target(object_name)
             sql = f"GRANT {privilege} ON {object_type} {obj} TO {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 
@@ -761,7 +773,7 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = from_user if from_user else from_role
 
-            obj = sql_object_name(object_name, qualified=True, force=True)
+            obj = _privilege_target(object_name)
             sql = f"REVOKE {privilege} ON {object_type} {obj} FROM {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 

@@ -71,7 +71,14 @@ import math
 import numbers
 import asyncio
 from dataclasses import dataclass
-from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
+from ._sql_literals import (
+    INDEX_IDENTIFIER,
+    INDEX_COLUMNS,
+    index_columns,
+    sql_identifier,
+    sql_literal,
+    substitute_parameters,
+)
 
 from typing import Any, Dict, List, Optional
 from .exceptions import QueryError
@@ -263,7 +270,7 @@ class PineconeCompatibleIndex:
 
     def _parse_index_info(self, create_sql, *, for_upsert=False):
         info = dict(algorithm=None, metric='l2', dimensions=None, parameters={})
-        identifier = r'(?:`(?:``|[^`])+`|[A-Za-z_][\w$]*)'
+        identifier = INDEX_IDENTIFIER
         column_name = self.vector_column
         vector_pattern = (
             r'(?:`'
@@ -278,12 +285,14 @@ class PineconeCompatibleIndex:
             if match:
                 info['dimensions'] = int(match.group(1))
         patterns = [
-            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(([^)]+)\)\s*([^,\n]*)',
+            r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(\s*(' + INDEX_COLUMNS + r')\s*\)\s*([^,\n]*)',
             r'CREATE\s+(?:VECTOR\s+)?INDEX\s+'
             + identifier
             + r'\s+ON\s+'
             + identifier
-            + r'\s*\(([^)]+)\)\s+USING\s+(\w+)\s*(?:WITH\s*\(([^)]+)\))?',
+            + r'\s*\(\s*('
+            + INDEX_COLUMNS
+            + r')\s*\)\s+USING\s+(\w+)\s*(?:WITH\s*\(([^)]+)\))?',
         ]
         candidates = []
         for number, pattern in enumerate(patterns):
@@ -296,7 +305,7 @@ class PineconeCompatibleIndex:
                     columns, algorithm = algorithm, columns
                 if algorithm.lower() not in ('ivf', 'ivfflat', 'hnsw'):
                     continue
-                indexed = [value.strip().strip('`').replace('``', '`') for value in columns.split(',')]
+                indexed = index_columns(columns)
                 if len(indexed) != 1 or indexed[0].lower() != column_name.lower():
                     continue
                 params = params or ''

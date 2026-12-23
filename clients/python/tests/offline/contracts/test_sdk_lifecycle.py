@@ -216,3 +216,51 @@ async def test_cancellation_at_last_write_prevents_context_commit(tmp_path):
         assert (await client.execute('SELECT count(*) FROM writes')).scalar() == 0
     finally:
         await client._engine.dispose()
+
+
+def test_session_bulk_write_order_and_rollback():
+    client = Client()
+    client._engine = sa.create_engine('sqlite://')
+    item = model(client.Base)
+    client.create_all()
+    with client.session() as session:
+        session.add_all([item(id=1, value=10), item(id=2, value=30)])
+    with client.session() as session:
+        obj = session.query(item).filter_by(id=1).one()
+        other = session.query(item).filter_by(id=2).one()
+        other.value = 31
+        session.query(item).filter_by(id=1).update(value=20).execute()
+        again = session.query(item).filter_by(id=1).one()
+        assert again is obj and again.value == 20
+        again.value += 1
+    with client.session() as session:
+        obj = session.get(item, 1)
+        assert obj.value == 21 and session.get(item, 2).value == 31
+        session.query(item).filter_by(id=1).delete()
+        assert session.get(item, 1) is None
+        session.rollback()
+        assert session.get(item, 1).value == 21
+    client._engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_session_bulk_write_order():
+    client = AsyncClient()
+    client._engine = create_async_engine('sqlite+aiosqlite://')
+    item = model(client.Base)
+    try:
+        await client.create_all()
+        async with client.session() as session:
+            obj = item(id=1, value=10)
+            session.add(obj)
+            await session.query(item).filter_by(id=1).update(value=20).execute()
+            again = await session.query(item).first()
+            assert again is obj and again.value == 20
+            again.value += 1
+        async with client.session() as session:
+            obj = await session.get(item, 1)
+            assert obj.value == 21
+            await session.query(item).filter_by(id=1).delete()
+            assert await session.get(item, 1) is None
+    finally:
+        await client._engine.dispose()

@@ -55,6 +55,11 @@ async def test_async_catalog_names():
         ('db.order', '`db`.`order`'),
         ('`d.b`.`a``b`', '`d.b`.`a``b`'),
         ('plain', '`plain`'),
+        ('*', '*'),
+        ('*.*', '*.*'),
+        ('db.*', '`db`.*'),
+        ('`d.b`.*', '`d.b`.*'),
+        ('db.`*`', '`db`.`*`'),
     ],
 )
 def test_privilege_targets(name, expected):

@@ -39,3 +39,18 @@ def test_upsert_eligibility_is_column_specific_and_independent_of_search_metric(
     assert handle._parse_index_info(mixed, for_upsert=True)['algorithm'] == 'ivfflat'
     with pytest.raises(ValueError, match='different metrics'):
         handle._parse_index_info(mixed)
+
+
+def test_search_indexes_share_quoted_column_grammar():
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    parser = MatrixOneDialect()._tabledef_parser
+    key = "KEY `vi` USING ivfflat (`v),``x`) lists = 2 op_type 'vector_cosine_ops'"
+    sql = f"CREATE TABLE `t` (`v),``x` vecf32(2), {key})"
+    _, vector = parser._parse_constraints('  ' + key + ',')
+    assert [col[0] for col in vector['columns']] == ['v),`x']
+    info = PineconeCompatibleIndex(None, 't', 'v),`x')._parse_index_info(sql)
+    assert (info['metric'], info['dimensions']) == ('cosine', 2)
+    _, text = parser._parse_constraints(' FULLTEXT `ft`(`a)b`, `c,d`) WITH PARSER ngram')
+    assert [col[0] for col in text['columns']] == ['a)b', 'c,d']
+    assert text['parser'] == 'ngram'

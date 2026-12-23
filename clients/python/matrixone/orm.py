@@ -1018,6 +1018,38 @@ class BaseMatrixOneQuery:
         else:
             return self.client.execute(sql, params)
 
+    def _mutation_mapper(self):
+        if (
+            self.transaction_wrapper is None
+            or not self._is_sqlalchemy_model
+            or self._query_type not in ('UPDATE', 'DELETE')
+        ):
+            return None
+        from sqlalchemy import inspect
+
+        return inspect(self.model_class).mapper.base_mapper
+
+    def _invalidate_mapper(self, mapper):
+        # The builder supports SQL predicates, ORDER BY and LIMIT that cannot
+        # be evaluated in Python. Keep identity and let SQLAlchemy reload rows.
+        session = self.transaction_wrapper
+        from sqlalchemy import inspect
+
+        for obj in session.identity_map.values():
+            state = inspect(obj)
+            if state.mapper.base_mapper is mapper and state.persistent:
+                session.expire(obj)
+
+    def _execute_current(self, sql, params):
+        mapper = self._mutation_mapper()
+        if mapper is None:
+            return self._execute(sql, params)
+        # Textual DML bypasses ORM autoflush and synchronize_session.
+        self.transaction_wrapper.flush()
+        result = self._execute(sql, params)
+        self._invalidate_mapper(mapper)
+        return result
+
     def _build_current_sql(self):
         builders = {
             'SELECT': '_build_sql',
@@ -1479,8 +1511,7 @@ class BaseMatrixOneQuery:
     def delete(self) -> Any:
         """Execute DELETE operation"""
         self._query_type = "DELETE"
-        sql, params = self._build_delete_sql()
-        return self._execute(sql, params)
+        return self.execute()
 
     @statement_compilation
     def _build_delete_sql(self) -> tuple[str, List[Any]]:
@@ -1829,7 +1860,7 @@ class MatrixOneQuery(BaseMatrixOneQuery):
     def execute(self) -> Any:
         """Execute the query based on its type"""
         sql, params = self._build_current_sql()
-        return self._execute(sql, params)
+        return self._execute_current(sql, params)
 
     def to_sql(self) -> str:
         """
@@ -1951,7 +1982,7 @@ class MatrixOneQuery(BaseMatrixOneQuery):
         else:
             explain_sql = f"EXPLAIN ANALYZE {sql}"
 
-        return self._execute(explain_sql, params)
+        return self._execute_current(explain_sql, params)
 
     def _get_export_manager(self):
         """Get the appropriate export manager for current context (sync/async, transaction/non-transaction)"""
