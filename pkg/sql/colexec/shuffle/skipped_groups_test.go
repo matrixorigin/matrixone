@@ -113,9 +113,7 @@ func TestLocalShuffleKeepsSkippedGroups(t *testing.T) {
 		children[i].Free(parent, false, nil)
 		arg.Release()
 	}
-	for _, vec := range skipped {
-		vec.Free(mp)
-	}
+	// The shuffle has freed the keys.
 	require.Zero(t, mp.CurrNB())
 }
 

@@ -491,7 +491,10 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 
 		start := time.Now()
 		if scan, ok := shuffle.GetChildren(0).(colexec.SkippedGroupKeys); ok {
-			shuffle.countSkippedGroups(scan.TakeSkippedGroupKeys())
+			if keys := scan.TakeSkippedGroupKeys(); keys != nil {
+				shuffle.countSkippedGroups(keys)
+				keys.Free(keys.MPool())
+			}
 		}
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
@@ -943,7 +946,7 @@ func (shuffle *Shuffle) TakeSkippedGroups() int64 {
 // the rows of their batch are published: with a row, a bucket's consumer can
 // also take the count of all groups dropped before it.
 func (shuffle *Shuffle) countSkippedGroups(keys *vector.Vector) {
-	if keys == nil || keys.Length() == 0 {
+	if keys.Length() == 0 {
 		return
 	}
 	partition := bucketSelections{sels: shuffle.clearSels()}

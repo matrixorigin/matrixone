@@ -49,9 +49,9 @@ const (
 )
 
 type groupHavingState struct {
-	keep    bitmap.Bitmap  // rows to keep, from the scan's output pool
-	keys    *vector.Vector // keys of the groups dropped from the batch
-	hasKeys bool           // keys belongs to the last batch and was not taken yet
+	keep    bitmap.Bitmap  // rows to keep, only allocated during applyGroupHaving
+	keys    *vector.Vector // keys of the groups dropped from the last batch, until taken
+	keyRoom int            // number of keys of the last batch
 	groups  int64          // groups dropped and not taken yet, without SendKeys
 	off     bool           // no memory for keep
 	active  bool           // the last trial or batch dropped enough
@@ -65,7 +65,7 @@ type groupHavingState struct {
 // the batch are the rows the aggregation gets.
 func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	s := &tableScan.ctr.having
-	s.hasKeys = false
+	s.freeKeys()
 	if s.off {
 		return nil
 	}
@@ -86,14 +86,16 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	if count < 3 || !plainRows(key, count) || arg != nil && !plainRows(arg, count) {
 		return nil
 	}
+	// The step holds no memory between batches, apart from the keys until the
+	// parent has taken them: nothing else in the statement may run out of memory
+	// because of it.
+	defer s.keep.Free()
 	if s.keep.MPool() != mp {
-		s.keep.Free()
 		s.keep.Init(mp)
 	}
 	if err := s.keep.InitWithSize(int64(count), mp); err != nil {
 		// The statement can do without the step.
 		s.off = true
-		s.rest()
 		return nil
 	}
 
@@ -115,13 +117,14 @@ func (tableScan *TableScan) applyGroupHaving(proc *process.Process) error {
 	}
 	_, dropped, groups, ok := s.selectGroups(cond, key, arg, count, keysMP)
 	if !ok || tooFewDropped(dropped, count) {
+		s.freeKeys()
 		s.rest()
 		return nil
 	}
 	s.active, s.pause = true, 0
 	s.dropped += int64(dropped)
 	if keysMP != nil {
-		s.hasKeys = true
+		s.keyRoom = groups
 	} else {
 		s.groups += int64(groups)
 	}
@@ -138,10 +141,7 @@ func tooFewDropped(dropped, rows int) bool {
 	return 4*dropped < groupHavingMinDropQuarters*rows
 }
 
-// rest passes the next batches without a look. The step only keeps memory while
-// it drops rows, so that a scan it does not help needs no more than without it.
 func (s *groupHavingState) rest() {
-	s.free()
 	s.active = false
 	s.pause = min(max(2*s.pause, groupHavingFirstPause), groupHavingMaxPause)
 	s.skip = s.pause
@@ -158,12 +158,7 @@ func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vec
 		bounds [groupHavingRuns + 1]int32 // first row of each run, then the end of the last one
 		pass   [groupHavingRuns]bool
 	)
-	if s.keys != nil && (keysMP == nil || s.keys.MPool() != keysMP) {
-		s.freeKeys()
-	}
-	if s.keys != nil {
-		s.keys.CleanOnlyData()
-	} else if keysMP != nil {
+	if keysMP != nil {
 		s.keys = vector.NewVec(*key.GetType(), keysMP)
 	}
 	for start := 0; start < count; {
@@ -204,7 +199,12 @@ func (s *groupHavingState) selectGroups(cond *RunCondition, key, arg *vector.Vec
 // addKeys appends the first key of each run that does not pass.
 func (s *groupHavingState) addKeys(key *vector.Vector, first []int32, pass []bool, failed int, mp *mpool.MPool) error {
 	n := s.keys.Length()
-	if err := s.keys.PreExtend(failed, mp); err != nil {
+	room := failed
+	if n == 0 {
+		// Mostly the next batch has about as many: allocate once.
+		room = max(failed, s.keyRoom+s.keyRoom/8)
+	}
+	if err := s.keys.PreExtend(room, mp); err != nil {
 		return err
 	}
 	s.keys.SetLength(n + failed)
@@ -246,16 +246,12 @@ func (tableScan *TableScan) TakeSkippedGroups() int64 {
 
 // TakeSkippedGroupKeys implements colexec.SkippedGroupKeys.
 func (tableScan *TableScan) TakeSkippedGroupKeys() *vector.Vector {
-	s := &tableScan.ctr.having
-	if !s.hasKeys {
-		return nil
-	}
-	s.hasKeys = false
-	return s.keys
+	keys := tableScan.ctr.having.keys
+	tableScan.ctr.having.keys = nil
+	return keys
 }
 
 func (s *groupHavingState) freeKeys() {
-	s.hasKeys = false
 	if s.keys != nil {
 		s.keys.Free(s.keys.MPool())
 		s.keys = nil
@@ -320,10 +316,6 @@ func (tableScan *TableScan) resetGroupHaving() {
 		stats.AddExtraStat("ScanHavingDroppedRows", s.dropped)
 	}
 	s.off, s.active, s.skip, s.pause, s.tested, s.dropped = false, false, 0, 0, 0, 0
-	s.hasKeys, s.groups = false, 0
-}
-
-func (s *groupHavingState) free() {
-	s.keep.Free()
+	s.keyRoom, s.groups = 0, 0
 	s.freeKeys()
 }

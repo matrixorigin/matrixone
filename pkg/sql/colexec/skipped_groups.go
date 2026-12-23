@@ -34,7 +34,7 @@ type SkippedGroupCounter interface {
 // local shuffle, which has to count the groups for each of its buckets.
 type SkippedGroupKeys interface {
 	// TakeSkippedGroupKeys returns the keys of the groups left out of the batch
-	// that the last Call returned, or nil. The operator owns the vector and
-	// overwrites it in its next Call.
+	// that the last Call returned, or nil. The caller frees the vector, from
+	// the vector's own pool, before it allocates memory for the batch.
 	TakeSkippedGroupKeys() *vector.Vector
 }

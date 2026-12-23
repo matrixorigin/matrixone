@@ -59,7 +59,7 @@ func newHavingScan(t *testing.T, proc *process.Process, limit int64) *TableScan 
 	scan.Reader = &keyRunTestReader{runs: true}
 	scan.GroupHaving = &GroupHaving{Cond: cond}
 	t.Cleanup(func() {
-		scan.ctr.having.free()
+		scan.ctr.having.freeKeys()
 		if scan.ctr.buf != nil {
 			scan.ctr.buf.Clean(proc.Mp())
 			scan.ctr.buf = nil
@@ -145,6 +145,7 @@ func TestGroupHavingKeepsExactlyTheOpenAndPassingGroups(t *testing.T) {
 		// The parent gets the keys or the number, once.
 		if sent := scan.TakeSkippedGroupKeys(); scan.GroupHaving.SendKeys && len(skipped) > 0 {
 			require.Equal(t, skipped, vector.MustFixedColNoTypeCheck[int64](sent))
+			sent.Free(sent.MPool())
 			skipped = nil
 		} else {
 			require.Nil(t, sent)
@@ -276,21 +277,40 @@ func TestGroupHavingMemory(t *testing.T) {
 	require.True(t, scan.ctr.having.off)
 
 	mp.Free(rest)
-	scan.resetGroupHaving()
-	require.NoError(t, scan.applyGroupHaving(proc))
-	require.Equal(t, 2, scan.ctr.buf.RowCount())
-	used := account.Snapshot().Used - before
-	require.Positive(t, used)
-	require.LessOrEqual(t, used, uint64(4096))
 
-	// Memory for some of the keys only: the batch passes, and nothing stays
-	// allocated that the next batches might need.
+	// Batches that lose rows, stay whole or are not looked at leave nothing
+	// allocated that the next read might need. The keys go with their reader.
+	for _, sendKeys := range []bool{false, true} {
+		scan.resetGroupHaving()
+		scan.GroupHaving.SendKeys = sendKeys
+		for _, input := range []struct {
+			runs  bool
+			value int64
+			left  int
+		}{{true, 0, 2}, {true, 0, 2}, {false, 0, rows}, {true, 0, 2}, {true, 99, rows}, {true, 0, rows}} {
+			for i := range values {
+				values[i] = input.value
+			}
+			scan.Reader = &keyRunTestReader{runs: input.runs}
+			scan.ctr.buf.Clean(mp)
+			scan.ctr.buf = nil
+			scan.setHavingInput(t, proc, keys, values, -1)
+			before := account.Snapshot().Used
+			require.NoError(t, scan.applyGroupHaving(proc))
+			require.Equal(t, input.left, scan.ctr.buf.RowCount())
+			sent := scan.TakeSkippedGroupKeys()
+			require.Equal(t, sendKeys && input.left == 2, sent != nil)
+			if sent != nil {
+				require.Equal(t, rows-2, sent.Length())
+				require.Greater(t, account.Snapshot().Used, before)
+				sent.Free(sent.MPool())
+			}
+			require.Equal(t, before, account.Snapshot().Used)
+		}
+	}
+
+	// Memory for some of the keys only: the batch passes whole.
 	scan.resetGroupHaving()
-	scan.ctr.having.free()
-	scan.GroupHaving.SendKeys = true
-	scan.ctr.buf.Clean(mp)
-	scan.ctr.buf = nil
-	scan.setHavingInput(t, proc, keys, values, -1)
 	before = account.Snapshot().Used
 	rest, err = mp.Alloc(int(1<<20-before-24<<10), true)
 	require.NoError(t, err)
@@ -302,14 +322,12 @@ func TestGroupHavingMemory(t *testing.T) {
 	require.Equal(t, held, account.Snapshot().Used)
 	mp.Free(rest)
 
-	// The same while the step rests.
+	// Keys that nobody takes go with the next batch or the execution.
 	scan.resetGroupHaving()
-	pass, ok := NewRunCondition(RunMax, 1, 0, RunGreater, bigDecimal(big.NewInt(-1)), 0)
-	require.True(t, ok)
-	scan.GroupHaving.Cond = pass
 	require.NoError(t, scan.applyGroupHaving(proc))
-	require.Positive(t, scan.ctr.having.skip)
-	require.Equal(t, before, account.Snapshot().Used)
+	require.Equal(t, 2, scan.ctr.buf.RowCount())
+	require.Greater(t, account.Snapshot().Used, before)
+	scan.resetGroupHaving()
 	require.Equal(t, before, account.Snapshot().Used)
 	scan.ctr.buf.Clean(mp)
 	scan.ctr.buf = nil
