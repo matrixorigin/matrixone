@@ -998,26 +998,37 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 		left, lok := astExpr.Left.(*tree.NumVal)
 		right, rok := astExpr.Right.(*tree.NumVal)
 		if lok && rok && left.Kind() == tree.Int && right.Kind() == tree.Int && b.builder != nil && b.builder.compCtx != nil {
+			b.builder.hasUntrackedSessionDependency = true
 			scale := int32(4)
 			if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
-				if n, ok := v.(int64); ok && n >= 0 && n <= 18 {
+				if n, ok := v.(int64); ok && n >= 0 && n <= 30 {
 					scale = int32(n)
 				}
 			}
-			resultType := Type{Id: int32(types.T_decimal128), Width: 20 + scale, Scale: scale}
+			resultType := Type{Id: int32(types.T_decimal128), Width: min(38, 20+scale), Scale: scale}
 			divisor, divisorNegative := integerLiteralMagnitude(right)
 			if divisor.B0_63 != 0 {
 				dividend, dividendNegative := integerLiteralMagnitude(left)
-				// Scaling an integer by up to 18 decimal places is exact in
-				// Decimal128. Divide (and round) only once at the output scale.
+				// A scaled uint64 may need 50 digits even when its quotient
+				// fits DECIMAL(38, scale). Round once, before narrowing.
 				scaled, err := dividend.Scale(scale)
 				if err != nil {
 					return nil, err
 				}
-				quotient, err := scaled.Div128(divisor)
+				wide, err := scaled.Div256(divisor)
 				if err != nil {
 					return nil, err
 				}
+				if scale > 18 {
+					limit, err := (types.Decimal256{B0_63: 1}).Scale(38)
+					if err != nil {
+						return nil, err
+					}
+					if wide.Compare(limit) >= 0 {
+						return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
+					}
+				}
+				quotient := types.Decimal128{B0_63: wide.B0_63, B64_127: wide.B64_127}
 				if dividendNegative != divisorNegative {
 					quotient = quotient.Minus()
 				}
@@ -1059,13 +1070,13 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	return nil, moerr.NewNYIf(b.GetContext(), "'%v' operator", astExpr.Op.ToString())
 }
 
-func integerLiteralMagnitude(literal *tree.NumVal) (types.Decimal128, bool) {
+func integerLiteralMagnitude(literal *tree.NumVal) (types.Decimal256, bool) {
 	v, _ := literal.Uint64()
 	negative := literal.ValType == tree.P_int64 && int64(v) < 0
 	if negative {
 		v = -v
 	}
-	return types.Decimal128{B0_63: v}, negative
+	return types.Decimal256{B0_63: v}, negative
 }
 
 func isNumericBinaryOp(op tree.BinaryOp) bool {

@@ -4097,6 +4097,7 @@ func (builder *QueryBuilder) buildValueScan(
 // DROP DEFAULT removes the implicit default without prohibiting explicit NULL.
 func (builder *QueryBuilder) insertColumnDefault(col *plan.ColDef) (*Expr, error) {
 	if col.Default.GetDefaultDropped() && !builder.isInsertIgnore && !col.Typ.AutoIncr {
+		builder.hasUntrackedSessionDependency = true
 		mode, err := builder.compCtx.ResolveVariable("sql_mode", true, false)
 		if err != nil {
 			return nil, err

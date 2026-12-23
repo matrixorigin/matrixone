@@ -91,6 +91,84 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestSessionDependentPlansAcrossRequests(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(t *testing.T, statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		exec(t, "create database session_bound_plans")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists session_bound_plans")
+			require.NoError(t, err)
+		}()
+		exec(t, "use session_bound_plans")
+		exec(t, "create table src(id int)")
+		exec(t, "insert into src values (7)")
+
+		// Separate text requests with identical SQL exercise the plan cache.
+		// A tableless SELECT or INSERT VALUES would bypass it via VALUE_SCAN.
+		t.Run("precision", func(t *testing.T) {
+			for _, tc := range []struct {
+				scale int
+				want  string
+			}{
+				{2, "0.33"},
+				{8, "0.33333333"},
+				{19, "0.3333333333333333333"},
+				{30, "0.333333333333333333333333333333"},
+			} {
+				exec(t, fmt.Sprintf("set session div_precision_increment=%d", tc.scale))
+				var id int
+				var quotient string
+				require.NoError(t, conn.QueryRowContext(ctx, "select id, 1/3 from src").Scan(&id, &quotient))
+				require.Equal(t, 7, id)
+				require.Equal(t, tc.want, quotient)
+			}
+		})
+		t.Run("precision limits", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=30")
+			// The first coefficient reaches 10^38; the second exceeds 128 bits.
+			var boundary, large float64
+			var zeroDivisor sql.NullString
+			row := conn.QueryRowContext(ctx, "select 100000000/1, 1000000000/1, 1/0 from src")
+			require.NoError(t, row.Scan(&boundary, &large, &zeroDivisor))
+			require.Equal(t, 100000000.0, boundary)
+			require.Equal(t, 1000000000.0, large)
+			require.False(t, zeroDivisor.Valid)
+		})
+		t.Run("strict mode", func(t *testing.T) {
+			exec(t, "create table dst(id int, v int default 7)")
+			exec(t, "alter table dst alter column v drop default")
+			const insert = "insert into dst(id) select id from src"
+			exec(t, "set session sql_mode=''")
+			exec(t, insert)
+			exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
+			_, err := conn.ExecContext(ctx, insert)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.Equal(t, uint16(1364), mysqlErr.Number)
+			var count, nonNull int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*), count(v) from dst").Scan(&count, &nonNull))
+			require.Equal(t, 1, count)
+			require.Zero(t, nonNull)
+		})
+	})
+}
+
 func TestDatabaseContextAcrossStatements(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
