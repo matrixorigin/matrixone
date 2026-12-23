@@ -14288,6 +14288,65 @@ func TestShowVariablesWherePreparedMarker(t *testing.T) {
 	require.True(t, escMarker)
 }
 
+func TestShowLikeEscapedWildcards(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+	originalMode, err := ses.GetSessionSysVar("sql_mode")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", originalMode))
+	})
+
+	rows := func(sql string) [][]interface{} {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().Data
+	}
+
+	cases := []struct {
+		sql, name                    string
+		wantDefault, wantNoBackslash []string
+	}{
+		{`show variables like 'max\_allowed\_packet'`, "session escaped underscore", []string{"max_allowed_packet"}, []string{}},
+		{`show variables like 'max_allowed_packet'`, "session ordinary exact", []string{"max_allowed_packet"}, []string{"max_allowed_packet"}},
+		{`show collation like 'utf8mb4\_bin'`, "collation escaped underscore", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like '%4\_bin'`, "prior-percent backtracking", []string{"utf8mb4_bin"}, []string{}},
+		{`show collation like 'utf8mb4\%'`, "escaped percent nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4\_bix'`, "escaped underscore nonmatch", []string{}, []string{}},
+		{`show collation like 'utf8mb4%'`, "ordinary percent", []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+		{`show collation`, "no LIKE", []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}, []string{"binary", "utf8_bin", "utf8_general_ci", "utf8_unicode_ci", "utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci"}},
+	}
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES", ""} {
+		require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", mode))
+		for _, tc := range cases {
+			gotRows := rows(tc.sql)
+			gotNames := make([]string, 0, len(gotRows))
+			for _, row := range gotRows {
+				gotNames = append(gotNames, row[0].(string))
+			}
+			want := tc.wantDefault
+			if mode == "NO_BACKSLASH_ESCAPES" {
+				want = tc.wantNoBackslash
+			}
+			require.Equal(t, want, gotNames, "%s in mode %q", tc.name, mode)
+		}
+	}
+}
+
 // The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL
 // predicate: an untyped NULL or a false number selects no rows, a true
 // number selects every row, as in a query's WHERE.
