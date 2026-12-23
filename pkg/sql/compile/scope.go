@@ -606,6 +606,16 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	startedPreScopeCount := 0
 	probeErrs := newProbeErrors(s, c.addr)
 	defer probeErrs.release()
+	// Which scopes read a running sink is read here, before any of them runs:
+	// a running scope changes its own topology, so it must not be walked later.
+	readsSink := readsLiveSink(s)
+	var branchReadsSink []bool
+	if s.LazyPreScopes {
+		branchReadsSink = make([]bool, len(s.PreScopes))
+		for i, branch := range s.PreScopes {
+			branchReadsSink[i] = readsLiveSink(branch)
+		}
+	}
 	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
@@ -639,7 +649,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			// the unsubmitted scope through the ordinary start-failure cleanup so
 			// that receiver has a terminal signal to drain.
 			claimedPreScopes[i] = true
-			cause = cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+			cause = cleanUnstartedScopeTree(scope, cause, c.isPrepare, &wg)
 			if completions != nil {
 				completions[i].finish(newScopeRunResult(cause, scope))
 			}
@@ -654,7 +664,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// initialization here would rebuild DOP clones' filters concurrently.
 		if initErr := s.initLazyPreScope(scope, c); initErr != nil {
 			initErr = cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
-			s.cancelMergeSiblingsOnError(initErr)
+			s.cancelStepsOnError(c, readsSink, initErr)
 			publishPreScopeResult(i, newScopeRunResult(initErr, scope))
 			return initErr
 		}
@@ -680,7 +690,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					buildFailed.Store(true)
 				}
 				if !probeErrs.hold(scope, err) {
-					s.cancelMergeSiblingsOnError(err)
+					s.cancelStepsOnError(c, readsSink, err)
 				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
@@ -689,13 +699,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
 			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
-			s.cancelMergeSiblingsOnError(submitPreScope)
+			s.cancelStepsOnError(c, readsSink, submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
 		return submitPreScope
 	}
 
 	// step 1.
+	retireUnstarted := func() {}
 	if s.LazyPreScopes {
 		if len(s.PreScopes) < 2 || len(s.RemoteReceivRegInfos) != 0 {
 			err = moerr.NewInternalErrorNoCtx("invalid lazy union all scope topology")
@@ -708,21 +719,27 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			return installErr
 		}
 		defer clearStarter()
-		defer func() {
+		retireUnstarted = func() {
 			cause := context.Cause(s.Proc.Ctx)
 			if cause == nil {
 				cause = context.Canceled
 			}
+			readers := &wg
+			if err != nil && !process.IsPipelineCancellationError(err) {
+				readers = nil // a branch failed after the stop
+			}
+			defer wg.Wait()
 			for i := range claimedPreScopes {
 				if !claimedPreScopes[i] {
 					claimedPreScopes[i] = true
-					cleanupErr := cleanScopeTreeWithStartFail(s.PreScopes[i], cause, c.isPrepare)
+					cleanupErr := cleanUnstartedScopeTree(s.PreScopes[i], cause, c.isPrepare, readers)
 					if err == nil && cleanupErr != nil && !process.IsPipelineCancellationError(cleanupErr) {
 						err = cleanupErr
 					}
 				}
 			}
-		}()
+		}
+		defer retireUnstarted()
 		// Submission failures are delivered through the first branch receiver,
 		// matching the ordinary MergeRun start-failure protocol.
 		if !deferFirst {
@@ -777,12 +794,24 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 
 	err = s.ParallelRun(c)
 	if err != nil {
-		return s.cancelMergeSiblingsOnError(err)
+		return s.cancelStepsOnError(c, readsSink, err)
 	}
 	// Lazy UNION ALL may activate more branches while ParallelRun consumes its
 	// input. Count only scopes actually submitted in this execution generation;
 	// later branches intentionally remain absent after an early LIMIT stop.
 	preScopeCount := startedPreScopeCount
+	if s.LazyPreScopes {
+		// A started branch that reads a sink returns when the producer ends, which
+		// sends to the unstarted branches too. Without such a branch they are
+		// retired last: a started one may still fail, and then the producer must
+		// not have run on.
+		for i := range claimedPreScopes {
+			if claimedPreScopes[i] && branchReadsSink[i] {
+				retireUnstarted()
+				break
+			}
+		}
+	}
 
 	// receive and check error from pre-scopes and remote scopes.
 	if remoteScopeCount == 0 {
@@ -800,14 +829,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		case result := <-preScopeResultReceiveChan:
 			err := probeErrs.resolve(result).err
 			if err != nil {
-				return s.cancelMergeSiblingsOnError(err)
+				return s.cancelStepsOnError(c, readsSink, err)
 			}
 			preScopeCount--
 
 		case result := <-notifyMessageResultReceiveChan:
 			result.clean(s.Proc, cleanupContext())
 			if result.err != nil {
-				return s.cancelMergeSiblingsOnError(result.err)
+				return s.cancelStepsOnError(c, readsSink, result.err)
 			}
 			remoteScopeCount--
 		}
@@ -851,6 +880,30 @@ func (s *Scope) cancelMergeSiblingsOnError(err error) error {
 	return err
 }
 
+// cancelStepsOnError is cancelMergeSiblingsOnError for a scope that may read what
+// another step sends. A reader that was stopped without a failure receives until
+// that step ends, and s waits for its readers before it returns err. So the steps
+// are canceled here already, and not only when Compile.runOnce gets err: the
+// query must not wait for a step, or report its later error instead. Such an err
+// always fails the query, because probeErrors holds none next to a running sink.
+// readsSink is readsLiveSink(s), read before s started.
+func (s *Scope) cancelStepsOnError(c *Compile, readsSink bool, err error) error {
+	if err != nil && !process.IsPipelineCancellationError(err) && readsSink {
+		for _, root := range c.scopes {
+			if root.Proc != nil && root.Proc.Cancel != nil {
+				root.Proc.Cancel(err)
+			}
+		}
+	}
+	return s.cancelMergeSiblingsOnError(err)
+}
+
+// readsRunningSink reports whether m receives what another step of the query
+// sends while it runs. Nothing is sent to a reader of a materialized sink.
+func readsRunningSink(m *merge.Merge) bool {
+	return m.SinkScan && m.MaterializedSource == nil
+}
+
 func assignLazyRemoteGeneration(scope *Scope, rootAddress string) {
 	counts := collectRemoteFragmentCounts([]*Scope{scope}, rootAddress)
 	executionID := uuid.Nil
@@ -878,6 +931,18 @@ func assignLazyRemoteGeneration(scope *Scope, rootAddress string) {
 // exist. Disable input waits, but still reset every operator to release owned
 // resources and publish the actual outcome to the containing scope's consumers.
 func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
+	return cleanUnstartedScopeTree(sp, fail, isPrepare, nil)
+}
+
+// cleanUnstartedScopeTree is cleanScopeTreeWithStartFail for a tree that may have
+// been stopped without a failure. A sink scan in it, such as a reader of a
+// recursive CTE, has a producer that exists and is not stopped with the tree: it
+// runs in another step of the query and would block for good on an edge that
+// nobody reads. So after such a stop the scan's scope is cleaned like one that
+// had started, which receives until the producer ends. That runs in readers,
+// because readers of one producer have to receive at the same time. After a
+// failure the query cancels the producer, and nothing is received.
+func cleanUnstartedScopeTree(sp *Scope, fail error, isPrepare bool, readers *sync.WaitGroup) error {
 	if sp == nil {
 		return fail
 	}
@@ -889,14 +954,19 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 	}
 	result := fail
 	for _, preScope := range sp.PreScopes {
-		childErr := cleanScopeTreeWithStartFail(preScope, fail, isPrepare)
+		childErr := cleanUnstartedScopeTree(preScope, fail, isPrepare, readers)
 		if result == nil && childErr != nil && !process.IsPipelineCancellationError(childErr) {
 			result = childErr
 		}
 	}
 	fail = resolveSenderPipelineError(sp, result)
+	receives := false
 	_ = vm.HandleAllOp(sp.RootOp, func(_ vm.Operator, op vm.Operator) error {
 		if m, ok := op.(*merge.Merge); ok {
+			if readers != nil && fail == nil && readsRunningSink(m) {
+				receives = true
+				return m.Prepare(sp.Proc)
+			}
 			m.DisableReceiverWaitForStartFailure(sp.Proc)
 		}
 		return nil
@@ -905,7 +975,11 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 		sp.publishUnstartedOutputEnds()
 	}
 	p := pipeline.New(0, nil, sp.RootOp)
-	p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
+	if receives {
+		readers.Go(func() { p.Cleanup(sp.Proc, false, isPrepare, nil) })
+	} else {
+		p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
+	}
 	return fail
 }
 

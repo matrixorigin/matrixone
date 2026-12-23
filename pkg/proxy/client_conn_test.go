@@ -2933,6 +2933,49 @@ func Test_connectToBackend_PropagatesCacheAuthenticationRejection(t *testing.T) 
 	require.Equal(t, codeAuthFailed, getErrorCode(err))
 }
 
+func Test_connectToBackend_DumpProgramName(t *testing.T) {
+	for _, program := range []string{"mysqldump", "mo-dump", "mysql"} {
+		t.Run(program, func(t *testing.T) {
+			cc, cleanup := createNewClientConn(t)
+			defer cleanup()
+			client := cc.(*clientConn)
+			local, remote := net.Pipe()
+			defer local.Close()
+			defer remote.Close()
+			client.mysqlProto.UseConn(&writeCountingConn{Conn: local})
+
+			caps := frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION | frontend.CLIENT_CONNECT_ATTRS
+			payload := makeMinimalClientHandshakeResp(1, caps)[frontend.PacketHeaderLength:]
+			const key = "program_name"
+			payload = append(payload, byte(len(key)+len(program)+2), byte(len(key)))
+			payload = append(payload, key...)
+			payload = append(payload, byte(len(program)))
+			payload = append(payload, program...)
+			client.handshakePack = &frontend.Packet{Payload: payload}
+			_, err := client.mysqlProto.HandleHandshake(context.Background(), payload)
+			require.NoError(t, err)
+			require.Equal(t, program, client.mysqlProto.GetConnectAttrs()[key])
+
+			fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+			cached := &shortHandshakeServerConn{
+				mockServerConn: newMockServerConn(nil),
+				connResponse:   makeOKPacket(8)[4:],
+			}
+			client.router = &shortHandshakeRouter{response: makeOKPacket(8), sc: fresh}
+			client.connCache = &mockConnCache{popFn: func(cacheKey, uint32, []byte, []byte) ServerConn {
+				return cached
+			}}
+			got, err := client.connectToBackend("")
+			require.NoError(t, err)
+			if program == "mysqldump" {
+				require.Same(t, fresh, got)
+			} else {
+				require.Same(t, cached, got)
+			}
+		})
+	}
+}
+
 func Test_connectToBackend_SkipCacheWhenPluginRouterEnabled(t *testing.T) {
 	cache := &popCountConnCache{}
 	cc, cleanup := createNewClientConn(t)
