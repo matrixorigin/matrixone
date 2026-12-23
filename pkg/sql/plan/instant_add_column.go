@@ -18,7 +18,46 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+// IsImplicitInstantAddCandidate filters syntax before the frontend reserves
+// bounded unlock capacity. Catalog and execution checks still belong to ALTER.
+func IsImplicitInstantAddCandidate(stmt *tree.AlterTable) bool {
+	if stmt == nil || stmt.PartitionOption != nil || !pureAlterAddColumns(stmt.Options) {
+		return false
+	}
+	for _, opt := range stmt.Options {
+		switch v := opt.(type) {
+		case *tree.AlterOptionAlgorithm:
+			if strings.ToUpper(v.Type) != "DEFAULT" {
+				return false
+			}
+		case *tree.AlterAddCol:
+			if v.Position != nil && v.Position.Typ != tree.ColumnPositionNone {
+				return false
+			}
+			for _, attr := range v.Column.Attributes {
+				switch a := attr.(type) {
+				case *tree.AttributeNull:
+					if !a.Is {
+						return false
+					}
+				case *tree.AttributeDefault:
+					if !isNullAstExpr(a.Expr) {
+						return false
+					}
+				case *tree.AttributeComment:
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
 
 type forceCopyAddColumnContextKey struct{}
 

@@ -49,7 +49,6 @@ type textExecuteFallbackSnapshot struct {
 	rewritePolicy              *rewritePolicySnapshot
 	parserSQLMode              string
 	useParserSQLMode           bool
-	isInternalInput            bool
 	sameStatementAuthorization bool
 }
 
@@ -69,45 +68,12 @@ type binaryExecuteFallbackSnapshot struct {
 type instantAddCopyFallbackState struct {
 	ses                 *Session
 	origReqCtx          context.Context
-	origInput           *UserInput
 	defaultDatabase     string
 	nextTxnIsolation    pbtxn.TxnIsolation
 	hasNextTxnIsolation bool
 	isBinaryExecute     bool
 	text                textExecuteFallbackSnapshot
 	binary              binaryExecuteFallbackSnapshot
-}
-
-// isInstantAddColumnFallbackCandidateStmt reports whether stmt is an ALTER
-// TABLE statement with at least one ADD COLUMN clause that may take the
-// implicit INSTANT path (i.e. no explicit non-DEFAULT ALGORITHM override and
-// no partition option).
-func isInstantAddColumnFallbackCandidateStmt(stmt tree.Statement) bool {
-	alterStmt, ok := stmt.(*tree.AlterTable)
-	if !ok || alterStmt == nil || alterStmt.PartitionOption != nil {
-		return false
-	}
-	hasAddCol := false
-	for _, opt := range alterStmt.Options {
-		switch v := opt.(type) {
-		case *tree.AlterAddCol:
-			if v != nil {
-				hasAddCol = true
-			}
-		case *tree.AlterTableAddColumnClause:
-			if v != nil && len(v.NewColumns) > 0 {
-				hasAddCol = true
-			}
-		case *tree.AlterOptionAlgorithm:
-			if v != nil && v.Type != "" && !strings.EqualFold(v.Type, "DEFAULT") {
-				// Explicit ALGORITHM=INSTANT must error (never silently fall back
-				// to COPY); explicit ALGORITHM=COPY/INPLACE never enters implicit
-				// INSTANT execution.
-				return false
-			}
-		}
-	}
-	return hasAddCol
 }
 
 func clonePrepareStmtBinaryParams(prepareStmt *PrepareStmt) (
@@ -207,46 +173,37 @@ func captureInstantAddCopyFallbackState(
 	ses FeSession,
 	execCtx *ExecCtx,
 ) (*instantAddCopyFallbackState, bool) {
-	if execCtx == nil || ses == nil || ses.IsDerivedStmt() || ses.IsBackgroundSession() {
-		return nil, false
-	}
 	userSes, ok := ses.(*Session)
-	if !ok || userSes == nil || execCtx.inMigration {
+	if !ok || userSes == nil || execCtx == nil || execCtx.stmt == nil || execCtx.cw == nil {
 		return nil, false
 	}
-	if execCtx.stmt == nil || execCtx.cw == nil {
+	effectiveStmt := execCtx.effectiveTxnStatement
+	effectiveDefaultDB := execCtx.effectiveTxnDefaultDatabase
+	if effectiveStmt == nil {
+		var err error
+		effectiveStmt, effectiveDefaultDB, err = effectiveStatementForTxn(execCtx.reqCtx, userSes, execCtx.stmt)
+		if err != nil {
+			return nil, false
+		}
+	}
+	alterStmt, ok := effectiveStmt.(*tree.AlterTable)
+	if !ok || !plan2.IsImplicitInstantAddCandidate(alterStmt) {
 		return nil, false
 	}
-	if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
+	if !isTopLevelClientStatement(userSes, execCtx, execCtx.input) ||
+		!userSes.GetFromRealUser() || userSes.GetIsInternal() || userSes.IsBackgroundSession() ||
+		plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
 		return nil, false
 	}
-
 	txnHandler := userSes.GetTxnHandler()
-	if txnHandler == nil || txnHandler.IsShareTxn() || txnHandler.InActiveTxn() {
-		return nil, false
-	}
-	if txnHandler.OptionBitsIsSet(OPTION_BEGIN | OPTION_NOT_AUTOCOMMIT) {
+	if txnHandler == nil || txnHandler.IsShareTxn() || txnHandler.InActiveTxn() ||
+		txnHandler.OptionBitsIsSet(OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
 		return nil, false
 	}
 	autocommit, err := autocommitValue(userSes)
 	if err != nil || !autocommit {
 		return nil, false
 	}
-
-	effectiveStmt := execCtx.effectiveTxnStatement
-	effectiveDefaultDB := execCtx.effectiveTxnDefaultDatabase
-	if effectiveStmt == nil {
-		effectiveStmt, effectiveDefaultDB, err = effectiveStatementForTxn(
-			execCtx.reqCtx, userSes, execCtx.stmt,
-		)
-		if err != nil || effectiveStmt == nil {
-			return nil, false
-		}
-	}
-	if !isInstantAddColumnFallbackCandidateStmt(effectiveStmt) {
-		return nil, false
-	}
-	alterStmt := effectiveStmt.(*tree.AlterTable)
 	defaultDBForTempCheck := effectiveDefaultDB
 	if defaultDBForTempCheck == "" {
 		defaultDBForTempCheck = userSes.GetDatabaseName()
@@ -259,19 +216,18 @@ func captureInstantAddCopyFallbackState(
 	state := &instantAddCopyFallbackState{
 		ses:                 userSes,
 		origReqCtx:          execCtx.reqCtx,
-		origInput:           execCtx.input,
 		defaultDatabase:     userSes.GetDatabaseName(),
 		nextTxnIsolation:    nextIso,
 		hasNextTxnIsolation: hasNextIso,
 	}
 
-	if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
+	if execCtx.input.isBinaryProtExecute {
 		stmtName := execCtx.input.stmtName
 		if stmtName == "" {
 			return nil, false
 		}
 		prepareStmt := execCtx.prepareStmt
-		if prepareStmt == nil || !strings.EqualFold(prepareStmt.Name, stmtName) {
+		if prepareStmt == nil || prepareStmt.Name != stmtName {
 			prepareStmt, err = userSes.GetPrepareStmt(execCtx.reqCtx, stmtName)
 			if err != nil || prepareStmt == nil {
 				return nil, false
@@ -302,7 +258,7 @@ func captureInstantAddCopyFallbackState(
 	} else {
 		remapDb = maps.Clone(execCtx.remapDb)
 	}
-	if rawSQL == "" && execCtx.input != nil && len(execCtx.cws) <= 1 {
+	if rawSQL == "" && len(execCtx.cws) <= 1 {
 		rawSQL = execCtx.input.getSql()
 	}
 	if rawSQL == "" {
@@ -312,18 +268,14 @@ func captureInstantAddCopyFallbackState(
 		return nil, false
 	}
 
-	textSnap := textExecuteFallbackSnapshot{
-		rawSQL:  rawSQL,
-		remapDb: remapDb,
+	state.text = textExecuteFallbackSnapshot{
+		rawSQL:                     rawSQL,
+		remapDb:                    remapDb,
+		rewritePolicy:              execCtx.input.rewritePolicy,
+		parserSQLMode:              execCtx.input.parserSQLMode,
+		useParserSQLMode:           execCtx.input.useParserSQLMode,
+		sameStatementAuthorization: execCtx.input.sameStatementAuthorization,
 	}
-	if execCtx.input != nil {
-		textSnap.rewritePolicy = execCtx.input.rewritePolicy
-		textSnap.parserSQLMode = execCtx.input.parserSQLMode
-		textSnap.useParserSQLMode = execCtx.input.useParserSQLMode
-		textSnap.isInternalInput = execCtx.input.isInternalInput
-		textSnap.sameStatementAuthorization = execCtx.input.sameStatementAuthorization
-	}
-	state.text = textSnap
 	return state, true
 }
 
@@ -352,16 +304,6 @@ func normalizeInstantAddCopyFallbackError(ctx context.Context, err error) error 
 	if !plan2.IsInstantAddCopyFallback(err) {
 		return err
 	}
-	if ctx != nil {
-		return moerr.NewTxnNeedRetry(ctx)
-	}
-	return moerr.NewTxnNeedRetryNoCtx()
-}
-
-func instantAddCopyFallbackDeferredUnlockError(
-	ctx context.Context,
-	status lockservice.BoundedUnlockStatus,
-) error {
 	if ctx != nil {
 		return moerr.NewTxnNeedRetry(ctx)
 	}
@@ -440,7 +382,6 @@ func rebuildInstantAddCopyFallbackWrapper(
 			remapDb:                    maps.Clone(state.text.remapDb),
 			parserSQLMode:              state.text.parserSQLMode,
 			useParserSQLMode:           state.text.useParserSQLMode,
-			isInternalInput:            state.text.isInternalInput,
 			sameStatementAuthorization: state.text.sameStatementAuthorization,
 		}
 		t2Input.genHash()
@@ -553,11 +494,6 @@ func executeStmtWithWorkspaceAndInstantAddFallback(
 		return err
 	}
 
-	// Clear stale reference to T1's aborted TxnOperator on proc before T2 setup.
-	if execCtx.proc != nil {
-		execCtx.proc.Base.TxnOperator = nil
-	}
-
 	finalizeWithoutT2 := func(finalErr error) error {
 		recordSuppressedFallbackTerminalError(origReqCtx, userSes, execCtx, finalErr)
 		return finalErr
@@ -578,7 +514,7 @@ func executeStmtWithWorkspaceAndInstantAddFallback(
 			"skipping instant add copy fallback because T1 bounded unlock did not complete inline",
 			zap.String("unlock_status", unlockStatus.String()),
 		)
-		return finalizeWithoutT2(instantAddCopyFallbackDeferredUnlockError(origReqCtx, unlockStatus))
+		return finalizeWithoutT2(normalizeInstantAddCopyFallbackError(origReqCtx, err))
 	}
 
 	if origReqCtx != nil {

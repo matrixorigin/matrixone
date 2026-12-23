@@ -17,12 +17,16 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -44,6 +48,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -90,10 +95,13 @@ func (w *fallbackTestWrapper) SetExplainBuffer(*bytes.Buffer) {}
 func (w *fallbackTestWrapper) GetLoadTag() bool               { return false }
 
 // fallbackStatusTxnOp extends testTxnOp with client.BoundedUnlockStatusProvider
-// for testing explicit BoundedUnlockFailed / BoundedUnlockNone terminal states.
+// to exercise the live write offset and independent rollback/unlock outcomes.
 type fallbackStatusTxnOp struct {
 	*testTxnOp
 	unlockStatus atomic.Uint32
+	workspace    *fallbackWorkspace
+	rollbackErr  error
+	unlockErr    error
 }
 
 var _ client.BoundedUnlockStatusProvider = (*fallbackStatusTxnOp)(nil)
@@ -106,13 +114,44 @@ func newFallbackStatusTxnOp(id byte, status lockservice.BoundedUnlockStatus) *fa
 		Mode:      txn.TxnMode_Pessimistic,
 		Isolation: txn.TxnIsolation_RC,
 	}
-	res := &fallbackStatusTxnOp{testTxnOp: op}
+	res := &fallbackStatusTxnOp{testTxnOp: op, workspace: &fallbackWorkspace{testWorkspace: op.wp}}
 	res.unlockStatus.Store(uint32(status))
 	return res
 }
 
 func (op *fallbackStatusTxnOp) LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus {
 	return lockservice.BoundedUnlockStatus(op.unlockStatus.Load())
+}
+
+type fallbackWorkspace struct {
+	*testWorkspace
+	offset uint64
+}
+
+func (w *fallbackWorkspace) WriteOffset() uint64 { return w.offset }
+
+func (op *fallbackStatusTxnOp) GetWorkspace() client.Workspace {
+	if op.workspace == nil {
+		return nil
+	}
+	return op.workspace
+}
+
+func (op *fallbackStatusTxnOp) Rollback(ctx context.Context) error {
+	if op.workspace != nil {
+		op.workspace.offset = 0
+	}
+	if err := op.testTxnOp.Rollback(ctx); err != nil {
+		return err
+	}
+	if op.rollbackErr != nil {
+		return errors.Join(op.rollbackErr, op.unlockErr)
+	}
+	return op.unlockErr
+}
+
+func (op *fallbackStatusTxnOp) RollbackFailedOnlyOnUnlock() bool {
+	return op.unlockErr != nil && op.rollbackErr == nil
 }
 
 func setupTwoCNFallbackSession(
@@ -122,6 +161,7 @@ func setupTwoCNFallbackSession(
 ) (*Session, func()) {
 	t.Helper()
 	ses := newTestSession(t, ctrl)
+	ses.SetFromRealUser(true)
 	ses.SetDatabaseName("testdb")
 
 	pu := getPu(ses.GetService())
@@ -557,7 +597,7 @@ func TestInstantAddCopyFallbackBinaryComStmtExecute(t *testing.T) {
 			defer cleanup()
 
 			reqCtx := defines.AttachAccountId(ctx, sysAccountID)
-			parsedAlter, err := mysql.ParseOne(reqCtx, "ALTER TABLE t1 ADD COLUMN c2 VARCHAR(32) DEFAULT 'ok'", 1)
+			parsedAlter, err := mysql.ParseOne(reqCtx, "ALTER TABLE t1 ADD COLUMN c2 VARCHAR(32) DEFAULT NULL", 1)
 			require.NoError(t, err)
 
 			// Seed binary protocol parameter state (non-null + NULL + longData marker)
@@ -568,7 +608,7 @@ func TestInstantAddCopyFallbackBinaryComStmtExecute(t *testing.T) {
 
 			prepStmt := &PrepareStmt{
 				Name:                "__mo_stmt_id_1",
-				Sql:                 "ALTER TABLE t1 ADD COLUMN c2 VARCHAR(32) DEFAULT 'ok'",
+				Sql:                 "ALTER TABLE t1 ADD COLUMN c2 VARCHAR(32) DEFAULT NULL",
 				PrepareStmt:         parsedAlter,
 				PreparePlan:         &plan.Plan{Plan: &plan.Plan_Dcl{Dcl: &plan.DataControl{Control: &plan.DataControl_Prepare{Prepare: &plan.Prepare{Name: "__mo_stmt_id_1", Plan: &plan.Plan{}}}}}},
 				defaultDatabase:     "bin_db",
@@ -815,17 +855,27 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 				require.Nil(t, ses.GetTxnHandler().GetTxn())
 				require.Equal(t, lockservice.BoundedUnlockDeferredQueued, ses.GetTxnHandler().LastBoundedUnlockStatus())
 
-				// Unblock remote unlock and wait for deferred sweeper to drain cleanly.
+				// Probe the exact row on its owner. Spare admission capacity says
+				// nothing about whether this transaction's lock has drained.
+				probe := func(id string) (error, error) {
+					txnID := []byte(id)
+					_, err := owner.Lock(ctx, tableID, [][]byte{{1}}, txnID, lock.LockOptions{
+						Granularity: lock.Granularity_Row,
+						Mode:        lock.LockMode_Exclusive,
+						Policy:      lock.WaitPolicy_FastFail,
+					})
+					return err, owner.Unlock(ctx, txnID, timestamp.Timestamp{})
+				}
+				lockErr, releaseErr := probe("before-release")
+				require.NoError(t, releaseErr)
+				require.ErrorIs(t, lockErr, lockservice.ErrLockConflict)
 				blocked.Store(false)
-				require.Eventually(t, func() bool {
-					probeCtx, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-					defer stop()
-					tok, acquireErr := lockservice.AcquireBoundedUnlock(probeCtx, origin)
-					if acquireErr != nil {
-						return false
-					}
-					tok.Release()
-					return true
+				var seq int
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					seq++
+					lockErr, releaseErr := probe(fmt.Sprintf("after-release-%d", seq))
+					require.NoError(c, releaseErr)
+					require.NoError(c, lockErr)
 				}, 10*time.Second, 50*time.Millisecond)
 			},
 			func(cfg *lockservice.Config) {
@@ -842,15 +892,24 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 	})
 
 	for _, tc := range []struct {
-		name   string
-		status lockservice.BoundedUnlockStatus
+		name                   string
+		status                 lockservice.BoundedUnlockStatus
+		offset                 uint64
+		rollbackErr, unlockErr error
 	}{
+		{name: "written workspace", status: lockservice.BoundedUnlockInlineReleased, offset: 1},
+		{name: "deferred with error", status: lockservice.BoundedUnlockDeferredQueued, unlockErr: errors.New("deferred unlock")},
+		{name: "failed with error", status: lockservice.BoundedUnlockFailed, unlockErr: errors.New("failed unlock")},
+		{name: "independent failure", status: lockservice.BoundedUnlockInlineReleased, rollbackErr: errors.New("rollback")},
+		{name: "rollback error and queued timeout", status: lockservice.BoundedUnlockDeferredQueued, rollbackErr: errors.New("workspace")},
+		{name: "rollback and unlock errors", status: lockservice.BoundedUnlockFailed, rollbackErr: errors.New("storage"), unlockErr: errors.New("unlock")},
 		{name: "BoundedUnlockFailed", status: lockservice.BoundedUnlockFailed},
 		{name: "BoundedUnlockNone", status: lockservice.BoundedUnlockNone},
 	} {
 		t.Run(tc.name+" never starts T2", func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			ses := newTestSession(t, ctrl)
+			ses.SetFromRealUser(true)
 			defer ses.Close()
 
 			pu := getPu(ses.GetService())
@@ -861,6 +920,8 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 			})
 
 			op := newFallbackStatusTxnOp(1, tc.status)
+			op.workspace.offset = tc.offset
+			op.rollbackErr, op.unlockErr = tc.rollbackErr, tc.unlockErr
 			txnClient := mock_frontend.NewMockTxnClient(ctrl)
 			txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil).Times(1)
 			pu.TxnClient = txnClient
@@ -899,9 +960,16 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 			execCtx.resper = ses.GetResponser()
 			ses.SetCmd(COM_QUERY)
 
+			counter := metric.StatementErrorsCounter(ses.GetTenantName(), sysAccountID, tree.QueryTypeDDL).(metric.Collector).CollectorToProm()
+			before := testutil.ToFloat64(counter)
 			err := doComQuery(ses, execCtx, &UserInput{sql: "ALTER TABLE t1 ADD COLUMN c2 INT"})
-			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+			require.Equal(t, before+1, testutil.ToFloat64(counter))
+			require.Nil(t, ses.GetTxnHandler().GetTxn())
+			if tc.rollbackErr != nil {
+				require.ErrorIs(t, err, tc.rollbackErr)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "got %v", err)
+			}
 			require.False(t, plan2.IsInstantAddCopyFallback(err))
 			require.Equal(t, int32(1), attempts.Load())
 			require.Equal(t, 1, op.rollbackCalls)
@@ -911,9 +979,29 @@ func TestInstantAddCopyFallbackDeferredAndFailedUnlockNeverStartT2(t *testing.T)
 }
 
 func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
+	t.Run("unavailable workspace blocks replay but still rolls back", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+		eng := mock_frontend.NewMockEngine(ctrl)
+		eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+		ses.txnHandler.storage = eng
+		op := newFallbackStatusTxnOp(1, lockservice.BoundedUnlockInlineReleased)
+		op.workspace = nil
+		ses.txnHandler.txnOp, ses.txnHandler.txnCtx = op, ctx
+		ec := newTestExecCtx(ctx, ctrl)
+		ec.ses, ec.stmt, ec.suppressFallbackRollbackAccounting = ses, &tree.AlterTable{}, true
+		err := finishTxnFunc(ses, plan2.ErrInstantAddCopyFallback, ec)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+		require.Equal(t, 1, op.rollbackCalls)
+		require.Nil(t, ses.txnHandler.GetTxn())
+	})
+
 	t.Run("single attempt cap stops when T2 also returns sentinel", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
+		ses.SetFromRealUser(true)
 		defer ses.Close()
 
 		pu := getPu(ses.GetService())
@@ -987,6 +1075,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	t.Run("explicit BEGIN transaction never restarts T2 and preserves active txn", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
+		ses.SetFromRealUser(true)
 		defer ses.Close()
 
 		pu := getPu(ses.GetService())
@@ -1052,6 +1141,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	t.Run("ordinary statements and non-eligible shapes pay zero overhead and keep txnUnlockWait=0", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
+		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.SetDatabaseName("testdb")
 		ses.AddTempTable("testdb", "tmp_tbl", "__mo_tmp_1")
@@ -1068,6 +1158,13 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 			"ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INSTANT",
 			"ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=INPLACE",
 			"ALTER TABLE tmp_tbl ADD COLUMN c2 INT",
+			"ALTER TABLE t1 ADD COLUMN c2 INT FIRST",
+			"ALTER TABLE t1 ADD COLUMN c2 INT AFTER c1",
+			"ALTER TABLE t1 ADD COLUMN c2 INT NOT NULL",
+			"ALTER TABLE t1 ADD COLUMN c2 INT DEFAULT 7",
+			"ALTER TABLE t1 ADD COLUMN c2 INT PRIMARY KEY",
+			"ALTER TABLE t1 ADD COLUMN c2 INT, DROP COLUMN c1",
+			"ALTER TABLE t1 ADD COLUMN c2 INT, ADD COLUMN c3 INT DEFAULT 1",
 		}
 		for _, sql := range nonCandidates {
 			stmt, err := mysql.ParseOne(reqCtx, sql, 1)
@@ -1078,12 +1175,19 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 			execCtx.ses = ses
 			execCtx.stmt = stmt
 			execCtx.cw = cw
-			execCtx.input = &UserInput{sql: sql}
-
-			state, eligible := captureInstantAddCopyFallbackState(ses, execCtx)
-			require.False(t, eligible, "statement should not be fallback-eligible: %s", sql)
-			require.Nil(t, state)
-			require.Zero(t, execCtx.txnUnlockWait)
+			// Prepared statements use the resolved inner AST for both protocols.
+			for _, input := range []*UserInput{
+				{sql: sql},
+				{sql: "EXECUTE s1"},
+				newBinaryExecuteUserInput("execute s1", &PrepareStmt{Name: "s1", PrepareStmt: stmt}, false),
+			} {
+				execCtx.input = input
+				execCtx.effectiveTxnStatement = stmt
+				state, eligible := captureInstantAddCopyFallbackState(ses, execCtx)
+				require.False(t, eligible, "statement should not be fallback-eligible: %s", sql)
+				require.Nil(t, state)
+				require.Zero(t, execCtx.txnUnlockWait)
+			}
 			cw.Free()
 			execCtx.Close()
 		}
@@ -1092,6 +1196,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 		for _, sql := range []string{
 			"ALTER TABLE t1 ADD COLUMN c2 INT",
 			"ALTER TABLE t1 ADD COLUMN c2 INT, ALGORITHM=DEFAULT",
+			"ALTER TABLE t1 ADD COLUMN c2 INT NULL DEFAULT NULL, ADD COLUMN c3 INT",
 		} {
 			stmt, err := mysql.ParseOne(reqCtx, sql, 1)
 			require.NoError(t, err, sql)
@@ -1107,6 +1212,23 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 			require.True(t, eligible, "statement should be fallback-eligible: %s", sql)
 			require.NotNil(t, state)
 			require.Equal(t, sql, state.text.rawSQL)
+
+			assertExcluded := func() {
+				t.Helper()
+				state, ok := captureInstantAddCopyFallbackState(ses, execCtx)
+				require.False(t, ok)
+				require.Nil(t, state)
+				require.Zero(t, execCtx.txnUnlockWait)
+			}
+			execCtx.input.isInternalInput = true
+			assertExcluded()
+			execCtx.input.isInternalInput = false
+			ses.isInternal = true
+			assertExcluded()
+			ses.isInternal = false
+			ses.SetFromRealUser(false)
+			assertExcluded()
+			ses.SetFromRealUser(true)
 
 			// Under autocommit=0, even a candidate ALTER ADD COLUMN is NOT eligible.
 			ses.GetTxnHandler().setAutocommitOffUnsafe()
@@ -1129,6 +1251,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 	t.Run("StatementInfo stays open across T1 fallback and ends once on T2 success", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
+		ses.SetFromRealUser(true)
 		defer ses.Close()
 
 		pu := getPu(ses.GetService())
@@ -1231,6 +1354,7 @@ func TestInstantAddCopyFallbackGuardsAndSingleAttemptCap(t *testing.T) {
 func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
+	ses.SetFromRealUser(true)
 	defer ses.Close()
 
 	baseCtx := defines.AttachAccountId(context.Background(), sysAccountID)
@@ -1299,6 +1423,7 @@ func TestForceCopyAddColumnPropagationInPlanningHelpers(t *testing.T) {
 	t.Run("multi-statement COM_QUERY rebuilds only the fallback ALTER statement", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
+		ses.SetFromRealUser(true)
 		defer ses.Close()
 		ses.ruleCache = map[string]string{}
 		ses.GetResponser().SetU32(CAPABILITY, ses.GetResponser().GetU32(CAPABILITY)|CLIENT_MULTI_STATEMENTS)

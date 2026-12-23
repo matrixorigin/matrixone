@@ -87,11 +87,40 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback || rejectedFirstRename ||
 		isErrorRollbackWholeTxn(execErr) ||
 		sessionRollsBackTxnOnError(ses, execErr)
+	// Rollback discards the workspace. Only a live, unwritten T1 can be
+	// replayed, regardless of how the ADD reached us (SQL or EXECUTE).
+	var t1 TxnOperator
+	canRestart := false
+	if suppressFallbackAccounting {
+		t1 = ses.GetTxnHandler().GetTxn()
+		if t1 != nil {
+			ws := t1.GetWorkspace()
+			canRestart = ws != nil && ws.WriteOffset() == 0
+		}
+	}
 	txnErr := ses.GetTxnHandler().Rollback(execCtx)
-	if txnErr != nil {
-		if suppressFallbackAccounting {
+	if suppressFallbackAccounting {
+		if execCtx.proc != nil {
+			execCtx.proc.Base.TxnOperator = nil
+		}
+		if txnErr != nil {
+			// A failed or queued unlock alone is retryable. Never mask an
+			// independent rollback failure, even if unlock also failed.
+			status := ses.GetTxnHandler().LastBoundedUnlockStatus()
+			outcome, ok := t1.(interface{ RollbackFailedOnlyOnUnlock() bool })
+			if ok && outcome.RollbackFailedOnlyOnUnlock() &&
+				(status == lockservice.BoundedUnlockDeferredQueued || status == lockservice.BoundedUnlockFailed) {
+				ses.Error(execCtx.reqCtx, txnErr.Error())
+				txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+			}
+		} else if !canRestart {
+			txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+		}
+		if txnErr != nil {
 			incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
 		}
+	}
+	if txnErr != nil {
 		ses.Error(execCtx.reqCtx, execErr.Error())
 		// A nested fatal error may already have sealed the cleanup owner. Keep
 		// the original typed failure for the client instead of masking it with
@@ -1619,7 +1648,8 @@ func (th *TxnHandler) rollbackUnsafe(
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafeBeforeRollbackWithTxn)
 		execCtx.ses.SetTxnId(th.txnOp.Txn().ID)
 		tempTxnKey := tempTableTxnKey(th.txnOp)
-		haveDDL := th.txnOp.GetWorkspace().GetHaveDDL()
+		ws := th.txnOp.GetWorkspace()
+		haveDDL := ws != nil && ws.GetHaveDDL()
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})
