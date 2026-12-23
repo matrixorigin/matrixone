@@ -39,7 +39,8 @@ func foreignTVFTestCols() []*plan.ColDef {
 	}
 	return []*plan.ColDef{
 		mk("id", types.T_int64),
-		mk("name", types.T_varchar),
+		// TVF schemas specify a string type without a width.
+		{Name: "name", Typ: plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetType(types.T_varchar))}},
 		mk("score", types.T_int64),
 	}
 }
@@ -76,6 +77,7 @@ func TestForeignTVFReaderSQLDialect(t *testing.T) {
 
 	ids := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])
 	require.Equal(t, []int64{1, 2, 3}, ids[:3])
+	require.Equal(t, "alice", bat.Vecs[1].GetStringAt(0))
 	require.Equal(t, "bo\nb", bat.Vecs[1].GetStringAt(1))
 	require.Equal(t, "d,e", bat.Vecs[1].GetStringAt(2))
 	require.True(t, bat.Vecs[2].GetNulls().Contains(1))
