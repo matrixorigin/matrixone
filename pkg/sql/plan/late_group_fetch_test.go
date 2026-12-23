@@ -32,6 +32,11 @@ import (
 // lateGroupFetchTPCHPlan plans sql with TPC-H statistics of scale factor sf.
 // A non-empty hints string is applied as the statement's optimizer_hints.
 func lateGroupFetchTPCHPlan(t *testing.T, sql string, sf float64, hints string) *planpb.Query {
+	return lateGroupFetchTPCHPlanVars(t, sql, sf, hints, nil)
+}
+
+// lateGroupFetchTPCHPlanVars also resolves the session variables in vars.
+func lateGroupFetchTPCHPlanVars(t *testing.T, sql string, sf float64, hints string, vars map[string]any) *planpb.Query {
 	t.Helper()
 	rows := map[string]float64{"nation": 25, "region": 5, "part": 200000 * sf, "supplier": 10000 * sf,
 		"partsupp": 800000 * sf, "customer": 150000 * sf, "orders": 1500000 * sf, "lineitem": 6000379 * sf}
@@ -57,6 +62,17 @@ func lateGroupFetchTPCHPlan(t *testing.T, sql string, sf float64, hints string) 
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
 	if hints != "" {
 		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
+	}
+	if len(vars) > 0 {
+		mock.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {
+			if value, ok := vars[name]; ok {
+				return value, nil
+			}
+			resolve := mock.ResolveVariableFunc
+			mock.ResolveVariableFunc = nil
+			defer func() { mock.ResolveVariableFunc = resolve }()
+			return mock.ResolveVariable(name, isSystem, isGlobal)
+		}
 	}
 	cache := NewStatsCache()
 	for name, count := range rows {
@@ -265,6 +281,7 @@ func TestLateGroupFetchShapes(t *testing.T) {
 		{"off_no_limit", false, `select c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) as revenue, c_acctbal, n_name, c_address, c_phone, c_comment from customer, orders, lineitem, nation where c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate >= date "1993-03-01" and o_orderdate < date "1993-06-01" and l_returnflag = "R" and c_nationkey = n_nationkey group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment order by revenue desc`},
 		{"off_order_wide", false, `select c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) as revenue, c_acctbal, n_name, c_address, c_phone, c_comment from customer, orders, lineitem, nation where c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate >= date "1993-03-01" and o_orderdate < date "1993-06-01" and l_returnflag = "R" and c_nationkey = n_nationkey group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment order by revenue desc, c_name limit 20`},
 		{"off_rollup", false, `select c_custkey, c_name, c_address, sum(o_totalprice) as t from customer, orders where c_custkey = o_custkey group by c_custkey, c_name, c_address with rollup order by t desc limit 20`},
+		{"off_sort_expression", false, `select c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) as revenue, c_acctbal, n_name, c_address, c_phone, c_comment from customer, orders, lineitem, nation where c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate >= date "1993-03-01" and o_orderdate < date "1993-06-01" and l_returnflag = "R" and c_nationkey = n_nationkey group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment order by sum(l_extendedprice * (1 - l_discount)) + 1 desc limit 20`},
 		{"off_window", false, `select c_custkey, c_name, c_address, sum(o_totalprice) as t, rank() over (order by sum(o_totalprice)) r from customer, orders where c_custkey = o_custkey group by c_custkey, c_name, c_address order by t desc limit 20`},
 		{"on_agg_other", true, `select c_custkey, c_name, max(c_comment) as m, sum(o_totalprice) as t, c_address from customer, orders where c_custkey = o_custkey group by c_custkey, c_name, c_address order by t desc limit 20`},
 		{"on_distinct_other", true, `select c_custkey, c_name, c_address, count(distinct c_comment) as m, sum(o_totalprice) as t from customer, orders where c_custkey = o_custkey group by c_custkey, c_name, c_address order by t desc limit 20`},
@@ -346,4 +363,14 @@ func TestLateGroupFetchNeedsTheExactFilter(t *testing.T) {
 	late := lateGroupFetchTPCHPlan(t, q10, 10, "runtimeFilter=1")
 	require.False(t, lateGroupFetchApplied(late))
 	require.Equal(t, lateGroupFetchPlanText(main), lateGroupFetchPlanText(late))
+}
+
+// The sort above the fetch keeps the session's sort spill threshold.
+func TestLateGroupFetchSortSpillMem(t *testing.T) {
+	late := lateGroupFetchTPCHPlanVars(t, lateGroupFetchTPCHQuery(t, 10), 10, "", map[string]any{"sort_spill_mem": int64(1 << 20)})
+	require.True(t, lateGroupFetchApplied(late))
+	root := late.Nodes[late.Steps[0]]
+	upper := late.Nodes[root.Children[0]]
+	require.Equal(t, int64(1<<20), lateGroupFetchMainSort(late).SpillMem)
+	require.Equal(t, int64(1<<20), upper.SpillMem)
 }

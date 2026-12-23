@@ -61,6 +61,14 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	if sortNode.NodeType != plan.Node_SORT || len(sortNode.Children) != 1 || len(sortNode.OrderBy) == 0 {
 		return
 	}
+	// The sort above the fetch evaluates the sort keys again. A column is
+	// read again; an expression (a function with side effects, a volatile
+	// one, or a costly one) must not run twice, so only columns qualify.
+	for _, o := range sortNode.OrderBy {
+		if o == nil || o.Expr == nil || o.Expr.GetCol() == nil {
+			return
+		}
+	}
 	limit, ok := getLiteralUint64(sortNode.Limit)
 	if !ok || limit == 0 {
 		return
@@ -224,11 +232,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	}
 	replaceColumnsForExprList(project.ProjectList, replace)
 
-	upperID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_SORT,
-		Children: []int32{joinID},
-		OrderBy:  DeepCopyOrderBySpecList(sortNode.OrderBy),
-	}, builder.ctxByNode[sortID])
+	upperID := builder.appendSortNode(builder.ctxByNode[sortID], joinID, DeepCopyOrderBySpecList(sortNode.OrderBy))
 	project.Children[0] = upperID
 }
 
