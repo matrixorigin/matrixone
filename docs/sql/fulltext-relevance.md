@@ -15,28 +15,43 @@ Check the current settings in the session that runs the query.
 SELECT @@ft_relevancy_algorithm, @@ft2_relevancy_algorithm;
 ```
 
-## How repetition and document length affect ranking
+## Why a longer document can rank first
 
-Classic FULLTEXT uses TF-IDF by default. For a single exact term, the score is
-`weight × tf × idf²`, where `tf = min(occurrences in the document, 255)` and
-`idf` is the inverse document frequency across the collection. Document length
-does not affect this score. For example, if `alpha` occurs in some but not all
-documents, nine occurrences score nine times as much as one at the same weight.
-The score stops increasing at 255, so documents with 255 and 256 occurrences
-tie even if their lengths differ.
+Consider a classic FULLTEXT natural language query for the exact word `alpha`.
+With the default TF-IDF algorithm, the score is `weight × tf × idf²`.
+Here `tf = min(occurrences in the document, 255)`. The inverse document
+frequency (`idf`) is the same for every document in this query.
 
-BM25 on classic FULLTEXT uses the same capped `tf` and adjusts for document
-length relative to the average. For a positive-weight term with nonzero `idf`,
-each repetition adds less to the score at a fixed length until `tf` reaches
-255. Further repetitions add nothing at that length. With equal capped `tf`,
-a shorter document can still score higher than a longer one.
+If some but not all documents contain `alpha`, nine occurrences score nine times
+as much as one at the same positive weight. A long document that repeats the
+word can therefore outrank a short, focused document. Document length has no
+effect on this score. Documents with 255 and 256 occurrences tie.
 
-FULLTEXT2 also caps the frequency stored in each term posting at 255. Its
-natural language queries count phrase matches from token positions, even for
-a single exact term, so that cap does not apply to those counts.
+Switching to BM25 keeps the same capped count for this query. BM25 adjusts
+for document length relative to the average, so a shorter document can score
+higher at the same count. At a fixed length, each additional occurrence adds
+less to the score until the count reaches 255.
 
-Changing algorithms can change both the scores and the order of rows returned
-by `ORDER BY score DESC`, including which rows appear under `LIMIT`. When moving
-from FULLTEXT to FULLTEXT2, set `ft2_relevancy_algorithm='TF-IDF'` explicitly
-to keep using TF-IDF. Recheck score thresholds and rankings on representative
-queries before switching.
+## What FULLTEXT2 counts
+
+FULLTEXT2 stores a count of up to 255 per term per document. For natural
+language queries on an `ngram` index, the input to either scoring algorithm
+depends on the query. Counts from token positions can exceed 255.
+
+| Query | Frequency used for scoring |
+| --- | --- |
+| `alpha` | The number of positions of the exact word. |
+| `北京` | A standalone one- or two-character CJK prefix counts once per matching document (`tf = 1`), even if it occurs repeatedly. |
+| `alpha 北京` | The number of positions where the whole phrase matches, including the prefix at its required offset. |
+
+These counts apply both with and without a pushed-down `LIMIT`. Even when
+`tf = 1` for every match, BM25 can give documents of different lengths
+different scores.
+
+## Switching algorithms or index types
+
+Changing algorithms can change both scores and the order of rows returned
+by `ORDER BY score DESC`, including which rows appear under `LIMIT`. When
+moving from FULLTEXT to FULLTEXT2, use `SET ft2_relevancy_algorithm='TF-IDF';`
+to keep using TF-IDF. The two index types can still count matches differently.
+Recheck score thresholds and rankings on representative queries.
