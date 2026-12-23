@@ -534,6 +534,7 @@ type QueryBuilder struct {
 	// column information and with it the index-only scan.
 	projectAnchoredSorts   map[int32]struct{}
 	setBitmapByDisplayNode map[[2]int32]int32
+	usingMemberLists       memberLists
 	indexHintsByScan       map[int32]*indexHintSet
 	indexHintOwnerByNode   map[int32]int32
 	// normalizedForcedJoins records INNER joins whose forced table was moved
@@ -596,6 +597,9 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// sinkScanNdvVisiting holds the Sink Scans whose column NDV is being
+	// followed into their producer (sinkScanColNdv).
+	sinkScanNdvVisiting map[int32]bool
 	// syntheticNDVCols is an explicit allowlist for planner-generated column
 	// bindings whose Expr.Ndv was copied from a real source expression. Unknown
 	// synthetic bindings must not make arbitrary carried estimates authoritative.

@@ -17,6 +17,7 @@ package address
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,11 +66,23 @@ func (addr *Address) Adjust(
 func replaceHost(
 	address string,
 	newHost string) string {
+	if _, port, err := net.SplitHostPort(address); err == nil {
+		return net.JoinHostPort(unbracketHost(newHost), port)
+	}
+
+	// Keep the existing handling of non-host:port forms such as transport URLs.
 	oldHost := address[:strings.Index(address, ":")]
 	if oldHost == "" {
 		panic("address's host not found: " + address)
 	}
 	return strings.Replace(address, oldHost, newHost, 1)
+}
+
+func unbracketHost(host string) string {
+	if len(host) >= 2 && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // AddressManager manages all service names and ports. It uses unified
@@ -142,7 +155,7 @@ func (m *addressManager) ServiceAddress(slot int) string {
 	if !ok {
 		panic(fmt.Sprintf("slot %d has not been registered yet", slot))
 	}
-	return fmt.Sprintf("%s:%d", m.address.ServiceAddress, p)
+	return net.JoinHostPort(unbracketHost(m.address.ServiceAddress), strconv.Itoa(p))
 }
 
 // portAdvanceLocked advances the port and return the first available one.

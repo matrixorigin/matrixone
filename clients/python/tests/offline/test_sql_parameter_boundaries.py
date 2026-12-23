@@ -98,7 +98,7 @@ def test_numpy_scalars_preserve_sql_types_across_builders(value, expected):
     assert sql_literal(value) == expected
     assert substitute_parameters('SELECT ?', (value,)) == 'SELECT ' + expected
     builder = BaseMatrixOneClient()
-    expected_insert = 'INSERT INTO t (v) VALUES (' + expected + ')'
+    expected_insert = 'INSERT INTO t (`v`) VALUES (' + expected + ')'
     assert builder._build_insert_sql('t', {'v': value}) == expected_insert
     assert builder._build_batch_insert_sql('t', [{'v': value}]) == expected_insert
     assert _VectorManagerBase._build_insert_sql('t', {'v': value}) == expected_insert
@@ -129,7 +129,8 @@ def test_legacy_identifiers_cannot_change_statement_structure():
     builder = BaseMatrixOneClient()
     assert builder._build_insert_sql('db.t', {'a`b': 'safe'}) == "INSERT INTO db.t (`a``b`) VALUES ('safe')"
     assert (
-        builder._build_insert_sql('t; DROP TABLE t', {'value': 1}) == 'INSERT INTO `t; DROP TABLE t` (value) VALUES (1)'
+        builder._build_insert_sql('t; DROP TABLE t', {'value': 1})
+        == 'INSERT INTO `t; DROP TABLE t` (`value`) VALUES (1)'
     )
     assert builder._build_insert_sql('t', {'select': 1}) == 'INSERT INTO t (`select`) VALUES (1)'
     with pytest.raises(ValueError):
@@ -221,7 +222,7 @@ def test_duration_and_uuid_share_parameter_and_builder_encoding(value):
     literal = "'1:02:03'" if isinstance(value, timedelta) else "'00000000-0000-0000-0000-000000000001'"
     assert substitute_parameters('SELECT ?, :ignored', (value,)) == 'SELECT ' + literal + ', :ignored'
     assert substitute_parameters('SELECT :v', {'v': value}) == 'SELECT ' + literal
-    expected = 'INSERT INTO t (v) VALUES (' + literal + ')'
+    expected = 'INSERT INTO t (`v`) VALUES (' + literal + ')'
     client = BaseMatrixOneClient()
     assert client._build_insert_sql('t', {'v': value}) == expected
     assert client._build_batch_insert_sql('t', [{'v': value}]) == expected

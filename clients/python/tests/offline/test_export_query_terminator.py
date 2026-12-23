@@ -34,7 +34,7 @@ async def test_export_removes_terminator_before_trailing_whitespace(asynchronous
     expected_format = 'jsonline' if format == 'jsonl' else 'csv'
     expected = f"SELECT 'semi;colon' AS value\nINTO OUTFILE '/tmp/output' FORMAT '{expected_format}'"
     if format == 'csv':
-        expected += " fields terminated by ','"
+        expected += " fields terminated by ',' HEADER 'false'"
     execute.assert_called_once_with(expected)
     if asynchronous:
         execute.assert_awaited_once_with(expected)
@@ -92,6 +92,6 @@ async def test_export_places_outfile_after_trailing_line_comments(asynchronous, 
         output = await output
     expected = (
         f"SELECT 'data; -- # //' AS value {comment}\n"
-        "INTO OUTFILE '/tmp/output' FORMAT 'csv' fields terminated by ','"
+        "INTO OUTFILE '/tmp/output' FORMAT 'csv' fields terminated by ',' HEADER 'false'"
     )
     execute.assert_called_once_with(expected)

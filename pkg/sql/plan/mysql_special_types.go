@@ -17,9 +17,11 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1068,6 +1070,150 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
+// memberLists keeps the decoded members of ENUM and SET columns while one query
+// is planned, so that a chain of joins decodes each column once.
+type memberLists map[*plan.Type][]string
+
+// members returns nil for a list that cannot be read. It agrees with every other
+// list then, and is reported where its labels are read.
+func (lists *memberLists) members(typ *plan.Type) []string {
+	members, ok := (*lists)[typ]
+	if !ok {
+		if isSetPlanType(typ) {
+			members = types.DecodeSetValues(typ.Enumvalues)
+		} else if decoded, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding()); err == nil {
+			members = decoded
+		}
+		if *lists == nil {
+			*lists = make(memberLists)
+		}
+		(*lists)[typ] = members
+	}
+	return members
+}
+
+// sameNumbering reports whether every column on the left numbers its labels like
+// every column on the right: a position that two ENUM or two SET lists both have
+// holds the same label, so one list may only append members to the other. Other
+// pairs of types have no numbering in common and are not judged here.
+//
+// The columns of one side already agree with each other. A column declared like
+// one on the other side therefore needs no comparison. And if all columns have
+// one collation, the longest list speaks for its side, because equal labels are
+// transitive then. In different collations they are not: 'red' and 'Red' agree
+// in general_ci, but only one of them is equal to 'Red' in utf8mb4_bin.
+func (lists *memberLists) sameNumbering(left, right []*plan.Type) bool {
+	left = distinctDeclarations(left, nil)
+	right = distinctDeclarations(right, left)
+	if len(left) == 0 || len(right) == 0 {
+		return true
+	}
+	if len(left)+len(right) > 2 && haveOneLabelCollation(left[0], left, right) {
+		left, right = lists.longest(left), lists.longest(right)
+	}
+	for _, l := range left {
+		for _, r := range right {
+			if !lists.pairHasSameNumbering(l, r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (lists *memberLists) pairHasSameNumbering(left, right *plan.Type) bool {
+	if left.Id != right.Id || left.Enumvalues == right.Enumvalues && left.GetEnumEncoding() == right.GetEnumEncoding() {
+		return true
+	}
+	leftMembers, rightMembers := lists.members(left), lists.members(right)
+	for i := range min(len(leftMembers), len(rightMembers)) {
+		if !sameMySQLSpecialLabel(leftMembers[i], left, rightMembers[i], right) {
+			return false
+		}
+	}
+	return true
+}
+
+func (lists *memberLists) longest(columns []*plan.Type) []*plan.Type {
+	longest := 0
+	for i, typ := range columns {
+		if len(lists.members(typ)) > len(lists.members(columns[longest])) {
+			longest = i
+		}
+	}
+	return columns[longest : longest+1]
+}
+
+// distinctDeclarations returns one ENUM or SET column per declaration that is
+// not among the known ones.
+func distinctDeclarations(columns, known []*plan.Type) []*plan.Type {
+	var distinct []*plan.Type
+	for _, typ := range columns {
+		same := func(other *plan.Type) bool {
+			return typ == other || typ.Id == other.Id && typ.Charset == other.Charset &&
+				typ.EnumCollation == other.EnumCollation && typ.Enumvalues == other.Enumvalues
+		}
+		if isEnumOrSetPlanType(typ) && !slices.ContainsFunc(known, same) && !slices.ContainsFunc(distinct, same) {
+			distinct = append(distinct, typ)
+		}
+	}
+	return distinct
+}
+
+func haveOneLabelCollation(first *plan.Type, sides ...[]*plan.Type) bool {
+	for _, side := range sides {
+		for _, typ := range side {
+			if typ.Id != first.Id || mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// sameMySQLSpecialLabel compares two members in the collations of both columns.
+// The type of a SET does not record its collation; its labels then count as
+// equal regardless of case, as in the default collation.
+func sameMySQLSpecialLabel(left string, leftType *plan.Type, right string, rightType *plan.Type) bool {
+	if left == right {
+		return true
+	}
+	leftCollation, rightCollation := mysqlSpecialLabelCollation(leftType), mysqlSpecialLabelCollation(rightType)
+	return sameLabelIn(leftCollation, left, right) &&
+		(leftCollation == rightCollation || sameLabelIn(rightCollation, left, right))
+}
+
+func mysqlSpecialLabelCollation(typ *plan.Type) uint32 {
+	if isSetPlanType(typ) || typ.EnumCollation == 0 {
+		return types.EnumCollationGeneralCI
+	}
+	return typ.EnumCollation
+}
+
+// isPlainLabel reports whether a label has only ASCII letters, digits and
+// underscores. Collations then differ from its bytes in nothing but the case.
+func isPlainLabel(label string) bool {
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func sameLabelIn(identity uint32, left, right string) bool {
+	if identity == types.EnumCollationGeneralCI {
+		return collation.EqualGeneralCI([]byte(left), []byte(right))
+	}
+	if identity == types.EnumCollationUTF8MB4UnicodeCI && isPlainLabel(left) && isPlainLabel(right) {
+		return strings.EqualFold(left, right)
+	}
+	leftKey, leftErr := types.EnumMemberKey(identity, left)
+	rightKey, rightErr := types.EnumMemberKey(identity, right)
+	return leftErr == nil && rightErr == nil && leftKey == rightKey
+}
+
 // enumEqualityKey keeps error ordinal zero distinct from an empty member.
 // Equivalent declared labels share their first ordinal, as they do in ENUM
 // grouping and DISTINCT. The common unique-domain case uses the raw ordinal.
@@ -1140,6 +1286,77 @@ func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 // Numeric and order recovery both require an unambiguous display value.
 func mysqlSpecialNumericTypeReversible(typ *plan.Type) bool {
 	return mysqlSpecialOrderTypeReversible(typ)
+}
+
+// readsMySQLSpecialStorage reports whether expr is a stored ENUM or SET value,
+// or an integer that IF, CASE, NULLIF or COALESCE selects from one.
+func readsMySQLSpecialStorage(expr *plan.Expr) bool {
+	if isEnumOrSetPlanType(&expr.Typ) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn == nil || !types.T(expr.Typ.Id).IsInteger() {
+		return false
+	}
+	for _, i := range conditionalValueIndexes(fn.Func.ObjName, len(fn.Args)) {
+		value := fn.Args[i]
+		// The selector casts its values to their common type.
+		if cast := value.GetF(); cast != nil && cast.Func.ObjName == "cast" && !cast.SyntaxExplicitCast {
+			value = cast.Args[0]
+		}
+		if readsMySQLSpecialStorage(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// castStringPeerOfMySQLSpecialType converts the string operand of +, -, *, %
+// and MOD to DOUBLE when the other operand reads a stored ENUM or SET value,
+// as MySQL does. Overload resolution would otherwise convert the string to the
+// ENUM's uint16 ordinal or the SET's uint64 bitmap and reject valid numbers
+// that do not fit it (#35512).
+//
+// Stored definitions keep their existing binding: DUMP and LOAD verify them by
+// binding their SQL again, and an existing definition must keep its meaning.
+func (b *baseBinder) castStringPeerOfMySQLSpecialType(name string, args []*plan.Expr) ([]*plan.Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	switch name {
+	case "+", "-", "*", "%", "mod":
+	default:
+		return args, nil
+	}
+	switch b.impl.(type) {
+	case *GeneratedColBinder, *PartitionBinder, *DefaultBinder:
+		return args, nil
+	}
+	for i, arg := range args {
+		peer := args[1-i]
+		if arg == nil || peer == nil || !readsMySQLSpecialStorage(peer) {
+			continue
+		}
+		// HEX and BIT literals are strings only in form; they are exact integers.
+		oid := types.T(arg.Typ.Id)
+		if !oid.IsMySQLString() && !oid.IsRune() || isBinaryNumericLiteral(arg) {
+			continue
+		}
+		var err error
+		if oid.IsRune() {
+			if arg, err = runeAsString(b.GetContext(), arg); err != nil {
+				return nil, err
+			}
+		}
+		number, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_float64))
+		if err != nil {
+			return nil, err
+		}
+		result := append([]*plan.Expr(nil), args...)
+		result[i] = number
+		return result, nil
+	}
+	return args, nil
 }
 
 // useStoredMySQLSpecialTypesForNumericContractWithProvenance extends the
