@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -190,6 +191,13 @@ func TestApplyHavingInScanNeedsTheScanAsRoot(t *testing.T) {
 	require.True(t, s.DataSource.markKeyRuns)
 	require.Nil(t, other.GroupHaving)
 	require.False(t, above.DataSource.markKeyRuns)
+
+	// A local shuffle needs the keys of the dropped groups to find their buckets.
+	require.False(t, source.GroupHaving.SendKeys)
+	local := shuffle.NewArgument()
+	defer local.Release()
+	c.applyHavingInScan(agg, scan, s, local)
+	require.True(t, source.GroupHaving.SendKeys)
 
 	copied := dupOperator(source, 0, 1).(*table_scan.TableScan)
 	defer copied.Release()
