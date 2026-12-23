@@ -352,6 +352,11 @@ type QueryBaseContext struct {
 	sync.RWMutex
 	pipelineLoopBreak bool
 	isOnMergeCTE      bool
+
+	// failed records that a pipeline of this run failed. Readers that would
+	// wait on for another step after a normal stop then wait as long as any
+	// other reader.
+	failed atomic.Bool
 }
 
 func (bp *BaseProcess) GetContextBase() *QueryBaseContext {
@@ -377,7 +382,26 @@ func (qbCtx *QueryBaseContext) BuildQueryCtx(parent context.Context) context.Con
 	qbCtx.Lock()
 	qbCtx.pipelineLoopBreak = false
 	qbCtx.Unlock()
+	qbCtx.failed.Store(false)
 	return qbCtx.queryContext
+}
+
+// MarkFailed records that a pipeline of the running query failed.
+func (qbCtx *QueryBaseContext) MarkFailed() {
+	qbCtx.failed.Store(true)
+}
+
+// Failed reports whether a pipeline of the running query failed.
+func (qbCtx *QueryBaseContext) Failed() bool {
+	return qbCtx.failed.Load()
+}
+
+// MarkFailed records err for the running query if it is a failure and not
+// cancellation fallout.
+func (proc *Process) MarkFailed(err error) {
+	if proc != nil && proc.Base != nil && err != nil && !IsPipelineCancellationError(err) {
+		proc.Base.GetContextBase().MarkFailed()
+	}
 }
 
 // SaveToQueryContext saves the key-value pair to the query context.

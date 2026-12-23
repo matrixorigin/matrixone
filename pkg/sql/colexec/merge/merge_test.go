@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -87,6 +89,110 @@ func TestMergePreservesQueryTerminalOverLateEdgeFailure(t *testing.T) {
 				}
 			}
 			t.Fatal("merge returned buffered data without reporting the query terminal")
+		})
+	}
+}
+
+// A CTE reader that stopped early, such as below a LIMIT, must receive from a
+// CTE step that keeps sending, however long that takes; otherwise the step
+// blocks for good. Everything else gets main's wait, counted from the stop: a
+// step that sends nothing, every input after a failure, every other reader, and
+// a reader whose query was killed or failed in another pipeline.
+func TestMergeResetWaitsForSinkEnd(t *testing.T) {
+	oldTimeout, oldInterval := process.PipelineCleanupWaitTimeout, sinkEndCheckInterval
+	defer func() { process.PipelineCleanupWaitTimeout, sinkEndCheckInterval = oldTimeout, oldInterval }()
+	sinkEndCheckInterval = 10 * time.Millisecond
+
+	for _, test := range []struct {
+		name     string
+		timeout  time.Duration
+		sinkScan bool
+		failed   bool
+		sends    bool   // the step sends every 30 ms for 10 times the timeout
+		event    string // "kill" the query or "fail" another pipeline after 50 ms
+		waits    bool   // Reset receives until the step ends
+	}{
+		{name: "sink scan, step keeps sending", timeout: 600 * time.Millisecond, sinkScan: true, sends: true, waits: true},
+		{name: "sink scan, silent step", timeout: 100 * time.Millisecond, sinkScan: true},
+		{name: "sink scan after a failure", timeout: 100 * time.Millisecond, sinkScan: true, failed: true, sends: true},
+		{name: "other reader", timeout: 100 * time.Millisecond, sends: true},
+		{name: "killed query", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, event: "kill"},
+		{name: "another pipeline failed", timeout: 300 * time.Millisecond, sinkScan: true, sends: true, event: "fail"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			process.PipelineCleanupWaitTimeout = test.timeout
+			proc := testutil.NewProcess(t)
+			queryCtx := proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext())
+			_, cancelQuery := process.GetQueryCtxFromProc(proc)
+			proc.BuildPipelineContext(queryCtx)
+			defer cancelQuery()
+			edge := process.NewPipelineEdge(1, 0)
+			proc.Reg.MergeReceivers = []*process.WaitRegister{edge}
+			merge := NewArgument().WithSinkScan(test.sinkScan)
+			defer merge.Release()
+			require.NoError(t, merge.Prepare(proc))
+			// Pipeline.Cleanup cancels the pipeline before Reset.
+			proc.Cancel(process.ErrPipelineStopped)
+
+			start := time.Now()
+			done := make(chan time.Duration, 1)
+			go func() {
+				merge.Reset(proc, test.failed, nil)
+				done <- time.Since(start)
+			}()
+			switch test.event {
+			case "kill":
+				time.AfterFunc(50*time.Millisecond, cancelQuery)
+			case "fail":
+				time.AfterFunc(50*time.Millisecond, proc.Base.GetContextBase().MarkFailed)
+			}
+
+			if !test.sends {
+				select {
+				case took := <-done:
+					require.GreaterOrEqual(t, took, test.timeout)
+				case <-time.After(20 * time.Second):
+					t.Fatal("Reset did not give up a silent step")
+				}
+				return
+			}
+
+			// Send for 10 times the timeout. A reader that waits receives it
+			// all; one that gives up leaves the edge full and the send fails.
+			send := func() bool {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*test.timeout)
+				defer cancel()
+				return edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp())
+			}
+			sent := true
+			for range 10 * int(test.timeout/(30*time.Millisecond)) {
+				time.Sleep(30 * time.Millisecond)
+				if !send() {
+					sent = false
+					break
+				}
+			}
+			if !test.waits {
+				require.False(t, sent, "nobody should receive after Reset gave up")
+				took := <-done
+				// main's wait, counted from the stop
+				require.GreaterOrEqual(t, took, test.timeout)
+				require.Less(t, took, 5*test.timeout)
+				return
+			}
+			require.True(t, sent)
+			select {
+			case <-done:
+				t.Fatal("Reset returned while the step was still sending")
+			default:
+			}
+			edge.SendEnd()
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatal("Reset did not return after the step ended")
+			}
+			require.Empty(t, edge.Ch2)
 		})
 	}
 }
