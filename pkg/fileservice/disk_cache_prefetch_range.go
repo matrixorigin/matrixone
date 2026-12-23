@@ -38,6 +38,11 @@ const (
 	// rounded up to a power of two between prefetchRangeAutoMin and prefetchRangeAutoMax.
 	prefetchRangeAutoMin = 64 << 10
 	prefetchRangeAutoMax = 8 << 20
+	// boundedColumnPrefetchMax caps each miss-time tile read under BoundedColumnPrefetch.
+	// It keeps narrow columns (<= 4 MiB) in one GET while bounding wide column tiles so
+	// single-block point reads neither amplify GET counts nor create multi-dozen-MiB
+	// head-of-line fills.
+	boundedColumnPrefetchMax = 4 << 20
 )
 
 // prefetchRangeConfig sets the prefetch ranges of range reads.
@@ -89,6 +94,71 @@ func (d *DiskCache) prefetchUnit(vector *IOVector) (int64, bool) {
 	return unit, true
 }
 
+func validPrefetchBounds(bounds PrefetchRange, offset, size int64) bool {
+	if offset < 0 || size <= 0 || offset > math.MaxInt64-size {
+		return false
+	}
+	if bounds.Offset < 0 || bounds.Size <= 0 || bounds.Offset > math.MaxInt64-bounds.Size {
+		return false
+	}
+	return bounds.Offset <= offset && offset+size <= bounds.Offset+bounds.Size
+}
+
+func (d *DiskCache) boundedPrefetchUnit(vector *IOVector) int64 {
+	if !d.prefetchRange.on {
+		return 0
+	}
+	if !vector.Policy.Any(ColumnPrefetch) || !vector.Policy.Any(BoundedColumnPrefetch) ||
+		vector.Policy.Any(SkipDiskCacheReads, SkipDiskCacheWrites, ExactRead) ||
+		!vector.Policy.CacheIOEntry() {
+		return 0
+	}
+	if path, err := ParsePath(vector.FilePath); err != nil || strings.Contains(pathpkg.Clean(path.File), "/") {
+		return 0
+	}
+	unit := int64(boundedColumnPrefetchMax)
+	if d.prefetchRange.fixed > 0 {
+		unit = min(d.prefetchRange.fixed, boundedColumnPrefetchMax)
+	}
+	return unit
+}
+
+// boundedPrefetchWindow returns the column-relative tile width and column bounds for a
+// miss-time BoundedColumnPrefetch read, or false when the read must stay exact.
+func (d *DiskCache) boundedPrefetchWindow(vector *IOVector, lo, hi int64) (int64, PrefetchRange, bool) {
+	unit := d.boundedPrefetchUnit(vector)
+	if unit == 0 {
+		return 0, PrefetchRange{}, false
+	}
+	var bounds PrefetchRange
+	seen := false
+	for i := range vector.Entries {
+		e := &vector.Entries[i]
+		if e.done {
+			continue
+		}
+		if !validPrefetchBounds(e.PrefetchBounds, e.Offset, e.Size) {
+			return 0, PrefetchRange{}, false
+		}
+		if !seen {
+			bounds = e.PrefetchBounds
+			seen = true
+		} else if e.PrefetchBounds != bounds {
+			return 0, PrefetchRange{}, false
+		}
+	}
+	if !seen {
+		return 0, PrefetchRange{}, false
+	}
+	if lo < bounds.Offset || hi <= lo || hi > bounds.Offset+bounds.Size {
+		return 0, PrefetchRange{}, false
+	}
+	if hi-lo >= unit {
+		return 0, PrefetchRange{}, false
+	}
+	return unit, bounds, true
+}
+
 const (
 	// prefetchBlockMax is the largest block of the grid prefetch ranges are made of.
 	prefetchBlockMax = 64 << 10
@@ -113,6 +183,7 @@ const (
 type prefetchBlock struct {
 	lo, hi     int64 // the block's bytes
 	start, end int64 // the block's bytes the read takes, or all of them
+	tile       int64 // column-relative tile index when r.bounded is set
 	needed     bool  // the read takes bytes of the block
 	wanted     bool  // the block is in a unit the read takes bytes of
 	state      blockState
@@ -147,6 +218,8 @@ type fillRead struct {
 	index    bool
 	caches   bool
 	unit     int64
+	bounded  bool
+	bounds   PrefetchRange
 	src      objectSource
 	// joined are the fills the read joined: a storage error one ended with fails the read
 	// of its bytes.
@@ -174,39 +247,6 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	if !r.index {
 		ranges = d.ranges.of(diskPath)
 	}
-	// The grid: the blocks of the window, or the one range.
-	block, windowStart, windowEnd := hi-lo, lo, hi
-	needed := []bool{true}
-	wanted := []bool{true}
-	perUnit := 1
-	if r.unit > 0 {
-		block = int64(prefetchBlockMax)
-		if r.unit < block || r.unit%block != 0 {
-			block = r.unit
-		}
-		windowStart = lo / r.unit * r.unit
-		windowEnd = (hi + r.unit - 1) / r.unit * r.unit
-		if (windowEnd-windowStart)/block > prefetchWindowBlocks {
-			return nil, 0, false, false, nil
-		}
-		n := int((windowEnd - windowStart) / block)
-		needed = make([]bool, n)
-		for i := range entries {
-			e := &entries[i]
-			if !e.ranged() {
-				continue
-			}
-			for j := (e.Offset - windowStart) / block; j <= (e.Offset+e.Size-1-windowStart)/block; j++ {
-				needed[j] = true
-			}
-		}
-		perUnit = int(r.unit / block)
-		wanted = make([]bool, (n+perUnit-1)/perUnit)
-		for j := range needed {
-			wanted[j/perUnit] = wanted[j/perUnit] || needed[j]
-		}
-	}
-
 	// newBlock returns the block of the bytes [start, end), of a grid block needed or
 	// wanted as given, cached when a cached range holds the bytes the read takes of it.
 	newBlock := func(start, end int64, isNeeded, isWanted bool) prefetchBlock {
@@ -222,9 +262,87 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 		return b
 	}
-	grid := make([]prefetchBlock, 0, len(needed))
-	for j, start := 0, windowStart; start < windowEnd; j, start = j+1, start+block {
-		grid = append(grid, newBlock(start, min(start+block, windowEnd), needed[j], wanted[j/perUnit]))
+
+	// The grid: column-relative tiles (when bounded), unit-aligned blocks, or the one range.
+	var grid []prefetchBlock
+	if r.bounded && r.unit > 0 {
+		if !validPrefetchBounds(r.bounds, lo, hi-lo) {
+			return nil, 0, false, false, nil
+		}
+		colStart, colEnd := r.bounds.Offset, r.bounds.Offset+r.bounds.Size
+		firstTile := (lo - colStart) / r.unit
+		lastTile := (hi - 1 - colStart) / r.unit
+		block := min(int64(prefetchBlockMax), r.unit)
+		totalBlocks := int64(0)
+		for t := firstTile; t <= lastTile; t++ {
+			tStart := colStart + t*r.unit
+			tEnd := tStart + min(r.unit, colEnd-tStart)
+			totalBlocks += (tEnd - tStart + block - 1) / block
+			if totalBlocks > prefetchWindowBlocks {
+				return nil, 0, false, false, nil
+			}
+		}
+		if totalBlocks <= 0 {
+			return nil, 0, false, false, nil
+		}
+		entryOverlaps := func(a, b int64) bool {
+			for i := range entries {
+				e := &entries[i]
+				if e.ranged() && e.Offset < b && a < e.Offset+e.Size {
+					return true
+				}
+			}
+			return false
+		}
+		grid = make([]prefetchBlock, 0, int(totalBlocks))
+		for t := firstTile; t <= lastTile; t++ {
+			tStart := colStart + t*r.unit
+			tEnd := tStart + min(r.unit, colEnd-tStart)
+			tileWanted := entryOverlaps(tStart, tEnd)
+			for start := tStart; start < tEnd; {
+				end := start + min(block, tEnd-start)
+				b := newBlock(start, end, tileWanted && entryOverlaps(start, end), tileWanted)
+				b.tile = t
+				grid = append(grid, b)
+				start = end
+			}
+		}
+	} else {
+		block, windowStart, windowEnd := hi-lo, lo, hi
+		needed := []bool{true}
+		wanted := []bool{true}
+		perUnit := 1
+		if r.unit > 0 {
+			block = int64(prefetchBlockMax)
+			if r.unit < block || r.unit%block != 0 {
+				block = r.unit
+			}
+			windowStart = lo / r.unit * r.unit
+			windowEnd = (hi + r.unit - 1) / r.unit * r.unit
+			if (windowEnd-windowStart)/block > prefetchWindowBlocks {
+				return nil, 0, false, false, nil
+			}
+			n := int((windowEnd - windowStart) / block)
+			needed = make([]bool, n)
+			for i := range entries {
+				e := &entries[i]
+				if !e.ranged() {
+					continue
+				}
+				for j := (e.Offset - windowStart) / block; j <= (e.Offset+e.Size-1-windowStart)/block; j++ {
+					needed[j] = true
+				}
+			}
+			perUnit = int(r.unit / block)
+			wanted = make([]bool, (n+perUnit-1)/perUnit)
+			for j := range needed {
+				wanted[j/perUnit] = wanted[j/perUnit] || needed[j]
+			}
+		}
+		grid = make([]prefetchBlock, 0, len(needed))
+		for j, start := 0, windowStart; start < windowEnd; j, start = j+1, start+block {
+			grid = append(grid, newBlock(start, min(start+block, windowEnd), needed[j], wanted[j/perUnit]))
+		}
 	}
 
 	// Find the bytes being read under one lock: a block a fill holds is joined, and a
@@ -251,6 +369,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 		for _, p := range pieces {
 			piece := newBlock(p.start, p.end, b.needed, b.wanted)
+			piece.tile = b.tile
 			if p.o != nil && piece.state == blockMissing {
 				piece.state = blockJoined
 			}
@@ -270,6 +389,21 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	for i := 0; i < len(blocks); {
 		if blocks[i].state != blockMissing || !blocks[i].wanted {
 			i++
+			continue
+		}
+		if r.bounded {
+			j, hasNeeded := i, false
+			tile := blocks[i].tile
+			for j < len(blocks) && blocks[j].state == blockMissing && blocks[j].wanted && blocks[j].tile == tile {
+				if blocks[j].needed {
+					hasNeeded = true
+				}
+				j++
+			}
+			if hasNeeded {
+				pending = append(pending, [2]int{i, j - 1})
+			}
+			i = j
 			continue
 		}
 		j, first := i, -1

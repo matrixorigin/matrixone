@@ -130,8 +130,11 @@ func expressionTreePeakWithSelection(
 		// carries no string payload and is not materialized once per row.
 		output, err = expressionFixedWidthPeak(1, 1)
 		return output, output, err
-	case *plan.Expr_Lit, *plan.Expr_V, *plan.Expr_Raw, *plan.Expr_Vec,
-		*plan.Expr_Fold:
+	case *plan.Expr_Lit:
+		// A literal is one constant value, whatever the row count.
+		output, err = expressionLiteralPeak(expr.Typ, node.Lit)
+		return output, output, err
+	case *plan.Expr_V, *plan.Expr_Raw, *plan.Expr_Vec, *plan.Expr_Fold:
 		// Leaf executors may materialize their declared output below.
 	default:
 		return 0, 0, process.ErrExecutionResourceInvalid
@@ -299,6 +302,19 @@ func expressionParamPeak(proc *process.Process, pos int32) (uint64, error) {
 		return 0, process.ErrExecutionResourceInvalid
 	}
 	return recoveryCheckedAdd(peak, uint64(area))
+}
+
+// expressionLiteralPeak bounds the constant vector of a literal. A string is
+// stored as it is in the plan. The text of an array can be shorter than its
+// elements, so an array keeps the bound of its type.
+func expressionLiteralPeak(typ plan.Type, literal *plan.Literal) (uint64, error) {
+	if literal == nil {
+		return 0, process.ErrExecutionResourceInvalid
+	}
+	if oid := types.T(typ.Id); oid.FixedLength() >= 0 || oid.IsArrayRelate() {
+		return expressionTypePeak(typ, 1)
+	}
+	return expressionVarlenaWidthPeak(uint64(literal.ProtoSize()), 1)
 }
 
 func expressionTypePeak(typ plan.Type, rows uint64) (uint64, error) {

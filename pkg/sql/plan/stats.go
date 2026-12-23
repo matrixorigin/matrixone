@@ -2486,6 +2486,9 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				if outcnt < rightStats.Outcnt && leftStats.Selectivity > 0.95 {
 					outcnt = rightStats.Outcnt
 				}
+				if builder.probeFilteredByOwnRuntimeFilter(node) {
+					outcnt = leftStats.Outcnt
+				}
 				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
 					outcnt = math.Min(outcnt, rows)
 				}
@@ -3195,6 +3198,28 @@ func foldTableScanFilters(proc *process.Process, qry *Query, nodeId int32, foldI
 	}
 }
 
+// runtimeFilterScan is a scan a join's runtime filter scaled, and the rows
+// it was scaled to.
+type runtimeFilterScan struct {
+	scan *plan.Node
+	rows float64
+}
+
+// probeFilteredByOwnRuntimeFilter reports whether a join's probe input already
+// has the build side's filtering in its estimate: the join's runtime filter
+// scaled a scan of it by the build side's selectivity, and the scan still has
+// those rows. Each probe row left is one the build side keeps, so the join
+// must not apply that selectivity again. LDBC BI 11 estimated a person's
+// friendships at 313 rows from the 1,944 its filter left on the friendship
+// scan, a sixth of them.
+func (builder *QueryBuilder) probeFilteredByOwnRuntimeFilter(join *plan.Node) bool {
+	if builder.qry.StmtType != plan.Query_SELECT {
+		return false
+	}
+	s, ok := builder.runtimeFilterScans[join]
+	return ok && s.scan.Stats != nil && s.scan.Stats.Outcnt == s.rows
+}
+
 func recalcStatsByRuntimeFilter(scanNode *plan.Node, joinNode *plan.Node, builder *QueryBuilder) {
 	if scanNode.NodeType != plan.Node_TABLE_SCAN {
 		return
@@ -3227,6 +3252,10 @@ func recalcStatsByRuntimeFilter(scanNode *plan.Node, joinNode *plan.Node, builde
 	runtimeFilterSel := finiteOr(builder.qry.Nodes[joinNode.Children[1]].Stats.Selectivity, 1)
 	scanNode.Stats.Cost *= runtimeFilterSel
 	scanNode.Stats.Outcnt *= runtimeFilterSel
+	if builder.runtimeFilterScans == nil {
+		builder.runtimeFilterScans = make(map[*plan.Node]runtimeFilterScan)
+	}
+	builder.runtimeFilterScans[joinNode] = runtimeFilterScan{scan: scanNode, rows: scanNode.Stats.Outcnt}
 	if scanNode.Stats.Cost < 1 {
 		scanNode.Stats.Cost = 1
 	}
@@ -3635,6 +3664,33 @@ func (builder *QueryBuilder) groupKeyCeiling(node *plan.Node, key *plan.Expr) fl
 	return math.Inf(1)
 }
 
+// keepInnerProductOffBuildSide is the INNER counterpart of the fan-out check of
+// right-sided joins in determineBuildAndProbeSide. Outcnt does not model joins
+// on keys unique on neither side, so the ordinary comparison can build the hash
+// table on a product of such joins. When the build input is one, it becomes the
+// probe input if its fan-out aware size is still at least the other input's
+// largest possible size, and a hash table on it would take at least as much
+// memory. A size or width the statistics do not give keeps the ordinary
+// choice. SELECT only, like the estimates it reads.
+func (builder *QueryBuilder) keepInnerProductOffBuildSide(node *plan.Node) {
+	if builder.qry.StmtType != plan.Query_SELECT || len(node.Children) != 2 || !builder.IsEquiJoin(node) {
+		return
+	}
+	probe, build := node.Children[0], node.Children[1]
+	fanout := builder.fanoutAwareRows(build)
+	if !(fanout > builder.qry.Nodes[build].Stats.Outcnt) {
+		return
+	}
+	ceiling := builder.fanoutCeilingRows(probe)
+	if fanout*1.2 < ceiling {
+		return
+	}
+	node.Children[0], node.Children[1] = build, probe
+	if !builder.needsMoreBuildMemory(node, fanout*1.2, ceiling) {
+		node.Children[0], node.Children[1] = probe, build
+	}
+}
+
 // needsMoreBuildMemory reports whether a hash table on the left input of a join
 // takes at least as much memory as one on the right input, for the given rows.
 // Each row takes a cell, and its columns that the join or a node above it
@@ -3856,6 +3912,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		}
 		if leftChild.Stats.Outcnt*factor1 < rightChild.Stats.Outcnt*factor2 {
 			node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
+		}
+		if node.JoinType == plan.Node_INNER {
+			builder.keepInnerProductOffBuildSide(node)
 		}
 		// FULL OUTER JOIN reuses the right-join code path in hashjoin to emit
 		// unmatched build (right) rows. Compile-time logic (e.g. forceOneCN)

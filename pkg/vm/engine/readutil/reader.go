@@ -378,6 +378,37 @@ func (r *mergeReader) Close() error {
 	return firstErr
 }
 
+// ReaderPrefetchInitializedForTest reports whether r (or any open child reader
+// inside a mergeReader) has initialized ScanPrefetch state, and whether r's
+// reader/datasource types are recognized by this test observer.
+func ReaderPrefetchInitializedForTest(r engine.Reader) (initialized bool, supported bool) {
+	switch rd := r.(type) {
+	case *EmptyReader:
+		return false, true
+	case *reader:
+		if p, ok := rd.source.(interface{ PrefetchInitializedForTest() bool }); ok {
+			return p.PrefetchInitializedForTest(), true
+		}
+		return false, false
+	case *mergeReader:
+		if len(rd.rds) == 0 {
+			return false, false
+		}
+		for _, child := range rd.rds {
+			childInit, childOK := ReaderPrefetchInitializedForTest(child)
+			if !childOK {
+				return false, false
+			}
+			if childInit {
+				initialized = true
+			}
+		}
+		return initialized, true
+	default:
+		return false, false
+	}
+}
+
 func (r *mergeReader) Read(
 	ctx context.Context,
 	cols []string,
@@ -980,14 +1011,20 @@ func (r *reader) read(
 		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
 	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	policy := fileservice.GetFileServicePolicy(ctx)
+	if policy.Any(fileservice.ColumnPrefetch) && !policy.Any(fileservice.ExactRead) && boundedColumnPrefetch(r.source, ctx) {
+		policy |= fileservice.BoundedColumnPrefetch
+		statsCtx = fileservice.WithFileServicePolicy(statsCtx, policy)
+	}
+	// Keep WithSparseBlockRead outermost on statsCtx: sparseBlockReadPolicy
+	// inspects the direct context type and may add ExactColumnsRead, which
+	// suppresses BoundedColumnPrefetch via ExactRead.
 	if projection.EligibleBlock(blkInfo) {
 		statsCtx = ioutil.WithSparseBlockRead(statsCtx, projection, blkInfo.MetaLocation())
 	}
 	if filter.Valid {
 		numRead, numHit = r.blockCacheCounts()
 	}
-
-	policy := fileservice.GetFileServicePolicy(ctx)
 
 	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
@@ -1079,4 +1116,15 @@ func (r *reader) read(
 	}
 
 	return false, lateMaterialized, nil
+}
+
+type boundedColumnPrefetchSource interface {
+	BoundedColumnPrefetch(ctx context.Context) bool
+}
+
+func boundedColumnPrefetch(source engine.DataSource, ctx context.Context) bool {
+	if s, ok := source.(boundedColumnPrefetchSource); ok {
+		return s.BoundedColumnPrefetch(ctx)
+	}
+	return false
 }
