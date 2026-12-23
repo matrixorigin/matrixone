@@ -159,3 +159,29 @@ func TestScatterGrowRefusalSweepLeavesNothingCharged(t *testing.T) {
 		})
 	}
 }
+
+// A grow that fails before it allocates (negative length, no pool, no valid
+// allocation account) returns the slice it was given, so its owner keeps it
+// and its release frees it (#35889).
+func TestGrowAccountedSliceInvalidArgumentsKeepSlice(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, tc := range []struct {
+		name   string
+		length int
+		mp     *mpool.MPool
+	}{
+		{"negative-length", -1, mp},
+		{"no-pool", 16, nil},
+		{"no-account", 16, mp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([]uint64, 3, 8)
+			got, err := GrowAccountedSlice(values, tc.length, tc.mp, nil, mpool.AllocationSite(64))
+			require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
+			require.Len(t, got, 3)
+			require.Equal(t, 8, cap(got))
+			require.Same(t, &values[0], &got[0])
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+}
