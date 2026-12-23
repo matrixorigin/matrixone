@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -270,4 +271,44 @@ func constraintView(name, ddl string) versions.UpgradeEntry {
 			return exists && definition == ddl, err
 		},
 	}
+}
+
+// IncompleteTenantSchemas finds accounts created by an older CN after
+// the cluster upgrade finished. create_version does not record the offset.
+// The three views are absent from 4.2.9. Use one catalog query for healthy
+// tenants and replay only idempotent information_schema entries for gaps.
+func IncompleteTenantSchemas(txn executor.TxnExecutor, after int32) ([]int32, bool, error) {
+	const batchSize = 16
+	res, err := txn.Exec(fmt.Sprintf(`select a.account_id from mo_catalog.mo_account a
+ left join mo_catalog.mo_tables t on t.account_id = a.account_id
+ and t.reldatabase = 'information_schema' and t.relkind = 'v'
+ and lower(t.relname) in ('check_constraints','collation_character_set_applicability','column_statistics')
+ where a.account_id > %d
+ group by a.account_id having count(distinct lower(t.relname)) < 3
+ order by a.account_id limit %d`, after, batchSize), executor.StatementOption{})
+	if err != nil {
+		return nil, false, err
+	}
+	var ids []int32
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			ids = append(ids, vector.GetFixedAtWithTypeCheck[int32](cols[0], i))
+		}
+		return true
+	})
+	res.Close()
+	return ids, len(ids) == batchSize, nil
+}
+
+// RepairTenantInformationSchema excludes unrelated migrations such as rebuilding
+// generated user columns. Existing upgrade checks own each view and data set.
+func RepairTenantInformationSchema(txn executor.TxnExecutor, id uint32) error {
+	for _, entry := range tenantUpgEntries {
+		if entry.Schema == sysview.InformationDBConst {
+			if err := entry.Upgrade(txn, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
