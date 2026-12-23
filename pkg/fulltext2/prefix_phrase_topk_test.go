@@ -248,6 +248,46 @@ func TestPrefixPhraseDuplicatePositionsKeepLegacyTF(t *testing.T) {
 		want := []docTf{{ord: 0, tf: 2}}
 		require.Equal(t, want, s.matchPhraseFallback(slots))
 		require.Equal(t, want, s.matchPhrase(slots))
+		var scratch daatPositionScratch
+		it := s.newDAATPhraseIter(slots, &scratch, nil)
+		require.NotNil(t, it)
+		it.skipTo(0)
+		require.Equal(t, want[0], docTf{ord: it.doc(), tf: it.tf()})
+		it.advance()
+		require.Equal(t, int64(daatEOF), it.doc())
+		it.close()
+		scratch.close()
+	}
+}
+
+func TestPrefixCursorShrinkingUnion(t *testing.T) {
+	// Five postings start in a heap. After the first term ends, the
+	// minimum moves between postings, with ties and a multi-byte position.
+	b := NewBuilder("shrinking-union", int32(types.T_int64))
+	for i, words := range [][]WordPos{
+		{{Word: "pa"}},
+		{{Word: "pb", Pos: 4}, {Word: "pd", Pos: 7}},
+		{{Word: "pc", Pos: 9}},
+		{{Word: "pe", Pos: 2}, {Word: "pb", Pos: 130}},
+		{{Word: "pd", Pos: 5}, {Word: "pe", Pos: 5}},
+	} {
+		b.SetDoc(int64(i), words, nil)
+	}
+	seg, err := b.Finish()
+	require.NoError(t, err)
+	for _, s := range []*Segment{seg, roundtrip(t, seg)} {
+		for _, step := range []int{1, 2} {
+			c := s.newPrefixSlotCursor("p")
+			want := [][]int32{{0}, {4, 7}, {9}, {2, 130}, {5, 5}}
+			for i := 0; i < len(want); i += step {
+				c.skipTo(int64(i))
+				require.Equal(t, int64(i), c.currentDoc())
+				require.Equal(t, want[i], c.positions())
+				require.Equal(t, want[i], c.positions())
+			}
+			c.advance()
+			require.Equal(t, int64(math.MaxInt64), c.currentDoc())
+		}
 	}
 }
 

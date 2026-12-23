@@ -170,11 +170,42 @@ next:
 	return false, daatEOF
 }
 
+func (p *daatPrefixPhrase) positions(i int, buf **phrasePositionBuf) []int32 {
+	if c, ok := p.slots[i].phraseDocCursor.(*phraseCursor); ok {
+		return c.positionsInto(buf)
+	}
+	if *buf == nil {
+		*buf = phrasePositionPool.Get().(*phrasePositionBuf)
+	}
+	b := *buf
+	b.pos = p.slots[i].phraseDocCursor.(*prefixSlotCursor).positionsInto(b.pos)
+	return b.pos
+}
+
 // Decode into the same per-slot buffers used by exact phrases. No cursor
 // retains positions while a sibling clause or a nested DF walk runs.
 func (p *daatPrefixPhrase) count(s *daatPositionScratch, stop func() bool) int {
 	n := len(p.slots)
 	s.grow(n)
+	if n == 2 {
+		// Match the exact-phrase pair path without building probe records.
+		a := p.positions(0, &s.slots[0])
+		if len(a) == 0 || (stop != nil && stop()) {
+			return 0
+		}
+		b := p.positions(1, &s.slots[1])
+		if p.uncertain && (hasDuplicatePositions(a) || hasDuplicatePositions(b)) {
+			p.anchor = p.seg.phrasePositionAnchor(p.slots, stop)
+			p.uncertain = false
+			if stop != nil && stop() {
+				return 0
+			}
+		}
+		if p.anchor == 1 {
+			return countPhrasePair(b, p.slots[1].slot.off, a, p.slots[0].slot.off)
+		}
+		return countPhrasePair(a, p.slots[0].slot.off, b, p.slots[1].slot.off)
+	}
 	if len(s.probes) < n {
 		s.probes = make([]phrasePositionProbe, n)
 	}
@@ -184,18 +215,7 @@ func (p *daatPrefixPhrase) count(s *daatPositionScratch, stop func() bool) int {
 		if stop != nil && stop() {
 			return 0
 		}
-		var pos []int32
-		switch c := slot.phraseDocCursor.(type) {
-		case *phraseCursor:
-			pos = c.positionsInto(&s.slots[i])
-		case *prefixSlotCursor:
-			if s.slots[i] == nil {
-				s.slots[i] = phrasePositionPool.Get().(*phrasePositionBuf)
-			}
-			buf := s.slots[i]
-			buf.pos = c.positionsInto(buf.pos)
-			pos = buf.pos
-		}
+		pos := p.positions(i, &s.slots[i])
 		if len(pos) == 0 {
 			return 0
 		}
