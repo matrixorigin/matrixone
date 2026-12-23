@@ -1,0 +1,209 @@
+drop database if exists issue34973_seq_rename;
+create database issue34973_seq_rename;
+use issue34973_seq_rename;
+create sequence rn as bigint increment by 1 start with 1 no cycle;
+select nextval('rn');
+➤ nextval(rn)[12,65535,0]  𝄀
+1
+create sequence rn_first as bigint increment by 1 start with 1 no cycle;
+set autocommit = 0;
+alter table rn_first rename to rn_first_new;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+not supported: ALTER TABLE RENAME in an active transaction
+select nextval('rn_first');
+➤ nextval(rn_first)[12,65535,0]  𝄀
+1
+rollback;
+alter table rn_first rename to rn_first_new;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+not supported: ALTER TABLE RENAME in an active transaction
+select nextval('rn_first');
+➤ nextval(rn_first)[12,65535,0]  𝄀
+2
+rollback;
+set autocommit = 1;
+select nextval('rn_first');
+➤ nextval(rn_first)[12,65535,0]  𝄀
+3
+create sequence implicit_seq;
+set autocommit = 0;
+rename table implicit_seq to implicit_new;
+rollback;
+set autocommit = 1;
+select nextval('implicit_new');
+➤ nextval(implicit_new)[12,65535,0]  𝄀
+1
+create temporary table rn_first (id int);
+set autocommit = 0;
+alter table rn_first rename to shadow_new;
+rollback;
+set autocommit = 1;
+drop temporary table rn_first;
+drop database if exists issue34973_prepare_a;
+drop database if exists issue34973_prepare_b;
+create database issue34973_prepare_a;
+create database issue34973_prepare_b;
+use issue34973_prepare_a;
+create sequence prepared_name as bigint increment by 1 start with 1 no cycle;
+prepare prepared_sequence_rename from 'alter table prepared_name rename to prepared_name_new';
+use issue34973_prepare_b;
+create table prepared_name (id int);
+set autocommit = 0;
+execute prepared_sequence_rename;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+set autocommit = 1;
+deallocate prepare prepared_sequence_rename;
+use issue34973_prepare_a;
+select nextval('prepared_name');
+➤ nextval(prepared_name)[12,65535,0]  𝄀
+1
+use issue34973_prepare_a;
+create table prepared_ordinary (id int);
+prepare prepared_ordinary_rename from 'alter table prepared_ordinary rename to prepared_ordinary_new';
+use issue34973_prepare_b;
+create sequence prepared_ordinary as bigint increment by 1 start with 1 no cycle;
+set autocommit = 0;
+execute prepared_ordinary_rename;
+commit;
+set autocommit = 1;
+deallocate prepare prepared_ordinary_rename;
+use issue34973_prepare_a;
+select * from prepared_ordinary_new;
+id
+drop table prepared_ordinary_new;
+use issue34973_prepare_b;
+prepare qualified_rename from 'alter table issue34973_prepare_a.prepared_name rename to qualified_new';
+begin;
+execute qualified_rename;
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+deallocate prepare qualified_rename;
+begin;
+execute missing_stmt;
+invalid state prepared statement 'missing_stmt' does not exist
+rollback;
+use issue34973_prepare_a;
+create sequence mapped_seq;
+create table issue34973_prepare_b.mapped_seq (id int);
+create sequence issue34973_prepare_b.mapped_table;
+create table mapped_table (id int);
+create procedure run_ok() 'begin execute call_ok; end';
+create procedure run_bad() 'begin execute call_bad; end';
+create procedure outer_bad() 'begin call run_bad(); end';
+create procedure inner_direct() 'begin alter table issue34973_prepare_a.mapped_seq rename to direct_bad; end';
+create procedure outer_direct() 'begin call inner_direct(); end';
+set enable_remap_hint = 1;
+set remap_rewrites = '{"remapdb":{"issue34973_prepare_a":"issue34973_prepare_b"}}';
+prepare mapped_ok from 'alter table mapped_seq rename to mapped_new';
+prepare mapped_reject from 'alter table mapped_table rename to mapped_bad';
+begin;
+execute mapped_ok;
+commit;
+select * from issue34973_prepare_b.mapped_new;
+id
+begin;
+execute mapped_reject;
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+deallocate prepare mapped_ok;
+deallocate prepare mapped_reject;
+alter table issue34973_prepare_b.mapped_new rename to mapped_seq;
+prepare call_ok from 'alter table mapped_seq rename to mapped_call';
+prepare call_bad from 'alter table mapped_table rename to mapped_call_bad';
+call outer_bad();
+not supported: ALTER TABLE RENAME in an active transaction
+call run_bad();
+not supported: ALTER TABLE RENAME in an active transaction
+create table issue34973_prepare_b.force_reprepare (id int);
+call run_ok();
+select * from issue34973_prepare_b.mapped_call;
+id
+deallocate prepare call_ok;
+deallocate prepare call_bad;
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+create procedure local_prepare() 'begin prepare local_rename from "alter table issue34973_prepare_a.mapped_seq rename to local_bad"; execute local_rename; end';
+call local_prepare();
+not supported: ALTER TABLE RENAME in an active transaction
+deallocate prepare local_rename;
+call outer_direct();
+not supported: ALTER TABLE RENAME in an active transaction
+begin;
+call outer_direct();
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+select nextval('mapped_seq');
+➤ nextval(mapped_seq)[12,65535,0]  𝄀
+1
+drop database issue34973_prepare_a;
+drop database issue34973_prepare_b;
+use issue34973_seq_rename;
+begin;
+alter table rn rename to rn2;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+select nextval('rn');
+➤ nextval(rn)[12,65535,0]  𝄀
+2
+alter table rn rename to rn2;
+select nextval('rn2');
+➤ nextval(rn2)[12,65535,0]  𝄀
+3
+drop table if exists rename_table_in_txn;
+drop table if exists rename_table_in_txn_new;
+create table rename_table_in_txn (id int);
+insert into rename_table_in_txn values (1);
+begin;
+alter table rename_table_in_txn rename to rename_table_in_txn_new;
+commit;
+select * from rename_table_in_txn_new;
+id
+1
+drop table rename_table_in_txn_new;
+create temporary table temp_rename_in_txn (id int);
+insert into temp_rename_in_txn values (2);
+begin;
+alter table temp_rename_in_txn rename to temp_rename_in_txn_new;
+rollback;
+select * from temp_rename_in_txn;
+id
+2
+drop temporary table temp_rename_in_txn;
+drop table if exists combined_rename_in_txn;
+drop table if exists combined_rename_in_txn_new;
+create table combined_rename_in_txn (id int, value int);
+begin;
+alter table combined_rename_in_txn rename to combined_rename_in_txn_new, rename column id to marker;
+commit;
+select marker from combined_rename_in_txn_new;
+marker
+drop table combined_rename_in_txn_new;
+create table prior_write (id int);
+create sequence swap_name;
+begin;
+insert into prior_write values (1);
+use issue34973_seq_rename;
+drop sequence swap_name;
+create table swap_name (id int);
+alter table swap_name rename to swapped;
+commit;
+select * from swapped;
+id
+prepare swap_rename from 'alter table swapped rename to swapped_again';
+begin;
+insert into prior_write values (2);
+use issue34973_seq_rename;
+drop table swapped;
+create sequence swapped;
+execute swap_rename;
+not supported: ALTER TABLE RENAME in an active transaction
+commit;
+select * from prior_write order by id;
+id
+1
+2
+deallocate prepare swap_rename;
+drop database issue34973_seq_rename;

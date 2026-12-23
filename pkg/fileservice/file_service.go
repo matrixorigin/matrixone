@@ -226,6 +226,11 @@ type IOEntry struct {
 	// A range can include both a new fill and bytes from an earlier read.
 	// Such a read is not a full hit, but its reused bytes need validation.
 	reusedRange bool
+
+	// PrefetchBounds, when Size > 0 and containing [Offset, Offset+Size), bounds a
+	// miss-time BoundedColumnPrefetch tile fetch strictly within this column range.
+	// It does not affect disk-cache entry paths or keys.
+	PrefetchBounds PrefetchRange
 }
 
 // ReadAtMostEntry returns a raw stream limited to size bytes (or EOF for -1).

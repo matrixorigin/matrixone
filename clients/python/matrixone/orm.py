@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import logging
 from ._query_compilation import (
-    conjoin_conditions,
     compile_expression,
     compile_predicate,
     compile_from,
@@ -39,11 +38,12 @@ from ._query_compilation import (
     compile_cte,
     normalize_expression,
 )
-from ._projection import Projection, RowData, join_name
+from ._projection import EntitySlot, Projection, RowData, join_name
 from ._utils import rows_from_result
 from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substitute_parameters
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
+from functools import cached_property
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 from sqlalchemy import Column
@@ -122,32 +122,32 @@ def _project(column):
     return column.label(column.key) if _computed_attribute(column) else normalize_expression(column)
 
 
+def _entity_info(target):
+    from sqlalchemy import inspect
+
+    info = inspect(target, raiseerr=False)
+    if getattr(info, 'is_mapper', False) or getattr(info, 'is_aliased_class', False):
+        return info
+    return None
+
+
 def _project_columns(columns):
-    # A computed key can displace a storage name, whose mapper key can
-    # displace another storage name. Resolve the full chain before compiling.
-    projected = []
-    renamed = {}
-    reserved = set()
-    for index, col in enumerate(columns):
-        projected.append(_project(col))
-        if _computed_attribute(col):
-            reserved.add(col.key)
-        elif isinstance(col, InstrumentedAttribute) and isinstance(col.property, ColumnProperty):
-            if col.name != col.key:
-                renamed.setdefault(col.name, []).append((index, col))
-    pending = list(reserved)
-    while pending:
-        for index, col in renamed.get(pending.pop(), ()):
-            projected[index] = col.label(col.key)
-            if col.key not in reserved:
-                reserved.add(col.key)
-                pending.append(col.key)
-    return projected
+    projected, keys, entities = [], {}, {}
+    for col in columns:
+        inspected = _entity_info(col)
+        if inspected is not None:
+            entity = EntitySlot(col, inspected)
+            entities[len(projected)] = entity
+            projected.extend(_project(getattr(col, key)) for key in entity.keys)
+        else:
+            if isinstance(col, InstrumentedAttribute) and isinstance(col.property, ColumnProperty):
+                keys[len(projected)] = col.key
+            projected.append(_project(col))
+    return Projection(projected, result_keys=keys, entities=entities)
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
     """Resolve projection and FROM once for every buffered query entry point."""
-    from sqlalchemy import inspect
     from sqlalchemy.sql import select
 
     if not columns:
@@ -161,23 +161,12 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
         query._projection = Projection(['*'])
         query._ctes = [first]
         return query
-    model = None
-    projection = []
-    for item in columns:
-        inspected = inspect(item, raiseerr=False)
-        if inspected is not None and (
-            getattr(inspected, 'is_mapper', False) or getattr(inspected, 'is_aliased_class', False)
-        ):
-            if len(columns) == 1:
-                return query_type(item, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
-            if model is None:
-                model = item
-            projection.extend(getattr(item, prop.key) for prop in inspected.mapper.column_attrs)
-        else:
-            projection.append(item)
+    model = next((item for item in columns if _entity_info(item) is not None), None)
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
-    projection = _project_columns(projection)
-    query._projection = Projection(projection)
+    if model is not None and len(columns) == 1:
+        return query
+    query._projection = _project_columns(columns)
+    projection = query._projection.columns
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
         sources = select(*expressions).get_final_froms() if expressions else []
@@ -798,8 +787,47 @@ class CTE:
 
     def __init__(self, name: str, query, recursive: bool = False):
         self.name = name
+        if isinstance(query, BaseMatrixOneQuery) and query._projection:
+            projection = query._projection.for_cte()
+            if projection is not query._projection:
+                query = copy(query)
+                query._projection = projection
         self.query = query
         self.recursive = recursive
+
+    @cached_property
+    def _selectable(self):
+        """Expose named outputs without compiling SQL or evaluating bind callables."""
+        from sqlalchemy import table
+
+        source = table(self.name)
+        if not isinstance(self.query, BaseMatrixOneQuery):
+            return source
+        projection = self.query._projection
+        if projection:
+            fields = [
+                (field.expression, field.result_key or field.alias, field.reference) for field in projection.fields
+            ]
+        else:
+            fields = [(_project(col), key, None) for key, col in self.query._columns.items()]
+        for expr, key, reference in fields:
+            name = getattr(expr, 'name', None) or key or reference
+            if name and (key or name) not in source.c:
+                source.append_column(Column(name, getattr(expr, 'type', None), key=key or name))
+        return source
+
+    @property
+    def c(self):
+        """Typed CTE columns. Use c[name] for names shared with CTE attributes."""
+        return self._selectable.c
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+        try:
+            return self.c[name]
+        except KeyError:
+            raise AttributeError(name) from None
 
     def _compile(self):
         """Compile the CTE query to SQL"""
@@ -1002,21 +1030,103 @@ class BaseMatrixOneQuery:
         return compile_expression(expression, self.model_class, self._table_alias, projection, **context)
 
     def _check_mutation_source(self):
-        from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
+        from sqlalchemy.sql.selectable import TableClause
 
         _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
-        source = self._source_selectable
-        while isinstance(source, AliasedReturnsRows):
-            source = source.element
+        source = self._physical_source()
         if source is not None and not isinstance(source, TableClause):
             raise ValueError('Derived query sources cannot mutate a physical table')
 
-    def _execute(self, sql, params=None):
-        """Execute SQL using either transaction wrapper or client"""
-        if self.transaction_wrapper:
-            return self.transaction_wrapper.execute(sql, params)
-        else:
+    def _physical_source(self):
+        from sqlalchemy.sql.selectable import AliasedReturnsRows
+
+        source = self._source_selectable
+        while isinstance(source, AliasedReturnsRows):
+            source = source.element
+        return source
+
+    def _buffered_session(self):
+        # Live entities with cursor-dependent projections are materialized
+        # after raw execution. Historical snapshots must stay detached.
+        if self._snapshot_name or not self._projection.has_entities:
+            return None
+        return getattr(self.transaction_wrapper, 'sync_session', self.transaction_wrapper)
+
+    def _buffered_options(self):
+        if self._buffered_session() is not None:
+            return {'execution_options': {'_matrixone_load_entities': True}}
+        return {}
+
+    def _needs_flush(self, target):
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import Session
+
+        # Textual reads lack ORM autoflush on SQLAlchemy 1.4 and 2.0.
+        # Bulk writes must flush even in no_autoflush before expiring state.
+        session = self.transaction_wrapper
+        if isinstance(session, AsyncSession):
+            session = session.sync_session
+        if not isinstance(session, Session):
+            return False
+        # Match SQLAlchemy's autoflush guard for reads inside flush callbacks.
+        return target is not None or (session.autoflush and not session._flushing)
+
+    def _execute(self, sql, params=None, *, target=None):
+        session = self.transaction_wrapper
+        if session is None:
             return self.client.execute(sql, params)
+        if not self._needs_flush(target):
+            return session.execute(sql, params, **self._buffered_options())
+        session.flush()
+        result = session.execute(sql, params, **self._buffered_options())
+        if target is not None:
+            self._invalidate_target(target)
+        return result
+
+    def _mutation_target(self):
+        """Resolve the physical write target independently of the query's mapper."""
+        if self.transaction_wrapper is None or self._query_type not in ('UPDATE', 'DELETE'):
+            return None
+        database = getattr(self, 'database', None)
+        source = self._physical_source()
+        if source is not None:
+            return database or source.schema, source.name
+        # A string target can refer to the same table as any loaded model.
+        try:
+            parts = identifier_parts(self._table_name.strip(), qualified=True, preserve_quoting=True)
+        except ValueError:
+            return ()  # Opaque SQL source, e.g. a quoted table followed by AS.
+        if any(not getattr(part, 'quote', False) and not part.replace('$', '_').isidentifier() for part in parts):
+            return ()
+        return (database, parts[0]) if len(parts) == 1 else parts
+
+    def _invalidate_target(self, target):
+        from sqlalchemy import inspect
+
+        session = self.transaction_wrapper
+        if not target:
+            # Raw SQL table expressions have no reliable mapper boundary.
+            # Pending edits were flushed before execution.
+            session.expire_all()
+            return
+        schema, name = target
+
+        def matches(table):
+            # USE can change the default schema. Only exclude a same-named
+            # table when both sides specify different databases.
+            return table.name.casefold() == name.casefold() and (
+                not schema or not table.schema or table.schema.casefold() == schema.casefold()
+            )
+
+        # Multiple registries can map a table, even with different Table objects.
+        # Predicates, ORDER BY and LIMIT cannot be evaluated reliably in Python.
+        for obj in session.identity_map.values():
+            state = inspect(obj)
+            if state.persistent and any(matches(table) for table in state.mapper.tables):
+                session.expire(obj)
+
+    def _execute_current(self, sql, params):
+        return self._execute(sql, params, target=self._mutation_target())
 
     def _build_current_sql(self):
         builders = {
@@ -1037,7 +1147,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._projection = Projection(_project_columns(columns))
+        self._projection = _project_columns(columns)
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1065,6 +1175,33 @@ class BaseMatrixOneQuery:
         """
         return CTE(name, self, recursive)
 
+    def with_cte(self, *ctes) -> "BaseMatrixOneQuery":
+        """Add CTEs to this query - SQLAlchemy style
+
+        Args::
+
+            *ctes: CTE objects to add to the query
+
+        Returns::
+
+            Self for method chaining
+
+        Examples::
+
+            # Add a single CTE
+            user_stats = client.query(User).filter(User.active == True).cte("user_stats")
+            result = client.query(Article).with_cte(user_stats).join(user_stats, Article.user_id == user_stats.id).all()
+
+            # Add multiple CTEs
+            result = client.query(Article).with_cte(user_stats, category_stats).all()
+        """
+        for cte in ctes:
+            if isinstance(cte, CTE):
+                self._ctes.append(cte)
+            else:
+                raise ValueError("All arguments must be CTE objects")
+        return self
+
     def join(self, target, onclause=None, isouter=False, full=False):
         kind = 'FULL OUTER JOIN' if full else 'LEFT OUTER JOIN' if isouter else 'INNER JOIN'
         return self._join(target, onclause, kind)
@@ -1072,7 +1209,7 @@ class BaseMatrixOneQuery:
     def _join(self, target, onclause, kind):
         if onclause is not None and not hasattr(onclause, 'compile_for_query'):
             onclause = normalize_expression(onclause)
-        right = selectable_of(target)
+        right = target._selectable if isinstance(target, CTE) else selectable_of(target)
         index = len(self._joined_selectables)
 
         def inferred_condition():
@@ -1314,7 +1451,9 @@ class BaseMatrixOneQuery:
                 for col in self._projection.columns
             ]
         elif self._is_sqlalchemy_model:
-            builder._select_columns = [self._compile(_project(column), projection=True) for column in self._columns.values()]
+            builder._select_columns = [
+                self._compile(_project(column), projection=True) for column in self._columns.values()
+            ]
         else:
             builder.select_all()
 
@@ -1479,8 +1618,7 @@ class BaseMatrixOneQuery:
     def delete(self) -> Any:
         """Execute DELETE operation"""
         self._query_type = "DELETE"
-        sql, params = self._build_delete_sql()
-        return self._execute(sql, params)
+        return self.execute()
 
     @statement_compilation
     def _build_delete_sql(self) -> tuple[str, List[Any]]:
@@ -1520,6 +1658,33 @@ class BaseMatrixOneQuery:
             return rows[0][0]
         return getattr(rows[0], next(iter(self._columns)))
 
+    def _session_statement(self, sql, params):
+        # Historical rows must never populate the live session identity map.
+        if self.transaction_wrapper is None or not self._is_sqlalchemy_model:
+            return None
+        if self._snapshot_name or (self._projection and not self._projection.has_entities):
+            return None
+
+        from sqlalchemy import select
+        from sqlalchemy.orm import undefer
+        from ._session_execution import session_literal, deferred_literal_options
+
+        # Match the builder's SELECT list positionally, including renamed
+        # attributes. SQLAlchemy owns loading, type conversion and identity.
+        if self._projection.has_entities:
+            projected = self._projection.session_columns()
+            if projected is None:
+                return None
+            targets, columns = projected
+        else:
+            targets, columns = [self.model_class], self._columns.values()
+        literal = session_literal(self.client, sql, params)
+        source = literal.columns(*columns)
+        # The builder selected every mapped column. Consume deferred values
+        # here as well, without implicit IO on later async attribute access.
+        statement = select(*targets).options(undefer('*')).from_statement(source)
+        return statement.execution_options(**deferred_literal_options(literal).get('execution_options', {}))
+
     def _materialize(self, result):
         rows = result.rows if hasattr(result, 'rows') else result.fetchall()
         if not rows:
@@ -1535,7 +1700,9 @@ class BaseMatrixOneQuery:
             if hasattr(result, 'keys'):
                 names = list(result.keys())
             elif self._projection:
-                names = [getattr(col, 'name', str(col) if isinstance(col, str) else '') for col in self._projection.columns]
+                names = [
+                    getattr(col, 'name', str(col) if isinstance(col, str) else '') for col in self._projection.columns
+                ]
             else:
                 names = expected if mapped else [col.name for col in self._columns.values()]
         if any(len(row) != len(names) for row in rows):
@@ -1579,9 +1746,10 @@ class BaseMatrixOneQuery:
                 tuple(process(value) if process is not None else value for process, value in zip(processors, row))
                 for row in rows
             ]
-        if self._projection or isinstance(self.model_class, str):
-            labels = self._projection.labels(slots, names) if self._projection else names
-            return RowData.from_rows(rows, labels)
+        if self._projection:
+            return self._projection.rows(rows, slots, names, self._buffered_session())
+        if isinstance(self.model_class, str):
+            return RowData.from_rows(rows, names)
 
         from sqlalchemy import inspect
 
@@ -1629,35 +1797,12 @@ class MatrixOneQuery(BaseMatrixOneQuery):
     def __init__(self, model_class, client, transaction_wrapper=None, snapshot=None):
         super().__init__(model_class, client, transaction_wrapper, snapshot)
 
-    def with_cte(self, *ctes) -> "MatrixOneQuery":
-        """Add CTEs to this query - SQLAlchemy style
-
-        Args::
-
-            *ctes: CTE objects to add to the query
-
-        Returns::
-
-            Self for method chaining
-
-        Examples::
-
-            # Add a single CTE
-            user_stats = client.query(User).filter(User.active == True).cte("user_stats")
-            result = client.query(Article).with_cte(user_stats).join(user_stats, Article.user_id == user_stats.id).all()
-
-            # Add multiple CTEs
-            result = client.query(Article).with_cte(user_stats, category_stats).all()
-        """
-        for cte in ctes:
-            if isinstance(cte, CTE):
-                self._ctes.append(cte)
-            else:
-                raise ValueError("All arguments must be CTE objects")
-        return self
-
     def all(self) -> List:
         sql, params = self._build_sql()
+        statement = self._session_statement(sql, params)
+        if statement is not None:
+            result = self.transaction_wrapper.execute(statement)
+            return result.all() if self._projection.has_entities else result.scalars().all()
         return self._materialize(self._execute(sql, params))
 
     def first(self) -> Optional:
@@ -1784,6 +1929,9 @@ class MatrixOneQuery(BaseMatrixOneQuery):
             - Returns None if no results are found
             - This method supports SQLAlchemy expressions and operators
         """
+        if self._projection.has_entities:
+            row = self.first()
+            return None if row is None else row[0]
         query = _first_query(self)
         sql, params = query._build_sql()
         result = query._execute(sql, params)
@@ -1806,7 +1954,7 @@ class MatrixOneQuery(BaseMatrixOneQuery):
     def execute(self) -> Any:
         """Execute the query based on its type"""
         sql, params = self._build_current_sql()
-        return self._execute(sql, params)
+        return self._execute_current(sql, params)
 
     def to_sql(self) -> str:
         """
@@ -1928,7 +2076,7 @@ class MatrixOneQuery(BaseMatrixOneQuery):
         else:
             explain_sql = f"EXPLAIN ANALYZE {sql}"
 
-        return self._execute(explain_sql, params)
+        return self._execute_current(explain_sql, params)
 
     def _get_export_manager(self):
         """Get the appropriate export manager for current context (sync/async, transaction/non-transaction)"""

@@ -1,0 +1,133 @@
+drop database if exists issue35053;
+create database issue35053;
+use issue35053;
+create sequence nocycle as bigint increment by -9223372036854775808 minvalue -9223372036854775808 maxvalue 9223372036854775807 start with 0 no cycle;
+select last_seq_num,min_value,max_value,start_value,increment_value,cycle,is_called from nocycle;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+0  ¦  -9223372036854775808  ¦  9223372036854775807  ¦  0  ¦  -9223372036854775808  ¦  0  ¦  0
+select nextval('nocycle');
+➤ nextval(nocycle)[12,65535,0]  𝄀
+0
+select nextval('nocycle');
+➤ nextval(nocycle)[12,65535,0]  𝄀
+-9223372036854775808
+select last_seq_num,increment_value,is_called from nocycle;
+➤ last_seq_num[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+-9223372036854775808  ¦  -9223372036854775808  ¦  1
+select nextval('nocycle');
+internal error: Reached minimum value of sequence nocycle
+select last_seq_num,increment_value,is_called from nocycle;
+➤ last_seq_num[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+-9223372036854775808  ¦  -9223372036854775808  ¦  1
+create sequence cycled as bigint increment by -9223372036854775808 minvalue -9223372036854775808 maxvalue 9223372036854775807 start with 0 cycle;
+select nextval('cycled');
+➤ nextval(cycled)[12,65535,0]  𝄀
+0
+select nextval('cycled');
+➤ nextval(cycled)[12,65535,0]  𝄀
+-9223372036854775808
+select nextval('cycled');
+➤ nextval(cycled)[12,65535,0]  𝄀
+9223372036854775807
+select nextval('cycled');
+➤ nextval(cycled)[12,65535,0]  𝄀
+-1
+create sequence altered as bigint increment by 1 minvalue -9223372036854775808 maxvalue 9223372036854775807 start with 1 no cycle;
+select nextval('altered');
+➤ nextval(altered)[12,65535,0]  𝄀
+1
+alter sequence altered increment by -9223372036854775808 start with 0 no cycle;
+select last_seq_num,min_value,max_value,start_value,increment_value,cycle,is_called from altered;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+0  ¦  -9223372036854775808  ¦  9223372036854775807  ¦  0  ¦  -9223372036854775808  ¦  0  ¦  0
+select nextval('altered');
+➤ nextval(altered)[12,65535,0]  𝄀
+0
+select nextval('altered');
+➤ nextval(altered)[12,65535,0]  𝄀
+-9223372036854775808
+select nextval('altered');
+internal error: Reached minimum value of sequence altered
+create sequence restart_seq as bigint increment by -2 minvalue -9223372036854775808 maxvalue 9223372036854775807 start with 10 no cycle;
+select nextval('restart_seq');
+➤ nextval(restart_seq)[12,65535,0]  𝄀
+10
+alter sequence restart_seq increment by -9223372036854775808 start with 8;
+select last_seq_num,start_value,increment_value,is_called from restart_seq;
+➤ last_seq_num[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+8  ¦  8  ¦  -9223372036854775808  ¦  0
+select nextval('restart_seq');
+➤ nextval(restart_seq)[12,65535,0]  𝄀
+8
+select nextval('restart_seq');
+➤ nextval(restart_seq)[12,65535,0]  𝄀
+-9223372036854775800
+select nextval('restart_seq');
+internal error: Reached minimum value of sequence restart_seq
+create sequence bad_zero as bigint increment by 0;
+invalid input: Incr value for sequence must not be 0
+select nextval('bad_zero');
+no such table issue35053.bad_zero
+create sequence bad_pos as bigint increment by 9223372036854775808;
+invalid input: incr value's data type is int64
+select nextval('bad_pos');
+no such table issue35053.bad_pos
+create sequence bad_neg as bigint increment by -9223372036854775809;
+invalid input: incr value's data type is int64
+select nextval('bad_neg');
+no such table issue35053.bad_neg
+create sequence guarded as bigint increment by -2 minvalue -9223372036854775808 maxvalue 9223372036854775807 start with 0 no cycle;
+select nextval('guarded');
+➤ nextval(guarded)[12,65535,0]  𝄀
+0
+alter sequence guarded increment by 0;
+invalid input: Incr value for sequence must not be 0
+alter sequence guarded increment by 9223372036854775808;
+invalid input: incr value's data type is int64
+alter sequence guarded increment by -9223372036854775809;
+invalid input: incr value's data type is int64
+select last_seq_num,start_value,increment_value,is_called from guarded;
+➤ last_seq_num[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+0  ¦  0  ¦  -2  ¦  1
+select nextval('guarded');
+➤ nextval(guarded)[12,65535,0]  𝄀
+-2
+create sequence small_neg as smallint increment by -2 minvalue -32768 maxvalue 32767 start with 10 no cycle;
+select nextval('small_neg');
+➤ nextval(small_neg)[12,65535,0]  𝄀
+10
+select nextval('small_neg');
+➤ nextval(small_neg)[12,65535,0]  𝄀
+8
+create sequence small_min as smallint increment by -9223372036854775808 minvalue -32768 maxvalue 32767 start with 0 no cycle;
+select nextval('small_min');
+➤ nextval(small_min)[12,65535,0]  𝄀
+0
+select nextval('small_min');
+internal error: Reached minimum value of sequence small_min
+create sequence usmall_min as smallint unsigned increment by -9223372036854775808 minvalue 0 maxvalue 65535 start with 10 no cycle;
+select nextval('usmall_min');
+➤ nextval(usmall_min)[12,65535,0]  𝄀
+10
+select nextval('usmall_min');
+internal error: Reached minimum value of sequence usmall_min
+create sequence usmall_cycle as smallint unsigned increment by -9223372036854775808 minvalue 0 maxvalue 65535 start with 10 cycle;
+select nextval('usmall_cycle');
+➤ nextval(usmall_cycle)[12,65535,0]  𝄀
+10
+select nextval('usmall_cycle');
+➤ nextval(usmall_cycle)[12,65535,0]  𝄀
+65535
+create sequence ubig_min as bigint unsigned increment by -9223372036854775808 minvalue 0 maxvalue 18446744073709551615 start with 9223372036854775808 no cycle;
+select nextval('ubig_min');
+➤ nextval(ubig_min)[12,65535,0]  𝄀
+9223372036854775808
+select nextval('ubig_min');
+➤ nextval(ubig_min)[12,65535,0]  𝄀
+0
+select nextval('ubig_min');
+internal error: Reached minimum value of sequence ubig_min
+drop database issue35053;
+select count(*) as remaining_issue35053_objects from mo_catalog.mo_tables where reldatabase = 'issue35053';
+➤ remaining_issue35053_objects[-5,64,0]  𝄀
+0

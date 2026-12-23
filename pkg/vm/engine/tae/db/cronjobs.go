@@ -137,6 +137,10 @@ func AddCronJob(db *DB, name string, skipMode bool) (err error) {
 		)
 		return
 	case CronJobs_Name_GCDisk:
+		// Both writer startup and start_gc must honor the configured policy.
+		if db.Opts.GCCfg.DisableGC {
+			return nil
+		}
 		err = db.CronJobs.AddJob(
 			CronJobs_Name_GCDisk,
 			db.Opts.GCCfg.ScanGCInterval,
@@ -265,6 +269,9 @@ func RemoveCronJob(db *DB, name string) {
 
 func CheckCronJobs(db *DB, expectMode DBTxnMode) (err error) {
 	for name, spec := range CronJobs_Spec {
+		if name == CronJobs_Name_GCDisk && db.Opts.GCCfg.DisableGC {
+			continue
+		}
 		if (expectMode.IsWriteMode() && spec[1]) || (expectMode.IsReplayMode() && spec[3]) {
 			if job := db.CronJobs.GetJob(name); job == nil {
 				err = moerr.NewInternalErrorNoCtxf("missing cron job %s in %s mode", name, expectMode)

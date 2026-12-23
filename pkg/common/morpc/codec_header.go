@@ -82,12 +82,14 @@ func (hc *traceCodec) Decode(msg *RPCMessage, data []byte) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 
-	if len(data)-1 < int(data[0]) {
+	end := 1 + int(data[0])
+	if len(data) < end {
 		return 0, io.ErrShortBuffer
 	}
 
 	c := &trace.SpanContext{}
-	if err := c.Unmarshal(data[1 : 1+data[0]]); err != nil {
+	// Unmarshal checks capacity, so keep subsequent fields out of reach.
+	if err := c.Unmarshal(data[1:end:end]); err != nil {
 		return 0, err
 	}
 
@@ -95,7 +97,7 @@ func (hc *traceCodec) Decode(msg *RPCMessage, data []byte) (int, error) {
 		msg.Ctx = context.Background()
 	}
 	msg.Ctx = trace.ContextWithSpanContext(msg.Ctx, *c)
-	return int(1 + data[0]), nil
+	return end, nil
 }
 
 type hlcCodec struct {

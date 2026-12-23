@@ -192,6 +192,29 @@ func (i *IOVector) sparse() bool {
 	return false
 }
 
+// hasDistinctPrefetchBounds reports whether the unfinished entries span more than one
+// PrefetchBounds value (for example, touching boundary blocks of two different columns),
+// so a BoundedColumnPrefetch read can split them per entry instead of losing per-column
+// bounded tiling.
+func (i *IOVector) hasDistinctPrefetchBounds() bool {
+	var first PrefetchRange
+	seen := false
+	for _, e := range i.Entries {
+		if e.done {
+			continue
+		}
+		if !seen {
+			first = e.PrefetchBounds
+			seen = true
+			continue
+		}
+		if e.PrefetchBounds != first {
+			return true
+		}
+	}
+	return false
+}
+
 // expensiveMinimalRangeRead reports whether collapsing the unfinished entries
 // into one range would fetch substantially more data than the caller requested.
 // Unknown or invalid ranges keep the existing fallback behavior.

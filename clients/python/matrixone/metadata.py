@@ -166,8 +166,10 @@ class BaseMetadataManager:
     def _scan_columns(columns, distinct_object_name):
         if isinstance(columns, (str, MetadataColumn)) and columns != '*':
             columns = [columns]
+        if columns and columns != '*':
+            columns = [MetadataColumn(column).value for column in columns]
         if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
+            if columns != ['object_name']:
                 raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
         return columns
 
@@ -177,10 +179,7 @@ class BaseMetadataManager:
             return False
         if columns == '*' or columns == []:
             return True
-        return any(
-            (column.value if isinstance(column, MetadataColumn) else column) in ('min', 'max', 'sum')
-            for column in columns
-        )
+        return any(column in ('min', 'max', 'sum') for column in columns)
 
     def _column_scan_sql(self, rows, dbname, tablename, is_tombstone, indexname):
         names = dict.fromkeys(row._mapping['col_name'] for row in rows)
@@ -231,13 +230,7 @@ class BaseMetadataManager:
                 rows = []
                 for row in result.fetchall():
                     metadata_row = MetadataRow.from_sqlalchemy_row(row)
-                    # Filter to only requested columns
-                    filtered_row = {}
-                    for col in columns:
-                        col_name = col.value if isinstance(col, MetadataColumn) else col
-                        if hasattr(metadata_row, col_name):
-                            filtered_row[col_name] = getattr(metadata_row, col_name)
-                    rows.append(filtered_row)
+                    rows.append({name: getattr(metadata_row, name) for name in columns})
                 return rows
 
         # Return raw SQLAlchemy Result

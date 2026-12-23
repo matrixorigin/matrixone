@@ -18,7 +18,6 @@ MatrixOne Client - Basic implementation
 
 from __future__ import annotations
 
-import operator
 
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -33,7 +32,7 @@ from sqlalchemy.orm import Session as SQLAlchemySession
 from ._telemetry import observe, pool_wait
 from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
 from .account import AccountManager
-from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
+from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor, BufferedResult
 from .branch import BranchManager
 from .cdc import CDCManager
 from .clone import CloneManager
@@ -1392,13 +1391,16 @@ class Client(BaseMatrixOneClient):
                         )
                         return result_set
                     else:
+                        from ._utils import affected_rows
+
+                        count = affected_rows(result, sql_or_stmt, params)
                         # INSERT/UPDATE/DELETE query
-                        result_set = ResultSet([], [], affected_rows=result.rowcount)
+                        result_set = ResultSet([], [], affected_rows=count)
                         execution_time = time.time() - start_time
                         self.logger.log_query(
                             f"<SQLAlchemy {type(sql_or_stmt).__name__}>",
                             execution_time,
-                            result.rowcount,
+                            count,
                             success=True,
                             log_mode=log_mode,
                         )
@@ -2499,14 +2501,10 @@ class Client(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
-        base_class.metadata.create_all(self._engine)
+        metadata = self._schema_metadata(base_class)
+        metadata.create_all(self._engine)
         return self
 
     def drop_all(self, base_class=None):
@@ -2515,24 +2513,10 @@ class Client(BaseMatrixOneClient):
 
         Args::
 
-            base_class: SQLAlchemy declarative base class. If None, uses the default Base.
+            base_class: SQLAlchemy declarative base class. Defaults to ``client.Base``.
         """
-        if base_class is None:
-            from matrixone.orm import declarative_base
-
-            base_class = declarative_base()
-
-        # Get all table names from the metadata
-        table_names = list(base_class.metadata.tables.keys())
-
-        # Drop each table individually using direct SQL for better compatibility
-        for table_name in table_names:
-            try:
-                self.execute(f"DROP TABLE IF EXISTS {table_name}")
-            except Exception as e:
-                # Log the error but continue with other tables
-                print(f"Warning: Failed to drop table {table_name}: {e}")
-
+        metadata = self._schema_metadata(base_class)
+        metadata.drop_all(self._engine)
         return self
 
     def get_secondary_index_tables(self, table_name: str, database_name: str = None) -> List[str]:
@@ -2635,13 +2619,6 @@ class Client(BaseMatrixOneClient):
             idx_embedding_ivf (ivfflat) - centroids: __mo_index_secondary_...
             idx_embedding_ivf (ivfflat) - entries: __mo_index_secondary_...
         """
-        # Use provided database_name or get current database from connection params
-        if database_name is None:
-            database_name = self._connection_params.get('database') if hasattr(self, '_connection_params') else None
-
-        if not database_name:
-            raise ValueError("Database name must be provided or set in connection parameters")
-
         # Query to get all index information
         sql = """
             SELECT
@@ -2661,7 +2638,8 @@ class Client(BaseMatrixOneClient):
             FROM mo_catalog.mo_indexes
             JOIN mo_catalog.mo_tables ON mo_indexes.table_id = mo_tables.rel_id
             WHERE mo_tables.relname = ?
-              AND mo_tables.reldatabase = ?
+              AND mo_tables.reldatabase = COALESCE(?, DATABASE())
+              AND mo_tables.account_id = CURRENT_ACCOUNT_ID()
               AND mo_indexes.type != 'PRIMARY'
               AND mo_indexes.index_table_name IS NOT NULL
             GROUP BY
@@ -2736,7 +2714,7 @@ class Client(BaseMatrixOneClient):
         self.disconnect()
 
 
-class ResultSet:
+class ResultSet(BufferedResult):
     """
     Result set wrapper for query results from MatrixOne database operations.
 
@@ -2782,53 +2760,6 @@ class ResultSet:
     Note: This class is automatically created by the Client's execute() method
     and provides a consistent interface for all query results.
     """
-
-    def __init__(self, columns: List[str], rows: List[Tuple[Any, ...]], affected_rows: int = 0):
-        self.columns = columns
-        self.rows = rows
-        self.affected_rows = affected_rows
-        self._cursor = 0  # Track current position in result set
-
-    def fetchall(self) -> List[Tuple[Any, ...]]:
-        """Fetch all remaining rows"""
-        remaining_rows = self.rows[self._cursor :]
-        self._cursor = len(self.rows)
-        return remaining_rows
-
-    def fetchone(self) -> Optional[Tuple[Any, ...]]:
-        """Fetch one row"""
-        if self._cursor < len(self.rows):
-            row = self.rows[self._cursor]
-            self._cursor += 1
-            return row
-        return None
-
-    def fetchmany(self, size: int = 1) -> List[Tuple[Any, ...]]:
-        """Fetch many rows"""
-        size = operator.index(size)
-        if size < 0:
-            raise ValueError('size must be non-negative')
-        start = self._cursor
-        end = min(start + size, len(self.rows))
-        rows = self.rows[start:end]
-        self._cursor = end
-        return rows
-
-    def scalar(self) -> Any:
-        """Get scalar value (first column of first row)"""
-        if self.rows and self.columns:
-            return self.rows[0][0]
-        return None
-
-    def keys(self):
-        """Get column names"""
-        return iter(self.columns)
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def __len__(self):
-        return len(self.rows)
 
 
 class SnapshotClient:
@@ -2881,7 +2812,9 @@ class Session(SQLAlchemySession):
         Args:
             bind: SQLAlchemy Engine or Connection to bind to
             client: MatrixOne Client instance
-            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features
+            wrap_session: Existing SQLAlchemy Session to wrap with MatrixOne features.
+                The wrapper checks USE on its execution methods only. The caller
+                owns database selection on the underlying session and connection.
             **kwargs: Additional arguments passed to SQLAlchemy Session
         """
         if wrap_session is not None:
@@ -2890,7 +2823,10 @@ class Session(SQLAlchemySession):
         else:
             # Initialize parent SQLAlchemy Session with engine/connection
             kwargs.setdefault('expire_on_commit', False)
+            from ._session_execution import install_session_guard
+
             super().__init__(bind=bind, **kwargs)
+            install_session_guard(self)
 
         # Store MatrixOne client reference
         self.client = client
@@ -2918,6 +2854,9 @@ class Session(SQLAlchemySession):
         """Driver-bound SQL on this session; the result belongs to the session."""
         if not isinstance(sql, str):
             raise TypeError('execute_driver requires SQL text')
+        from ._session_execution import guard_session_database
+
+        guard_session_database(self, sql)
         try:
             from ._driver_execution import driver_parameters
 
@@ -2978,6 +2917,9 @@ class Session(SQLAlchemySession):
 
         start_time = time.time()
 
+        from ._session_execution import guard_session_database, execute_session_sql
+
+        guard_session_database(self, sql_or_stmt)
         # Extract log_mode from kwargs (don't pass it to SQLAlchemy)
         log_mode = kwargs.pop('log_mode', None)
         original_sql = sql_or_stmt if isinstance(sql_or_stmt, str) else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -2986,8 +2928,6 @@ class Session(SQLAlchemySession):
             # Check if this is a string SQL
             if isinstance(sql_or_stmt, str):
                 # String SQL - apply MatrixOne parameter substitution
-
-                from ._session_execution import execute_session_sql
 
                 result = execute_session_sql(super().execute, sql_or_stmt, client=self.client, params=params, **kwargs)
             else:

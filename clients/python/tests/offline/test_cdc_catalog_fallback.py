@@ -90,10 +90,13 @@ def _manager(executor: _FakeExecutor) -> CDCManager:
 
 
 def test_list_falls_back_to_show_cdc_on_missing_catalog() -> None:
-    row = (1, "task_a", "mysql://src", '{"_":"mysql"}', "running", None, "{}", "2026-01-01 00:00:00")
+    endpoint = b'{"_":"mysql","user":"tenant#u","ip":"localhost","port":6001,"password":"private"}'.hex()
+    row = (1, "task_a", endpoint, endpoint, "running", None, "{}", "2026-01-01 00:00:00")
     executor = _FakeExecutor(failure=QueryError(MISSING_TASK, errno=1064), show_rows=[row])
     tasks = _manager(executor).list()
     assert [task.task_name for task in tasks] == ["task_a"]
+    assert tasks[0].source_uri == tasks[0].sink_uri == "mysql://tenant#u:******@localhost:6001"
+    assert tasks[0].sink_type == "mysql"
     assert len(executor.statements) == 2
     assert executor.statements[-1].upper().startswith("SHOW")
 

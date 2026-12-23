@@ -2787,6 +2787,9 @@ func TestIndexFileCacheConcurrentLifecycleAgreement(t *testing.T) {
 			t.Fatal("deadlock: workers did not finish")
 		}
 	}
+	// An eviction leaves the index at once, but its directory is removed in the
+	// background.
+	c.disk.pub.flush(ctx)
 	dirs, err := c.entryDirs()
 	require.NoError(t, err)
 	var sum int64

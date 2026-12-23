@@ -34,19 +34,18 @@ def test_export_shortcuts_execute_compiled_query(route, format, transaction):
     path = 'stage://archive/output' if 'stage' in route else '/tmp/output'
     expected = f"SELECT id FROM items WHERE name = 'O''Reilly'\nINTO OUTFILE '{path}' FORMAT '{format.lower()}'"
     if format == 'csv':
-        expected += " fields terminated by ','"
+        expected += " fields terminated by ',' HEADER 'false'"
     executor.execute.assert_called_once_with(expected)
     (client if transaction else session).execute.assert_not_called()
 
 
 @pytest.mark.parametrize('route', ['file', 'stage'])
-def test_csv_shortcut_preserves_options_and_header_warning(route):
+def test_csv_shortcut_preserves_options_and_header(route):
     client = Mock()
     query = MatrixOneQuery('items', client).select('id')
-    with pytest.warns(UserWarning, match='header=True'):
-        export(query, route, fields_terminated_by=';', fields_enclosed_by='"', lines_terminated_by='|', header=True)
+    export(query, route, fields_terminated_by=';', fields_enclosed_by='"', lines_terminated_by='|', header=True)
     sql = client.execute.call_args.args[0]
-    assert "fields terminated by ';' enclosed by '\"' lines terminated by '|'" in sql
+    assert "fields terminated by ';' enclosed by '\"' lines terminated by '|' HEADER 'true'" in sql
 
 
 @pytest.mark.parametrize(

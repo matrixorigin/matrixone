@@ -803,3 +803,33 @@ def test_legacy_requires_column_evidence_for_bare_names(client):
                     assert [(row.key, row.val) for row in rows] == [(1, 10), (2, 20)]
     finally:
         client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+async def test_session_timeout_releases_single_connection(server, client, tables):
+    import asyncio
+
+    model, _ = tables
+    table = model.__tablename__
+    single = AsyncClient(query_timeout=1, pool_size=1, max_overflow=0)
+    await single.connect(**server)
+    try:
+        with client.session() as holder:
+            holder.execute(f'UPDATE {table} SET label=? WHERE id=1', ('held',))
+
+            async def blocked_write():
+                async with single.session() as session:
+                    await session.execute(f'UPDATE {table} SET label=? WHERE id=1', ('blocked',))
+
+            # Distinguish the SDK deadline from the outer test guard.
+            started = asyncio.get_running_loop().time()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(blocked_write(), timeout=8)
+            assert 0.8 <= asyncio.get_running_loop().time() - started < 6
+        async with single.session() as session:
+            obj = await session.query(model).filter_by(id=1).first()
+            assert obj.label == 'held'
+            obj.label = 'persisted'
+        assert client.execute(f'SELECT label FROM {table} WHERE id=1').scalar() == 'persisted'
+    finally:
+        await single.disconnect()
