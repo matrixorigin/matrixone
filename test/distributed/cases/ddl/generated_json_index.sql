@@ -3,6 +3,7 @@ create database generated_json_index_bvt;
 use generated_json_index_bvt;
 create table edge(id int primary key,j json,uid int as (json_extract(j,'$.user.id')), index jx(uid));
 insert into edge(id,j) values (1,'{"user":{"id":42}}'),(2,'{"user":{"id":"42"}}'),(3,'{"user":{"id":"042"}}'),(4,'{"user":{"id":42.0}}'),(5,'{"user":{"id":42.5}}'),(6,'{"user":{"id":null}}'),(7,'{}'),(8,NULL),(9,'{"user":{"id":"1"}}'),(10,'{"user":{"id":41.9}}');
+insert into edge(id,j) values (11,'{"user":{"id":-42.5}}'),(12,'{"user":{"id":-42}}');
 select id from edge ignore index (jx) where json_extract(j,'$.user.id') = 42 order by id;
 select id from edge force index (jx) where json_extract(j,'$.user.id') = 42 order by id;
 select id from edge ignore index (jx) where 42 = j->'$.user.id' order by id;
@@ -19,6 +20,8 @@ select id from edge ignore index (jx) where json_extract(j,'$.user.id') is null 
 select id from edge force index (jx) where json_extract(j,'$.user.id') is null order by id;
 select id from edge ignore index (jx) where json_extract(j,'$.other.id') = 42 order by id;
 select id from edge force index (jx) where json_extract(j,'$.other.id') = 42 order by id;
+select id from edge ignore index (jx) where json_extract(j,'$.user.id') < -42 order by id;
+select id from edge force index (jx) where json_extract(j,'$.user.id') < -42 order by id;
 create table words(id int primary key, j json, txt varchar(32) as (j->>'$.user.id'), index jt(txt));
 insert into words(id,j) select id,j from edge;
 select id from words ignore index (jt) where j->>'$.user.id' = '42' order by id;

@@ -35,6 +35,7 @@ func TestGeneratedJSONIndex(t *testing.T) {
 		{"json_extract(doc,'$.user.id')=42", true},
 		{"42=doc->'$.user.id'", true},
 		{"json_extract(doc,'$.user.id')<42", true},
+		{"json_extract(doc,'$.user.id') < -42", true},
 		{"42>=doc->'$.user.id'", true},
 		{"json_extract(doc,'$.user.id')>42", false},
 		{"42<=doc->'$.user.id'", false},

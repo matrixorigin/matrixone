@@ -2608,6 +2608,20 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID in
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
 	builder.addGeneratedJSONIndexFilters(node)
+	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
+		// The generated key is necessary, not independent of the residual.
+		// Bound the access estimate without multiplying their selectivities.
+		originalStats := node.Stats
+		for _, probe := range node.FilterList[len(originalFilters):] {
+			if sel := probe.Selectivity; finitePositive(sel) && sel < node.Stats.Selectivity {
+				estimate := *node.Stats
+				estimate.Selectivity = sel
+				estimate.Outcnt = min(estimate.Outcnt, estimate.TableCnt*sel)
+				node.Stats = &estimate
+			}
+		}
+		defer func() { node.Stats = originalStats }()
+	}
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
 		// The synthesized predicates are only for index matching. Keep them out of

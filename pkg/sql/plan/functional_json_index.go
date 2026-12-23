@@ -289,7 +289,7 @@ func (builder *QueryBuilder) addGeneratedJSONIndexFilters(node *Node) {
 	table, tag := node.TableDef, node.BindingTags[0]
 	originals := node.FilterList
 	for _, idx := range builder.filterRegularIndexesByScanHints(node, table.Indexes) {
-		if !usableRegularHintIndex(idx) || len(idx.Parts) == 0 {
+		if idx == nil || len(idx.Parts) == 0 {
 			continue
 		}
 		pos, ok := table.Name2ColIndex[idx.Parts[0]]
@@ -298,6 +298,9 @@ func (builder *QueryBuilder) addGeneratedJSONIndexFilters(node *Node) {
 		}
 		col := table.Cols[pos]
 		if col == nil || col.Hidden || col.GeneratedCol == nil || col.Typ.Id != int32(types.T_int32) || isMediumIntPlanType(col.Typ) {
+			continue
+		}
+		if !usableRegularHintIndex(idx) || indexUnsafeForRead(idx, table) {
 			continue
 		}
 		expr := col.GeneratedCol.Expr
@@ -320,7 +323,7 @@ func (builder *QueryBuilder) addGeneratedJSONIndexFilters(node *Node) {
 			}
 			probe, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*Expr{GetColExpr(col.Typ, tag, pos), makePlan2Int32ConstExprWithType(value)})
 			if err == nil {
-				probe.Selectivity = filter.Selectivity
+				probe.Selectivity = estimateExprSelectivity(probe, builder, nil)
 				node.FilterList = append(node.FilterList, probe)
 			}
 		}
@@ -349,7 +352,7 @@ func generatedJSONBound(filter, persisted *Expr, tag int32) (string, int32, bool
 		return "", 0, false
 	}
 	id, overload := function.DecodeOverloadID(f.Func.Obj)
-	if !functionalJSONFunction(filter, f.Func.ObjName, id, overload) {
+	if overload != 1 || !functionalJSONFunction(filter, f.Func.ObjName, id, overload) {
 		return "", 0, false
 	}
 	candidate := DeepCopyExpr(operand)
