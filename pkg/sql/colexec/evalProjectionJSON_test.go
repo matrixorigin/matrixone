@@ -175,6 +175,118 @@ func TestProjectionJSONSharesSelectedPhysicalRows(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 }
 
+func jsonProjectionTestPair(t testing.TB, proc *process.Process) *plan.Expr {
+	unquote := func(path string) *plan.Expr {
+		return jsonProjectionTestCall(t, proc, "json_unquote", types.T_varchar, jsonProjectionTestExtract(t, proc, 0, path))
+	}
+	sep := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "|"}}}}
+	return jsonProjectionTestCall(t, proc, "concat", types.T_varchar, unquote("$.a"), sep, unquote("$.b"))
+}
+
+func TestProjectionJSONCaseArm(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	baseline := proc.Mp().CurrNB()
+	t.Cleanup(func() { require.Equal(t, baseline, proc.Mp().CurrNB()) })
+	input := batch.NewWithSize(2)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_text.ToType(), proc.Mp())
+	input.Vecs[1] = vector.NewVec(types.T_bool.ToType(), proc.Mp())
+	docs := []string{"invalid", `{"a":"A1","b":"B1"}`, "invalid", `{"a":"A3","b":"B3"}`, "{}"}
+	input.SetRowCount(len(docs))
+	require.NoError(t, vector.AppendStringList(input.Vecs[0], docs, nil, proc.Mp()))
+	require.NoError(t, vector.AppendFixedList(input.Vecs[1], []bool{false, true, false, true, true}, nil, proc.Mp()))
+
+	arm := jsonProjectionTestCall(t, proc, "case", types.T_varchar, jsonProjectionTestCol(1, types.T_bool), jsonProjectionTestPair(t, proc))
+	p := Projection{ProjectList: []*plan.Expr{arm}}
+	require.NoError(t, p.PrepareProjection(proc))
+	defer p.FreeProjection(proc)
+	parses := CountProjectionJSONParses(t, p.jsonFrame)
+	require.Len(t, p.jsonFrame.groups, 1)
+	require.Len(t, p.jsonFrame.groups[0].paths, 2)
+	result, err := p.EvalProjection(input, proc)
+	require.NoError(t, err)
+	require.Equal(t, 3, *parses)
+	v := result.Vecs[0]
+	require.True(t, v.IsNull(0))
+	require.Equal(t, "A1|B1", v.UnsafeGetStringAt(1))
+	require.True(t, v.IsNull(2))
+	require.Equal(t, "A3|B3", v.UnsafeGetStringAt(3))
+	require.True(t, v.IsNull(4))
+
+	vector.MustFixedColNoTypeCheck[bool](input.Vecs[1])[2] = true
+	_, err = p.EvalProjection(input, proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	require.Zero(t, p.jsonFrame.cacheBytes)
+}
+
+func TestProjectionJSONCaseDemandBoundaries(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	leaf := func(path string) *plan.Expr { return jsonProjectionTestExtract(t, proc, 0, path) }
+	cond := jsonProjectionTestCol(1, types.T_bool)
+	inner := jsonProjectionTestCall(t, proc, "case", types.T_json, cond, leaf("$.a"), leaf("$.b"))
+	outer := jsonProjectionTestCall(t, proc, "case", types.T_json, cond, inner, leaf("$.c"))
+	bindings, frame := bindProjectionJSON([]*plan.Expr{outer, leaf("$.d")})
+	require.Nil(t, bindings)
+	require.Nil(t, frame)
+
+	// An IF inside a CASE must not inherit the top-level IF guard group.
+	guarded := func(path string) *plan.Expr {
+		return jsonProjectionTestCall(t, proc, "if", types.T_json, cond, leaf(path), leaf("$.fallback"))
+	}
+	nested := jsonProjectionTestCall(t, proc, "case", types.T_json, jsonProjectionTestCol(2, types.T_bool), guarded("$.a"))
+	_, frame = bindProjectionJSON([]*plan.Expr{nested, guarded("$.b")})
+	require.Nil(t, frame)
+
+	// Each result has two consumers, but no paths are shared across masks.
+	pair := func() *plan.Expr { return jsonProjectionTestPair(t, proc) }
+	multi := jsonProjectionTestCall(t, proc, "case", types.T_varchar, cond, pair(), jsonProjectionTestCol(2, types.T_bool), pair(), pair())
+	_, frame = bindProjectionJSON([]*plan.Expr{multi, pair()})
+	require.NotNil(t, frame)
+	require.Len(t, frame.groups, 4)
+	for _, group := range frame.groups {
+		require.Len(t, group.paths, 2)
+	}
+}
+
+func BenchmarkProjectionJSONCaseArm(b *testing.B) {
+	const rows = 4096
+	for _, name := range []string{"case", "plain"} {
+		b.Run(name, func(b *testing.B) {
+			proc := testutil.NewProcess(b)
+			input := batch.NewWithSize(2)
+			defer input.Clean(proc.Mp())
+			input.SetRowCount(rows)
+			input.Vecs[0] = vector.NewVec(types.T_text.ToType(), proc.Mp())
+			input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			padding := strings.Repeat("x", 2048)
+			for i := 1; i <= rows; i++ {
+				doc := fmt.Sprintf(`{"a":"A%d","b":"B%d","pad":"%s"}`, i, i, padding)
+				require.NoError(b, vector.AppendBytes(input.Vecs[0], []byte(doc), false, proc.Mp()))
+				require.NoError(b, vector.AppendFixed(input.Vecs[1], int64(i), false, proc.Mp()))
+			}
+			expr := jsonProjectionTestPair(b, proc)
+			if name == "case" {
+				cond := jsonProjectionTestCall(b, proc, ">", types.T_bool, jsonProjectionTestCol(1, types.T_int64), makePlan2Int64ConstExprWithType(0))
+				expr = jsonProjectionTestCall(b, proc, "case", types.T_varchar, cond, expr)
+			}
+			p := Projection{ProjectList: []*plan.Expr{expr}}
+			require.NoError(b, p.PrepareProjection(proc))
+			defer p.FreeProjection(proc)
+			result, err := p.EvalProjection(input, proc)
+			require.NoError(b, err)
+			for row := range rows {
+				require.Equal(b, fmt.Sprintf("A%d|B%d", row+1, row+1), result.Vecs[0].UnsafeGetStringAt(row))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := p.EvalProjection(input, proc); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestProjectionJSONSparseMasksUseOriginalRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	baseline := proc.Mp().CurrNB()
