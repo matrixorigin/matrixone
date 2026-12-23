@@ -494,18 +494,23 @@ var plainFunctions = map[string]bool{
 	"power": true, "pow": true, "sqrt": true, "bit_count": true,
 	"now": true, "current_timestamp": true, "curdate": true, "current_date": true,
 	"date": true, "year": true, "month": true, "day": true, "last_day": true, "date_format": true,
-	"date_add": true, "date_sub": true, "adddate": true, "subdate": true, "timestampadd": true,
+	"adddate": true, "subdate": true, "timestampadd": true,
 	"user": true, "current_user": true, "database": true, "schema": true, "version": true,
 }
 
 func findLabelFunction(expr *tree.FuncExpr) (labelFunction, bool) {
+	function, ok := labelFunctions[builtinFunctionName(expr)]
+	return function, ok
+}
+
+// builtinFunctionName returns "" for a call such as SUBSTR (e), which calls a
+// user-defined function because of the space.
+func builtinFunctionName(expr *tree.FuncExpr) string {
 	name := numericAstFunctionName(expr)
 	if expr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(name) {
-		// SUBSTR (e) with a space calls a user-defined function.
-		return labelFunction{}, false
+		return ""
 	}
-	function, ok := labelFunctions[name]
-	return function, ok
+	return name
 }
 
 func isTextPlanType(typ *Type) bool {
@@ -600,8 +605,6 @@ func (b *OndupUpdateBinder) hasDefaultCollations(exprs ...tree.Expr) bool {
 			ok = b.hasDefaultCollations(e.Expr)
 		case *tree.IsNotNullExpr:
 			ok = b.hasDefaultCollations(e.Expr)
-		case *tree.IntervalExpr:
-			ok = b.hasDefaultCollations(e.Expr)
 		case *tree.Tuple:
 			ok = b.hasDefaultCollations(e.Exprs...)
 		case *tree.CastExpr:
@@ -626,7 +629,7 @@ func (b *OndupUpdateBinder) hasDefaultCollations(exprs ...tree.Expr) bool {
 			}
 			ok = ok && b.hasDefaultCollations(e.Expr, e.Else)
 		case *tree.FuncExpr:
-			name := numericAstFunctionName(e)
+			name := builtinFunctionName(e)
 			if _, takesText := findLabelFunction(e); !takesText && !plainFunctions[name] {
 				return false
 			}
