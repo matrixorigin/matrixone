@@ -8217,6 +8217,79 @@ func TestForwardForeignKeyCatalogLifecycle(t *testing.T) {
 		GetSqlForUpdateFkReferencedIndex("db", "child", "fk_child_parent", resolved.Def.ReferencedIndexName))
 }
 
+func TestBindForwardForeignKeyCaseOnlyRenamedChildColumn(t *testing.T) {
+	intType := plan.Type{Id: int32(types.T_int32)}
+	parent := &TableDef{
+		Name: "parent",
+		Cols: []*plan.ColDef{{ColId: 2, Name: "id", Typ: intType}},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}},
+	}
+	for _, tc := range []struct {
+		name          string
+		catalogColumn string
+	}{
+		{name: "uppercase display after MiX to MIX", catalogColumn: "MIX"},
+		{name: "normalized display after MiX to mix", catalogColumn: "mix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := &TableDef{
+				Name: "child",
+				Cols: []*plan.ColDef{{
+					ColId: 1, Name: "mix", OriginName: tc.catalogColumn, Typ: intType,
+				}},
+			}
+			declaration := &FkReferDef{
+				Db: "db", Tbl: "child", Col: tc.catalogColumn, ReferCol: "id",
+				OnDelete: "NO_ACTION", OnUpdate: "NO_ACTION",
+			}
+			binding, err := BindForwardForeignKey(t.Context(), "fk_child_parent", []*FkReferDef{declaration}, child, parent)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{1}, binding.Def.Cols)
+			require.Equal(t, []uint64{2}, binding.Def.ForeignCols)
+			require.Equal(t, []string{"mix"}, binding.Cols.Cols)
+			require.Equal(t, tc.catalogColumn, declaration.Col, "binding must retain catalog display spelling")
+			require.Equal(t, tc.catalogColumn, child.Cols[0].OriginName, "binding must retain table display spelling")
+		})
+	}
+}
+
+func TestBindForwardForeignKeyCaseOnlyRenamedParentColumn(t *testing.T) {
+	intType := plan.Type{Id: int32(types.T_int32)}
+	child := &TableDef{
+		Name: "child",
+		Cols: []*plan.ColDef{{ColId: 1, Name: "pid", Typ: intType}},
+	}
+	for _, tc := range []struct {
+		name          string
+		catalogColumn string
+	}{
+		{name: "uppercase display after MiX to MIX", catalogColumn: "MIX"},
+		{name: "normalized display after MiX to mix", catalogColumn: "mix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := &TableDef{
+				Name: "parent",
+				Cols: []*plan.ColDef{{
+					ColId: 2, Name: "mix", OriginName: tc.catalogColumn, Primary: true, Typ: intType,
+				}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"mix"}, PkeyColName: "mix"},
+			}
+			declaration := &FkReferDef{
+				Db: "db", Tbl: "child", Col: "pid", ReferCol: tc.catalogColumn,
+				OnDelete: "NO_ACTION", OnUpdate: "NO_ACTION",
+			}
+			binding, err := BindForwardForeignKey(t.Context(), "fk_child_parent", []*FkReferDef{declaration}, child, parent)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{2}, binding.Def.ForeignCols)
+			require.Equal(t, "PRIMARY", binding.Def.ReferencedIndexName)
+			require.Equal(t, []string{tc.catalogColumn}, binding.ColsReferred.Cols,
+				"binding must retain catalog display spelling")
+			require.Equal(t, tc.catalogColumn, declaration.ReferCol)
+			require.Equal(t, tc.catalogColumn, parent.Cols[0].OriginName)
+		})
+	}
+}
+
 func TestValidateIdentifierEncoding(t *testing.T) {
 	for _, name := range []string{"t_\xe3g", "\x80", "\xe3\x81", "\xc0\xaf", "\xed\xa0\x80", "\xff"} {
 		err := validateIdentifier(context.Background(), name)

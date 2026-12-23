@@ -765,7 +765,6 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	var (
 		skipMask       objectio.Bitmap
 		packer         *types.Packer
-		hasOffsets     bool // the entry's rows are already set in entryRows
 		entryRows      bitmap.Bitmap
 		retainedRowIds []objectio.Rowid
 	)
@@ -777,8 +776,11 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 		pkPos = ls.workspaceColumnPosition(uint16(pkSeqNum))
 	}
 	enableBF := ls.memPKFilter.HasMemberFilter()
+	var pointKeys [][]byte
 	if enableBF {
 		bfPos = ls.workspaceColumnPosition(uint16(ls.memPKFilter.BFSeqNum))
+	} else {
+		pointKeys = ls.memPKFilter.PointKeys()
 	}
 
 	for {
@@ -844,48 +846,37 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 			continue
 		}
 
-		// Exact single-key probes answer through the per-batch key index: the
-		// definitive hit/miss avoids re-encoding the whole batch's primary
-		// keys, which kept growing single-row UPDATE statement cost with the
-		// transaction's size (issue 26796). The answer stays equivalent to
-		// the FilterVector path only while both provisos hold:
-		//
-		//   - no independent membership filter is attached to this scan: a
-		//     membership filter binds its own column (e.g. __mo_index_pri_col)
-		//     and its set can be exact, so a primary-key hit alone never
-		//     proves the row may surface;
-		//   - the filter's bound column matches the column the index was
-		//     built on, so index and filter encode the same key domain.
-		//
-		// Both fail closed to the FilterVector plus membership path below.
-		if exactKey, isExact := ls.memPKFilter.ExactPointKey(); isExact &&
-			entry.pkRange.inited &&
-			!enableBF &&
-			entry.pkCheckPos == pkPos {
-			index, built := ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
-			if built {
-				readutil.RecordIndexProbeForTest()
-				rowOffs := index.offsets[string(exactKey)]
-				if len(rowOffs) == 0 {
-					ls.wsCursor++
+		// Probe all physical keys for one SQL point through the batch index
+		// (issue 26796). A separate membership filter or a different indexed
+		// column still requires the vector path below.
+		var index *insertKeyOffsets
+		var indexed bool
+		if len(pointKeys) > 0 && entry.pkRange.inited && entry.pkCheckPos == pkPos {
+			index, indexed = ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
+		}
+		if indexed {
+			readutil.RecordIndexProbeForTest()
+			found := false
+			for _, key := range pointKeys {
+				offsets := index.offsets[string(key)]
+				if len(offsets) == 0 {
 					continue
 				}
-				if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
-					return err
+				if !found {
+					if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
+						return err
+					}
+					found = true
 				}
-				for _, off := range rowOffs {
+				for _, off := range offsets {
 					entryRows.Add(uint64(off))
 				}
-				hasOffsets = true
-				// shared tail below consumes entryRows and applies tombstones
-			} else {
-				hasOffsets = false
+			}
+			if !found {
+				ls.wsCursor++
+				continue
 			}
 		} else {
-			hasOffsets = false
-		}
-
-		if !hasOffsets {
 			if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
 				return err
 			}

@@ -694,6 +694,10 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 	}
 
 	noCompress := getCompressType(stmt.Param, fileName) == tree.NOCOMPRESS
+	// A prepared LOAD must bind a fresh object when EXECUTE runs.
+	if isPrepareStmt {
+		stmt.Param.ParquetLoadIdentities = nil
+	}
 	offset, err := prepareLoadScan(stmt.Param, noCompress, ctx, tableDef)
 	if err != nil {
 		return nil, err
@@ -707,11 +711,12 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 	terminated, enclosedBy, escapedBy := loadFieldDelimiters(stmt.Param.Tail.Fields)
 
 	externalScanNode := &plan.Node{
-		NodeType:    plan.Node_EXTERNAL_SCAN,
-		Stats:       makeLoadExternalStats(stmt.Param, tableDef, offset, process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())),
-		ProjectList: externalProject,
-		ObjRef:      objRef,
-		TableDef:    tableDef,
+		NotCacheable: len(stmt.Param.ParquetLoadIdentities) > 0,
+		NodeType:     plan.Node_EXTERNAL_SCAN,
+		Stats:        makeLoadExternalStats(stmt.Param, tableDef, offset, process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())),
+		ProjectList:  externalProject,
+		ObjRef:       objRef,
+		TableDef:     tableDef,
 		ExternScan: &plan.ExternScan{
 			Type:           int32(plan.ExternType_LOAD),
 			LoadType:       int32(stmt.Param.ScanType),
@@ -935,6 +940,7 @@ func applyLoadParallelAdmission(param *tree.ExternParam, offset int64, service s
 }
 
 func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error) {
+	param.ParquetLoadIdentities = nil
 	if _, err := RequireArrowLoadEnabled(ctx.GetProcess(), param); err != nil {
 		return "", err
 	}
@@ -969,7 +975,7 @@ func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error
 
 	param.Ctx = process.SQLFileAccessContext(ctx.GetContext(), ctx.GetProcess())
 	if LoadMayListFiles(param) {
-		fileList, fileSize, err := ReadDir(param)
+		fileList, fileSize, err := ReadLoadDir(param)
 		param.Ctx = nil
 		if err != nil {
 			return "", err
@@ -986,6 +992,8 @@ func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error
 			param.FileSize = fileSize[0]
 			return param.Filepath, nil
 		}
+		// The compiler expands a multi-file glob again for each execution.
+		param.ParquetLoadIdentities = nil
 		param.FileSize = totalLoadFileSize(fileSize)
 		return param.Filepath, nil
 	}

@@ -8667,6 +8667,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 
@@ -9580,7 +9581,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}
@@ -9601,9 +9603,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under

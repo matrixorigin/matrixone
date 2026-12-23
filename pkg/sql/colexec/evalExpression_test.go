@@ -876,6 +876,32 @@ func TestFlowControlBranchPreparation(t *testing.T) {
 
 func TestFlowControlFolding(t *testing.T) {
 	proc := testutil.NewProcess(t, testutil.WithFileService(nil))
+	t.Run("JSON CASE selects only the first true arm", func(t *testing.T) {
+		checkExpressionStorageAfterCleanup(t, proc)
+		condition := func(text string) *plan.Expr {
+			return bindTestCast(t, proc, 1, dictEvalStr(text), types.T_json.ToType())
+		}
+		invalid := bindTestFunction(t, proc, "abs", makePlan2Int64ConstExprWithType(math.MinInt64))
+		bound := bindTestFunction(t, proc, "case",
+			condition("false"), invalid,
+			condition(`"2tail"`), makePlan2Int64ConstExprWithType(42),
+			condition("invalid"), makePlan2Int64ConstExprWithType(0))
+		executor, err := NewExpressionExecutor(proc, bound)
+		require.NoError(t, err)
+		defer executor.Free()
+		result, err := executor.Eval(proc, nil, nil)
+		require.NoError(t, err)
+		require.True(t, executor.(*FunctionExpressionExecutor).folded.canFold)
+		require.False(t, result.IsNull(0))
+		require.Equal(t, int64(42), vector.GetFixedAtNoTypeCheck[int64](result, 0))
+
+		executor.ResetForNextQuery()
+		proc.GetSessionInfo().MatrixOneNativeMode = true
+		defer func() { proc.GetSessionInfo().MatrixOneNativeMode = false }()
+		_, err = executor.Eval(proc, nil, nil)
+		require.ErrorContains(t, err, "MySQL conditional boolean contracts")
+	})
+
 	t.Run("inactive registered argument", func(t *testing.T) {
 		checkExpressionStorageAfterCleanup(t, proc)
 		invalid := bindTestFunction(t, proc, "abs", makePlan2Int64ConstExprWithType(math.MinInt64))
