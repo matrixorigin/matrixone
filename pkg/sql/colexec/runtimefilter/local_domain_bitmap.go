@@ -44,11 +44,15 @@ import (
 // blocks while a flag is set. The other workers wait for the fill; it waits
 // for running tests only, so nobody waits for a worker that waits.
 //
+// Once no fill can start any more, or the only one ended before its first
+// write, the state is localDomainBloomOnly and the flags are no longer needed.
+//
 // After the first write there is no way back to the bloom filter. A fill that
 // ends there without a bitmap (a canceled statement, a panic) leaves
 // localDomainUnfiltered: every row passes, and the join itself rejects it.
 const (
 	localDomainBloom int32 = iota
+	localDomainBloomOnly
 	localDomainFilling
 	localDomainBitmapReady
 	localDomainUnfiltered
@@ -86,8 +90,8 @@ const (
 type localDomainBitmap struct {
 	planned bool
 	state   atomic.Int32
-	// closed is set when no fill may start any more: one has, or cannot.
-	closed atomic.Bool
+	// claimed is set by the worker that starts the only fill.
+	claimed atomic.Bool
 	// offered is set once every source has offered its table.
 	offered atomic.Bool
 	// tested counts the rows tested until a fill starts, listed the rows in
@@ -142,7 +146,7 @@ func (d *LocalDomain) WantsProbeRows() bool { return d.bitmap.planned }
 // table before it is published.
 func (d *LocalDomain) OfferTable(table *message.JoinMap, column int) {
 	b := &d.bitmap
-	if !b.planned || b.closed.Load() {
+	if !b.planned {
 		return
 	}
 	d.mu.RLock()
@@ -159,10 +163,11 @@ func (d *LocalDomain) OfferTable(table *message.JoinMap, column int) {
 	}
 }
 
-// DeclineBitmap keeps the bloom filter for good: a source has no table in
-// memory that holds its keys.
+// DeclineBitmap keeps the bloom filter for good: the calling source has no
+// table in memory that holds its keys. It takes the place of the source's
+// OfferTable, without which no fill can start.
 func (d *LocalDomain) DeclineBitmap() {
-	d.bitmap.closed.Store(true)
+	d.bitmap.state.Store(localDomainBloomOnly)
 }
 
 // LocalDomainProbe tests rows for one scan worker. It is not safe for
@@ -224,6 +229,8 @@ func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []
 				p.fill(ctx)
 			}
 			return ok, nil
+		case localDomainBloomOnly:
+			return p.bloom.TestFixedVectorInto(vec, mask), nil
 		case localDomainFilling:
 			select {
 			case <-b.done:
@@ -256,16 +263,13 @@ func (p *LocalDomainProbe) testBloom(vec *vector.Vector, mask []uint8) (entered,
 // fillDue counts rows tested rows and reports whether the caller must fill.
 func (p *LocalDomainProbe) fillDue(rows int64) bool {
 	b := &p.domain.bitmap
-	if b.closed.Load() {
-		return false
-	}
 	tested := b.tested.Add(rows)
 	if !b.offered.Load() {
 		return false
 	}
 	keys := p.domain.buildRows.Load()
 	return tested >= localDomainFillAfter*keys && b.listed.Load()-tested >= localDomainFillAhead*keys &&
-		b.closed.CompareAndSwap(false, true)
+		b.claimed.CompareAndSwap(false, true)
 }
 
 // fill replaces the bloom filter by a bitmap of the same keys.
@@ -273,12 +277,15 @@ func (p *LocalDomainProbe) fill(ctx context.Context) {
 	b := &p.domain.bitmap
 	start := time.Now()
 	p.stats.Fills = 1
+	after := localDomainBloomOnly // the state if the fill ends early
 	b.mu.Lock()
 	tables := b.tables
 	b.tables = nil
 	b.mu.Unlock()
 	lent := 0
 	defer func() {
+		b.state.Store(after)
+		close(b.done)
 		for _, t := range tables[:lent] {
 			t.table.Return()
 		}
@@ -291,12 +298,13 @@ func (p *LocalDomainProbe) fill(ctx context.Context) {
 		}
 		lent++
 	}
-	p.stats.Reason = p.fillFrom(ctx, tables)
+	p.stats.Reason = p.fillFrom(ctx, tables, &after)
 }
 
 // fillFrom checks everything that can speak against the bitmap while the
-// bloom filter is still in use, and then overwrites it.
-func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTable) LocalDomainFillReason {
+// bloom filter is still in use, and then overwrites it. It keeps in after the
+// state that the domain must have when it returns or panics.
+func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTable, after *int32) LocalDomainFillReason {
 	b := &p.domain.bitmap
 	base, nbits, reason := p.keyRange(ctx, tables)
 	if reason != LocalDomainFillDone {
@@ -308,17 +316,12 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 		return LocalDomainFillWideRange
 	}
 
-	after := localDomainBloom // the state if the fill ends early
 	b.state.Store(localDomainFilling)
-	defer func() {
-		b.state.Store(after)
-		close(b.done)
-	}()
 	localDomainStep("announced")
 	if !p.waitForTests(ctx) {
 		return LocalDomainFillCanceled
 	}
-	after = localDomainUnfiltered
+	*after = localDomainUnfiltered
 	localDomainStep("overwrite")
 	filter, err := docfilter.NewCbitmapFilterIn(storage, base, nbits)
 	if err != nil {
@@ -332,7 +335,7 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 			filter.AddFixedVector(bat.Vecs[t.column])
 		}
 	}
-	b.filter, after = filter, localDomainBitmapReady
+	b.filter, *after = filter, localDomainBitmapReady
 	p.stats.Bytes = int64(bytes)
 	return LocalDomainFillDone
 }

@@ -182,7 +182,7 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 	}{
 		{name: "too few rows to come", keys: keys, change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(8 * 2000) }},
 		{name: "a table is not published yet", keys: keys, change: func(b *bitmapDomain) { b.AddProbeRows(1 << 20) }},
-		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.offer(); b.AddProbeRows(1 << 20) }},
+		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.AddProbeRows(1 << 20) }},
 		{name: "table freed", keys: keys, fills: 1, reason: LocalDomainFillTableGone,
 			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20); b.tables[0].Free(); b.tables = nil }},
 		{name: "wrong column", keys: keys, fills: 1, reason: LocalDomainFillKeyMismatch,
