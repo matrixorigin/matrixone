@@ -50,12 +50,19 @@ type prefixSlotCursor struct {
 const maxPrefixPostingCursors = 1024
 
 func (s *Segment) newPrefixSlotCursor(prefix string) *prefixSlotCursor {
+	return s.newPrefixSlotCursorUntil(prefix, nil)
+}
+
+func (s *Segment) newPrefixSlotCursorUntil(prefix string, stop func() bool) *prefixSlotCursor {
 	c := &prefixSlotCursor{seg: s, posDoc: -1}
 	if s.dict == nil {
 		c.terms = s.PrefixRange(prefix)
 		c.subs = make([]prefixPostingCursor, 0, min(len(c.terms), maxPrefixPostingCursors))
 	}
 	ok := s.forEachPrefixCursor(prefix, c.terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+		if stop != nil && stop() {
+			return false
+		}
 		sub.skipTo(s, tp, 0)
 		if sub.curDoc == math.MaxInt64 {
 			return true
@@ -245,14 +252,24 @@ func (c *prefixSlotCursor) positions() []int32 {
 	if d == c.posDoc {
 		return c.posScratch
 	}
-	c.posScratch = c.posScratch[:0]
+	c.posDoc = d
+	c.posScratch = c.positionsInto(c.posScratch)
+	return c.posScratch
+}
+
+// positionsInto consumes the current posting positions once. DAAT lends
+// this cursor a buffer only for the duration of one aligned document.
+func (c *prefixSlotCursor) positionsInto(dst []int32) []int32 {
+	d := c.currentDoc()
+	c.posScratch = dst[:0]
 	if len(c.subs) == 1 {
 		c.appendPositions(&c.subs[0])
 	} else if len(c.subs) > 1 && c.appendMatchingPositions(0, d) > 1 {
 		slices.Sort(c.posScratch) // terms are ordered by document, not by byte position
 	}
-	c.posDoc = d
-	return c.posScratch
+	pos := c.posScratch
+	c.posScratch = nil
+	return pos
 }
 
 // Only descendants equal to the root ordinal can contribute. Walk them without

@@ -78,6 +78,10 @@ func prefixPhraseCases(t testing.TB) []prefixPhraseCase {
 
 func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 	t.Helper()
+	return prefixPhraseParityIndexWithUpdates(t, loaded, true)
+}
+
+func prefixPhraseParityIndexWithUpdates(t *testing.T, loaded, dirty bool) (*Index, *prefilter) {
 	tokenize, err := CdcTokenizer(ParserDefault)
 	require.NoError(t, err)
 	// Term order puts bard's later byte position before bark's earlier ones.
@@ -110,6 +114,9 @@ func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 				add(pk, 5, "skip")
 			}
 		case segmentCount - 1:
+			if !dirty {
+				break
+			}
 			add(1, 1, "keep") // updated
 			add(3, 2, "keep") // deleted and reused
 			add(4, 0, "keep") // update shadows an old match
@@ -124,7 +131,11 @@ func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 	}
 	preds, err := compileIncludePredicates([]byte(`[{"col":1,"op":"=","val":"keep"}]`), incTypesTest, int32(types.T_int64))
 	require.NoError(t, err)
-	return NewIndex(segments, map[any]int64{int64(2): 2, int64(3): 8}), &prefilter{include: preds}
+	var deletes map[any]int64
+	if dirty {
+		deletes = map[any]int64{int64(2): 2, int64(3): 8}
+	}
+	return NewIndex(segments, deletes), &prefilter{include: preds}
 }
 
 func TestPrefixPhraseTopKParity(t *testing.T) {

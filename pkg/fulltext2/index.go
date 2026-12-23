@@ -792,7 +792,7 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		q.should = idx.highDFKept(clauses, gs, q.dfCutoff)
 	}
 	_, conjunctive := conjunctiveTerms(q)
-	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
+	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) && positionalPrefixesFit(q, idx.segments, nil) {
 		return idx.searchBooleanDAAT(q, algo, k, filter, gs), nil
 	}
 
@@ -942,6 +942,9 @@ func (idx *Index) daatWorkers(q BoolQuery) int {
 	if slots == 0 {
 		return workers
 	}
+	if limit, mixed := positionalPrefixWorkers(q); mixed {
+		workers = min(workers, max(1, limit))
+	}
 	return min(workers, idx.positionWorkers(slots))
 }
 
@@ -1065,7 +1068,8 @@ func (gs *globalStats) streamDAATWorkers(q BoolQuery) int {
 	idx := gs.idx
 	gs.phraseDFLimit = idx.streamWorkers()
 	workers := min(gs.phraseDFLimit, idx.daatWorkers(q))
-	gs.parallelPhraseDF = true
+	_, mixed := positionalPrefixWorkers(q)
+	gs.parallelPhraseDF = !mixed
 	gs.phraseDFReserved = workers - 1
 	gs.phraseDFSlots = daatPhraseSlots(q)
 	return workers
@@ -1077,7 +1081,7 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 		return nil
 	}
 	gs := idx.newGlobalStats()
-	if idx.admitsPrefixCursors(q) && isDAATBoolean(q) {
+	if isDAATBoolean(q) && idx.admitsPrefixCursors(q) && positionalPrefixesFit(q, idx.segments, idx.streamDone) {
 		workers := gs.streamDAATWorkers(q)
 		return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
 			seg := idx.segments[si]
@@ -1092,7 +1096,10 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 			}
 		})
 	}
-	// Prefixes, groups and score adjustments still use the dense evaluator.
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
+	// Unadmitted prefixes, groups and score adjustments use the dense evaluator.
 	// Its scratch is O(segment N), so keep that path serial.
 	for si, seg := range idx.segments {
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})

@@ -49,6 +49,13 @@ select id from ftm where match(body) against('+苹果香蕉hell*' in boolean mod
 ➤ id[4,32,0]  𝄀
 1  𝄀
 5
+select id from ftm where match(body) against('+"alpha 中国" -中国香蕉' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+6
+select id from (select id from ftm where match(body) against('+苹果香蕉hell*' in boolean mode) order by match(body) against('+苹果香蕉hell*' in boolean mode) desc limit 2) ranked order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+5
 select id from ftm where match(body) against('苹果香瓜hell*' in boolean mode) order by id;
 ➤ id[4,32,0]  𝄀
 2

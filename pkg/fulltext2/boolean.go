@@ -136,7 +136,8 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
 		return top.booleanResults([]*Segment{s}, s.N, c.weight), nil
 	}
-	if !singlePhrase && isDAATBoolean(q) && prefixCursorsFit(lonePrefixWidth(q), prefixBitmapBytes(s.N)) {
+	if !singlePhrase && isDAATBoolean(q) && prefixCursorsFit(lonePrefixWidth(q), prefixBitmapBytes(s.N)) &&
+		positionalPrefixesFit(q, []*Segment{s}, nil) && (gs == nil || positionalPrefixesFit(q, gs.idx.segments, nil)) {
 		if _, conj := conjunctiveTerms(q); !conj {
 			if _, disj := disjunctiveTerms(q); !disj {
 				return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
