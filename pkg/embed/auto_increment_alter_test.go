@@ -22,6 +22,11 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -264,6 +269,116 @@ func TestAutoIncrementAlterTypeBoundary(t *testing.T) {
 					require.Equal(t, tc.limit, maxID)
 				})
 			}
+		}
+	})
+}
+
+func TestAutoIncrementAlterCaseOnlyCreatorRename(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		conn := alterCheckConnection(t, ctx, cn)
+		const db = "auto_increment_case_rename"
+		const table = db + ".t"
+		alterCheckExec(t, ctx, conn, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, conn, "CREATE DATABASE "+db)
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		alterCheckExec(t, ctx, conn, "BEGIN")
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+		alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+" (id BIGINT AUTO_INCREMENT PRIMARY KEY)")
+		alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN id TO ID, ALGORITHM=INPLACE")
+		alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL)")
+		alterCheckExec(t, ctx, conn, "COMMIT")
+		alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL)")
+		var count, maxID uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), MAX(ID) FROM "+table).Scan(&count, &maxID))
+		require.Equal(t, uint64(2), count)
+		require.Equal(t, uint64(2), maxID)
+	})
+}
+
+func TestAutoIncrementAlterLegacyMultiColumnRename(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		conn := alterCheckConnection(t, ctx, cn)
+		const db = "auto_increment_legacy_multi_rename"
+		alterCheckExec(t, ctx, conn, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, conn, "CREATE DATABASE "+db)
+		defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		accountCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+		internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		svc := incrservice.GetAutoIncrementService(cn.ServiceID())
+
+		for _, name := range []string{"cold", "warm", "cycle"} {
+			t.Run(name, func(t *testing.T) {
+				table := db + "." + name
+				first, renamed := "a", "b"
+				if name == "cycle" {
+					first, renamed = "b", "a"
+				}
+				alterCheckExec(t, ctx, conn, "CREATE TABLE "+table+" ("+first+" BIGINT AUTO_INCREMENT PRIMARY KEY, "+renamed+" BIGINT AUTO_INCREMENT)")
+				var id uint64
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname=?", db, name).Scan(&id))
+				// Recreate the durable layout left by a pre-upgrade rename id -> a.
+				for slot, key := range []string{"id", "b"} {
+					res, err := internal.Exec(accountCtx, fmt.Sprintf(
+						"UPDATE mo_catalog.mo_increment_columns SET col_name='%s', offset=%d WHERE table_id=%d AND col_index=%d",
+						key, []int{100, 500}[slot], id, slot),
+						executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied())
+					require.NoError(t, err)
+					affected := res.AffectedRows
+					res.Close()
+					require.EqualValues(t, 1, affected)
+				}
+				require.NoError(t, svc.Reload(accountCtx, id))
+				readSlot := func(slot int) (string, uint64) {
+					t.Helper()
+					var key string
+					var offset uint64
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT col_name, offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=?", id, slot).Scan(&key, &offset))
+					return key, offset
+				}
+				nextA, nextB := uint64(101), uint64(501)
+				if name == "warm" {
+					alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL,NULL)")
+					nextA++
+					nextB++
+				}
+				_, offsetA := readSlot(0)
+				_, offsetB := readSlot(1)
+				assertSlots := func(first, second string) {
+					t.Helper()
+					keyA, gotA := readSlot(0)
+					keyB, gotB := readSlot(1)
+					require.Equal(t, first, keyA)
+					require.Equal(t, second, keyB)
+					require.Equal(t, offsetA, gotA)
+					require.Equal(t, offsetB, gotB)
+				}
+				alterCheckExec(t, ctx, conn, "BEGIN")
+				defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
+				alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN "+renamed+" TO id, ALGORITHM=INPLACE")
+				assertSlots(first, "id")
+				alterCheckExec(t, ctx, conn, "ROLLBACK")
+				assertSlots("id", "b")
+				alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN "+renamed+" TO id, ALGORITHM=INPLACE")
+				assertSlots(first, "id")
+				alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL,NULL)")
+				var a, b uint64
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT MAX("+first+"), MAX(id) FROM "+table).Scan(&a, &b))
+				require.Equal(t, nextA, a)
+				require.Equal(t, nextB, b)
+				alterCheckExec(t, ctx, conn, "ALTER TABLE "+table+" RENAME COLUMN id TO c, ALGORITHM=INPLACE")
+				alterCheckExec(t, ctx, conn, "INSERT INTO "+table+" VALUES (NULL,NULL)")
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT MAX("+first+"), MAX(c) FROM "+table).Scan(&a, &b))
+				require.Equal(t, nextA+1, a)
+				require.Equal(t, nextB+1, b)
+			})
 		}
 	})
 }

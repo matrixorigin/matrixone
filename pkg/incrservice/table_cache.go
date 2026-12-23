@@ -42,7 +42,7 @@ type tableCacheBuild struct {
 	allocating        bool
 }
 
-func (b *tableCacheBuild) wait(ctx context.Context) error {
+func (b *tableCacheBuild) wait(ctx context.Context, shutdown <-chan struct{}) error {
 	select {
 	case <-b.ready:
 		if err := ctx.Err(); err != nil {
@@ -51,6 +51,8 @@ func (b *tableCacheBuild) wait(ctx context.Context) error {
 		return b.err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-shutdown:
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 }
 
@@ -116,6 +118,10 @@ func newTableCache(
 	c.mu.txnOp = txnOp
 	c.mu.committed = committed
 	for _, col := range normalized {
+		if _, exists := c.mu.cols[col.ColName]; exists {
+			c.retire()
+			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
 		cc := newColumnCache(sid, col, cfg, committed, allocator)
 		cc.epochKnown = true
 		c.mu.cols[col.ColName] = cc
@@ -187,15 +193,7 @@ func (c *tableCache) applyRenamesToCols(ops []renameColumnOp) (updated []AutoCol
 	updated = append([]AutoColumn(nil), c.cols...)
 	matched = true
 	for _, op := range ops {
-		opMatched := false
-		for i := range updated {
-			if op.matches(updated[i]) {
-				op.apply(&updated[i])
-				opMatched = true
-				break
-			}
-		}
-		if !opMatched {
+		if !op.resolveKeys(updated, true) {
 			matched = false
 			break
 		}
@@ -255,11 +253,21 @@ func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) 
 		return nil, false
 	}
 	oldCols := make([]*columnCache, len(c.cols))
+	seen := make(map[*columnCache]struct{}, len(c.cols))
+	names := make(map[string]struct{}, len(c.cols))
 	for i, col := range c.cols {
 		cc := c.mu.cols[col.ColName]
-		if cc == nil {
+		if cc == nil || cc.col.ColIndex != col.ColIndex {
 			return nil, false
 		}
+		if _, duplicate := seen[cc]; duplicate {
+			return nil, false
+		}
+		if _, duplicate := names[newAutoCols[i].ColName]; duplicate {
+			return nil, false
+		}
+		seen[cc] = struct{}{}
+		names[newAutoCols[i].ColName] = struct{}{}
 		oldCols[i] = cc
 	}
 	for i, cc := range oldCols {

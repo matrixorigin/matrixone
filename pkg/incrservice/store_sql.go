@@ -499,7 +499,7 @@ func (s *sqlStore) RenameColumn(
 	oldName, newName string,
 	colIndex int,
 	txnOp client.TxnOperator) error {
-	newName = sqlcompat.ToLower(newName)
+	op := renameColumnOp{oldName: sqlcompat.ToLower(oldName), newName: sqlcompat.ToLower(newName), colIndex: colIndex}
 	opts := executor.Options{}.
 		WithDatabase(database).
 		WithTxn(txnOp)
@@ -508,17 +508,101 @@ func (s *sqlStore) RenameColumn(
 	} else {
 		opts = opts.WithDisableIncrStatement()
 	}
-	res, err := s.exec.Exec(ctx, fmt.Sprintf(
-		"update %s set col_name = '%s' where table_id = %d and col_index = %d",
-		incrTableName, sqlquote.EscapeString(newName), tableID, colIndex), opts)
-	if err != nil {
-		return err
-	}
-	if res.AffectedRows != 1 {
+	return s.exec.ExecTxn(ctx, func(te executor.TxnExecutor) error {
+		res, err := te.Exec(fmt.Sprintf(`select col_name, col_index, lower(c.attname)
+			from %s left join mo_columns c on c.att_relname_id = %d and c.attnum = col_index + 1 and c.att_is_auto_increment = 1
+			where table_id = %d order by col_index`, incrTableName, tableID, tableID),
+			executor.StatementOption{}.WithDisableLog())
+		if err != nil {
+			return err
+		}
+		var cols []AutoColumn
+		res.ReadRows(func(rows int, vecs []*vector.Vector) bool {
+			if rows == 0 {
+				return true
+			}
+			names := executor.GetStringRows(vecs[0])
+			indexes := executor.GetFixedRows[int32](vecs[1])
+			for i := 0; i < rows; i++ {
+				col := AutoColumn{ColName: names[i], ColIndex: int(indexes[i])}
+				if !vecs[2].IsNull(uint64(i)) {
+					col.catalogName = vecs[2].GetStringAt(i)
+				}
+				cols = append(cols, col)
+			}
+			return true
+		})
 		res.Close()
-		return moerr.NewInternalErrorf(ctx, "allocator rename missed table %d column slot %d", tableID, colIndex)
+		targets := append([]AutoColumn(nil), cols...)
+		if !op.resolveKeys(targets, false) {
+			return moerr.NewInternalErrorf(ctx, "allocator rename missed table %d column slot %d or has conflicting keys", tableID, colIndex)
+		}
+		return writeRenamedColumnKeys(ctx, te, tableID, cols, targets)
+	}, opts)
+}
+
+// Write unoccupied destinations first. A cycle needs one temporary key,
+// chosen outside the complete old and final key sets, in the same transaction.
+func writeRenamedColumnKeys(ctx context.Context, te executor.TxnExecutor, tableID uint64, cols, targets []AutoColumn) error {
+	occupied := make(map[string]int, len(cols))
+	final := make(map[string]struct{}, len(cols))
+	remaining := 0
+	for i, col := range cols {
+		occupied[sqlcompat.ToLower(col.ColName)] = i
+		final[sqlcompat.ToLower(targets[i].ColName)] = struct{}{}
+		if col.ColName != targets[i].ColName {
+			remaining++
+		}
 	}
-	res.Close()
+	move := func(i int, name string) error {
+		res, err := te.Exec(fmt.Sprintf(
+			"update %s set col_name = '%s' where table_id = %d and col_index = %d",
+			incrTableName, sqlquote.EscapeString(name), tableID, cols[i].ColIndex),
+			executor.StatementOption{}.WithDisableLog())
+		if err != nil {
+			return err
+		}
+		affected := res.AffectedRows
+		res.Close()
+		if affected != 1 {
+			return moerr.NewInternalErrorf(ctx, "allocator rename missed table %d column slot %d", tableID, cols[i].ColIndex)
+		}
+		delete(occupied, sqlcompat.ToLower(cols[i].ColName))
+		occupied[sqlcompat.ToLower(name)] = i
+		cols[i].ColName = name
+		return nil
+	}
+	for remaining > 0 {
+		progress, blocked := false, -1
+		for i, col := range cols {
+			name := targets[i].ColName
+			if col.ColName == name {
+				continue
+			}
+			if owner, exists := occupied[sqlcompat.ToLower(name)]; exists && owner != i {
+				blocked = i
+				continue
+			}
+			if err := move(i, name); err != nil {
+				return err
+			}
+			remaining--
+			progress = true
+		}
+		if !progress {
+			for n := 0; ; n++ {
+				name := fmt.Sprintf("__mo_incr_rename_%d", n)
+				_, used := occupied[name]
+				_, reserved := final[name]
+				if !used && !reserved {
+					if err := move(blocked, name); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+	}
 	return nil
 }
 

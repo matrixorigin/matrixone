@@ -33,6 +33,7 @@ type lazyPrivateTableCache struct {
 	build    func(context.Context, []AutoColumn) (incrTableCache, error)
 	publish  func()
 	readback func(context.Context) ([]AutoColumn, error)
+	shutdown <-chan struct{}
 
 	lifecycle struct {
 		sync.Mutex
@@ -86,7 +87,7 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 	if c.mu.build != nil {
 		build := c.mu.build
 		c.mu.Unlock()
-		if err := build.wait(ctx); err != nil {
+		if err := build.wait(ctx, c.shutdown); err != nil {
 			return nil, err
 		}
 		// A reset can retire this cache after ready closes.
@@ -219,11 +220,12 @@ func (c *lazyPrivateTableCache) renameColumn(op renameColumnOp) (incrTableCache,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	updated := append([]AutoColumn(nil), c.mu.cols...)
+	// The durable rename already succeeded for this transaction's slot.
+	// Use the slot even if a previous failed transfer left stale names.
+	if !op.resolveKeys(updated, false) {
+		c.mu.refresh = true
+	}
 	for i := range updated {
-		// The durable rename already succeeded for this transaction's slot.
-		if op.colIndex >= 0 && updated[i].ColIndex == op.colIndex || op.matches(updated[i]) {
-			op.apply(&updated[i])
-		}
 		if op.epoch != nil {
 			updated[i].epoch = *op.epoch
 		}

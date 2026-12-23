@@ -92,6 +92,55 @@ func (op renameColumnOp) apply(col *AutoColumn) {
 	col.catalogName = op.newName
 }
 
+// resolveKeys moves the renamed slot and any displaced legacy slots as one
+// map. Only a displaced slot needs migration: unrelated physical keys may
+// already reflect an earlier rename in the same ALTER, before catalog update.
+func (op renameColumnOp) resolveKeys(cols []AutoColumn, matchName bool) bool {
+	owners := make(map[string]int, len(cols))
+	slots := make(map[int]struct{}, len(cols))
+	target := -1
+	for i, col := range cols {
+		key := sqlcompat.ToLower(col.ColName)
+		if _, exists := owners[key]; exists {
+			return false
+		}
+		if _, exists := slots[col.ColIndex]; exists {
+			return false
+		}
+		owners[key] = i
+		slots[col.ColIndex] = struct{}{}
+		if (op.colIndex < 0 || col.ColIndex == op.colIndex) && (!matchName || op.matches(col)) {
+			if target >= 0 {
+				return false
+			}
+			target = i
+		}
+	}
+	if target < 0 {
+		return false
+	}
+	// Plan the entire displacement chain before mutating any slot. The
+	// renamed slot's original key may be reused to close a cycle.
+	moves := map[int]string{target: op.newName}
+	name := op.newName
+	for {
+		i, occupied := owners[name]
+		if !occupied || i == target {
+			break
+		}
+		if _, visited := moves[i]; visited {
+			return false
+		}
+		name = sqlcompat.ToLower(cols[i].sqlName())
+		moves[i] = name
+	}
+	for i, name := range moves {
+		cols[i].ColName = name
+		cols[i].catalogName = name
+	}
+	return true
+}
+
 type privateRenameState struct {
 	ready             chan struct{}
 	ops               []renameColumnOp
@@ -439,13 +488,19 @@ func (s *service) InsertValues(
 		return GeneratedIDs{}, err
 	}
 	defer ts.release()
-	return ts.insertAutoValues(
-		ctx,
-		tableID,
-		vecs,
-		rows,
-		estimate,
-	)
+	// A warm insert can also be waiting for a refill, private build or
+	// commit visibility. Tie these waits to shutdown as well as the caller.
+	insertCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(s.buildCtx, func() {
+		cancel(moerr.NewTxnNeedRetryWithDefChanged(ctx))
+	})
+	defer stop()
+	ids, err := ts.insertAutoValues(insertCtx, tableID, vecs, rows, estimate)
+	if err != nil && s.buildCtx.Err() != nil && ctx.Err() == nil {
+		return GeneratedIDs{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return ids, err
 }
 
 type autoIncrementEpochKey struct{}
@@ -793,7 +848,8 @@ func (s *service) RenameColumn(
 	txnOp client.TxnOperator) error {
 	oldName = sqlcompat.ToLower(oldName)
 	newName = sqlcompat.ToLower(newName)
-	if oldName == newName {
+	view, hasEpoch := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	if oldName == newName && !hasEpoch {
 		return nil
 	}
 	renamer, ok := s.store.(autoColumnRenamer)
@@ -804,7 +860,7 @@ func (s *service) RenameColumn(
 		return err
 	}
 	op := renameColumnOp{oldName: oldName, newName: newName, colIndex: colIndex}
-	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+	if hasEpoch {
 		op.epoch = &view.epoch
 	}
 	if txnOp == nil {
@@ -1389,6 +1445,7 @@ func (s *service) SetOffsets(
 				})
 		})
 	lazy := private.(*lazyPrivateTableCache)
+	lazy.shutdown = s.buildCtx.Done()
 	lazy.readback = func(readCtx context.Context) ([]AutoColumn, error) {
 		s.mu.Lock()
 		if s.mu.closed {
@@ -1675,6 +1732,16 @@ func (s *service) Close() {
 		return
 	}
 	s.mu.closed = true
+	// Promotion builds have no worker. Withdraw their registrations before
+	// draining admitted inserts, which can be waiting on a ClosedEvent that
+	// will only run after shutdown. Worker-backed builds retain their sole
+	// completion owner and observe buildCtx cancellation.
+	for _, reg := range s.mu.privateCallbacks {
+		if reg.promotion != nil {
+			s.finishBuildLocked(*reg.promotion)
+			reg.promotion = nil
+		}
+	}
 	for id, build := range s.mu.committedBuilds {
 		if build.cancel != nil {
 			build.cancel()
@@ -1851,7 +1918,7 @@ func (s *service) privateResetClosed(
 	// Keep the committed range usable until the reset actually commits.
 	// A failed statement may have already discarded its private reset.
 	var stale incrTableCache
-	if private != nil && event.Txn.Status == txn.TxnStatus_Committed {
+	if private != nil && event.Txn.Status == txn.TxnStatus_Committed && !s.mu.closed {
 		id := callback.key.tableID
 		epoch := callback.registration.resetEpoch
 		// Unlock precedes ClosedEvent. Another transaction can already be
@@ -2202,7 +2269,7 @@ func (s *service) acquirePrivateRenameCacheLocked(
 		build := rs.build
 		resetGen := rs.resetGen
 		s.mu.Unlock()
-		if err := build.wait(ctx); err != nil {
+		if err := build.wait(ctx, s.buildCtx.Done()); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
@@ -2369,7 +2436,7 @@ func (s *service) waitForCreator(ctx context.Context, tableID uint64, txnID stri
 }
 
 func (s *service) waitForBuild(ctx context.Context, tableID uint64, build *tableCacheBuild) (incrTableCache, error) {
-	if err := build.wait(ctx); err != nil {
+	if err := build.wait(ctx, s.buildCtx.Done()); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()

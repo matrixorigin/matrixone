@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -5498,6 +5499,10 @@ type delayedResetStore struct {
 	resume    chan struct{}
 }
 
+func (s *delayedResetStore) RenameColumn(ctx context.Context, id uint64, oldName, newName string, index int, op client.TxnOperator) error {
+	return s.IncrValueStore.(autoColumnRenamer).RenameColumn(ctx, id, oldName, newName, index, op)
+}
+
 func (s *delayedResetStore) ForceSetOffset(ctx context.Context, id uint64, col string, offset uint64, op client.TxnOperator) error {
 	if err := s.IncrValueStore.ForceSetOffset(ctx, id, col, offset, op); err != nil {
 		return err
@@ -6693,6 +6698,217 @@ func TestR2RenameCacheReplacementFallback(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want+1, next)
 				require.Equal(t, want+1, reviewInsertID[int64](t, ctx, s, nil, epoch, types.T_int64))
+			})
+		}
+	})
+}
+
+func TestR3CaseOnlyRenameEpoch(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, path := range []string{"creator", "private", "reset", "committed"} {
+			for _, names := range [][]string{{"ID"}, {"ID", "a"}, {"a", "A"}} {
+				t.Run(path+"/"+strings.Join(names, "/"), func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+					defer cancel()
+					store := NewMemStore()
+					s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
+					defer s.Close()
+					op, err := tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer op.Rollback(ctx)
+					cols := []AutoColumn{{ColName: "id", Step: 1}}
+					if path == "creator" {
+						require.NoError(t, s.Create(ctx, 0, cols, op))
+					} else {
+						require.NoError(t, store.Create(ctx, 0, cols, nil))
+						require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, s, nil, 0, types.T_int64))
+					}
+					var epoch uint32
+					if path == "reset" {
+						epoch = 1
+						require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, epoch, op), 0, "id", 49, op))
+						require.Equal(t, uint64(50), reviewInsertID[int64](t, ctx, s, op, epoch, types.T_int64))
+					}
+					name := "id"
+					var last uint64
+					for _, nextName := range names {
+						require.NoError(t, s.RenameColumn(WithAutoIncrementRenameEpoch(ctx, epoch, epoch+1, op), 0, name, nextName, 0, op))
+						name = nextName
+						epoch++
+						if path != "committed" {
+							got := reviewInsertID[int64](t, ctx, s, op, epoch, types.T_int64)
+							if last != 0 {
+								require.Equal(t, last+1, got)
+							}
+							last = got
+							next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, epoch, op), 0, name)
+							require.NoError(t, err)
+							require.Equal(t, last+1, next)
+							next, err = s.CurrentValueByIndex(WithAutoIncrementEpoch(ctx, epoch, op), 0, 0)
+							require.NoError(t, err)
+							require.Equal(t, last+1, next)
+						}
+					}
+					require.NoError(t, op.Commit(ctx))
+					require.NotNil(t, s.getTableCache(0))
+					require.Equal(t, epoch, s.getTableCache(0).epoch())
+					if path == "committed" {
+						last = 1
+					}
+					next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, epoch, nil), 0, name)
+					require.NoError(t, err)
+					require.Equal(t, last+1, next)
+					require.Equal(t, next, reviewInsertID[int64](t, ctx, s, nil, epoch, types.T_int64))
+				})
+			}
+		}
+	})
+}
+
+func TestR3LegacyMultiColumnRename(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, warm := range []bool{false, true} {
+			t.Run(fmt.Sprint(warm), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
+				defer s.Close()
+				require.NoError(t, store.Create(ctx, 0, []AutoColumn{
+					{ColName: "id", catalogName: "a", ColIndex: 0, Offset: 100, Step: 1},
+					{ColName: "b", catalogName: "b", ColIndex: 1, Offset: 500, Step: 1},
+				}, nil))
+				insert := func(epoch uint32, first, second uint64) {
+					t.Helper()
+					mp := mpool.MustNewZero()
+					defer mpool.DeleteMPool(mp)
+					v1, v2 := vector.NewVec(types.T_int64.ToType()), vector.NewVec(types.T_int64.ToType())
+					defer v1.Free(mp)
+					defer v2.Free(mp)
+					require.NoError(t, vector.AppendFixed[int64](v1, 0, true, mp))
+					require.NoError(t, vector.AppendFixed[int64](v2, 0, true, mp))
+					_, err := s.InsertValues(ctx, 0, epoch, nil, []*vector.Vector{v1, v2}, 1, 0)
+					require.NoError(t, err)
+					require.Equal(t, int64(first), vector.MustFixedColWithTypeCheck[int64](v1)[0])
+					require.Equal(t, int64(second), vector.MustFixedColWithTypeCheck[int64](v2)[0])
+				}
+				offsets := []uint64{100, 500}
+				next := []uint64{101, 501}
+				if warm {
+					insert(0, next[0], next[1])
+					next = []uint64{102, 502}
+					offsets = []uint64{110, 510}
+				}
+				assertColumns := func(op client.TxnOperator, first, second string) {
+					t.Helper()
+					cols, err := store.GetColumns(ctx, 0, op)
+					require.NoError(t, err)
+					require.Len(t, cols, 2)
+					require.Equal(t, []string{first, second}, []string{cols[0].ColName, cols[1].ColName})
+					require.Equal(t, offsets, []uint64{cols[0].Offset, cols[1].Offset})
+				}
+				for _, commit := range []bool{false, true} {
+					op, err := tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer op.Rollback(ctx)
+					require.NoError(t, s.RenameColumn(WithAutoIncrementRenameEpoch(ctx, 0, 1, op), 0, "b", "id", 1, op))
+					assertColumns(op, "a", "id")
+					if !commit {
+						require.NoError(t, op.Rollback(ctx))
+						assertColumns(nil, "id", "b")
+					} else {
+						require.NoError(t, op.Commit(ctx))
+						assertColumns(nil, "a", "id")
+					}
+				}
+				if warm {
+					cache, ok := s.getTableCache(0).(*tableCache)
+					require.True(t, ok)
+					require.Equal(t, uint32(1), cache.epoch())
+					require.NotNil(t, cache.mu.cols["a"])
+					require.NotNil(t, cache.mu.cols["id"])
+					require.NotSame(t, cache.mu.cols["a"], cache.mu.cols["id"])
+				}
+				insert(1, next[0], next[1])
+				for slot, name := range []string{"a", "id"} {
+					got, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, name)
+					require.NoError(t, err)
+					require.Equal(t, next[slot]+1, got)
+				}
+				require.NoError(t, s.RenameColumn(WithAutoIncrementRenameEpoch(ctx, 1, 2, nil), 0, "id", "b", 1, nil))
+				insert(2, next[0]+1, next[1]+1)
+			})
+		}
+	})
+}
+
+func TestR3ClosePendingPromotionInsert(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprint(renamed), func(t *testing.T) {
+				defer leaktest.AfterTest(t)()
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := &delayedResetStore{IncrValueStore: NewMemStore(), published: make(chan struct{}), resume: make(chan struct{})}
+				s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
+				defer s.Close()
+				require.NoError(t, store.Create(ctx, 0, []AutoColumn{{ColName: "id", Step: 1}}, nil))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, "id", 49, op))
+				require.Equal(t, uint64(50), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
+				epoch := uint32(1)
+				if renamed {
+					require.NoError(t, s.RenameColumn(WithAutoIncrementRenameEpoch(ctx, 1, 2, op), 0, "id", "a", 0, op))
+					epoch++
+				}
+				resume := sync.OnceFunc(func() { close(store.resume) })
+				defer resume()
+				committed := make(chan error, 1)
+				go func() { committed <- op.Commit(ctx) }()
+				select {
+				case <-store.published:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				caller := &observedDoneContext{Context: defines.AttachAccountId(context.Background(), catalog.System_Account), observed: make(chan struct{})}
+				inserted := make(chan error, 1)
+				go func() {
+					_, err := insertOneAutoValue[int64](caller, s, nil, epoch, types.T_int64)
+					inserted <- err
+				}()
+				select {
+				case <-caller.observed:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				s.mu.Lock()
+				build := s.mu.coldBuilds[cacheBuildKey{tableID: 0, generation: s.mu.generation[0], epoch: epoch}]
+				waiters := 0
+				if build != nil {
+					waiters = build.allocationWaiters
+				}
+				s.mu.Unlock()
+				require.Equal(t, 1, waiters)
+				closed := make(chan struct{})
+				go func() { s.Close(); close(closed) }()
+				select {
+				case <-closed:
+					require.True(t, moerr.IsMoErrCode(<-inserted, moerr.ErrTxnNeedRetryWithDefChanged))
+				case <-time.After(time.Second):
+					// Release the external callback even on the parent failure.
+					resume()
+					<-closed
+					<-inserted
+					t.Error("Close waited for the transaction ClosedEvent")
+				}
+				resume()
+				require.NoError(t, <-committed)
+				s.mu.Lock()
+				pending := len(s.mu.coldBuilds)
+				s.mu.Unlock()
+				require.Zero(t, pending)
 			})
 		}
 	})

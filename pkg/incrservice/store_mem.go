@@ -428,18 +428,15 @@ func (s *memStore) RenameColumn(
 	oldName = sqlcompat.ToLower(oldName)
 	newName = sqlcompat.ToLower(newName)
 	op := renameColumnOp{oldName: oldName, newName: newName, colIndex: colIndex}
-	for i := range cols {
-		if cols[i].ColIndex == colIndex && op.matches(cols[i]) {
-			op.apply(&cols[i])
-			if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
-				for j := range cols {
-					cols[j].epoch = view.epoch
-				}
-			}
-			return nil
+	if !op.resolveKeys(cols, true) {
+		return moerr.NewInternalErrorf(ctx, "incrservice: cannot rename column %s at index %d for table %d", oldName, colIndex, tableID)
+	}
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+		for i := range cols {
+			cols[i].epoch = view.epoch
 		}
 	}
-	return moerr.NewInternalErrorf(ctx, "incrservice: column %s at index %d not found for table %d", oldName, colIndex, tableID)
+	return nil
 }
 
 func sameColumnName(left, right string) bool {

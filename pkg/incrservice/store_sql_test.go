@@ -16,6 +16,7 @@ package incrservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -829,39 +830,124 @@ func TestSQLStoreSetOffsetReturnsExecError(t *testing.T) {
 	require.ErrorIs(t, s.SetOffset(ctx, 10, "auto_col", 99, nil), expected)
 }
 
+func renameKeyRows(t *testing.T, mp *mpool.MPool, cols []AutoColumn) executor.Result {
+	t.Helper()
+	result := executor.NewMemResult([]types.Type{types.T_varchar.ToType(), types.T_int32.ToType(), types.T_varchar.ToType()}, mp)
+	result.NewBatchWithRowCount(len(cols))
+	names := make([]string, len(cols))
+	catalogNames := make([]string, len(cols))
+	indexes := make([]int32, len(cols))
+	for i, col := range cols {
+		names[i] = col.ColName
+		indexes[i] = int32(col.ColIndex)
+		catalogNames[i] = col.sqlName()
+	}
+	require.NoError(t, executor.AppendStringRows(result, 0, names))
+	require.NoError(t, executor.AppendFixedRows(result, 1, indexes))
+	require.NoError(t, executor.AppendStringRows(result, 2, catalogNames))
+	return result.GetResult()
+}
+
 func TestSQLStoreForceSetOffsetAndRenameColumnAffectedRowsCheck(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 12)
 	for _, affected := range []uint64{0, 2} {
 		t.Run("affected_rows", func(t *testing.T) {
-			sqlExecutor := executor.NewMemExecutor2(
-				func(string) (executor.Result, error) {
-					return executor.Result{AffectedRows: affected}, nil
-				},
-				nil,
-			)
-			s := &sqlStore{exec: sqlExecutor}
-			err := s.ForceSetOffset(ctx, 10, "auto_col", 99, nil)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			store := &sqlStore{exec: executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				if strings.HasPrefix(sql, "select") {
+					return renameKeyRows(t, mp, []AutoColumn{{ColName: "auto_col"}}), nil
+				}
+				return executor.Result{AffectedRows: affected}, nil
+			})}
+			err := store.ForceSetOffset(ctx, 10, "auto_col", 99, nil)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "not found")
-
-			err = s.RenameColumn(ctx, 10, "auto_col", "new_col", 0, nil)
+			err = store.RenameColumn(ctx, 10, "auto_col", "new_col", 0, nil)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "allocator rename missed")
 		})
 	}
 
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	var renamedSQL string
-	sqlExecutor := executor.NewMemExecutor2(
-		func(sql string) (executor.Result, error) {
-			renamedSQL = sql
-			return executor.Result{AffectedRows: 1}, nil
-		},
-		nil,
-	)
+	sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+		if strings.HasPrefix(sql, "select") {
+			return renameKeyRows(t, mp, []AutoColumn{{ColName: "id", ColIndex: 2}}), nil
+		}
+		renamedSQL = sql
+		return executor.Result{AffectedRows: 1}, nil
+	})
 	s := &sqlStore{exec: sqlExecutor}
 	require.NoError(t, s.RenameColumn(ctx, 10, "İD", "NewİD", 2, nil))
 	require.Contains(t, renamedSQL, "set col_name = 'newid'")
 	require.Contains(t, renamedSQL, "where table_id = 10 and col_index = 2")
+	renamedSQL = ""
+	require.NoError(t, s.RenameColumn(ctx, 10, "id", "ID", 2, nil))
+	require.Empty(t, renamedSQL)
+}
+
+func TestR3SQLStoreLegacyPhysicalKeyReuse(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 12)
+	for _, cycle := range []bool{false, true} {
+		t.Run(fmt.Sprint(cycle), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			cols := []AutoColumn{
+				{ColName: "id", catalogName: "a", ColIndex: 0, Offset: 100},
+				{ColName: "b", catalogName: "b", ColIndex: 1, Offset: 500},
+			}
+			if cycle {
+				cols[0].catalogName, cols[1].catalogName = "b", "a"
+			}
+			original := append([]AutoColumn(nil), cols...)
+			var updates int
+			sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				if strings.HasPrefix(sql, "select") {
+					return renameKeyRows(t, mp, cols), nil
+				}
+				var slot int
+				parts := strings.Split(sql, "'")
+				require.Len(t, parts, 3)
+				name := parts[1]
+				_, err := fmt.Sscanf(parts[2], " where table_id = 10 and col_index = %d", &slot)
+				require.NoError(t, err)
+				for i, col := range cols {
+					if i != slot && col.ColName == name {
+						return executor.Result{}, errors.New("duplicate (table_id, col_name)")
+					}
+				}
+				cols[slot].ColName = name
+				updates++
+				return executor.Result{AffectedRows: 1}, nil
+			})
+			store := &sqlStore{exec: sqlExecutor}
+			first, old := "a", "b"
+			if cycle {
+				first, old = "b", "a"
+			}
+			for _, commit := range []bool{false, true} {
+				updates = 0
+				require.NoError(t, store.RenameColumn(ctx, 10, old, "id", 1, nil))
+				require.Equal(t, []string{first, "id"}, []string{cols[0].ColName, cols[1].ColName})
+				require.Equal(t, []uint64{100, 500}, []uint64{cols[0].Offset, cols[1].Offset})
+				wantUpdates := 2
+				if cycle {
+					wantUpdates++
+				}
+				require.Equal(t, wantUpdates, updates)
+				if !commit {
+					// Model the SQL transaction rolling back every key update.
+					copy(cols, original)
+					require.Equal(t, original, cols)
+				}
+			}
+			cols[1].catalogName = "id" // the catalog ALTER has now committed
+			require.NoError(t, store.RenameColumn(ctx, 10, "id", "next", 1, nil))
+			require.Equal(t, []string{first, "next"}, []string{cols[0].ColName, cols[1].ColName})
+		})
+	}
 }
 
 func TestSQLStoreGetColumnsMarksInternalFakePK(t *testing.T) {
