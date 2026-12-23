@@ -154,7 +154,7 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 			}
 		}
 
-		if err := compare.CheckTopInput(bat.Vecs, ctr.cmps, nil); err != nil {
+		if err := compare.CheckOrderInput(bat.Vecs, bat.RowCount(), ctr.cmps, nil); err != nil {
 			bat.Clean(proc.Mp())
 			return false, err
 		}
@@ -190,7 +190,7 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewTopOrder(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
+					compare.NewOrderWithNullOnlyAny(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
 				)
 			}
 

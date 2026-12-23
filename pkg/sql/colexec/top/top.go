@@ -211,7 +211,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 	if ctr.spilling {
 		spillKeys = ctr.poses
 	}
-	if err := compare.CheckTopInput(bat.Vecs, ctr.cmps, spillKeys); err != nil {
+	if err := compare.CheckOrderInput(bat.Vecs, bat.RowCount(), ctr.cmps, spillKeys); err != nil {
 		return err
 	}
 	if len(ctr.cmps) == 0 {
@@ -247,7 +247,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewTopOrder(*bat.Vecs[pos].GetType(), desc, nullsLast, ap.Fs[idx].Collation),
+					compare.NewOrderWithNullOnlyAny(*bat.Vecs[pos].GetType(), desc, nullsLast, ap.Fs[idx].Collation),
 				)
 			}
 		} else {
@@ -274,7 +274,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewTopOrder(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
+					compare.NewOrderWithNullOnlyAny(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
 				)
 			}
 		}

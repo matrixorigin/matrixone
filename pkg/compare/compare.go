@@ -22,41 +22,47 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// CheckTopInput validates every input batch, including batches received after
-// the heap is full. Top also needs to copy columns outside the ORDER BY list.
-func CheckTopInput(vecs []*vector.Vector, cmps []Compare, spillKeys []int32) error {
+// CheckOrderInput verifies payload-free ANY vectors before sorting or copying
+// them. MergeOrder uses declared key types, while Top derives its comparators
+// from the first batch and may map spill keys back to input columns.
+func CheckOrderInput(vecs []*vector.Vector, rows int, cmps []Compare, spillKeys []int32) error {
 	for _, vec := range vecs {
-		if vec.GetType().Oid == types.T_any && !vec.IsNullOnlyAny() {
+		if vec.GetType().Oid != types.T_any {
+			continue
+		}
+		if vec.Length() != rows {
+			return moerr.NewInternalErrorNoCtxf("ANY column has %d rows, expected %d", vec.Length(), rows)
+		}
+		if !vec.IsNullOnlyAny() {
 			return moerr.NewInternalErrorNoCtx("cannot order non-NULL ANY values")
 		}
 	}
-	// A NULL comparator stays in the heap across batches. It cannot be
-	// reused for a later typed column, even when the physical width is zero.
 	for i, cmp := range cmps {
-		if _, ok := cmp.(*nullOrder); !ok {
-			continue
-		}
 		pos := i
 		if len(spillKeys) != 0 {
+			if i >= len(spillKeys) {
+				return moerr.NewInternalErrorNoCtx("missing spill key for order comparator")
+			}
 			pos = int(spillKeys[i])
 		}
-		if pos >= len(vecs) || vecs[pos].GetType().Oid != types.T_any {
-			return moerr.NewInternalErrorNoCtx("ANY column changed type during top sort")
+		_, nullOnly := cmp.(*nullOrder)
+		if pos < 0 || pos >= len(vecs) || nullOnly != (vecs[pos].GetType().Oid == types.T_any) {
+			return moerr.NewInternalErrorNoCtx("ANY column changed type during sort")
 		}
 	}
 	return nil
 }
 
-// NewTopOrder is used only after CheckTopInput. General comparisons must
-// not assume an untyped argument is a NULL-only vector.
-func NewTopOrder(typ types.Type, desc, nullsLast bool, collation string) Compare {
+// NewOrderWithNullOnlyAny is for operators that validate each batch with
+// CheckOrderInput. Generic comparisons cannot assume ANY values are NULL.
+func NewOrderWithNullOnlyAny(typ types.Type, desc, nullsLast bool, collation string) Compare {
 	if typ.Oid == types.T_any {
 		return new(nullOrder)
 	}
 	return NewOrderWithCollation(typ, desc, nullsLast, collation)
 }
 
-// nullOrder is for legacy ANY columns validated by CheckTopInput. There is
+// nullOrder is for legacy ANY columns validated by CheckOrderInput. There is
 // no physical value to compare. Copy still transfers NULL and grouping bits.
 type nullOrder [2]*vector.Vector
 
