@@ -5813,25 +5813,26 @@ func getSqlForRenameFkChildTable(db, oldName, newName string) string {
 }
 
 // getSqlForRenameColumn returns the sqls that rename the column of all fk relationships in mo_foreign_keys.
-// FK creation stores normalized names, while a prior rename stores the origin spelling of the new name.
+// FK catalog rows may retain any prior display spelling, so match normalized
+// column identity without widening the database/table scope.
 func getSqlForRenameColumn(db, table, oldName, oldNameOrigin, newName string) (ret []string) {
-	oldNamePredicate := "= " + quoteSQLStringLiteral(oldName)
-	if oldName != oldNameOrigin {
-		oldNamePredicate = fmt.Sprintf("in (%s, %s)",
-			quoteSQLStringLiteral(oldName), quoteSQLStringLiteral(oldNameOrigin))
+	normalizedOldName := strings.ToLower(oldName)
+	if normalizedOldName == "" {
+		normalizedOldName = strings.ToLower(oldNameOrigin)
 	}
+	oldNamePredicate := "= " + quoteSQLStringLiteral(normalizedOldName)
 
 	sb := strings.Builder{}
 	sb.WriteString("update `mo_catalog`.`mo_foreign_keys` ")
 	sb.WriteString(fmt.Sprintf("set column_name = %s ", quoteSQLStringLiteral(newName)))
-	sb.WriteString(fmt.Sprintf("where db_name = %s and table_name = %s and column_name %s ; ",
+	sb.WriteString(fmt.Sprintf("where db_name = %s and table_name = %s and lower(column_name) %s ; ",
 		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), oldNamePredicate))
 	ret = append(ret, sb.String())
 
 	sb.Reset()
 	sb.WriteString("update `mo_catalog`.`mo_foreign_keys` ")
 	sb.WriteString(fmt.Sprintf("set refer_column_name = %s ", quoteSQLStringLiteral(newName)))
-	sb.WriteString(fmt.Sprintf("where refer_db_name = %s and refer_table_name = %s and refer_column_name %s ; ",
+	sb.WriteString(fmt.Sprintf("where refer_db_name = %s and refer_table_name = %s and lower(refer_column_name) %s ; ",
 		quoteSQLStringLiteral(db), quoteSQLStringLiteral(table), oldNamePredicate))
 	ret = append(ret, sb.String())
 	return

@@ -283,11 +283,15 @@ func TestFkCatalogRenameColumnMatchesNormalizedAndOriginCase(t *testing.T) {
 	}{
 		{
 			name: "initial mixed-case declaration", oldName: "v", oldNameOrigin: "V", newName: "pv",
-			wantSet: "set column_name = 'pv'", wantColumn: "column_name in ('v', 'V')", wantRefer: "refer_column_name in ('v', 'V')",
+			wantSet: "set column_name = 'pv'", wantColumn: "lower(column_name) = 'v'", wantRefer: "lower(refer_column_name) = 'v'",
 		},
 		{
 			name: "repeated origin-case rename", oldName: "childa", oldNameOrigin: "ChildA", newName: "ChildB",
-			wantSet: "set column_name = 'ChildB'", wantColumn: "column_name in ('childa', 'ChildA')", wantRefer: "refer_column_name in ('childa', 'ChildA')",
+			wantSet: "set column_name = 'ChildB'", wantColumn: "lower(column_name) = 'childa'", wantRefer: "lower(refer_column_name) = 'childa'",
+		},
+		{
+			name: "stale origin case after differing-case recreation", oldName: "mix", oldNameOrigin: "mix", newName: "NextKey",
+			wantSet: "set column_name = 'NextKey'", wantColumn: "lower(column_name) = 'mix'", wantRefer: "lower(refer_column_name) = 'mix'",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,7 +299,9 @@ func TestFkCatalogRenameColumnMatchesNormalizedAndOriginCase(t *testing.T) {
 			require.Len(t, sqls, 2)
 			require.Contains(t, sqls[0], tc.wantSet)
 			require.Contains(t, sqls[0], tc.wantColumn)
+			require.Contains(t, sqls[0], "db_name = 'db' and table_name = 'table'")
 			require.Contains(t, sqls[1], tc.wantRefer)
+			require.Contains(t, sqls[1], "refer_db_name = 'db' and refer_table_name = 'table'")
 		})
 	}
 }
@@ -323,8 +329,8 @@ func TestFkCatalogMutationSqlEscapesIdentifiers(t *testing.T) {
 		"update `mo_catalog`.`mo_foreign_keys` set refer_table_name = 'new\\'name\\\\part' where refer_db_name = 'db\\'name\\\\part' and refer_table_name = 'old\\'name\\\\part' ; ",
 	}, getSqlForRenameTable(db, oldName, newName))
 	require.Equal(t, []string{
-		"update `mo_catalog`.`mo_foreign_keys` set column_name = 'new\\'name\\\\part' where db_name = 'db\\'name\\\\part' and table_name = 'table\\'name\\\\part' and column_name = 'old\\'name\\\\part' ; ",
-		"update `mo_catalog`.`mo_foreign_keys` set refer_column_name = 'new\\'name\\\\part' where refer_db_name = 'db\\'name\\\\part' and refer_table_name = 'table\\'name\\\\part' and refer_column_name = 'old\\'name\\\\part' ; ",
+		"update `mo_catalog`.`mo_foreign_keys` set column_name = 'new\\'name\\\\part' where db_name = 'db\\'name\\\\part' and table_name = 'table\\'name\\\\part' and lower(column_name) = 'old\\'name\\\\part' ; ",
+		"update `mo_catalog`.`mo_foreign_keys` set refer_column_name = 'new\\'name\\\\part' where refer_db_name = 'db\\'name\\\\part' and refer_table_name = 'table\\'name\\\\part' and lower(refer_column_name) = 'old\\'name\\\\part' ; ",
 	}, getSqlForRenameColumn(db, table, oldName, oldName, newName))
 	require.Equal(t,
 		"select count(*) > 0 from `mo_catalog`.`mo_foreign_keys` where refer_db_name = 'db\\'name\\\\part' and db_name != 'db\\'name\\\\part' "+

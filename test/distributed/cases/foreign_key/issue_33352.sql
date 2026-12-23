@@ -150,6 +150,76 @@ select * from rp_child order by id;
 drop table rp_child;
 drop table rp_parent;
 
+-- Differing-case recreation must not leave stale metadata after a later rename.
+create table st_parent(id int primary key, MiX int unique);
+create table st_child(id int primary key, pid int,
+    constraint fk_st foreign key(pid) references st_parent(MiX));
+alter table st_parent rename column MiX to MIX, algorithm=inplace;
+set foreign_key_checks=0;
+drop table st_parent;
+set foreign_key_checks=1;
+create table st_parent(id int primary key, mix int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_st';
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_st'
+order by ordinal_position;
+show create table st_child;
+insert into st_parent values(1,10),(2,20);
+insert into st_child values(1,10);
+alter table st_parent rename column mix to NextKey, algorithm=inplace;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_st';
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_st'
+order by ordinal_position;
+show create table st_child;
+insert into st_child values(3,20);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into st_child values(4,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from st_parent where id=2;
+drop table st_child;
+drop table st_parent;
+
+-- Same-case recreation is the passing control for the subsequent parent rename.
+create table sc_parent(id int primary key, MiX int unique);
+create table sc_child(id int primary key, pid int,
+    constraint fk_sc foreign key(pid) references sc_parent(MiX));
+alter table sc_parent rename column MiX to MIX, algorithm=inplace;
+set foreign_key_checks=0;
+drop table sc_parent;
+set foreign_key_checks=1;
+create table sc_parent(id int primary key, MIX int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_sc';
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_sc'
+order by ordinal_position;
+alter table sc_parent rename column MIX to NextKey, algorithm=inplace;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_sc';
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_sc'
+order by ordinal_position;
+show create table sc_child;
+insert into sc_parent values(1,10),(2,20);
+insert into sc_child values(1,10);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into sc_child values(2,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from sc_parent where id=1;
+drop table sc_child;
+drop table sc_parent;
+
 -- A failed COPY rolls back the rename, the new constraint, and prior FK metadata.
 create table rb_p(id int primary key, V int unique);
 create table rb_c(id int primary key, V int, orphan int,
