@@ -314,6 +314,11 @@ message AlterTablePolicy {
 
 message AlterTableConstraint {
     bytes constraints = 1;
+    // Names of disabled CHECKs. An empty list clears the exceptions.
+    repeated string not_enforced_checks = 2;
+    // Structured CHECK definitions are supplied when an ALTER repairs or
+    // changes CHECK metadata. Older consumers skip this field safely.
+    repeated plan.CheckDef checks = 3;
 }
 
 message AlterTableComment {
@@ -408,6 +413,8 @@ message SchemaExtra {
     // Fields 20-22 are already used on main.
     plan.EnumUnsupportedDefault enum_unsupported_default = 23;
     CopyColumnOrigins copy_column_origins = 24;
+    // Names of disabled CHECKs in checks. Old records enforce every CHECK.
+    repeated string not_enforced_checks = 25;
     // The first unchanged generation reached through truncates or a verified table restore.
     // Use a separate tag range from main's table attributes at 19-22.
     uint64 truncate_origin_table_id = 200;

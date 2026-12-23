@@ -446,7 +446,7 @@ var (
 		"LEFT JOIN `mo_catalog`.`mo_partition_metadata` `meta` ON `meta`.`table_id` = `tbl`.`rel_id` " +
 		"LEFT JOIN `mo_catalog`.`mo_partition_tables` `pt` ON `pt`.`primary_table_id` = `tbl`.`rel_id` " +
 		"WHERE `tbl`.`account_id` = current_account_id()" +
-		" and tbl.relkind in ('r','v') and tbl.relname not like '" + catalog.IndexTableNamePrefix + "%' " +
+		" and tbl.relkind in ('r','v') and left(tbl.relname, 11) <> '" + catalog.IndexTableNamePrefix + "' " +
 		"and tbl.relname != '" + catalog.MO_ACCOUNT_LOCK + "' and " + catalog.NonTemporaryTableSQLPredicate("tbl") +
 		" and (tbl.partitioned = 0 or pt.primary_table_id is not null)"
 
@@ -455,7 +455,7 @@ var (
 	viewCheckBoundary = "(?:[[:space:]]+|([)]))"
 	viewCheckSuffix   = "[[:space:]]+check[[:space:]]+option[[:space:]]*;?[[:space:]]*$"
 	viewCheckPattern  = viewCheckBoundary + "with(?:[[:space:]]+(?:local|cascaded))?" + viewCheckSuffix
-	viewHeaderPattern = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:`(?:[^`]|``)*`|[^`])*?(?:[[:space:]]|[)])as(?:[[:space:]]+|([(]))"
+	viewHeaderPattern = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:`(?:[^`]|``)*`|[^`])*?(?:[[:space:]]|[)]|`(?:[^`]|``)*`)as(?:[[:space:]]+|([(]))"
 
 	InformationSchemaViewsDDL = "CREATE VIEW information_schema.VIEWS AS " +
 		"SELECT 'def' AS `TABLE_CATALOG`," +

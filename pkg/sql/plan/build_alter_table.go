@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -169,6 +170,13 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
+func autoIncrementValueToOffset(value uint64) uint64 {
+	if value > 0 {
+		return value - 1
+	}
+	return 0
+}
+
 // BuildAlterTableCopy finalizes the COPY projection and index policy. The
 // execution owner supplies recompute only after checking stored values under
 // the source locks.
@@ -205,6 +213,9 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	}
 	if isClusterTable && accountId != catalog.System_Account {
 		return nil, moerr.NewInternalError(ctx, "only the sys account can alter the cluster table")
+	}
+	if err := validateAlterTableCopyOptions(cctx, stmt, tableDef, schemaName); err != nil {
+		return nil, err
 	}
 	source := *tableDef
 	if err := checkAlterColumnCheckDependencies(cctx, &source, stmt.Options); err != nil {
@@ -252,6 +263,86 @@ func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index
 	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), ctx)
 }
 
+// validateAlterTableCopyOptions keeps COPY-only execution from reaching the
+// replacement builder with an option it cannot apply. Options that mutate
+// hidden index or foreign-key relations remain INPLACE-only until COPY has a
+// complete implementation for those relations.
+func validateAlterTableCopyOptions(
+	cctx CompilerContext,
+	stmt *tree.AlterTable,
+	tableDef *TableDef,
+	schemaName string,
+) error {
+	ctx := cctx.GetContext()
+	currentName := tableDef.Name
+	for _, spec := range stmt.Options {
+		supported := true
+		switch option := spec.(type) {
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock,
+			*tree.AlterOptionAlterCheck,
+			*tree.AlterAddCol,
+			*tree.AlterTableModifyColumnClause,
+			*tree.AlterTableChangeColumnClause,
+			*tree.AlterTableRenameColumnClause,
+			*tree.AlterTableAlterColumnClause,
+			*tree.AlterTableOrderByColumnClause,
+			*tree.TableOptionComment,
+			*tree.TableOptionAutoIncrement:
+			// handled by buildAlterTableCopy
+		case *tree.AlterOptionTableName:
+			newName := string(option.Name.ToTableName().ObjectName)
+			if newName != currentName {
+				_, existing, err := cctx.Resolve(schemaName, newName, nil)
+				if err != nil {
+					return err
+				}
+				if existing != nil {
+					return moerr.NewTableAlreadyExists(ctx, newName)
+				}
+			}
+			currentName = newName
+		case *tree.AlterOptionAdd:
+			_, supported = option.Def.(*tree.PrimaryKeyIndex)
+			// The COPY builder validates the column and index against the new schema.
+			if _, index := option.Def.(*tree.Index); index && len(stmt.Options) == 2 && stmt.Options[1] == spec {
+				_, supported = stmt.Options[0].(*tree.AlterAddCol)
+			}
+		case *tree.AlterOptionDrop:
+			supported = option.Typ == tree.AlterTableDropColumn ||
+				option.Typ == tree.AlterTableDropPrimaryKey
+		default:
+			supported = false
+		}
+		if !supported {
+			return moerr.NewInvalidInputf(ctx,
+				"unsupported alter option in copy mode: %s", formatTreeNode(spec))
+		}
+	}
+	return nil
+}
+
+func setAlterCopyTableProperty(tableDef *TableDef, key, value string) {
+	for _, def := range tableDef.Defs {
+		properties := def.GetProperties()
+		if properties == nil {
+			continue
+		}
+		for _, property := range properties.Properties {
+			if property.Key == key {
+				property.Value = value
+				return
+			}
+		}
+	}
+	tableDef.Defs = append(tableDef.Defs, &plan.TableDef_DefType{
+		Def: &plan.TableDef_DefType_Properties{
+			Properties: &plan.PropertiesDef{
+				Properties: []*plan.Property{{Key: key, Value: value}},
+			},
+		},
+	})
+}
+
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
@@ -286,9 +377,11 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		CopyTableDef:   copyTableDef,
 		IsClusterTable: util.TableIsClusterTable(tableDef.GetTableType()),
 		AlgorithmType:  plan.AlterTable_COPY,
+		Actions:        make([]*plan.AlterTable_Action, 0, len(validAlterSpecs)),
 	}
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
+	var autoIncrement *tree.TableOptionAutoIncrement
 	columnCollations, tableDefault := declaredColumnCollations(ctx, tableDef)
 	if columnCollations == nil {
 		columnCollations = make(map[string]string)
@@ -325,6 +418,29 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				return nil, moerr.NewInvalidInputf(ctx,
 					unsupportedErrorFmt, formatTreeNode(option))
 			}
+		case *tree.AlterOptionAlterCheck:
+			// COPY re-inserts all rows under the DDL lock. A newly enforced
+			// predicate must pass before the replacement can be published.
+			err = alterCheckEnforcement(ctx, copyTableDef, option)
+		case *tree.AlterOptionTableName:
+			newName := string(option.Name.ToTableName().ObjectName)
+			if newName != tableDef.Name {
+				alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_AlterName{
+						AlterName: &plan.AlterTableName{
+							OldName: tableDef.Name,
+							NewName: newName,
+						},
+					},
+				})
+			}
+		case *tree.TableOptionComment:
+			if err = validateTableComment(ctx, tableDef.Name, option.Comment); err != nil {
+				return nil, err
+			}
+			setAlterCopyTableProperty(copyTableDef, catalog.SystemRelAttr_Comment, option.Comment)
+		case *tree.TableOptionAutoIncrement:
+			autoIncrement = option
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
 			columnCollations[option.Column.Name.ColName()] = columnCollationAttribute(option.Column.Attributes)
@@ -367,6 +483,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		if err != nil {
 			return nil, err
 		}
+	}
+	if autoIncrement != nil {
+		if !slices.ContainsFunc(copyTableDef.Cols, func(col *ColDef) bool {
+			return col.Typ.AutoIncr && !col.Hidden
+		}) {
+			return nil, moerr.NewInvalidInputf(ctx, "Table '%s' does not have an AUTO_INCREMENT column", tableDef.Name)
+		}
+		for _, col := range incrservice.GetUserAutoColumnFromDef(copyTableDef) {
+			if err := incrservice.ValidateAutoColumnOffset(ctx, types.T(copyTableDef.Cols[col.ColIndex].Typ.Id), autoIncrement.Value); err != nil {
+				return nil, err
+			}
+		}
+		copyTableDef.AutoIncrOffset = autoIncrementValueToOffset(autoIncrement.Value)
 	}
 
 	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
@@ -737,6 +866,24 @@ func initAlterTableContext(originTableDef *TableDef, copyTableDef *TableDef, sch
 	}
 }
 
+func alterCheckEnforcement(ctx context.Context, table *TableDef, option *tree.AlterOptionAlterCheck) error {
+	name, err := resolveCheckName(ctx, table, option)
+	if err != nil {
+		return err
+	}
+	table.SetCheckEnforced(name, option.Enforce)
+	return nil
+}
+
+func resolveCheckName(ctx context.Context, table *TableDef, option *tree.AlterOptionAlterCheck) (string, error) {
+	for _, check := range table.Checks {
+		if check != nil && sqlcompat.EqualFold(check.Name, string(option.Name)) {
+			return check.Name, nil
+		}
+	}
+	return "", moerr.NewCheckConstraintNotFound(ctx, string(option.Name))
+}
+
 func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, error) {
 	replicaTableDef := DeepCopyTableDef(tableDef, true)
 
@@ -825,12 +972,21 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	// Keep any recovered CHECKs on a private header shared by dependency
-	// validation and the chosen algorithm.
+	// validation, algorithm selection, and the selected execution plan. Legacy
+	// tables may have no structured checks in their catalog header yet.
 	source := *tableDef
+	for _, option := range stmt.Options {
+		if _, ok := option.(*tree.AlterOptionAlterCheck); ok {
+			if err := recoverLegacyChecks(ctx, &source); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
 	if err := checkAlterColumnCheckDependencies(ctx, &source, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, tableDef)
+	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &source)
 	if err != nil {
 		return nil, err
 	}
@@ -924,10 +1080,24 @@ func ResolveAlterTableAlgorithm(
 	validAlterSpecs []tree.AlterTableOption,
 	tableDef *TableDef,
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
-	algorithm = plan.AlterTable_COPY
+	algorithm = plan.AlterTable_INPLACE
+	requiresCopy := false
+	// The 4.2-dev plan schema has no INPLACE action carrying an
+	// AUTO_INCREMENT offset. Keep the upstream standalone INPLACE selection,
+	// while sending a compound AUTO_INCREMENT change through COPY, whose
+	// replacement reconciliation already publishes the requested allocator
+	// offset.
+	nonHintOptions := 0
+	for _, spec := range validAlterSpecs {
+		switch spec.(type) {
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+			continue
+		default:
+			nonHintOptions++
+		}
+	}
 
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
-Loop:
 	for _, spec := range validAlterSpecs {
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
@@ -935,57 +1105,58 @@ Loop:
 		case *tree.AlterOptionAdd:
 			switch option.Def.(type) {
 			case *tree.PrimaryKeyIndex:
-				algorithm = plan.AlterTable_COPY
+				requiresCopy = true
 			case *tree.ForeignKey:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			case *tree.UniqueIndex:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			case *tree.Index:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			default:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			}
 		case *tree.AlterOptionDrop:
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
-				algorithm = plan.AlterTable_COPY
+				requiresCopy = true
 			case tree.AlterTableDropIndex:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			case tree.AlterTableDropKey:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			case tree.AlterTableDropPrimaryKey:
-				algorithm = plan.AlterTable_COPY
+				requiresCopy = true
 			case tree.AlterTableDropForeignKey:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			default:
-				algorithm = plan.AlterTable_INPLACE
+				// INPLACE-only
 			}
+		case *tree.AlterOptionAlterCheck:
+			// CHECK enforcement changes remain INPLACE. The executor validates
+			// newly enabled predicates against the current table snapshot.
 		case *tree.AlterOptionAlterIndex:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only
 		case *tree.AlterOptionAlterReIndex:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only
 		case *tree.AlterOptionAlterAutoUpdate:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only
 		case *tree.TableOptionComment:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only unless a CHECK re-enable below requires COPY
 		case *tree.AlterOptionTableName:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only unless a CHECK re-enable below requires COPY
 		case *tree.AlterAddCol:
-			algorithm = plan.AlterTable_COPY
+			requiresCopy = true
 		case *tree.AlterTableModifyColumnClause:
-			algorithm = plan.AlterTable_COPY
 			var ok bool
 			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
 			if err != nil {
 				return
 			}
-			if ok {
-				algorithm = plan.AlterTable_INPLACE
+			if !ok {
+				requiresCopy = true
 			}
 		case *tree.AlterTableChangeColumnClause:
-			algorithm = plan.AlterTable_COPY
+			requiresCopy = true
 		case *tree.AlterTableRenameColumnClause:
-			algorithm = plan.AlterTable_INPLACE
 			if option.OldColumnName.ColName() == option.NewColumnName.ColName() {
 				break
 			}
@@ -994,20 +1165,28 @@ Loop:
 				return plan.AlterTable_DEFAULT, err
 			}
 			if requiresRebuild {
-				algorithm = plan.AlterTable_COPY
+				requiresCopy = true
 			}
 		case *tree.AlterTableAlterColumnClause:
-			algorithm = plan.AlterTable_COPY
+			requiresCopy = true
 		case *tree.AlterTableOrderByColumnClause:
-			algorithm = plan.AlterTable_COPY
+			requiresCopy = true
 		case *tree.TableOptionAutoIncrement:
-			algorithm = plan.AlterTable_INPLACE
+			if nonHintOptions > 1 {
+				requiresCopy = true
+			}
 		default:
-			algorithm = plan.AlterTable_INPLACE
+			// INPLACE-only
 		}
-		if algorithm == plan.AlterTable_COPY {
-			break Loop
+		if requiresCopy {
+			break
 		}
+	}
+	// CHECK re-enablement is validated transactionally by the INPLACE
+	// executor. Keeping it INPLACE avoids rebuilding the table and, in
+	// particular, avoids touching AUTO_INCREMENT allocator state.
+	if requiresCopy {
+		algorithm = plan.AlterTable_COPY
 	}
 
 	requiredAlgorithm := algorithm // stable baseline for hint validation; algorithm is mutated below

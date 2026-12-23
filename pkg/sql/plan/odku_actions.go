@@ -23,6 +23,7 @@ import (
 )
 
 func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, sourceTag int32, positions map[string]int32, names []string, assignments []*plan.Expr, affected map[string]bool, fks []*plan.OdkuForeignKeyCheck, final int32) (*plan.OdkuActionCtx, error) {
+	checkCount := len(table.EnforcedChecks())
 	c := &plan.OdkuActionCtx{
 		PkColumn: table.Name2ColIndex[table.Pkey.PkeyColName], RowIdColumn: table.Name2ColIndex[catalog.Row_ID],
 		InputColumns: make([]int32, len(table.Cols)), ActionFinalColumn: final,
@@ -31,7 +32,7 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 		c.InputColumns[i] = -1
 		if p, ok := positions[table.Name+"."+col.Name]; ok {
 			c.InputColumns[i] = p
-		} else if len(table.Checks) != 0 && col.Name != catalog.Row_ID {
+		} else if checkCount != 0 && col.Name != catalog.Row_ID {
 			return nil, moerr.NewInternalErrorf(builder.GetContext(), "cannot find column %s.%s for check constraint", table.Name, col.Name)
 		}
 	}
@@ -48,7 +49,7 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 	if err != nil {
 		return nil, err
 	}
-	c.InputCheckCount = uint32(len(table.Checks))
+	c.InputCheckCount = uint32(checkCount)
 	for _, list := range [][]*plan.Expr{c.InsertChecks, c.UpdateChecks} {
 		for i, e := range list {
 			list[i], err = builder.normalizeODKUExpr(e, imageTag, sourceTag)
