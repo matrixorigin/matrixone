@@ -55,6 +55,7 @@ func newBitmapDomain(t *testing.T, sources [][]int64, nulls bool) *bitmapDomain 
 	d, _ := NewLocalDomain(types.T_int64, int64(max(total, 1)), len(sources), 8, 1e9)
 	require.NotNil(t, d)
 	d.PlanBitmap()
+	d.ForceFillForTest(true)
 	t.Cleanup(d.Close)
 	require.NoError(t, d.PrepareProbe(proc))
 	b := &bitmapDomain{LocalDomain: d, mp: proc.Mp(), keys: map[int64]bool{}}
@@ -189,6 +190,8 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 			b.OfferTable(b.tables[0], 0, 60000)
 			b.AddProbeRows(1 << 20)
 		}},
+		{name: "the fill does not pay", keys: keys, fills: 1, reason: LocalDomainFillTooDear,
+			change: func(b *bitmapDomain) { b.offer(); b.AddProbeRows(1 << 20); b.ForceFillForTest(false) }},
 		{name: "a table is not published yet", keys: keys, change: func(b *bitmapDomain) { b.AddProbeRows(1 << 20) }},
 		{name: "a source has no table", keys: keys, change: func(b *bitmapDomain) { b.DeclineBitmap(); b.AddProbeRows(1 << 20) }},
 		{name: "table freed", keys: keys, fills: 1, reason: LocalDomainFillTableGone,
@@ -488,4 +491,51 @@ func TestLocalDomainFillPays(t *testing.T) {
 			require.Equal(t, test.pays, b.fillPays(test.rangeTime))
 		})
 	}
+}
+
+// One slow batch is not enough to start a fill.
+func TestLocalDomainFillNeedsTimedBatches(t *testing.T) {
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.bitmap.forced = nil
+	b.offer()
+	b.AddProbeRows(1 << 20)
+	p := b.NewProbe(b.bloom)
+	for range localDomainTimedBatches {
+		require.False(t, p.fillDue(8192))
+		b.bitmap.addBloomTime(time.Millisecond, 8192)
+	}
+	require.True(t, p.fillDue(8192))
+	require.False(t, p.fillDue(8192), "only one fill")
+	b.free()
+}
+
+// A worker that loses its CPU in a test holds up nobody for long: the fill
+// gives up before its first write, and the bloom filter stays.
+func TestLocalDomainFillGivesUpOnAStuckTest(t *testing.T) {
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.bitmap.testWait = time.Millisecond
+	b.offer()
+	b.AddProbeRows(1 << 20)
+	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+	t.Cleanup(func() { vec.Free(b.mp) })
+	inside, release := make(chan struct{}), make(chan struct{})
+	var tests atomic.Int32
+	setLocalDomainTestHook(t, func(step string) {
+		if step == "test" && tests.Add(1) == 1 {
+			close(inside)
+			<-release
+		}
+	})
+	held, filler := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+	var wg sync.WaitGroup
+	wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
+	<-inside
+	for range 2 { // returns although the other test still runs
+		require.True(t, b.check(t, filler, vec, make([]uint8, 8192)))
+	}
+	require.Equal(t, LocalDomainFillTestRunning, filler.Stats().Reason)
+	require.Equal(t, localDomainBloomOnly, b.bitmap.state.Load())
+	close(release)
+	wg.Wait()
+	b.free()
 }

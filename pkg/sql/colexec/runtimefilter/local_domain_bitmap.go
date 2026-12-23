@@ -73,6 +73,13 @@ const (
 	// batch in localDomainTimedEvery is.
 	localDomainTimedRows  = 4096
 	localDomainTimedEvery = 4
+	// A fill needs this many timed batches, of which the fastest counts: one
+	// batch whose worker lost its CPU must not start a fill.
+	localDomainTimedBatches = 4
+	// localDomainTestWait is how long a fill waits for the tests that run when
+	// it is announced. A test takes microseconds, but a worker can lose its CPU
+	// in one: the bloom filter then stays, since nothing is written yet.
+	localDomainTestWait = 200 * time.Microsecond
 	// A bitmap of up to 128 KiB is tested faster than any bloom filter. A
 	// larger one must not exceed 5/4 of the bloom filter's size: measured with
 	// 1 to 80 threads it is then 21% to 80% faster, but even or slower from
@@ -95,6 +102,9 @@ const (
 	LocalDomainFillWideRange
 	// LocalDomainFillTooDear: the rows to come would not earn the fill back.
 	LocalDomainFillTooDear
+	// LocalDomainFillTestRunning: a test did not end within
+	// localDomainTestWait.
+	LocalDomainFillTestRunning
 	LocalDomainFillCanceled
 )
 
@@ -114,6 +124,12 @@ type localDomainBitmap struct {
 	// picoseconds per row; 0 before the first. The shortest, because a worker
 	// that loses its CPU during a test must not make the bitmap look better.
 	bloomPs atomic.Int64
+	// timed counts the timed batches.
+	timed atomic.Int32
+	// forced, set by tests only, takes the place of the measured times.
+	forced *bool
+	// testWait is localDomainTestWait, except in tests.
+	testWait time.Duration
 	// done is closed when the only fill has ended.
 	done chan struct{}
 	// filter is set before localDomainBitmapReady is.
@@ -182,6 +198,13 @@ func (d *LocalDomain) OfferTable(table *message.JoinMap, column int, rows int64)
 	if b.offers == expected {
 		b.offered.Store(true)
 	}
+}
+
+// ForceFillForTest makes every fill pay or not pay, whatever the clock says,
+// and lets it wait for running tests without a limit. Call it before any probe
+// uses the domain.
+func (d *LocalDomain) ForceFillForTest(pays bool) {
+	d.bitmap.forced, d.bitmap.testWait = &pays, time.Hour
 }
 
 // DeclineBitmap keeps the bloom filter for good: the calling source has no
@@ -294,6 +317,7 @@ func (p *LocalDomainProbe) testBloom(vec *vector.Vector, mask []uint8) (entered,
 
 // addBloomTime records that the bloom filter took d to test rows rows.
 func (b *localDomainBitmap) addBloomTime(d time.Duration, rows int64) {
+	b.timed.Add(1)
 	ps := max(d.Nanoseconds()*1000/rows, 1)
 	for old := b.bloomPs.Load(); old == 0 || ps < old; old = b.bloomPs.Load() {
 		if b.bloomPs.CompareAndSwap(old, ps) {
@@ -306,9 +330,11 @@ func (b *localDomainBitmap) addBloomTime(d time.Duration, rows int64) {
 // read of the build rows takes rangeTime. The other workers wait while the fill
 // reads them again and sets their bits, which takes up to about twice as long.
 // How much a row saves is not a constant: the bloom filter tests a run of equal
-// keys once, so on sorted keys it is about as fast as the bitmap. Without a
-// timed batch the fill does not pay.
+// keys once, so on sorted keys it is about as fast as the bitmap.
 func (b *localDomainBitmap) fillPays(rangeTime time.Duration) bool {
+	if b.forced != nil {
+		return *b.forced
+	}
 	saved := float64(b.listed.Load()-b.tested.Load()) * float64(b.bloomPs.Load()-localDomainBitmapPs) / 1000
 	return saved > 2*float64(rangeTime.Nanoseconds())*float64(b.workers)
 }
@@ -321,14 +347,19 @@ func (p *LocalDomainProbe) fillDue(rows int64) bool {
 	if !b.offered.Load() {
 		return false
 	}
-	if tested < localDomainFillAfter*b.rows || !b.claimed.CompareAndSwap(false, true) {
+	if tested < localDomainFillAfter*b.rows {
 		return false
 	}
 	if b.listed.Load()-tested < localDomainFillAhead*b.rows {
-		b.state.Store(localDomainBloomOnly)
+		if b.claimed.CompareAndSwap(false, true) {
+			b.state.Store(localDomainBloomOnly)
+		}
 		return false
 	}
-	return true
+	if b.forced == nil && b.timed.Load() < localDomainTimedBatches {
+		return false
+	}
+	return b.claimed.CompareAndSwap(false, true)
 }
 
 // fill replaces the bloom filter by a bitmap of the same keys.
@@ -374,7 +405,10 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 	b.state.Store(localDomainFilling)
 	localDomainStep("announced")
 	if !p.waitForTests(ctx) {
-		return LocalDomainFillCanceled
+		if ctx.Err() != nil {
+			return LocalDomainFillCanceled
+		}
+		return LocalDomainFillTestRunning
 	}
 	*after = localDomainUnfiltered
 	localDomainStep("overwrite")
@@ -447,16 +481,17 @@ func (p *LocalDomainProbe) bitmapFits(width uint64) bool {
 	return ok && bytes <= uint64(len(p.bloom.Storage()))
 }
 
-// waitForTests returns once no worker tests the bloom filter. A test takes
-// microseconds, unless its thread is descheduled.
+// waitForTests waits until no worker tests the bloom filter. It returns false
+// after localDomainTestWait or when ctx is canceled.
 func (p *LocalDomainProbe) waitForTests(ctx context.Context) bool {
 	b := &p.domain.bitmap
 	b.mu.Lock()
 	probes := b.probes
 	b.mu.Unlock()
+	start := time.Now()
 	for _, probe := range probes {
 		for spins := 0; probe.busy.Load(); spins++ {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || time.Since(start) > b.testWait {
 				return false
 			}
 			if spins < 100 {
