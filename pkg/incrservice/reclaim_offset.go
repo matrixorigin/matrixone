@@ -15,6 +15,8 @@
 package incrservice
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
@@ -34,21 +36,34 @@ func ReclaimUnusedOffset(
 	persisted uint64,
 	txnOp client.TxnOperator,
 ) (uint64, bool) {
-	return reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache) *columnCache {
+	return reclaimOffset(svc, tableID, epoch, persisted, txnOp, func(table *tableCache, renameOps []renameColumnOp) *columnCache {
 		targetName := sqlcompat.ToLower(colName)
-		var fallback *columnCache
+		if len(renameOps) > 0 {
+			resolved, visible := resolveColumnNameForTxn(renameOps, colName)
+			if !visible {
+				return nil
+			}
+			targetName = sqlcompat.ToLower(resolved)
+		}
+		var byPhysical, fallback *columnCache
 		for _, col := range table.cols {
 			if col.isInternal {
 				continue
 			}
-			if sqlcompat.ToLower(col.ColName) == targetName {
+			if sqlcompat.ToLower(col.sqlName()) == targetName {
 				if cache := table.getColumnCache(col.ColName); cache != nil {
 					return cache
 				}
 			}
+			if byPhysical == nil && sqlcompat.ToLower(col.ColName) == targetName {
+				byPhysical = table.getColumnCache(col.ColName)
+			}
 			if fallback == nil && col.ColIndex == int(colIndex) {
 				fallback = table.getColumnCache(col.ColName)
 			}
+		}
+		if byPhysical != nil {
+			return byPhysical
 		}
 		return fallback
 	})
@@ -56,13 +71,17 @@ func ReclaimUnusedOffset(
 
 // reclaimOffset pins the source cache for the requested epoch and transaction
 // while the caller selects its column and inspects the unused suffix.
+// Ownership precedence matches DML (acquireTableCacheForEpoch):
+//  1. transaction-private reset cache (s.mu.private[key])
+//  2. transaction-private rename state (s.mu.renameStates[key])
+//  3. creator-owned or committed resident cache (s.mu.tables[tableID])
 func reclaimOffset(
 	svc AutoIncrementService,
 	tableID uint64,
 	epoch uint32,
 	persisted uint64,
 	txnOp client.TxnOperator,
-	findColumn func(*tableCache) *columnCache,
+	findColumn func(*tableCache, []renameColumnOp) *columnCache,
 ) (uint64, bool) {
 	if persisted == 0 {
 		return 0, true
@@ -82,9 +101,14 @@ func reclaimOffset(
 		s.mu.Unlock()
 		return persisted, false
 	}
+	if _, dropped := s.mu.destroyed[tableID]; dropped {
+		s.mu.Unlock()
+		return persisted, false
+	}
 	var (
 		table            *tableCache
 		allowUncommitted bool
+		renameOps        []renameColumnOp
 	)
 	if txnOp != nil {
 		key := privateResetKey{txnID: txnID, tableID: tableID}
@@ -101,6 +125,12 @@ func reclaimOffset(
 			}
 			// The transaction-specific key proves ownership of this private cache.
 			allowUncommitted = true
+		} else if rs := s.mu.renameStates[key]; rs != nil {
+			table, allowUncommitted, renameOps = s.acquireRenameForReclaimLocked(tableID, epoch, rs)
+			if table == nil {
+				s.mu.Unlock()
+				return persisted, false
+			}
 		} else {
 			allowUncommitted = s.ownsCreateLocked(txnID, tableID)
 		}
@@ -108,19 +138,75 @@ func reclaimOffset(
 	if table == nil {
 		var ok bool
 		table, ok = s.mu.tables[tableID].(*tableCache)
-		if !ok || table.epoch() != epoch {
+		if !ok || !table.acquireForReclaim(epoch) {
 			s.mu.Unlock()
 			return persisted, false
 		}
-		table.acquire()
 	}
 	s.mu.Unlock()
 	defer table.release()
 
-	if col := findColumn(table); col != nil {
+	if col := findColumn(table, renameOps); col != nil {
 		return col.reclaimUnusedOffset(persisted, allowUncommitted)
 	}
 	return persisted, false
+}
+
+// acquireRenameForReclaimLocked pins the cache owned by an active
+// transaction-private rename state. Returning table == nil fails closed
+// without falling through to s.mu.tables because rs owns this txn's view.
+func (s *service) acquireRenameForReclaimLocked(
+	tableID uint64,
+	epoch uint32,
+	rs *privateRenameState,
+) (table *tableCache, allowUncommitted bool, renameOps []renameColumnOp) {
+	if rs.ready != nil {
+		select {
+		case <-rs.ready:
+		default:
+			return nil, false, nil
+		}
+	}
+	if rs.build != nil {
+		return nil, false, nil
+	}
+	if rs.private != nil {
+		if rs.hasEpoch && rs.epoch != epoch {
+			return nil, false, nil
+		}
+		tc, ok := rs.private.(*tableCache)
+		if !ok || !tc.acquireForReclaim(epoch) {
+			return nil, false, nil
+		}
+		return tc, true, nil
+	}
+	if rs.baseSuperseded {
+		return nil, false, nil
+	}
+	if s.mu.generation[tableID] != rs.generation {
+		return nil, false, nil
+	}
+	old, ok := s.mu.tables[tableID].(*tableCache)
+	if !ok || old == nil || old != rs.baseCache {
+		return nil, false, nil
+	}
+	minEpoch := s.mu.generationBuilds[tableID].minEpoch
+	if rs.hasEpoch {
+		if rs.epoch != epoch || rs.epoch < minEpoch {
+			return nil, false, nil
+		}
+		if old.epoch() != epoch && (!rs.transferFromEpoch || old.epoch() > epoch) {
+			return nil, false, nil
+		}
+	} else {
+		if minEpoch > rs.baseMinEpoch || old.epoch() != epoch {
+			return nil, false, nil
+		}
+	}
+	if !old.acquireForReclaim(old.epoch()) {
+		return nil, false, nil
+	}
+	return old, false, slices.Clone(rs.ops)
 }
 
 func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) (uint64, bool) {

@@ -417,6 +417,21 @@ func (c *tableCache) acquire() {
 	c.lifecycle.users++
 }
 
+// acquireForReclaim pins a live cache matching epoch without starting a build.
+// Callers may hold service.mu; lifecycle never acquires service.mu.
+func (c *tableCache) acquireForReclaim(epoch uint32) bool {
+	if c == nil || c.epoch() != epoch {
+		return false
+	}
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.lifecycle.retired || c.lifecycle.closed {
+		return false
+	}
+	c.lifecycle.users++
+	return true
+}
+
 func (c *tableCache) release() {
 	c.lifecycle.Lock()
 	c.lifecycle.users--

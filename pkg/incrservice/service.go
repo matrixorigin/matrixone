@@ -150,6 +150,7 @@ type privateRenameState struct {
 	baseMinEpoch      uint32
 	baseCache         incrTableCache
 	transferFromEpoch bool
+	baseSuperseded    bool
 	epoch             uint32
 	hasEpoch          bool
 	resetGen          uint64
@@ -945,7 +946,7 @@ func (s *service) RenameColumn(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
-		if state.transferFromEpoch && view.renameFrom != nil && len(state.ops) > 0 && *view.renameFrom != state.epoch {
+		if state.transferFromEpoch && len(state.ops) > 0 && (view.renameFrom == nil || *view.renameFrom != state.epoch) {
 			state.transferFromEpoch = false
 		}
 		if !state.hasEpoch || view.epoch > state.epoch {
@@ -968,6 +969,7 @@ func (s *service) RenameColumn(
 					state.private = cloned
 				} else {
 					state.transferFromEpoch = false
+					state.baseSuperseded = true
 				}
 				retired = append(retired, tc)
 			}
@@ -1069,7 +1071,7 @@ func (s *service) renameColumnClosed(
 					delete(s.mu.tables, id)
 					retired = append(retired, old)
 				}
-			} else if old == state.baseCache && (old == nil || !hasEpoch || old.epoch() == stateEpoch || state.transferFromEpoch) {
+			} else if !state.baseSuperseded && old == state.baseCache && (old == nil || !hasEpoch || old.epoch() == stateEpoch || state.transferFromEpoch) {
 				if state.transferFromEpoch && old != nil && old.epoch() != stateEpoch {
 					s.bumpGenerationLocked(id)
 					if tc, ok := old.(*tableCache); ok {
@@ -1882,6 +1884,8 @@ func (s *service) installPrivateReset(
 			oldRenamePrivate = rs.private
 			rs.private = nil
 		}
+		rs.transferFromEpoch = false
+		rs.baseSuperseded = true
 		rs.resetGen++
 	}
 	view, _ := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
@@ -2361,6 +2365,8 @@ func (s *service) acquirePrivateRenameCacheLocked(
 		rs.private = cache
 		rs.epoch = cache.epoch()
 		rs.hasEpoch = true
+		rs.transferFromEpoch = false
+		rs.baseSuperseded = true
 		build.cache = cache
 		cache.acquire()
 	} else if err != nil {

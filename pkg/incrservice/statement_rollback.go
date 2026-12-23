@@ -174,6 +174,7 @@ func (s *service) restoreStatement(key privateResetKey, before statementCacheSna
 			rs.epoch = before.renameBefore.epoch
 			rs.hasEpoch = before.renameBefore.hasEpoch
 			rs.transferFromEpoch = before.renameBefore.transferFromEpoch
+			rs.baseSuperseded = before.renameBefore.baseSuperseded
 			// A failed attempt cannot reuse the identity of a builder
 			// admitted before rollback.
 			rs.resetGen++

@@ -314,10 +314,9 @@ func (c *lazyPrivateTableCache) acquireBuiltForReclaim(epoch uint32) *tableCache
 		return nil
 	}
 	cache, ok := c.mu.cache.(*tableCache)
-	if !ok || cache.epoch() != epoch {
+	if !ok || !cache.acquireForReclaim(epoch) {
 		return nil
 	}
-	cache.acquire()
 	return cache
 }
 func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {

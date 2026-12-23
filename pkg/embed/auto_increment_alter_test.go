@@ -312,6 +312,124 @@ func TestAutoIncrementAlterConsecutiveCopySameTxn(t *testing.T) {
 			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
 		})
 
+		t.Run("inplace_rename_committed_control", func(t *testing.T) {
+			table := db + ".inplace_rename_committed_control"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			exec("COMMIT")
+			insert(table, 1)
+			copyAdd(table, "a")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
+		})
+
+		t.Run("inplace_rename_insert_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			insert(table, 1)
+			copyAdd(table, "a")
+			exec("COMMIT")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
+		})
+
+		t.Run("inplace_rename_no_insert_copy", func(t *testing.T) {
+			table := seed(t, "inplace_rename_no_insert_copy", "BIGINT")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			copyAdd(table, "a")
+			exec("COMMIT")
+			insert(table, 1)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
+		})
+
+		t.Run("inplace_rename_insert_rename_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_rename_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO a, ALGORITHM=INPLACE")
+			insert(table, 1)
+			exec("ALTER TABLE " + table + " RENAME COLUMN a TO b, ALGORITHM=INPLACE")
+			copyAdd(table, "c")
+			exec("COMMIT")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "b"))
+		})
+
+		t.Run("inplace_rename_insert_case_only_rename_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_case_only_rename_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			insert(table, 1)
+			exec("ALTER TABLE " + table + " RENAME COLUMN k TO K, ALGORITHM=INPLACE")
+			copyAdd(table, "a")
+			exec("COMMIT")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "K"))
+		})
+
+		for _, resetFirst := range []bool{true, false} {
+			name := "inplace_rename_reset_insert_copy"
+			if resetFirst {
+				name = "inplace_reset_rename_insert_copy"
+			}
+			t.Run(name, func(t *testing.T) {
+				table := seed(t, name, "BIGINT")
+				begin(t)
+				if resetFirst {
+					exec("ALTER TABLE " + table + " AUTO_INCREMENT=500, ALGORITHM=INPLACE")
+					exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+				} else {
+					exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+					exec("ALTER TABLE " + table + " AUTO_INCREMENT=500, ALGORITHM=INPLACE")
+				}
+				insert(table, 1)
+				copyAdd(table, "a")
+				exec("COMMIT")
+				insert(table, 2)
+				require.Equal(t, []uint64{31, 500, 501}, ids(t, table, "k"))
+			})
+		}
+
+		t.Run("inplace_rename_insert_statement_rollback_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_statement_rollback_copy"
+			exec("CREATE TABLE " + table + " (id SMALLINT AUTO_INCREMENT PRIMARY KEY, v INT)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			insert(table, 1)
+			_, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" AUTO_INCREMENT=32768, ALGORITHM=INPLACE")
+			require.Error(t, err)
+			copyAdd(table, "a")
+			exec("COMMIT")
+			insert(table, 2)
+			require.Equal(t, []uint64{31, 32}, ids(t, table, "k"))
+		})
+
+		t.Run("inplace_rename_insert_check_enforcement_copy", func(t *testing.T) {
+			table := db + ".inplace_rename_insert_check_enforcement_copy"
+			exec("CREATE TABLE " + table + " (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT, CONSTRAINT c CHECK(v>0) NOT ENFORCED)")
+			exec("ALTER TABLE " + table + " AUTO_INCREMENT=31, ALGORITHM=INPLACE")
+			begin(t)
+			exec("ALTER TABLE " + table + " RENAME COLUMN id TO k, ALGORITHM=INPLACE")
+			insert(table, 1)
+			exec("ALTER TABLE " + table + " ADD COLUMN a INT, ALTER CHECK c ENFORCED, ALGORITHM=COPY")
+			exec("COMMIT")
+			insert(table, 2)
+			got := ids(t, table, "k")
+			require.Len(t, got, 2)
+			require.EqualValues(t, 31, got[0])
+			require.Greater(t, got[1], uint64(10000))
+		})
+
 		for _, withInsert := range []bool{false, true} {
 			name := "inplace_reset_without_insert"
 			if withInsert {
