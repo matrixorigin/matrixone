@@ -66,6 +66,7 @@ type jsonProjectionGroup struct {
 	metadata  []byte
 	attempted bool
 	caseArm   bool
+	dictInput bool
 }
 
 type jsonProjectionBinding struct {
@@ -73,12 +74,20 @@ type jsonProjectionBinding struct {
 	slot  int
 }
 
-// A fully selected CASE arm used to evaluate dictionary inputs in code
-// order, once per used entry. Keep that path (and its first error). A
-// partial mask can still share by physical row without reading skipped rows.
-func (expr *FunctionExpressionExecutor) rowJSONProjection(mask *bitmap.Bitmap, rows int) *jsonProjectionBinding {
+// Keep CASE dictionary inputs on the ordinary path for the whole group.
+// Full masks evaluate in dictionary order. Partial gathers can flatten the
+// shared input in place, affecting the first error seen by later consumers.
+func (expr *FunctionExpressionExecutor) rowJSONProjection() *jsonProjectionBinding {
 	b := expr.jsonProjection
-	if b != nil && b.group.caseArm && expr.parameterResults[0].IsDict() && selectedRowCount(mask, rows) == rows {
+	if b == nil || !b.group.caseArm {
+		return b
+	}
+	g := b.group
+	if g.frame.input == nil || g.dictInput {
+		return nil
+	}
+	if expr.parameterResults[0].IsDict() {
+		g.dictInput = true
 		return nil
 	}
 	return b
@@ -269,6 +278,7 @@ func (f *ProjectionJSONFrame) End() {
 			f.mp.Free(group.metadata)
 		}
 		group.metadata, group.attempted = nil, false
+		group.dictInput = false
 	}
 	f.cacheBytes, f.pagesFull = 0, false
 }
