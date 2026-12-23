@@ -118,6 +118,12 @@ func (external *External) Prepare(proc *process.Process) error {
 			if err := json.Unmarshal([]byte(param.CreateSql), param.Extern); err != nil {
 				return err
 			}
+			if param.Extern.Format == tree.ParquetLoadWireFormat {
+				if param.Extern.ScanType != tree.S3 || param.Extern.ExternType != int32(plan.ExternType_LOAD) {
+					return moerr.NewInvalidInput(proc.Ctx, "incomplete S3 Parquet LOAD descriptor")
+				}
+				param.Extern.Format = tree.PARQUET
+			}
 			if param.Extern.HiveTable != nil {
 				if param.Extern.Format != tree.HiveCatalogWireFormat || param.Extern.HiveFiles == nil {
 					return moerr.NewInvalidInput(proc.Ctx, "incomplete Hive catalog scan descriptor")
