@@ -29,9 +29,7 @@ func jsonMemberOfCheckFn(_ []overload, inputs []types.Type) checkResult {
 	if !jsonConstructorSupportsType(inputs[0].Oid) {
 		return newCheckResultWithInvalidJSONArgument(1)
 	}
-	if t := inputs[1].Oid; t != types.T_any && t != types.T_json && !t.IsMySQLString() {
-		return newCheckResultWithInvalidJSONArgument(2)
-	}
+	// The document type is checked at execution, after SQL NULL and row selection.
 	if inputs[0].Oid == types.T_any || inputs[1].Oid == types.T_any {
 		out := append([]types.Type(nil), inputs...)
 		for i, t := range out {
@@ -71,24 +69,31 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 
 func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[int64](result)
-	rs.UseOptFunctionParamFrame(1)
-	left := parameters[0]
-	right := jsonOverlapOperand{parameter: parameters[1], wrapper: vector.OptGetBytesParamFromWrapper(rs, 0, parameters[1]), functionName: "member of"}
-	typ := right.parameter.GetType()
+	left, input := parameters[0], parameters[1]
+	right := jsonOverlapOperand{parameter: input, functionName: "member of"}
+	typ, kind := input.GetType(), input.GetPrepareParamKind()
 	binaryDoc := typ.Oid.IsMySQLString() && (typ.Charset == types.CharsetBinary ||
-		types.CharsetType(typ.Oid) == types.CharsetBinary || right.parameter.GetIsBin() ||
-		right.parameter.GetPrepareParamKind() == vector.PrepareParamBinaryString)
+		types.CharsetType(typ.Oid) == types.CharsetBinary || input.GetIsBin() ||
+		kind == vector.PrepareParamBinaryString)
+	// Prepared non-string values also travel as text. Only construct a
+	// byte reader for JSON or a genuine text document.
+	if typ.Oid == types.T_json || (typ.Oid.IsMySQLString() && !binaryDoc && kind == vector.PrepareParamNone) {
+		rs.UseOptFunctionParamFrame(1)
+		right.wrapper = vector.OptGetBytesParamFromWrapper(rs, 0, input)
+	}
 	for row := uint64(0); row < uint64(length); row++ {
 		skip := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow() && selectList.Contains(row))
-		if skip || left.IsNull(row) || parameters[1].IsNull(row) {
+		if skip || left.IsNull(row) || input.IsNull(row) {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 			continue
 		}
-		// Check the domain before parsing bytes, but only for evaluated non-NULL pairs.
-		if binaryDoc {
-			return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
+		if right.wrapper == nil {
+			if binaryDoc {
+				return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
+			}
+			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, right.functionName)
 		}
 		doc, null, err := right.documentAt(row, proc)
 		if err != nil {

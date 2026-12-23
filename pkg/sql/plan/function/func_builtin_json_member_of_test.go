@@ -62,6 +62,32 @@ func TestJSONMemberOfYear(t *testing.T) {
 	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0}, nil))
 }
 
+func TestJSONMemberOfNonDocumentRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	left := vector.NewVec(types.T_int64.ToType())
+	defer left.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(left, int64(0), true, proc.Mp()))
+	require.NoError(t, vector.AppendFixed(left, int64(1), false, proc.Mp()))
+	right, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 2, proc.Mp())
+	require.NoError(t, err)
+	defer right.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
+	args := []*vector.Vector{left, right}
+
+	// The NULL row and the excluded row must not try to read an integer as JSON.
+	require.NoError(t, result.PreExtendAndReset(2))
+	mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
+	require.NoError(t, jsonMemberOf(args, result, proc, 2, mask))
+	require.True(t, result.GetResultVector().IsNull(0))
+	require.True(t, result.GetResultVector().IsNull(1))
+
+	require.NoError(t, result.PreExtendAndReset(2))
+	err = jsonMemberOf(args, result, proc, 2, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidTypeForJSON), "%v", err)
+	require.ErrorContains(t, err, "argument 2 to function member of")
+}
+
 func TestJSONMemberOfBinaryDocument(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	left, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 1, proc.Mp())
