@@ -3211,7 +3211,7 @@ func TestAutoSamplingCountsVisibleObjects(t *testing.T) {
 	merged := newState(144, 3)
 	require.Equal(t, 147, merged.ApproxDataObjectsNum())
 	require.Equal(t, 1.0, ratio(merged, types.BuildTS(20, 0)))
-	// Before the merge all 147 objects were visible.
+	// Before the merge the 144 replaced objects were visible.
 	require.Less(t, ratio(merged, types.BuildTS(10, 0)), 1.0)
 
 	large := newState(0, SamplingThreshold+1)
