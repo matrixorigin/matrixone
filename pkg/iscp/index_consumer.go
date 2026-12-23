@@ -175,11 +175,23 @@ func NewIndexConsumer(cnUUID string,
 	return c, nil
 }
 
+// Only a restored classic fulltext index combines InitSQL with a full
+// snapshot. InitSQL clears its copied postings once. With synthetic posting
+// keys, even one independently committed batch would survive a retry.
+func commitsSnapshot(consumer Consumer) bool {
+	c, ok := consumer.(*IndexConsumer)
+	if !ok || c == nil || c.info == nil || c.info.InitSQL == "" {
+		return false
+	}
+	_, classic := c.sqlWriter.(*FulltextSqlWriter)
+	return classic
+}
+
 // RunIndex drives one ISCP consumer iteration for SQL-based index
 // algorithms (fulltext, IVF-FLAT). It drains SQL statements from the
 // consumer's send channel and executes them against the hidden tables,
-// committing each statement individually for snapshot data and under
-// one long-lived transaction for tail data. Used as the default Run
+// committing ordinary snapshots per statement. Tails and classic restore
+// snapshots commit all statements together with the watermark. Used as the default Run
 // implementation by plugin Hooks whose writer produces SQL rather than
 // a JSON CDC blob.
 func RunIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRetriever) {
@@ -190,7 +202,7 @@ func runIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRet
 	datatype := r.GetDataType()
 	indexName := c.indexName()
 
-	if datatype == ISCPDataType_Snapshot {
+	if datatype == ISCPDataType_Snapshot && !commitsSnapshot(c) {
 		// SNAPSHOT
 		for {
 			if err := ctx.Err(); err != nil {
@@ -252,7 +264,7 @@ func runIndex(c *IndexConsumer, ctx context.Context, errch chan error, r DataRet
 			func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
 				sqlctx := sqlproc.SqlCtx
 
-				// TAIL
+				// Publish even an empty restore snapshot through the same CAS.
 				for {
 					if err := ctx.Err(); err != nil {
 						return err
