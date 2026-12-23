@@ -163,3 +163,33 @@ func TestSameMemberNumberingsInMixedCollations(t *testing.T) {
 	require.False(t, sameNumbering(left, []*plan.Type{enum("Red", bin)}), "the shorter list differs in utf8mb4_bin")
 	require.True(t, sameNumbering(left[1:], []*plan.Type{enum("Red", bin)}))
 }
+
+func TestPlainLabelsCompareLikeTheirKeys(t *testing.T) {
+	const chars = "abzABZ019_ -\u00e9"
+	var labels []string
+	for _, first := range chars {
+		labels = append(labels, string(first))
+		for _, second := range chars {
+			labels = append(labels, string(first)+string(second))
+		}
+	}
+	for _, identity := range []uint32{types.EnumCollationGeneralCI, types.EnumCollationUTF8MB4UnicodeCI, types.EnumCollationUTF8Bin} {
+		for _, left := range labels {
+			leftKey, err := types.EnumMemberKey(identity, left)
+			require.NoError(t, err)
+			for _, right := range labels {
+				rightKey, err := types.EnumMemberKey(identity, right)
+				require.NoError(t, err)
+				require.Equal(t, leftKey == rightKey, sameLabelIn(identity, left, right), "%q and %q in collation %d", left, right, identity)
+			}
+		}
+	}
+}
+
+func TestSameMembersInTwoCollationsAreNotDecoded(t *testing.T) {
+	var lists memberLists
+	left := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b", EnumCollation: types.EnumCollationGeneralCI}
+	right := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b", EnumCollation: types.EnumCollationUTF8Bin}
+	require.True(t, lists.sameNumbering([]*plan.Type{left}, []*plan.Type{right}))
+	require.Empty(t, lists)
+}

@@ -1122,7 +1122,7 @@ func (lists *memberLists) sameNumbering(left, right []*plan.Type) bool {
 }
 
 func (lists *memberLists) pairHasSameNumbering(left, right *plan.Type) bool {
-	if left.Id != right.Id {
+	if left.Id != right.Id || left.Enumvalues == right.Enumvalues && left.GetEnumEncoding() == right.GetEnumEncoding() {
 		return true
 	}
 	leftMembers, rightMembers := lists.members(left), lists.members(right)
@@ -1190,9 +1190,24 @@ func mysqlSpecialLabelCollation(typ *plan.Type) uint32 {
 	return typ.EnumCollation
 }
 
+// isPlainLabel reports whether a label has only ASCII letters, digits and
+// underscores. Collations then differ from its bytes in nothing but the case.
+func isPlainLabel(label string) bool {
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func sameLabelIn(identity uint32, left, right string) bool {
 	if identity == types.EnumCollationGeneralCI {
 		return collation.EqualGeneralCI([]byte(left), []byte(right))
+	}
+	if identity == types.EnumCollationUTF8MB4UnicodeCI && isPlainLabel(left) && isPlainLabel(right) {
+		return strings.EqualFold(left, right)
 	}
 	leftKey, leftErr := types.EnumMemberKey(identity, left)
 	rightKey, rightErr := types.EnumMemberKey(identity, right)
