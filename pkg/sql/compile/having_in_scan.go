@@ -141,6 +141,8 @@ func plainHaving(expr *plan.Expr) bool {
 	}
 	id, _ := function.DecodeOverloadID(f.Func.Obj)
 	switch id {
+	case function.CAST:
+		return len(f.Args) > 0 && exactCast(types.T(f.Args[0].Typ.Id), types.T(expr.Typ.Id)) && plainHaving(f.Args[0])
 	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
 		function.LESS_THAN, function.LESS_EQUAL, function.AND, function.OR, function.NOT,
 		function.PLUS, function.MINUS, function.MULTI:
@@ -153,4 +155,10 @@ func plainHaving(expr *plan.Expr) bool {
 		}
 	}
 	return true
+}
+
+// exactCast admits the implicit casts between integers and decimals. A value
+// that does not fit is an error, which makes the scan keep the group.
+func exactCast(from, to types.T) bool {
+	return from.IsInteger() && (to.IsInteger() || to.IsDecimal()) || from.IsDecimal() && to.IsDecimal()
 }

@@ -74,6 +74,8 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		if !known {
 			return nil
 		}
+		// More objects than blocks to read: the look at all of them could cost
+		// more than it saves.
 		zm := obj.SortKeyZoneMap()
 		if len(ranges) >= scanBlocks || !zm.IsInited() {
 			known = false
