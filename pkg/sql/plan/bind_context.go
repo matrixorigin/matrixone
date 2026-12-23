@@ -776,6 +776,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			exprImpl.CStrParts[0] = tree.NewCStr(exprImpl.ColName(), 1)
 		}
 		if !exprImpl.Star && exprImpl.NumParts == 1 {
+			if bc.binder != nil {
+				if _, _, local := procedureLocal(bc.binder.GetContext(), exprImpl); local {
+					return astExpr, nil
+				}
+			}
 			col := exprImpl.ColName()
 			if expandAlias == AliasBeforeColumn {
 				if selectItem, ok := bc.aliasMap[col]; ok {

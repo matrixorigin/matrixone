@@ -7150,6 +7150,18 @@ func TestInsertRowAliasSourceColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, bare.GetV())
 	require.Equal(t, "x", bare.GetV().Name)
+
+	// Ordinary projections qualify bare names before the binder sees them.
+	bc := &BindContext{binder: b, bindingByCol: map[string]*Binding{"x": {table: "t"}}}
+	for _, ref := range []*tree.UnresolvedName{
+		tree.NewUnresolvedColName("x"),
+		tree.NewUnresolvedName(tree.NewCStr("n", 1), tree.NewCStr("x", 1)),
+	} {
+		orig := ref.NumParts
+		_, err := bc.qualifyColumnNames(ref, AliasAfterColumn)
+		require.NoError(t, err)
+		require.Equal(t, orig, ref.NumParts)
+	}
 }
 
 func TestInsertRowAliasGeneratedDefaults(t *testing.T) {
