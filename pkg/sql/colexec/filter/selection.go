@@ -78,8 +78,10 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 	filter.ctr.picks.NewBatch()
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
-	for i := range filter.ctr.allExecutors {
-		if firstInvocation && !filter.OwnsConstantCastWarnings && i >= len(filter.ctr.runtimeExecutors) {
+	order := filter.ctr.retry.Begin(len(filter.ctr.allExecutors))
+	for pos := 0; pos < len(order); pos++ {
+		i := order[pos]
+		if firstInvocation && !filter.OwnsConstantCastWarnings && i >= len(filter.ctr.runtimeExecutors) && !filter.ctr.retry.Retried(i) {
 			staticIndex := i - len(filter.ctr.runtimeExecutors)
 			executor := colexec.ReuseFilterExpressionExecutor(filter.FilterExprs[staticIndex], filter.ctr.executors[staticIndex], physicalRows)
 			filter.ctr.executors[staticIndex] = executor
@@ -93,6 +95,10 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 		}
 		vec, err := filter.ctr.allExecutors[i].Eval(proc, []*batch.Batch{physical}, mask)
 		if err != nil {
+			if filter.postpone(proc, pos, i, err, physical, mask) {
+				pos--
+				continue
+			}
 			return nil, err
 		}
 		if proc.OperatorOutofMemory(int64(vec.Size())) {

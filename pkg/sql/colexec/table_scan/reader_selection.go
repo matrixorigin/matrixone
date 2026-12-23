@@ -74,8 +74,10 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 
 	current := input
 	selected := false
-	for i := range executors {
-		if first && i >= len(tableScan.ctr.runtimeFilterExecutors) {
+	order := tableScan.ctr.filterRetry.Begin(len(executors))
+	for at := 0; at < len(order); at++ {
+		i := order[at]
+		if first && i >= len(tableScan.ctr.runtimeFilterExecutors) && !tableScan.ctr.filterRetry.Retried(i) {
 			index := i - len(tableScan.ctr.runtimeFilterExecutors)
 			executor := colexec.ReuseFilterExpressionExecutor(tableScan.FilterExprs[index], tableScan.ctr.filterExecutors[index], current.RowCount())
 			tableScan.ctr.filterExecutors[index] = executor
@@ -83,6 +85,10 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 		}
 		value, err := executors[i].Eval(proc, []*batch.Batch{current}, nil)
 		if err != nil {
+			if tableScan.postponeFilter(proc, at, i, err, current) {
+				at--
+				continue
+			}
 			return engine.ReaderFilterResult{}, err
 		}
 		if !value.GetType().IsBoolean() {
@@ -135,7 +141,7 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 		if keep.IsEmpty() {
 			return engine.ReaderFilterResult{Mask: keep}, nil
 		}
-		if i+1 < len(executors) {
+		if at+1 < len(order) {
 			// The survivors are gathered from input by keep, so they may be
 			// refilled while current still names them: value, the only
 			// thing read from current, has been consumed into keep.
