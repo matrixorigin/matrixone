@@ -51,7 +51,8 @@ type keyRange struct {
 // next to each other. It uses only what is visible at the snapshot, never an
 // estimate, and returns nil when it cannot be sure.
 func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scanBlocks int) map[types.Objectid]struct{} {
-	if part == nil || part.ApproxInMemRows() != 0 || !keyRunsWorthLook(scanBlocks, part.ApproxDataObjectsNum()) {
+	// Rows this transaction wrote, in memory or as objects, are one more source.
+	if part == nil || tbl.getTxn().hasWrites() || part.ApproxInMemRows() != 0 || !keyRunsWorthLook(scanBlocks, part.ApproxDataObjectsNum()) {
 		return nil
 	}
 	def := tbl.tableDef
@@ -68,17 +69,6 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 	if !keyType.IsInteger() {
 		return nil
 	}
-	// Rows this transaction inserted, in memory or as objects, are one more
-	// source. All statements count, also those this one does not see.
-	inserted := false
-	txn := tbl.getTxn()
-	txn.ForEachTableWrites(tbl.db.databaseId, tbl.tableId, math.MaxInt, func(e Entry) {
-		inserted = inserted || e.typ == INSERT
-	})
-	if inserted {
-		return nil
-	}
-
 	var ranges []keyRange
 	err := ForeachSnapshotObjects(tbl.db.op.SnapshotTS(), func(obj objectio.ObjectEntry, _ bool) error {
 		// With more objects than blocks to read, the look could cost more than
@@ -103,6 +93,13 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		return nil
 	}
 	return exclusiveKeyRanges(ranges)
+}
+
+// hasWrites reports whether the transaction wrote anything, to any table.
+func (txn *Transaction) hasWrites() bool {
+	txn.Lock()
+	defer txn.Unlock()
+	return len(txn.writes) != 0
 }
 
 // keyRunsWorthLook reports whether a look at all objects of the table is short

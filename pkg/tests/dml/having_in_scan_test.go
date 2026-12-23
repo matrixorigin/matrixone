@@ -92,7 +92,8 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		}
 
 		check("sum", "sum(v)", "", "sum(v) > 180", true)
-		check("arithmetic", "min(v), count(*)", "", "max(v) - min(v) > 45 and not count(*) < 7", true)
+		check("more conditions", "min(v), count(*)", "", "count(*) > 6 and max(v) - min(v) > 45 and not sum(v) < 7", true)
+		check("arithmetic first", "min(v)", "", "max(v) - min(v) > 45 and count(*) > 6", false)
 		check("filter in the scan", "count(*)", "where v > 30", "count(*) < 2", true)
 		check("all groups pass", "sum(v)", "", "count(*) > 0", false)
 		// This filter runs in an operator above the scan.
@@ -101,6 +102,10 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		// HAVING rejects the key whose sum is out of range; the error stays.
 		_, err = havingTestRows(ctx, db, "select k, sum(big) from t group by k having count(*) > 7")
 		require.ErrorContains(t, err, "beyond the range")
+		// The filter computes a later condition only for the groups that pass
+		// the first one, with and without the scan's help.
+		check("error behind the first condition", "count(*)", "", "count(*) > 6 and 9223372036854775807 + min(l) > 5", true)
+		check("error in a group that passes", "count(*)", "", "count(*) > 6 and 9223372036854775807 + max(l) > 5", true)
 
 		execSQLDB(t, ctx, db, "begin")
 		execSQLDB(t, ctx, db, "insert into t select k, 9, 1, 1 from t where l = 0")
@@ -108,7 +113,7 @@ func TestHavingInKeyOrderedScan(t *testing.T) {
 		execSQLDB(t, ctx, db, "rollback")
 		execSQLDB(t, ctx, db, "begin")
 		execSQLDB(t, ctx, db, "delete from t where l = 3")
-		check("own deletes", "sum(v), count(*)", "", "count(*) < 3", true)
+		check("own deletes", "sum(v), count(*)", "", "count(*) < 3", false)
 		execSQLDB(t, ctx, db, "rollback")
 
 		// The same on two CNs: only the scans of the coordinator can drop groups.

@@ -15,18 +15,17 @@
 package table_scan
 
 import (
-	"context"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -41,34 +40,26 @@ type keyRunTestReader struct {
 func (r *keyRunTestReader) LastReadHasKeyRuns() bool { return r.runs }
 func (r *keyRunTestReader) Close() error             { return nil }
 
-func havingCol(rel, pos int32, typ types.Type) *pbplan.Expr {
-	return &pbplan.Expr{Typ: plan.MakePlan2Type(&typ), Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: rel, ColPos: pos}}}
-}
-
-func havingCall(t *testing.T, name string, args []types.Type, exprs ...*pbplan.Expr) *pbplan.Expr {
-	fn, err := function.GetFunctionByName(context.Background(), name, args)
-	require.NoError(t, err)
-	typ := fn.GetReturnType()
-	return &pbplan.Expr{Typ: plan.MakePlan2Type(&typ), Expr: &pbplan.Expr_F{F: &pbplan.Function{
-		Func: &pbplan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()}, Args: exprs}}}
+func bigDecimal(v *big.Int) types.Decimal128 {
+	unsigned := new(big.Int).Set(v)
+	if v.Sign() < 0 {
+		unsigned.Add(unsigned, new(big.Int).Lsh(big.NewInt(1), 128))
+	}
+	low := new(big.Int).And(unsigned, new(big.Int).SetUint64(math.MaxUint64))
+	return types.Decimal128{B0_63: low.Uint64(), B64_127: unsigned.Rsh(unsigned, 64).Uint64()}
 }
 
 // newHavingScan groups (k bigint, v bigint) by k with HAVING max(v) > limit.
 func newHavingScan(t *testing.T, proc *process.Process, limit int64) *TableScan {
 	typ := types.T_int64.ToType()
-	agg, ok := NewRunAggregate(RunMax, 1, typ, typ)
+	cond, ok := NewRunCondition(RunMax, 1, 0, RunGreater, bigDecimal(big.NewInt(limit)), 0)
 	require.True(t, ok)
-	lit := &pbplan.Expr{Typ: plan.MakePlan2Type(&typ), Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{
-		Value: &pbplan.Literal_I64Val{I64Val: limit}}}}
 	scan := NewArgument()
 	scan.Types = []pbplan.Type{plan.MakePlan2Type(&typ), plan.MakePlan2Type(&typ)}
 	scan.Reader = &keyRunTestReader{runs: true}
-	scan.GroupHaving = &GroupHaving{
-		Aggs:   []RunAggregate{agg},
-		Having: []*pbplan.Expr{havingCall(t, ">", []types.Type{typ, typ}, havingCol(-2, 1, typ), lit)},
-	}
+	scan.GroupHaving = &GroupHaving{Cond: cond}
 	t.Cleanup(func() {
-		scan.ctr.having.free(proc)
+		scan.ctr.having.free()
 		if scan.ctr.buf != nil {
 			scan.ctr.buf.Clean(proc.Mp())
 			scan.ctr.buf = nil
@@ -83,11 +74,11 @@ func (tableScan *TableScan) setHavingInput(t *testing.T, proc *process.Process, 
 		tableScan.ctr.buf.Clean(proc.Mp())
 	}
 	bat := batch.NewWithSize(2)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), tableScan.mp(proc))
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), tableScan.mp(proc))
 	for i, k := range keys {
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], k, i == nullKey, proc.Mp()))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[1], values[i], false, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], k, i == nullKey, tableScan.mp(proc)))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], values[i], false, tableScan.mp(proc)))
 	}
 	bat.SetRowCount(len(keys))
 	tableScan.ctr.buf = bat
@@ -223,85 +214,176 @@ func TestGroupHavingTrialWithLongGroups(t *testing.T) {
 	require.Equal(t, 700+8192%700, scan.ctr.buf.RowCount())
 }
 
-// An error in HAVING ends the step and keeps the batch: the aggregation reports
-// it if it gets that far.
-func TestGroupHavingKeepsBatchOnError(t *testing.T) {
+// The step charges its bitmap to the statement like the scan's output. Without
+// memory for it the step stays off and the batch is whole.
+func TestGroupHavingMemory(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
-	scan := newHavingScan(t, proc, 90)
-	typ := types.T_int64.ToType()
-	having := scan.GroupHaving.Having[0].GetF()
-	having.Args[0] = havingCall(t, "+", []types.Type{typ, typ}, havingCol(-2, 1, typ), havingCol(-2, 1, typ))
-	keys := []int64{1, 2, 3, 4}
-	for range 2 {
-		scan.setHavingInput(t, proc, keys, []int64{0, math.MaxInt64, 0, 0}, -1)
-		require.NoError(t, scan.applyGroupHaving(proc))
-		require.Equal(t, 4, scan.ctr.buf.RowCount())
-		require.True(t, scan.ctr.having.off)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 20)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.Zero(t, account.Snapshot().Used)
+		_, _, err := registry.CompleteTerminal(account)
+		require.NoError(t, err)
+	})
+	mp, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+
+	const rows = 8192
+	keys, values := make([]int64, rows), make([]int64, rows)
+	for i := range keys {
+		keys[i] = int64(i)
 	}
+	scan := newHavingScan(t, proc, 90)
+	scan.OutputAllocation = mp
+	scan.setHavingInput(t, proc, keys, values, -1)
+	before := account.Snapshot().Used
+	rest, err := mp.Alloc(int(1<<20-before), true)
+	require.NoError(t, err)
+	require.NoError(t, scan.applyGroupHaving(proc))
+	require.Equal(t, rows, scan.ctr.buf.RowCount())
+	require.True(t, scan.ctr.having.off)
+
+	mp.Free(rest)
+	scan.resetGroupHaving()
+	require.NoError(t, scan.applyGroupHaving(proc))
+	require.Equal(t, 2, scan.ctr.buf.RowCount())
+	used := account.Snapshot().Used - before
+	require.Positive(t, used)
+	require.LessOrEqual(t, used, uint64(4096))
+	scan.ctr.having.free()
+	require.Equal(t, before, account.Snapshot().Used)
+	scan.ctr.buf.Clean(mp)
+	scan.ctr.buf = nil
 }
 
-// The scan's aggregates must equal those of the executors in value and type.
-func TestRunAggregatesMatchExecutors(t *testing.T) {
+// The condition must agree with exact arithmetic for all types, also at the
+// ends of their ranges.
+func TestRunConditionAgainstBigIntegers(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
 	mp := proc.Mp()
 	rnd := rand.New(rand.NewPCG(5, 6))
-	const rows = 3000
-	starts, groups := []int{0}, make([]uint64, rows)
-	for i := range groups {
-		if i > 0 && rnd.IntN(4) == 0 {
-			starts = append(starts, i)
-		}
-		groups[i] = uint64(len(starts))
+	const rows = 600
+	keep := map[RunCompareOp]func(c int) bool{
+		RunEqual: func(c int) bool { return c == 0 }, RunLess: func(c int) bool { return c < 0 },
+		RunLessEqual: func(c int) bool { return c <= 0 }, RunGreater: func(c int) bool { return c > 0 },
+		RunGreaterEqual: func(c int) bool { return c >= 0 },
 	}
 	for _, typ := range []types.Type{
 		types.T_int8.ToType(), types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType(),
 		types.T_uint8.ToType(), types.T_uint16.ToType(), types.T_uint32.ToType(), types.T_uint64.ToType(),
-		types.New(types.T_decimal64, 15, 2), types.T_date.ToType(), types.T_datetime.ToType(),
-		types.T_timestamp.ToType(), types.T_time.ToType(),
+		types.New(types.T_decimal64, 15, 2), types.New(types.T_decimal64, 18, 18),
 	} {
 		arg := vector.NewVec(typ, mp)
 		require.NoError(t, arg.PreExtend(rows, mp))
 		arg.SetLength(rows)
-		data := vector.MustFixedColAsSlice[byte](arg, rows*typ.TypeSize())
-		for i := range data {
-			data[i] = byte(rnd.Uint32())
-		}
-		for op, name := range map[RunAggregateOp]string{RunCount: "count", RunSum: "sum", RunMin: "min", RunMax: "max"} {
-			if name == "sum" && !typ.Oid.IsInteger() && !typ.Oid.IsDecimal() {
-				_, ok := NewRunAggregate(op, 0, typ, typ)
-				require.False(t, ok)
-				continue
+		size := typ.TypeSize()
+		data := vector.MustFixedColAsSlice[byte](arg, rows*size)
+		values := make([]*big.Int, rows)
+		for i := range values {
+			raw := data[i*size : (i+1)*size]
+			fill := byte(rnd.IntN(3) - 1) // small values, or 0xff and 0 for the ends
+			for b := range raw {
+				raw[b] = fill
 			}
-			fn := havingCall(t, name, []types.Type{typ}, havingCol(0, 0, typ))
-			result := types.MustTypeFromPlan(fn.Typ)
-			agg, ok := NewRunAggregate(op, 0, typ, result)
-			require.True(t, ok, "%s(%s)", name, typ)
-
-			exec, err := aggexec.MakeGroupAgg(mp, fn.GetF().Func.Obj, false, nil, nil, typ)
-			require.NoError(t, err)
-			require.NoError(t, exec.GroupGrow(len(starts)))
-			require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{arg}))
-			want, err := exec.Flush()
-			require.NoError(t, err)
-			require.Len(t, want, 1)
-
-			got := vector.NewVec(result, mp)
-			require.NoError(t, got.PreExtend(len(starts), mp))
-			got.SetLength(len(starts))
-			require.True(t, agg.fill(got, arg, starts, rows))
-			require.Equal(t, want[0].GetType().Oid, got.GetType().Oid)
-			for run := range starts {
-				require.Equal(t, want[0].GetRawBytesAt(run), got.GetRawBytesAt(run), "%s(%s) run %d", name, typ, run)
+			raw[0] = byte(rnd.Uint32())
+			if rnd.IntN(3) == 0 {
+				raw[size-1] ^= 0x80
 			}
-			want[0].Free(mp)
-			got.Free(mp)
-			exec.Free()
+			unsigned := new(big.Int)
+			for b := size - 1; b >= 0; b-- {
+				unsigned.Lsh(unsigned, 8).Add(unsigned, big.NewInt(int64(raw[b])))
+			}
+			if !typ.Oid.IsUnsignedInt() && raw[size-1]&0x80 != 0 {
+				unsigned.Sub(unsigned, new(big.Int).Lsh(big.NewInt(1), uint(8*size)))
+			}
+			values[i] = unsigned
 		}
-		arg.GetNulls().Add(7)
-		count, _ := NewRunAggregate(RunCount, 0, typ, types.T_int64.ToType())
-		require.False(t, count.fill(nil, arg, starts, rows), "NULLs are left to the aggregation")
+		bounds := []int32{0}
+		for i := int32(1); i < rows; i++ {
+			if rnd.IntN(3) == 0 {
+				bounds = append(bounds, i)
+			}
+		}
+		bounds = append(bounds, rows)
+		for _, op := range []RunAggregateOp{RunCount, RunSum, RunMin, RunMax} {
+			scale := typ.Scale
+			if op == RunCount {
+				scale = 0
+			}
+			unit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+			want := make([]*big.Int, len(bounds)-1)
+			for run := range want {
+				group := values[bounds[run]:bounds[run+1]]
+				res := new(big.Int).Set(group[0])
+				for _, v := range group[1:] {
+					switch {
+					case op == RunSum:
+						res.Add(res, v)
+					case op == RunMin && v.Cmp(res) < 0, op == RunMax && v.Cmp(res) > 0:
+						res.Set(v)
+					}
+				}
+				if op == RunCount {
+					res.SetInt64(int64(len(group)))
+				}
+				want[run] = res
+			}
+			edge := new(big.Int).Lsh(big.NewInt(1), 123)
+			constants := make([]*big.Int, 0, 19)
+			constants = append(constants, big.NewInt(0), big.NewInt(1), big.NewInt(-1), big.NewInt(300), big.NewInt(math.MaxInt64),
+				big.NewInt(math.MinInt64), new(big.Int).Sub(edge, big.NewInt(1)), new(big.Int).Neg(edge), edge)
+			for range 5 {
+				constants = append(constants, want[rnd.IntN(len(want))], new(big.Int).Quo(want[rnd.IntN(len(want))], unit))
+			}
+			for _, constant := range constants {
+				for _, constantScale := range []int32{0, scale / 2, scale} {
+					limit := new(big.Int).Mul(constant, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-constantScale)), nil))
+					for cmp, passes := range keep {
+						cond, ok := NewRunCondition(op, 0, scale, cmp, bigDecimal(constant), constantScale)
+						if !ok {
+							require.Greater(t, limit.BitLen(), 123, "%s", limit)
+							continue
+						}
+						pass := make([]bool, len(want))
+						require.True(t, cond.check(arg, bounds, pass))
+						for run := range want {
+							require.Equal(t, passes(want[run].Cmp(limit)), pass[run], "%s op %d cmp %d: %s, %s", typ, op, cmp, want[run], limit)
+						}
+					}
+				}
+			}
+		}
 		arg.Free(mp)
+	}
+}
+
+func TestRunConditionNeedsTheColumnsScale(t *testing.T) {
+	_, ok := NewRunCondition(RunSum, 0, 2, RunGreater, types.Decimal128{B0_63: 3000}, 3)
+	require.False(t, ok)
+}
+
+func TestRunAggregateIsExact(t *testing.T) {
+	d64, d128 := types.New(types.T_decimal64, 15, 2), types.New(types.T_decimal128, 37, 2)
+	for _, tc := range []struct {
+		op          RunAggregateOp
+		arg, result types.Type
+		want        bool
+	}{
+		{RunCount, types.T_varchar.ToType(), types.T_int64.ToType(), true},
+		{RunSum, d64, d128, true},
+		{RunSum, d128, d128, false},
+		{RunSum, types.T_int64.ToType(), types.New(types.T_decimal128, 38, 0), true},
+		{RunSum, types.T_int64.ToType(), types.T_int64.ToType(), false},
+		{RunSum, types.T_int32.ToType(), types.T_int64.ToType(), true},
+		{RunSum, types.T_float64.ToType(), types.T_float64.ToType(), false},
+		{RunMax, d64, d64, true},
+		{RunMax, types.T_date.ToType(), types.T_date.ToType(), true},
+		{RunMin, types.T_varchar.ToType(), types.T_varchar.ToType(), false},
+	} {
+		require.Equal(t, tc.want, RunAggregateIsExact(tc.op, tc.arg, tc.result), "%d(%s) %s", tc.op, tc.arg, tc.result)
 	}
 }

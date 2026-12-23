@@ -26,8 +26,8 @@ import (
 )
 
 // applyHavingInScan lets the scans below an aggregation drop the rows of groups
-// that are complete in one block and fail HAVING. The aggregation still
-// computes every group it gets, so a scan without this step, for example one
+// that are complete in one block and fail the first HAVING condition. The
+// aggregation still computes every group it gets, so a scan without this step, for example one
 // that is sent to another CN, only leaves more work to it.
 func (c *Compile) applyHavingInScan(node, scan *plan.Node, ss []*Scope) {
 	spec := groupHavingOfScan(node, scan)
@@ -45,11 +45,18 @@ func (c *Compile) applyHavingInScan(node, scan *plan.Node, ss []*Scope) {
 }
 
 // groupHavingOfScan returns nil unless the aggregation groups a plain table
-// scan by the leading integer column of a composite primary key, and HAVING and
-// the aggregates have the same value however early they are computed.
+// scan by the leading integer column of a composite primary key, and its first
+// HAVING condition compares an aggregate with a constant.
+//
+// Dropping the rows of a group early skips everything the query would have
+// computed for it. So no aggregate may be able to fail or warn, and only the
+// first condition counts: the filter evaluates the others only for the groups
+// that pass it. That holds as well if the filter moves conditions that can fail
+// behind others, because this one cannot fail.
 func groupHavingOfScan(node, scan *plan.Node) *table_scan.GroupHaving {
-	if len(node.FilterList) == 0 || len(node.GroupBy) != 1 || slices.Contains(node.GroupingFlag, false) ||
-		len(node.GroupByHashKey) != 0 || plan2.IsSortRollupOption(node.ExtraOptions) || node.SampleFunc != nil {
+	if len(node.FilterList) == 0 || len(node.RuntimeFilterProbeList) != 0 || len(node.GroupBy) != 1 ||
+		slices.Contains(node.GroupingFlag, false) || len(node.GroupByHashKey) != 0 ||
+		plan2.IsSortRollupOption(node.ExtraOptions) || node.SampleFunc != nil {
 		return nil
 	}
 	def := scan.TableDef
@@ -63,67 +70,181 @@ func groupHavingOfScan(node, scan *plan.Node) *table_scan.GroupHaving {
 	if _, expand := plan2.DecodeGroupingSetExpandOption(scan.ExtraOptions); expand {
 		return nil
 	}
+	for _, expr := range scan.ProjectList {
+		if expr.GetCol() == nil {
+			return nil
+		}
+	}
 	key := scanColumn(node.GroupBy[0], scan)
 	if key == nil || !types.T(key.Typ.Id).IsInteger() || def.Cols[key.GetCol().ColPos].Name != def.Pkey.Names[0] {
 		return nil
 	}
-	spec := &table_scan.GroupHaving{Key: int(key.GetCol().ColPos), Having: node.FilterList}
-	for _, expr := range node.AggList {
-		// An aggregate that could fail must not lose its error with a dropped
-		// group, so all of them have to be ones the scan can compute, also those
-		// HAVING does not read.
-		agg, ok := runAggregate(expr, scan)
-		if !ok {
-			return nil
-		}
-		spec.Aggs = append(spec.Aggs, agg)
-	}
-	read := make([]bool, len(spec.Aggs))
-	for _, expr := range node.FilterList {
-		if !plainHaving(expr, read) {
+	aggs := make([]runAggregate, len(node.AggList))
+	for i, expr := range node.AggList {
+		var ok bool
+		if aggs[i], ok = exactAggregate(expr, scan); !ok {
 			return nil
 		}
 	}
-	for i := range spec.Aggs {
-		if !read[i] {
-			spec.Aggs[i].Op = table_scan.RunUnused
-		}
+	cond, ok := runCondition(node.FilterList[0], aggs)
+	if !ok {
+		return nil
 	}
-	return spec
+	return &table_scan.GroupHaving{Key: int(key.GetCol().ColPos), Cond: cond}
 }
 
-func runAggregate(expr *plan.Expr, scan *plan.Node) (agg table_scan.RunAggregate, ok bool) {
+type runAggregate struct {
+	op     table_scan.RunAggregateOp
+	column int
+	arg    types.Type
+}
+
+// exactAggregate admits aggregates over plain columns that cannot fail or warn.
+func exactAggregate(expr *plan.Expr, scan *plan.Node) (agg runAggregate, ok bool) {
 	f := expr.GetF()
 	if f == nil || uint64(f.Func.Obj)&function.Distinct != 0 || f.GetAggConfig() != nil || len(f.Args) != 1 {
 		return agg, false
 	}
-	result := types.MustTypeFromPlan(expr.Typ)
-	var op table_scan.RunAggregateOp
 	id, _ := function.DecodeOverloadID(f.Func.Obj)
 	switch id {
-	case function.STARCOUNT:
-		// COUNT(*) has a literal here, but STARCOUNT(expr) computes expr, which
-		// could fail or warn.
-		if f.Args[0].GetLit() == nil && scanColumn(f.Args[0], scan) == nil {
-			return agg, false
-		}
-		return table_scan.NewRunAggregate(table_scan.RunCount, -1, types.Type{}, result)
-	case function.COUNT:
-		op = table_scan.RunCount
+	case function.STARCOUNT, function.COUNT:
+		agg.op = table_scan.RunCount
 	case function.SUM:
-		op = table_scan.RunSum
+		agg.op = table_scan.RunSum
 	case function.MIN:
-		op = table_scan.RunMin
+		agg.op = table_scan.RunMin
 	case function.MAX:
-		op = table_scan.RunMax
+		agg.op = table_scan.RunMax
 	default:
 		return agg, false
 	}
-	arg := scanColumn(f.Args[0], scan)
-	if arg == nil {
+	agg.column = -1
+	if arg := scanColumn(f.Args[0], scan); arg != nil {
+		agg.column, agg.arg = int(arg.GetCol().ColPos), types.MustTypeFromPlan(arg.Typ)
+	} else if id != function.STARCOUNT || f.Args[0].GetLit() == nil {
+		// Only COUNT(*) has no column; its argument is a literal.
 		return agg, false
 	}
-	return table_scan.NewRunAggregate(op, int(arg.GetCol().ColPos), types.MustTypeFromPlan(arg.Typ), result)
+	if id == function.STARCOUNT {
+		agg.column = -1 // it counts NULLs too
+	}
+	return agg, table_scan.RunAggregateIsExact(agg.op, agg.arg, types.MustTypeFromPlan(expr.Typ))
+}
+
+// runCondition translates a comparison of an aggregate with a constant.
+func runCondition(expr *plan.Expr, aggs []runAggregate) (cond table_scan.RunCondition, ok bool) {
+	f := expr.GetF()
+	if f == nil || len(f.Args) != 2 {
+		return cond, false
+	}
+	left, right := f.Args[0], f.Args[1]
+	constant, constantScale, swapped := exactConstant(left)
+	if swapped {
+		left = right
+	} else if constant, constantScale, ok = exactConstant(right); !ok {
+		return cond, false
+	}
+	if arg := castArg(left); arg != nil {
+		if !widensInteger(types.MustTypeFromPlan(arg.Typ), types.MustTypeFromPlan(left.Typ)) {
+			return cond, false
+		}
+		left = arg
+	}
+	// The key is column 0, the aggregates follow.
+	col := left.GetCol()
+	if col == nil || col.ColPos < 1 || int(col.ColPos) > len(aggs) {
+		return cond, false
+	}
+	agg := aggs[col.ColPos-1]
+	if agg.op != table_scan.RunCount && !agg.arg.Oid.IsInteger() && agg.arg.Oid != types.T_decimal64 {
+		return cond, false
+	}
+	var cmp table_scan.RunCompareOp
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	switch id {
+	case function.EQUAL:
+		cmp = table_scan.RunEqual
+	case function.LESS_THAN:
+		cmp = table_scan.RunLess
+	case function.LESS_EQUAL:
+		cmp = table_scan.RunLessEqual
+	case function.GREAT_THAN:
+		cmp = table_scan.RunGreater
+	case function.GREAT_EQUAL:
+		cmp = table_scan.RunGreaterEqual
+	default:
+		return cond, false
+	}
+	if swapped {
+		cmp = cmp.Swapped()
+	}
+	scale := int32(0)
+	if agg.op != table_scan.RunCount && agg.arg.Oid == types.T_decimal64 {
+		scale = agg.arg.Scale
+	}
+	return table_scan.NewRunCondition(agg.op, agg.column, scale, cmp, constant, constantScale)
+}
+
+// castArg returns what a cast converts, or nil if expr is no cast. The second
+// argument of a cast only carries the type.
+func castArg(expr *plan.Expr) *plan.Expr {
+	f := expr.GetF()
+	if f == nil || len(f.Args) == 0 {
+		return nil
+	}
+	if id, _ := function.DecodeOverloadID(f.Func.Obj); id != function.CAST {
+		return nil
+	}
+	return f.Args[0]
+}
+
+func widensInteger(from, to types.Type) bool {
+	if !from.Oid.IsInteger() || !to.Oid.IsInteger() {
+		return false
+	}
+	if from.Oid.IsSignedInt() == to.Oid.IsSignedInt() {
+		return from.Oid.FixedLength() <= to.Oid.FixedLength()
+	}
+	return from.Oid.IsUnsignedInt() && from.Oid.FixedLength() < to.Oid.FixedLength()
+}
+
+// exactConstant returns the value of an integer or decimal literal as an
+// integer and its decimal scale. Casts of literals are folded before.
+func exactConstant(expr *plan.Expr) (value types.Decimal128, scale int32, ok bool) {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull {
+		return value, 0, false
+	}
+	signed := func(v int64) types.Decimal128 {
+		return types.Decimal128{B0_63: uint64(v), B64_127: uint64(v >> 63)}
+	}
+	switch v := lit.Value.(type) {
+	case *plan.Literal_I8Val:
+		value = signed(int64(v.I8Val))
+	case *plan.Literal_I16Val:
+		value = signed(int64(v.I16Val))
+	case *plan.Literal_I32Val:
+		value = signed(int64(v.I32Val))
+	case *plan.Literal_I64Val:
+		value = signed(v.I64Val)
+	case *plan.Literal_U8Val:
+		value.B0_63 = uint64(v.U8Val)
+	case *plan.Literal_U16Val:
+		value.B0_63 = uint64(v.U16Val)
+	case *plan.Literal_U32Val:
+		value.B0_63 = uint64(v.U32Val)
+	case *plan.Literal_U64Val:
+		value.B0_63 = v.U64Val
+	case *plan.Literal_Decimal64Val:
+		value, scale = signed(v.Decimal64Val.A), expr.Typ.Scale
+	case *plan.Literal_Decimal128Val:
+		value = types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+		scale = expr.Typ.Scale
+	default:
+		return value, 0, false
+	}
+	typ := types.T(expr.Typ.Id)
+	return value, scale, typ.IsInteger() || typ.IsDecimal()
 }
 
 // scanColumn returns the table column that an expression over the scan's
@@ -146,74 +267,4 @@ func scanColumn(expr *plan.Expr, scan *plan.Node) *plan.Expr {
 		return nil
 	}
 	return expr
-}
-
-// plainHaving admits comparisons and exact arithmetic of columns and constants,
-// and marks the aggregates they read.
-func plainHaving(expr *plan.Expr, read []bool) bool {
-	if col := expr.GetCol(); col != nil {
-		// The key is column 0, the aggregates follow.
-		if col.ColPos < 0 || int(col.ColPos) > len(read) {
-			return false
-		}
-		if col.ColPos > 0 {
-			read[col.ColPos-1] = true
-		}
-		return true
-	}
-	if expr.GetLit() != nil || expr.GetP() != nil {
-		return true
-	}
-	f := expr.GetF()
-	if f == nil {
-		return false
-	}
-	args := f.Args
-	id, _ := function.DecodeOverloadID(f.Func.Obj)
-	switch id {
-	case function.CAST:
-		if len(args) == 0 || !losslessCast(types.MustTypeFromPlan(args[0].Typ), types.MustTypeFromPlan(expr.Typ)) {
-			return false
-		}
-		args = args[:1] // the second one only carries the type
-	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
-		function.LESS_THAN, function.LESS_EQUAL, function.AND, function.OR, function.NOT,
-		function.PLUS, function.MINUS, function.MULTI:
-	default:
-		return false
-	}
-	for _, arg := range args {
-		if !plainHaving(arg, read) {
-			return false
-		}
-	}
-	return true
-}
-
-// losslessCast admits casts that keep every value. Any other cast can report a
-// warning, which would then appear twice.
-func losslessCast(from, to types.Type) bool {
-	digits := func(t types.Type) int32 {
-		switch t.Oid.FixedLength() {
-		case 1:
-			return 3
-		case 2:
-			return 5
-		case 4:
-			return 10
-		}
-		return 20
-	}
-	switch {
-	case from.Oid.IsInteger() && to.Oid.IsInteger():
-		if from.Oid.IsSignedInt() == to.Oid.IsSignedInt() {
-			return from.Oid.FixedLength() <= to.Oid.FixedLength()
-		}
-		return from.Oid.IsUnsignedInt() && from.Oid.FixedLength() < to.Oid.FixedLength()
-	case from.Oid.IsInteger() && to.Oid.IsDecimal():
-		return to.Width-to.Scale >= digits(from)
-	case from.Oid.IsDecimal() && to.Oid.IsDecimal():
-		return to.Scale >= from.Scale && to.Width-to.Scale >= from.Width-from.Scale
-	}
-	return false
 }
