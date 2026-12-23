@@ -631,10 +631,13 @@ func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContex
 		// Equality keys discard trailing spaces, so they cannot order a
 		// longer value whose next character sorts below a space.
 		switch selected.identity {
-		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin:
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation:
 			operands, err := coerceWeakerBinaryStrings(ctx, args, selected)
 			if selected.identity == types.EnumCollationGeneralCI {
 				return "_enum_general_ci_compare", operands, err
+			}
+			if selected.identity == unicodeCILiteralCollation {
+				return "_unicode_ci_key", operands, err
 			}
 			return "_collation_utf8_bin_compare", operands, err
 		}
@@ -784,8 +787,9 @@ func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bin
 		keyName, compareName = "_collation_utf8_bin_key", "_collation_utf8_bin_compare"
 	}
 	if identity == unicodeCILiteralCollation {
-		keyName = "_unicode_ci_key"
-	} else if name == "<" || name == "<=" || name == ">" || name == ">=" {
+		keyName, compareName = "_unicode_ci_key", "_unicode_ci_key"
+	}
+	if name == "<" || name == "<=" || name == ">" || name == ">=" {
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, args)
 		if err != nil {
 			return nil, err

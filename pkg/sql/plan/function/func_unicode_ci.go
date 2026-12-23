@@ -90,7 +90,10 @@ func unicodeCIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ 
 		null = null || selected.Contains(row)
 		key = key[:0]
 		if !null {
-			key = unicodeCI.WeightString(key, bytes.TrimRight(v, " "), 0)
+			key = unicodeCI.WeightString(key, v, 0)
+			for bytes.HasSuffix(key, unicodeSpaceWeight) {
+				key = key[:len(key)-len(unicodeSpaceWeight)]
+			}
 		}
 		if err := out.AppendBytes(key, null); err != nil {
 			return err
@@ -109,6 +112,49 @@ func unicodeCILike(args []*vector.Vector, result vector.FunctionResultWrapper, _
 		null := ln || rn || selected.Contains(row)
 		match := !null && unicodeCI.Wildcard(pattern, 0, 0, 0).Match(v)
 		if err := out.Append(match, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var unicodeSpaceWeight = unicodeCI.WeightString(nil, []byte(" "), 0)
+
+// PAD SPACE compares primary weights, including expansions and ignorable
+// characters. Pad the shorter sequence only after its common prefix.
+func compareUnicodeCI(left, right string) int {
+	a := unicodeCI.WeightString(nil, []byte(left), 0)
+	b := unicodeCI.WeightString(nil, []byte(right), 0)
+	n := min(len(a), len(b))
+	if cmp := bytes.Compare(a[:n], b[:n]); cmp != 0 {
+		return cmp
+	}
+	tail, sign := a[n:], 1
+	if len(b) > n {
+		tail, sign = b[n:], -1
+	}
+	for len(tail) > 0 {
+		weight := tail[:len(unicodeSpaceWeight)]
+		if cmp := bytes.Compare(weight, unicodeSpaceWeight); cmp != 0 {
+			return sign * cmp
+		}
+		tail = tail[len(weight):]
+	}
+	return 0
+}
+func unicodeCICompare(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+	left := vector.GenerateFunctionStrParameter(args[0])
+	right := vector.GenerateFunctionStrParameter(args[1])
+	out := vector.MustFunctionResult[int64](result)
+	for row := uint64(0); row < uint64(rows); row++ {
+		l, ln := left.GetStrValue(row)
+		r, rn := right.GetStrValue(row)
+		null := ln || rn || selected.Contains(row)
+		var cmp int64
+		if !null {
+			cmp = int64(compareUnicodeCI(string(l), string(r)))
+		}
+		if err := out.Append(cmp, null); err != nil {
 			return err
 		}
 	}
