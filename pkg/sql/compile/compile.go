@@ -1181,6 +1181,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 
 			// cancel this query if the first error occurs.
 			if e != nil && resultToThrowOut.err == nil {
+				c.proc.MarkFailed(e)
 
 				// cancel all scope tree.
 				for j := range c.scopes {
