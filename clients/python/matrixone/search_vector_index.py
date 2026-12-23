@@ -74,6 +74,7 @@ from dataclasses import dataclass
 from ._sql_literals import (
     INDEX_IDENTIFIER,
     INDEX_COLUMNS,
+    split_table_ddl,
     index_columns,
     sql_identifier,
     sql_literal,
@@ -232,42 +233,6 @@ class PineconeCompatibleIndex:
             raise ValueError('Table not found: ' + self.table_name)
         return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
-    @staticmethod
-    def _table_definitions(sql):
-        """Split SHOW CREATE's outer definition list, respecting quoted tokens."""
-        depth = 0
-        quote = None
-        start = None
-        definitions = []
-        i = 0
-        while i < len(sql):
-            ch = sql[i]
-            if quote:
-                if ch == quote:
-                    if i + 1 < len(sql) and sql[i + 1] == quote:
-                        i += 2
-                        continue
-                    quote = None
-                elif ch == '\\' and quote != '`':
-                    i += 2
-                    continue
-            elif ch in ("'", '"', '`'):
-                quote = ch
-            elif ch == '(':
-                depth += 1
-                if depth == 1:
-                    start = i + 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0 and start is not None:
-                    definitions.append(sql[start:i].strip())
-                    return definitions
-            elif ch == ',' and depth == 1:
-                definitions.append(sql[start:i].strip())
-                start = i + 1
-            i += 1
-        raise ValueError('Malformed SHOW CREATE TABLE definition')
-
     def _parse_index_info(self, create_sql, *, for_upsert=False):
         info = dict(algorithm=None, metric='l2', dimensions=None, parameters={})
         identifier = INDEX_IDENTIFIER
@@ -279,7 +244,7 @@ class PineconeCompatibleIndex:
             + re.escape(column_name)
             + r'\b)\s+vec(?:f32|f64)\s*\(\s*(\d+)\s*\)'
         )
-        definitions = self._table_definitions(create_sql)
+        _, definitions, _ = split_table_ddl(create_sql, backslash_escapes=True)
         for definition in definitions:
             match = re.match(vector_pattern, definition, re.IGNORECASE)
             if match:

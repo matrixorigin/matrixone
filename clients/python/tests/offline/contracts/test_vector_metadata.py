@@ -206,3 +206,35 @@ it''s one index'
     (key,) = state.keys
     assert (key['name'], key['type']) == ('u`q', 'UNIQUE')
     assert key['comment'] == "PARTITION\n FULLTEXT `fake`(`id`)\nit's one index"
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+@pytest.mark.parametrize('real_index', [False, True])
+def test_column_comment_cannot_declare_indexes(newline, real_index):
+    import warnings
+    import sqlalchemy as sa
+    from matrixone.sqlalchemy_ext.dialect import MatrixOneDialect
+
+    comment = newline.join(
+        [
+            "doc's example, (",
+            ' FULLTEXT `proposed`(`body`)',
+            '  KEY `fake` (`id`)',
+            '  `invented` int,',
+            ') PARTITION',
+        ]
+    )
+    escaped = comment.replace("'", "''")
+    genuine = ',\n FULLTEXT `real`(`body`)' if real_index else ''
+    ddl = (
+        "CREATE TABLE `t` (\n  `id` int NOT NULL,\n"
+        f"  `body` text COMMENT '{escaped}',\n  PRIMARY KEY (`id`){genuine}\n)"
+        f" COMMENT='notes{newline}  KEY `phantom` (`id`){newline}end'"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', sa.exc.SAWarning)
+        state = MatrixOneDialect()._tabledef_parser.parse(ddl, None)
+    assert [col['name'] for col in state.columns] == ['id', 'body']
+    assert state.columns[1]['comment'] == comment
+    assert state.table_options['matrixone_comment'] == f'notes{newline}  KEY `phantom` (`id`){newline}end'
+    assert [key['name'] for key in state.keys] == ([None, 'real'] if real_index else [None])

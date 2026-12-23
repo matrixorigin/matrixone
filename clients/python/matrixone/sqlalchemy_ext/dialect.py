@@ -31,7 +31,7 @@ from sqlalchemy.dialects.mysql.base import (
 
 from .vector_type import VectorType, VectorPrecision
 from .._local_infile import _physical_driver
-from .._sql_literals import INDEX_COLUMNS, index_columns
+from .._sql_literals import INDEX_COLUMNS, index_columns, split_table_ddl
 
 
 class _Vecf32Type(VectorType):
@@ -117,26 +117,31 @@ class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
             for name, length, modifiers in super()._parse_keyexprs(identifiers)
         ]
 
-    # MySQL dispatches physical lines (including anything containing PARTITION)
-    # before parsing keys. Give each index parser a complete logical definition.
-    # Doubled delimiters are adjacent quoted tokens.
-    _index_line = re.compile(
-        r'^[ \t]*(?:(?:UNIQUE|SPATIAL)\s+KEY|KEY|FULLTEXT)\s+' r"""(?:'[^']*'|"[^"]*"|`[^`]*`|[^'"`\r\n])*\r?$""",
-        re.I | re.M,
-    )
-
     def parse(self, show_create, charset):
-        keys = []
-
-        def extract(match):
-            kind, spec = self._parse_constraints(match[0])
-            if kind != 'key':
-                return match[0]
-            keys.append(spec)
-            return ''
-
-        state = super().parse(self._index_line.sub(extract, show_create), charset)
-        state.keys.extend(keys)
+        # Only top-level commas separate definitions. In particular the MySQL
+        # line parser must never see continuation lines from a column comment.
+        header, definitions, suffix = split_table_ddl(show_create)
+        state = super().parse(header, charset)
+        # Table options can also contain quoted newlines. Only dispatch
+        # partition clauses outside those strings to the MySQL parser.
+        lines = re.finditer(r"""(?:'[^']*'|"[^"]*"|`[^`]*`|[^'"`\r\n])+""", suffix)
+        options = next(lines)[0]
+        if options.startswith(') '):
+            self._parse_table_options(options, state)
+        for line in lines:
+            if 'PARTITION' in line[0] and hasattr(self, '_parse_partition_options'):
+                self._parse_partition_options(line[0], state)
+        constraints = {'key': state.keys, 'fk_constraint': state.fk_constraints, 'ck_constraint': state.ck_constraints}
+        for definition in definitions:
+            line = '  ' + definition
+            if definition.startswith(self.preparer.initial_quote):
+                self._parse_column(line, state)
+                continue
+            kind, spec = self._parse_constraints(line)
+            if kind in constraints:
+                constraints[kind].append(spec)
+            elif definition:
+                sqlalchemy.util.warn(f'Unknown schema content: {definition!r}')
         return state
 
     def _parse_constraints(self, line):
