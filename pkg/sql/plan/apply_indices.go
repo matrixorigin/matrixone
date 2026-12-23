@@ -2607,7 +2607,11 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
-	builder.addGeneratedJSONIndexFilters(node)
+	// Search prefilters invoke the early planner on copies of the scan.
+	// Their access path must not depend on a generated JSON probe.
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && len(builder.projectSpecialGuards) == 0 {
+		builder.addGeneratedJSONIndexFilters(node)
+	}
 	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
 		// The generated key is necessary, not independent of the residual.
 		// Bound the access estimate without multiplying their selectivities.

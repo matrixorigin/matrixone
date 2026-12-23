@@ -88,3 +88,73 @@ func TestGeneratedJSONIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratedJSONIndexSearchMembership(t *testing.T) {
+	ctx := newIssue24822FullText2Optimizer(t).ctx
+	ctx.fulltextBloomFilterPushdown = 1
+	ddl, err := issue32437Build(t, issue32437Context(t), "create table fi(id bigint primary key, v vecf32(2), title varchar(512), body text, doc json, uid int as (json_extract(doc,'$.user.id')), index jx(uid))")
+	require.NoError(t, err)
+	create := ddl.GetDdl().GetCreateTable()
+	table := create.TableDef
+	table.TblId = 905
+	jx := table.Indexes[0].IndexTableName
+	for _, def := range append([]*TableDef{table}, create.IndexTables...) {
+		ctx.tables[def.Name] = def
+		ctx.objects[def.Name] = &ObjectRef{ObjName: def.Name, SchemaName: "tpch", Obj: int64(def.TblId)}
+	}
+	for _, idx := range ctx.tables["ft"].Indexes {
+		ctx.tables[idx.IndexTableName].Cols[1].Typ = table.Cols[0].Typ
+		table.Indexes = append(table.Indexes, idx)
+	}
+	for _, idx := range newVectorJoinHnswIndex().IndexDefs {
+		idx.TableExist = true
+		table.Indexes = append(table.Indexes, idx)
+		ctx.tables[idx.IndexTableName] = &TableDef{Name: idx.IndexTableName, TblId: uint64(910 + len(table.Indexes))}
+		ctx.objects[idx.IndexTableName] = &ObjectRef{SchemaName: "tpch", ObjName: idx.IndexTableName}
+	}
+
+	const base = "select id from fi where json_extract(doc,'$.user.id')=42"
+	for _, tc := range []struct {
+		name, suffix             string
+		wantProbes, wantSearches int
+	}{
+		{"ordinary", "", 1, 0},
+		{"hnsw", " order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'", 0, 1},
+		{"fulltext2", " and match(title,body) against('needle')", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := issue32437Build(t, ctx, base+tc.suffix)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			var probes, searches, scans, residuals int
+			var visit func(int32)
+			visit = func(id int32) {
+				n := q.Nodes[id]
+				if n.IndexSearchScan != nil {
+					searches++
+				}
+				if n.NodeType == pb.Node_TABLE_SCAN {
+					switch n.TableDef.Name {
+					case jx:
+						probes++
+					case table.Name:
+						scans++
+						for _, f := range n.FilterList {
+							if findExprFunctionExpr(f, "json_extract") != nil {
+								residuals++
+							}
+						}
+					}
+				}
+				for _, child := range n.Children {
+					visit(child)
+				}
+			}
+			visit(q.Steps[0])
+			require.Equal(t, tc.wantSearches, searches)
+			require.Equal(t, 1+tc.wantSearches, scans)
+			require.Positive(t, residuals)
+			require.Equal(t, tc.wantProbes, probes)
+		})
+	}
+}
