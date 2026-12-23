@@ -1,0 +1,143 @@
+drop database if exists enum_division;
+create database enum_division;
+use enum_division;
+create table t (id int primary key, e enum('3','1','2'), n enum('1','2','3') not null, i int, b bigint, u bigint unsigned, d decimal(10,2), f float, g double, v varchar(10), bt bit(8), bo bool, y year);
+insert into t values (1, '3', '3', 10, 10, 10, 2.50, 0.5, 0.25, '4', 7, true, 2024), (2, '1', '1', -7, -7, 7, 1.00, 2, 4, '2.5', 2, true, 2000), (3, '2', '2', 0, 0, 0, 0, 0, 0, '0', 0, false, 1999), (4, null, '1', 5, null, 5, null, 1, null, null, 3, null, null);
+select id, e / 2, 2 / e, e div 2, 7 div e, ~e, e / n, e div n from t order by id;
+➤ id[4,32,0]  ¦  e / 2[8,53,31]  ¦  2 / e[8,53,31]  ¦  e div 2[-5,64,0]  ¦  7 div e[-5,64,0]  ¦  ~e[-5,64,0]  ¦  e / n[8,53,31]  ¦  e div n[-5,64,0]  𝄀
+1  ¦  0.5  ¦  2.0  ¦  0  ¦  7  ¦  18446744073709551614  ¦  0.3333333333333333  ¦  0  𝄀
+2  ¦  1.0  ¦  1.0  ¦  1  ¦  3  ¦  18446744073709551613  ¦  2.0  ¦  2  𝄀
+3  ¦  1.5  ¦  0.6666666666666666  ¦  1  ¦  2  ¦  18446744073709551612  ¦  1.5  ¦  1  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / i, i / e, e div i, i div e from t order by id;
+➤ id[4,32,0]  ¦  e / i[8,53,31]  ¦  i / e[8,53,31]  ¦  e div i[-5,64,0]  ¦  i div e[-5,64,0]  𝄀
+1  ¦  0.1  ¦  10.0  ¦  0  ¦  10  𝄀
+2  ¦  -0.2857142857142857  ¦  -3.5  ¦  0  ¦  -3  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / b, b / e, e div b, b div e from t order by id;
+➤ id[4,32,0]  ¦  e / b[8,53,31]  ¦  b / e[8,53,31]  ¦  e div b[-5,64,0]  ¦  b div e[-5,64,0]  𝄀
+1  ¦  0.1  ¦  10.0  ¦  0  ¦  10  𝄀
+2  ¦  -0.2857142857142857  ¦  -3.5  ¦  0  ¦  -3  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / u, u / e, e div u, u div e from t order by id;
+➤ id[4,32,0]  ¦  e / u[8,53,31]  ¦  u / e[8,53,31]  ¦  e div u[-5,64,0]  ¦  u div e[-5,64,0]  𝄀
+1  ¦  0.1  ¦  10.0  ¦  0  ¦  10  𝄀
+2  ¦  0.2857142857142857  ¦  3.5  ¦  0  ¦  3  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / d, d / e, e div d, d div e from t order by id;
+➤ id[4,32,0]  ¦  e / d[8,53,31]  ¦  d / e[8,53,2]  ¦  e div d[-5,64,0]  ¦  d div e[-5,64,0]  𝄀
+1  ¦  0.4  ¦  2.5  ¦  0  ¦  2  𝄀
+2  ¦  2.0  ¦  0.5  ¦  2  ¦  0  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / f, f / e, e div f, f div e from t order by id;
+➤ id[4,32,0]  ¦  e / f[8,53,31]  ¦  f / e[8,53,31]  ¦  e div f[-5,64,0]  ¦  f div e[-5,64,0]  𝄀
+1  ¦  2.0  ¦  0.5  ¦  2  ¦  0  𝄀
+2  ¦  1.0  ¦  1.0  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / g, g / e, e div g, g div e from t order by id;
+➤ id[4,32,0]  ¦  e / g[8,53,31]  ¦  g / e[8,53,31]  ¦  e div g[-5,64,0]  ¦  g div e[-5,64,0]  𝄀
+1  ¦  4.0  ¦  0.25  ¦  4  ¦  0  𝄀
+2  ¦  0.5  ¦  2.0  ¦  0  ¦  2  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / v, v / e, e div v, v div e from t order by id;
+➤ id[4,32,0]  ¦  e / v[8,53,31]  ¦  v / e[8,53,31]  ¦  e div v[-5,64,0]  ¦  v div e[-5,64,0]  𝄀
+1  ¦  0.25  ¦  4.0  ¦  0  ¦  4  𝄀
+2  ¦  0.8  ¦  1.25  ¦  0  ¦  1  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / bt, bt / e, e div bt, bt div e from t order by id;
+➤ id[4,32,0]  ¦  e / bt[8,53,31]  ¦  bt / e[8,53,31]  ¦  e div bt[-5,64,0]  ¦  bt div e[-5,64,0]  𝄀
+1  ¦  0.14285714285714285  ¦  7.0  ¦  0  ¦  7  𝄀
+2  ¦  1.0  ¦  1.0  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / bo, bo / e, e div bo, bo div e from t order by id;
+➤ id[4,32,0]  ¦  e / bo[8,53,31]  ¦  bo / e[8,53,31]  ¦  e div bo[-5,64,0]  ¦  bo div e[-5,64,0]  𝄀
+1  ¦  1.0  ¦  1.0  ¦  1  ¦  1  𝄀
+2  ¦  2.0  ¦  0.5  ¦  2  ¦  0  𝄀
+3  ¦  null  ¦  0.0  ¦  null  ¦  0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e / y, y / e, e div y, y div e from t order by id;
+➤ id[4,32,0]  ¦  e / y[8,53,31]  ¦  y / e[8,53,31]  ¦  e div y[-5,64,0]  ¦  y div e[-5,64,0]  𝄀
+1  ¦  4.940711462450593E-4  ¦  2024.0  ¦  0  ¦  2024  𝄀
+2  ¦  0.001  ¦  1000.0  ¦  0  ¦  1000  𝄀
+3  ¦  0.0015007503751875938  ¦  666.3333333333334  ¦  0  ¦  666  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null
+select e / 0, e div 0, e / null, e div null from t where id = 1;
+➤ e / 0[8,53,31]  ¦  e div 0[-5,64,0]  ¦  e / null[0,2147483647,0]  ¦  e div null[-5,64,0]  𝄀
+null  ¦  null  ¦  null  ¦  null
+select id from t where e / 2 > 0.5 order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3
+select id from t where e div 2 = 1 order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3
+select id from t where ~e = 18446744073709551614 order by id;
+➤ id[4,32,0]  𝄀
+1
+select n div 2 as h, count(*), sum(e / 2) from t group by n div 2 order by h;
+➤ h[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  sum(e / 2)[8,53,31]  𝄀
+0  ¦  2  ¦  1.0  𝄀
+1  ¦  2  ¦  2.0
+select id, (e + 1) / 2, -(e / 2), round(e / 3, 2), if(id < 3, e, n) / 2 from t order by id;
+➤ id[4,32,0]  ¦  (e + 1) / 2[8,53,31]  ¦  -(e / 2)[8,53,31]  ¦  round(e / 3, 2)[8,53,31]  ¦  if(id < 3, e, n) / 2[8,53,31]  𝄀
+1  ¦  1.0  ¦  -0.5  ¦  0.33  ¦  0.5  𝄀
+2  ¦  1.5  ¦  -1.0  ¦  0.67  ¦  1.0  𝄀
+3  ¦  2.0  ¦  -1.5  ¦  1.0  ¦  1.0  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  0.5
+prepare p from 'select id, e / ?, e div ?, ? / e from t order by id';
+set @a = 2;
+execute p using @a, @a, @a;
+➤ id[4,32,0]  ¦  t.e / ?[8,53,31]  ¦  t.e div ?[-5,64,0]  ¦  ? / t.e[8,53,31]  𝄀
+1  ¦  0.5  ¦  0  ¦  2.0  𝄀
+2  ¦  1.0  ¦  1  ¦  1.0  𝄀
+3  ¦  1.5  ¦  1  ¦  0.6666666666666666  𝄀
+4  ¦  null  ¦  null  ¦  null
+deallocate prepare p;
+create table c as select id, e / 2 as q, e div 2 as w, ~e as z from t;
+show columns from c;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+q  ¦  double  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+w  ¦  bigint  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+z  ¦  bigint unsigned  ¦  YES  ¦    ¦  null  ¦    ¦  
+select * from c order by id;
+➤ id[4,32,0]  ¦  q[8,53,31]  ¦  w[-5,64,0]  ¦  z[-5,64,0]  𝄀
+1  ¦  0.5  ¦  0  ¦  18446744073709551614  𝄀
+2  ¦  1.0  ¦  1  ¦  18446744073709551613  𝄀
+3  ¦  1.5  ¦  1  ¦  18446744073709551612  𝄀
+4  ¦  null  ¦  null  ¦  null
+create table s (id int primary key, e enum('3','1','2'));
+insert into s select result, 1 + result % 3 from generate_series(1, 20000) g;
+select mo_ctl('dn', 'flush', 'enum_division.s');
+➤ mo_ctl(dn, flush, enum_division.s)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select count(*) from s where e / 2 > 1;
+➤ count(*)[-5,64,0]  𝄀
+6667
+select count(*) from s where e div 2 = 0;
+➤ count(*)[-5,64,0]  𝄀
+6666
+select count(*) from s where ~e < 18446744073709551613;
+➤ count(*)[-5,64,0]  𝄀
+6667
+select sum(e / 2), sum(e div 2) from s;
+➤ sum(e / 2)[8,53,31]  ¦  sum(e div 2)[3,38,0]  𝄀
+20000.5  ¦  13334
+drop database enum_division;
