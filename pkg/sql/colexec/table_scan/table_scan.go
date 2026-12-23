@@ -117,6 +117,7 @@ func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
 	}
 	tableScan.ctr.allFilterExecutors = append(tableScan.ctr.allFilterExecutors, tableScan.ctr.runtimeFilterExecutors...)
 	tableScan.ctr.allFilterExecutors = append(tableScan.ctr.allFilterExecutors, tableScan.ctr.filterExecutors...)
+	tableScan.ctr.filterRetry.Reset()
 	tableScan.configureLateMaterialization()
 	tableScan.prepareReaderFilter(proc)
 
@@ -377,7 +378,7 @@ func (tableScan *TableScan) evalFilter(
 	proc *process.Process,
 	bat *batch.Batch,
 	loadedColumns []int,
-) (engine.ReaderFilterResult, error) {
+) (_ engine.ReaderFilterResult, err error) {
 	firstInvocation := false
 	if !bat.IsEmpty() {
 		firstInvocation = !tableScan.ctr.subjectReuseAdmissionDone
@@ -421,11 +422,14 @@ func (tableScan *TableScan) evalFilter(
 		return engine.ReaderFilterResult{Mask: keep}, nil
 	}
 
-	for i := range tableScan.ctr.allFilterExecutors {
+	order := tableScan.ctr.filterRetry.Begin(len(tableScan.ctr.allFilterExecutors))
+	defer tableScan.ctr.filterRetry.FirstError(&err)
+	for at := 0; at < len(order); at++ {
+		i := order[at]
 		if bat.IsEmpty() {
 			break
 		}
-		if firstInvocation && i >= len(tableScan.ctr.runtimeFilterExecutors) {
+		if firstInvocation && i >= len(tableScan.ctr.runtimeFilterExecutors) && !tableScan.ctr.filterRetry.Retried(i) {
 			staticIndex := i - len(tableScan.ctr.runtimeFilterExecutors)
 			executor := colexec.ReuseFilterExpressionExecutor(tableScan.FilterExprs[staticIndex], tableScan.ctr.filterExecutors[staticIndex], bat.RowCount())
 			tableScan.ctr.filterExecutors[staticIndex] = executor
@@ -434,6 +438,10 @@ func (tableScan *TableScan) evalFilter(
 
 		vec, err := tableScan.ctr.allFilterExecutors[i].Eval(proc, []*batch.Batch{bat}, nil)
 		if err != nil {
+			if tableScan.postponeFilter(proc, at, i, err, bat) {
+				at--
+				continue
+			}
 			return engine.ReaderFilterResult{}, err
 		}
 
@@ -509,6 +517,14 @@ func (tableScan *TableScan) evalFilter(
 		return engine.ReaderFilterResult{}, nil
 	}
 	return engine.ReaderFilterResult{All: true}, nil
+}
+
+// postponeFilter moves filter i, which failed at position at, behind the others
+// if they may drop the row it failed on.
+func (tableScan *TableScan) postponeFilter(proc *process.Process, at, i int, err error, bat *batch.Batch) bool {
+	static := i - len(tableScan.ctr.runtimeFilterExecutors)
+	return static >= 0 &&
+		tableScan.ctr.filterRetry.Postpone(proc, at, err, tableScan.FilterExprs, len(tableScan.ctr.runtimeFilterExecutors), tableScan.ctr.allFilterExecutors[i], bat, nil)
 }
 
 func (tableScan *TableScan) clearLoadedFilterColumns(

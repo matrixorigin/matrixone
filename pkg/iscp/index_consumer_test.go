@@ -324,6 +324,72 @@ func newTestJobID() JobID {
 	}
 }
 
+func TestClassicRestoreSnapshotCommit(t *testing.T) {
+	ctx := context.Background()
+	info := newTestConsumerInfo()
+	info.InitSQL = "DELETE FROM hidden WHERE TRUE"
+	c := &IndexConsumer{info: info, sqlWriter: &FulltextSqlWriter{}}
+	defer stubIndexConsumerTxnRunner().Reset()
+
+	// Model a successor taking over a paused consumer. Repair alone marks
+	// the row Completed without changing its LSN. A new claim advances it.
+	var statements []string
+	var contexts []context.Context
+	var affected uint64
+	var failOn string
+	stub := gostub.Stub(&ExecWithResult, func(execCtx context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		statements = append(statements, sql)
+		contexts = append(contexts, execCtx)
+		if sql == failOn {
+			return executor.Result{}, context.Canceled
+		}
+		return executor.Result{AffectedRows: affected}, nil
+	})
+	defer stub.Reset()
+	attempt := func(rows ...string) error {
+		statements, contexts = nil, nil
+		c.sqlBufSendCh = make(chan []byte, len(rows))
+		for _, row := range rows {
+			c.sqlBufSendCh <- []byte(row)
+		}
+		close(c.sqlBufSendCh)
+		errs := make(chan error, 1)
+		status := &JobStatus{LSN: 12, Stage: JobStage_Running, To: types.BuildTS(123, 1)}
+		r := NewDataRetriever(ctx, 7, 8, "fx", 9, status, 12, ISCPDataType_Snapshot)
+		defer r.Close()
+		r.atomicSnapshot = commitsSnapshot(c)
+		runIndex(c, ctx, errs, r)
+		close(errs)
+		return <-errs
+	}
+	for _, rows := range [][]string{nil, {"batch1", "batch2"}} {
+		affected = 0
+		require.ErrorIs(t, attempt(rows...), errISCPStatusCASLost)
+		require.Len(t, statements, len(rows)+1)
+		cas := statements[len(rows)]
+		for _, clause := range []string{"watermark = '123-1'", "account_id = 7", "table_id = 8", "job_name = 'fx'", "job_id = 9", "$.LSN') = '12'", "drop_at IS NULL", "AND job_state = 2"} {
+			require.Contains(t, cas, clause)
+		}
+		affected = 1
+		require.NoError(t, attempt(rows...))
+		require.Equal(t, append(rows, cas), statements)
+		if len(rows) != 0 {
+			require.Same(t, contexts[0], contexts[1], "both writes share a transaction")
+		}
+	}
+	failOn = "batch2"
+	require.ErrorIs(t, attempt("batch1", "batch2"), context.Canceled)
+	require.Equal(t, []string{"batch1", "batch2"}, statements, "failed batch must not publish progress")
+
+	c.info.InitSQL = ""
+	require.False(t, commitsSnapshot(c), "ordinary CREATE and COPY ALTER keep their snapshot policy")
+	require.NoError(t, attempt("batch1"))
+	require.Equal(t, []string{"batch1"}, statements)
+	c.info.InitSQL = "SELECT 1"
+	c.sqlWriter = &IvfflatSqlWriter{}
+	require.False(t, commitsSnapshot(c))
+}
+
 func TestConsumer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

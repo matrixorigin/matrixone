@@ -278,6 +278,8 @@ var supportedAggInNewFramework = []FuncNew{
 			switch {
 			case key.Oid == types.T_any:
 				key = types.T_varchar.ToType()
+			case key.Oid == types.T_json:
+				key = types.T_text.ToType()
 			case key.IsNumeric() && key.Oid != types.T_bit:
 				// BIT is included in IsNumeric, but remains outside the
 				// conventional numeric-key compatibility set.
