@@ -39,12 +39,18 @@ import (
 // Appendable blocks take the read path that keeps a batch's old string buffer.
 // Within a worker's range, each block has more rows and longer strings than the
 // one before, so every column needs a larger buffer.
-func TestAnalyzeStringBatchMemory(t *testing.T) {
-	const blocks, chars = 32, 32
-	tbl, eng, fs, _ := newPersistedPKCheckTable(t, types.T_varchar, false)
+func TestAnalyzeBatchMemory(t *testing.T) {
+	for _, typ := range []types.Type{types.New(types.T_varchar, 32, 0), types.T_int64.ToType()} {
+		t.Run(typ.String(), func(t *testing.T) { testAnalyzeBatchMemory(t, typ) })
+	}
+}
+
+func testAnalyzeBatchMemory(t *testing.T, typ types.Type) {
+	const blocks = 32
+	chars := int(typ.Width)
+	tbl, eng, fs, _ := newPersistedPKCheckTable(t, typ.Oid, false)
 	tbl.getTxn().deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 	ctx := tbl.proc.Load().Ctx
-	typ := types.New(types.T_varchar, chars, 0)
 	tbl.tableDef.Cols[0].Typ = typ.PlanType()
 
 	mp := tbl.proc.Load().Mp()
@@ -62,8 +68,13 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		rows += uint64(blockRows)
 		bat := batch.NewWithTypes([]types.Type{typ, types.T_TS.ToType(), types.T_bool.ToType()}, mp)
 		for row := range blockRows {
-			value := strings.Repeat(string(rune(0x10000+row)), length)
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), row == blockRows-1, mp))
+			null := row == blockRows-1
+			if typ.Oid == types.T_varchar {
+				value := strings.Repeat(string(rune(0x10000+row)), length)
+				require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), null, mp))
+			} else {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i*objectio.BlockMaxRows+row), null, mp))
+			}
 			require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.TS{}, false, mp))
 			require.NoError(t, vector.AppendFixed(bat.Vecs[2], false, false, mp))
 		}
@@ -94,8 +105,11 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		distribution             any
 		min, max                 string
 	}
+	const ample = 8 << 20
 	scan := func(workers, capacity int, exhaust, freeBlocks bool) (result, uint64) {
-		pool, err := mpool.NewMPool("analyze", int64(capacity), mpool.NoFixed)
+		pool, err := mpool.NewMPool("analyze", ample, mpool.NoFixed)
+		require.NoError(t, err)
+		used, err := pool.Alloc(ample-capacity, true)
 		require.NoError(t, err)
 		proc := testutil.NewProcessWithOwnedMPool(t, "", pool)
 		budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)
@@ -105,10 +119,15 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, workers, n)
 
-		// Take all memory when the second worker reads its first block. Give it
-		// back when a block is read again, which only the coordinator does.
+		// No worker gets a batch until a block is read again, which only the
+		// coordinator does after all workers have stopped.
 		var mu sync.Mutex
 		var hog []byte
+		if exhaust {
+			hog, err = pool.Alloc(capacity, true)
+			require.NoError(t, err)
+			defer func() { pool.Free(hog) }()
+		}
 		reads := make(map[int]int)
 		eng.fs = tombstoneReadFS{FileService: fs, read: func(ctx context.Context, v *fileservice.IOVector) error {
 			mu.Lock()
@@ -119,11 +138,7 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 					continue
 				}
 				reads[block]++
-				if exhaust && block == blocks/2 && reads[block] == 1 {
-					for size := capacity; hog == nil && size > 0; size -= 64 << 10 {
-						hog, _ = pool.Alloc(size, true)
-					}
-				} else if reads[block] == 2 {
+				if reads[block] == 2 {
 					pool.Free(hog)
 					hog = nil
 				}
@@ -142,19 +157,20 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 			r.rows, r.bytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, data, selected, state, [32]byte{}, n, nil, held.workers)
 		}
 		require.NoError(t, err)
-		// Which block fails depends on when the first worker frees its batch.
-		repeated := 0
-		for _, n := range reads {
-			require.LessOrEqual(t, n, 2)
-			repeated += n - 1
-		}
 		require.Len(t, reads, blocks)
-		require.Equal(t, exhaust, repeated > 0)
+		for block, n := range reads {
+			if exhaust && block%(blocks/2) == 0 {
+				require.Equal(t, 2, n, "the first block of each worker")
+			} else {
+				require.Equal(t, 1, n)
+			}
+		}
 		if exhaust {
 			require.Equal(t, uint64(analyzeSketchCharge), g.Used(), "only the coordinator's state is left")
 		}
 		held.release()
 		require.Zero(t, g.Used())
+		pool.Free(used)
 		require.Zero(t, pool.CurrNB())
 		r.nulls, r.size = state[0].sampleNulls, state[0].sampleBytes
 		r.ndv, err = state[0].ndv.Estimate(float64(r.rows), analyzestats.MustFraction(1, 1))
@@ -163,7 +179,6 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 		r.min, r.max = string(state[0].zoneMap.GetMinBuf()), string(state[0].zoneMap.GetMaxBuf())
 		return r, uint64(pool.Stats().HighWaterMark.Load())
 	}
-	const ample = 8 << 20
 	want, serialPeak := scan(1, ample, false, false)
 	require.Equal(t, rows, want.rows)
 	// What one worker of a parallel scan holds is what it has reserved.
@@ -175,7 +190,7 @@ func TestAnalyzeStringBatchMemory(t *testing.T) {
 	require.Equal(t, want, got)
 	got, _ = scan(2, ample, true, true)
 	require.Equal(t, want, got)
-	// Whatever suffices for a serial scan also suffices after a failure.
-	got, _ = scan(2, int(serialPeak), true, true)
+	// One batch of the largest block suffices after a failure.
+	got, _ = scan(2, int(peak), true, true)
 	require.Equal(t, want, got)
 }

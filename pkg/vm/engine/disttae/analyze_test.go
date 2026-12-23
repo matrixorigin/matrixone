@@ -95,6 +95,15 @@ func TestAdmitAnalyzeColumn(t *testing.T) {
 			require.Zero(t, g.Snapshot().Used)
 		})
 	}
+	// One worker needs no reservation, so it must not take one even briefly:
+	// another statement could be refused for it.
+	workers, none, err := admitAnalyzeColumn(t.Context(), types.T_date.ToType(), 8, 1, 256, func(uint64) (*process.ExecutionTransientMemoryReservation, error) {
+		t.Fatal("reserved memory for a serial scan")
+		return nil, nil
+	}, new(analyzeDecisionCache))
+	require.NoError(t, err)
+	require.Equal(t, 1, workers)
+	require.Zero(t, none)
 	// Two statements share the memory of a CN. The second one must not count on
 	// memory that the batches of the first one are using.
 	budget := process.MustNewExecutionResourceBudget(90<<20, 80<<20)

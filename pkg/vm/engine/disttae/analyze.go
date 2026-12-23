@@ -444,21 +444,15 @@ func analyzeNeedsReservation(typ types.Type) bool {
 // batch of strings can take 33 MiB, and concurrent statements must not count on
 // the same free memory.
 func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, analyzeReservation, error) {
-	batch := analyzeParallelBatchBytes(typ)
-	if analyzeNeedsReservation(typ) {
-		return admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, false, reserve, memo)
+	required := analyzeNeedsReservation(typ)
+	if !required {
+		memo = &analyzeDecisionCache{}
 	}
-	n, held, err := admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, true, reserve, &analyzeDecisionCache{})
-	if errors.Is(err, process.ErrExecutionResourceAdmission) {
-		return 1, analyzeReservation{}, nil
-	}
-	if err == nil && n == 1 {
-		held.release()
-		held = analyzeReservation{}
-	}
-	return n, held, err
+	return admitAnalyzeWorkers(ctx, cpu, dop, blocks, analyzeParallelBatchBytes(typ), !required, reserve, memo)
 }
 
+// admitAnalyzeWorkers halves the workers until their memory is admitted. With
+// holdBatches, several workers reserve their batches and one reserves nothing.
 func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch uint64, holdBatches bool, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, analyzeReservation, error) {
 	n := max(1, min(cpu, 8, blocks/16))
 	if dop > 0 {
@@ -467,6 +461,9 @@ func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch 
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, analyzeReservation{}, err
+		}
+		if holdBatches && n == 1 {
+			return 1, analyzeReservation{}, nil
 		}
 		// The coordinator merges while the workers' sketches are live.
 		var r analyzeReservation
@@ -767,8 +764,8 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		rows, bytes uint64
 		next, hi    int // blocks not read yet
 	}
-	// Integers and DECIMAL64 are always scanned in parallel, and their estimate
-	// has room for a buffer that grows: keep reusing it.
+	// The estimate of integers and DECIMAL64 has room for a buffer that grows, so
+	// their workers keep reusing it. When memory has run out, nothing is reused.
 	freeBlocks := !analyzeNeedsReservation(states[0].typ)
 	parts := make([]part, n)
 	var builds sync.Mutex
@@ -831,7 +828,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 			zap.String("column", states[0].name),
 			zap.Int("workers", n),
 			zap.Int("blocks-left", p.hi-p.next))
-		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, freeBlocks)
+		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, true)
 		if err != nil {
 			return 0, 0, err
 		}
