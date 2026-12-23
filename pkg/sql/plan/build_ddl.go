@@ -5785,7 +5785,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			nameOrigin := keyPart.ColName.ColNameOrigin()
 			name := keyPart.ColName.ColName()
 			if _, ok := colMap[name]; !ok {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", nameOrigin)
+				return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), nameOrigin)
 			}
 			if err := checkIndexColumnSupportabilityWithKeyFormat(
 				ctx.GetContext(), colMap[name], keyPart, "unique", tableDef.KeyFormat,
@@ -6170,7 +6170,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
-			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", keyPart.ColName.ColNameOrigin())
+			return nil, nil, moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), keyPart.ColName.ColNameOrigin())
 		}
 		indexKind := "secondary"
 		if indexInfo.KeyType == tree.INDEX_TYPE_RTREE {
