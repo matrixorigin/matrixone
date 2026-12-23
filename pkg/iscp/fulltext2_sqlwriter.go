@@ -65,6 +65,8 @@ type Fulltext2SqlWriter struct {
 	cnTxnClient client.TxnClient
 	cnUUID      string
 	datalinkPos bool // any textPos column is a datalink
+	// Tests can supply file content or read errors without a CN.
+	datalinkResolver func(context.Context, string) ([]byte, error)
 	// srcAccountID is the SOURCE tenant that owns the indexed table (r.GetAccountID()),
 	// set per-iteration by IndexConsumer.Consume. A datalink stage:// is a per-account
 	// catalog object, so its resolution MUST run under this tenant — NOT the consumer
@@ -115,13 +117,12 @@ func (w *Fulltext2SqlWriter) indexed(pk any) {
 // EXTRACTED plain text (PDF/DOCX parsed), the same text the synchronous build indexes, so
 // CDC and build tokenize identically.
 //
-// On any resolution error the error is PROPAGATED (not swallowed) — parity with the sync
-// build (fulltext2_create returns the error on a bad datalink). The ISCP consumer then
-// retries the iteration without advancing the watermark, so a transient failure self-heals
-// and a permanently-bad datalink surfaces as a stalled-job error rather than silently
-// indexing the URL string (which would bake wrong terms into the index forever).
+// The caller classifies read errors for MAX_BAD_RECORDS or ISCP retry.
 func (w *Fulltext2SqlWriter) datalinkText(ctx context.Context, rawurl string) (out []byte, err error) {
 	if w.cnEngine == nil {
+		if w.datalinkResolver != nil {
+			return w.datalinkResolver(ctx, rawurl)
+		}
 		// no resolver context attached (unit tests) — index the URL string.
 		return []byte(rawurl), nil
 	}
@@ -151,7 +152,7 @@ func (w *Fulltext2SqlWriter) datalinkText(ctx context.Context, rawurl string) (o
 					continue
 				}
 				if b.Vecs[0].IsNull(0) {
-					continue // empty content → no tokens (matches the sync build's empty-doc skip)
+					continue // load_text returns SQL NULL for an empty file.
 				}
 				content := b.Vecs[0].GetBytesAt(0)
 				out = append([]byte(nil), content...) // copy out before the txn (and its mpool) unwinds
@@ -373,15 +374,18 @@ func ftRowDataBytes(pk any, include []any) int {
 	return n
 }
 
-// rowText joins the non-NULL indexed columns with '\n' (matching
-// fulltext2_create's build tokenization). A SQL NULL content column contributes no
-// text; the other indexed columns remain searchable. For a json parser each column
-// is flattened to its leaf values PER COLUMN (FlattenJSONColumn), exactly as rowTerms
-// does, so CdcTokenizer then just ngrams the flattened text (it no longer re-flattens).
-// A datalink column is resolved to its file CONTENT via load_text (datalinkText) —
-// parity with the sync build's GetPlainText, so identical values index identically
-// whether seen at CREATE or via CDC; a resolution error is propagated (the CDC
-// iteration retries), matching the sync build.
+// sourceValue resolves DATALINK contents before any parser, as CREATE does.
+// An empty file arrives as a typed nil []byte and is still parsed as empty text.
+func (w *Fulltext2SqlWriter) sourceValue(ctx context.Context, i int, value any) (any, error) {
+	if types.T(w.textTypes[i]) != types.T_datalink {
+		return value, nil
+	}
+	url := ftRowText(value)
+	content, err := w.datalinkText(ctx, url)
+	return content, fulltext2.DatalinkError(url, err)
+}
+
+// rowText encodes the non-NULL columns in index order for CdcTokenizer.
 func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, error) {
 	// Tuple json: emit the FINISHED terms in the length-prefixed carrier rather
 	// than flattened text. Flattening discards the keys, and the terms are raw
@@ -393,11 +397,15 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 	if w.cfg.UsesJSONTupleTerms() {
 		opt := w.cfg.JSONTermOptions()
 		var terms []string
-		for _, pos := range w.textPos {
+		for i, pos := range w.textPos {
 			if row[pos] == nil {
 				continue
 			}
-			ts, err := fulltext2.JSONTupleColumn(row[pos], opt)
+			value, err := w.sourceValue(ctx, i, row[pos])
+			if err != nil {
+				return "", err
+			}
+			ts, err := fulltext2.JSONTupleColumn(value, opt)
 			if err != nil {
 				return "", fulltext2.JSONError(err)
 			}
@@ -413,6 +421,10 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 		if row[pos] == nil {
 			continue
 		}
+		value, err := w.sourceValue(ctx, i, row[pos])
+		if err != nil {
+			return "", err
+		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
@@ -420,28 +432,19 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 			// json_value keeps each value as a separable '\n'-joined whole token (matched
 			// exactly); json space-joins for ngram. CdcTokenizer then tokenizes to match.
 			var ft []byte
-			var err error
 			if jsonValue {
-				ft, err = fulltext2.FlattenJSONValueColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONValueColumn(value)
 			} else {
-				ft, err = fulltext2.FlattenJSONColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONColumn(value)
 			}
 			if err != nil {
 				return "", fulltext2.JSONError(err)
 			}
 			b.Write(ft)
-		} else if types.T(w.textTypes[i]) == types.T_datalink {
-			// Resolve the datalink to its file CONTENT (parity with the sync build). Any
-			// resolution error is propagated so the CDC iteration retries (see datalinkText);
-			// with no resolver attached (unit tests) it indexes the URL string.
-			url := ftRowText(row[pos])
-			dt, err := w.datalinkText(ctx, url)
-			if err != nil {
-				return "", fulltext2.DatalinkError(url, err)
-			}
-			b.Write(dt)
+		} else if data, ok := value.([]byte); ok {
+			b.Write(data)
 		} else {
-			b.WriteString(ftRowText(row[pos]))
+			b.WriteString(ftRowText(value))
 		}
 	}
 	return b.String(), nil

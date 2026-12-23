@@ -29,6 +29,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// adviseKernel gives page-cache advice to the kernel, as outside tests.
+var adviseKernel func(fd int, offset, length int64)
+
+// One goroutine gives the advice of the whole process, in order, and the kernel can take
+// seconds for each (#35003). So no test's reads and writes advise the kernel: advice queued
+// by one of them would hold up the advice another test waits for.
+func init() {
+	adviseKernel = *pageCacheAdvise.Load()
+	none := func(fd int, offset, length int64) {}
+	pageCacheAdvise.Store(&none)
+}
+
+// The advice for a file leaves its bytes as they are.
+func TestPageCacheAdviceKeepsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	data := []byte(strings.Repeat("page", 4096))
+	require.NoError(t, os.WriteFile(path, data, 0644))
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+	adviseKernel(int(f.Fd()), 0, 0)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
 // givenAdvice is page-cache advice given: the path and inode of its file, and its bytes.
 type givenAdvice struct {
 	path           string
@@ -53,7 +79,6 @@ func hookPageCacheAdvice(t *testing.T, stall func(givenAdvice) bool) (given chan
 		if stall != nil && stall(a) {
 			<-gate
 		}
-		(*prev)(fd, offset, length)
 	}
 	pageCacheAdvise.Store(&hook)
 	release = sync.OnceFunc(func() { close(gate) })

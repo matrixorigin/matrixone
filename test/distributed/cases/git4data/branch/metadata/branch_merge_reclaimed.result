@@ -1,0 +1,259 @@
+drop snapshot if exists sp_branch_merge_reclaimed_after;
+drop snapshot if exists sp_branch_merge_reclaimed_reclaim;
+drop database if exists branch_merge_reclaimed;
+create database branch_merge_reclaimed;
+use branch_merge_reclaimed;
+create table t (id int primary key, v int);
+insert into t values (1,1);
+data branch create table b from t;
+delete from t;
+data branch delete table b;
+create table u (id int primary key, v int);
+insert into u values (3,3),(4,4);
+data branch create table ub from u;
+create table ordinary (id int primary key, v int);
+data branch merge ub into ordinary;
+select id, v from ordinary order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+create table copy_root (id int primary key, v int);
+insert into copy_root values (6,6);
+alter table copy_root algorithm=copy, modify column v int default 0;
+data branch create table copy_branch from copy_root;
+select count(*) as detached_root from mo_catalog.mo_tables t where t.reldatabase = 'branch_merge_reclaimed' and t.relname = 'copy_root' and t.rel_id <> t.rel_logical_id and not exists (select 1 from mo_catalog.mo_branch_metadata b where b.table_id = t.rel_id);
+➤ detached_root[-5,64,0]  𝄀
+1
+select count(*) as reclaimed_target from mo_catalog.mo_tables t where t.reldatabase = 'branch_merge_reclaimed' and t.relname = 't' and t.rel_id <> t.rel_logical_id and not exists (select 1 from mo_catalog.mo_branch_metadata b where b.table_id = t.rel_id) and exists (select 1 from mo_catalog.mo_branch_metadata b where b.p_table_id = t.rel_logical_id and b.table_deleted);
+➤ reclaimed_target[-5,64,0]  𝄀
+1
+select id, v from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]
+data branch merge ub into t;
+select id, v from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select id, v from ub order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select id, v from u order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+create table t_multi (id int primary key, v int);
+insert into t_multi values (1,1);
+data branch create table b_multi from t_multi;
+delete from t_multi;
+insert into t_multi values (2,2);
+delete from t_multi;
+data branch delete table b_multi;
+select count(*) as reclaimed_target from mo_catalog.mo_tables t where t.reldatabase = 'branch_merge_reclaimed' and t.relname = 't_multi' and t.rel_id <> t.rel_logical_id and not exists (select 1 from mo_catalog.mo_branch_metadata b where b.table_id = t.rel_id) and exists (select 1 from mo_catalog.mo_branch_metadata b where b.p_table_id = t.rel_logical_id and b.table_deleted);
+➤ reclaimed_target[-5,64,0]  𝄀
+1
+select id, v from t_multi order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]
+data branch merge ub into t_multi;
+select id, v from t_multi order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select id, v from ub order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+select id, v from u order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+create table historical_parent (id int primary key, v int);
+insert into historical_parent values (5,5);
+data branch create table historical_branch from historical_parent;
+drop table historical_parent;
+data branch merge historical_branch into t_multi;
+select id, v from t_multi order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+5  ¦  5
+select id, v from historical_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  5
+data branch merge copy_branch into t_multi;
+select id, v from t_multi order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+5  ¦  5  𝄀
+6  ¦  6
+select id, v from copy_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+6  ¦  6
+create table t_same_txn (id int primary key, v int);
+insert into t_same_txn values (1,1);
+data branch create table b_same_txn from t_same_txn;
+delete from t_same_txn;
+data branch delete table b_same_txn;
+begin;
+create table same_txn_root (id int primary key, v int);
+data branch create table same_txn_branch from same_txn_root;
+data branch create table same_txn_leaf from same_txn_branch;
+commit;
+insert into same_txn_branch values (7,7);
+select id, v from t_same_txn order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]
+data branch merge same_txn_branch into t_same_txn;
+select id, v from t_same_txn order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  7
+select id, v from same_txn_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  7
+insert into same_txn_leaf values (8,8);
+data branch merge same_txn_leaf into t_same_txn;
+select id, v from t_same_txn order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  7  𝄀
+8  ¦  8
+select id, v from same_txn_leaf order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+8  ¦  8
+create table t_path2 (id int primary key, v int);
+insert into t_path2 values (1,1);
+data branch create table b_path2 from t_path2;
+data branch delete table b_path2;
+delete from t_path2;
+data branch merge ub into t_path2;
+select id, v from t_path2 order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+data branch merge copy_root into t_path2;
+select id, v from t_path2 order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+6  ¦  6
+create snapshot sp_branch_merge_reclaimed_after for table branch_merge_reclaimed t_path2;
+insert into t_path2 values (11,11);
+data branch diff t_path2 against t_path2{snapshot = 'sp_branch_merge_reclaimed_after'};
+➤ diff t_path2 against t_path2[12,0,0]  ¦  flag[12,0,0]  ¦  id[4,32,0]  ¦  v[4,32,0]  𝄀
+t_path2  ¦  INSERT  ¦  11  ¦  11
+drop snapshot sp_branch_merge_reclaimed_after;
+create table t_snap (id int primary key, v int);
+data branch create table b_snap from t_snap;
+create snapshot sp_branch_merge_reclaimed_reclaim for table branch_merge_reclaimed t_snap;
+delete from t_snap;
+data branch delete table b_snap;
+drop snapshot sp_branch_merge_reclaimed_reclaim;
+data branch merge ub into t_snap;
+select id, v from t_snap order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+create table t_rebuild (id int primary key, v int);
+insert into t_rebuild values (1,1);
+data branch create table b_rebuild from t_rebuild;
+data branch delete table b_rebuild;
+delete from t_rebuild;
+truncate table t_rebuild;
+alter table t_rebuild algorithm=copy, modify column v int;
+insert into t_rebuild values (9,9);
+data branch merge ub into t_rebuild;
+select id, v from t_rebuild order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+9  ¦  9
+data branch diff ub against t;
+➤ diff ub against t[12,0,0]  ¦  flag[12,0,0]  ¦  id[4,32,0]  ¦  v[4,32,0]
+data branch diff t against ub;
+➤ diff t against ub[12,0,0]  ¦  flag[12,0,0]  ¦  id[4,32,0]  ¦  v[4,32,0]
+create table ordinary_after (id int primary key, v int);
+data branch merge t into ordinary_after;
+insert into ub values (12,12);
+data branch pick ub into t keys(12);
+select id, v from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+12  ¦  12
+data branch create table b2 from t;
+select id, v from ordinary_after order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4
+create table x1 (id int primary key, v int);
+insert into x1 values (6,6);
+alter table x1 algorithm=copy, modify column v int;
+data branch create table xb from x1;
+data branch merge xb into t;
+select id, v from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+6  ¦  6  𝄀
+12  ¦  12
+begin;
+create table u2 (id int primary key, v int);
+insert into u2 values (10,10);
+data branch create table ub2 from u2;
+commit;
+data branch merge ub2 into t;
+select id, v from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  3  𝄀
+4  ¦  4  𝄀
+6  ¦  6  𝄀
+10  ¦  10  𝄀
+12  ¦  12
+create table t_same_txn_drop (id int primary key, v int);
+insert into t_same_txn_drop values (1,1);
+data branch create table b_same_txn_drop from t_same_txn_drop;
+delete from t_same_txn_drop;
+data branch delete table b_same_txn_drop;
+begin;
+create table same_txn_root_drop (id int primary key, v int);
+data branch create table same_txn_mid_drop from same_txn_root_drop;
+data branch create table same_txn_leaf_drop from same_txn_mid_drop;
+drop table same_txn_mid_drop;
+commit;
+truncate table same_txn_leaf_drop;
+insert into same_txn_leaf_drop values (8,8);
+data branch merge same_txn_leaf_drop into t_same_txn_drop;
+select id, v from t_same_txn_drop order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+8  ¦  8
+drop table same_txn_root_drop;
+truncate table same_txn_leaf_drop;
+insert into same_txn_leaf_drop values (9,9);
+data branch merge same_txn_leaf_drop into t_same_txn_drop;
+select id, v from t_same_txn_drop order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+8  ¦  8  𝄀
+9  ¦  9
+create table docs (id int primary key, v int);
+insert into docs values (1,1),(2,2);
+data branch create table docs_dev from docs;
+insert into docs_dev values (9,9);
+delete from docs;
+data branch merge docs_dev into docs;
+select id, v from docs order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+9  ¦  9
+select id, v from docs_dev order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+9  ¦  9
+use mo_catalog;
+drop database branch_merge_reclaimed;
+show databases like 'branch_merge_reclaimed';
+➤ Database[12,5000,0]
+drop database if exists branch_merge_reclaimed;
+drop snapshot if exists sp_branch_merge_reclaimed_after;
+drop snapshot if exists sp_branch_merge_reclaimed_reclaim;
+select count(*) as leftover_snapshots from mo_catalog.mo_snapshots where sname in ('sp_branch_merge_reclaimed_after', 'sp_branch_merge_reclaimed_reclaim');
+➤ leftover_snapshots[-5,64,0]  𝄀
+0
