@@ -112,10 +112,61 @@ func TestTableDumpLegacyBinaryBindingVerification(t *testing.T) {
 	require.Equal(t, "cast_strict", modernGenerated.Expr.GetF().GetFunc().GetObjName())
 	require.Equal(t, []int32{0}, tableDumpBinaryOverloads(modernGenerated.Expr))
 
-	t.Run("fresh binding keeps current verification", func(t *testing.T) {
+	t.Run("fresh binding is pinned for new dumps", func(t *testing.T) {
 		sensitive, err := AnalyzeTableDumpBindings(compiler, fresh, fresh)
 		require.NoError(t, err)
-		require.False(t, sensitive)
+		require.True(t, sensitive, "a new dump must record the complete current BINARY tree")
+	})
+
+	t.Run("verified release recovers v4.2 from a current target", func(t *testing.T) {
+		recovered, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, fresh)
+		require.NoError(t, err)
+		require.False(t, releasedPower)
+		require.NotNil(t, recovered)
+		actual := FindColumn(recovered.Cols, "g").GeneratedCol.Expr
+		items := tableDumpExpressions(fresh)
+		require.Len(t, items, 1)
+		stmt, ast, _, err := parseTableDumpExpression(t.Context(), items[0].origin, "")
+		require.NoError(t, err)
+		defer stmt.Free()
+		expected, err := bindTableDumpExpression(compiler, fresh, items[0], ast, 0, tableDumpBindingV42Binary, &tableDumpDefaultSession{})
+		require.NoError(t, err)
+		require.True(t, sameTableDumpBoundExpression(actual, expected), "recovered=%v want=%v", actual, expected)
+		require.Equal(t, []int32{0}, tableDumpBinaryOverloads(actual))
+		require.Equal(t, "cast", actual.GetF().GetFunc().GetObjName())
+		require.Equal(t, []int32{1}, tableDumpBinaryOverloads(freshGenerated.Expr), "recovery must not mutate the planned target")
+	})
+
+	t.Run("logical main hash alone rejects ambiguous current binding", func(t *testing.T) {
+		// Pre-PR main already emitted LogicalSchemaHash with capped overload 0.
+		recovered, _, err := RecoverTableDumpV1BindingsForEra(compiler, fresh, TableDumpV1RandomBytesCurrent)
+		require.ErrorContains(t, err, "unqualified LOAD TABLE cannot verify the historical BINARY binding")
+		require.ErrorContains(t, err, "WITH RELEASE")
+		require.Nil(t, recovered)
+	})
+
+	t.Run("released producer era recovers the historical binding", func(t *testing.T) {
+		recovered, _, err := RecoverTableDumpV1BindingsForEra(compiler, fresh, TableDumpV1RandomBytesReleased)
+		require.NoError(t, err)
+		require.NotNil(t, recovered)
+		actual := FindColumn(recovered.Cols, "g").GeneratedCol.Expr
+		require.Equal(t, []int32{0}, tableDumpBinaryOverloads(actual))
+		require.Equal(t, "cast", actual.GetF().GetFunc().GetObjName())
+	})
+
+	t.Run("unqualified SQL-only recovery rejects the ambiguous current target", func(t *testing.T) {
+		recovered, _, err := RecoverTableDumpV1Bindings(compiler, fresh)
+		require.ErrorContains(t, err, "unqualified LOAD TABLE cannot verify the historical BINARY binding")
+		require.ErrorContains(t, err, "WITH RELEASE")
+		require.Nil(t, recovered)
+	})
+
+	t.Run("verified release rejects tampered current metadata", func(t *testing.T) {
+		tampered := DeepCopyTableDef(fresh, true)
+		FindColumn(tampered.Cols, "g").GeneratedCol.Expr.Typ.Width++
+		recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, tampered)
+		require.ErrorContains(t, err, "table dump cannot verify bound generated expression g")
+		require.Nil(t, recovered)
 	})
 
 	t.Run("pre-PR main candidate preserves the complete expression", func(t *testing.T) {
