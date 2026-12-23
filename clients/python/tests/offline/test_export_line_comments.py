@@ -39,7 +39,7 @@ async def test_outfile_starts_after_query_comment(asynchronous, stage, format, c
         output = await output
 
     path = 'stage://archive/output' if stage else '/tmp/output'
-    suffix = "FORMAT 'csv' fields terminated by ','" if format == 'csv' else "FORMAT 'jsonline'"
+    suffix = "FORMAT 'csv' fields terminated by ',' HEADER 'false'" if format == 'csv' else "FORMAT 'jsonline'"
     expected = expected_query + "\nINTO OUTFILE '" + path + "' " + suffix
     assert output is result
     execute.assert_called_once_with(expected)

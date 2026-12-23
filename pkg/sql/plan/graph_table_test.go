@@ -31,7 +31,7 @@ import (
 // registerGraph stores a graph in the mock compiler's catalog as CREATE
 // PROPERTY GRAPH would, without checking the declaration, so that a test can
 // also query a graph whose declaration does not fit its tables.
-func registerGraph(t *testing.T, compiler *MockCompilerContext, ddl string) {
+func registerGraph(t testing.TB, compiler *MockCompilerContext, ddl string) {
 	t.Helper()
 	decl, err := ParseGraphDeclaration(context.Background(), ddl)
 	require.NoError(t, err, ddl)
