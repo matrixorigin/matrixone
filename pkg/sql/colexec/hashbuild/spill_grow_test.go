@@ -86,7 +86,8 @@ func TestSpillGrowRefusalKeepsOwnedSlice(t *testing.T) {
 
 // Refusing the 64-row spill at every cut of the budget, so that each
 // allocation of the spill path is refused in turn, leaves no byte charged,
-// also where the halved retry succeeds and the query would go on.
+// also where the halved retry succeeds and the query would go on. Where the
+// spill succeeds, all 64 rows reach the spill files.
 func TestSpillGrowRefusalSweepLeavesNothingCharged(t *testing.T) {
 	var margins []uint64
 	for m := uint64(0); m < 4096; m += 64 {
@@ -96,20 +97,29 @@ func TestSpillGrowRefusalSweepLeavesNothingCharged(t *testing.T) {
 		margins = append(margins, m)
 	}
 	for _, rowIDs := range []bool{false, true} {
-		retried := 0
+		retried, succeeded := 0, 0
 		for _, margin := range margins {
 			t.Run(fmt.Sprintf("rowids=%t/margin=%d", rowIDs, margin), func(t *testing.T) {
 				h, spill := spillGrowCase(t, rowIDs)
 				require.NoError(t, h.budget.UpdateAggregateCap(h.generation.Used()+margin))
 				analyzer := process.NewAnalyzer(0, false, false, "test")
-				_ = spill(64, analyzer)
-				if analyzer.GetOpStats().ExtraStats["HashBuildSpillInputReductions"] > 0 {
-					retried++
-				}
+				err := spill(64, analyzer)
+				reduced := analyzer.GetOpStats().ExtraStats["HashBuildSpillInputReductions"] > 0
 				require.NoError(t, h.budget.UpdateAggregateCap(1<<30))
+				if err == nil {
+					// The flush writes every coalesced record: the four rows of
+					// spillGrowCase and the 64 of this spill.
+					require.NoError(t, h.op.ctr.flushSpillBuffers(h.proc, h.files, analyzer))
+					require.Equal(t, int64(4+64), analyzer.GetOpStats().SpillRows)
+					succeeded++
+					if reduced {
+						retried++
+					}
+				}
 				h.close(t)
 			})
 		}
-		require.Positive(t, retried, "rowids=%t: no cut refused a grow", rowIDs)
+		require.Positive(t, retried, "rowids=%t: no cut succeeded after a refused grow", rowIDs)
+		require.Positive(t, succeeded, "rowids=%t", rowIDs)
 	}
 }
