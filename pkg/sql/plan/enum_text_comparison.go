@@ -608,26 +608,43 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 	return nil
 }
 
+func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
+	const name = "between"
+	if len(args) != 3 {
+		return "between", args, nil
+	}
+	explicit := false
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return "between", args, nil
+		}
+		explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+	}
+	if !explicit {
+		return "between", args, nil
+	}
+	if err := checkExplicitCollations(ctx, name, args); err != nil {
+		return "", nil, err
+	}
+	selected, found := enumComparisonCollation(args, bindCtx)
+	if found {
+		// Equality keys discard trailing spaces, so they cannot order a
+		// longer value whose next character sorts below a space.
+		switch selected.identity {
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin:
+			operands, err := coerceWeakerBinaryStrings(ctx, args, selected)
+			if selected.identity == types.EnumCollationGeneralCI {
+				return "_enum_general_ci_compare", operands, err
+			}
+			return "_collation_utf8_bin_compare", operands, err
+		}
+	}
+	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx)
+	return name, operands, err
+}
+
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
 	switch name {
-	case "between":
-		if len(args) != 3 {
-			return args, nil
-		}
-		explicit := false
-		for _, arg := range args {
-			if !enumTextOperand(arg) || arg.GetList() != nil {
-				return args, nil
-			}
-			explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
-		}
-		if !explicit {
-			return args, nil
-		}
-		if err := checkExplicitCollations(ctx, name, args); err != nil {
-			return nil, err
-		}
-		return rewriteCollatedOperands(ctx, name, args, bindCtx)
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
 		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
 		if len(args) >= 2 {

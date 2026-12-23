@@ -3162,7 +3162,11 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
-	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	if name == "between" {
+		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
+	} else {
+		args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	}
 	if err != nil {
 		return nil, err
 	}

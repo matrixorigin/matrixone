@@ -15,6 +15,7 @@
 package function
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -13851,6 +13852,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareGeneralCI) },
 		}},
 	},
 	{
@@ -13888,6 +13894,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return collationUTF8BinCompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareUTF8Bin) },
 		}},
 	},
 

@@ -109,6 +109,10 @@ func TestExplicitRangeCollation(t *testing.T) {
 			sql  string
 			want int
 		}{
+			{"'a\t' not between 'a ' collate utf8mb4_bin and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_bin and 'b'", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_general_ci and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_general_ci and 'b'", 0},
 			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c'", 1},
 			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c' collate utf8mb4_unicode_ci", 1},
 			{"'B' between 'a' and 'c' collate utf8mb4_unicode_ci", 1},

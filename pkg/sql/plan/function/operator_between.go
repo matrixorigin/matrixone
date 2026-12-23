@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
@@ -82,7 +83,7 @@ func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
 		if !parameters[1].IsConst() || !parameters[2].IsConst() || parameters[1].IsConstNull() || parameters[2].IsConstNull() {
-			return betweenStringRows(parameters, rs, length, selectList)
+			return betweenStringRows(parameters, rs, length, selectList, bytes.Compare)
 		}
 		return opBetweenBytesWithFunc(parameters, rs, proc, length, selectList, bytes.Compare)
 	}
@@ -482,7 +483,15 @@ func opBetweenFixedWithFn[T types.FixedSizeTExceptStrType](
 	return nil
 }
 
-func betweenStringRows(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, selected *FunctionSelectList) error {
+func collatedBetween(compare func(string, string) int) executeLogicOfOverload {
+	return func(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int, selected *FunctionSelectList) error {
+		return betweenStringRows(args, result, rows, selected, func(a, b []byte) int {
+			return compare(functionUtil.QuickBytesToStr(a), functionUtil.QuickBytesToStr(b))
+		})
+	}
+}
+
+func betweenStringRows(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, selected *FunctionSelectList, compare func([]byte, []byte) int) error {
 	value := vector.GenerateFunctionStrParameter(parameters[0])
 	lower := vector.GenerateFunctionStrParameter(parameters[1])
 	upper := vector.GenerateFunctionStrParameter(parameters[2])
@@ -492,7 +501,7 @@ func betweenStringRows(parameters []*vector.Vector, result vector.FunctionResult
 		lo, ln := lower.GetStrValue(i)
 		hi, hn := upper.GetStrValue(i)
 		// SQL (v >= lo AND v <= hi): a known false wins over UNKNOWN.
-		outside := (!ln && bytes.Compare(v, lo) < 0) || (!hn && bytes.Compare(v, hi) > 0)
+		outside := (!ln && compare(v, lo) < 0) || (!hn && compare(v, hi) > 0)
 		null := selected.Contains(i) || vn || (!outside && (ln || hn))
 		if err := out.Append(!outside, null); err != nil {
 			return err
