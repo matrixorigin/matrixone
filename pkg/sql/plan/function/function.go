@@ -821,6 +821,8 @@ func getFunctionByName(
 		if check.characterSetMismatch[0] != "" {
 			err = moerr.NewCharacterSetMismatch(
 				ctx, check.characterSetMismatch[0], check.characterSetMismatch[1], name)
+		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+			err = moerr.NewInvalidTypeForJSONParam(ctx, check.invalidJSONArgumentIndex, name)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {

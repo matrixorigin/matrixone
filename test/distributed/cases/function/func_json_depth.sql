@@ -17,9 +17,10 @@ INSERT INTO t_json_depth VALUES (0, '{"a":[1]}'), (1, 'not-json'), (2, '{"a":{"b
 SELECT id, JSON_DEPTH(doc) FROM t_json_depth ORDER BY id;
 DROP TABLE t_json_depth;
 
--- Invalid document, non-string source, and binary charset are distinct errors.
+-- Invalid document and rejected source domains.
 SELECT JSON_DEPTH('not-json') AS result;
 SELECT JSON_DEPTH(1) AS result;
+SELECT JSON_DEPTH(1.25) AS result;
 SELECT JSON_DEPTH(CAST('1' AS BINARY)) AS result;
 
 -- 100 container levels are accepted (SQL depth 101); 101 are rejected.
@@ -35,6 +36,8 @@ EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = 42;
 EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = CAST('{"a":[1]}' AS BINARY);
+EXECUTE json_depth_prepared USING @json_depth_input;
+SET @json_depth_input = 43;
 EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = NULL;
 EXECUTE json_depth_prepared USING @json_depth_input;
