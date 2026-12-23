@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -2608,11 +2609,14 @@ func TestJSONAggregateAliasIdentifiers(t *testing.T) {
 			"create role " + name,
 			"alter role r rename to " + name,
 			"set role " + name,
+			"set role /*!80000 " + name + " */",
 			"set role `" + name + "`",
 			"grant r, " + name + " to u",
 			"revoke " + name + ", r from u",
 			"drop role " + name + ", r",
 			"select * from gold_orders for iceberg ref " + name,
+			"select * from gold_orders for iceberg ref " + name + " /*!80000 where id in */ (1,2)",
+			"select * from gold_orders for iceberg ref /*!80000 " + name + " */ where id in (1,2)",
 			"select * from gold_orders for iceberg ref `" + name + "`",
 		} {
 			t.Run(sql, func(t *testing.T) {
@@ -2634,16 +2638,45 @@ func TestJSONAggregateAliasIdentifiers(t *testing.T) {
 }
 
 func TestJSONAggregateAliasCallLookahead(t *testing.T) {
-	for _, call := range []string{
-		"Json_Group_Array /* gap */ (distinct v)",
-		"Json_Group_Object -- gap\n (distinct k, v)",
+	for _, tc := range []struct{ name, args string }{
+		{"Json_Group_Array", "v"},
+		{"Json_Group_Object", "k, v"},
 	} {
-		stmt, err := ParseOne(t.Context(), "select "+call+" over () from t", 1)
-		require.NoError(t, err)
-		fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
-		require.Equal(t, tree.FUNC_TYPE_DISTINCT, fn.Type)
-		require.NotNil(t, fn.WindowSpec)
-		stmt.Free()
+		for _, call := range []struct {
+			pattern string
+			want    tree.FuncType
+		}{
+			{"%s /* gap */ (distinct %s)", tree.FUNC_TYPE_DISTINCT},
+			{"%s -- gap\n (all %s)", tree.FUNC_TYPE_ALL},
+			{"/*!80000 %s */ (distinct %s)", tree.FUNC_TYPE_DISTINCT},
+			{"/*!80000 %s */ (all %s)", tree.FUNC_TYPE_ALL},
+			{"%s /*!80000 (distinct */ %s)", tree.FUNC_TYPE_DISTINCT},
+			{"%s /*!99999 where id in */ (all %s)", tree.FUNC_TYPE_ALL},
+		} {
+			sql := fmt.Sprintf("select "+call.pattern+" over () from t", tc.name, tc.args)
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+				require.Equal(t, call.want, fn.Type)
+				require.NotNil(t, fn.WindowSpec)
+			})
+		}
+	}
+}
+
+func TestJSONAggregateAliasInvalidCalls(t *testing.T) {
+	for _, sql := range []string{
+		"select json_group_array()",
+		"select json_group_array(1, 2)",
+		"select json_group_object(1)",
+		"select json_group_object(1, 2, 3)",
+		"select json_member_of(distinct 1, '[1]')",
+		"select jſon_group_array(distinct 1)",
+	} {
+		_, err := ParseOne(t.Context(), sql, 1)
+		require.Error(t, err, sql)
 	}
 }
 

@@ -309,8 +309,6 @@ func init() {
 		"join":                       JOIN,
 		"json":                       JSON,
 		"json_arrayagg":              JSON_ARRAYAGG,
-		"json_group_array":           JSON_ARRAYAGG,
-		"json_group_object":          JSON_OBJECTAGG,
 		"json_objectagg":             JSON_OBJECTAGG,
 		"jsontype":                   JSONTYPE,
 		"uuid":                       UUID,
