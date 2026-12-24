@@ -931,7 +931,19 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		return nil, moerr.NewNYI(b.GetContext(), "repeated correlated scalar operand may vary")
 	}
 	// Preserve the ordinary OR plan and independently coerce its two sides.
-	left, err := b.bindFuncWithArgs("<", operands[:2], depth, false, false, []*Expr{DeepCopyExpr(args[0]), args[1]})
+	// A lower-bound subquery can change the evaluation context between
+	// comparisons. Copying the subject would reuse its subquery ID.
+	first := args[0]
+	if hasSubquery(first) && hasSubquery(args[1]) {
+		second, err := b.impl.BindExpr(r.Left, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[0] = second
+	} else {
+		first = DeepCopyExpr(first)
+	}
+	left, err := b.bindFuncWithArgs("<", operands[:2], depth, false, false, []*Expr{first, args[1]})
 	if err != nil {
 		return nil, err
 	}

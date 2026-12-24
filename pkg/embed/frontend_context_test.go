@@ -109,6 +109,7 @@ func TestExplicitRangeCollation(t *testing.T) {
 			sql  string
 			want int
 		}{
+			{"(select max(n) from (select 2 n union all select 5) t) not between (select min(n) from (select 2 n union all select 5) t) and 10", 0},
 			{"'a\t' not between 'a ' collate utf8mb4_bin and 'b'", 1},
 			{"'a!' not between 'a ' collate utf8mb4_bin and 'b'", 0},
 			{"'a\t' not between 'a ' collate utf8mb4_general_ci and 'b'", 1},
