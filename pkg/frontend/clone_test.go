@@ -604,6 +604,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 	for _, tt := range []struct {
 		name, createSQL, viewDef, wantSQL, wantSourceDatabase, wantCloneDatabase, wantMode, wantSecurity string
 		wantLegacyRightJoinUsingStar                                                                     bool
+		wantLegacyIntegerCast                                                                            bool
 	}{
 		{
 			name:                         "unqualified view uses cloned source",
@@ -614,17 +615,19 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			wantCloneDatabase:            targetDB,
 			wantMode:                     "",
 			wantLegacyRightJoinUsingStar: true,
+			wantLegacyIntegerCast:        true,
 		},
 		{
 			name:                         "ANSI_QUOTES and external default survive qualified rewrite",
 			createSQL:                    `create view pub_db.v as select "id" from t`,
-			viewDef:                      `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER","right_join_using_star_order":true}`,
+			viewDef:                      `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER","right_join_using_star_order":true,"integer_cast_diagnostics":true}`,
 			wantSQL:                      "create view `clone_db`.`v` as select `id` from `t`;",
 			wantSourceDatabase:           "external_db",
 			wantCloneDatabase:            "external_db",
 			wantMode:                     "ANSI_QUOTES",
 			wantSecurity:                 viewSecurityInvoker,
 			wantLegacyRightJoinUsingStar: false,
+			wantLegacyIntegerCast:        false,
 		},
 		{
 			name:                         "PIPES_AS_CONCAT survives qualified rewrite",
@@ -635,6 +638,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			wantCloneDatabase:            targetDB,
 			wantMode:                     "PIPES_AS_CONCAT",
 			wantLegacyRightJoinUsingStar: true,
+			wantLegacyIntegerCast:        true,
 		},
 		{
 			name:                         "case-distinct default remains external",
@@ -645,6 +649,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			wantCloneDatabase:            "PUB_DB",
 			wantMode:                     "PIPES_AS_CONCAT",
 			wantLegacyRightJoinUsingStar: true,
+			wantLegacyIntegerCast:        true,
 		},
 		{
 			name:                         "legacy metadata omits default",
@@ -655,6 +660,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			wantCloneDatabase:            targetDB,
 			wantMode:                     "PIPES_AS_CONCAT",
 			wantLegacyRightJoinUsingStar: true,
+			wantLegacyIntegerCast:        true,
 		},
 		{
 			name:                         "no metadata",
@@ -664,6 +670,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			wantCloneDatabase:            targetDB,
 			wantMode:                     "PIPES_AS_CONCAT",
 			wantLegacyRightJoinUsingStar: true,
+			wantLegacyIntegerCast:        true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -695,6 +702,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			}
 			require.Equal(t, wantSecurity, bh.security)
 			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
+			require.Equal(t, tt.wantLegacyIntegerCast, bh.legacyIntegerCast)
 			require.Equal(t, []string{tt.wantSQL}, bh.executedSQLs)
 			require.Equal(t, targetDB, bh.compiler.GetDatabase())
 		})

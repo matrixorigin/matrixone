@@ -262,6 +262,8 @@ message Function {
   repeated Expr args = 2;
   bytes agg_config = 3;
   AggregateConfigType agg_config_type = 4;
+  // Match main's syntax provenance. Absent on stored legacy expressions.
+  bool syntax_explicit_cast = 5;
 }
 
 message Expr {

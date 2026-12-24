@@ -486,7 +486,125 @@ func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindC
 		mapping[ref] = GetColExpr(column.Typ, tag, int32(len(projects)))
 		projects = append(projects, GetColExpr(column.Typ, tags[corr.RelPos], corr.ColPos))
 	}
-	input = builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{input}, BindingTags: []int32{tag}, ProjectList: projects}, ctx)
-	input = builder.appendDistinctNode(ctx, input)
-	return input, GetColExpr(domainKey.Typ, tag, 0), mapping
+	// For integer parameters GROUP BY already distinguishes exactly the
+	// tuples encoded by serial_full. Encode each group only once.
+	grouped := input
+	if domainKey.GetF().GetFunc().GetObjName() == function.SerialFullFunctionName {
+		grouped = builder.groupSetScan(input, ctx, nil, projects)
+	}
+	project := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{grouped}, BindingTags: []int32{tag}, ProjectList: projects,
+	}, ctx)
+	if grouped == input {
+		project = builder.appendDistinctNode(ctx, project)
+	}
+	return project, GetColExpr(domainKey.Typ, tag, 0), mapping
+}
+
+// A high NDV for any component implies a high NDV for the tuple.
+// Multiplying estimates would overstate cardinality for dependent columns.
+// Missing estimates keep the original scan, without a stats fetch in binding.
+func (builder *QueryBuilder) mayRepeatSetKeys(table *TableDef, columns []*Expr, arm *plan.Node) bool {
+	w := builder.getStatsInfoByTableID(table.TblId)
+	if w == nil || w.GetStats() == nil || w.GetStats().TableCnt <= 0 {
+		return false
+	}
+	stats := w.GetStats()
+	var keyNDV, maxRatio float64
+	for i, column := range columns {
+		pos := column.GetCol().GetColPos()
+		if corr := column.GetCorr(); corr != nil {
+			pos = corr.ColPos
+		}
+		if pos < 0 || int(pos) >= len(table.Cols) {
+			return false
+		}
+		ndv := stats.NdvMap[table.Cols[pos].Name]
+		ratio := safeRatio(ndv, stats.TableCnt, 1)
+		if ratio <= 0 || ratio >= 1 {
+			return false
+		}
+		if i == 0 {
+			keyNDV = ndv
+		}
+		maxRatio = max(maxRatio, ratio)
+	}
+	// A nearly unique input rarely pays for a full aggregation. When an
+	// arm can filter first, even a small repeated fraction can dominate
+	// the matches. Only its join key determines filter selectivity.
+	return maxRatio <= highNDVcolumnThreshHold || builder.selectiveSetArm(arm, keyNDV)
+}
+
+// groupSetScan collapses duplicate integer inputs where the caller has
+// proved that multiplicity is irrelevant. Collect every referenced scan
+// column before changing any bindings. Other inputs retain their tags.
+func (builder *QueryBuilder) groupSetScan(input int32, ctx *BindContext, arm *plan.Node, lists ...[]*Expr) int32 {
+	scan := builder.qry.Nodes[input]
+	if !correlatedSetScan(scan) {
+		return input
+	}
+	tag := scan.BindingTags[0]
+	var groups []*Expr
+	positions := make(map[int32]int32)
+	var refs []*plan.ColRef
+	eligible := true
+	collect := func(e *Expr) error {
+		c := e.GetCol()
+		if c == nil || c.RelPos != tag {
+			return nil
+		}
+		if !types.T(e.Typ.Id).IsInteger() {
+			eligible = false
+			return nil
+		}
+		if _, seen := positions[c.ColPos]; !seen {
+			positions[c.ColPos] = int32(len(groups))
+			groups = append(groups, DeepCopyExpr(e))
+		}
+		refs = append(refs, c)
+		return nil
+	}
+	for _, exprs := range lists {
+		for _, expr := range exprs {
+			_ = visitPlanExprTree(expr, collect)
+			if !eligible {
+				return input
+			}
+		}
+	}
+	if len(groups) == 0 || !builder.mayRepeatSetKeys(scan.TableDef, groups, arm) {
+		return input
+	}
+	// A full declared key rules out duplicate matches even when sampled
+	// NDV underestimates it. Nullable UNIQUE columns can still repeat NULL
+	// unless the join compares that column with ordinary equality.
+	if arm != nil && coversUniqueKey(scan.TableDef, func(pos int32) bool {
+		if _, used := positions[pos]; !used {
+			return false
+		}
+		col := scan.TableDef.Cols[pos]
+		if col.Typ.NotNullable || col.NotNull || slices.Contains(scan.TableDef.Pkey.GetNames(), col.Name) {
+			return true
+		}
+		for _, cond := range arm.OnList {
+			fn := cond.GetF()
+			if fn.GetFunc().GetObjName() == "=" && len(fn.Args) == 2 &&
+				(exprIsCol(fn.Args[0], tag, pos) || exprIsCol(fn.Args[1], tag, pos)) {
+				return true
+			}
+		}
+		return false
+	}) {
+		return input
+	}
+	groupTag := builder.genNewBindTag()
+	for _, ref := range refs {
+		if ref.RelPos == tag {
+			ref.RelPos, ref.ColPos = groupTag, positions[ref.ColPos]
+		}
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{input}, BindingTags: []int32{groupTag, builder.genNewBindTag()},
+		GroupBy: groups, SpillMem: builder.aggSpillMem,
+	}, ctx)
 }

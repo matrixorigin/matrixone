@@ -53,11 +53,12 @@ type legacyPeriodBindingKey struct{}
 type legacyEpochBindingKey struct{}
 type legacyFormatBindingKey struct{}
 type legacyJSONCastBindingKey struct{}
+type legacyIntegerCastBindingKey struct{}
 
 // Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
-	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat bool
+	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
@@ -83,6 +84,13 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 				legacyEpoch = true
 			}
 		}
+		if id == function.CAST && slot == 1 && !call.SyntaxExplicitCast &&
+			types.T(node.Typ.Id).IsInteger() && len(call.Args) == 2 {
+			source := types.T(call.Args[0].Typ.Id)
+			if source.IsMySQLString() || source == types.T_datalink {
+				legacyIntegerCast = true
+			}
+		}
 		legacyStrToDate = legacyStrToDate || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
 		legacyPeriod = legacyPeriod || function.IsLegacyPeriodOverload(obj)
 		legacyFormat = legacyFormat || (id == function.FORMAT && (slot == 0 || slot == 1))
@@ -94,6 +102,9 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	// mode for the expression.
 	if legacyJSONCast || explicitJSONCast {
 		ctx = context.WithValue(ctx, legacyJSONCastBindingKey{}, legacyJSONCast && !explicitJSONCast)
+	}
+	if legacyIntegerCast {
+		ctx = context.WithValue(ctx, legacyIntegerCastBindingKey{}, true)
 	}
 	if legacyFormat {
 		ctx = context.WithValue(ctx, legacyFormatBindingKey{}, true)
@@ -108,6 +119,17 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 		ctx = context.WithValue(ctx, legacyPeriodBindingKey{}, true)
 	}
 	return ctx
+}
+
+func exprHasFreshIntegerCast(expr *Expr) bool {
+	found := false
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		if fn := node.GetF(); fn != nil && fn.SyntaxExplicitCast {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 // Saved-declaration proof can bind with the released temporal coercions.
