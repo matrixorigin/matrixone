@@ -143,39 +143,3 @@ func (builder *QueryBuilder) clearOuterFactUnderListFilter(nodeID int32) {
 		}
 	}
 }
-
-// clearNullAwareUnderEarlyStop gives main's plain join to a null-aware ANTI
-// join that streams its outer side (not a RIGHT join) when a parent can stop
-// reading early: a LIMIT, or the probe side of a RIGHT SEMI join, with no
-// sort, aggregate, window or build side in between. The plain join stops
-// with that parent; the null-aware one could have to read the whole outer
-// side before it knows it has no row (a NULL list key, or leading NULL
-// outer keys). Runs after the join sides are final and before runtime
-// filters and index joins, so the plain join gets main's filters too.
-func (builder *QueryBuilder) clearNullAwareUnderEarlyStop(nodeID int32, stops bool) {
-	node := builder.qry.Nodes[nodeID]
-	if node.Limit != nil && node.NodeType != plan.Node_SORT {
-		stops = true
-	}
-	if stops && node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI && !node.IsRightJoin {
-		node.NullAwareOuter, node.NullAwareList = false, false
-	}
-	switch node.NodeType {
-	case plan.Node_SORT, plan.Node_AGG, plan.Node_WINDOW, plan.Node_TIME_WINDOW, plan.Node_FILL,
-		plan.Node_PARTITION:
-		// They read all their input before their first row, unless their
-		// own LIMIT lets them stop.
-		stops = stops && node.Limit != nil && node.NodeType != plan.Node_SORT
-	}
-	for i, child := range node.Children {
-		childStops := stops
-		if node.NodeType == plan.Node_JOIN && len(node.Children) == 2 {
-			if i == 1 {
-				childStops = false // the build side is read completely
-			} else if node.JoinType == plan.Node_SEMI && node.IsRightJoin {
-				childStops = true // a RIGHT SEMI join stops its probe once every build row matched
-			}
-		}
-		builder.clearNullAwareUnderEarlyStop(child, childStops)
-	}
-}

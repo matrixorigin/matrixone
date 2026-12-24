@@ -1677,6 +1677,7 @@ func (builder *QueryBuilder) determineShuffleForDMLSteps() {
 	// side is a SINK_SCAN and no data filtering can be pushed into it.
 	for i := range builder.qry.Steps {
 		builder.generateRuntimeFilters(builder.qry.Steps[i])
+		builder.clearOuterFactUnderListFilter(builder.qry.Steps[i])
 	}
 }
 

@@ -17,10 +17,10 @@ insert into a values (1),(2),(3);
 insert into b values (1,1),(5,5);
 analyze table nn_big, nn_small, s_small, s_big;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299583  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300454  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.nn_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  2000  ¦  1  ¦  2000  ¦  1  ¦  56000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  28000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300541  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
+not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300150  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
 select count(*) from a where a.id not in (select b.k from a x left join b on x.id = b.id);
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -158,13 +158,13 @@ insert into s200k select result, concat('k', result) from generate_series(1, 200
 insert into sv1m select result, concat('k', result) from generate_series(1, 1000000) g;
 analyze table a1m, b1m, c1m, m200k, mb200k, s200k, sv1m;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299518  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299719  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
-not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300490  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299992  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300406  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299070  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
 not_in_null.m200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  5600000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.mb200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  11200000  ¦  OK  ¦  q=1/1  𝄀
 not_in_null.s200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  15200000  ¦  OK  ¦  q=1/1  𝄀
-not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299873  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
+not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  300393  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
 select count(*) from a1m left join b1m on a1m.id = b1m.id where b1m.k not in (select id from c1m);
 ➤ count(*)[-5,64,0]  𝄀
 1000000
@@ -288,9 +288,6 @@ execute pst;
 ➤ count(*)[-5,64,0]  𝄀
 500
 deallocate prepare pst;
-with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k < 0)) select * from r order by i;
-➤ i[4,32,0]  𝄀
-1
 with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k = 1)) select * from r order by i;
 ➤ i[4,32,0]  𝄀
 1

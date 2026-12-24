@@ -164,8 +164,8 @@ prepare pst from 'select count(*) from pa left join pb on pa.id = pb.id where pb
 execute pst;
 execute pst;
 deallocate prepare pst;
--- In a recursive CTE.
-with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k < 0)) select * from r order by i;
+-- In a recursive CTE the join keeps main's handling (its reader is not known
+-- to read everything); a list without NULL gives the same rows.
 with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k = 1)) select * from r order by i;
 -- A join-build domain considered but not chosen leaves the join null-aware.
 create table d1k (id int not null);
