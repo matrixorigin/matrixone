@@ -369,3 +369,32 @@ func resetChildren(arg *MergeTop, bats []*batch.Batch) {
 	arg.Children = nil
 	arg.AppendChild(op)
 }
+
+func TestMergeTopLegacyNullKey(t *testing.T) {
+	ts := []types.Type{types.T_any.ToType(), types.T_int64.ToType()}
+	tc := newTestCase(t, nil, ts, 2, []*plan.OrderBySpec{{Expr: newExpression(0)}, {Expr: newExpression(1), Flag: plan.OrderBySpec_DESC}})
+	child := colexec.NewMockOperator()
+	tc.arg.AppendChild(child)
+	t.Cleanup(func() {
+		tc.arg.Free(tc.proc, false, nil)
+		child.Free(tc.proc, false, nil)
+		tc.cancel()
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	})
+	for _, id := range []int64{1, 3, 2} {
+		b := batch.NewWithSize(2)
+		b.Vecs[0] = vector.NewVec(ts[0])
+		b.Vecs[0].SetLength(1)
+		b.Vecs[0].SetAllNulls(1)
+		b.Vecs[1] = vector.NewVec(ts[1])
+		require.NoError(t, vector.AppendFixed(b.Vecs[1], id, false, tc.proc.Mp()))
+		b.SetRowCount(1)
+		child.WithBatchs([]*batch.Batch{b})
+	}
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	result, err := vm.Exec(tc.arg, tc.proc)
+	require.NoError(t, err)
+	require.True(t, result.Batch.Vecs[0].IsNullOnlyAny())
+	require.Equal(t, []int64{3, 2}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[1]))
+}

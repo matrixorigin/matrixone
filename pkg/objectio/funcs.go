@@ -187,6 +187,7 @@ func readOneBlockWithMeta(
 
 	blkmeta := meta.GetBlockMeta(uint32(blk))
 	maxSeqnum := blkmeta.GetMaxSeqnum()
+	sharedChar := -1
 	for i, seqnum := range seqnums {
 		// special columns
 		if seqnum >= SEQNUM_UPPER {
@@ -232,7 +233,16 @@ func readOneBlockWithMeta(
 		if shareDecode && len(seqnums) == 1 && len(typs) == 1 && typs[0].Oid.IsArrayRelate() {
 			entry.ShareDecoded = true
 		}
+		// S3FS accepts one decode lease per request. Prefer the largest
+		// stored CHAR payload, even when the key is projected alongside it.
+		if shareDecode && len(typs) == len(seqnums) && typs[i].Oid == types.T_char &&
+			(sharedChar < 0 || entry.CachedDataSize > ioVec.Entries[sharedChar].CachedDataSize) {
+			sharedChar = len(ioVec.Entries)
+		}
 		ioVec.Entries = append(ioVec.Entries, entry)
+	}
+	if sharedChar >= 0 {
+		ioVec.Entries[sharedChar].ShareDecoded = true
 	}
 	if len(ioVec.Entries) > 0 {
 		err = fs.Read(ctx, &ioVec)

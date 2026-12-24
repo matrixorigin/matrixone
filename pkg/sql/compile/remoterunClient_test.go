@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc/mock_morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -750,4 +751,113 @@ func TestRemoteRunFailureReleasesPendingRetainedDispatchAttach(t *testing.T) {
 	require.False(t, ok)
 	require.Nil(t, registeredProc)
 	require.Nil(t, notifyCh)
+}
+
+func TestGroupConcatRemoteTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		stop, legacy, missing, complete bool
+		row                             uint64
+	}{
+		{"normal cut", false, false, false, true, 3},
+		{"normal clean", false, false, false, true, 0},
+		{"delayed cut", true, false, false, true, 3},
+		{"delayed clean", true, false, false, true, 0},
+		{"delayed assignment", true, false, false, true, 3},
+		{"legacy error", false, true, false, false, 0},
+		{"delayed legacy error", true, true, false, false, 0},
+		{"unconfirmed", false, false, false, false, 0},
+		{"delayed unconfirmed", true, false, false, false, 0},
+		{"closed stream", true, false, true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+			proc.Base.SessionInfo.SqlMode = "STRICT_TRANS_TABLES"
+			proc.BeginGroupConcatAttempt()
+			attempt := proc.GroupConcatAttempt()
+			require.NotNil(t, attempt)
+			terminal := &pipeline.Message{Cmd: pipeline.Method_PipelineMessage, Sid: pipeline.Status_MessageEnd}
+			receiver := &messageReceiverOnServer{groupConcatCut: tc.row, groupConcatComplete: tc.complete, maxMessageSize: 1 << 20}
+			require.NoError(t, receiver.setTerminalAnalysis(terminal))
+			if tc.legacy {
+				terminal.SetMoError(proc.Ctx, moerr.NewGroupConcatCut(proc.Ctx, 1))
+			}
+			if tc.name == "delayed assignment" {
+				terminal.SetMoError(proc.Ctx, moerr.NewAssignmentValueTruncated(proc.Ctx, "destination failed"))
+			}
+			responses := make(chan morpc.Message, 1)
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = testutil.MakeVarcharVector([]string{"abcd"}, nil, proc.Mp())
+			input.SetRowCount(1)
+			data, err := input.MarshalBinary()
+			input.Clean(proc.Mp())
+			require.NoError(t, err)
+			responses <- &pipeline.Message{Data: data, Sid: pipeline.Status_Last, BatchSequence: 9}
+			stream := mock_morpc.NewMockStream(gomock.NewController(t))
+			stream.EXPECT().ID().Return(uint64(17)).AnyTimes()
+			stream.EXPECT().Close(true).Return(nil)
+			ack := stream.EXPECT().Send(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req morpc.Message) error {
+				require.Equal(t, pipeline.Method_PipelineBatchAck, req.(*pipeline.Message).GetCmd())
+				require.EqualValues(t, 9, req.(*pipeline.Message).GetBatchAckSequence())
+				return nil
+			})
+			local, cancel := context.WithCancel(proc.Ctx)
+			defer cancel()
+			sender := &messageSenderOnClient{ctx: local, mp: proc.Mp(), streamSender: stream, receiveCh: responses, groupConcat: attempt}
+			bat, over, err := sender.receiveBatch()
+			require.NoError(t, err)
+			require.False(t, over)
+			require.Equal(t, "abcd", string(bat.Vecs[0].GetBytesAt(0)))
+			bat.Clean(proc.Mp())
+			require.NoError(t, sender.acknowledgeRemoteBatch())
+			require.NoError(t, proc.GroupConcatCutError())
+			if tc.stop {
+				cancel()
+				stream.EXPECT().Send(gomock.Any(), gomock.Any()).After(ack).DoAndReturn(func(_ context.Context, req morpc.Message) error {
+					require.Equal(t, pipeline.Method_StopSending, req.(*pipeline.Message).GetCmd())
+					if tc.missing {
+						close(responses)
+					} else {
+						responses <- terminal
+					}
+					return nil
+				})
+			} else {
+				responses <- terminal
+				_, over, err = sender.receiveBatch()
+				require.NoError(t, err, "worker must not race destination validation")
+				require.True(t, over)
+			}
+			sender.close()
+			require.NoError(t, proc.GetQueryContextError())
+			err = proc.GroupConcatCutError()
+			switch {
+			case tc.legacy:
+				require.EqualError(t, err, "Row 1 was cut by GROUP_CONCAT()")
+			case tc.row != 0:
+				require.EqualError(t, err, "Row 3 was cut by GROUP_CONCAT()")
+			case !tc.complete:
+				require.ErrorContains(t, err, "complete remote GROUP_CONCAT")
+			default:
+				require.NoError(t, err)
+			}
+			if tc.name == "delayed assignment" {
+				require.ErrorContains(t, sender.drainErr, "destination failed")
+				err = sender.drainErr
+			} else {
+				require.NoError(t, sender.drainErr)
+			}
+			committed := false
+			attempt.StageWrite(func(context.Context) error { committed = true; return nil },
+				func(context.Context, error) error { return nil })
+			require.Equal(t, err, attempt.FinishWrites(proc.QueryContext(), err))
+			require.Equal(t, err == nil, committed)
+			proc.BeginGroupConcatAttempt()
+			attempt.Report(9, false)
+			require.NoError(t, proc.GroupConcatCutError(), "stale generation")
+		})
+	}
 }

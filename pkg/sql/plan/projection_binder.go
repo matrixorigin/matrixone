@@ -66,7 +66,19 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
 
-	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
+	colPos, found := b.ctx.aggregatePosition(astExpr, astStr)
+	// Alias expansion already identifies a specific slot. Only a fresh
+	// scalar ORDER BY call may fall back to the first equivalent SELECT slot.
+	if !found && b.orderAggregates != nil {
+		if fn, ok := groupConcatCall(astExpr); ok {
+			for selected, pos := range b.orderAggregates {
+				if (!found || pos < colPos) && orderExprEqual(fn, selected) {
+					colPos, found = pos, true
+				}
+			}
+		}
+	}
+	if found {
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{

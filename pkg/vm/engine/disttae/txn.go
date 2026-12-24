@@ -2940,6 +2940,10 @@ func (txn *Transaction) getCachedTableByKey(
 }
 
 func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err error) {
+	if txn.savepointRollbackFailed.Load() {
+		// The transaction operator rolls back the workspace on commit error.
+		return nil, moerr.NewNotSupported(ctx, "commit after failed rollback to savepoint")
+	}
 	common.DoIfDebugEnabled(func() {
 		logutil.Debug(
 			"Transaction.Commit",
