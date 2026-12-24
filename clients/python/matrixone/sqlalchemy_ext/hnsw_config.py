@@ -124,19 +124,22 @@ class HNSWConfig:
             bool: True if HNSW indexing is enabled, False if disabled, None if error
         """
         try:
-            if connection:
-                result = _exec_sql_safe(connection, "SHOW VARIABLES LIKE 'experimental_hnsw_index'")
-            else:
-                with self.engine.begin() as conn:
-                    result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'experimental_hnsw_index'")
-
-            row = result.fetchone()
-            if row:
-                return _decode_boolean_setting(row[1])
-            return None
+            if connection is not None:
+                return self._read_status(connection)
+            with self.engine.begin() as conn:
+                return self._read_status(conn)
         except Exception as e:
             print(f"Failed to get HNSW status: {e}")
             return None
+
+    @staticmethod
+    def _read_status(connection: Connection) -> Optional[bool]:
+        result = _exec_sql_safe(connection, "SHOW VARIABLES LIKE 'experimental_hnsw_index'")
+        try:
+            row = result.fetchone()
+            return _decode_boolean_setting(row[1]) if row else None
+        finally:
+            result.close()
 
 
 def create_hnsw_config(engine: Engine) -> HNSWConfig:
