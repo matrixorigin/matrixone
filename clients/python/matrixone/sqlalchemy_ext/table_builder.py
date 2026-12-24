@@ -64,6 +64,8 @@ def _table_definition(name, columns, primary_key=None, **kwargs):
     keys = [primary_key] if isinstance(primary_key, str) else list(primary_key or ())
     if any(key not in columns for key in keys):
         raise ValueError('primary_key must name existing columns')
+    if len(set(keys)) != len(keys):
+        raise ValueError('primary_key must not repeat columns')
     definitions = []
     dtype: TypeEngine
     for column_name, definition in columns.items():
@@ -131,6 +133,11 @@ def _table_definition(name, columns, primary_key=None, **kwargs):
         is_primary = column_name in keys or inline_primary
         definitions.append(Column(column_name, dtype, primary_key=is_primary, **options))
     metadata = kwargs.pop('metadata', None) or MetaData()
+    # Preserve declaration order without reordering the physical columns.
+    if keys:
+        keys.extend(col.name for col in definitions if col.primary_key and col.name not in keys)
+        if len(keys) > 1:
+            definitions.append(PrimaryKeyConstraint(*keys))
     return name, metadata, definitions, kwargs
 
 
@@ -147,7 +154,7 @@ def indexed_table(table_name, columns, indexes, **kwargs):
     # Table construction immediately registers it in the caller's MetaData.
     # Validate against unattached columns so failed plans are safe to retry.
     table_id, metadata, definitions, options = _table_definition(table_name, columns, **kwargs)
-    fields = {col.name: col for col in definitions}
+    fields = {col.name: col for col in definitions if isinstance(col, Column)}
     schema = options.get("schema") or metadata.schema
     table_name = '.'.join(sql_identifier(part, force=True) for part in (schema, table_id) if part)
     statements = []
@@ -162,7 +169,7 @@ def indexed_table(table_name, columns, indexes, **kwargs):
         targets.add((kind, column))
         params = definition.get("params", {})
         if kind == "hnsw":
-            keys = [col for col in definitions if col.primary_key]
+            keys = [col for col in fields.values() if col.primary_key]
             if len(keys) != 1 or not isinstance(keys[0].type, BigInteger) or getattr(keys[0].type, "unsigned", False):
                 raise ValueError("HNSW requires a single signed BIGINT primary key")
             setup = [VectorManager._build_enable_hnsw_sql()]

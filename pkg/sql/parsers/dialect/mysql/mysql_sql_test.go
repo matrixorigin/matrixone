@@ -8146,6 +8146,47 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDoExpressions(t *testing.T) {
+	sql := "do @counter := 1 + 1, @next := @counter + 1, abs(-2)"
+	stmt, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	do, ok := stmt.(*tree.Do)
+	require.True(t, ok)
+	require.Len(t, do.Exprs, 3)
+	require.Equal(t, "counter", do.Exprs[0].Target.Name)
+	require.Equal(t, "next", do.Exprs[1].Target.Name)
+	require.Nil(t, do.Exprs[2].Target)
+	require.Equal(t, sql, tree.String(do, dialect.MYSQL))
+
+	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
+		_, err := ParseOne(t.Context(), invalid, 1)
+		require.Error(t, err, invalid)
+	}
+}
+
+func TestDoParameterMarkers(t *testing.T) {
+	stmts, err := Parse(t.Context(), "do ?; do '?'; do (select ?); begin select ?; do 1; do (select ?); if ? = 1 then do 1; do (select 1 limit ?); end if; end; do 1", 1)
+	require.NoError(t, err)
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	require.Len(t, stmts, 5)
+	require.True(t, stmts[0].(*tree.Do).HasParameterMarkers)
+	require.False(t, stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, stmts[2].(*tree.Do).HasParameterMarkers)
+	body := stmts[3].(*tree.CompoundStmt)
+	require.False(t, body.Stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, body.Stmts[2].(*tree.Do).HasParameterMarkers)
+	ifStmt := body.Stmts[3].(*tree.IfStmt)
+	require.False(t, ifStmt.Body[0].(*tree.Do).HasParameterMarkers)
+	require.True(t, ifStmt.Body[1].(*tree.Do).HasParameterMarkers)
+	require.False(t, stmts[4].(*tree.Do).HasParameterMarkers)
+}
+
 func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
 	for _, sql := range []string{
 		"select unpivot from unpivot",
