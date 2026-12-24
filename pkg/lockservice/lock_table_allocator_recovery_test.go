@@ -269,6 +269,36 @@ func TestCleanCommitStateFencesAfterBoundedConnectionFailures(t *testing.T) {
 	})
 }
 
+func TestCleanCommitStateExpiresRetiredEpochWithoutProbe(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		const sid = "retired-without-ctl"
+		a.Get(sid, 0, 1, 1, pb.Sharding_None)
+		binds := a.getServiceBinds(sid)
+		generation, _ := binds.timeoutSnapshot(time.Now(), 0)
+		require.True(t, a.disableTableBindsAtGeneration(binds, generation, nil, 0))
+		require.NotZero(t, a.retiredEpoch[sid].epoch)
+		_, exists := a.ctl.Load(sid)
+		require.False(t, exists)
+
+		calls := 0
+		probe := func(context.Context, string) (bool, [][]byte, error) {
+			calls++
+			return false, nil, moerr.NewBackendClosedNoCtx()
+		}
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		require.Zero(t, calls, "retired-only state has no commit controller to reconcile")
+		require.NotZero(t, a.retiredEpoch[sid].epoch, "unexpired retirement fence must remain")
+
+		retired := a.retiredEpoch[sid]
+		retired.since = time.Now().Add(-2 * time.Hour)
+		a.retiredEpoch[sid] = retired
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		require.Zero(t, calls, "local expiry must not probe the retired service")
+		_, exists = a.retiredEpoch[sid]
+		require.False(t, exists, "expired retirement fence should be removed")
+	})
+}
+
 func TestCleanCommitStatePersistentDisconnectExpires(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
 		c := a.getCtl("s1")
@@ -544,11 +574,17 @@ func TestDisableTableBindsAtGenerationFencesRetiredOwner(t *testing.T) {
 				"validated bind retirement must fence every bind generation")
 			require.Nil(t, a.getServiceBinds(serviceID))
 			_, err := a.Valid(serviceID, []byte("late"), nil)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan) ||
+				moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN))
 
 			a.resumeService(serviceID)
-			_, err = a.Valid(serviceID, []byte("new"), nil)
+			_, err = a.Valid(serviceID, []byte("late-resume"), nil)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+			fresh := a.getBind(serviceID, 0, 1, 0, pb.Sharding_None, true)
+			meta := CommitRequestMeta{Recovery: RecoveryStamp{AllocatorID: a.allocatorID, Epoch: a.retiredEpoch[serviceID].epoch}}
+			invalid, err := a.Valid(serviceID, []byte("new"), []pb.LockTable{fresh}, meta)
 			require.NoError(t, err)
+			require.Empty(t, invalid)
 			a.FinishCommit(serviceID, []byte("new"))
 		}
 	})
@@ -582,7 +618,10 @@ func TestCleanCommitStateExpiryPreservesFreshRecoveryEpoch(t *testing.T) {
 				a.resumeService("s1")
 				_, err := a.Valid("s1", []byte("orphan"), nil)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
-				_, err = a.Valid("s1", []byte("new"), nil)
+				meta := CommitRequestMeta{Recovery: RecoveryStamp{
+					AllocatorID: a.allocatorID, Epoch: a.retiredEpoch["s1"].epoch,
+				}}
+				_, err = a.Valid("s1", []byte("new"), nil, meta)
 				require.NoError(t, err)
 				a.FinishCommit("s1", []byte("new"))
 			})
@@ -900,4 +939,97 @@ func BenchmarkValidDuringRecoveryChanges(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestNewInactiveGenerationRefreshesRetirementExpiry(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		const serviceID = "reconnected-source"
+		a.Get(serviceID, 0, 1, 1, pb.Sharding_None)
+		oldBinds := a.getServiceBinds(serviceID)
+		oldCtl := a.getCtl(serviceID)
+		generation, _ := oldBinds.timeoutSnapshot(time.Now(), 0)
+		require.True(t, a.disableTableBindsAtGeneration(
+			oldBinds, generation, oldCtl, oldCtl.currentRecoveryEpoch(),
+		))
+		oldInactiveAt := time.Now().Add(-24*time.Hour + time.Minute)
+		a.inactiveService.Store(serviceID, oldInactiveAt)
+
+		fresh := a.getBind(serviceID, 0, 1, 1, pb.Sharding_None, true)
+		require.Greater(t, fresh.SourceEpoch, oldBinds.sourceEpoch)
+		newCtl := a.getCtl(serviceID)
+		require.True(t, a.markServiceInactive(
+			serviceID, newCtl, newCtl.currentRecoveryEpoch(), true,
+		))
+		value, ok := a.inactiveService.Load(serviceID)
+		require.True(t, ok)
+		newInactiveAt := value.(time.Time)
+		require.True(t, newInactiveAt.After(oldInactiveAt))
+		require.Equal(t, fresh.SourceEpoch, a.retiredEpoch[serviceID].epoch)
+		require.True(t, a.retiredEpoch[serviceID].since.After(oldInactiveAt))
+
+		oldSnapshot := commitCleanupSnapshot{ctl: newCtl, inactiveAt: oldInactiveAt}
+		a.applyCommitCleanup(serviceID, oldSnapshot, nil, true, 24*time.Hour)
+		require.True(t, a.HasInvalidService(serviceID))
+		value, ok = a.inactiveService.Load(serviceID)
+		require.True(t, ok)
+		require.Equal(t, newInactiveAt, value.(time.Time))
+	})
+}
+
+func TestRetirementEpochSurvivesSecondDisconnectAndResume(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		sid := getServiceIdentifier("source", 1700000000000000000)
+		a.Get("owner", 0, 42, 42, pb.Sharding_None)
+		old := a.getBind(sid, 0, 42, 42, pb.Sharding_None, true)
+		prior := CommitRequestMeta{DeadlineUnixNano: time.Now().Add(time.Minute).UnixNano(), Sequence: 1}
+		first := retireSourceForTest(t, a, sid)
+		fresh := a.getBind(sid, 0, 42, 42, pb.Sharding_None, true)
+		first.DeadlineUnixNano, first.Sequence = prior.DeadlineUnixNano, 3
+		require.True(t, validAndFinish(a, sid, "fresh-before-second-outage", []pb.LockTable{fresh}, first))
+
+		// The three failed active-txn probes transition the re-registered
+		// service into the ordinary disconnect state without disabling its bind.
+		ctl := a.getCtl(sid)
+		require.True(t, a.markServiceInactive(sid, ctl, ctl.currentRecoveryEpoch(), true))
+		secondEpoch := a.retiredEpoch[sid].epoch
+		require.Equal(t, fresh.SourceEpoch, secondEpoch)
+		_, err := a.Valid(sid, []byte("old-bindless"), nil, prior)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN))
+
+		a.resumeService(sid)
+		_, err = a.Valid(sid, []byte("old-bindless-after-resume"), nil, prior)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+		invalid, err := a.Valid(sid, []byte("old-takes-fresh-bind"), []pb.LockTable{fresh}, first)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan) || len(invalid) != 0)
+
+		rejoined := a.getBind(sid, 0, 42, 42, pb.Sharding_None, true)
+		require.Greater(t, rejoined.SourceEpoch, fresh.SourceEpoch)
+		secondEpoch = a.retiredEpoch[sid].epoch
+		freshRecovery := first
+		freshRecovery.Recovery.Epoch = secondEpoch
+		freshRecovery.Sequence = 5
+		require.True(t, validAndFinish(a, sid, "new-after-resume", []pb.LockTable{rejoined}, freshRecovery))
+
+		require.True(t, a.markServiceInactive(sid, ctl, ctl.currentRecoveryEpoch(), true))
+		a.resumeService(sid)
+		thirdEpoch := a.retiredEpoch[sid].epoch
+		require.Greater(t, thirdEpoch, secondEpoch)
+		rejoinedAgain := a.getBind(sid, 0, 42, 42, pb.Sharding_None, true)
+		_, err = a.Valid(sid, []byte("previous-generation"), nil, freshRecovery)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+		latest := freshRecovery
+		latest.Recovery.Epoch, latest.Sequence = thirdEpoch, 6
+		require.True(t, validAndFinish(a, sid, "latest-generation", []pb.LockTable{rejoinedAgain}, latest))
+		_, err = a.Valid(sid, []byte("old-bind"), []pb.LockTable{old}, prior)
+		require.NoError(t, err)
+	})
+}
+
+func validAndFinish(a *lockTableAllocator, sid, txn string, binds []pb.LockTable, meta CommitRequestMeta) bool {
+	invalid, err := a.Valid(sid, []byte(txn), binds, meta)
+	if err != nil || len(invalid) != 0 {
+		return false
+	}
+	a.FinishCommit(sid, []byte(txn))
+	return true
 }

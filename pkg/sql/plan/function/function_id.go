@@ -863,12 +863,14 @@ const (
 	MO_LOGTAIL_APPLIED_TIME = 659
 	UNICODE_CI_KEY          = 660
 	UNICODE_CI_LIKE         = 661
-	FUNCTION_END_NUMBER     = 662
+	MO_VIEW_SQL             = 662
+	FUNCTION_END_NUMBER     = 663
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_unicode_ci_key":              UNICODE_CI_KEY,
+	"_mo_view_sql":                 MO_VIEW_SQL,
 	"_unicode_ci_like":             UNICODE_CI_LIKE,
 	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,
 	"_enum_general_ci_compare":     ENUM_GENERAL_CI_COMPARE,

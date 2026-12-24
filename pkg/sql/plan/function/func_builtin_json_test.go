@@ -490,7 +490,7 @@ func TestComputeStringSimple_SimplePath(t *testing.T) {
 }
 
 // ============================================================================
-// computeStringJsonSet / computeStringJsonInsert / computeStringJsonReplace
+// JSON text argument parsing and modification
 // ============================================================================
 
 func makeByteJsonInt(v int64) bytejson.ByteJson {
@@ -513,7 +513,9 @@ func TestComputeStringJsonSet_NewKey(t *testing.T) {
 	paths := []*bytejson.Path{makePath(t, "$.b")}
 	newVal := []bytejson.ByteJson{makeByteJsonInt(42)}
 
-	bj, err := computeStringJsonSet(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_set")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifySet)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }
@@ -523,7 +525,9 @@ func TestComputeStringJsonSet_OverwriteKey(t *testing.T) {
 	paths := []*bytejson.Path{makePath(t, "$.a")}
 	newVal := []bytejson.ByteJson{makeByteJsonInt(99)}
 
-	bj, err := computeStringJsonSet(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_set")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifySet)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }
@@ -533,7 +537,9 @@ func TestComputeStringJsonInsert_NewKey(t *testing.T) {
 	paths := []*bytejson.Path{makePath(t, "$.b")}
 	newVal := []bytejson.ByteJson{makeByteJsonInt(42)}
 
-	bj, err := computeStringJsonInsert(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_insert")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifyInsert)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }
@@ -544,7 +550,9 @@ func TestComputeStringJsonInsert_ExistingKey(t *testing.T) {
 	newVal := []bytejson.ByteJson{makeByteJsonInt(99)}
 
 	// INSERT should NOT overwrite existing key
-	bj, err := computeStringJsonInsert(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_insert")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifyInsert)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }
@@ -554,7 +562,9 @@ func TestComputeStringJsonReplace_ExistingKey(t *testing.T) {
 	paths := []*bytejson.Path{makePath(t, "$.a")}
 	newVal := []bytejson.ByteJson{makeByteJsonInt(99)}
 
-	bj, err := computeStringJsonReplace(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_replace")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifyReplace)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }
@@ -565,7 +575,9 @@ func TestComputeStringJsonReplace_MissingKey(t *testing.T) {
 	newVal := []bytejson.ByteJson{makeByteJsonInt(99)}
 
 	// REPLACE does nothing for missing key
-	bj, err := computeStringJsonReplace(raw, paths, newVal)
+	doc, err := parseJSONDocumentArgument(t.Context(), raw, false, 1, "json_replace")
+	require.NoError(t, err)
+	bj, err := doc.Modify(paths, newVal, bytejson.JsonModifyReplace)
 	require.NoError(t, err)
 	require.NotEqual(t, bytejson.Null, bj)
 }

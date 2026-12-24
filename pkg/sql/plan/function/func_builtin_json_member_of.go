@@ -69,7 +69,7 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[int64](result)
 	left, input := parameters[0], parameters[1]
-	right := jsonOverlapOperand{parameter: input, functionName: "member of"}
+	right := jsonOverlapOperand{parameter: input}
 	typ, kind := input.GetType(), input.GetPrepareParamKind()
 	binaryDoc := typ.Oid.IsMySQLString() && (typ.Charset == types.CharsetBinary ||
 		types.CharsetType(typ.Oid) == types.CharsetBinary || input.GetIsBin() ||
@@ -92,9 +92,9 @@ func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			if binaryDoc {
 				return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 			}
-			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, right.functionName)
+			return moerr.NewInvalidTypeForJSON(proc.Ctx, 2, "member of")
 		}
-		doc, null, err := right.documentAt(row, proc)
+		doc, null, err := right.documentAt(row, proc, 2, "member of")
 		if err != nil {
 			return err
 		}

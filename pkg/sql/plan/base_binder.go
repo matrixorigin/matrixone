@@ -254,7 +254,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if types.T(typ.Id).IsMySQLString() {
 			expr = userVariableTextRead(expr)
 		}
-		if useExplicitCastOverload(exprImpl.Type) {
+		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
@@ -384,7 +384,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	return
 }
 
-func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
+func useExplicitCastOverload(ctx context.Context, typ tree.ResolvableTypeReference) bool {
 	t, ok := typ.(*tree.T)
 	if !ok {
 		return false
@@ -393,6 +393,9 @@ func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
 	switch defines.MysqlType(internal.Oid) {
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return true
+	case defines.MYSQL_TYPE_JSON:
+		legacy, _ := ctx.Value(legacyJSONCastBindingKey{}).(bool)
+		return !legacy
 	case defines.MYSQL_TYPE_LONGLONG:
 		family := strings.ToLower(internal.FamilyString)
 		return family == "signed" || family == "integer" ||
@@ -601,7 +604,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: missing FROM-clause entry for table '%v'", table)
 		}
 	}
 
@@ -863,6 +866,13 @@ func (b *baseBinder) bindCaseExpr(astExpr *tree.CaseExpr, depth int32, isRoot bo
 func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot bool) (*Expr, error) {
 	bind := func() (*Expr, error) {
 		if astExpr.Not {
+			// Tuples and numeric ENUM/SET comparisons need pair-specific
+			// binding. Scalar text ranges must resolve collation as a whole.
+			if _, tuple := unwrapParenExpr(astExpr.Left).(*tree.Tuple); !tuple &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.From) &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.To) {
+				return b.bindScalarNotBetween(astExpr, depth)
+			}
 			// rewrite 'col not between 1, 20' to 'col < 1 or col > 20'
 			newLeftExpr := tree.NewComparisonExpr(tree.LESS_THAN, astExpr.Left, astExpr.From)
 			newRightExpr := tree.NewComparisonExpr(tree.GREAT_THAN, astExpr.Left, astExpr.To)
@@ -899,6 +909,52 @@ func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot 
 		return b.bindWithRawMySQLSpecialTypes(bind)
 	}
 	return bind()
+}
+
+func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr, error) {
+	// Bind once: a function such as LOWER can inherit explicit coercibility.
+	// Probing and rebinding would register parameters and subqueries twice.
+	operands := []tree.Expr{r.Left, r.From, r.To}
+	args := make([]*Expr, len(operands))
+	for i, operand := range operands {
+		arg, err := b.impl.BindExpr(operand, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = arg
+	}
+	if hasExplicitRangeCollation(args) {
+		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
+	}
+	if b.builder != nil && b.builder.expressionHasVaryingScalarSubquery(args[0]) {
+		return nil, moerr.NewNYI(b.GetContext(), "repeated correlated scalar operand may vary")
+	}
+	// Preserve the ordinary OR plan and independently coerce its two sides.
+	// Split comparisons need distinct subquery IDs. Selective CASE arms
+	// cannot reuse a scalar result even when both bounds are constants.
+	first := args[0]
+	if hasSubquery(first) {
+		second, err := b.impl.BindExpr(r.Left, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[0] = second
+	} else {
+		first = DeepCopyExpr(first)
+	}
+	left, err := b.bindFuncWithArgs("<", operands[:2], depth, false, false, []*Expr{first, args[1]})
+	if err != nil {
+		return nil, err
+	}
+	right, err := b.bindFuncWithArgs(">", []tree.Expr{r.Left, r.To}, depth, false, false, []*Expr{args[0], args[2]})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(b.GetContext(), "or", []*Expr{left, right})
 }
 
 func (b *baseBinder) bindUnaryExpr(astExpr *tree.UnaryExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -2928,6 +2984,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	astArgs []tree.Expr,
 	depth int32,
 	repeatedLeft, repeatedRight bool,
+) (*plan.Expr, error) {
+	return b.bindFuncWithArgs(name, astArgs, depth, repeatedLeft, repeatedRight, nil)
+}
+
+func (b *baseBinder) bindFuncWithArgs(
+	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
 	zeroScalarRewriteGeneration := uint64(0)
 	zeroScalarRetentionGeneration := uint64(0)
@@ -3028,7 +3090,6 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	// bind ast function's args
-	var args []*Expr
 	if name == "bit_cast" {
 		bitCastExpr := astArgs[0].(*tree.BitCastExpr)
 		binExpr, err := b.impl.BindExpr(bitCastExpr.Expr, depth, false)
@@ -3077,7 +3138,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 
 		// 4. return [serialExpr, idxExpr, typeExpr]. Used in list_builtIn.go
 		args = []*Expr{serialExpr, idxExpr, typeExpr}
-	} else {
+	} else if args == nil {
 		args = make([]*Expr, len(astArgs))
 		var functionContext numericFunctionContext
 		hasFunctionContext := false
@@ -3173,9 +3234,21 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
-	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	if name == "between" {
+		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
+	} else {
+		args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == unicodeCILiteralCollation {
+		// Keep the Unicode predicate out of byte-prefix rewrites. The released
+		// two-argument _unicode_ci_like overload retains its original behavior.
+		name = "_unicode_ci_like"
+		if len(args) == 2 {
+			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
+		}
 	}
 	// Resolving the subject after ENUM conversion keeps plain literals out
 	// of the display cast, which would discard their connection collation.
@@ -3810,6 +3883,12 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 	case "between":
 		if validationOnly {
 			break
+		}
+		// Collation keys support per-row and NULL bounds. Keep the subject
+		// single-evaluation even when a bound is not a sortable constant.
+		switch retExpr.GetF().Args[0].GetF().GetFunc().GetObjName() {
+		case "_unicode_ci_key", "_enum_general_ci_key", "_collation_utf8_bin_key":
+			return retExpr, nil
 		}
 		if proc == nil {
 			goto between_fallback
@@ -5833,6 +5912,13 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		return returnHexNumExpr(string(bytes), true)
 	case tree.P_char:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
+		if name := astExpr.ExplicitCollation; name != "" {
+			id := uint32(types.TextCollationForName(name))
+			if strings.EqualFold(name, "utf8mb4_unicode_ci") {
+				id = unicodeCILiteralCollation
+			}
+			(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
+		}
 		return expr, nil
 	case tree.P_star:
 		expr := makePlan2StringConstExprWithType(astExpr.String())

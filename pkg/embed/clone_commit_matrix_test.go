@@ -79,15 +79,12 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 		// together. All tables also share source object RowIDs, so table-ID
 		// isolation remains essential when retiring and ordering their deletes.
 		for _, surface := range []string{"database_clone", "database_branch"} {
-			for _, failCommit := range []bool{false, true} {
-				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
-					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
-						representation: "unflushed_delete", surface: surface, indexed: true,
-						seed: 19, failCommit: failCommit,
-						additionalTables: 20, forceCommitSpill: true,
-					})
+			t.Run("many_tables/"+surface, func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
+					representation: "unflushed_delete", surface: surface, indexed: true,
+					seed: 19, additionalTables: 20, forceCommitSpill: true,
 				})
-			}
+			})
 		}
 	})
 }
@@ -115,11 +112,21 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	require.NoError(t, err)
 	defer writer.Close()
 	defer func() {
+		// DROP of a database with many indexed tables can consume a full
+		// cleanup budget. Always attempt the source with a live context.
+		for _, db := range []string{cloneMatrixDstDB, cloneMatrixSrcDB} {
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err := dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
+			stop()
+			assert.NoError(t, err, db)
+		}
+		// The next scenario may recreate these names on the other CN.
+		dropped := services[writerCN].GetTxnClient().GetLatestCommitTS()
 		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
-		for _, db := range []string{cloneMatrixDstDB, cloneMatrixSrcDB} {
-			_, err := dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
-			assert.NoError(t, err)
+		applied, err := services[1-writerCN].GetTxnClient().WaitLogTailAppliedAt(cleanup, dropped)
+		if assert.NoError(t, err) {
+			assert.True(t, dropped.Less(applied))
 		}
 	}()
 	exec := cloneMutationExec(t, ctx, writer)
@@ -167,6 +174,18 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 		txnBudget: time.Until(deadline),
 		services:  services, dbs: dbs, writerCN: writerCN, writer: writer,
 		scenario: scenario, initial: initial, extraNames: extraNames,
+	}
+	if scenario.forceCommitSpill {
+		// A failed commit verifies all source rows and the absence of destination
+		// tables on both CNs. Reuse that fixture for the successful commit.
+		if t.Run("fail=true", func(t *testing.T) {
+			failed := fixture
+			failed.scenario.failCommit = true
+			failed.run(t, true)
+		}) {
+			t.Run("fail=false", func(t *testing.T) { fixture.run(t, false) })
+		}
+		return
 	}
 	if !scenario.rollbackThenCommit {
 		fixture.run(t, scenario.failCommit)
@@ -295,14 +314,29 @@ func (f cloneMutationFixture) run(t *testing.T, rollback bool) {
 		mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		mutate(target, fmt.Sprintf("insert into %%s values(%d,%d)", 3000+i, -3000-i), func(m map[int]int) { m[3000+i] = -3000 - i })
 	}
-	// Both seeds vary the ordering, target object and PK/index values.
+	// In the short two-table matrix, run each mutation kind on both the
+	// original clone and its child. Keep the seeded first round and mirror
+	// its targets in the second. Dedicated failure and multi-table cases
+	// and the full suite retain the original 24-step random walk.
 	rng := rand.New(rand.NewSource(seed))
-	for step := 0; step < 24; step++ {
+	const kinds = 4 // delete, insert, value update, primary key update
+	steps := 24
+	paired := testing.Short() && scenario.rollbackThenCommit && len(tables) == 2
+	var firstTargets [kinds]int
+	if paired {
+		steps = 2 * kinds
+	}
+	for step := 0; step < steps; step++ {
 		target := rng.Intn(len(tables))
+		if step < kinds {
+			firstTargets[step] = target
+		} else if paired {
+			target = 1 - firstTargets[step-kinds]
+		}
 		rows := cloneModelRows(models[target])
 		id := rows[rng.Intn(len(rows))][0]
 		value := rng.Intn(2001) - 1000
-		switch step % 4 {
+		switch step % kinds {
 		case 0:
 			mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		case 1:

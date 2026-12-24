@@ -247,6 +247,9 @@ func newRouter(
 	if !rt.healthDisabled {
 		rt.health = newCNHealthChecker(rt.healthOpts...)
 	}
+	if r != nil && r.load != nil {
+		r.health.Store(rt.health)
+	}
 	return rt
 }
 
@@ -367,7 +370,7 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 		return candidates[0], nil
 	}
 
-	s := r.rebalancer.connManager.selectOne(c.hash, candidates)
+	s := r.rebalancer.connManager.selectWithResources(c.hash, candidates, r.rebalancer.resources.snapshot())
 	if s == nil {
 		return nil, ErrNoAvailableCNServers
 	}
@@ -384,6 +387,13 @@ func (r *router) RouteForTransfer(
 	// Exclusions apply within the resolved tier. An excluded source or a failed
 	// destination is still part of the cluster's tenant placement.
 	cns := r.routeCandidates(sid, c, nil)
+	if plan := plannedMove(ctx); plan != nil {
+		ids := make([]string, 0, len(cns))
+		for _, cn := range cns {
+			ids = append(ids, cn.uuid)
+		}
+		return r.routeMove(plan, c, cns, ids, filter)
+	}
 	if filter != nil {
 		cns = slices.DeleteFunc(cns, func(cn *CNServer) bool { return filter(cn.addr) })
 	}
@@ -504,7 +514,7 @@ func (r *router) connect(
 	)
 	if err != nil {
 		// Connection failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		// Only Route-selected session connects feed back into the breaker, and
 		// only timeout/overload-like failures should be classified as
 		// temporarily unhealthy. Hard dial failures (ECONNREFUSED, etc.) keep
@@ -550,7 +560,7 @@ func (r *router) connect(
 	if err != nil {
 		_ = sc.Close()
 		// Handshake failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		if accountHealth && isTimeoutErr(err) {
 			// A handshake timeout (most commonly an overloaded CN stuck on
 			// login/session creation) marks the CN temporarily unhealthy.

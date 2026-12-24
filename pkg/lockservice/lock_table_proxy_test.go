@@ -1207,6 +1207,17 @@ func TestProxySharedHandoffAllowsAnotherReader(t *testing.T) {
 		_, err = client.Lock(ctx, table, [][]byte{{0}, {2}}, follower, newTestRangeExclusiveOptions())
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
+		followerEntry := owner.activeTxnHolder.peekTxn(follower)
+		require.NotNil(t, followerEntry.txn)
+		require.True(t, followerEntry.txn.TryLock())
+		intent := followerEntry.txn.lockHolders[0].tableBindIntents[table]
+		require.Equal(t, client.serviceID, followerEntry.remoteService)
+		require.Equal(t, cachedSourceEpoch(client.tableGroups.get(0, table)), intent.bind.SourceEpoch,
+			"proxy follower must retain the requester's retirement proof")
+		recovery := recoveryTarget{client.serviceID, string(follower), followerEntry.txn, followerEntry.generation, intent.bind}
+		require.True(t, recovery.matchesLocked(followerEntry.txn),
+			"the handed-off holder must satisfy retired-source recovery authorization")
+		followerEntry.txn.Unlock()
 
 		_, err = owner.Lock(ctx, table, rows, reader, shared)
 		require.NoError(t, err, "the surviving transaction acquired a shared lock")
@@ -4424,7 +4435,9 @@ func TestProxyNormalUnlockDuringBindingRefresh(t *testing.T) {
 				}
 				locked, err := client.Lock(ctx, table, rows[:1], probe, shared)
 				require.NoError(t, err)
-				require.Equal(t, newBind, locked.LockedOn)
+				expected := newBind
+				expected.SourceEpoch = remote.sourceEpoch
+				require.Equal(t, expected, locked.LockedOn)
 				require.NoError(t, client.UnlockWithContext(ctx, probe, timestamp.Timestamp{}))
 			}, WithWait(func(ctx context.Context) error {
 				if ctx.Value(siblingAdmissionKey{}) == nil {
@@ -4644,7 +4657,9 @@ func TestProxyUnlockBindingRefresh(t *testing.T) {
 				// The new proxy can cache a fresh grant on the same row.
 				result, err := client.Lock(ctx, table, rows, probe, shared)
 				require.NoError(t, err)
-				require.Equal(t, newBind, result.LockedOn)
+				expected := newBind
+				expected.SourceEpoch = remote.sourceEpoch
+				require.Equal(t, expected, result.LockedOn)
 				require.NoError(t, client.unlockWithContext(ctx, probe, timestamp.Timestamp{}))
 			})
 		})
