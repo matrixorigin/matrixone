@@ -608,19 +608,20 @@ func checkExplicitCollations(ctx context.Context, name string, args []*Expr) err
 	return nil
 }
 
-func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
-	const name = "between"
-	if len(args) != 3 {
-		return "between", args, nil
-	}
+func hasExplicitRangeCollation(args []*Expr) bool {
 	explicit := false
 	for _, arg := range args {
 		if !enumTextOperand(arg) || arg.GetList() != nil {
-			return "between", args, nil
+			return false
 		}
 		explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
 	}
-	if !explicit {
+	return explicit
+}
+
+func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
+	const name = "between"
+	if len(args) != 3 || !hasExplicitRangeCollation(args) {
 		return "between", args, nil
 	}
 	if err := checkExplicitCollations(ctx, name, args); err != nil {

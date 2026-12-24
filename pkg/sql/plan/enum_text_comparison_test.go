@@ -124,6 +124,7 @@ func TestExplicitCollationConflicts(t *testing.T) {
 	for _, sql := range []string{
 		"select 'b' between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
 		"select 'b' not between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
+		"select 'b' not between lower('A' collate utf8mb4_bin) and upper('c' collate utf8mb4_unicode_ci)",
 		"select 'straße' collate utf8mb4_unicode_ci = 'STRASSE' collate utf8mb4_general_ci",
 		"select 'STRASSE' collate utf8mb4_general_ci = 'straße' collate utf8mb4_unicode_ci",
 		"select 'a' collate utf8mb4_bin like 'A' collate utf8mb4_unicode_ci",
@@ -141,10 +142,12 @@ func TestExplicitCollationConflicts(t *testing.T) {
 
 func TestCollatedRangeEvaluatesSubjectOnce(t *testing.T) {
 	for _, op := range []string{"between", "not between"} {
-		p, err := runOneStmt(newMySQLSpecialOrderMock(), t,
-			"select cast(rand() as char) "+op+" '0' collate utf8mb4_unicode_ci and v from enum_order_t")
-		require.NoError(t, err)
-		require.Len(t, groupedNumericFunctions(p, "rand"), 1, op)
+		for _, bound := range []string{"'0' collate utf8mb4_unicode_ci", "lower('0' collate utf8mb4_unicode_ci)"} {
+			sql := "select cast(rand() as char) " + op + " " + bound + " and v from enum_order_t"
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			require.NoError(t, err, sql)
+			require.Len(t, groupedNumericFunctions(p, "rand"), 1, sql)
+		}
 	}
 }
 

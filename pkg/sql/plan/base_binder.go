@@ -863,16 +863,12 @@ func (b *baseBinder) bindCaseExpr(astExpr *tree.CaseExpr, depth int32, isRoot bo
 func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot bool) (*Expr, error) {
 	bind := func() (*Expr, error) {
 		if astExpr.Not {
-			// An explicit literal collation governs the whole range, not just
-			// the comparison containing that literal. Do not split it early.
-			for _, operand := range []tree.Expr{astExpr.Left, astExpr.From, astExpr.To} {
-				if lit, ok := unwrapParenExpr(operand).(*tree.NumVal); ok && lit.ExplicitCollation != "" {
-					rng, err := b.bindFuncExprImplByAstExpr("between", []tree.Expr{astExpr.Left, astExpr.From, astExpr.To}, depth)
-					if err != nil {
-						return nil, err
-					}
-					return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
-				}
+			// Tuples and numeric ENUM/SET comparisons need pair-specific
+			// binding. Scalar text ranges must resolve collation as a whole.
+			if _, tuple := unwrapParenExpr(astExpr.Left).(*tree.Tuple); !tuple &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.From) &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.To) {
+				return b.bindScalarNotBetween(astExpr, depth)
 			}
 			// rewrite 'col not between 1, 20' to 'col < 1 or col > 20'
 			newLeftExpr := tree.NewComparisonExpr(tree.LESS_THAN, astExpr.Left, astExpr.From)
@@ -910,6 +906,40 @@ func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot 
 		return b.bindWithRawMySQLSpecialTypes(bind)
 	}
 	return bind()
+}
+
+func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr, error) {
+	// Bind once: a function such as LOWER can inherit explicit coercibility.
+	// Probing and rebinding would register parameters and subqueries twice.
+	operands := []tree.Expr{r.Left, r.From, r.To}
+	args := make([]*Expr, len(operands))
+	for i, operand := range operands {
+		arg, err := b.impl.BindExpr(operand, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = arg
+	}
+	if hasExplicitRangeCollation(args) {
+		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
+	}
+	if b.builder != nil && b.builder.expressionHasVaryingScalarSubquery(args[0]) {
+		return nil, moerr.NewNYI(b.GetContext(), "repeated correlated scalar operand may vary")
+	}
+	// Preserve the ordinary OR plan and independently coerce its two sides.
+	left, err := b.bindFuncWithArgs("<", operands[:2], depth, false, false, []*Expr{DeepCopyExpr(args[0]), args[1]})
+	if err != nil {
+		return nil, err
+	}
+	right, err := b.bindFuncWithArgs(">", []tree.Expr{r.Left, r.To}, depth, false, false, []*Expr{args[0], args[2]})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(b.GetContext(), "or", []*Expr{left, right})
 }
 
 func (b *baseBinder) bindUnaryExpr(astExpr *tree.UnaryExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -2917,6 +2947,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	astArgs []tree.Expr,
 	depth int32,
 	repeatedLeft, repeatedRight bool,
+) (*plan.Expr, error) {
+	return b.bindFuncWithArgs(name, astArgs, depth, repeatedLeft, repeatedRight, nil)
+}
+
+func (b *baseBinder) bindFuncWithArgs(
+	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
 	zeroScalarRewriteGeneration := uint64(0)
 	zeroScalarRetentionGeneration := uint64(0)
@@ -3017,7 +3053,6 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	// bind ast function's args
-	var args []*Expr
 	if name == "bit_cast" {
 		bitCastExpr := astArgs[0].(*tree.BitCastExpr)
 		binExpr, err := b.impl.BindExpr(bitCastExpr.Expr, depth, false)
@@ -3066,7 +3101,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 
 		// 4. return [serialExpr, idxExpr, typeExpr]. Used in list_builtIn.go
 		args = []*Expr{serialExpr, idxExpr, typeExpr}
-	} else {
+	} else if args == nil {
 		args = make([]*Expr, len(astArgs))
 		var functionContext numericFunctionContext
 		hasFunctionContext := false
