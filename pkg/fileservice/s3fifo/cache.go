@@ -566,28 +566,69 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 	return c.evictTo(ctx, target, buf[:0])
 }
 
-// EvictToIfReachable behaves like EvictTo, except it stops before evicting any
-// batch when it cannot show that evicting queued entries can reach target.
-// Used includes active reservations and not-yet-queued inserts, which cannot
-// be evicted.
-func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
+// EvictAndReserve charges n bytes to Used within limit and the capacity observed
+// at the start of each locked batch, evicting reachable queued entries if needed.
+// It claims space under the evictor before notifying and releasing removed
+// values outside the lock. A successful charge is returned even if the context
+// is canceled during that cleanup. Non-positive requests leave Used unchanged.
+func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) (reserved bool) {
+	if n <= 0 {
+		return true
+	}
+	if limit < n {
+		return false
+	}
+
 	var buf [evictBatch]removal[K, V]
-	target = max(target, 0)
 	reads := perfcounter.ScanReads(ctx)
-	for {
+	var prevUsed int64
+	missedRoom := false
+	charged := false
+	defer func() {
+		// If a removal callback panics, the caller never receives the charge.
+		if charged && !reserved {
+			c.Unreserve(n)
+		}
+	}()
+	for pass := 0; ctx.Err() == nil; pass++ {
+		if c.capacity() < n {
+			return false
+		}
 		started := reads.Start()
 		c.evictor.Lock()
 		acquired := reads.Start()
-		used, reachable := c.evictionReachable(target, c.Used)
-		var removed []removal[K, V]
-		done := true
-		if used > target && reachable {
-			removed, used, done = c.evictBatch(target, buf[:0])
+		effLimit := min(limit, c.capacity())
+		stop := effLimit < n
+		charged = !stop && c.Reserve(n, effLimit)
+		removed := buf[:0]
+		retry := missedRoom
+		if !stop && !charged {
+			target := effLimit - n
+			used, reachable := c.evictionReachable(target, c.Used)
+			// A partial batch needs another pass anyway. Count a retry
+			// only if another operation took space since that batch ended.
+			retry = retry || (pass > 0 && used > prevUsed)
+			stop = !reachable || ctx.Err() != nil
+			if !stop {
+				var done bool
+				if used > target {
+					removed, used, done = c.evictBatch(target, removed)
+				}
+				charged = c.Reserve(n, effLimit)
+				// A batch can also stop because it reached target. A
+				// lock-free charge can take that room before our CAS.
+				stop = done && used > target
+				prevUsed = used
+				missedRoom = !charged && used <= target
+			}
 		}
 		finished := reads.Start()
 		c.evictor.Unlock()
 		if reads != nil {
 			reads.RecordEviction(acquired.Sub(started), finished.Sub(acquired))
+			if retry {
+				reads.Add(perfcounter.EvictionRetryCount, 1)
+			}
 		}
 		if len(removed) > 0 {
 			released := reads.Start()
@@ -595,10 +636,11 @@ func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int6
 			reads.End(perfcounter.EvictionReleaseNS, released)
 			clear(removed)
 		}
-		if done || ctx.Err() != nil {
-			return used
+		if charged || stop {
+			return charged
 		}
 	}
+	return false
 }
 
 // evictionReachable samples Used between the cumulative queue additions and

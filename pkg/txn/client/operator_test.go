@@ -65,6 +65,36 @@ type trackingUnlockLockService struct {
 	unlockErr   error
 }
 
+func TestUnlockAfterFailedFirstLockAttempt(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &trackingUnlockLockService{}
+		tc.lockService = service
+		tc.reset.workspace = &trackingWorkspace{readonly: true}
+		require.NoError(t, tc.unlock(ctx))
+		require.Zero(t, service.unlockCount)
+
+		key := tc.AddWaitLock(42, [][]byte{[]byte("row")}, lock.LockOptions{})
+		tc.RemoveWaitLock(key) // The canceled waiter is gone before rollback.
+		require.NoError(t, tc.unlock(ctx))
+		require.Equal(t, 1, service.unlockCount)
+	})
+}
+
+func TestCommitAfterFailedFirstLockUsesCleanupResolver(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &rollbackCleanupTestService{}
+		tc.lockService = service
+		tc.reset.workspace = &trackingWorkspace{readonly: true}
+		key := tc.AddWaitLock(42, [][]byte{[]byte("row")}, lock.LockOptions{})
+		tc.RemoveWaitLock(key)
+		require.NoError(t, tc.unlock(ctx))
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		require.Equal(t, tc.mu.txn.ID, service.resolvedTxnID)
+		require.Empty(t, service.unlockedTxnID)
+	}, WithUserTxn())
+}
+
 func (s *trackingUnlockLockService) Unlock(context.Context, []byte, timestamp.Timestamp, ...lock.ExtraMutation) error {
 	s.unlockCount++
 	return s.unlockErr
