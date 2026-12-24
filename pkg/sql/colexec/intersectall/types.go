@@ -47,6 +47,7 @@ type IntersectAll struct {
 	// execution container
 	ctr     container
 	HashKey []int32
+	Except  bool // EXCEPT ALL emits left rows without a remaining right match.
 
 	vm.OperatorBase
 }
@@ -69,6 +70,9 @@ func init() {
 }
 
 func (intersectAll IntersectAll) TypeName() string {
+	if intersectAll.Except {
+		return "except_all"
+	}
 	return opName
 }
 

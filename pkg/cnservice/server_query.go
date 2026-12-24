@@ -449,7 +449,7 @@ func (s *service) handleShowProcessList(ctx context.Context, req *query.Request,
 		return moerr.NewInternalError(ctx, "bad request")
 	}
 	sessions, err := s.processList(req.ShowProcessListRequest.Tenant,
-		req.ShowProcessListRequest.SysTenant)
+		req.ShowProcessListRequest.SysTenant, req.ShowProcessListRequest.Format)
 	if err != nil {
 		resp.WrapError(err)
 		return nil
@@ -498,11 +498,11 @@ func (s *service) handleRunTask(ctx context.Context, req *query.Request, resp *q
 // processList returns all the sessions. For sys tenant, return all sessions; but for common
 // tenant, just return the sessions belong to the tenant.
 // It is called "processList" is because it is used in "SHOW PROCESSLIST" statement.
-func (s *service) processList(tenant string, sysTenant bool) ([]*status.Session, error) {
+func (s *service) processList(tenant string, sysTenant bool, format query.ProcessListFormat) ([]*status.Session, error) {
 	if sysTenant {
-		return s.sessionMgr.GetAllStatusSessions(), nil
+		return s.sessionMgr.GetAllStatusSessions(format), nil
 	}
-	return s.sessionMgr.GetStatusSessionsByTenant(tenant), nil
+	return s.sessionMgr.GetStatusSessionsByTenant(tenant, format), nil
 }
 
 func copyKeys(src [][]byte) [][]byte {

@@ -61,6 +61,7 @@ var debugInstructionNames = map[vm.OpType]string{
 	vm.Minus:                   "minus",
 	vm.Intersect:               "intersect",
 	vm.IntersectAll:            "intersect all",
+	vm.MinusAll:                "except all",
 	vm.UnionAll:                "union all",
 	vm.HashBuild:               "hash build",
 	vm.IndexBuild:              "index build",

@@ -184,6 +184,35 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 	return newCheckResultWithSuccess(0)
 }
 
+// Reserve the first six LIKE signatures for released plans. Bind new
+// expressions to distinct overload IDs without changing the SQL function ID.
+func makeLikeOperator() FuncNew {
+	makeOverloads := func(newOp func() executeLogicOfOverload) []overload {
+		overloads := make([]overload, 0, 6)
+		for _, withEscape := range []bool{false, true} {
+			for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
+				args := []types.T{oid, oid}
+				if withEscape {
+					args = append(args, types.T_varchar)
+				}
+				overloads = append(overloads, overload{
+					overloadId: len(overloads),
+					args:       args,
+					retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+					newOp:      newOp,
+				})
+			}
+		}
+		return overloads
+	}
+	return versionedBuiltin(FuncNew{
+		functionId: LIKE,
+		class:      plan.Function_STRICT,
+		layout:     BINARY_LOGICAL_OPERATOR,
+		Overloads:  makeOverloads(func() executeLogicOfOverload { return newOpBuiltInRegexp().legacyLikeFn }),
+	}, makeOverloads(func() executeLogicOfOverload { return newOpBuiltInRegexp().likeFn }))
+}
+
 var supportedOperators = []FuncNew{
 	// operator `=`
 	// return true if a = b, return false if a != b, return null if one of a and b is null
@@ -615,96 +644,7 @@ var supportedOperators = []FuncNew{
 	},
 
 	// operator `like`
-	{
-		functionId: LIKE,
-		class:      plan.Function_STRICT,
-		layout:     BINARY_LOGICAL_OPERATOR,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args: []types.T{
-					types.T_char,
-					types.T_char,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-			{
-				overloadId: 1,
-				args: []types.T{
-					types.T_varchar,
-					types.T_varchar,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-			{
-				overloadId: 2,
-				args: []types.T{
-					types.T_text,
-					types.T_text,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-			{
-				overloadId: 3,
-				args: []types.T{
-					types.T_char,
-					types.T_char,
-					types.T_varchar,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-			{
-				overloadId: 4,
-				args: []types.T{
-					types.T_varchar,
-					types.T_varchar,
-					types.T_varchar,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-			{
-				overloadId: 5,
-				args: []types.T{
-					types.T_text,
-					types.T_text,
-					types.T_varchar,
-				},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().likeFn
-				},
-			},
-		},
-	},
+	makeLikeOperator(),
 
 	// operator `in`
 	{

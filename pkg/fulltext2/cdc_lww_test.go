@@ -288,6 +288,17 @@ func TestDirtyVsCompactedScoreParity(t *testing.T) {
 			}
 		}
 	}
+
+	// Pure MUST uses the same live DF even when its rarest posting drives the walk.
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		query := []byte("+x +y +x")
+		want, err := compacted.SearchQuery(query, true, ParserDefault, algo, 10, nil)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []any{int64(1), int64(2)}, resultIDs(want))
+		got, err := dirty.SearchQuery(query, true, ParserDefault, algo, 10, nil)
+		require.NoError(t, err)
+		require.Equal(t, resultScoreBits(want), resultScoreBits(got))
+	}
 }
 
 // TestBuilderSetDocReplace pins the LWW primitive: SetDoc REPLACES a pk's terms (not
