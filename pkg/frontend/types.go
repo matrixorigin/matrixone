@@ -1579,11 +1579,14 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 		return ses.secureFilePriv(), nil
 	}
 	name = canonicalSystemVariableName(name)
-	if name == "warning_count" {
+	if name == "warning_count" || name == "error_count" {
 		ses.mu.Lock()
 		defer ses.mu.Unlock()
 		if ses.errInfo == nil {
 			return uint64(0), nil
+		}
+		if name == "error_count" {
+			return ses.errInfo.previousErrorTotal, nil
 		}
 		return ses.errInfo.previousTotal, nil
 	}
