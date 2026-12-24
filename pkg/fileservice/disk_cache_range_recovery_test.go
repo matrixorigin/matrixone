@@ -460,7 +460,7 @@ func TestBufferedRangeRecoveryLifecycle(t *testing.T) {
 				fill := fs.diskCache.newFill("object", 0, size, fs.source("object"))
 				fill.readStarted = true
 				fill.setContext(ctx)
-				got, err := fs.diskCache.registerFill(ctx, fill, false)
+				got, err := fs.diskCache.registerFill(ctx, fill)
 				require.NoError(t, err)
 				require.Same(t, fill, got)
 				release := sync.OnceFunc(fill.release)
@@ -979,7 +979,7 @@ func TestBufferedRangeDeleteBeforeFirstAdmission(t *testing.T) {
 	p := fs.diskCache.newFill("object", 0, size, fs.source("object"))
 	p.readStarted = true
 	p.setContext(ctx)
-	got, err := fs.diskCache.registerFill(ctx, p, false)
+	got, err := fs.diskCache.registerFill(ctx, p)
 	require.NoError(t, err)
 	require.Same(t, p, got)
 	defer p.release()
@@ -1095,4 +1095,26 @@ func TestBufferedRangeKnownLengthNeedsNoTailRead(t *testing.T) {
 	require.Equal(t, data, string(buf))
 	require.EqualValues(t, 1, reads.Load())
 	require.Zero(t, heldRoom(g))
+}
+
+func TestExactReadRechecksCacheAtFillRegistration(t *testing.T) {
+	fs, _, data := newPrefetchRangeFS(t, 0, 64)
+	d := fs.diskCache
+	ctx := t.Context()
+	// A reader plans an exact miss. A peer publishes a containing range
+	// and retires before the reader takes the registration lock.
+	p := d.ownFill(ctx, fillRead{filePath: "object", src: fs.source("object")}, 1, 5)
+	require.NotNil(t, p)
+	defer p.cancel()
+	require.NoError(t, d.Update(ctx, &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 64, Data: data[:64]}}}, false))
+	got, err := d.registerFill(ctx, p)
+	require.NoError(t, err)
+	if got == p {
+		p.finish(nil)
+		p.release()
+	}
+	require.True(t, got == nil, "registered a redundant download")
+	b, ok := d.cachedBytes(ctx, "object", 1, 5)
+	require.True(t, ok)
+	require.Equal(t, data[1:5], b)
 }
