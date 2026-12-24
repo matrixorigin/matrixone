@@ -232,7 +232,7 @@ func runTestWithQueryService(t *testing.T, cn metadata.CNService, fs fileservice
 				}
 				sessions := make([]*status.Session, 0, len(ss))
 				for _, ses := range ss {
-					sessions = append(sessions, ses.StatusSession())
+					sessions = append(sessions, ses.StatusSession(req.ShowProcessListRequest.Format))
 				}
 				resp.ShowProcessListResponse = &pb.ShowProcessListResponse{
 					Sessions: sessions,

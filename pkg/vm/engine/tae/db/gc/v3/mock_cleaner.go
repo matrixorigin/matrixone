@@ -159,7 +159,8 @@ func (c *MockCleaner) ISCPTables() (map[uint64]types.TS, error) {
 	return nil, nil
 }
 
-func (c *MockCleaner) SetBackupProtection(protectedTS types.TS) {
+func (c *MockCleaner) SetBackupProtection(protectedTS types.TS) error {
+	return nil
 }
 
 func (c *MockCleaner) UpdateBackupProtection(protectedTS types.TS) {

@@ -276,6 +276,9 @@ insert into fk_check_child values (10, 1, 5), (20, 2, 10);
 update fk_check_parent set id = case id when 1 then 6 else 4 end;
 select * from fk_check_parent order by id;
 select * from fk_check_child force index(idx_fk_check_pid) where pid in (1, 2, 4, 6) order by id;
+-- The plain UPDATE reaches the child CHECK. IGNORE on a cascading key
+-- must fail before execution because it can skip the parent update.
+update fk_check_parent set id = 6 where id = 1;
 update ignore fk_check_parent set id = 6 where id = 1;
 update fk_check_parent p join update_peer u on p.id = u.id set p.id = 6;
 select * from fk_check_parent order by id;

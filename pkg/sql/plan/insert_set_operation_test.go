@@ -35,6 +35,7 @@ func TestDirectInsertSetOperationSources(t *testing.T) {
 		{name: "union distinct", operator: "union", nodeType: planpb.Node_UNION},
 		{name: "intersect", operator: "intersect", nodeType: planpb.Node_INTERSECT},
 		{name: "intersect all", operator: "intersect all", nodeType: planpb.Node_INTERSECT_ALL},
+		{name: "except all", operator: "except all", nodeType: planpb.Node_MINUS_ALL},
 		{name: "except", operator: "except", nodeType: planpb.Node_MINUS},
 		{name: "minus", operator: "minus", nodeType: planpb.Node_MINUS},
 	}

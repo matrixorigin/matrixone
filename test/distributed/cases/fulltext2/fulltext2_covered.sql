@@ -105,4 +105,52 @@ select id, tag from cs where match(body) against('fox') and tag = 'active' order
 select id, tag from cs where match(body) against('fox') and tag like 'Act%' order by match(body) against('fox') desc, id; -- only id 1
 drop table cs;
 
+-- Compare both score pages against the complete ranking, including exact FLOAT scores.
+set ft2_relevancy_algorithm = 'BM25';
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id;
+-- Covered search keeps two candidates. The SQL sort still owns the page.
+explain select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+-- The PK lookup needs LIMIT + OFFSET candidates, with OFFSET applied only once.
+explain select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+-- The fourth score ties. Only the secondary key selects id 6 over id 3.
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id desc limit 4;
+-- Residual and score-range checks must run before truncation.
+select id, category, match(body) against('fox') as score from docs where match(body) against('fox') and category = 'food' order by score desc limit 1;
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) and match(body) against('fox quick' in boolean mode) < 0.1 order by score desc limit 1;
+select id, match(body) against('fox') as score from docs where match(body) against('fox') order by score desc limit 0;
+-- Rebind the same prepared statement with different page sizes.
+prepare ft_page from 'select id, category, match(body) against(''fox quick'' in boolean mode) as score from docs where match(body) against(''fox quick'' in boolean mode) order by score desc limit ?';
+set @k = 1;
+execute ft_page using @k;
+set @k = 2;
+execute ft_page using @k;
+deallocate prepare ft_page;
+
+-- The first two scores differ by one float32 ULP. Reordering the three
+-- contributions swaps their IDs. Compare each page with the unbounded sort.
+create table close_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into close_scores values (1,'fox red red red',11,11),(2,'cat dog fox fox',22,22),(3,'cat dog dog fox',33,33),(4,'cat dog red red',44,44);
+create fulltext2 index ft_close on close_scores(body) include(tag);
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc, id;
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1;
+select id, extra, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1 offset 1;
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc, id;
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1 offset 1;
+select id, extra, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1;
+prepare ft_terms from 'select id, extra, match(body) against(? in bm25 mode) as score from close_scores where match(body) against(? in bm25 mode) order by score desc limit 1';
+set @terms = 'cat dog fox';
+execute ft_terms using @terms, @terms;
+deallocate prepare ft_terms;
+drop table close_scores;
+
+-- Reversing weighted operands can change the low bit on machines with fused multiply-add.
+create table weighted_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into weighted_scores values (1,'dog red',11,11),(2,'cat dog',22,22),(3,'red red',33,33);
+create fulltext2 index ft_weight on weighted_scores(body) include(tag);
+select id, tag, match(body) against('<cat dog' in boolean mode) as score from weighted_scores where match(body) against('<cat dog' in boolean mode) order by score desc limit 1;
+select id, extra, match(body) against('cat >dog' in boolean mode) as score from weighted_scores where match(body) against('cat >dog' in boolean mode) order by score desc limit 1;
+drop table weighted_scores;
+
 drop database fulltext2_covered;
