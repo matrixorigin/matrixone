@@ -1686,6 +1686,10 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	oldNoUnsignedSubtraction := false
 	oldOptimizerHints := ""
 	oldTimeZone := ses.GetTimeZone()
+	oldUpdateChangedRows := false
+	if name == "mo_update_changed_rows" {
+		oldUpdateChangedRows = ses.updateChangedRows()
+	}
 	var oldForeignKeyChecks any
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
@@ -1720,6 +1724,11 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		ses.cleanCache()
 	}
 	if name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
+		ses.cleanCache()
+	}
+	// Cached text UPDATE plans fix the change-count projection at planning.
+	// Prepared statements keep their PREPARE-time mode separately.
+	if name == "mo_update_changed_rows" && oldUpdateChangedRows != ses.updateChangedRows() {
 		ses.cleanCache()
 	}
 	if name == "foreign_key_checks" && oldForeignKeyChecks != val {
