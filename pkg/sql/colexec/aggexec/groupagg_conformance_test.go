@@ -662,7 +662,7 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		for start := 0; start < conformanceRows; start += hashmap.UnitLimit {
 			unit := fewGroups[start:min(start+hashmap.UnitLimit, conformanceRows)]
 			if filler, ok := counted.(RowCountFiller); ok && TakesRowCounts(counted) {
-				require.True(t, CountGroupRows(&counts, unit))
+				require.True(t, CountGroupRows(&counts, unit, RowCountGroups))
 				require.NoError(t, filler.BatchFillCounted(start, unit, args, &counts))
 			} else {
 				require.NoError(t, counted.BatchFill(start, unit, args))

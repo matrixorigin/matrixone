@@ -1144,7 +1144,7 @@ func (group *Group) rowCounts(groups []uint64, ngroups int) *[aggexec.RowCountSl
 			takers++
 		}
 	}
-	if takers < 2 || !aggexec.CountGroupRows(&group.ctr.rowCounts, groups) {
+	if takers < 2 || !aggexec.CountGroupRows(&group.ctr.rowCounts, groups, ngroups) {
 		return nil
 	}
 	return &group.ctr.rowCounts
