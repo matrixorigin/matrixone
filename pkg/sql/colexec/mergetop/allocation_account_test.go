@@ -27,7 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testexpr"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -122,7 +122,7 @@ func finalizeMergeTopTestAllocation(
 
 func newAccountedMergeTop(limit uint64) *MergeTop {
 	return &MergeTop{
-		Limit: plan2.MakePlan2Uint64ConstExprWithType(limit),
+		Limit: testexpr.Uint64(limit),
 		Fs: []*plan.OrderBySpec{{
 			Expr: newExpression(0),
 		}},
@@ -185,12 +185,7 @@ func TestAccountedMergeTopResidentLifecycle(t *testing.T) {
 
 func TestAccountedMergeTopComputedOrderExpression(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	orderExpr, err := plan2.BindFuncExprImplByPlanExpr(
-		proc.Ctx,
-		"+",
-		[]*plan.Expr{newExpression(0), plan2.MakePlan2Int64ConstExprWithType(0)},
-	)
-	require.NoError(t, err)
+	orderExpr := testexpr.Func(t, proc.Ctx, "+", newExpression(0), testexpr.Int64(0))
 	op := newAccountedMergeTop(2)
 	op.Fs[0].Expr = orderExpr
 	state := installMergeTopTestAllocation(t, op, 64<<20, nil)
