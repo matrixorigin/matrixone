@@ -16,8 +16,10 @@ package frontend
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +54,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	plan0 "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
@@ -84,6 +87,238 @@ func mockRecordStatement(ctx context.Context) (context.Context, *gostub.Stubs) {
 		return ctx, nil
 	})
 	return ctx, stubs
+}
+
+func TestSessionTimestampToUnixNano(t *testing.T) {
+	maximum := float64(math.MaxInt64) / 1e9
+	for _, tc := range []struct {
+		name    string
+		seconds float64
+		want    int64
+	}{
+		{"whole", 1704067200, 1704067200000000000},
+		{"one_microsecond", 1704067200.000001, 1704067200000001000},
+		{"fraction_123456", 1704067200.123456, 1704067200123456000},
+		{"fraction_125000", 1704067200.125, 1704067200125000000},
+		{"fraction_250000", 1704067200.25, 1704067200250000000},
+		{"fraction_375000", 1704067200.375, 1704067200375000000},
+		{"fraction_500000", 1704067200.5, 1704067200500000000},
+		{"fraction_625000", 1704067200.625, 1704067200625000000},
+		{"fraction_750000", 1704067200.75, 1704067200750000000},
+		{"fraction_875000", 1704067200.875, 1704067200875000000},
+		{"fraction_999999", 1704067200.999999, 1704067200999999000},
+		{"zero", 0, 0},
+		{"smallest_positive", math.SmallestNonzeroFloat64, 0},
+		{"below_half_microsecond", math.Nextafter(0.0000005, 0), 0},
+		{"half_microsecond_even_down", 0.0000005, 0},
+		{"above_half_microsecond", math.Nextafter(0.0000005, 1), 1000},
+		{"half_microsecond_even_up", 0.0000015, 2000},
+		{"binary_half_even_down", 1.0078125, 1007812000},
+		{"binary_half_even_up", 1.0234375, 1023438000},
+		{"below_whole_second", math.Nextafter(1, 0), 999999000},
+		{"fraction_does_not_carry", 1.9999999, 1999999000},
+		{"maximum_whole", 9223372036, 9223372036000000000},
+		{"below_maximum", math.Nextafter(maximum, 0), 9223372036854774000},
+		{"maximum", maximum, 9223372036854775000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sessionTimestampToUnixNano(tc.seconds)
+			require.Equal(t, tc.want, got)
+			require.Zero(t, got%int64(time.Microsecond))
+			require.GreaterOrEqual(t, got, int64(0))
+		})
+	}
+}
+
+func TestSessionTimestampConversionDomain(t *testing.T) {
+	variable := gSysVarsDefs["timestamp"]
+	maximum := float64(math.MaxInt64) / 1e9
+	for _, value := range []float64{0, math.SmallestNonzeroFloat64, maximum} {
+		converted, err := variable.Type.Convert(value)
+		require.NoError(t, err)
+		require.Equal(t, value, converted)
+	}
+	for _, value := range []float64{-1, math.NaN(), math.Inf(-1), math.Inf(1), math.Nextafter(maximum, math.Inf(1))} {
+		_, err := variable.Type.Convert(value)
+		require.Error(t, err)
+	}
+}
+
+func TestStatementUnixTimeNanoAndOverrideHelpers(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+
+	// Cover every numeric/non-numeric branch in sessionTimestampOverrideValue.
+	for _, tc := range []struct {
+		raw      any
+		want     float64
+		override bool
+	}{
+		{float64(1704067200.125), 1704067200.125, true},
+		{float32(1704067200), float64(float32(1704067200)), true},
+		{int64(1704067200), 1704067200, true},
+		{uint64(1704067200), 1704067200, true},
+		{float64(0), 0, false},
+		{int64(-5), 0, false},
+		{"invalid", 0, false},
+		{nil, 0, false},
+	} {
+		got, ok := sessionTimestampOverrideValue(tc.raw)
+		require.Equal(t, tc.override, ok)
+		require.Equal(t, tc.want, got)
+	}
+
+	// Nil session and empty session gracefully return wall clock.
+	var nilSes *Session
+	_, ok := nilSes.rawSessionTimestampOverride()
+	require.False(t, ok)
+	before := time.Now().UnixNano()
+	require.GreaterOrEqual(t, statementUnixTimeNano(nil, nil), before)
+
+	ses, _ := newScalarSQLTestSession(t, 705)
+	ses.SetTenantInfo(getDefaultAccount())
+	ses.proc.Base.UnixTime = 0
+	live := ses.currentTimestampSysVar()
+	require.GreaterOrEqual(t, live, float64(before/int64(time.Microsecond))/1e6-1)
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", 1704067200.125))
+	require.Equal(t, int64(1704067200125000000), statementUnixTimeNano(ses, nil))
+
+	// Staged multi-assignment overlay takes precedence for both override and reset.
+	stagedOverride := &ExecCtx{setVariables: &setVariableOverlay{session: map[string]any{"timestamp": 1700000000.123456}}}
+	require.Equal(t, int64(1700000000123456000), statementUnixTimeNano(ses, stagedOverride))
+
+	beforeReset := time.Now().UnixNano()
+	stagedReset := &ExecCtx{setVariables: &setVariableOverlay{session: map[string]any{"timestamp": float64(0)}}}
+	gotReset := statementUnixTimeNano(ses, stagedReset)
+	require.GreaterOrEqual(t, gotReset, beforeReset)
+
+	// backSession walks parentBackSession chain to upstream override and executes via doComQueryInBack.
+	parentBack := &backSession{feSessionImpl: feSessionImpl{upstream: ses}}
+	nestedBack := &backSession{parentBackSession: parentBack, procedure: &procedureExecutionScope{}}
+	require.Equal(t, int64(1704067200125000000), statementUnixTimeNano(nestedBack, nil))
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", float64(0)))
+	require.GreaterOrEqual(t, statementUnixTimeNano(nestedBack, nil), beforeReset)
+
+	// Exercise doComQueryInBack procedure timestamp path end-to-end.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", 1704067200.25))
+	getPu(ses.GetService()).StorageEngine = ses.GetTxnHandler().GetStorage()
+	be := ses.GetBackgroundExec(ctx).(*backExec)
+	defer be.Close()
+	be.backSes.procedure = &procedureExecutionScope{}
+	require.NoError(t, be.Exec(ctx, "select unix_timestamp()"))
+	results := be.GetExecResultSet()
+	require.Len(t, results, 1)
+	gotUnix, err := results[0].(ExecResult).GetInt64(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1704067200), gotUnix)
+
+	// Cover latched unoverriddenUnixTime overlay + nil-session fallback + migration decode/range errors.
+	latchedNano := int64(1750000123456000000)
+	stagedLatched := &ExecCtx{setVariables: &setVariableOverlay{
+		session:              map[string]any{"timestamp": float64(0)},
+		unoverriddenUnixTime: latchedNano,
+	}}
+	require.Equal(t, latchedNano, statementUnixTimeNano(ses, stagedLatched))
+	ses.GetTxnCompileCtx().SetExecCtx(stagedLatched)
+	resolvedLatched, err := ses.GetTxnCompileCtx().ResolveVariable("timestamp", true, false)
+	require.NoError(t, err)
+	require.Equal(t, 1750000123.456, resolvedLatched)
+	require.GreaterOrEqual(t, currentStatementTimestampSysVar(nil, nil), float64(beforeReset/int64(time.Microsecond))/1e6-1)
+
+	// Old proxy without snapshot support refuses transfer after session timestamp was reset too.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "timestamp", float64(0)))
+	_, err = exportMigrationSnapshot(ses, false)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+
+	// Cover evaluateStoredProcedureExprMode seeding and restoring proc.Base.UnixTime.
+	callerStale := int64(1750000000111000000)
+	ses.proc.Base.UnixTime = callerStale
+	ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses, proc: ses.proc})
+	scopes := []map[string]interface{}{{}}
+	typeScopes := []map[string]plan.Type{{}}
+	interp := &Interpreter{
+		ctx:          ctx,
+		ses:          ses,
+		bh:           be,
+		varScope:     &scopes,
+		varTypeScope: &typeScopes,
+		procedure:    be.backSes.procedure,
+	}
+	parsedExprStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select unix_timestamp()", 1)
+	require.NoError(t, err)
+	defer parsedExprStmt.Free()
+	exprVal, err := interp.evaluateStoredProcedureExpr(parsedExprStmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, nil)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, exprVal.(int64), beforeReset/int64(time.Second))
+	require.Equal(t, callerStale, ses.proc.Base.UnixTime)
+
+	// Cover multi-assignment SET staging an unoverridden timestamp reset.
+	sesStage, wireStage := newScalarSQLTestSession(t, 708)
+	scalarSQL(t, sesStage, wireStage, "set timestamp = 1700000000")
+	scalarSQL(t, sesStage, wireStage, "set timestamp = 0, @same = (floor(@@timestamp) = unix_timestamp())")
+	requireScalarText(t, scalarSQL(t, sesStage, wireStage, "select @same"), "1")
+
+	// Cover latchUnoverriddenStatementUnixTime and beginProcedureStatementClock guard paths.
+	gotZero, restoreZero := latchUnoverriddenStatementUnixTime(ses, nil)
+	require.Zero(t, gotZero)
+	restoreZero()
+
+	ecNoProc := &ExecCtx{reqCtx: ctx, ses: ses}
+	latchedLive, restoreLive := latchUnoverriddenStatementUnixTime(ses, ecNoProc)
+	require.GreaterOrEqual(t, latchedLive, beforeReset)
+	reentrant, restoreReentrant := latchUnoverriddenStatementUnixTime(ses, ecNoProc)
+	require.Equal(t, latchedLive, reentrant)
+	restoreReentrant()
+	require.Equal(t, latchedLive, ecNoProc.statementUnixTime)
+	restoreLive()
+	require.Zero(t, ecNoProc.statementUnixTime)
+
+	nilExecBack := &backSession{
+		feSessionImpl: feSessionImpl{txnCompileCtx: &TxnCompilerContext{}},
+		procedure:     &procedureExecutionScope{},
+	}
+	nilExecInterp := &Interpreter{ses: nilExecBack, bh: be}
+	restoreNilExec := nilExecInterp.beginProcedureStatementClock()
+	require.False(t, nilExecInterp.statementClockActive)
+	restoreNilExec()
+
+	nilProcBack := &backSession{
+		feSessionImpl: feSessionImpl{txnCompileCtx: &TxnCompilerContext{execCtx: &ExecCtx{}}},
+		procedure:     &procedureExecutionScope{},
+	}
+	nilProcInterp := &Interpreter{ses: nilProcBack, bh: be}
+	restoreNilProc := nilProcInterp.beginProcedureStatementClock()
+	require.False(t, nilProcInterp.statementClockActive)
+	restoreNilProc()
+
+	// Corrupted or out-of-range migration snapshot payloads fail closed on Migrate.
+	stubSeededRoleRuleCache(t)
+	badDst, _ := newScalarSQLTestSession(t, 709)
+	badDst.SetTenantInfo(getDefaultAccount())
+	defer badDst.SetTenantInfo(nil)
+	badDst.ruleCache = &roleRuleCache{}
+	role := migrationRoleState(badDst)
+	corruptPayload := append(bytes.Clone(migrationSnapshotTimestampPrefix), []byte("corrupt")...)
+	err = Migrate(ctx, badDst, &query.MigrateConnToRequest{
+		ConnID:          709,
+		RoleState:       role,
+		UserDefinedVars: corruptPayload,
+	})
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+
+	var invalidSnapBuf bytes.Buffer
+	invalidSnapBuf.Write(migrationSnapshotTimestampPrefix)
+	require.NoError(t, gob.NewEncoder(&invalidSnapBuf).Encode(migrationSnapshot{
+		AccessMode:        tree.ACCESS_MODE_READ_WRITE,
+		TimestampOverride: -5,
+	}))
+	err = Migrate(ctx, badDst, &query.MigrateConnToRequest{
+		ConnID:          709,
+		RoleState:       role,
+		UserDefinedVars: invalidSnapBuf.Bytes(),
+	})
+	require.Error(t, err)
 }
 
 func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {

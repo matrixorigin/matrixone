@@ -1014,7 +1014,17 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 			if isGlobalVar {
 				variables = staged.global
 			}
-			if value, ok := variables[canonicalSystemVariableName(varName)]; ok {
+			canonical := canonicalSystemVariableName(varName)
+			if value, ok := variables[canonical]; ok {
+				if !isGlobalVar && canonical == "timestamp" {
+					if seconds, overridden := sessionTimestampOverrideValue(value); overridden {
+						return seconds, nil
+					}
+					if staged.unoverriddenUnixTime > 0 {
+						return unixNanoToTimestampSysVar(staged.unoverriddenUnixTime), nil
+					}
+					return currentStatementTimestampSysVar(tcc.execCtx, tcc.GetSession()), nil
+				}
 				return value, nil
 			}
 		}

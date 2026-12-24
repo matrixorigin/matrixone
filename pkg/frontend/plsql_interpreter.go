@@ -60,9 +60,10 @@ type Interpreter struct {
 	argsType     map[string]plan.Type         // declared SQL type for every parameter
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
-	lastAffectedRows    int64
-	initialAffectedRows int64
-	procedure           *procedureExecutionScope
+	lastAffectedRows     int64
+	initialAffectedRows  int64
+	procedure            *procedureExecutionScope
+	statementClockActive bool
 }
 
 func (interpreter *Interpreter) activateProcedure() {
@@ -124,12 +125,38 @@ func (interpreter *Interpreter) evaluateStoredProcedureDoExpr(e tree.Expr) (inte
 	return interpreter.evaluateStoredProcedureExprMode(e, nil, false)
 }
 
+func (interpreter *Interpreter) beginProcedureStatementClock() func() {
+	if interpreter.statementClockActive {
+		return func() {}
+	}
+	back, ok := interpreter.bh.(*backExec)
+	if !ok || back.backSes == nil || back.backSes.procedure == nil || interpreter.ses == nil {
+		return func() {}
+	}
+	txnCompileCtx := interpreter.ses.GetTxnCompileCtx()
+	if txnCompileCtx == nil || txnCompileCtx.execCtx == nil {
+		return func() {}
+	}
+	proc := txnCompileCtx.GetProcess()
+	if proc == nil || proc.Base == nil {
+		return func() {}
+	}
+	prevUnixTime := proc.Base.UnixTime
+	proc.Base.UnixTime = statementUnixTimeNano(interpreter.ses, nil)
+	interpreter.statementClockActive = true
+	return func() {
+		interpreter.statementClockActive = false
+		proc.Base.UnixTime = prevUnixTime
+	}
+}
+
 func (interpreter *Interpreter) evaluateStoredProcedureExprMode(e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	ctx := interpreter.storedProcedureContext()
 	interpreter.ctx = ctx
 	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
 		ctx = context.WithValue(ctx, procedureSQLModeKey{}, back.backSes.procedure)
 	}
+	defer interpreter.beginProcedureStatementClock()()
 	return interpreter.evaluateExprInContextMode(ctx, e, targetType, allowUnresolvedString)
 }
 
@@ -709,6 +736,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		// bare-identifier string fallback. Discarding a value must not create
 		// a visible SELECT result.
 		interpreter.resetProcedureDiagnostics()
+		defer interpreter.beginProcedureStatementClock()()
 		for _, item := range st.Exprs {
 			value, err := interpreter.evaluateStoredProcedureDoExpr(item.Expr)
 			if err != nil {
@@ -737,6 +765,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 
 func (interpreter *Interpreter) setVariables(assignments []*tree.VarAssignmentExpr) error {
 	interpreter.ensureVariableScopes()
+	defer interpreter.beginProcedureStatementClock()()
 	owner := upstreamUserSession(interpreter.ses)
 	staged := &setVariableOverlay{user: make(map[string]*UserDefinedVar)}
 	execCtx := interpreter.ses.GetTxnCompileCtx().execCtx

@@ -436,6 +436,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	typ := types.T_text.ToType()
+	if astExpr.System && strings.EqualFold(astExpr.Name, "timestamp") {
+		typ = types.T_float64.ToType()
+	}
 	var boundKind vector.PrepareParamKind
 	var frozen bool
 	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {

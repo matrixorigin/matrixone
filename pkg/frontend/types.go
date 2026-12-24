@@ -929,7 +929,10 @@ type ExecCtx struct {
 	selectExecutionLimit   *selectExecutionLimit
 	prepareStmt            *PrepareStmt
 	setVariables           *setVariableOverlay
-	runResult              *util.RunResult
+	// Latched unoverridden wall-clock timestamp shared across all scalar
+	// expressions evaluated by one owning SET or DO statement.
+	statementUnixTime int64
+	runResult         *util.RunResult
 	// Authorization uses a statement view independently of an old user SI transaction.
 	authorizationMu             sync.Mutex
 	authorizationSnapshot       timestamp.Timestamp
@@ -966,6 +969,8 @@ type ExecCtx struct {
 	input           *UserInput
 	//In the session migration, skip the response to the client
 	inMigration bool
+	// Skip replaying SET timestamp when a migration snapshot owns its state.
+	migrationSkipTimestamp bool
 	// Non-nil only during SET journal replay. Stage CN-wide side effects
 	// here while subsequent statements read the new session values.
 	migrationRuntimeVars map[string]any
@@ -1014,6 +1019,8 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.selectExecutionLimit = nil
 	execCtx.prepareStmt = nil
 	execCtx.setVariables = nil
+	execCtx.statementUnixTime = 0
+	execCtx.migrationSkipTimestamp = false
 	execCtx.runResult = nil
 	execCtx.rootSQLOverride = nil
 	execCtx.stmt = nil
@@ -1587,6 +1594,12 @@ func (ses *Session) GetSessionSysVar(name string) (interface{}, error) {
 		}
 		return ses.errInfo.previousTotal, nil
 	}
+	if name == "timestamp" {
+		if seconds, overridden := ses.rawSessionTimestampOverride(); overridden {
+			return seconds, nil
+		}
+		return ses.currentTimestampSysVar(), nil
+	}
 	if _, ok := gSysVarsDefs[name]; !ok {
 		return nil, moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 	}
@@ -1696,6 +1709,12 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	}
 
 	ses.sessionVariablesForWrite().Set(name, val)
+	if name == "timestamp" {
+		ses.hasTimestampSet.Store(true)
+		if _, overridden := sessionTimestampOverrideValue(val); !overridden && ses.proc != nil && ses.proc.Base != nil {
+			ses.proc.Base.UnixTime = time.Now().UnixNano()
+		}
+	}
 	if name == "transaction_isolation" {
 		ses.isolationExplicit.Store(true)
 	}
@@ -1747,6 +1766,24 @@ func (ses *Session) sessionVariablesForWrite() *SystemVariables {
 		ses.sesSysVars = ses.gSysVars.Clone()
 	}
 	return ses.sesSysVars
+}
+
+func (ses *Session) rawSessionTimestampOverride() (float64, bool) {
+	if ses == nil || ses.sesSysVars == nil {
+		return 0, false
+	}
+	return sessionTimestampOverrideValue(ses.sesSysVars.Get("timestamp"))
+}
+
+func (ses *Session) currentTimestampSysVar() float64 {
+	unixNano := int64(0)
+	if ses != nil && ses.proc != nil && ses.proc.Base != nil {
+		unixNano = ses.proc.Base.UnixTime
+	}
+	if unixNano <= 0 {
+		unixNano = time.Now().UnixNano()
+	}
+	return unixNanoToTimestampSysVar(unixNano)
 }
 
 func validateTimeoutLimits(ctx context.Context, ses *Session, name string, val interface{}) error {

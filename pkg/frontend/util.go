@@ -288,10 +288,11 @@ func evalScalarExpression(
 
 	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
-		reqCtx:       execCtx.reqCtx,
-		ses:          ses,
-		remapDb:      execCtx.remapDb,
-		setVariables: execCtx.setVariables,
+		reqCtx:            execCtx.reqCtx,
+		ses:               ses,
+		remapDb:           execCtx.remapDb,
+		setVariables:      execCtx.setVariables,
+		statementUnixTime: execCtx.statementUnixTime,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
