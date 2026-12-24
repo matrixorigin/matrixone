@@ -440,7 +440,7 @@ func (s *Segment) visitPhraseUntil(slots []phraseSlot, stop func() bool, visit f
 	uncertainAnchor := false
 	for i, sl := range slots {
 		if sl.star {
-			c := s.newPrefixSlotCursor(sl.term)
+			c := s.newPrefixSlotCursorUntil(sl.term, stop)
 			if c.wide {
 				wide := s.newWidePrefixCursor(sl.term, c.terms)
 				if wide.df == 0 {
@@ -526,7 +526,7 @@ nextDoc:
 			// positions can make TF depend on the legacy (true-DF) anchor.
 			if uncertainAnchor && hasDuplicatePhrasePositions(rc.positions(), probes) {
 				uncertainAnchor = false
-				positionAnchor = s.phrasePositionAnchor(cursors)
+				positionAnchor = s.phrasePositionAnchor(cursors, stop)
 				if positionAnchor != 0 {
 					tf = countAlignedPhrase(cursors, positionAnchor, probes)
 				}
@@ -573,14 +573,17 @@ func hasDuplicatePositions(positions []int32) bool {
 // phrasePositionAnchor recovers the materializing evaluator's anchor for the
 // unusual case of duplicate positions and uncertain prefix union cardinality.
 // The document intersection still runs in estimated-DF order.
-func (s *Segment) phrasePositionAnchor(cursors []phraseCursorSlot) int {
+func (s *Segment) phrasePositionAnchor(cursors []phraseCursorSlot, stop func() bool) int {
 	best, bestDF := 0, math.MaxInt
 	for i, c := range cursors {
 		df := c.df
 		if _, narrow := c.phraseDocCursor.(*prefixSlotCursor); narrow {
-			prefix := s.newPrefixSlotCursor(c.slot.term)
+			prefix := s.newPrefixSlotCursorUntil(c.slot.term, stop)
 			df = 0
 			for prefix.currentDoc() != math.MaxInt64 {
+				if stop != nil && stop() {
+					return 0
+				}
 				df++
 				prefix.advance()
 			}

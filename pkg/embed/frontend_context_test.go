@@ -315,8 +315,9 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 				defer rows.Close()
 				var got []string
 				for rows.Next() {
-					var name, created, modified, level, account, database, table, length, unit string
-					require.NoError(t, rows.Scan(&name, &created, &modified, &level, &account, &database, &table, &length, &unit))
+					var name, created, modified, level, account, database, table, length, unit, creator string
+					require.NoError(t, rows.Scan(&name, &created, &modified, &level, &account, &database, &table, &length, &unit, &creator))
+					require.Equal(t, "pitr_scope_regression", creator)
 					got = append(got, name+":"+level+":"+account+":"+database+":"+table+":"+length+":"+unit)
 				}
 				require.NoError(t, rows.Err())

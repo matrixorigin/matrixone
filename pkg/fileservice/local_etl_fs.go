@@ -454,34 +454,46 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 		}
 		defer f.Close()
 
-		entries, err := f.ReadDir(-1)
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") && (!includeHidden || strings.HasPrefix(name, localStagePrefix)) {
-				continue
-			}
-			info, ok, err := localDirEntryInfo(nativePath, entry)
-			if err != nil {
+		// Yield bounded directory pages so an admitting consumer can stop
+		// without materializing the remainder of a large directory.
+		for {
+			if err := ctx.Err(); err != nil {
 				yield(nil, err)
 				return
 			}
-			if !ok {
-				continue
+			entries, readErr := f.ReadDir(256)
+			for _, entry := range entries {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") && (!includeHidden || strings.HasPrefix(name, localStagePrefix)) {
+					continue
+				}
+				info, ok, err := localDirEntryInfo(nativePath, entry)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if !ok {
+					continue
+				}
+				if !yield(&DirEntry{
+					Name:  name,
+					IsDir: info.IsDir(),
+					Size:  info.Size(),
+				}, nil) {
+					return
+				}
 			}
-			if !yield(&DirEntry{
-				Name:  name,
-				IsDir: info.IsDir(),
-				Size:  info.Size(),
-			}, nil) {
+			if readErr != nil {
+				if readErr != io.EOF {
+					yield(nil, readErr)
+				}
 				return
 			}
 		}
-
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-
 	}
 }
 
