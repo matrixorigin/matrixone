@@ -15,6 +15,7 @@
 package geo
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -207,4 +208,51 @@ func TestParallelSegmentsWithOverflowingSpan(t *testing.T) {
 	d, ok := CartesianDistance(a, b)
 	require.True(t, ok)
 	require.Equal(t, 2.0, d)
+}
+
+func TestRingMeasureStartAndWinding(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vertices []Coord
+		area     float64
+		center   Coord
+	}{
+		{"lost unit", []Coord{{1e16, 1}, {0, 0}, {1, 0}}, .5, Coord{1e16 / 3., 1. / 3}},
+		{"nonzero rounding", []Coord{{1e16, 1}, {0, 0}, {3, 0}}, 1.5, Coord{(1e16 + 3) / 3., 1. / 3}},
+		{"first moment cancellation", []Coord{{-1e16, 0}, {1e16, 0}, {1, 3}}, 3e16, Coord{1. / 3, 1}},
+		{"overflowing difference", []Coord{{-1e308, 0}, {1e308, 0}, {0, 1e-308}}, 1, Coord{0, 1e-308 / 3.}},
+		{"underflowing moments", []Coord{{0, 0}, {3e-150, 0}, {0, 2e-150}}, 3e-300, Coord{1e-150, 2e-150 / 3.}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for start := range tc.vertices {
+				for _, step := range []int{1, -1} {
+					var r []Coord
+					for i := range tc.vertices {
+						r = append(r, tc.vertices[(start+i*step+3)%3])
+					}
+					for _, ring := range [][]Coord{r, append(r, r[0])} {
+						g := Polygon{Rings: [][]Coord{ring}}
+						require.InEpsilon(t, tc.area*float64(step), ringSignedArea(ring), 1e-14)
+						require.InEpsilon(t, tc.area, CartesianArea(g), 1e-14)
+						c, ok := Centroid(g)
+						require.True(t, ok)
+						require.InDelta(t, tc.center.X, c.X, math.Abs(tc.center.X)*1e-14)
+						require.InDelta(t, tc.center.Y, c.Y, math.Abs(tc.center.Y)*1e-14)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRingMeasuresThinShell(t *testing.T) {
+	// The two large areas nearly cancel. Subtract before rounding.
+	const n = 1 << 30
+	outer := []Coord{{0, 0}, {n, 0}, {n, n}, {0, n}}
+	hole := []Coord{{1, 1}, {n - 1, 1}, {n - 1, n - 1}, {1, n - 1}}
+	g := Polygon{Rings: [][]Coord{outer, hole}}
+	require.Equal(t, float64(4*n-4), CartesianArea(g))
+	c, ok := Centroid(g)
+	require.True(t, ok)
+	require.Equal(t, Coord{n / 2, n / 2}, c)
 }

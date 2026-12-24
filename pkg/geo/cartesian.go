@@ -111,39 +111,6 @@ func Envelope(g Geometry) (bb BBox, ok bool) {
 
 // --- Area -----------------------------------------------------------------
 
-// ringSignedArea returns the signed area of a ring via the shoelace formula.
-// The ring may or may not repeat its first point as the last; both are handled.
-func ringSignedArea(ring []Coord) float64 {
-	n := len(ring)
-	if n < 3 {
-		return 0
-	}
-	// Translate to a local origin before multiplying coordinates: small
-	// rings far from the global origin otherwise lose their area to cancellation.
-	ox, oy := ring[0].X, ring[0].Y
-	sum := 0.0
-	for i := 2; i < n; i++ {
-		xi, yi := ring[i-1].X-ox, ring[i-1].Y-oy
-		xj, yj := ring[i].X-ox, ring[i].Y-oy
-		sum += xi*yj - xj*yi
-	}
-	return sum / 2
-}
-
-func polygonArea(p Polygon) float64 {
-	if len(p.Rings) == 0 {
-		return 0
-	}
-	area := math.Abs(ringSignedArea(p.Rings[0]))
-	for _, hole := range p.Rings[1:] {
-		area -= math.Abs(ringSignedArea(hole))
-	}
-	if area < 0 {
-		return 0
-	}
-	return area
-}
-
 // CartesianArea returns the planar area of g (0 for non-areal geometries).
 func CartesianArea(g Geometry) float64 {
 	switch v := g.(type) {
@@ -658,8 +625,8 @@ func overlap1D(a1, a2, b1, b2 Coord) bool {
 // of the highest-dimension components present (areal, then linear, then
 // puntal). ok is false for empty geometries.
 func Centroid(g Geometry) (Coord, bool) {
-	if cx, cy, w := areaCentroid(g); w != 0 {
-		return Coord{X: cx / w, Y: cy / w}, true
+	if c, ok := surfaceCentroid(g); ok {
+		return c, true
 	}
 	if cx, cy, w := lineCentroid(g); w != 0 {
 		return Coord{X: cx / w, Y: cy / w}, true
@@ -668,62 +635,6 @@ func Centroid(g Geometry) (Coord, bool) {
 		return Coord{X: cx / float64(n), Y: cy / float64(n)}, true
 	}
 	return Coord{}, false
-}
-
-// ringCentroid returns the centroid and signed area of a single ring.
-func ringCentroid(ring []Coord) (cx, cy, area float64) {
-	n := len(ring)
-	if n < 3 {
-		return 0, 0, 0
-	}
-	ox, oy := ring[0].X, ring[0].Y
-	for i := 2; i < n; i++ {
-		xi, yi := ring[i-1].X-ox, ring[i-1].Y-oy
-		xj, yj := ring[i].X-ox, ring[i].Y-oy
-		cross := xi*yj - xj*yi
-		area += cross
-		cx += (xi + xj) * cross
-		cy += (yi + yj) * cross
-	}
-	area /= 2
-	if area == 0 {
-		return 0, 0, 0
-	}
-	cx = ox + cx/(6*area)
-	cy = oy + cy/(6*area)
-	return cx, cy, area
-}
-
-// areaCentroid accumulates the area-weighted centroid contributions of g.
-func areaCentroid(g Geometry) (cx, cy, w float64) {
-	switch v := g.(type) {
-	case Polygon:
-		for idx, ring := range v.Rings {
-			rcx, rcy, a := ringCentroid(ring)
-			weight := math.Abs(a)
-			if idx > 0 {
-				weight = -weight // holes subtract
-			}
-			cx += rcx * weight
-			cy += rcy * weight
-			w += weight
-		}
-	case MultiPolygon:
-		for _, p := range v.Polygons {
-			pcx, pcy, pw := areaCentroid(p)
-			cx += pcx
-			cy += pcy
-			w += pw
-		}
-	case GeometryCollection:
-		for _, sub := range v.Geometries {
-			scx, scy, sw := areaCentroid(sub)
-			cx += scx
-			cy += scy
-			w += sw
-		}
-	}
-	return cx, cy, w
 }
 
 // lineCentroid accumulates the length-weighted centroid of segment midpoints.
