@@ -122,8 +122,12 @@ type dmlPlanCtx struct {
 	// whose base-table delete is owned by another operator (modern REPLACE).
 	// Recursive child actions still build their normal delete/update branches.
 	skipTargetDelete               bool
+	selfCascadeExpanded            bool
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
+	countChanges                   bool
+	hasRepeatedChangeCol           bool
+	repeatedChangeCol              int
 	asyncDatalinkAdmitted          bool
 	skipForeignKeyChecks           bool
 }
@@ -816,8 +820,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				continue
 			}
 			seenChild[tableId] = true
-			// stmt: delete p, c from child_tbl c join parent_tbl p on c.pid = p.id , skip
-			if _, existInDelTable := delCtx.allDelTableIDs[tableId]; existInDelTable {
+			// A joined DELETE may select only some of the referencing rows.
+			// Skipping checks merely because the child is another target can
+			// leave surviving children without a parent.
+			if _, target := delCtx.allDelTableIDs[tableId]; target {
+				if !isUpdate && !delCtx.skipTargetDelete && tableId != delCtx.tableDef.TblId {
+					return moerr.NewNotSupported(ctx.GetContext(), "multi-table DELETE targeting both sides of a foreign key")
+				}
 				continue
 			}
 
@@ -1242,6 +1251,27 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						}
 					}
 
+					refAction := fk.OnDelete
+					if isUpdate {
+						refAction = fk.OnUpdate
+					} else if fkSelfReferCond && refAction == plan.ForeignKeyDef_CASCADE &&
+						!delCtx.skipTargetDelete && !delCtx.selfCascadeExpanded {
+						// An unrestricted DELETE covers all descendants unless a row
+						// policy or tenant filter can narrow the scan.
+						if delCtx.isDeleteWithoutFilters && !builder.roleRuleRowLocalWrite &&
+							!util.TableIsClusterTable(delCtx.tableDef.GetTableType()) {
+							continue
+						}
+						// Only REPLACE expands self-cascades. For other deletes,
+						// allow leaves and reject referenced rows at execution time.
+						refAction = plan.ForeignKeyDef_RESTRICT
+					}
+					if isUpdate && delCtx.checkMode == filterUpdateCheck {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return err
+						}
+					}
+
 					// build join conds
 					joinConds := make([]*Expr, len(fk.Cols))
 					rightConds := make([]*Expr, len(fk.Cols))
@@ -1359,13 +1389,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							}},
 						}
 						parentActionProjection[len(fk.Cols)] = rowIDExpr
-					}
-
-					var refAction plan.ForeignKeyDef_RefAction
-					if isUpdate {
-						refAction = fk.OnUpdate
-					} else {
-						refAction = fk.OnDelete
 					}
 
 					lastNodeId = appendDeleteSourceScan()
@@ -1724,6 +1747,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.rowIdPos = childRowIdPos
 								upPlanCtx.sourceStep = newSourceStep
 								upPlanCtx.sourceTag = childActionTag
+								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && delCtx.skipTargetDelete
 								upPlanCtx.beginIdx = 0
 								upPlanCtx.allDelTableIDs = allDelTableIDs
 								upPlanCtx.isFkRecursionCall = true
@@ -4169,7 +4193,12 @@ func makePreUpdateDeletePlan(
 
 	// append project Node to fetch the columns of this table
 	// in front of this projectList are update cols
-	projectProjection := make([]*Expr, len(delCtx.tableDef.Cols)+delCtx.updateColLength)
+	width := len(delCtx.tableDef.Cols) + delCtx.updateColLength
+	if delCtx.hasRepeatedChangeCol {
+		// The role projections already compared each accepted row image.
+		width++
+	}
+	projectProjection := make([]*Expr, width)
 	for i, col := range delCtx.tableDef.Cols {
 		projectProjection[i] = &plan.Expr{
 			Typ: col.Typ,
@@ -4190,6 +4219,23 @@ func makePreUpdateDeletePlan(
 			name = col.Col.Name
 		}
 		projectProjection[offset+i] = &plan.Expr{
+			Typ: lastNode.ProjectList[idx].Typ,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: 0,
+					ColPos: int32(idx),
+					Name:   name,
+				},
+			},
+		}
+	}
+	if delCtx.hasRepeatedChangeCol {
+		idx := delCtx.beginIdx + delCtx.repeatedChangeCol
+		name := ""
+		if col, ok := lastNode.ProjectList[idx].Expr.(*plan.Expr_Col); ok {
+			name = col.Col.Name
+		}
+		projectProjection[width-1] = &plan.Expr{
 			Typ: lastNode.ProjectList[idx].Typ,
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
@@ -4377,7 +4423,6 @@ func makePreUpdateDeletePlan(
 
 	// lock old pk for delete statement
 	lastProjectList := getProjectionByLastNode(builder, lastNodeId)
-	originProjectListLen := len(lastProjectList)
 	pkPos, pkTyp := getPkPos(delCtx.tableDef, false)
 
 	lockTarget := &plan.LockTarget{
@@ -4393,17 +4438,50 @@ func makePreUpdateDeletePlan(
 		Children:    []int32{lastNodeId},
 		LockTargets: []*plan.LockTarget{lockTarget},
 	}
+	if delCtx.hasRepeatedChangeCol {
+		lockNode.ProjectList = lastProjectList
+	} else if delCtx.countChanges {
+		// Only top-level targets own counts, after per-target deduplication,
+		// outer-join null removal and CHECK filtering, before writer fan-out.
+		weight, err := builder.updateChangeWeight(delCtx.tableDef, lastProjectList, 0, delCtx.updatePositions(0))
+		if err != nil {
+			return -1, err
+		}
+		if weight != nil {
+			lockNode.ProjectList = append(slices.Clone(lastProjectList), weight)
+		}
+	}
+	if len(lockNode.ProjectList) > 0 {
+		col := len(lockNode.ProjectList) - 1
+		lockNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: int32(col)}
+		lastProjectList = lockNode.ProjectList[:col:col]
+	}
 	if rowTag != 0 {
 		lockNode.BindingTags = []int32{rowTag}
 	}
 	lastNodeId = builder.appendNode(lockNode, bindCtx)
-	if rowTag != 0 {
-		// The REPLACE child writer reads fixed positions from this sink.
+	if rowTag != 0 || lockNode.UpdateCountCtx != nil {
+		// Preserve the full lock projection so column pruning never strips the
+		// trailing change weight before updateunique.Count consumes it.
 		if builder.preserveLockProjection == nil {
 			builder.preserveLockProjection = make(map[int32]struct{})
 		}
 		builder.preserveLockProjection[lastNodeId] = struct{}{}
 	}
+	if lockNode.UpdateCountCtx != nil {
+		// The count operator consumes the weight but forwards the whole batch.
+		// Index joins and positional writers expect only the OLD and SET slots.
+		trimNode := &Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeId},
+			ProjectList: lastProjectList,
+		}
+		if rowTag != 0 {
+			trimNode.BindingTags = []int32{rowTag}
+		}
+		lastNodeId = builder.appendNode(trimNode, bindCtx)
+	}
+	originProjectListLen := len(lastProjectList)
 
 	//lock new pk for update statement (if update pk)
 	updatesPrimaryKey := false

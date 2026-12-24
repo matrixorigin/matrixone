@@ -31,13 +31,14 @@ func init() {
 	// Offset 11 refreshes constraint metadata. Offset 12 installs the
 	// collation and column statistics metadata for existing accounts.
 	// Offset 13 refreshes COLUMNS DATA_TYPE metadata.
-	// Offset 14 refreshes TABLES and replaces the empty KEY_COLUMN_USAGE placeholder.
+	// Offset 14 refreshes VIEWS and PARTITIONS for existing accounts.
+	// Offset 15 refreshes TABLES and replaces the empty KEY_COLUMN_USAGE placeholder.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     14,
+		VersionOffset:     15,
 	}}
 }
 
