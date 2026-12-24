@@ -4685,10 +4685,14 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
 			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {

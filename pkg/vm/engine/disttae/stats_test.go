@@ -65,7 +65,7 @@ func newTestGlobalStats(
 func TestPatchStatsOwnsShuffleResult(t *testing.T) {
 	gs := &GlobalStats{}
 	key := statsinfo.StatsInfoKey{AccId: 1, DatabaseID: 2, TableID: 3}
-	gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
 
 	values := []float64{7, 8}
@@ -74,16 +74,16 @@ func TestPatchStatsOwnsShuffleResult(t *testing.T) {
 	}}
 	require.NoError(t, gs.PatchStats(key, patch))
 	values[0] = 999
-	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap.get(key).ShuffleRangeMap["d"].Result)
 
 	patch.ShuffleRangeMap["d"].Result = nil
 	require.NoError(t, gs.PatchStats(key, patch))
-	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap.get(key).ShuffleRangeMap["d"].Result)
 
 	patch.ShuffleRangeMap["d"].Result = []float64{}
 	require.NoError(t, gs.PatchStats(key, patch))
-	require.NotNil(t, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
-	require.Empty(t, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+	require.NotNil(t, gs.mu.statsInfoMap.get(key).ShuffleRangeMap["d"].Result)
+	require.Empty(t, gs.mu.statsInfoMap.get(key).ShuffleRangeMap["d"].Result)
 }
 
 func TestGlobalStatsCloseJoinsOwnedRoots(t *testing.T) {
@@ -1528,7 +1528,7 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Verify record was created
 		gs.updatingMu.Lock()
-		rec, ok := gs.updatingMu.updating[key]
+		rec, ok := gs.updatingMu.updating.lookup(key)
 		gs.updatingMu.Unlock()
 		assert.True(t, ok)
 		assert.Equal(t, 10, rec.pendingChanges)
@@ -1546,10 +1546,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Checkpoint with no meta changes: should enqueue (checkpoint takes priority)
@@ -1570,10 +1570,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Checkpoint with changes: should enqueue if changes meet threshold
@@ -1655,10 +1655,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table (10000 objects)
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Change rate < 5% (400/10000 = 4%): should not enqueue
@@ -1666,7 +1666,7 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Verify pendingChanges accumulated
 		gs.updatingMu.Lock()
-		assert.Equal(t, 400, gs.updatingMu.updating[key].pendingChanges)
+		assert.Equal(t, 400, gs.updatingMu.updating.get(key).pendingChanges)
 		gs.updatingMu.Unlock()
 	})
 
@@ -1682,10 +1682,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Change rate = 5% (500/10000 = 5%): should enqueue
@@ -1704,10 +1704,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Change rate > 5% (600/10000 = 6%): should enqueue
@@ -1726,28 +1726,28 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// First change: 2% (200/10000)
 		assert.False(t, gs.shouldEnqueueUpdate(key, 200, false))
 		gs.updatingMu.Lock()
-		assert.Equal(t, 200, gs.updatingMu.updating[key].pendingChanges)
+		assert.Equal(t, 200, gs.updatingMu.updating.get(key).pendingChanges)
 		gs.updatingMu.Unlock()
 
 		// Second change: another 2% (total 4%)
 		assert.False(t, gs.shouldEnqueueUpdate(key, 200, false))
 		gs.updatingMu.Lock()
-		assert.Equal(t, 400, gs.updatingMu.updating[key].pendingChanges)
+		assert.Equal(t, 400, gs.updatingMu.updating.get(key).pendingChanges)
 		gs.updatingMu.Unlock()
 
 		// Third change: another 2% (total 6%, exceeds 5%)
 		assert.True(t, gs.shouldEnqueueUpdate(key, 200, false))
 		gs.updatingMu.Lock()
-		assert.Equal(t, 600, gs.updatingMu.updating[key].pendingChanges)
+		assert.Equal(t, 600, gs.updatingMu.updating.get(key).pendingChanges)
 		gs.updatingMu.Unlock()
 	})
 
@@ -1770,10 +1770,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table and old lastUpdate
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now().Add(-31 * time.Minute), // > 30min ago
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Even with small change (< 5%), should enqueue due to timeout
@@ -1792,10 +1792,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table and recent lastUpdate
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now().Add(-5 * time.Minute), // recent
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Small change (< 5%) and no timeout: should not enqueue
@@ -1814,10 +1814,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Test at boundary: exactly 500 objects (threshold)
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 500,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// At threshold (500): should be treated as large table
@@ -1856,10 +1856,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with zero baseObjectCount
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 0,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Zero base: treated as small table, any change should enqueue
@@ -1878,10 +1878,10 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Initialize with large table
 		gs.updatingMu.Lock()
-		gs.updatingMu.updating[key] = &updateRecord{
+		gs.updatingMu.updating.set(key, &updateRecord{
 			baseObjectCount: 10000,
 			lastUpdate:      time.Now(),
-		}
+		})
 		gs.updatingMu.Unlock()
 
 		// Concurrent checks should be safe
@@ -1909,7 +1909,7 @@ func TestGlobalStats_ShouldEnqueue(t *testing.T) {
 
 		// Verify pendingChanges accumulated
 		gs.updatingMu.Lock()
-		assert.Equal(t, 600, gs.updatingMu.updating[key].pendingChanges)
+		assert.Equal(t, 600, gs.updatingMu.updating.get(key).pendingChanges)
 		gs.updatingMu.Unlock()
 	})
 }
@@ -1927,7 +1927,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 			// Insert a stats entry for the same table
 			k := statsinfo.StatsInfoKey{DatabaseID: dbId, TableID: tblId, TableName: "t"}
 			e.globalStats.mu.Lock()
-			e.globalStats.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			e.globalStats.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			e.globalStats.mu.Unlock()
 
 			// Call cleanMemoryTableWithTable
@@ -1941,7 +1941,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 
 			// Verify stats entry removed via RemoveTid
 			e.globalStats.mu.Lock()
-			_, statsOk := e.globalStats.mu.statsInfoMap[k]
+			_, statsOk := e.globalStats.mu.statsInfoMap.lookup(k)
 			e.globalStats.mu.Unlock()
 			assert.False(t, statsOk, "stats entry should be removed")
 		})
@@ -1966,9 +1966,9 @@ func TestRemoveTid(t *testing.T) {
 			k3 := statsinfo.StatsInfoKey{DatabaseID: 200, TableID: 2001, TableName: "t2"}
 
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k1] = plan2.NewStatsInfo()
-			gs.mu.statsInfoMap[k2] = nil // simulate failed update
-			gs.mu.statsInfoMap[k3] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k1, plan2.NewStatsInfo())
+			gs.mu.statsInfoMap.set(k2, nil) // simulate failed update
+			gs.mu.statsInfoMap.set(k3, plan2.NewStatsInfo())
 			gs.mu.tableDefVersions[k1] = 7
 			gs.mu.tableDefVersions[k2] = 7
 			gs.mu.tableDefVersions[k3] = 9
@@ -1995,9 +1995,9 @@ func TestRemoveTid(t *testing.T) {
 				k1, generation, plan2.NewStatsInfo(), true, 3, 1, func() {})
 
 			gs.mu.Lock()
-			_, ok1 := gs.mu.statsInfoMap[k1]
-			_, ok2 := gs.mu.statsInfoMap[k2]
-			_, ok3 := gs.mu.statsInfoMap[k3]
+			_, ok1 := gs.mu.statsInfoMap.lookup(k1)
+			_, ok2 := gs.mu.statsInfoMap.lookup(k2)
+			_, ok3 := gs.mu.statsInfoMap.lookup(k3)
 			_, version1 := gs.mu.tableDefVersions[k1]
 			_, version2 := gs.mu.tableDefVersions[k2]
 			version3 := gs.mu.tableDefVersions[k3]
@@ -2011,9 +2011,9 @@ func TestRemoveTid(t *testing.T) {
 				"unrelated schema metadata should remain")
 
 			gs.updatingMu.Lock()
-			_, updating1 := gs.updatingMu.updating[k1]
-			_, updating2 := gs.updatingMu.updating[k2]
-			_, updating3 := gs.updatingMu.updating[k3]
+			_, updating1 := gs.updatingMu.updating.lookup(k1)
+			_, updating2 := gs.updatingMu.updating.lookup(k2)
+			_, updating3 := gs.updatingMu.updating.lookup(k3)
 			gs.updatingMu.Unlock()
 			assert.False(t, updating1, "k1 scheduling metadata should be removed")
 			assert.False(t, updating2, "k2 scheduling metadata should be removed")
@@ -2023,7 +2023,7 @@ func TestRemoveTid(t *testing.T) {
 			// an old queued job nor its late callbacks may publish into it.
 			replacement := &updateRecord{inProgress: true, pendingChanges: 7}
 			gs.updatingMu.Lock()
-			gs.updatingMu.updating[k1] = replacement
+			gs.updatingMu.updating.set(k1, replacement)
 			gs.updatingMu.Unlock()
 			gs.completeAutomaticStatsCacheUpdate(k1, generation, plan2.NewStatsInfo(), true)
 			gs.completeAutomaticStatsRefresh(
@@ -2032,11 +2032,11 @@ func TestRemoveTid(t *testing.T) {
 			assert.False(t, oldGenerationStarted, "an old queued generation should be rejected")
 
 			gs.mu.Lock()
-			_, oldStatsPublished := gs.mu.statsInfoMap[k1]
+			_, oldStatsPublished := gs.mu.statsInfoMap.lookup(k1)
 			gs.mu.Unlock()
 			assert.False(t, oldStatsPublished, "an old generation should not publish into its replacement")
 			gs.updatingMu.Lock()
-			current := gs.updatingMu.updating[k1]
+			current := gs.updatingMu.updating.get(k1)
 			gs.updatingMu.Unlock()
 			require.Same(t, replacement, current)
 			assert.True(t, current.inProgress)
@@ -2049,8 +2049,8 @@ func TestRemoveTid(t *testing.T) {
 			updateC:      make(chan statsUpdateJob, 1),
 			queueWatcher: newQueueWatcher(),
 		}
-		gs.updatingMu.updating = make(map[statsinfo.StatsInfoKey]*updateRecord)
-		gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+		gs.updatingMu.updating = make(statsByTable[*updateRecord])
+		gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 		gs.mu.cond = sync.NewCond(&gs.mu)
 
 		key := statsinfo.StatsInfoKey{DatabaseID: 100, TableID: 1001, TableName: "t1"}
@@ -2072,10 +2072,10 @@ func TestRemoveTid(t *testing.T) {
 		assert.False(t, published)
 
 		gs.mu.Lock()
-		_, cached := gs.mu.statsInfoMap[key]
+		_, cached := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		gs.updatingMu.Lock()
-		_, scheduled := gs.updatingMu.updating[key]
+		_, scheduled := gs.updatingMu.updating.lookup(key)
 		gs.updatingMu.Unlock()
 		assert.False(t, cached, "old work must not recreate the statistics cache")
 		assert.False(t, scheduled, "old work must not recreate scheduling metadata")
@@ -2093,21 +2093,21 @@ func TestRemoveTid(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, published)
 		gs.mu.Lock()
-		assert.Same(t, fresh, gs.mu.statsInfoMap[key])
+		assert.Same(t, fresh, gs.mu.statsInfoMap.get(key))
 		gs.mu.Unlock()
 	})
 
 	t.Run("explicit_completion_preserves_admitted_automatic_refresh", func(t *testing.T) {
 		gs := &GlobalStats{}
-		gs.updatingMu.updating = make(map[statsinfo.StatsInfoKey]*updateRecord)
+		gs.updatingMu.updating = make(statsByTable[*updateRecord])
 		key := statsinfo.StatsInfoKey{DatabaseID: 100, TableID: 1001, TableName: "t1"}
 		generation := &updateRecord{inProgress: true, pendingChanges: 7}
-		gs.updatingMu.updating[key] = generation
+		gs.updatingMu.updating.set(key, generation)
 
 		gs.markExplicitUpdateComplete(key, generation, 42, 0.5)
 
 		gs.updatingMu.Lock()
-		got := *gs.updatingMu.updating[key]
+		got := *gs.updatingMu.updating.get(key)
 		gs.updatingMu.Unlock()
 		assert.True(t, got.inProgress,
 			"explicit completion must not reopen admission for another automatic refresh")
@@ -2122,7 +2122,7 @@ func TestRemoveTid(t *testing.T) {
 
 			k := statsinfo.StatsInfoKey{DatabaseID: 100, TableID: 1001}
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			gs.mu.Unlock()
 
 			// Remove a non-existent table — should not panic
@@ -2130,7 +2130,7 @@ func TestRemoveTid(t *testing.T) {
 
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
-			_, ok := gs.mu.statsInfoMap[k]
+			_, ok := gs.mu.statsInfoMap.lookup(k)
 			assert.True(t, ok, "existing entry should remain")
 		})
 	})
@@ -2149,9 +2149,11 @@ func TestStatsPublicationRejectsStoppedOwnerLifecycle(t *testing.T) {
 		samplingRatio:   0.25,
 	}
 	gs := &GlobalStats{ctx: ownerCtx}
-	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: lastGood}
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+	gs.mu.statsInfoMap.set(key, lastGood)
 	gs.mu.cond = sync.NewCond(&gs.mu)
-	gs.updatingMu.updating = map[statsinfo.StatsInfoKey]*updateRecord{key: generation}
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.updatingMu.updating.set(key, generation)
 
 	fresh := plan2.NewStatsInfo()
 	fresh.TableCnt = 42
@@ -2165,7 +2167,7 @@ func TestStatsPublicationRejectsStoppedOwnerLifecycle(t *testing.T) {
 	require.Equal(t, 1, releases)
 
 	gs.mu.Lock()
-	require.Same(t, lastGood, gs.mu.statsInfoMap[key],
+	require.Same(t, lastGood, gs.mu.statsInfoMap.get(key),
 		"shutdown must preserve the last successfully published statistics")
 	gs.mu.Unlock()
 	gs.updatingMu.Lock()
@@ -2187,9 +2189,11 @@ func TestStatsPublicationCanceledWhileWaitingForCache(t *testing.T) {
 			ctx, stopRequest := context.WithCancelCause(context.Background())
 			defer stopRequest(nil)
 			gs := &GlobalStats{ctx: owner}
-			gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: old}
+			gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+			gs.mu.statsInfoMap.set(key, old)
 			gs.mu.tableDefVersions = map[statsinfo.StatsInfoKey]uint32{key: 7}
-			gs.updatingMu.updating = map[statsinfo.StatsInfoKey]*updateRecord{key: generation}
+			gs.updatingMu.updating = make(statsByTable[*updateRecord])
+			gs.updatingMu.updating.set(key, generation)
 
 			type result struct {
 				published bool
@@ -2254,7 +2258,7 @@ func TestStatsPublicationCanceledWhileWaitingForCache(t *testing.T) {
 				t.Fatal("publication did not return after the observation finished")
 			}
 			gs.mu.Lock()
-			current, version := gs.mu.statsInfoMap[key], gs.mu.tableDefVersions[key]
+			current, version := gs.mu.statsInfoMap.get(key), gs.mu.tableDefVersions[key]
 			gs.mu.Unlock()
 			require.Same(t, old, current)
 			require.Equal(t, uint32(7), version)
@@ -2268,15 +2272,17 @@ func TestMetadataRefreshClearsSchemaBoundObservationVersion(t *testing.T) {
 	fresh := plan2.NewStatsInfo()
 	generation := &updateRecord{inProgress: true}
 	gs := &GlobalStats{}
-	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: old}
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+	gs.mu.statsInfoMap.set(key, old)
 	gs.mu.tableDefVersions = map[statsinfo.StatsInfoKey]uint32{key: 7}
 	gs.mu.cond = sync.NewCond(&gs.mu)
-	gs.updatingMu.updating = map[statsinfo.StatsInfoKey]*updateRecord{key: generation}
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.updatingMu.updating.set(key, generation)
 
 	require.True(t, gs.completeAutomaticStatsCacheUpdate(
 		key, generation, fresh, true))
 	gs.mu.Lock()
-	require.Same(t, fresh, gs.mu.statsInfoMap[key])
+	require.Same(t, fresh, gs.mu.statsInfoMap.get(key))
 	require.NotContains(t, gs.mu.tableDefVersions, key,
 		"metadata-only statistics are not bound to the ANALYZE schema observation")
 	gs.mu.Unlock()
@@ -2292,10 +2298,12 @@ func TestStatsWaiterRejectsOldSchemaUntilReplacementPublishes(t *testing.T) {
 	fresh.TableCnt = 8
 	generation := &updateRecord{inProgress: true}
 	gs := &GlobalStats{}
-	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: old}
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+	gs.mu.statsInfoMap.set(key, old)
 	gs.mu.tableDefVersions = map[statsinfo.StatsInfoKey]uint32{key: 7}
 	gs.mu.cond = sync.NewCond(&gs.mu)
-	gs.updatingMu.updating = map[statsinfo.StatsInfoKey]*updateRecord{key: generation}
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.updatingMu.updating.set(key, generation)
 
 	waiting := make(chan struct{})
 	var once sync.Once
@@ -2317,7 +2325,7 @@ func TestStatsWaiterRejectsOldSchemaUntilReplacementPublishes(t *testing.T) {
 	}
 
 	gs.mu.Lock()
-	gs.mu.statsInfoMap[key] = fresh
+	gs.mu.statsInfoMap.set(key, fresh)
 	delete(gs.mu.tableDefVersions, key)
 	gs.mu.cond.Broadcast()
 	gs.mu.Unlock()
@@ -2402,7 +2410,7 @@ func TestGlobalStatsGetDoesNotHoldMuWhileSubscribing(t *testing.T) {
 		muAcquired := make(chan struct{})
 		go func() {
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[key] = published
+			gs.mu.statsInfoMap.set(key, published)
 			gs.mu.Unlock()
 			close(muAcquired)
 		}()
@@ -2470,8 +2478,8 @@ func newSynchronousStatsGetHarness(
 		updateC:      make(chan statsUpdateJob, 1),
 		queueWatcher: newQueueWatcher(),
 	}
-	gs.updatingMu.updating = make(map[statsinfo.StatsInfoKey]*updateRecord)
-	gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 	gs.mu.cond = sync.NewCond(&gs.mu)
 	gs.initStatsRefreshAdmission()
 	return gs, ent
@@ -2801,8 +2809,8 @@ func TestStatsUpdateGenerationRequiresLiveSubscriptionOwner(t *testing.T) {
 		updateC:      make(chan statsUpdateJob, 1),
 		queueWatcher: newQueueWatcher(),
 	}
-	gs.updatingMu.updating = make(map[statsinfo.StatsInfoKey]*updateRecord)
-	gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 	gs.mu.cond = sync.NewCond(&gs.mu)
 	e.pClient.subscribed.rw.Lock()
 	e.pClient.subscribed.m = make(map[uint64]*subEntry)
@@ -2810,7 +2818,7 @@ func TestStatsUpdateGenerationRequiresLiveSubscriptionOwner(t *testing.T) {
 
 	require.False(t, gs.PrefetchTableMeta(context.Background(), key))
 	gs.updatingMu.Lock()
-	_, retained := gs.updatingMu.updating[key]
+	_, retained := gs.updatingMu.updating.lookup(key)
 	gs.updatingMu.Unlock()
 	require.False(t, retained,
 		"prefetch without a subscription cleanup owner must not create a generation")
@@ -2839,7 +2847,7 @@ func TestStatsUpdateGenerationRequiresLiveSubscriptionOwner(t *testing.T) {
 	require.False(t, ok,
 		"work captured from an old subscription must not target its replacement")
 	gs.updatingMu.Lock()
-	_, retained = gs.updatingMu.updating[key]
+	_, retained = gs.updatingMu.updating.lookup(key)
 	gs.updatingMu.Unlock()
 	require.False(t, retained,
 		"rejecting an old subscription must not create idle replacement metadata")
@@ -2853,7 +2861,7 @@ func TestEnqueueStatsUpdateForceReturnsWhenContextCanceled(t *testing.T) {
 		updateC:      make(chan statsUpdateJob, 1),
 		queueWatcher: newQueueWatcher(),
 	}
-	gs.updatingMu.updating = make(map[statsinfo.StatsInfoKey]*updateRecord)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
 	queued := statsinfo.StatsInfoKeyWithContext{
 		Ctx: context.Background(),
 		Key: statsinfo.StatsInfoKey{TableID: 1},
@@ -2907,7 +2915,7 @@ func TestCacheRemoteInfoIfSubscribedBroadcastsWaiters(t *testing.T) {
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
 			for {
-				if _, ok := gs.mu.statsInfoMap[key]; ok {
+				if _, ok := gs.mu.statsInfoMap.lookup(key); ok {
 					break
 				}
 				waitOnce.Do(func() { close(waitEntered) })
@@ -2944,14 +2952,14 @@ func TestCacheRemoteInfoIfSubscribedBroadcastsWaiters(t *testing.T) {
 		boundInfo := plan2.NewStatsInfo()
 		boundInfo.TableCnt = 84
 		gs.mu.Lock()
-		gs.mu.statsInfoMap[key] = boundInfo
+		gs.mu.statsInfoMap.set(key, boundInfo)
 		gs.mu.tableDefVersions[key] = 7
 		gs.mu.Unlock()
 		rejected := gs.cacheRemoteInfoIfSubscribed(
 			key, ent, remoteInfo, nil, true)
 		require.Nil(t, rejected)
 		gs.mu.Lock()
-		require.Same(t, boundInfo, gs.mu.statsInfoMap[key])
+		require.Same(t, boundInfo, gs.mu.statsInfoMap.get(key))
 		require.Equal(t, uint32(7), gs.mu.tableDefVersions[key])
 		gs.mu.Unlock()
 	})
@@ -3036,7 +3044,7 @@ func TestGlobalStatsGetDoesNotCacheRemoteInfoAfterUnsubscribe(t *testing.T) {
 		}
 
 		gs.mu.Lock()
-		_, ok := gs.mu.statsInfoMap[key]
+		_, ok := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		assert.False(t, ok)
 		require.Equal(t, int32(1), qc.releases.Load())

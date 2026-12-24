@@ -131,14 +131,25 @@ func (Hooks) HandleReindex(_ compileplugin.CompileContext, _ map[string]*plan.In
 	return moerr.NewNotSupportedNoCtx("ALTER ... REINDEX is not supported for fulltext indexes")
 }
 
-// RestoreInitSQL — fulltext has no compact model to rebuild; the clone copies
-// the inverted-index hidden table and the CDC catch-up handles incremental
-// changes. Register the CDC with startFromNow=true so its watermark is the
-// post-clone TS (not the snapshot TS), avoiding a replay of the already-cloned
-// rows. A non-empty InitSQL is required for startFromNow to be honored, so hand
-// it a no-op "SELECT 1".
-func (Hooks) RestoreInitSQL(_ compileplugin.CompileContext, _ map[string]*plan.IndexDef) (bool, string, error) {
-	return true, "SELECT 1", nil
+// RestoreInitSQL seeds async classic fulltext from a snapshot of the clone.
+// A tail starting at the DDL snapshot can replay in-memory clone inserts
+// (coalescing an early update into a single insert), yet omit inherited
+// rows in flushed objects. Neither is a safe delta against copied postings:
+// REPLACE uses a synthetic key and cannot remove old words by doc_id.
+// Clear the copy once during atomic initialization, preserving the hidden
+// table ID, then start at zero so ISCP reads all visible documents.
+func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) (bool, string, error) {
+	var idx *plan.IndexDef
+	for _, def := range indexDefs {
+		idx = def
+	}
+	if len(indexDefs) != 1 || idx == nil || idx.IndexTableName == "" {
+		return false, "", moerr.NewInternalErrorNoCtx("invalid fulltext index table definition")
+	}
+	t := compileplugin.NewInitSQLTemplate(ctx.QryDatabase(), ctx.OriginalTableDef().Name, idx.IndexName)
+	t.SQL = []string{fmt.Sprintf("DELETE FROM {{qident .db %q}} WHERE TRUE", idx.IndexTableName)}
+	payload, err := t.Encode()
+	return false, payload, err
 }
 
 // AlterCopyInitSQL — classic fulltext's index is row-based (doc-term rows), so a COPY
