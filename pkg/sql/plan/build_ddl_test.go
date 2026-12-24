@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/golang/mock/gomock"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1513,6 +1515,128 @@ func TestCreateTableAsSelect(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	sqls := []string{"CREATE TABLE t1 (a int, b char(5)); CREATE TABLE t2 (c float) as select b, a from t1"}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ddl        string
+		query      string
+		nullable   bool
+		autoIncr   bool
+		defaultSQL string
+		defaultVal int32
+		unsigned   bool
+		explicit   bool
+	}{
+		{name: "direct", ddl: "create table copied", defaultSQL: "0"},
+		{name: "unsigned", ddl: "create table copied", defaultSQL: "0", unsigned: true},
+		{name: "temporary", ddl: "create temporary table copied", defaultSQL: "0"},
+		{name: "derived", ddl: "create table copied", query: "select id from (select n_nationkey as id from nation) d", defaultSQL: "0"},
+		{name: "null extended", ddl: "create table copied", query: "select n.n_nationkey as id from region r left join nation n on r.r_regionkey=n.n_regionkey", nullable: true},
+		{name: "explicit default", ddl: "create table copied (id int not null default 42)", defaultSQL: "42", defaultVal: 42, explicit: true},
+		{name: "explicit auto increment", ddl: "create table copied (id int auto_increment primary key)", autoIncr: true, explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source := mock.ctxt.tables["nation"].Cols[0]
+			source.Typ.AutoIncr = true
+			source.Default = &plan.Default{NullAbility: false}
+			if tc.unsigned {
+				source.Typ.Id = int32(types.T_uint64)
+			}
+
+			query := tc.query
+			if query == "" {
+				query = "select n_nationkey as id from nation"
+			}
+			p, err := buildSingleStmt(mock, t, tc.ddl+" as "+query)
+			require.NoError(t, err)
+			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
+			require.Equal(t, "id", col.Name)
+			assert.Equal(t, tc.autoIncr, col.Typ.AutoIncr)
+			if !tc.explicit {
+				assert.Equal(t, !tc.nullable, col.Typ.NotNullable)
+			}
+			require.NotNil(t, col.Default)
+			assert.Equal(t, tc.nullable, col.Default.NullAbility)
+			assert.Equal(t, tc.defaultSQL, col.Default.OriginString)
+			if tc.defaultSQL != "" {
+				if assert.NotNil(t, col.Default.Expr) {
+					lit := col.Default.Expr.GetLit()
+					require.NotNil(t, lit)
+					if tc.unsigned {
+						assert.Equal(t, int32(types.T_uint64), col.Default.Expr.Typ.Id)
+						assert.Equal(t, &plan.Literal_U64Val{U64Val: 0}, lit.Value)
+					} else {
+						assert.Equal(t, int32(types.T_int32), col.Default.Expr.Typ.Id)
+						assert.Equal(t, &plan.Literal_I32Val{I32Val: tc.defaultVal}, lit.Value)
+					}
+				}
+			} else {
+				assert.Nil(t, col.Default.Expr)
+			}
+			assert.True(t, source.Typ.AutoIncr)
+			assert.Nil(t, source.Default.Expr)
+			assert.Empty(t, source.Default.OriginString)
+		})
+	}
+}
+
+func TestCTASAutoIncrZeroDefaultExpr(t *testing.T) {
+	ctx := NewMockCompilerContext(false)
+
+	for _, tc := range []struct {
+		name  string
+		typ   plan.Type
+		value any
+	}{
+		{name: "int8", typ: plan.Type{Id: int32(types.T_int8), Width: 8, AutoIncr: true}, value: &plan.Literal_I8Val{I8Val: 0}},
+		{name: "int16", typ: plan.Type{Id: int32(types.T_int16), Width: 16, AutoIncr: true}, value: &plan.Literal_I16Val{I16Val: 0}},
+		{name: "int32", typ: plan.Type{Id: int32(types.T_int32), Width: 32, AutoIncr: true}, value: &plan.Literal_I32Val{I32Val: 0}},
+		{name: "int64", typ: plan.Type{Id: int32(types.T_int64), Width: 64, AutoIncr: true}, value: &plan.Literal_I64Val{I64Val: 0}},
+		{name: "uint8", typ: plan.Type{Id: int32(types.T_uint8), Width: 8, AutoIncr: true}, value: &plan.Literal_U8Val{U8Val: 0}},
+		{name: "uint16", typ: plan.Type{Id: int32(types.T_uint16), Width: 16, AutoIncr: true}, value: &plan.Literal_U16Val{U16Val: 0}},
+		{name: "uint32", typ: plan.Type{Id: int32(types.T_uint32), Width: 32, AutoIncr: true}, value: &plan.Literal_U32Val{U32Val: 0}},
+		{name: "uint64", typ: plan.Type{Id: int32(types.T_uint64), Width: 64, AutoIncr: true}, value: &plan.Literal_U64Val{U64Val: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ctasAutoIncrZeroDefaultExpr(tc.typ)
+			require.True(t, ok)
+			require.NotNil(t, got)
+			require.NotNil(t, got.GetLit())
+			assert.Equal(t, tc.value, got.GetLit().Value)
+			assert.False(t, got.GetLit().Isnull)
+			assert.Equal(t, tc.typ.Id, got.Typ.Id)
+			assert.Equal(t, tc.typ.Width, got.Typ.Width)
+			assert.True(t, got.Typ.NotNullable)
+			assert.False(t, got.Typ.AutoIncr)
+
+			targetTyp := tc.typ
+			targetTyp.AutoIncr = false
+			targetTyp.NotNullable = true
+			castExpr, err := makePlan2AssignmentCastExpr(ctx.GetContext(), makePlan2Int64ConstExprWithType(0), targetTyp)
+			require.NoError(t, err)
+			want, err := ConstantFold(batch.EmptyForConstFoldBatch, castExpr, ctx.GetProcess(), false, true)
+			require.NoError(t, err)
+			assert.True(t, proto.Equal(want, got))
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		typ  plan.Type
+	}{
+		{name: "set", typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b", AutoIncr: true}},
+		{name: "varchar", typ: plan.Type{Id: int32(types.T_varchar), Width: 20, AutoIncr: true}},
+		{name: "any", typ: plan.Type{Id: int32(types.T_any), AutoIncr: true}},
+	} {
+		t.Run("unsupported_"+tc.name, func(t *testing.T) {
+			got, ok := ctasAutoIncrZeroDefaultExpr(tc.typ)
+			assert.False(t, ok)
+			assert.Nil(t, got)
+		})
+	}
 }
 
 func TestCreateTableAsSelectOutputNullability(t *testing.T) {

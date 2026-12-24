@@ -5,7 +5,7 @@ result
 2
 3
 select * from moplugin_table(cast('stage://llmstage/cat.wasm' as json), 'cat', null, '[1,2,3]') as f;
-invalid input: json text stage://llmstage/cat.wasm
+Data truncation: Invalid JSON text in argument 1 to function cast_as_json: invalid JSON document.
 select * from moplugin_table('stage://llmstage/cat.wasm"') as f;
 invalid input: Invalid number of arguments (NARGS != 4).
 select * from moplugin_table('unknown', 'cat', null, '[1,2,3]') as f;

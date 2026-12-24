@@ -30,6 +30,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 
@@ -720,7 +721,7 @@ func TestWindowJsonObjectAggOutput(t *testing.T) {
 }
 
 // TestWindowJsonObjectAggNullKeyNoLeak reproduces the NULL-key error exit
-// (json_objectagg key cannot be NULL) mid-aggregation and asserts that Reset/Free
+// (ER_JSON_DOCUMENT_NULL_KEY) mid-aggregation and asserts that Reset/Free
 // release the aggregators, guarding the error-path mpool leak fix.
 func TestWindowJsonObjectAggNullKeyNoLeak(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
@@ -759,8 +760,11 @@ func TestWindowJsonObjectAggNullKeyNoLeak(t *testing.T) {
 
 	require.NoError(t, arg.Prepare(proc))
 	_, err = vm.Exec(arg, proc)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "key cannot be NULL")
+	var jsonErr *moerr.Error
+	require.ErrorAs(t, err, &jsonErr)
+	require.Equal(t, moerr.ER_JSON_DOCUMENT_NULL_KEY, jsonErr.MySQLCode())
+	require.Equal(t, "22032", jsonErr.SqlState())
+	require.Equal(t, "JSON documents may not contain NULL member names.", jsonErr.Error())
 	// Aggregators were allocated during the failed eval and would leak without the fix.
 	require.NotNil(t, arg.ctr.batAggs)
 

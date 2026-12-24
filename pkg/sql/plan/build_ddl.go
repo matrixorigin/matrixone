@@ -411,14 +411,61 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 	for i, expr := range output {
 		// Preserve CTAS-only nullability (explicit DATETIME casts) even if
 		// optimization folds the expression into a non-NULL literal.
-		ctasNullable := cols[i].Typ.NotNullable && cols[i].Default.NullAbility
-		cols[i].Typ.NotNullable = expr.Typ.NotNullable
-		cols[i].Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+		col := cols[i]
+		ctasNullable := col.Typ.NotNullable && col.Default.NullAbility
+		col.Typ.NotNullable = expr.Typ.NotNullable
+		col.Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+
+		// CTAS infers a new table schema. Strip the source's AUTO_INCREMENT
+		// attribute and use the integer type's zero default for required
+		// columns. Nullable projections keep their NULL default. Explicit
+		// target definitions are applied later by buildTableDefs.
+		inheritedAutoIncr := col.Typ.AutoIncr
+		col.Typ.AutoIncr = false
+		if inheritedAutoIncr && !col.Default.NullAbility && col.Default.Expr == nil && col.Default.OriginString == "" {
+			if zero, ok := ctasAutoIncrZeroDefaultExpr(col.Typ); ok {
+				col.Default.Expr = zero
+				col.Default.OriginString = "0"
+			}
+		}
 	}
 	if prepareQuery != nil {
 		query = prepareQuery
 	}
 	return cols, query, nil
+}
+
+func ctasAutoIncrZeroDefaultExpr(typ plan.Type) (*plan.Expr, bool) {
+	var lit *plan.Expr_Lit
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit = makePlan2Int8ConstExpr(0)
+	case types.T_int16:
+		lit = makePlan2Int16ConstExpr(0)
+	case types.T_int32:
+		lit = makePlan2Int32ConstExpr(0)
+	case types.T_int64:
+		lit = makePlan2Int64ConstExpr(0)
+	case types.T_uint8:
+		lit = makePlan2Uint8ConstExpr(0)
+	case types.T_uint16:
+		lit = makePlan2Uint16ConstExpr(0)
+	case types.T_uint32:
+		lit = makePlan2Uint32ConstExpr(0)
+	case types.T_uint64:
+		if isSetPlanType(&typ) {
+			return nil, false
+		}
+		lit = makePlan2Uint64ConstExpr(0)
+	default:
+		return nil, false
+	}
+	typ.NotNullable = true
+	typ.AutoIncr = false
+	return &plan.Expr{
+		Expr: lit,
+		Typ:  typ,
+	}, true
 }
 
 func ctasExprCanBeNull(expr *Expr) bool {

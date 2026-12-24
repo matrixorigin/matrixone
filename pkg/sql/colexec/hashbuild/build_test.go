@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -900,7 +901,7 @@ func TestHashmapBuilderRuntimeFilterLimitAbandonsOptionalKeysInPlace(
 
 				require.NoError(t,
 					tc.arg.ctr.hashmapBuilder.buildHashmapWithRuntimeFilterLimit(
-						hashOnPK, false, true, test.limit, tc.proc))
+						hashOnPK, false, true, test.limit, nil, tc.proc))
 				fallback, rebuildSafe :=
 					tc.arg.ctr.hashmapBuilder.runtimeFilterFallbackState()
 				require.Equal(t, test.wantFallback, fallback)
@@ -1277,7 +1278,9 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 		name         string
 		typ          types.Type
 		negativeZero bool
+		serialized   bool
 	}{
+		{name: "physical DOUBLE key", typ: types.T_float64.ToType(), serialized: true},
 		{name: "FLOAT32/positive-representative", typ: types.T_float32.ToType()},
 		{name: "FLOAT32/negative-representative", typ: types.T_float32.ToType(), negativeZero: true},
 		{name: "FLOAT64/positive-representative", typ: types.T_float64.ToType()},
@@ -1291,6 +1294,13 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 				[]types.Type{test.typ},
 				[]*plan.Expr{newExpr(0, test.typ)},
 			)
+			if test.serialized {
+				// Both signs remain separate in the physical join, but the
+				// filter must publish typed floats, not serialized bytes.
+				key, err := plan2.BindFuncExprImplByPlanExpr(tc.proc.Ctx, "serial", tc.arg.Conditions)
+				require.NoError(t, err)
+				tc.arg.Conditions = []*plan.Expr{key}
+			}
 			defer func() {
 				tc.arg.Free(tc.proc, false, nil)
 				tc.proc.GetMessageBoard().Reset()
@@ -1327,7 +1337,12 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(build.Vecs[0], zero, false, tc.proc.Mp()))
 				require.NoError(t, vector.AppendFixed(build.Vecs[0], float64(1.25), false, tc.proc.Mp()))
 			}
-			build.SetRowCount(2)
+			groups := uint64(2)
+			if test.serialized {
+				require.NoError(t, vector.AppendFixed(build.Vecs[0], math.Copysign(0, -1), false, tc.proc.Mp()))
+				groups++
+			}
+			build.SetRowCount(build.Vecs[0].Length())
 			tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(build, nil, tc.proc.Mp())
 			tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(batch.EmptyBatch, nil, tc.proc.Mp())
 			tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(nil, nil, tc.proc.Mp())
@@ -1390,7 +1405,7 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 			)
 			require.NoError(t, err)
 			require.True(t, joinResult.IsSuccess())
-			require.Equal(t, uint64(2), joinResult.JoinMap().GetGroupCount())
+			require.Equal(t, groups, joinResult.JoinMap().GetGroupCount())
 			joinResult.JoinMap().Free()
 			require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 		})
@@ -1780,6 +1795,66 @@ func TestRuntimeFilterStaleProbeContractFailsOpen(t *testing.T) {
 
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
+}
+
+func TestPackedFloatDedupRuntimeFilter(t *testing.T) {
+	for _, test := range []struct {
+		value      float64
+		secondZero bool
+		limit      int32
+		want       int32
+	}{{1, false, 100, 1}, {0, false, 100, 2}, {0, true, 100, 0}, {0, false, 1, 0}} {
+		typ := types.T_varchar.ToType()
+		col := newExpr(0, typ)
+		expr := &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.CONSTRAINT_KEY, 2)},
+			Args: []*plan.Expr{col},
+		}}}
+		tc := newTestCase(t, []bool{false}, []types.Type{typ}, []*plan.Expr{expr})
+		tc.arg.RuntimeFilterSpec = rawRuntimeFilterSpec(105, test.limit, typ)
+		tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
+		generation, err := process.MustNewHashBuildBudget(1<<20, 1<<20).OpenGeneration(1)
+		require.NoError(t, err)
+		installTestHashBuildBudget(t, tc.arg, generation)
+		key := types.NewPacker()
+		key.EncodeInt32(7)
+		key.EncodeFloat64(test.value)
+		if test.secondZero {
+			key.EncodeFloat32(0)
+		}
+		payload := vector.NewVec(typ)
+		require.NoError(t, vector.AppendBytes(payload, key.GetBuf(), false, tc.proc.Mp()))
+		key.Close()
+		tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{payload}
+		require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
+		receiver := message.NewMessageReceiver([]int32{105}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+		msgs, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+		require.NoError(t, err)
+		require.Len(t, msgs, 1)
+		filter := msgs[0].(message.RuntimeFilterMessage)
+		if test.want == 0 {
+			require.Equal(t, int32(message.RuntimeFilter_PASS), filter.Typ)
+		} else {
+			require.Equal(t, int32(message.RuntimeFilter_IN), filter.Typ)
+			require.Equal(t, test.want, filter.Card)
+			var got vector.Vector
+			require.NoError(t, got.UnmarshalBinary(filter.Data))
+			if test.want == 2 {
+				for i, v := range []float64{math.Copysign(0, -1), 0} {
+					pk := types.NewPacker()
+					pk.EncodeInt32(7)
+					pk.EncodeFloat64(v)
+					require.Equal(t, pk.GetBuf(), got.GetBytesAt(i))
+					pk.Close()
+				}
+			}
+			got.Free(tc.proc.Mp())
+		}
+		filter.Destroy()
+		generation.Close()
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	}
 }
 
 func TestRuntimeFilterExplicitDecimalContractProducesIn(t *testing.T) {

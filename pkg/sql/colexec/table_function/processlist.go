@@ -16,11 +16,13 @@ package table_function
 
 import (
 	"context"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
@@ -32,10 +34,14 @@ import (
 
 type processlistState struct {
 	simpleOneBatchState
+	format query.ProcessListFormat
 }
 
-func processlistPrepare(_ *process.Process, _ *TableFunction) (tvfState, error) {
+func processlistPrepare(_ *process.Process, tf *TableFunction) (tvfState, error) {
 	var st processlistState
+	if len(tf.Params) != 0 {
+		st.format = query.ProcessListFormat(tf.Params[0])
+	}
 	return &st, nil
 }
 
@@ -44,9 +50,13 @@ func (s *processlistState) start(tf *TableFunction, proc *process.Process, nthRo
 	bat := s.batch
 
 	// get all sessions
-	sessions, err := fetchSessions(proc.Ctx, proc.GetSessionInfo().Account, proc.Base.QueryClient)
+	sessions, err := fetchSessions(proc.Ctx, proc.GetSessionInfo().Account, proc.Base.QueryClient, s.format)
 	if err != nil {
 		return err
+	}
+
+	if s.format != query.ProcessListFormat_LegacyProcessList {
+		return s.fillMySQLRows(tf, proc, sessions)
 	}
 
 	mp := proc.GetMPool()
@@ -146,6 +156,50 @@ func (s *processlistState) start(tf *TableFunction, proc *process.Process, nthRo
 	return nil
 }
 
+func (s *processlistState) fillMySQLRows(tf *TableFunction, proc *process.Process, sessions []*status.Session) error {
+	now := time.Now()
+	mp := proc.GetMPool()
+	rows := 0
+	for _, session := range sessions {
+		// Background sessions without a client connection cannot be addressed with KILL.
+		if session.ConnID == 0 {
+			continue
+		}
+		for i, col := range tf.Attrs {
+			vec := s.batch.Vecs[i]
+			var err error
+			switch strings.ToLower(col) {
+			case "id":
+				err = vector.AppendFixed(vec, int64(session.ConnID), false, mp)
+			case "user":
+				err = vector.AppendBytes(vec, []byte(session.User), false, mp)
+			case "host":
+				err = vector.AppendBytes(vec, []byte(session.ClientHost), false, mp)
+			case "db":
+				err = vector.AppendBytes(vec, []byte(session.DB), session.DB == "", mp)
+			case "command":
+				err = vector.AppendBytes(vec, []byte(session.Command), false, mp)
+			case "time":
+				seconds := int32(min(max(now.Sub(session.QueryStart)/time.Second, 0), math.MaxInt32))
+				err = vector.AppendFixed(vec, seconds, session.QueryStart.IsZero(), mp)
+			case "state":
+				// The session snapshot has no MySQL stage instrumentation.
+				err = vector.AppendBytes(vec, nil, true, mp)
+			case "info":
+				err = vector.AppendBytes(vec, []byte(session.Info), session.Info == "", mp)
+			default:
+				return moerr.NewInternalErrorf(proc.Ctx, "unknown SHOW PROCESSLIST column %q", col)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		rows++
+	}
+	s.batch.SetRowCount(rows)
+	return nil
+}
+
 // isSysTenant return true if the tenant is sys.
 func isSysTenant(tenant string) bool {
 	return strings.ToLower(tenant) == "sys"
@@ -156,6 +210,7 @@ func fetchSessions(
 	ctx context.Context,
 	tenant string,
 	qc qclient.QueryClient,
+	format query.ProcessListFormat,
 ) ([]*status.Session, error) {
 	var nodes []string
 	sysTenant := isSysTenant(tenant)
@@ -173,6 +228,7 @@ func fetchSessions(
 		req.ShowProcessListRequest = &query.ShowProcessListRequest{
 			Tenant:    tenant,
 			SysTenant: sysTenant,
+			Format:    format,
 		}
 		return req
 	}

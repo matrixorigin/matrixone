@@ -95,7 +95,7 @@ func buildRepeatedUpdatePlan(
 		for i, role := range target.roles {
 			rolePlans[i] = plans[role]
 		}
-		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore, countChanges)
+		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore, countChanges, -1)
 		if err != nil {
 			return nil, err
 		}
@@ -103,6 +103,10 @@ func buildRepeatedUpdatePlan(
 		up.sourceStep = target.step
 		// The repeated-target plan has already checked each accepted role.
 		up.checkMode = skipUpdateCheck
+		// IGNORE admits and locks each changed key on its role. The final
+		// writer also receives unchanged keys from other roles. Rechecking
+		// those as new claims would reject coexisting legacy signed zeros.
+		up.uniqueKeysAdmitted = stmt.Ignore
 		// Checked FK key transitions were rejected by the safety boundary.
 		up.skipForeignKeyChecks = true
 		// The final assignment map already includes every role's changes.

@@ -33,6 +33,7 @@ func appendRepeatedImages(
 	values [][]int,
 	isIgnore bool,
 	countChanges bool,
+	ordinal int,
 ) (int32, error) {
 	if len(plans) == 0 || len(markers) != len(plans) || len(values) != len(plans) {
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE images")
@@ -89,6 +90,11 @@ func appendRepeatedImages(
 			if err != nil {
 				return -1, err
 			}
+		}
+		if ordinal >= 0 && len(keys) > 0 {
+			project := getProjectionByLastNode(builder, last)
+			last = builder.restoreDMLOrder(bindCtx, last, project[ordinal])
+			builder.qry.Nodes[last].ProjectList = project
 		}
 		output := getProjectionByLastNode(builder, last)
 		base := len(output)

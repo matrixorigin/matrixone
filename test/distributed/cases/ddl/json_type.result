@@ -274,11 +274,11 @@ select json_extract(' {"a.f": [1, "2", {"aa.f": "bb"}],"e.a.b":"888"} ','$**.f')
 json_extract( {"a.f": [1, "2", {"aa.f": "bb"}],"e.a.b":"888"} , $**.f)
 null
 select  json_extract('{"a":"a1","b":"b1"}','$.**');
-invalid input: invalid json path '$.**'
+Invalid JSON path expression.
 select json_extract('bar','$.*');
-invalid input: json text bar
+Data truncation: Invalid JSON text in argument 1 to function json_extract: invalid JSON document.
 select  json_extract(j1,'') from json_table_71;
-invalid input: invalid json path ''
+Invalid JSON path expression.
 create table json_table_6(j1 json);
 insert into json_table_6 values('{"a": [1, "2", {"aa": "bb"}]}'),('{"key1": "value1", "key2": "value2"}');
 select * from json_table_6,unnest(json_table_6.j1) as u;

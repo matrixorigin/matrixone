@@ -94,4 +94,8 @@ func (hb *HashmapBuilder) freeIgnoreRows(mp *mpool.MPool) {
 func (hb *HashmapBuilder) freeDelRows(mp *mpool.MPool) {
 	releaseDedupBitmap(hb.DelRows, mp)
 	hb.DelRows = nil
+	if hb.deletedZeroKeys != nil {
+		hb.deletedZeroKeys.Free(mp)
+		hb.deletedZeroKeys = nil
+	}
 }

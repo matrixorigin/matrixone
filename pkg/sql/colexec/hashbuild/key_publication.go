@@ -186,7 +186,7 @@ func (hashBuild *HashBuild) materializeSerializedRuntimeFilterRuns(proc *process
 	return data, release, rows, true, err
 }
 
-func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec, slot int, encoding keycodec.ExactRuntimeFilterEncoding) error {
+func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec, slot int) error {
 	hb := &hashBuild.ctr.hashmapBuilder
 	pass := func() error {
 		msg.Typ = message.RuntimeFilter_PASS
@@ -222,18 +222,13 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 			return process.ErrHashBuildBudgetInvalid
 		}
 		v := vecs[slot]
-		if encoding == keycodec.ExactRuntimeFilterFloatZeroClosed {
-			if !usable {
-				return nil
-			}
-			ok, err := runtimefilter.PrepareFloatJoinFilter(v, proc.Mp())
-			if err != nil {
-				return err
-			}
-			if !ok {
-				usable = false
-				return nil
-			}
+		if !usable {
+			return nil
+		}
+		var err error
+		usable, err = hashBuild.prepareFilterKeys(v, slot, proc)
+		if err != nil || !usable {
+			return err
 		}
 		v.GetNulls().Reset()
 		if !sortInEncoding {
