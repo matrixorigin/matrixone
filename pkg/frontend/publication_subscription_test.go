@@ -200,7 +200,7 @@ func Test_doCreatePublication(t *testing.T) {
 	mockedDbResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(0), nil).AnyTimes()
+		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(7), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return(catalog.SystemDBTypeDataBranch, nil).AnyTimes()
 		return []interface{}{er}
 	}
@@ -238,6 +238,8 @@ func Test_doCreatePublication(t *testing.T) {
 	convey.Convey("check create publication", t, func() {
 		lockStub := gostub.StubFunc(&lockPublicationDatabase, catalog.SystemDBTypeDataBranch, nil)
 		defer lockStub.Reset()
+		memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+		defer memberLockStub.Reset()
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -273,6 +275,8 @@ func Test_doCreatePublication(t *testing.T) {
 		})
 		// insert into mo_pubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		// Post-admission evolution check for explicit members.
+		bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"relname", "relkind", "extra_info"}, [][]interface{}{{"t1", catalog.SystemOrdinaryRel, ""}})})
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
@@ -368,6 +372,8 @@ func newCreatePublicationIfNotExistsTest(
 	t.Helper()
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	t.Cleanup(lockStub.Reset)
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	t.Cleanup(memberLockStub.Reset)
 
 	ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 
@@ -787,7 +793,7 @@ func Test_doAlterPublication(t *testing.T) {
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(3)).Return("db1", nil).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(0), nil).AnyTimes()
+		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(4)).Return(uint64(7), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(5)).Return("*", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(6)).Return("*", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(7)).Return("", nil).AnyTimes()
@@ -801,7 +807,7 @@ func Test_doAlterPublication(t *testing.T) {
 	mockedDbResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
-		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(0), nil).AnyTimes()
+		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(0)).Return(uint64(7), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return(catalog.SystemDBTypeDataBranch, nil).AnyTimes()
 		return []interface{}{er}
 	}
@@ -851,6 +857,8 @@ func Test_doAlterPublication(t *testing.T) {
 	convey.Convey("check alter publication", t, func() {
 		lockStub := gostub.StubFunc(&lockPublicationDatabase, catalog.SystemDBTypeDataBranch, nil)
 		defer lockStub.Reset()
+		memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+		defer memberLockStub.Reset()
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -912,6 +920,8 @@ func Test_doAlterPublication(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl))
 		bh.EXPECT().GetExecResultSet().Return(mockedPubInfoResults(ctrl))
+		// Post-admission evolution check for explicit members.
+		bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"relname", "relkind", "extra_info"}, [][]interface{}{{"t2", catalog.SystemOrdinaryRel, ""}})})
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
@@ -1117,6 +1127,8 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			lockStub := gostub.StubFunc(&lockPublicationDatabase, catalog.SystemDBTypeDataBranch, nil)
 			t.Cleanup(lockStub.Reset)
+			memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+			t.Cleanup(memberLockStub.Reset)
 			ctrl := gomock.NewController(t)
 			tenant := &TenantInfo{
 				Tenant:        sysAccountName,
