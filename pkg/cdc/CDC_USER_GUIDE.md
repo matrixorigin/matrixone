@@ -214,7 +214,7 @@ The watermark persistence is **asynchronous by design** to preserve batch proces
 - Before starting stream, checks persisted error in watermark table
 - Skips tables with non-retryable errors (requires manual intervention)
 - Allows retryable errors to continue processing
-- Clears all table errors when task is resumed
+- Preserves unresolved initial snapshot commits on resume
 
 ### Component Collaboration
 
@@ -332,7 +332,7 @@ CREATED → STARTING → RUNNING → [PAUSED] → [RUNNING] → CANCELLED
 **Control Operations**:
 
 - **PAUSE**: Gracefully stops all table streams, preserves state
-- **RESUME**: Clears all errors, restarts streams from last watermark
+- **RESUME**: Clears ordinary table errors and resumes from the last watermark
 - **RESTART**: Stops and immediately restarts, clears errors
 - **DROP**: Permanently deletes task and all metadata
 
@@ -375,7 +375,7 @@ The CDC system is designed with the following principles:
    - Progress tracking per table
 
 7. **User Control**:
-   - Manual intervention always possible (resume clears all errors)
+   - Reconcile uncertain snapshot commits before explicit restart
    - Clear error messages guide troubleshooting
    - Task operations (pause/resume/restart) provide full control
 
@@ -429,7 +429,7 @@ if !current.Equal(&toTs) && tm.tracker.hasBegin {
 **Use Cases**:
 - **Normal Operation**: Layer 1 handles most cases efficiently
 - **After Crash**: Layer 2 verifies state consistency on restart
-- **Commit Failures**: Both layers ensure proper cleanup
+- **Commit Failures**: A consumed transaction cannot be rolled back to resolve a lost reply
 - **Concurrent Access**: Mutex protection ensures thread safety
 
 #### 2. Transaction Lifecycle Management
@@ -475,9 +475,9 @@ tracker = nil (cleared for new transaction)
 BeginTransaction() → tracker created, hasBegin = true
 CommitTransaction() → hasCommitted = true, tracker = nil
 
-// Round 2: Commit failure
+// Round 2: Statement failure before COMMIT
 BeginTransaction() → tracker created, hasBegin = true
-CommitTransaction() → fails, tracker still exists
+Sink() → fails, transaction still active
 EnsureCleanup() → detects NeedsRollback(), calls RollbackTransaction()
 RollbackTransaction() → hasRolledBack = true, tracker kept
 
@@ -592,43 +592,11 @@ To prevent deadlocks:
 - Private methods (`rollbackLocked`) assume lock is already held
 - No nested mutex acquisitions
 
-#### 6. StaleRead Recovery Mechanism
+#### 6. Recovering from unavailable change history
 
-**What is StaleRead**:
+If a read reports stale history or a missing file, CDC retries from the last checkpoint with bounded backoff. The end of the interval can advance. The start stays fixed until processing succeeds. This preserves deletes that a newer full snapshot would omit.
 
-StaleRead occurs when requested data is not yet available at the requested timestamp. This can happen when:
-- Data is being written but not yet committed
-- System is catching up after a delay
-- Transaction timestamps are ahead of actual data availability
-
-**Recovery Strategy**:
-
-The system implements automatic StaleRead recovery:
-
-1. **Detection**: `moerr.ErrStaleRead` is caught during processing
-2. **Recovery Attempt**: `handleStaleRead()` is called
-3. **Watermark Reset**: If possible, watermark is reset to allow retry
-4. **Success**: If recovery succeeds, error is swallowed, processing continues
-5. **Failure**: If recovery fails, error is returned (non-retryable)
-
-**Recovery Conditions**:
-
-- **Recoverable**: `startTs` is not set OR `noFull` is true
-  - System can reset watermark and retry
-- **Non-Recoverable**: `startTs` is set AND `noFull` is false
-  - Cannot reset watermark (startTs is fixed)
-  - Error is fatal, requires manual intervention
-
-**Example Flow**:
-
-```
-1. Read data at timestamp T
-2. StaleRead error: data not available at T
-3. handleStaleRead() called
-4. If recoverable: Reset watermark, return nil (success)
-5. Stream continues, retries with new watermark
-6. If non-recoverable: Return error, stream stops
-```
+A fixed start timestamp with full copy enabled retains its immediate failure behavior. If retries are exhausted, the reader reports the failure and retains the checkpoint. Check source history availability before resuming.
 
 #### 7. Control Signal Handling
 
@@ -751,7 +719,7 @@ if !current.Equal(&toTs) && tm.tracker.hasBegin {
 **Use Cases**:
 - **Normal Operation**: Layer 1 handles most cases efficiently
 - **After Crash**: Layer 2 verifies state consistency on restart
-- **Commit Failures**: Both layers ensure proper cleanup
+- **Commit Failures**: A consumed transaction cannot be rolled back to resolve a lost reply
 - **Concurrent Access**: Mutex protection ensures thread safety
 
 ### 2. Transaction Lifecycle Management
@@ -797,9 +765,9 @@ tracker = nil (cleared for new transaction)
 BeginTransaction() → tracker created, hasBegin = true
 CommitTransaction() → hasCommitted = true, tracker = nil
 
-// Round 2: Commit failure
+// Round 2: Statement failure before COMMIT
 BeginTransaction() → tracker created, hasBegin = true
-CommitTransaction() → fails, tracker still exists
+Sink() → fails, transaction still active
 EnsureCleanup() → detects NeedsRollback(), calls RollbackTransaction()
 RollbackTransaction() → hasRolledBack = true, tracker kept
 
@@ -914,43 +882,11 @@ To prevent deadlocks:
 - Private methods (`rollbackLocked`) assume lock is already held
 - No nested mutex acquisitions
 
-### 6. StaleRead Recovery Mechanism
+### 6. Recovering from unavailable change history
 
-**What is StaleRead**:
+If a read reports stale history or a missing file, CDC retries from the last checkpoint with bounded backoff. The end of the interval can advance. The start stays fixed until processing succeeds. This preserves deletes that a newer full snapshot would omit.
 
-StaleRead occurs when requested data is not yet available at the requested timestamp. This can happen when:
-- Data is being written but not yet committed
-- System is catching up after a delay
-- Transaction timestamps are ahead of actual data availability
-
-**Recovery Strategy**:
-
-The system implements automatic StaleRead recovery:
-
-1. **Detection**: `moerr.ErrStaleRead` is caught during processing
-2. **Recovery Attempt**: `handleStaleRead()` is called
-3. **Watermark Reset**: If possible, watermark is reset to allow retry
-4. **Success**: If recovery succeeds, error is swallowed, processing continues
-5. **Failure**: If recovery fails, error is returned (non-retryable)
-
-**Recovery Conditions**:
-
-- **Recoverable**: `startTs` is not set OR `noFull` is true
-  - System can reset watermark and retry
-- **Non-Recoverable**: `startTs` is set AND `noFull` is false
-  - Cannot reset watermark (startTs is fixed)
-  - Error is fatal, requires manual intervention
-
-**Example Flow**:
-
-```
-1. Read data at timestamp T
-2. StaleRead error: data not available at T
-3. handleStaleRead() called
-4. If recoverable: Reset watermark, return nil (success)
-5. Stream continues, retries with new watermark
-6. If non-recoverable: Return error, stream stops
-```
+A fixed start timestamp with full copy enabled retains its immediate failure behavior. If retries are exhausted, the reader reports the failure and retains the checkpoint. Check source history availability before resuming.
 
 ### 7. Control Signal Handling
 
@@ -1388,7 +1324,7 @@ resume cdc task <task_name>;
 ### Behavior
 
 1. **State Check**: Verifies task is in `paused` state
-2. **Clears Errors**: Resets error messages from previous failures
+2. **Clears Errors**: Resets ordinary errors, not unresolved initial snapshot commits
 3. **Continues from Checkpoint**: Resumes from last watermark
 4. **Reacquires Resources**: Reconnects to source/target databases
 
@@ -1412,13 +1348,11 @@ resume cdc task task3;
 
 ### Error Clearing
 
-**`resume cdc task` automatically clears ALL error messages for all tables in the task**, regardless of error type (retryable or non-retryable). This allows fresh retry attempts after fixing underlying issues.
+`resume cdc task` clears ordinary retryable and non-retryable table errors.
 
-**Behavior:**
-- Clears all errors in `mo_catalog.mo_cdc_watermark.err_msg` for the task
-- Resets error state for all tables
-- Allows system to retry from last watermark
-- Works for both retryable and non-retryable errors
+**Exception: initial snapshot commit outcome unknown.** With `InitSnapshotSplitTxn=false`, the target may commit the initial snapshot even if its reply is lost. With the default `InitSnapshotSplitTxn=true`, individual statements may commit before the whole snapshot finishes. An interruption (including pause) after handing off a nonempty batch can therefore leave partial data. A newer full snapshot would omit rows deleted in the meantime without sending their deletes. CDC stops that reader without advancing its watermark. With one transaction, a confirmed abort such as a deadlock can still be retried.
+
+If `mo_catalog.mo_cdc_watermark.err_msg` reports this condition, compare the target with the source and reconcile any extra rows before running `resume cdc task <task_name> 'restart'`. An ordinary resume preserves the error. An explicit restart on the current executor clears it for a paused or failed task; it does not reconcile data for you. If a new CN takes over, it preserves the error rather than assuming that you reconciled the target. If the task fails again with the same message, verify the target and issue the explicit restart on the new owner.
 
 **Use Cases:**
 - After fixing network issues
@@ -1444,7 +1378,6 @@ show cdc task replicate_orders;
 ```
 
 **Important Notes:**
-- Resume clears **all** errors, not just non-retryable ones
 - Always fix underlying issues before resuming
 - System will retry from last watermark after resume
 - If issue persists, error will occur again (can be cleared again)
@@ -1553,7 +1486,7 @@ The CDC system automatically classifies errors as **retryable** or **non-retryab
 **Automatically retried up to 3 times** before requiring manual intervention.
 
 **MatrixOne System/Network Errors (Highest Priority):**
-These errors indicate temporary system unavailability and are always retryable:
+These errors normally indicate temporary system unavailability. The initial snapshot exception above takes precedence:
 - **RPC Timeout**: MatrixOne RPC calls timed out
 - **No Available Backend**: No backend services available
 - **Backend Cannot Connect**: Cannot connect to remote backend
@@ -1568,7 +1501,7 @@ These errors indicate temporary system unavailability and are always retryable:
 - Network-related begin transaction failures
 
 **Transaction Errors:**
-- **Commit Failures**: Transient network issues during transaction commit
+- **Commit Failures**: Transient failures during incremental replication, where the range can be replayed
 - **Begin Failures (Network-related)**: Network issues when starting transactions
 
 **Data Source Errors:**
@@ -1737,7 +1670,7 @@ The system uses a **priority-based classification** approach to determine if err
 This classification ensures that:
 - **Temporary system issues** (network抖动, service unavailability, MatrixOne node failures) are automatically retried
 - **Permanent errors** (state inconsistencies, fatal configuration issues) require manual intervention
-- **Users can always recover** by using `resume cdc task` to clear any error and retry
+- **Unknown initial snapshot commits** require target reconciliation and explicit restart
 
 ### Error Storage
 
@@ -1801,11 +1734,11 @@ Errors are consumed at two levels:
 **Stage 4: Manual Recovery (if needed)**
 - User fixes underlying issue (network restored, service back online, etc.)
 - User runs `resume cdc task <task_name>` to clear error
-- System clears all errors for the task
+- System clears ordinary errors for the task
 - Processing resumes from last watermark
 
 **Key Points:**
-- All errors (retryable and non-retryable) can be cleared via `resume cdc task`
+- Ordinary resume does not resolve an unknown initial snapshot commit
 - System always allows recovery through manual intervention
 - Errors persist across system restarts until manually cleared
 
@@ -1860,17 +1793,11 @@ The CDC system implements retry at multiple levels for maximum resilience:
    - Resolve state inconsistencies
 
 3. **Clear error and retry**:
-   - Run `resume cdc task <task_name>` to clear all errors
+   - Run `resume cdc task <task_name>` for ordinary errors
    - System will automatically retry on next scan
    - Processing resumes from last watermark
 
-**Important: All Errors Can Be Cleared**
-
-- `resume cdc task` clears **all errors** (both retryable and non-retryable) for all tables in the task
-- This ensures users can always recover from any error state
-- After clearing errors, system will retry from last watermark
-- If underlying issue is fixed, processing will succeed
-- If underlying issue persists, error will occur again and can be cleared again
+For an unknown initial snapshot commit, follow [Error Clearing](#error-clearing) before restarting.
 
 **Best Practice:**
 - Always fix the underlying issue before clearing errors
@@ -2978,7 +2905,7 @@ Split large initial snapshots into multiple transactions.
 **Default**: `true`
 
 **Impact**: 
-- `true`: Better memory usage, longer initial sync
+- `true`: Lower memory usage. An interrupted, partially written initial snapshot requires [target reconciliation](#error-clearing).
 - `false`: Faster initial sync, higher memory usage
 
 ---

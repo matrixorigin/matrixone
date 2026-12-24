@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
@@ -1673,7 +1674,7 @@ func TestCdcTask_Resume(t *testing.T) {
 		activeRoutine: cdc.NewCdcActiveRoutine(),
 		spec: &task.CreateCdcDetails{
 			TaskName: "task1",
-			Accounts: []*task.Account{{Id: 1}}, // Add account for clearAllTableErrors
+			Accounts: []*task.Account{{Id: 1}},
 		},
 		stateMachine: NewExecutorStateMachine(),
 		holdCh:       make(chan int, 1),
@@ -1682,11 +1683,9 @@ func TestCdcTask_Resume(t *testing.T) {
 		},
 	}
 
-	// Initialize minimal ie for clearAllTableErrors
-	u, ie := cdc.InitCDCWatermarkUpdaterForTest(t)
-	u.Start()
-	defer u.Stop()
-	executor.ie = ie
+	capture := &captureCDCExecutor{}
+	executor.ie = capture
+	bindOwnedCatalogTest(executor, capture)
 
 	// Transition to Paused state first
 	_ = executor.stateMachine.Transition(TransitionStart)
@@ -1695,7 +1694,11 @@ func TestCdcTask_Resume(t *testing.T) {
 	_ = executor.stateMachine.Transition(TransitionPauseComplete)
 
 	err := executor.Resume()
-	assert.NoErrorf(t, err, "Resume()")
+	require.NoError(t, err)
+	sqls := capture.capturedExecSQLs()
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "AND state = 'running'")
+	require.Equal(t, cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, ""), sqls[1])
 }
 
 func TestCdcTask_Restart(t *testing.T) {
@@ -2947,22 +2950,22 @@ func TestCdcTask_handleNewTables_addpipeline(t *testing.T) {
 	fault.Disable()
 }
 
-func TestCdcTask_handleNewTables_PermanentTableErrorFailsTask(t *testing.T) {
+func newPermanentTableErrorTask(t *testing.T) (*CDCTaskExecutor, *captureCDCExecutor, map[uint32]cdc.TblMap) {
+	t.Helper()
 	stub1 := gostub.Stub(&cdc.GetTxnOp, func(context.Context, engine.Engine, client.TxnClient, string) (client.TxnOperator, error) {
 		return nil, nil
 	})
-	defer stub1.Reset()
+	t.Cleanup(stub1.Reset)
 
 	stub2 := gostub.Stub(&cdc.FinishTxnOp, func(context.Context, error, client.TxnOperator, engine.Engine) {})
-	defer stub2.Reset()
+	t.Cleanup(stub2.Reset)
 
 	stub3 := gostub.Stub(&GetTableErrMsg, func(context.Context, uint32, ie.InternalExecutor, string, *cdc.DbTableInfo) (bool, error) {
 		return true, nil
 	})
-	defer stub3.Reset()
+	t.Cleanup(stub3.Reset)
 
 	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
@@ -3005,12 +3008,98 @@ func TestCdcTask_handleNewTables_PermanentTableErrorFailsTask(t *testing.T) {
 			},
 		},
 	}
+	return cdcTask, executor, mp
+}
+
+func TestCdcTask_handleNewTables_PermanentTableErrorFailsTask(t *testing.T) {
+	cdcTask, executor, mp := newPermanentTableErrorTask(t)
 	err := cdcTask.handleNewTables(mp)
 	require.Error(t, err)
 	require.Equal(t, StateFailed, cdcTask.stateMachine.State())
 	require.Len(t, executor.execSQLs, 1)
 	require.Contains(t, executor.execSQLs[0], "SET state = 'failed'")
 	require.Contains(t, executor.execSQLs[0], "task-1")
+}
+
+func TestCDCRestartDrainsPermanentErrorReadersBeforeClearing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exec, catalog, tables := newPermanentTableErrorTask(t)
+		var starts atomic.Int32
+		exec.startFunc = func(context.Context) error {
+			starts.Add(1)
+			return nil
+		}
+		// A published reader can still be in Close/Wait, and another Run
+		// scheduled by an earlier callback may not have registered at all.
+		published, pending := newHeldCleanupReader(), newHeldCleanupReader()
+		releaseClose := sync.OnceFunc(func() { close(published.releaseClose) })
+		releaseWait := sync.OnceFunc(func() { close(published.done) })
+		releaseRun := sync.OnceFunc(func() { close(pending.releaseRun) })
+		defer releaseClose()
+		defer releaseWait()
+		defer releaseRun()
+		exec.runningReaders.Store("other.old", published)
+		exec.startReader(t.Context(), exec.activeRoutine, pending)
+		<-pending.started
+		require.ErrorContains(t, exec.handleNewTables(tables), "permanent table error")
+		<-published.closeStarted
+
+		result := make(chan error, 1)
+		go func() { result <- exec.Restart() }()
+		synctest.Wait()
+		require.False(t, catalog.tableErrorsAreCleared(), "old reader can still persist a permanent error")
+		require.True(t, exec.callbackMu.TryLock(), "drain held the callback lock")
+		exec.callbackMu.Unlock()
+		releaseClose()
+		require.ErrorIs(t, <-result, context.DeadlineExceeded, "Wait is still blocked")
+		require.Equal(t, StateFailed, exec.stateMachine.State())
+		releaseWait()
+		synctest.Wait()
+		require.ErrorIs(t, exec.Restart(), context.DeadlineExceeded, "unpublished Run is still blocked")
+		require.False(t, catalog.tableErrorsAreCleared())
+		require.Zero(t, starts.Load())
+		require.Equal(t, int32(1), published.closeCalls.Load())
+
+		releaseRun()
+		require.NoError(t, exec.Restart())
+		require.True(t, catalog.tableErrorsAreCleared())
+		require.Equal(t, int32(1), starts.Load())
+	})
+}
+
+func TestCDCRestartPermanentErrorDrainSupersededByPauseAndCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exec, catalog, tables := newPermanentTableErrorTask(t)
+		exec.bindLifecycleContext(t.Context())
+		exec.startFunc = func(context.Context) error { return nil }
+		reader := newHeldCleanupReader()
+		release := sync.OnceFunc(func() { close(reader.releaseClose) })
+		defer release()
+		exec.runningReaders.Store("other.old", reader)
+		require.ErrorContains(t, exec.handleNewTables(tables), "permanent table error")
+		<-reader.closeStarted
+		// Run can unregister before the asynchronous Close returns.
+		exec.runningReaders.Delete("other.old")
+		close(reader.done)
+
+		restart, pause, cancel := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+		go func() { restart <- exec.Restart() }()
+		synctest.Wait()
+		require.Empty(t, restart)
+		go func() { pause <- exec.Pause() }()
+		synctest.Wait()
+		require.Equal(t, StatePausing, exec.stateMachine.State())
+		go func() { cancel <- exec.CancelAndWait(t.Context()) }()
+		synctest.Wait()
+		require.ErrorIs(t, <-restart, context.Canceled)
+		require.Empty(t, cancel, "CancelAndWait must retain the blocked Close")
+		require.False(t, catalog.tableErrorsAreCleared())
+		release()
+		require.ErrorContains(t, <-pause, "superseded")
+		require.NoError(t, <-cancel)
+		require.Equal(t, StateCancelled, exec.stateMachine.State())
+		require.Equal(t, int32(1), reader.closeCalls.Load())
+	})
 }
 
 func TestCdcTask_RestartRunningTaskUnregistersOldDetector(t *testing.T) {
@@ -3253,6 +3342,7 @@ func TestCdcTask_RestartFromPausedClearsPermanentTableErrors(t *testing.T) {
 			return nil
 		},
 	}
+	service := bindOwnedCatalogTest(cdcTask, executor)
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionStart))
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionStartSuccess))
 	require.NoError(t, cdcTask.stateMachine.Transition(TransitionPause))
@@ -3263,9 +3353,12 @@ func TestCdcTask_RestartFromPausedClearsPermanentTableErrors(t *testing.T) {
 
 	require.True(t, executor.tableErrorsAreCleared())
 	sqls := executor.capturedExecSQLs()
-	require.Len(t, sqls, 1)
-	require.Contains(t, sqls[0], "UPDATE `mo_catalog`.`mo_cdc_watermark` SET err_msg = ''")
-	require.Contains(t, sqls[0], "task-1")
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "AND state = 'restarting'")
+	require.Equal(t, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, "task-1"), sqls[1])
+	require.Len(t, service.owners, 1)
+	require.Equal(t, task.TaskStatus_RestartRequested, service.owners[0].Status)
+	require.Equal(t, task.TaskStatus_RestartRequested, service.transitions[0].Status)
 }
 
 func TestCdcTask_RestartFromFailedUpdatesFailedMetrics(t *testing.T) {
@@ -3427,15 +3520,16 @@ func TestCdcTask_RestartClearsPermanentTableErrorAndRecovers(t *testing.T) {
 	require.True(t, executor.tableErrorsAreCleared())
 
 	sqls := executor.capturedExecSQLs()
-	require.Len(t, sqls, 3)
+	require.Len(t, sqls, 4)
 	require.Contains(t, sqls[0], "SET state = 'failed'")
 	// The retry explicitly reopens the failure state before it clears table
 	// errors, so a prior timed-out/retried restart cannot remain admitted as
 	// restarting with its original failure cause lost.
 	require.Contains(t, sqls[1], "SET state = 'restarting'")
 	require.Contains(t, sqls[1], "AND state = 'failed'")
-	require.Contains(t, sqls[2], "UPDATE `mo_catalog`.`mo_cdc_watermark` SET err_msg = ''")
-	require.Contains(t, sqls[2], "task-1")
+	require.Contains(t, sqls[2], "AND state = 'restarting'")
+	require.Contains(t, sqls[3], "UPDATE `mo_catalog`.`mo_cdc_watermark` SET err_msg = ''")
+	require.Contains(t, sqls[3], "task-1")
 
 	cdcTask.activeRoutine.CloseCancel()
 	if val, ok := cdcTask.runningReaders.Load("db1.tb1"); ok {
@@ -4239,7 +4333,7 @@ func TestCdcTask_addExecPipelineForTable(t *testing.T) {
 	require.NoError(t, cdcTask.addExecPipelineForTable(ctx, info, txnOperator))
 	// The reader may not have registered in runningReaders yet.
 	cancel()
-	cdcTask.readerRuns.Wait()
+	require.NoError(t, waitReaderJobs(t.Context(), &cdcTask.readerRuns))
 }
 
 func TestCdcTask_checkPitr(t *testing.T) {

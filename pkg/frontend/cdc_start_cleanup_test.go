@@ -80,6 +80,9 @@ func (*ownedCatalogTestSQL) QueryContext(ctx context.Context, _ string, _ ...any
 }
 
 func (s *ownedCatalogTestSQL) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if strings.Contains(query, "mo_cdc_watermark") {
+		return ownedCatalogTestResult(1), s.executor.Exec(ctx, query, ie.SessionOverrideOptions{})
+	}
 	var state, previous, message, taskID string
 	var account uint64
 	if strings.Contains(query, "state=state") {

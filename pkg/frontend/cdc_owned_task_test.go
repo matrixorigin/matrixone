@@ -47,6 +47,9 @@ func (*ownedStateSQL) QueryContext(context.Context, string, ...any) (*sql.Rows, 
 func (s *ownedStateSQL) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
 	s.catalog.mu.Lock()
 	defer s.catalog.mu.Unlock()
+	if query == cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(1, "task") {
+		return ownedCatalogTestResult(1), nil
+	}
 	var to, from string
 	if strings.Contains(query, "state=state") {
 		to = args[2].(string)
@@ -459,7 +462,7 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := &cdcCatalogStateExecutor{state: cdc.CDCState_Running}
-			storage := &ownedStartupStorage{catalog: catalog, failures: tc.failures}
+			storage := &ownedStartupStorage{catalog: catalog}
 			var replacement func(context.Context)
 			exec := &CDCTaskExecutor{
 				spec:         &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
@@ -473,6 +476,7 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 				},
 			}
 			exec.startFunc = func(ctx context.Context) error {
+				storage.failures = tc.failures
 				_, err := exec.publishStartupCatalogTransition(ctx, exec.callbackGeneration.Load(), false)
 				if err != nil {
 					require.NoError(t, exec.reportStartupFailure(ctx, err, "", false, false))
@@ -490,6 +494,35 @@ func TestCDCResumeFailureHandoff(t *testing.T) {
 			require.Equal(t, "cn", storage.owner.Runner)
 			require.Equal(t, tc.status, storage.transition.Status)
 			require.False(t, storage.transition.ReleaseLease)
+		})
+	}
+}
+
+func TestCDCRestartRejectsUnconfirmedErrorClear(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		name := "guard failed"
+		if unknown {
+			name = "commit response lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			exec := newPauseRestartExecutor(t)
+			require.NoError(t, exec.Pause())
+			rejected := &taskservice.CDCTaskStorageError{Err: errors.New(name), CommitUnknown: unknown}
+			exec.taskService = &ownedStartupStorage{failures: []error{rejected}}
+			started := make(chan struct{})
+			exec.startFunc = func(context.Context) error {
+				close(started)
+				return nil
+			}
+			require.ErrorIs(t, exec.Restart(), rejected)
+			require.Equal(t, StateFailed, exec.stateMachine.State())
+			require.Nil(t, exec.activeStart())
+			require.False(t, exec.ie.(*captureCDCExecutor).tableErrorsAreCleared())
+			select {
+			case <-started:
+				t.Fatal("unconfirmed clear started a replacement")
+			default:
+			}
 		})
 	}
 }
@@ -537,7 +570,11 @@ func TestCDCResumeAfterPauseWinsFailedStartup(t *testing.T) {
 		ie:           &captureExecContextIE{},
 		stateMachine: NewExecutorStateMachine(),
 		holdCh:       make(chan int, 1),
-		lifecycleTaskScheduler: func(_ string, run func(context.Context)) error {
+		lifecycleTaskScheduler: func(name string, run func(context.Context)) error {
+			if name == "cdc-pause-cleanup" {
+				go run(t.Context())
+				return nil
+			}
 			replacement = run
 			return nil
 		},
@@ -627,4 +664,13 @@ func TestCDCRunningGaugeRequiresPublication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCDCStaleRestartGenerationCannotClear(t *testing.T) {
+	exec := newPauseRestartExecutor(t)
+	stale := exec.callbackGeneration.Load()
+	exec.callbackGeneration.Add(1)
+	var conflict *cdcCatalogStateConflict
+	require.ErrorAs(t, exec.clearTableErrors(t.Context(), stale, true), &conflict)
+	require.False(t, exec.ie.(*captureCDCExecutor).tableErrorsAreCleared())
 }

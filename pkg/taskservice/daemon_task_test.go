@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -759,6 +760,152 @@ func TestSupersededInvocationRetainsAdmissionUntilReplacementStops(t *testing.T)
 	require.True(t, claimed)
 }
 
+type readerJoinRoutine struct {
+	drainableRoutine
+	joins chan context.Context
+}
+
+func (r *readerJoinRoutine) CancelAndWait(ctx context.Context) error {
+	r.joins <- ctx
+	return r.drainableRoutine.CancelAndWait(ctx)
+}
+
+func TestTaskRunnerStopWithFullDaemonQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, store := newDaemonHandleTestRunner(t)
+		r.pendingTaskHandle = make(chan TaskHandler, 1)
+		first := newDaemonTaskForTest(1, task.TaskStatus_CancelRequested, r.runnerID)
+		second := newDaemonTaskForTest(2, task.TaskStatus_CancelRequested, r.runnerID)
+		first.Metadata.ID, second.Metadata.ID = "cancel-1", "cancel-2"
+		mustAddTestDaemonTask(t, store, 2, first, second)
+
+		// Model a consumer that has already exited. The second send must block
+		// until Stop cancels the dispatcher, not drop work or require a receiver.
+		r.started.Store(true)
+		dispatched := make(chan struct{})
+		require.NoError(t, r.stopper.RunNamedTask("poll", func(ctx context.Context) {
+			defer close(dispatched)
+			r.dispatchTaskHandle(ctx)
+		}))
+		synctest.Wait()
+		require.Len(t, r.pendingTaskHandle, 1)
+		select {
+		case <-dispatched:
+			t.Fatal("dispatch dropped a request before cancellation")
+		default:
+		}
+
+		watchdog := time.AfterFunc(time.Second, func() {
+			t.Error("Stop blocked on the full daemon queue")
+			<-r.pendingTaskHandle // Unblock the sender on regression.
+		})
+		defer watchdog.Stop()
+		require.NoError(t, r.Stop())
+	})
+}
+
+func TestTaskRunnerStopJoinsCDCReaders(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement bool
+		timedOut    bool
+	}{
+		{name: "initial Start"},
+		{name: "replacement after initial Start exited", replacement: true},
+		{name: "control waiter timed out", replacement: true, timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, store := newDaemonHandleTestRunner(t)
+			t.Cleanup(r.stopper.Stop)
+			dt := newDaemonTaskForTest(1, task.TaskStatus_Created, "")
+			dt.Metadata.ID = "shutdown-reader-join"
+			dt.Metadata.Executor = task.TaskCode_InitCdc
+			dt.TaskType = task.TaskType_CreateCdc
+			mustAddTestDaemonTask(t, store, 1, dt)
+
+			routine := &readerJoinRoutine{
+				drainableRoutine: drainableRoutine{release: make(chan struct{})},
+				joins:            make(chan context.Context, 4),
+			}
+			release := sync.OnceFunc(func() { close(routine.release) })
+			t.Cleanup(release)
+			attached := make(chan TaskExecutorTaskScheduler, 1)
+			ref := &daemonTask{task: dt, executor: func(ctx context.Context, _ task.Task) error {
+				if err := r.Attach(ctx, dt.ID, routine); err != nil {
+					return err
+				}
+				attached <- TaskExecutorTaskSchedulerFromContext(ctx)
+				if !tc.replacement {
+					<-ctx.Done()
+				}
+				return nil
+			}}
+			require.NoError(t, newStartTask(r, ref).Handle(t.Context()))
+			var schedule TaskExecutorTaskScheduler
+			select {
+			case schedule = <-attached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("executor did not attach")
+			}
+			startExited := ref.done
+			if tc.replacement {
+				select {
+				case <-ref.done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("initial Start did not exit")
+				}
+				startExited = make(chan struct{})
+				require.NoError(t, schedule("replacement", func(ctx context.Context) {
+					<-ctx.Done()
+					close(startExited)
+				}))
+			}
+			if tc.timedOut {
+				r.options.fetchTimeout = -time.Second
+				require.ErrorIs(t, r.stopLocalRoutine(t.Context(), ref), context.DeadlineExceeded)
+				<-routine.joins
+			}
+
+			r.started.Store(true)
+			stopped := make(chan error, 1)
+			go func() { stopped <- r.Stop() }()
+			select {
+			case ctx := <-routine.joins:
+				require.Nil(t, ctx.Done(), "final join must outlive stopper cancellation and control deadlines")
+			case err := <-stopped:
+				t.Fatalf("Stop returned without joining readers: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("final reader join did not start")
+			}
+			select {
+			case <-startExited:
+			default:
+				t.Fatal("final join ran before Start exited")
+			}
+			require.True(t, r.daemonTasks.TryLock(), "join must not hold the task registry lock")
+			current := r.daemonTasks.m[dt.ID]
+			r.daemonTasks.Unlock()
+			require.Same(t, ref, current)
+			select {
+			case err := <-stopped:
+				t.Fatalf("Stop returned before readers were released: %v", err)
+			default:
+			}
+			release()
+			select {
+			case err := <-stopped:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Stop did not finish after readers were released")
+			}
+			require.NoError(t, r.Stop())
+			require.Empty(t, routine.joins, "shutdown must not repeat a completed join")
+			_, exists := r.getDaemonTask(dt.ID)
+			require.False(t, exists)
+		})
+	}
+}
+
 func TestTaskRunnerStopJoinsExecutorReplacementTask(t *testing.T) {
 	r, store := newDaemonHandleTestRunner(t)
 	dt := newDaemonTaskForTest(1, task.TaskStatus_Created, "")
@@ -1037,7 +1184,8 @@ func TestRestartStartFailureKeepsClaimUntilRoutineDrains(t *testing.T) {
 		_, exists := r.getDaemonTask(dt.ID)
 		return !exists && rows[0].TaskStatus == task.TaskStatus_RestartRequested && rows[0].TaskRunner == ""
 	}, 5*time.Second, time.Millisecond)
-	require.GreaterOrEqual(t, routine.attempts.Load(), int32(2))
+	<-ref.done
+	require.Equal(t, int32(2), routine.attempts.Load(), "one retry, no additional join in the executor defer")
 }
 
 func TestCDCRestartFactoryFailureDoesNotReleaseUnattachedClaim(t *testing.T) {
@@ -1206,8 +1354,9 @@ func TestFailedDrainDoesNotReleaseClaimDuringShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor did not attach")
 	}
-	stopped := make(chan struct{})
-	go func() { r.stopper.Stop(); close(stopped) }()
+	r.started.Store(true)
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Stop() }()
 	select {
 	case <-stopping:
 	case <-time.After(5 * time.Second):
@@ -1215,9 +1364,10 @@ func TestFailedDrainDoesNotReleaseClaimDuringShutdown(t *testing.T) {
 	}
 	proceed()
 	select {
-	case <-stopped:
+	case err := <-stopped:
+		require.ErrorContains(t, err, "temporary cleanup failure")
 	case <-time.After(5 * time.Second):
-		t.Fatal("stopper retried failed cleanup during shutdown")
+		t.Fatal("runner retried failed cleanup during shutdown")
 	}
 	rows := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
 	require.Equal(t, task.TaskStatus_Running, rows[0].TaskStatus)
@@ -1726,10 +1876,22 @@ func TestTaskNameFromDetails(t *testing.T) {
 	require.Equal(t, "cdc-task-1", taskNameFromDetails(tk))
 }
 
+func TestNewStartTaskWithCanceledContext(t *testing.T) {
+	r, _ := newDaemonHandleTestRunner(t)
+	r.RegisterExecutor(task.TaskCode_TestOnly, func(context.Context, task.Task) error { return nil })
+	dt := newDaemonTaskForTest(1, task.TaskStatus_Created, r.runnerID)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r.newStartTask(ctx, dt)
+	require.Empty(t, r.pendingTaskHandle)
+	r.newStartTask(t.Context(), dt)
+	require.Len(t, r.pendingTaskHandle, 1)
+}
+
 func TestNewStartTaskHandleWithUnknownExecutor(t *testing.T) {
 	runTaskRunnerTest(t, func(r *taskRunner, s TaskService, store TaskStorage) {
 		// No executor registered for this task code; newStartTask should return safely.
-		r.newStartTask(newDaemonTaskForTest(1, task.TaskStatus_Created, r.runnerID))
+		r.newStartTask(t.Context(), newDaemonTaskForTest(1, task.TaskStatus_Created, r.runnerID))
 	}, WithRunnerParallelism(1),
 		WithRunnerFetchInterval(time.Millisecond))
 }
@@ -2340,4 +2502,47 @@ func TestRestartStartClaimErrorPreservesSupersedingControlRequest(t *testing.T) 
 	assert.Empty(t, got[0].Details.Error)
 	assert.Equal(t, int64(1), updateCalls.Load())
 	assert.False(t, executed.Load())
+}
+
+func TestTaskRunnerRenewsLeaseThroughCDCDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, store := newDaemonHandleTestRunner(t)
+		r.options.fetchInterval = time.Hour
+		dt := newDaemonTaskForTest(1, task.TaskStatus_Running, r.runnerID)
+		dt.Metadata.ID = "draining-cdc"
+		dt.Metadata.Executor = task.TaskCode_InitCdc
+		dt.TaskType = task.TaskType_CreateCdc
+		dt.LastHeartbeat = time.Now()
+		mustAddTestDaemonTask(t, store, 1, dt)
+		waiter := &readerJoinRoutine{
+			drainableRoutine: drainableRoutine{release: make(chan struct{})},
+			joins:            make(chan context.Context, 1),
+		}
+		release := sync.OnceFunc(func() { close(waiter.release) })
+		defer release()
+		local := &daemonTask{task: dt}
+		var routine ActiveRoutine = waiter
+		local.activeRoutine.Store(&routine)
+		r.addDaemonTask(local)
+		require.NoError(t, r.startDaemonTaskWorker())
+		r.started.Store(true)
+		stopped := make(chan error, 1)
+		go func() { stopped <- r.Stop() }()
+		<-waiter.joins
+		// Advance the virtual clock past the original lease while a reader
+		// still owns its in-flight transaction.
+		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
+		synctest.Wait()
+		contender := NewTaskRunner("r2", r.service, func(string) bool { return true }).(*taskRunner)
+		defer contender.stopper.Stop()
+		claimed, err := contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
+		require.NoError(t, err)
+		require.False(t, claimed, "shutdown must not surrender the lease before the reader returns")
+		release()
+		require.NoError(t, <-stopped)
+		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
+		claimed, err = contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
+		require.NoError(t, err)
+		require.True(t, claimed, "renewal must end once the drain has completed")
+	})
 }

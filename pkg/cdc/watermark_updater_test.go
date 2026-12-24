@@ -23,11 +23,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,7 +67,14 @@ func (m *retryableMockExecutor) Exec(_ context.Context, sql string, _ ie.Session
 }
 
 func (m *retryableMockExecutor) Query(_ context.Context, _ string, _ ie.SessionOverrideOptions) ie.InternalExecResult {
-	return &InternalExecResultForTest{}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parsed, err := ParseInsertOnDuplicateUpdate(m.lastSQL)
+	result := &InternalExecResultForTest{resultSet: &MysqlResultSetForTest{}, err: err}
+	for _, row := range parsed.rows {
+		result.resultSet.Data = append(result.resultSet.Data, []any{row[0], row[1], row[2], row[3], row[4]})
+	}
+	return result
 }
 
 func (m *retryableMockExecutor) ApplySessionOverride(_ ie.SessionOverrideOptions) {}
@@ -143,6 +152,279 @@ func (m *wmMockSQLExecutor) Query(ctx context.Context, sql string, pts ie.Sessio
 }
 
 func (m *wmMockSQLExecutor) ApplySessionOverride(opts ie.SessionOverrideOptions) {}
+
+// Simulate DROP committing immediately before the INSERT. Only the guarded
+// statement filters the dropped task, not its tenant or namesake in another tenant.
+type checkpointDropExecutor struct {
+	*mockSQLExecutor
+	writes    int
+	readErr   error
+	resetTask string
+}
+
+func (m *checkpointDropExecutor) Exec(ctx context.Context, sql string, opts ie.SessionOverrideOptions) error {
+	m.writes++
+	if !strings.Contains(sql, "JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE") {
+		return m.mockSQLExecutor.Exec(ctx, sql, opts)
+	}
+	parsed, err := ParseInsert(strings.Split(sql, "ON DUPLICATE KEY UPDATE")[0])
+	if err != nil {
+		return err
+	}
+	for _, row := range parsed.rows {
+		if row[0] == "1" && row[1] == "same" {
+			continue
+		}
+		if row[1] == m.resetTask {
+			row[4] = "10-1"
+		}
+		if err := m.Insert(parsed.dbName, parsed.tableName, parsed.projectionColumns, [][]string{row}, IsInsertOnDuplicateUpdateClause(sql)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *checkpointDropExecutor) Query(ctx context.Context, sql string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+	if strings.Count(sql, " OR ") >= 100 {
+		return &InternalExecResultForTest{err: moerr.NewInternalErrorNoCtx("oversized watermark query")}
+	}
+	if m.writes > 0 && m.readErr != nil {
+		return &InternalExecResultForTest{err: m.readErr}
+	}
+	return m.mockSQLExecutor.Query(ctx, sql, opts)
+}
+
+func TestWatermarkUpdaterCheckpointAfterDrop(t *testing.T) {
+	ctx := context.Background()
+	dead := WatermarkKey{AccountId: 1, TaskId: "same", DBName: "db", TableName: "tbl"}
+	live := dead
+	live.AccountId = 2
+	other := dead
+	other.TaskId = "other"
+	first, next := types.BuildTS(12, 1), types.BuildTS(13, 2)
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t)}
+	u := NewCDCWatermarkUpdater(t.Name(), exec, WithCronJobInterval(time.Hour))
+	addDead, addLive := NewGetOrAddCommittedWMJob(ctx, &dead, &first), NewGetOrAddCommittedWMJob(ctx, &live, &first)
+	addOther := NewGetOrAddCommittedWMJob(ctx, &other, &next)
+	u.onJobs(addDead, addLive, addOther)
+	require.Equal(t, 1, exec.writes)
+	require.Equal(t, 2, exec.RowCount("mo_catalog", "mo_cdc_watermark"))
+	require.ErrorIs(t, addDead.GetResult().Err, ErrNoWatermarkFound)
+	require.NoError(t, addLive.GetResult().Err)
+	require.Equal(t, first, addLive.GetResult().Res)
+	require.NoError(t, addOther.GetResult().Err)
+	require.Equal(t, next, addOther.GetResult().Res)
+	require.NotContains(t, u.cacheCommitted, dead)
+	require.Equal(t, first, u.cacheCommitted[live])
+
+	u.cacheCommitted[dead] = first
+	u.Start()
+	defer u.Stop()
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &dead, &next))
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &live, &next))
+	require.NoError(t, u.ForceFlush(ctx))
+	require.Equal(t, 2, exec.writes)
+	require.Equal(t, 2, exec.RowCount("mo_catalog", "mo_cdc_watermark"))
+	_, err := u.GetFromCache(ctx, &dead)
+	require.ErrorIs(t, err, ErrNoWatermarkFound)
+	got, err := u.GetFromCache(ctx, &live)
+	require.NoError(t, err)
+	require.Equal(t, next, got)
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &dead, &next))
+	require.ErrorIs(t, u.forceFlush(ctx, &dead), ErrNoWatermarkFound)
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &dead, &next))
+	require.NoError(t, u.RemoveCachedWM(ctx, &dead))
+	require.Equal(t, 4, exec.writes)
+	require.Equal(t, 2, exec.RowCount("mo_catalog", "mo_cdc_watermark"))
+	_, err = u.GetOrAddCommitted(ctx, &dead, &first)
+	require.ErrorIs(t, err, ErrNoWatermarkFound)
+	require.Equal(t, 2, exec.RowCount("mo_catalog", "mo_cdc_watermark"))
+}
+
+func TestWatermarkUpdaterCheckpointFlushResults(t *testing.T) {
+	ctx := context.Background()
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), resetTask: "reset"}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	dead := WatermarkKey{AccountId: 1, TaskId: "same", DBName: "db", TableName: "tbl"}
+	live, reset := dead, dead
+	live.TaskId = "live"
+	reset.TaskId = "reset"
+	wm := types.BuildTS(12, 1)
+	for _, key := range []WatermarkKey{dead, live, reset} {
+		u.cacheUncommitted[key] = wm
+	}
+	global, d, l, r := NewCommittingWMJob(ctx), NewCommittingWMJob(ctx), NewCommittingWMJob(ctx), NewCommittingWMJob(ctx)
+	d.Key, l.Key, r.Key = &dead, &live, &reset
+	u.onJobs(global, d, l, r)
+	require.ErrorContains(t, global.GetResult().Err, "below requested")
+	require.ErrorContains(t, r.GetResult().Err, "below requested")
+	require.ErrorIs(t, d.GetResult().Err, ErrNoWatermarkFound)
+	require.NoError(t, l.GetResult().Err)
+	require.NotContains(t, u.cacheCommitted, dead)
+	require.Equal(t, wm, u.cacheCommitted[live])
+	require.Equal(t, types.BuildTS(10, 1), u.cacheCommitted[reset])
+	require.Empty(t, u.cacheUncommitted)
+	u.cacheUncommitted[dead] = wm
+	global = NewCommittingWMJob(ctx)
+	u.onJobs(global)
+	require.NoError(t, global.GetResult().Err, "a global pause barrier must ignore dropped tasks")
+	require.NotContains(t, u.cacheCommitted, dead)
+}
+
+func TestWatermarkUpdaterIndependentErrorWrite(t *testing.T) {
+	ctx := t.Context()
+	a := WatermarkKey{AccountId: 2, TaskId: "a", DBName: "db", TableName: "tbl"}
+	b := a
+	b.TaskId = "b"
+	wm := types.BuildTS(12, 1)
+	for _, stage := range []string{"read", "readback"} {
+		t.Run(stage, func(t *testing.T) {
+			exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t)}
+			u := NewCDCWatermarkUpdater(t.Name(), exec)
+			u.onJobs(NewGetOrAddCommittedWMJob(ctx, &b, &wm))
+			exec.readErr = moerr.NewInternalErrorNoCtx("task a read failed")
+			job := NewGetOrAddCommittedWMJob(ctx, &a, &wm)
+			if stage == "readback" {
+				require.NoError(t, u.UpdateWatermarkOnly(ctx, &a, &wm))
+				job = NewCommittingWMJob(ctx)
+			}
+			message := NewUpdateWMErrMsgJob(ctx, &b, "permanent error")
+			u.onJobs(job, message)
+			require.ErrorIs(t, job.GetResult().Err, exec.readErr)
+			require.NoError(t, message.GetResult().Err)
+			row, err := exec.GetTableDataByPK("mo_catalog", "mo_cdc_watermark", []string{"2", "b", "db", "tbl"})
+			require.NoError(t, err)
+			require.Equal(t, []string{wm.ToString(), "permanent error"}, row[4:])
+		})
+	}
+}
+
+func TestWatermarkUpdaterErrorFailureDoesNotPoisonCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	key := WatermarkKey{AccountId: 2, TaskId: "live", DBName: "db", TableName: "tbl"}
+	other := key
+	other.TaskId = "other"
+	wm := types.BuildTS(20, 1)
+	exec := &mixedBarrierExecutor{err: moerr.NewInternalErrorNoCtx("error write failed")}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &key, &wm))
+	flush := NewCommittingWMJob(ctx)
+	message := NewUpdateWMErrMsgJob(ctx, &other, "permanent error")
+	u.onJobs(message, flush)
+	require.ErrorIs(t, message.GetResult().Err, exec.err)
+	require.NoError(t, flush.GetResult().Err)
+	require.Equal(t, wm, u.cacheCommitted[key])
+	require.Empty(t, u.committingErrMsgBuffer)
+}
+
+func TestWatermarkUpdaterCheckpointReadbackFailure(t *testing.T) {
+	ctx := context.Background()
+	key := WatermarkKey{AccountId: 2, TaskId: "live", DBName: "db", TableName: "tbl"}
+	wm := types.BuildTS(12, 1)
+	readErr := moerr.NewInternalErrorNoCtx("injected confirmation failure")
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), readErr: readErr}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	add := NewGetOrAddCommittedWMJob(ctx, &key, &wm)
+	u.onJobs(add)
+	require.ErrorIs(t, add.GetResult().Err, readErr)
+	require.Empty(t, u.cacheCommitted)
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &key, &wm))
+	flush := NewCommittingWMJob(ctx)
+	u.onJobs(flush)
+	require.ErrorIs(t, flush.GetResult().Err, readErr)
+	require.Empty(t, u.cacheCommitted)
+	require.Empty(t, u.cacheUncommitted)
+	require.Equal(t, wm, u.cacheCommitting[key])
+	require.Empty(t, u.commitFailureCount)
+	writes := exec.writes
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	require.ErrorIs(t, u.ForceFlushTask(ctx, key.TaskId), readErr)
+	require.NoError(t, u.ForceFlushTask(ctx, "unrelated"))
+	exec.readErr = nil
+	u.cronRun(ctx) // No new writes: cron must still finish confirmation.
+	require.Equal(t, writes, exec.writes)
+	require.Empty(t, u.cacheCommitting)
+	require.Equal(t, wm, u.cacheCommitted[key])
+}
+
+func TestWatermarkUpdaterReadbackRetryKeepsLaterReset(t *testing.T) {
+	ctx := context.Background()
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t)}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	key := WatermarkKey{AccountId: 2, TaskId: "live", DBName: "db", TableName: "tbl"}
+	old, reset := types.BuildTS(20, 1), types.BuildTS(10, 1)
+	exec.readErr = moerr.NewInternalErrorNoCtx("cannot confirm")
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &key, &old))
+	require.ErrorIs(t, u.RemoveCachedWM(ctx, &key), exec.readErr)
+	require.NoError(t, u.UpdateWatermarkOnly(ctx, &key, &reset))
+	require.ErrorIs(t, u.ForceFlushTask(ctx, key.TaskId), exec.readErr)
+	require.Equal(t, 1, exec.writes)
+	require.Equal(t, reset, u.cacheUncommitted[key])
+	exec.readErr = nil
+	require.NoError(t, u.ForceFlushTask(ctx, key.TaskId))
+	require.Equal(t, 2, exec.writes)
+	require.Equal(t, reset, u.cacheCommitted[key])
+	require.Empty(t, u.cacheUncommitted)
+	require.Empty(t, u.cacheCommitting)
+}
+
+type failSecondPageExecutor struct {
+	*checkpointDropExecutor
+	pages int
+}
+
+func (m *failSecondPageExecutor) Query(ctx context.Context, sql string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+	m.pages++
+	if m.pages == 2 {
+		return &InternalExecResultForTest{err: moerr.NewInternalErrorNoCtx("second page failed")}
+	}
+	return m.checkpointDropExecutor.Query(ctx, sql, opts)
+}
+
+func TestWatermarkUpdaterPartialReadbackDoesNotReplay(t *testing.T) {
+	ctx := context.Background()
+	exec := &failSecondPageExecutor{checkpointDropExecutor: &checkpointDropExecutor{
+		mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), resetTask: "reset",
+	}}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	u.MarkTaskPausing("reset")
+	for i := range 101 {
+		key := WatermarkKey{AccountId: 2, TaskId: "reset", DBName: "db", TableName: fmt.Sprintf("t%d", i)}
+		u.cacheUncommitted[key] = types.BuildTS(20, 1)
+	}
+	require.ErrorContains(t, u.ForceFlush(ctx), "second page failed")
+	require.Len(t, u.cacheCommitted, 100)
+	require.Len(t, u.cacheCommitting, 1)
+	require.Empty(t, u.cacheUncommitted)
+	exec.resetTask = "" // A replay would now overwrite the lower checkpoint.
+	u.MarkTaskPaused("reset")
+	require.ErrorContains(t, u.ForceFlushTask(ctx, "reset"), "below requested")
+	require.NoError(t, u.ForceFlushTask(ctx, "reset"))
+	require.Equal(t, 1, exec.writes)
+	require.Empty(t, u.cacheCommitting)
+	require.Len(t, u.cacheCommitted, 101)
+	for _, wm := range u.cacheCommitted {
+		require.Equal(t, types.BuildTS(10, 1), wm)
+	}
+}
+
+func TestWatermarkUpdaterCheckpointLargeBatch(t *testing.T) {
+	ctx := context.Background()
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t)}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	for i := range 102 {
+		key := WatermarkKey{AccountId: 2, TaskId: "live", DBName: "db", TableName: fmt.Sprintf("tbl%d", i)}
+		u.cacheUncommitted[key] = types.BuildTS(int64(i+1), 1)
+	}
+	flush := NewCommittingWMJob(ctx)
+	u.onJobs(flush)
+	require.NoError(t, flush.GetResult().Err)
+	require.Equal(t, 1, exec.writes)
+	require.Len(t, u.cacheCommitted, 102)
+}
 
 func TestAuditAddWatermarkFailureIsReturnedAndNotCached(t *testing.T) {
 	insertErr := moerr.NewInternalErrorNoCtx("injected watermark insert failure")
@@ -755,9 +1037,10 @@ func TestWatermarkUpdater_MockSQLExecutor(t *testing.T) {
 		job.Watermark = types.BuildTS(int64(i+10), 1)
 	}
 
-	keys2 := make(map[WatermarkKey]types.TS)
-	keys2[*jobs[0].Key] = jobs[0].Watermark
-	keys2[*jobs[1].Key] = jobs[1].Watermark
+	keys2 := map[WatermarkKey]WatermarkResult{
+		*jobs[0].Key: {Watermark: jobs[0].Watermark},
+		*jobs[1].Key: {Watermark: jobs[1].Watermark},
+	}
 
 	insertUpdateSql := u.constructBatchUpdateWMSQL(keys2)
 	t.Logf("insertUpdateSql: %s", insertUpdateSql)
@@ -821,122 +1104,356 @@ func TestCDCWatermarkUpdater_Basic1(t *testing.T) {
 }
 
 func TestCDCWatermarkUpdater_cronRun(t *testing.T) {
-	ie := newWmMockSQLExecutor()
-
-	executeError := moerr.NewInternalErrorNoCtx(fmt.Sprintf("%s-execute-error", t.Name()))
-	scheduleErr := moerr.NewInternalErrorNoCtx(fmt.Sprintf("%s-schedule-error", t.Name()))
-
-	var passTimes atomic.Uint64
-	passScheduler := func(job *UpdaterJob) (err error) {
-		job.DoneWithResult(nil)
-		passTimes.Add(1)
-		return
-	}
-	var executeErrTimes atomic.Uint64
-	executeErrScheduler := func(job *UpdaterJob) (err error) {
-		job.DoneWithErr(executeError)
-		executeErrTimes.Add(1)
-		return
-	}
-	var scheduleErrTimes atomic.Uint64
-	scheduleErrScheduler := func(job *UpdaterJob) (err error) {
-		job.DoneWithErr(scheduleErr)
-		scheduleErrTimes.Add(1)
-		err = scheduleErr
-		return
-	}
-	_ = executeErrScheduler
-	_ = scheduleErrScheduler
-
-	implScheduler := passScheduler
-
-	scheduleJob := func(job *UpdaterJob) (err error) {
-		return implScheduler(job)
-	}
-	u := NewCDCWatermarkUpdater(
-		t.Name(),
-		ie,
-		WithCronJobInterval(time.Millisecond),
-		WithCronJobErrorSupressTimes(1),
-		WithCustomizedScheduleJob(scheduleJob),
-	)
-	u.Start()
-	defer u.Stop()
-
-	// check u.cacheUncommitted is empty logic
-	var wg1 sync.WaitGroup
-	wg1.Add(1)
-	go func() {
-		for {
-			if u.stats.skipTimes.Load() > 0 {
-				wg1.Done()
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	wg1.Wait()
-
 	ctx := context.Background()
-
-	// add 1 uncommitted watermark and check the execution logic
-	err := u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))
-	assert.NoError(t, err)
-
-	// wait uncommitted watermark to be commtting
-	wg1.Add(2)
-	go func() {
-		for {
-			u.RLock()
-			l1 := len(u.cacheCommitting)
-			l2 := len(u.cacheUncommitted)
-			u.RUnlock()
-			if l1 == 1 && l2 == 0 {
-				wg1.Done()
-				break
+	for _, stage := range []string{"enqueue", "read", "insert"} {
+		t.Run(stage, func(t *testing.T) {
+			injected := moerr.NewInternalErrorNoCtx("injected " + stage)
+			u := NewCDCWatermarkUpdater(t.Name(), &failAddWatermarkExecutor{insertErr: injected})
+			if stage == "read" {
+				u.ie = &mockExecutorForScanErrors{queryFunc: func(context.Context, string, ie.SessionOverrideOptions) ie.InternalExecResult {
+					return &InternalExecResultForTest{err: injected}
+				}}
 			}
-			time.Sleep(time.Millisecond)
-		}
-		for {
-			if passTimes.Load() > 0 {
-				wg1.Done()
-				break
+			key := WatermarkKey{AccountId: 1, TaskId: "pending", DBName: "db", TableName: "t"}
+			other := key
+			other.TaskId = "other"
+			wm := types.BuildTS(100, 1)
+			u.customized.scheduleJob = func(job *UpdaterJob) error {
+				if stage == "enqueue" {
+					job.DoneWithErr(injected)
+					return injected
+				}
+				add := NewGetOrAddCommittedWMJob(ctx, &other, &wm)
+				u.onJobs(add, job)
+				require.ErrorIs(t, add.GetResult().Err, injected)
+				require.ErrorIs(t, job.GetResult().Err, injected)
+				return nil
 			}
-			time.Sleep(time.Millisecond)
+			u.cronRun(ctx)
+			require.Equal(t, uint64(1), u.stats.skipTimes.Load())
+			u.cacheUncommitted[key] = wm
+			u.cronRun(ctx)
+			require.Equal(t, uint64(1), u.stats.errorTimes.Load())
+			require.Empty(t, u.cacheCommitting)
+			require.Equal(t, wm, u.cacheUncommitted[key])
+
+			u.ie = &retryableMockExecutor{}
+			u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+			u.cacheUncommitted[other] = wm
+			u.cronRun(ctx)
+			require.Empty(t, u.cacheUncommitted)
+			require.Equal(t, wm, u.cacheCommitted[key])
+			require.Equal(t, wm, u.cacheCommitted[other])
+		})
+	}
+}
+
+func TestWatermarkUpdaterRemoveFailurePauseBarrier(t *testing.T) {
+	ctx := context.Background()
+	exec := &retryableMockExecutor{failRemaining: 2}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	key := WatermarkKey{AccountId: 1, TaskId: "paused", DBName: "db", TableName: "t"}
+	old, next := types.BuildTS(10, 1), types.BuildTS(20, 2)
+	u.cacheCommitted[key], u.cacheUncommitted[key] = old, next
+	u.MarkTaskPaused(key.TaskId)
+	require.ErrorContains(t, u.RemoveCachedWM(ctx, &key), "mock exec failure")
+	require.Equal(t, old, u.cacheCommitted[key])
+	require.Equal(t, next, u.cacheUncommitted[key])
+	require.ErrorContains(t, u.ForceFlush(ctx), "mock exec failure")
+	require.Equal(t, 2, exec.execCalls)
+	require.NoError(t, u.ForceFlush(ctx))
+	require.Equal(t, next, u.cacheCommitted[key])
+}
+
+func TestWatermarkUpdaterRemoveResetPauseBarrier(t *testing.T) {
+	ctx := context.Background()
+	exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), resetTask: "reset"}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	key := WatermarkKey{AccountId: 1, TaskId: "reset", DBName: "db", TableName: "t"}
+	u.cacheUncommitted[key] = types.BuildTS(20, 1)
+	u.MarkTaskPaused(key.TaskId)
+	require.ErrorContains(t, u.RemoveCachedWM(ctx, &key), "below requested")
+	require.Empty(t, u.cacheUncommitted, "must not replay a concurrent reset")
+	live := key
+	live.TaskId = "live"
+	u.cacheUncommitted[live] = types.BuildTS(30, 1)
+	u.cronRun(ctx)
+	require.Contains(t, u.cacheCommitted, live)
+	require.ErrorContains(t, u.ForceFlush(ctx), "below requested")
+	require.Equal(t, 2, exec.writes)
+	require.Equal(t, types.BuildTS(10, 1), u.cacheCommitted[key])
+}
+
+func TestWatermarkUpdaterCronMixedCircuit(t *testing.T) {
+	ctx := context.Background()
+	exec := &retryableMockExecutor{}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	blocked := WatermarkKey{AccountId: 1, TaskId: "blocked", DBName: "db", TableName: "t"}
+	live := blocked
+	live.TaskId = "live"
+	wm := types.BuildTS(10, 1)
+	u.cacheUncommitted[blocked], u.cacheUncommitted[live] = wm, wm
+	u.commitCircuitOpen[blocked] = time.Now()
+	u.commitFailureCount[blocked] = watermarkCommitMaxRetries
+	u.customized.scheduleJob = func(global *UpdaterJob) error {
+		b, l := NewCommittingWMJob(ctx), NewCommittingWMJob(ctx)
+		b.Key, l.Key = &blocked, &live
+		u.onJobs(global, b, l)
+		require.ErrorContains(t, global.GetResult().Err, "circuit breaker")
+		require.ErrorContains(t, b.GetResult().Err, "circuit breaker")
+		require.NoError(t, l.GetResult().Err)
+		return nil
+	}
+	u.cronRun(ctx)
+	require.Equal(t, 1, exec.execCalls)
+	require.NotContains(t, exec.lastSQL, "blocked")
+	require.Equal(t, wm, u.cacheCommitted[live])
+	require.Equal(t, wm, u.cacheUncommitted[blocked])
+	require.True(t, u.IsCircuitBreakerOpen(&blocked))
+	require.Equal(t, uint32(watermarkCommitMaxRetries), u.GetCommitFailureCount(&blocked))
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	require.ErrorContains(t, u.RemoveCachedWM(ctx, &blocked), "circuit breaker")
+	require.Equal(t, wm, u.cacheUncommitted[blocked])
+	require.NoError(t, u.forceFlush(ctx, &live))
+}
+
+type resetDuringFailureExecutor struct {
+	retryableMockExecutor
+	onExec func()
+}
+
+func (m *resetDuringFailureExecutor) Exec(context.Context, string, ie.SessionOverrideOptions) error {
+	m.onExec()
+	return moerr.NewInternalErrorNoCtx("injected write failure")
+}
+
+func TestWatermarkUpdaterRetainsLaterResetWhenWriteFails(t *testing.T) {
+	ctx := context.Background()
+	exec := &resetDuringFailureExecutor{}
+	u := NewCDCWatermarkUpdater(t.Name(), exec)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "t"}
+	old, reset := types.BuildTS(20, 1), types.BuildTS(10, 1)
+	u.cacheUncommitted[key] = old
+	exec.onExec = func() { require.NoError(t, u.UpdateWatermarkOnly(ctx, &key, &reset)) }
+	require.ErrorContains(t, u.forceFlush(ctx, &key), "injected write failure")
+	require.Equal(t, reset, u.cacheUncommitted[key], "the later reset must not be replaced by an older attempt")
+}
+
+type mixedBarrierExecutor struct {
+	retryableMockExecutor
+	stage string
+	err   error
+}
+
+func (m *mixedBarrierExecutor) Query(ctx context.Context, sql string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+	if strings.Contains(sql, "'other'") {
+		if m.stage == "read" {
+			return &InternalExecResultForTest{err: m.err}
 		}
-	}()
-	wg1.Wait()
-	assert.Equal(t, uint64(1), passTimes.Load())
+		return &InternalExecResultForTest{resultSet: &MysqlResultSetForTest{}}
+	}
+	return m.retryableMockExecutor.Query(ctx, sql, opts)
+}
 
-	// clear cacheCommitting manually
-	u.Lock()
-	u.cacheCommitting = make(map[WatermarkKey]types.TS)
-	u.Unlock()
+func (m *mixedBarrierExecutor) Exec(ctx context.Context, sql string, opts ie.SessionOverrideOptions) error {
+	if strings.Contains(sql, "'other'") {
+		return m.err
+	}
+	return m.retryableMockExecutor.Exec(ctx, sql, opts)
+}
 
-	implScheduler = executeErrScheduler
-	err = u.UpdateWatermarkOnly(ctx, new(WatermarkKey), new(types.TS))
-	assert.NoError(t, err)
+func TestWatermarkUpdaterTaskBarrierMixedBatch(t *testing.T) {
+	ctx := context.Background()
+	for _, stage := range []string{"read", "add"} {
+		for _, pending := range []string{"empty", "success", "failure"} {
+			t.Run(stage+"/"+pending, func(t *testing.T) {
+				exec := &mixedBarrierExecutor{stage: stage, err: moerr.NewInternalErrorNoCtx("other " + stage)}
+				u := NewCDCWatermarkUpdater(t.Name(), exec)
+				live := WatermarkKey{AccountId: 1, TaskId: "live", DBName: "db", TableName: "t"}
+				other := live
+				other.TaskId = "other"
+				wm := types.BuildTS(20, 1)
+				u.cacheUncommitted[other] = wm
+				if pending != "empty" {
+					u.cacheUncommitted[live] = wm
+				}
+				if pending == "failure" {
+					exec.failRemaining = 1
+				}
+				independent := other
+				independent.TableName = "independent"
+				u.customized.scheduleJob = func(job *UpdaterJob) error {
+					independentFlush := NewCommittingWMJob(ctx)
+					independentFlush.Key = &independent
+					add := NewGetOrAddCommittedWMJob(ctx, &other, &wm)
+					global, keyed, blocked := NewCommittingWMJob(ctx), NewCommittingWMJob(ctx), NewCommittingWMJob(ctx)
+					keyed.Key = &other
+					blocked.barrier = &taskFlushBarrier{taskID: other.TaskId, ctx: ctx, done: make(chan struct{})}
+					u.onJobs(add, global, job, keyed, blocked, independentFlush)
+					require.NoError(t, independentFlush.GetResult().Err)
+					for _, failed := range []*UpdaterJob{add, global, keyed, blocked} {
+						require.ErrorIs(t, failed.GetResult().Err, exec.err)
+					}
+					return nil
+				}
+				err := u.ForceFlushTask(ctx, live.TaskId)
+				require.Empty(t, u.cacheCommitting)
+				require.Equal(t, wm, u.cacheUncommitted[other])
+				switch pending {
+				case "empty":
+					require.NoError(t, err)
+					require.Zero(t, exec.execCalls)
+				case "success":
+					require.NoError(t, err)
+					require.Equal(t, wm, u.cacheCommitted[live])
+					require.NotContains(t, u.cacheUncommitted, live)
+				case "failure":
+					require.ErrorContains(t, err, "mock exec failure")
+					require.Equal(t, wm, u.cacheUncommitted[live])
+					require.Equal(t, uint32(1), u.commitFailureCount[live])
+					require.NoError(t, u.ForceFlushTask(ctx, live.TaskId))
+					require.Equal(t, wm, u.cacheCommitted[live])
+				}
+			})
+		}
+	}
+}
 
-	wg1.Add(2)
-	go func() {
-		for {
-			if executeErrTimes.Load() > 0 {
-				wg1.Done()
-				break
+func TestWatermarkUpdaterTaskBarrierCancellation(t *testing.T) {
+	u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// Cancellation before admission must not touch the stopped queue.
+	require.ErrorIs(t, u.ForceFlushTask(ctx, "task"), context.Canceled)
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	queued := make(chan *UpdaterJob, 1)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { queued <- job; return nil }
+	shortfall := moerr.NewInternalErrorNoCtx("unreported shortfall")
+	u.pauseShortfalls["task"] = shortfall
+	result := make(chan error, 1)
+	go func() { result <- u.ForceFlushTask(ctx, "task") }()
+	job := <-queued
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		u.onJobs(job)
+		t.Fatal("task barrier waited for a queued job after cancellation")
+	}
+	u.onJobs(job) // Only the queue completes an admitted job, even after timeout.
+	require.NoError(t, job.GetResult().Err)
+	u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+	require.ErrorIs(t, u.ForceFlushTask(t.Context(), "task"), shortfall)
+	require.NoError(t, u.ForceFlushTask(t.Context(), "task"))
+}
+
+func TestWatermarkUpdaterTaskBarrierIsolation(t *testing.T) {
+	t.Run("other task circuit", func(t *testing.T) {
+		ctx := context.Background()
+		u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{})
+		u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+		blocked := WatermarkKey{AccountId: 1, TaskId: "blocked", DBName: "db", TableName: "t"}
+		u.cacheUncommitted[blocked] = types.BuildTS(10, 1)
+		u.commitCircuitOpen[blocked] = time.Now()
+		require.NoError(t, u.ForceFlushTask(ctx, "live"))
+		require.Contains(t, u.cacheUncommitted, blocked)
+		require.ErrorContains(t, u.ForceFlushTask(ctx, "blocked"), "circuit breaker")
+	})
+	t.Run("own SQL failure is retained", func(t *testing.T) {
+		ctx := context.Background()
+		exec := &retryableMockExecutor{failRemaining: 1}
+		u := NewCDCWatermarkUpdater(t.Name(), exec)
+		u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+		key := WatermarkKey{AccountId: 1, TaskId: "live", DBName: "db", TableName: "t"}
+		wm := types.BuildTS(10, 1)
+		u.cacheUncommitted[key] = wm
+		require.ErrorContains(t, u.ForceFlushTask(ctx, key.TaskId), "mock exec failure")
+		require.Equal(t, wm, u.cacheUncommitted[key])
+		require.NoError(t, u.ForceFlushTask(ctx, key.TaskId))
+		require.Equal(t, wm, u.cacheCommitted[key])
+	})
+	t.Run("own shortfall is reported once", func(t *testing.T) {
+		ctx := context.Background()
+		exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), resetTask: "behind"}
+		u := NewCDCWatermarkUpdater(t.Name(), exec)
+		u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+		key := WatermarkKey{AccountId: 1, TaskId: "behind", DBName: "db", TableName: "t"}
+		u.cacheUncommitted[key] = types.BuildTS(20, 1)
+		u.MarkTaskPaused(key.TaskId)
+		require.ErrorContains(t, u.ForceFlushTask(ctx, key.TaskId), "below requested")
+		require.NoError(t, u.ForceFlushTask(ctx, key.TaskId))
+	})
+	t.Run("other task shortfall", func(t *testing.T) {
+		ctx := context.Background()
+		exec := &checkpointDropExecutor{mockSQLExecutor: initMockSQLExecutorForWatermarkUpdater(t), resetTask: "behind"}
+		u := NewCDCWatermarkUpdater(t.Name(), exec)
+		u.customized.scheduleJob = func(job *UpdaterJob) error { u.onJobs(job); return nil }
+		live := WatermarkKey{AccountId: 1, TaskId: "live", DBName: "db", TableName: "t"}
+		behind := live
+		behind.TaskId = "behind"
+		wm := types.BuildTS(20, 1)
+		u.cacheUncommitted[live], u.cacheUncommitted[behind] = wm, wm
+		u.MarkTaskPaused(behind.TaskId)
+		require.NoError(t, u.ForceFlushTask(ctx, live.TaskId))
+		require.Equal(t, wm, u.cacheCommitted[live])
+		require.ErrorContains(t, u.ForceFlushTask(ctx, behind.TaskId), "below requested")
+	})
+}
+
+func TestWatermarkUpdaterMetricPages(t *testing.T) {
+	for _, mode := range []string{"complete", "query-failure", "decode-failure", "error-page-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			exec := &mockExecutorForWrapCronJob{}
+			exec.queryFunc = func(ctx context.Context, sql string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+				require.Contains(t, sql, "ORDER BY w.account_id, w.task_id, w.db_name, w.table_name LIMIT 100")
+				rows := &MysqlResultSetForTest{}
+				start, end := 0, 100
+				if strings.Contains(sql, "w.table_name > 't099'") {
+					if strings.Contains(sql, "INNER JOIN") {
+						switch mode {
+						case "query-failure":
+							return &InternalExecResultForTest{err: moerr.NewInternalErrorNoCtx("page failure")}
+						case "decode-failure":
+							return &InternalExecResultForTest{resultSet: &MysqlResultSetForTest{Data: [][]any{{"bad"}}}}
+						}
+					}
+					if mode == "error-page-failure" && !strings.Contains(sql, "INNER JOIN") {
+						return &InternalExecResultForTest{err: moerr.NewInternalErrorNoCtx("error page failure")}
+					}
+					start, end = 100, 101
+				}
+				for i := start; i < end; i++ {
+					rows.Data = append(rows.Data, []any{"1", "task", "db", fmt.Sprintf("t%03d", i), "N:1234567890:table not found"})
+				}
+				return &InternalExecResultForTest{resultSet: rows}
 			}
-			time.Sleep(time.Millisecond)
-		}
-		for {
-			if u.stats.errorTimes.Load() > 0 {
-				wg1.Done()
-				break
+			u := NewCDCWatermarkUpdater(t.Name(), exec)
+			live := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "t100"}
+			dead := live
+			dead.TaskId = "gone"
+			wm := types.BuildTS(10, 1)
+			u.cacheCommitted[live], u.cacheCommitted[dead] = wm, wm
+			u.cacheUncommitted[live] = types.BuildTS(11, 1)
+			u.wrapCronJob(func(context.Context) {})(context.Background())
+			require.Contains(t, u.cacheCommitted, live)
+			require.Contains(t, u.cacheUncommitted, live)
+			if mode == "error-page-failure" {
+				require.Contains(t, u.previousErrorLabels, "1.task.db.t000", "track published first-page metrics for cleanup")
+				require.NotContains(t, u.previousErrorLabels, live.String())
+			} else if mode == "complete" {
+				require.NotContains(t, u.cacheCommitted, dead)
+				require.Contains(t, u.previousErrorLabels, live.String())
+			} else {
+				require.Contains(t, u.cacheCommitted, dead)
 			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	wg1.Wait()
-	assert.Equal(t, uint64(1), executeErrTimes.Load())
-	assert.Equal(t, uint64(1), u.stats.errorTimes.Load())
+		})
+	}
 }
 
 func TestCDCWatermarkUpdater_GetFromCache(t *testing.T) {
@@ -1074,10 +1591,11 @@ func TestCDCWatermarkUpdater_constructAddWMSQL(t *testing.T) {
 	})
 	realSql := u.constructAddWMSQL(keys)
 	expectedSql := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"VALUES " +
-		"(1, 'test', 'db1', 't1', '1-1', '')," +
-		"(2, 'test', 'db2', 't2', '2-1', '')," +
-		"(3, 'test', 'db3', 't3', '3-1', '')"
+		"(account_id, task_id, db_name, table_name, watermark, err_msg) SELECT src.* FROM (VALUES " +
+		"ROW(1, 'test', 'db1', 't1', '1-1', '')," +
+		"ROW(2, 'test', 'db2', 't2', '2-1', '')," +
+		"ROW(3, 'test', 'db3', 't3', '3-1', '')) AS src " +
+		"JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE"
 
 	assert.Equal(t, expectedSql, realSql)
 }
@@ -1088,74 +1606,18 @@ func TestCDCWatermarkUpdater_constructBatchUpdateWMSQL(t *testing.T) {
 		t.Name(),
 		ie,
 	)
-	keys := make(map[WatermarkKey]types.TS)
-	key1 := new(WatermarkKey)
-	key1.AccountId = 1
-	key1.TaskId = "test"
-	key1.DBName = "db1"
-	key1.TableName = "t1"
-	ts1 := types.BuildTS(1, 1)
-	keys[*key1] = ts1
-	key2 := new(WatermarkKey)
-	key2.AccountId = 2
-	key2.TaskId = "test"
-	key2.DBName = "db2"
-	key2.TableName = "t2"
-	ts2 := types.BuildTS(2, 1)
-	keys[*key2] = ts2
-	key3 := new(WatermarkKey)
-	key3.AccountId = 3
-	key3.TaskId = "test"
-	key3.DBName = "db3"
-	key3.TableName = "t3"
-	ts3 := types.BuildTS(3, 1)
-	keys[*key3] = ts3
-	expectedSql1 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(1, 'test', 'db1', 't1', '1-1')," +
-		"(2, 'test', 'db2', 't2', '2-1')," +
-		"(3, 'test', 'db3', 't3', '3-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	expectedSql2 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(3, 'test', 'db3', 't3', '3-1')," +
-		"(2, 'test', 'db2', 't2', '2-1')," +
-		"(1, 'test', 'db1', 't1', '1-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	expectedSql3 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(3, 'test', 'db3', 't3', '3-1')," +
-		"(1, 'test', 'db1', 't1', '1-1')," +
-		"(2, 'test', 'db2', 't2', '2-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	expectedSql4 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(2, 'test', 'db2', 't2', '2-1')," +
-		"(3, 'test', 'db3', 't3', '3-1')," +
-		"(1, 'test', 'db1', 't1', '1-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	expectedSql5 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(2, 'test', 'db2', 't2', '2-1')," +
-		"(1, 'test', 'db1', 't1', '1-1')," +
-		"(3, 'test', 'db3', 't3', '3-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	expectedSql6 := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, watermark) VALUES " +
-		"(1, 'test', 'db1', 't1', '1-1')," +
-		"(2, 'test', 'db2', 't2', '2-1')," +
-		"(3, 'test', 'db3', 't3', '3-1') " +
-		"ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
-	realSql := u.constructBatchUpdateWMSQL(keys)
-	assert.True(
-		t,
-		expectedSql1 == realSql ||
-			expectedSql2 == realSql ||
-			expectedSql3 == realSql ||
-			expectedSql4 == realSql ||
-			expectedSql5 == realSql ||
-			expectedSql6 == realSql,
-	)
+	keys := make(map[WatermarkKey]WatermarkResult)
+	for i := 1; i <= 3; i++ {
+		key := WatermarkKey{AccountId: uint64(i), TaskId: "test", DBName: fmt.Sprintf("db%d", i), TableName: fmt.Sprintf("t%d", i)}
+		keys[key] = WatermarkResult{Watermark: types.BuildTS(int64(i), 1)}
+	}
+	sql := u.constructBatchUpdateWMSQL(keys)
+	prefix := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` (account_id, task_id, db_name, table_name, watermark) SELECT src.* FROM (VALUES "
+	suffix := ") AS src JOIN `mo_catalog`.`mo_cdc_task` AS t ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE ON DUPLICATE KEY UPDATE watermark = VALUES(watermark)"
+	require.True(t, strings.HasPrefix(sql, prefix))
+	require.True(t, strings.HasSuffix(sql, suffix))
+	rows := strings.TrimSuffix(strings.TrimPrefix(sql, prefix), suffix)
+	require.ElementsMatch(t, []string{"(1, 'test', 'db1', 't1', '1-1')", "(2, 'test', 'db2', 't2', '2-1')", "(3, 'test', 'db3', 't3', '3-1')"}, strings.Split(strings.TrimPrefix(rows, "ROW"), ",ROW"))
 }
 
 func TestCDCWatermarkUpdater_constructBatchUpdateWMErrMsgSQL(t *testing.T) {
@@ -1189,9 +1651,11 @@ func TestCDCWatermarkUpdater_constructBatchUpdateWMErrMsgSQL(t *testing.T) {
 	})
 	realSql := u.constructBatchUpdateWMErrMsgSQL(jobs)
 	expectedSql := "INSERT INTO `mo_catalog`.`mo_cdc_watermark` " +
-		"(account_id, task_id, db_name, table_name, err_msg) VALUES " +
-		"(1, 'test', 'db1', 't1', 'err1')," +
-		"(2, 'test', 'db2', 't2', '') " +
+		"(account_id, task_id, db_name, table_name, err_msg) " +
+		"SELECT src.* FROM (VALUES ROW(1, 'test', 'db1', 't1', 'err1')," +
+		"ROW(2, 'test', 'db2', 't2', '')) AS src " +
+		"JOIN `mo_catalog`.`mo_cdc_task` AS t " +
+		"ON t.account_id = src.column_0 AND t.task_id = src.column_1 FOR UPDATE " +
 		"ON DUPLICATE KEY UPDATE err_msg = VALUES(err_msg)"
 	assert.Equal(t, expectedSql, realSql)
 }
@@ -1244,9 +1708,7 @@ func TestCDCWatermarkUpdater_execBatchUpdateWMErrMsg(t *testing.T) {
 	assert.NoError(t, err)
 
 	u.committingErrMsgBuffer = jobs
-	errMsg, err := u.execBatchUpdateWMErrMsg()
-	assert.NoError(t, err)
-	assert.Equal(t, "", errMsg)
+	require.NoError(t, u.execBatchUpdateWMErrMsg())
 
 	rowCount := ie.RowCount(`mo_catalog`, `mo_cdc_watermark`)
 	assert.Equal(t, 2, rowCount)
@@ -2339,7 +2801,11 @@ func TestCDCWatermarkUpdater_wrapCronJob_OrphanKeysCleanup(t *testing.T) {
 	watermark1 := types.BuildTS(1000, 1)
 	watermark2 := types.BuildTS(2000, 1)
 
+	metadataOnly := key2
+	metadataOnly.TaskId = "removed"
+	v2.CdcTableNonRetryableErrorGauge.WithLabelValues(metadataOnly.String(), "unknown").Set(1)
 	updater.Lock()
+	updater.errorMetadataCache[metadataOnly] = &ErrorMetadata{Message: "reader exited"}
 	updater.cacheCommitted[key1] = watermark1
 	updater.cacheCommitted[key2] = watermark2
 	updater.cacheUncommitted[key2] = watermark2
@@ -2351,7 +2817,6 @@ func TestCDCWatermarkUpdater_wrapCronJob_OrphanKeysCleanup(t *testing.T) {
 
 	job := func(ctx context.Context) {}
 	wrappedJob := updater.wrapCronJob(job)
-	time.Sleep(time.Millisecond * 10)
 	wrappedJob(context.Background())
 
 	// key1 should remain (valid)
@@ -2365,6 +2830,8 @@ func TestCDCWatermarkUpdater_wrapCronJob_OrphanKeysCleanup(t *testing.T) {
 	_, existsFailureCount := updater.commitFailureCount[key2]
 	updater.RUnlock()
 
+	require.False(t, v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(metadataOnly.String(), "unknown"), "orphan error metric survived cleanup")
+	require.NotContains(t, updater.errorMetadataCache, metadataOnly)
 	require.True(t, exists1)
 	require.False(t, exists2)
 	require.False(t, existsUncommitted)
@@ -2676,4 +3143,152 @@ func TestCDCWatermarkUpdater_wrapCronJob_NoKeysToRemove(t *testing.T) {
 	_, exists := updater.cacheCommitted[key]
 	updater.RUnlock()
 	require.True(t, exists)
+}
+
+type blockedTaskExecutor struct {
+	retryableMockExecutor
+	blocked error
+}
+
+func (e *blockedTaskExecutor) Exec(ctx context.Context, sql string, opts ie.SessionOverrideOptions) error {
+	if strings.Contains(sql, "'dropping'") {
+		return e.blocked
+	}
+	return e.retryableMockExecutor.Exec(ctx, sql, opts)
+}
+
+func TestWatermarkTaskBarrierExcludesUnrelatedWrites(t *testing.T) {
+	for _, sibling := range []string{"pending", "barrier", "global", "keyed"} {
+		t.Run(sibling, func(t *testing.T) {
+			ctx := t.Context()
+			executor := &blockedTaskExecutor{blocked: moerr.NewInternalErrorNoCtx("DROP holds task row")}
+			u := NewCDCWatermarkUpdater(t.Name(), executor)
+			live := WatermarkKey{AccountId: 1, TaskId: "live", DBName: "db", TableName: "t"}
+			dropping := live
+			dropping.TaskId = "dropping"
+			wm := types.BuildTS(12, 1)
+			u.cacheUncommitted[live], u.cacheUncommitted[dropping] = wm, wm
+			u.customized.scheduleJob = func(job *UpdaterJob) error {
+				other := NewCommittingWMJob(ctx)
+				switch sibling {
+				case "pending":
+					u.onJobs(job)
+					require.Zero(t, u.commitFailureCount[dropping])
+					return nil
+				case "barrier":
+					other.barrier = &taskFlushBarrier{taskID: dropping.TaskId, ctx: ctx, done: make(chan struct{})}
+				case "keyed":
+					other.Key = &dropping
+				}
+				u.onJobs(other, job)
+				require.ErrorIs(t, other.GetResult().Err, executor.blocked)
+				require.Equal(t, uint32(1), u.commitFailureCount[dropping])
+				return nil
+			}
+			require.NoError(t, u.ForceFlushTask(ctx, live.TaskId))
+			require.Equal(t, wm, u.cacheCommitted[live])
+			require.Equal(t, wm, u.cacheUncommitted[dropping])
+			require.Zero(t, u.commitFailureCount[live])
+		})
+	}
+}
+
+type heldBarrierExecutor struct {
+	retryableMockExecutor
+	entered chan struct{}
+}
+
+func (e *heldBarrierExecutor) Exec(ctx context.Context, _ string, _ ie.SessionOverrideOptions) error {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWatermarkBarrierBatchDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		held := &heldBarrierExecutor{entered: make(chan struct{}, 1)}
+		u := NewCDCWatermarkUpdater(t.Name(), held, WithBarrierExecutor(&heldBarrierExecutor{}))
+		var jobs []any
+		for i := range 199 {
+			id := fmt.Sprint(i)
+			k := WatermarkKey{TaskId: id, DBName: "db", TableName: "t"}
+			u.cacheUncommitted[k] = types.BuildTS(10, 1)
+			job := NewCommittingWMJob(ctx)
+			job.barrier = &taskFlushBarrier{taskID: id, ctx: ctx, done: make(chan struct{})}
+			jobs = append(jobs, job)
+		}
+		jobs = append(jobs, NewCommittingWMJob(ctx))
+		start := time.Now()
+		u.onJobs(jobs...)
+		require.Equal(t, 20*time.Second, time.Since(start))
+		for _, item := range jobs {
+			require.Error(t, item.(*UpdaterJob).GetResult().Err)
+		}
+		require.Len(t, u.cacheUncommitted, 199)
+		require.Empty(t, u.cacheCommitting)
+	})
+}
+
+func TestWatermarkGlobalWaitsForBlockedBarrier(t *testing.T) {
+	for _, order := range []string{"together", "separate", "global with B", "retry with B"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				held := &heldBarrierExecutor{entered: make(chan struct{}, 1)}
+				u := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithBarrierExecutor(held))
+				taskJob := func(id string) *UpdaterJob {
+					k := WatermarkKey{TaskId: id, DBName: "db", TableName: "t"}
+					u.cacheUncommitted[k] = types.BuildTS(10, 1)
+					job := NewCommittingWMJob(ctx)
+					job.barrier = &taskFlushBarrier{taskID: id, ctx: ctx, done: make(chan struct{})}
+					return job
+				}
+				a, b, global := taskJob("held"), taskJob("other"), NewCommittingWMJob(ctx)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					switch order {
+					case "together":
+						u.onJobs(a, b, global)
+					case "separate":
+						u.onJobs(a)
+						u.onJobs(b)
+						u.onJobs(global)
+					case "global with B":
+						u.onJobs(a)
+						u.onJobs(b, global)
+					case "retry with B":
+						u.onJobs(a)
+						retry := NewCommittingWMJob(ctx)
+						retry.barrier = &taskFlushBarrier{taskID: "held", ctx: ctx, done: make(chan struct{})}
+						u.onJobs(retry, b, global)
+					}
+				}()
+				<-held.entered
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("global flush passed the blocked task")
+				default:
+				}
+				select {
+				case <-b.barrier.done:
+					require.NoError(t, b.GetResult().Err)
+				default:
+					t.Fatal("independent barrier is blocked")
+				}
+				<-done
+				require.Error(t, a.GetResult().Err)
+				if order == "together" || order == "retry with B" {
+					require.Error(t, global.GetResult().Err)
+				} else {
+					require.NoError(t, global.GetResult().Err, "a later flush retries the restored write")
+				}
+			})
+		})
+	}
 }
