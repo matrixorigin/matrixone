@@ -2992,9 +2992,24 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	return b.bindFuncWithArgs(name, astArgs, depth, repeatedLeft, repeatedRight, nil)
 }
 
+func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
+	if b == nil || b.ctx == nil {
+		return false
+	}
+	for _, binding := range b.ctx.bindings {
+		if binding != nil && binding.indexBackfillRaw {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	if strings.EqualFold(name, indexBinaryPrefixFuncName) && !b.allowInternalIndexBinaryPrefix() {
+		return nil, moerr.NewNotSupported(b.GetContext(), indexBinaryPrefixFuncName)
+	}
 	zeroScalarRewriteGeneration := uint64(0)
 	zeroScalarRetentionGeneration := uint64(0)
 	if b.builder != nil {

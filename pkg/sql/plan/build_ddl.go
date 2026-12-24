@@ -1123,6 +1123,13 @@ func buildCreateTable(
 			if includeChecks {
 				stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
 			}
+			if cloneStmt != nil {
+				legacyBinaryPrefix, err := catalog.LegacyBinaryPrefixIndexNames(tableDef)
+				if err != nil {
+					return nil, err
+				}
+				stmtLike.InheritedLegacyBinaryPrefixIndexes = legacyBinaryPrefix
+			}
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -2303,7 +2310,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
-		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, ctx)
+		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, stmt.InheritedLegacyBinaryPrefixIndexes, ctx)
 		if err == nil {
 			err = markUnicodeCIIndexes(stmt, createTable)
 		}
@@ -2318,7 +2325,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	if len(secondaryIndexInfos) != 0 {
-		err = buildSecondaryIndexDef(createTable, secondaryIndexInfos, colMap, nil, pkeyName, ctx)
+		err = buildSecondaryIndexDef(createTable, secondaryIndexInfos, colMap, nil, pkeyName, stmt.InheritedLegacyBinaryPrefixIndexes, ctx)
 		if err != nil {
 			return err
 		}
@@ -3035,7 +3042,7 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 	return nil
 }
 
-func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, ctx CompilerContext) error {
+func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, legacyBinaryPrefix map[string]bool, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
 		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
 		for _, part := range indexInfo.KeyParts {
@@ -3043,6 +3050,8 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 				return moerr.NewNotSupported(ctx.GetContext(), "unique expression indexes")
 			}
 		}
+		indexName := indexInfo.GetIndexName()
+		binaryPrefixBytesV1 := !legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
@@ -3078,7 +3087,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			colDef := &ColDef{
 				Name: keyName,
 				Alg:  plan.CompressType_Lz4,
-				Typ:  indexTableKeyTypeForSinglePart(colMap[colName], keyPart),
+				Typ:  indexTableKeyTypeForSinglePartWithEncoding(colMap[colName], keyPart, binaryPrefixBytesV1),
 				Default: &plan.Default{
 					NullAbility:  false,
 					Expr:         nil,
@@ -3144,7 +3153,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			}})
 
 		// indexDef.IndexName = indexInfo.Name
-		indexDef.IndexName = indexInfo.GetIndexName()
+		indexDef.IndexName = indexName
 		indexDef.IndexTableName = indexTableName
 		indexDef.Parts = indexParts
 		indexDef.TableExist = true
@@ -3160,6 +3169,12 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
 		if err != nil {
 			return err
+		}
+		if binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts) {
+			indexDef.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(indexDef.IndexAlgoParams)
+			if err != nil {
+				return err
+			}
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
@@ -3185,7 +3200,7 @@ func buildIndexAlgoParams(indexInfo *tree.Index) (string, error) {
 	return catalog.IndexParamsToJsonString(indexInfo)
 }
 
-func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.Index, colMap map[string]*ColDef, existedIndexes []*plan.IndexDef, pkeyName string, ctx CompilerContext) (err error) {
+func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.Index, colMap map[string]*ColDef, existedIndexes []*plan.IndexDef, pkeyName string, legacyBinaryPrefix map[string]bool, ctx CompilerContext) (err error) {
 	if len(pkeyName) == 0 {
 		return moerr.NewInternalErrorNoCtx("primary key cannot be empty for secondary index")
 	}
@@ -3203,7 +3218,7 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 		var tableDef []*TableDef
 		switch indexInfo.KeyType {
 		case tree.INDEX_TYPE_BTREE, tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_RTREE:
-			indexDef, tableDef, err = buildRegularSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName)
+			indexDef, tableDef, err = buildRegularSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName, legacyBinaryPrefix)
 		case tree.INDEX_TYPE_MASTER:
 			indexDef, tableDef, err = buildMasterSecondaryIndexDef(ctx, indexInfo, colMap, pkeyName)
 		default:
@@ -3400,7 +3415,7 @@ func buildMasterSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, co
 //	primary key __mo_index_idx_col,
 //
 // )
-func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, colMap map[string]*ColDef, pkeyName string) ([]*plan.IndexDef, []*TableDef, error) {
+func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, colMap map[string]*ColDef, pkeyName string, legacyBinaryPrefix map[string]bool) ([]*plan.IndexDef, []*TableDef, error) {
 
 	// 1. indexDef init
 	indexDef := &plan.IndexDef{}
@@ -3443,19 +3458,30 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 
+	indexName := indexInfo.Name
+	if indexName == "" {
+		firstPart := indexInfo.KeyParts[0].ColName.ColName()
+		nameCount[firstPart]++
+		count := nameCount[firstPart]
+		indexName = firstPart
+		if count > 1 {
+			indexName = firstPart + "_" + strconv.Itoa(count)
+		}
+	}
+	binaryPrefixBytesV1 := !legacyBinaryPrefix[sqlcompat.ToLower(indexName)]
+
 	var keyName string
 	if len(indexParts) == 1 {
 		// This means indexParts only contains the primary key column
 		keyName = catalog.IndexTableIndexColName
+		var singleKeyPart *tree.KeyPart
+		if len(indexInfo.KeyParts) == 1 {
+			singleKeyPart = indexInfo.KeyParts[0]
+		}
 		colDef := &ColDef{
 			Name: keyName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:    colMap[pkeyName].Typ.Id,
-				Width: colMap[pkeyName].Typ.Width,
-				Scale: colMap[pkeyName].Typ.Scale,
-			},
+			Typ:  indexTableKeyTypeForSinglePartWithEncoding(colMap[pkeyName], singleKeyPart, binaryPrefixBytesV1),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,
@@ -3530,18 +3556,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 			},
 		}})
 
-	if indexInfo.Name == "" {
-		firstPart := indexInfo.KeyParts[0].ColName.ColName()
-		nameCount[firstPart]++
-		count := nameCount[firstPart]
-		indexName := firstPart
-		if count > 1 {
-			indexName = firstPart + "_" + strconv.Itoa(count)
-		}
-		indexDef.IndexName = indexName
-	} else {
-		indexDef.IndexName = indexInfo.Name
-	}
+	indexDef.IndexName = indexName
 
 	indexDef.IndexTableName = indexTableName
 	indexDef.Parts = indexParts
@@ -3569,6 +3584,12 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
 		if err != nil {
 			return nil, nil, err
+		}
+		if binaryPrefixBytesV1 && hasBinaryPrefixKeyPart(colMap, indexInfo.KeyParts) {
+			indexDef.IndexAlgoParams, err = catalog.AddBinaryPrefixBytesV1EncodingToParams(indexDef.IndexAlgoParams)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	return []*plan.IndexDef{indexDef}, []*TableDef{tableDef}, nil
@@ -4298,7 +4319,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 
 	indexInfo := &plan.CreateTable{TableDef: &TableDef{}}
 	if uIdx != nil {
-		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, ctx); err != nil {
+		if err := buildUniqueIndexTable(indexInfo, []*tree.UniqueIndex{uIdx}, colMap, oriPriKeyName, nil, ctx); err != nil {
 			return nil, err
 		}
 		createIndex.TableExist = true
@@ -4310,7 +4331,7 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		createIndex.TableExist = true
 	}
 	if sIdx != nil {
-		if err := buildSecondaryIndexDef(indexInfo, []*tree.Index{sIdx}, colMap, tableDef.Indexes, oriPriKeyName, ctx); err != nil {
+		if err := buildSecondaryIndexDef(indexInfo, []*tree.Index{sIdx}, colMap, tableDef.Indexes, oriPriKeyName, nil, ctx); err != nil {
 			return nil, err
 		}
 		createIndex.TableExist = true
@@ -4855,6 +4876,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					[]*tree.UniqueIndex{def},
 					colMap,
 					oriPriKeyName,
+					nil,
 					ctx,
 				); err != nil {
 					return nil, err
@@ -4979,6 +5001,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 					colMap,
 					tableDef.Indexes,
 					oriPriKeyName,
+					nil,
 					ctx,
 				); err != nil {
 					return nil, err

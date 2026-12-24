@@ -6338,6 +6338,51 @@ func SubStringWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	return nil
 }
 
+// IndexBinaryPrefix extracts up to limit leading raw bytes for BINARY,
+// VARBINARY, and BLOB index prefix keys without UTF-8 rune decoding or padding.
+// The output byte length is bounded against the declared VARBINARY width so a
+// BLOB value can never produce an over-width varbinary payload.
+func IndexBinaryPrefix(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	vs := vector.GenerateFunctionStrParameter(ivecs[0])
+	lens := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
+	maxWidth := int64(types.MaxVarBinaryLen)
+	if outType := result.GetResultVector().GetType(); outType.Oid == types.T_varbinary && outType.Width > 0 && int64(outType.Width) < maxWidth {
+		maxWidth = int64(outType.Width)
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		skipped := selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(i)
+		var out []byte
+		isNull := skipped
+		if !skipped {
+			v, null1 := vs.GetStrValue(i)
+			l, null2 := lens.GetValue(i)
+			isNull = null1 || null2
+			if !isNull && l > 0 {
+				if l < int64(len(v)) {
+					out = v[:l]
+				} else {
+					out = v
+				}
+				if int64(len(out)) > maxWidth {
+					var ctx context.Context
+					if proc != nil {
+						ctx = proc.Ctx
+					}
+					return moerr.NewInvalidInputf(ctx,
+						"binary prefix result length %d exceeds varbinary width %d",
+						len(out), maxWidth)
+				}
+			}
+		}
+		if err := rs.AppendBytes(out, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func subStrIndex(str, delim string, count int64) (string, error) {
 	// if the length of delim is 0, return empty string
 	if len(delim) == 0 {

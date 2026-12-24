@@ -81,7 +81,8 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 	tableDefault := opts.InheritedTableDefault()
 	domains, defaults := opts.InheritedEnumSetTypes(), opts.InheritedDefaults()
 	checks, generated := opts.InheritedChecks(), opts.InheritedGenerated()
-	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
+	legacyBinaryPrefix := opts.InheritedLegacyBinaryPrefixIndexes()
+	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 || len(legacyBinaryPrefix) > 0 {
 		if len(stmts) != 1 {
 			return moerr.NewInternalError(ctx, "inherited schema definitions require one CREATE TABLE")
 		}
@@ -94,6 +95,7 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 		create.InheritedDefaults = defaults
 		create.InheritedChecks = checks
 		create.InheritedGenerated = generated
+		create.InheritedLegacyBinaryPrefixIndexes = legacyBinaryPrefix
 	}
 	return nil
 }

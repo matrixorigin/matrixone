@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -339,7 +341,200 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 		}
 	}
 
+	return tc.validateCloneIndexCompatibility(proc.Ctx)
+}
+
+type tableDefReader interface {
+	GetTableDef() *plan.TableDef
+}
+
+func (tc *TableClone) validateCloneIndexCompatibility(dstCtx context.Context) error {
+	srcCtx := dstCtx
+	if tc.Ctx.SrcCtx != nil {
+		srcCtx = tc.Ctx.SrcCtx
+	}
+	partitioned := tc.Ctx.SrcTblDef != nil && features.IsPartitioned(tc.Ctx.SrcTblDef.FeatureFlag)
+	if tc.Ctx.SrcTblDef != nil && tc.dstMasterRel != nil {
+		dstMasterDef := tc.dstMasterRel.GetTableDef(dstCtx)
+		if dstMasterDef == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination table %q metadata is missing", tc.dstMasterRel.GetTableName())
+		}
+		if err := validateTableIndexCloneCompatibility(
+			dstCtx,
+			tc.Ctx.SrcTblDef,
+			dstMasterDef,
+			false,
+			"",
+			tc.srcIdxReader,
+			tc.dstIdxRel,
+			!partitioned,
+		); err != nil {
+			return err
+		}
+	}
+	for pName, srcRel := range tc.srcRel {
+		if srcRel == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone source partition %q is missing", pName)
+		}
+		dstRel := tc.dstRel[pName]
+		if dstRel == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination partition %q is missing", pName)
+		}
+		srcDef := srcRel.GetTableDef(srcCtx)
+		dstDef := dstRel.GetTableDef(dstCtx)
+		if srcDef == nil || dstDef == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone partition %q table metadata is missing", pName)
+		}
+		if err := validateTableIndexCloneCompatibility(
+			dstCtx,
+			srcDef,
+			dstDef,
+			partitioned,
+			pName,
+			tc.srcIdxReader,
+			tc.dstIdxRel,
+			true,
+		); err != nil {
+			return err
+		}
+	}
+	for pName := range tc.srcReader {
+		if tc.dstRel[pName] == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination partition %q is missing", pName)
+		}
+	}
+	for idxKey, srcReader := range tc.srcIdxReader {
+		if srcReader == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone source hidden index %q reader is missing", idxKey)
+		}
+		if tc.dstIdxRel[idxKey] == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination hidden index %q relation is missing", idxKey)
+		}
+	}
 	return nil
+}
+
+func validateTableIndexCloneCompatibility(
+	dstCtx context.Context,
+	srcDef *plan.TableDef,
+	dstDef *plan.TableDef,
+	partitioned bool,
+	pName string,
+	srcIdxReader map[string]engine.Reader,
+	dstIdxRel map[string]engine.Relation,
+	requirePhysicalEndpoints bool,
+) error {
+	if srcDef.TableType == catalog.SystemIndexRel || dstDef.TableType == catalog.SystemIndexRel {
+		requireRegularKeyCol := catalog.IsUniqueIndexTable(srcDef.Name) || catalog.IsSecondaryIndexTable(srcDef.Name)
+		return validateHiddenIndexKeyCompatibility(dstCtx, srcDef.Name, srcDef, dstDef, requireRegularKeyCol)
+	}
+	dstByKey := make(map[string]*plan.IndexDef, len(dstDef.Indexes))
+	for _, dstIdx := range dstDef.Indexes {
+		if dstIdx == nil {
+			continue
+		}
+		key := sqlcompat.ToLower(dstIdx.IndexName) + "." + catalog.ToLower(dstIdx.IndexAlgoTableType)
+		dstByKey[key] = dstIdx
+	}
+	for _, srcIdx := range srcDef.Indexes {
+		if srcIdx == nil || !catalog.IsRegularIndexAlgo(srcIdx.IndexAlgo) || catalog.IsRTreeIndexAlgo(srcIdx.IndexAlgo) {
+			continue
+		}
+		lookupKey := sqlcompat.ToLower(srcIdx.IndexName) + "." + catalog.ToLower(srcIdx.IndexAlgoTableType)
+		dstIdx := dstByKey[lookupKey]
+		if dstIdx == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination table %q is missing index %q", dstDef.Name, srcIdx.IndexName)
+		}
+		srcV1, err := catalog.HasBinaryPrefixBytesV1Encoding(srcIdx.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		dstV1, err := catalog.HasBinaryPrefixBytesV1Encoding(dstIdx.IndexAlgoParams)
+		if err != nil {
+			return err
+		}
+		if srcV1 != dstV1 {
+			return moerr.NewInternalErrorf(
+				dstCtx,
+				"clone index %q binary prefix encoding mismatch: source bytes_v1=%v, destination bytes_v1=%v",
+				srcIdx.IndexName, srcV1, dstV1,
+			)
+		}
+		if !requirePhysicalEndpoints {
+			continue
+		}
+		idxKey := srcIdx.IndexName + "." + srcIdx.IndexAlgoTableType
+		fullKey := idxKey
+		if partitioned {
+			fullKey = pName + "." + idxKey
+		}
+		srcReader := srcIdxReader[fullKey]
+		if srcReader == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone source hidden index %q reader is missing", fullKey)
+		}
+		metaReader, ok := srcReader.(tableDefReader)
+		if !ok {
+			return moerr.NewInternalErrorf(dstCtx, "clone source hidden index %q reader lacks table metadata", fullKey)
+		}
+		dstRel := dstIdxRel[fullKey]
+		if dstRel == nil {
+			return moerr.NewInternalErrorf(dstCtx, "clone destination hidden index %q relation is missing", fullKey)
+		}
+		if err := validateHiddenIndexKeyCompatibility(
+			dstCtx,
+			srcIdx.IndexName,
+			metaReader.GetTableDef(),
+			dstRel.GetTableDef(dstCtx),
+			true,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHiddenIndexKeyCompatibility(
+	dstCtx context.Context,
+	indexName string,
+	srcIdxDef *plan.TableDef,
+	dstIdxDef *plan.TableDef,
+	requireRegularKeyCol bool,
+) error {
+	if srcIdxDef == nil || dstIdxDef == nil {
+		return moerr.NewInternalErrorf(dstCtx, "clone hidden index %q table metadata is missing", indexName)
+	}
+	if srcIdxDef.TableType != catalog.SystemIndexRel || dstIdxDef.TableType != catalog.SystemIndexRel {
+		return moerr.NewInternalErrorf(
+			dstCtx,
+			"clone hidden index %q table type mismatch: source %q, destination %q",
+			indexName, srcIdxDef.TableType, dstIdxDef.TableType,
+		)
+	}
+	srcKeyCol := findHiddenIndexKeyCol(srcIdxDef, requireRegularKeyCol)
+	dstKeyCol := findHiddenIndexKeyCol(dstIdxDef, requireRegularKeyCol)
+	if srcKeyCol == nil || dstKeyCol == nil {
+		return moerr.NewInternalErrorf(dstCtx, "clone hidden index %q key column metadata is missing", indexName)
+	}
+	if srcKeyCol.Typ.Id != dstKeyCol.Typ.Id {
+		return moerr.NewInternalErrorf(
+			dstCtx,
+			"clone index %q key column type mismatch: source %d, destination %d",
+			indexName, srcKeyCol.Typ.Id, dstKeyCol.Typ.Id,
+		)
+	}
+	return nil
+}
+
+func findHiddenIndexKeyCol(def *plan.TableDef, requireRegularKeyCol bool) *plan.ColDef {
+	for _, col := range def.Cols {
+		if col != nil && col.Name == catalog.IndexTableIndexColName {
+			return col
+		}
+	}
+	if requireRegularKeyCol || len(def.Cols) == 0 {
+		return nil
+	}
+	return def.Cols[0]
 }
 
 func clone(
@@ -439,6 +634,10 @@ func (tc *TableClone) Call(proc *process.Process) (vm.CallResult, error) {
 	var (
 		err error
 	)
+
+	if err = tc.validateCloneIndexCompatibility(proc.Ctx); err != nil {
+		return vm.CallResult{}, err
+	}
 
 	for name, srcReader := range tc.srcReader {
 		if err = clone(

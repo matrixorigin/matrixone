@@ -1281,6 +1281,10 @@ func checkSchemaExprFunctions(ctx context.Context, expr *plan.Expr) error {
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
+		fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
+		if fid == function.INDEX_BINARY_PREFIX || strings.EqualFold(e.F.Func.ObjName, indexBinaryPrefixFuncName) {
+			return moerr.NewNotSupported(ctx, indexBinaryPrefixFuncName)
+		}
 		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
 		// ENUM/SET display is deterministic for a bound domain and stored value.
 		// Its volatile classification is used to prevent unrelated folding.
