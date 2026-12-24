@@ -30,6 +30,10 @@ import (
 // 只拉平连续 OR，不做 DNF 展开；限制规划工作和执行计划的分支数量。
 const regularIndexMergeMaxBranches = 8
 
+// RegularIndexMergeOption identifies the final deduplicating UNION of index
+// access branches for one table binding, for consumers such as EXPLAIN.
+const RegularIndexMergeOption = "regular_index_merge"
+
 type regularIndexMergeBranch struct {
 	index *IndexDef
 	scan  *plan.Node
@@ -335,7 +339,7 @@ func (builder *QueryBuilder) buildRegularIndexMerge(
 	pkType := node.TableDef.Cols[pk].Typ
 	root, tag := int32(-1), int32(-1)
 	for i, scan := range scans {
-		builder.addNameByColRef(scan.BindingTags[0], scan.TableDef)
+		builder.nameRegularIndexOnlyScan(node, scan)
 		scanID := builder.appendNode(scan, ctx)
 		builder.inheritIndexHints(scanID, node.NodeId)
 		projectTag := builder.genNewBindTag()
@@ -358,6 +362,7 @@ func (builder *QueryBuilder) buildRegularIndexMerge(
 		}, ctx)
 		tag = unionTag
 	}
+	builder.qry.Nodes[root].ExtraOptions = RegularIndexMergeOption
 	pkExpr := GetColExpr(pkType, tag, 0)
 	if candidate.covering {
 		mapping := map[[2]int32]*plan.Expr{{node.BindingTags[0], pk}: pkExpr}

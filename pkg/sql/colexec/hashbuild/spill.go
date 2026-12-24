@@ -82,7 +82,7 @@ func growHashBuildSpillSlice[T any](
 	capacityClass mpool.AllocationCapacityClass,
 ) ([]T, error) {
 	if length < 0 || account == nil {
-		return nil, mpool.ErrAllocationAccountInvalid
+		return values, mpool.ErrAllocationAccountInvalid
 	}
 	if length <= cap(values) {
 		return values[:length], nil
@@ -107,7 +107,9 @@ func growHashBuildSpillSlice[T any](
 		capacityClass,
 	)
 	if err != nil {
-		return nil, err
+		// The caller keeps owning values: its field still points to the
+		// charged slice, so the scratch release frees it (#35684).
+		return values, err
 	}
 	copy(next, values)
 	if cap(values) > 0 {
