@@ -225,6 +225,7 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		waitCrossCN(t, subscriberCN, publisherCN)
 		otherID := publication(t, ctx, otherPub, other, "*", b)
 		exec(t, ctx, sys, "create snapshot scope_34636 for account "+publisher)
+		exec(t, ctx, sys, "create snapshot missing_publisher_34636 for cluster")
 
 		exec(t, ctx, pub, "drop publication p")
 		exec(t, ctx, pub, "drop database d")
@@ -281,11 +282,15 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		status(t, ctx, subB, "sd_b", 0)
 		value(t, ctx, subB, "sd_b.t", 9)
 
+		// Use a cluster snapshot for the absent-publisher check. A sys-held
+		// account snapshot now prevents standalone deletion of its publisher.
+		exec(t, ctx, sys, "drop snapshot scope_34636")
 		exec(t, ctx, sys, "drop account "+publisher)
-		_, err = sys.ExecContext(ctx, "restore account "+publisher+"{snapshot='scope_34636'}")
+		_, err = sys.ExecContext(ctx, "restore account "+publisher+"{snapshot='missing_publisher_34636'}")
 		require.ErrorContains(t, err, "publisher account identity changed")
 		require.NoError(t, sys.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name = ?", publisher).Scan(&count))
 		require.Zero(t, count)
+		exec(t, ctx, sys, "drop snapshot missing_publisher_34636")
 	})
 }
 
