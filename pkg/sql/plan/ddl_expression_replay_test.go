@@ -374,6 +374,16 @@ func TestAlterRetainedReleasedBinaryGeneratedMetadata(t *testing.T) {
 		rejected   bool
 	}{
 		// Compatible widening is covered by TestPersistedDDLReplayLegacyBinaryVarcharWidening.
+		{
+			name: "retain legacy alongside a new generated default", expression: "binary b",
+			alter:  "add column d varchar(256) as (default(b)) stored, algorithm=copy",
+			legacy: true, wantLegacy: true,
+		},
+		{
+			name: "reject narrowing alongside a new generated default", expression: "binary b",
+			alter:  "modify column b varchar(128) default 'x', add column d varchar(128) as (default(b)) stored, algorithm=copy",
+			legacy: true, rejected: true,
+		},
 		{name: "same width collation change", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin", legacy: true, rejected: true},
 		{name: "nested legacy argument", expression: "lower(binary b)", alter: "modify column b varchar(256) collate utf8mb4_bin", legacy: true, rejected: true},
 		{name: "fresh overload control", expression: "binary b", alter: "modify column b varchar(256) collate utf8mb4_bin"},

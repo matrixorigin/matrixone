@@ -5912,7 +5912,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.numericProjectionTypes, subCtx.assignmentTargets = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
 		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
@@ -6272,7 +6272,7 @@ func isNumericAssignmentTarget(typ Type) bool {
 // source expression. Functions and aggregates establish their own numeric
 // consumer contexts independently.
 func useNumericAssignmentContext(typ Type, ignore bool) bool {
-	return isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
+	return !isEnumOrSetPlanType(&typ) && isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
 }
 
 func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
@@ -6283,17 +6283,17 @@ func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
 	return ok
 }
 
-func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) []Type {
-	// Numeric targets seed numeric context; ENUM targets preserve same-domain
-	// bare columns. A zero Type keeps the default binding path.
-	targets := make([]Type, len(insertColumns))
+func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) ([]Type, []*Type) {
+	numeric := make([]Type, len(insertColumns))
+	targets := make([]*Type, len(insertColumns))
 	for i, column := range insertColumns {
-		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if useNumericAssignmentContext(typ, ignore) || isEnumPlanType(&typ) {
-			targets[i] = typ
+		target := &tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
+		targets[i] = target
+		if useNumericAssignmentContext(*target, ignore) {
+			numeric[i] = *target
 		}
 	}
-	return targets
+	return numeric, targets
 }
 
 // insertIgnoreSuppliedColumnMayYieldNull reports whether the values feeding one
@@ -7080,6 +7080,7 @@ func (builder *QueryBuilder) buildValueScan(
 			} else {
 				defaultBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, col.Typ, nil)
 				defaultBinder.allowSubquery = true
+				defaultBinder.tableDef = tableDef
 				binder = defaultBinder
 
 				// Non-numeric destinations need a target-free function binder. The
@@ -7089,6 +7090,7 @@ func (builder *QueryBuilder) buildValueScan(
 				// from overload metadata before the final assignment cast.
 				defaultFuncBinder := NewDefaultBinder(builder.GetContext(), builder, valueBindCtx, plan.Type{}, nil)
 				defaultFuncBinder.allowSubquery = true
+				defaultFuncBinder.tableDef = tableDef
 				funcBinder = defaultFuncBinder
 			}
 			for _, r := range stmt.Rows {
@@ -7212,7 +7214,7 @@ func (builder *QueryBuilder) buildValueScan(
 						valueBinder = funcBinder
 					}
 					if !boundWithNumericContext {
-						defExpr, err = valueBinder.BindExpr(r[i], 0, true)
+						defExpr, err = bindInsertValueExpr(valueBinder, r[i], col.Typ)
 						if err != nil {
 							return 0, nil, err
 						}
