@@ -63,7 +63,7 @@ null  ¦  0  ¦  2  𝄀
 prepare derived_group_param from 'select x,x-?,count(*) c from t group by x,x-? order by x';
 set @shift=1;
 execute derived_group_param using @shift,@shift;
-➤ x[4,32,0]  ¦  t.x - ?[-5,64,0]  ¦  c[-5,64,0]  𝄀
+➤ x[4,32,0]  ¦  x - ?[-5,64,0]  ¦  c[-5,64,0]  𝄀
 null  ¦  null  ¦  2  𝄀
 -2147483648  ¦  -2147483649  ¦  1  𝄀
 0  ¦  -1  ¦  2  𝄀
@@ -71,7 +71,7 @@ null  ¦  null  ¦  2  𝄀
 2147483647  ¦  2147483646  ¦  1
 set @shift=2;
 execute derived_group_param using @shift,@shift;
-➤ x[4,32,0]  ¦  t.x - ?[-5,64,0]  ¦  c[-5,64,0]  𝄀
+➤ x[4,32,0]  ¦  x - ?[-5,64,0]  ¦  c[-5,64,0]  𝄀
 null  ¦  null  ¦  2  𝄀
 -2147483648  ¦  -2147483650  ¦  1  𝄀
 0  ¦  -2  ¦  2  𝄀
