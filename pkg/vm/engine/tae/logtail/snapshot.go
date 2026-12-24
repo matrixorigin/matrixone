@@ -179,8 +179,12 @@ type objectInfo struct {
 	deleteAt types.TS
 }
 
+type pitrOwnership struct {
+	parentID, logicalID uint64
+}
+
 type tableInfo struct {
-	parentID  uint64
+	owner     pitrOwnership
 	accountID uint32
 	dbID      uint64
 	tid       uint64
@@ -861,7 +865,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 				return err
 			}
 			tInfo = &tableInfo{
-				parentID:  parent,
+				owner:     pitrOwnership{parent, pitrLogicalID(objectBat.Vecs[catalog2.MO_TABLES_LOGICAL_ID_IDX], i)},
 				accountID: account,
 				dbID:      db,
 				tid:       tid,
@@ -1419,6 +1423,14 @@ func AddDate(t time.Time, year, month, day int) time.Time {
 	return targetDate
 }
 
+// In older catalog blocks the commit timestamp occupies the logical ID slot.
+func pitrLogicalID(v *vector.Vector, row int) uint64 {
+	if v.GetType().Oid != types.T_uint64 || v.IsNull(uint64(row)) {
+		return 0
+	}
+	return vector.GetFixedAtWithTypeCheck[uint64](v, row)
+}
+
 func pitrParent(extra *vector.Vector, row int) (uint64, error) {
 	if extra.IsNull(uint64(row)) {
 		return 0, nil
@@ -1434,7 +1446,7 @@ func pitrParent(extra *vector.Vector, row int) (uint64, error) {
 }
 
 // ReplayPitrParents rebuilds the in-memory ownership edges omitted by the
-// GC table cache. Read only mo_tables IDs and extra_info, including versions
+// GC table cache. Read mo_tables identities and extra_info, including versions
 // superseded within the retention window. A physical child never changes
 // owners. Reuse the authoritative catalog instead of extending the GC format.
 func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, start types.TS, readers []*CKPReader) error {
@@ -1457,15 +1469,16 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 		}
 	}
 	history.trimPitrHistory(start)
-	parents := make(map[uint64]uint64)
+	parents := make(map[uint64]pitrOwnership)
 	ds := NewSnapshotDataSource(ctx, fs, types.BuildTS(time.Now().UnixNano(), 0), nil)
-	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX}, ds, mp, func(b *batch.Batch, r int) error {
+	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}, ds, mp, func(b *batch.Batch, r int) error {
 		parent, err := pitrParent(b.Vecs[1], r)
 		if err != nil {
 			return err
 		}
-		if parent != 0 {
-			parents[vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r]] = parent
+		id, logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r], pitrLogicalID(b.Vecs[2], r)
+		if parent != 0 || logical != id {
+			parents[id] = pitrOwnership{parent, logical}
 		}
 		return nil
 	})
@@ -1476,25 +1489,15 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 	defer sm.Unlock()
 	for id, parent := range parents {
 		if table := sm.tableIDIndex[id]; table != nil {
-			table.parentID = parent
+			table.owner = parent
 		}
 	}
 	return nil
 }
 
 type pitrBinding struct {
-	database bool
-	start    types.TS
-}
-
-func (b pitrBinding) protect(pitr *PitrInfo, id uint64) {
-	dst := pitr.tables
-	if b.database {
-		dst = pitr.database
-	}
-	if prev := dst[id]; len(prev) == 0 || b.start.LT(&prev[0]) {
-		dst[id] = []types.TS{b.start}
-	}
+	objects map[uint64][]types.TS
+	start   types.TS
 }
 
 func (st *specialTableInfo) trimPitrHistory(start types.TS) {
@@ -1530,7 +1533,12 @@ func (sm *SnapshotMeta) GetPITR(
 	}
 	bindings := make(map[types.Uuid]pitrBinding)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
-	pitrInfo := NewPitrInfo()
+	pitrInfo := &PitrInfo{
+		cluster:  make([]types.TS, 1),
+		account:  make(map[uint32][]types.TS),
+		database: make(map[uint64][]types.TS),
+		tables:   make(map[uint64][]types.TS),
+	}
 
 	processor := func(bat *batch.Batch, r int) error {
 		objIDList := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])
@@ -1555,6 +1563,19 @@ func (sm *SnapshotMeta) GetPITR(
 		pitrTS := types.BuildTS(ts.UnixNano(), 0)
 		account := objIDList[r]
 		level := bat.Vecs[0].GetStringAt(r)
+		if level == PitrLevelDatabase || level == PitrLevelTable {
+			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[4])[r]
+			created := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[5])[r]
+			pitrTS = types.BuildTS(max(created, pitrTS.Physical()), 0)
+			if pitrInfo.pitrHistoryStart.IsEmpty() || pitrTS.LT(&pitrInfo.pitrHistoryStart) {
+				pitrInfo.pitrHistoryStart = pitrTS
+			}
+			dst := pitrInfo.tables
+			if level == PitrLevelDatabase {
+				dst = pitrInfo.database
+			}
+			bindings[policy] = pitrBinding{dst, pitrTS}
+		}
 		if level == PitrLevelCluster {
 			if !pitrInfo.cluster[0].IsEmpty() {
 				logutil.Warn("GC-PANIC-DUP-PIRT-P1",
@@ -1578,16 +1599,40 @@ func (sm *SnapshotMeta) GetPITR(
 				return nil
 			}
 			pitrInfo.account[id][0] = pitrTS
-		} else if level == PitrLevelDatabase || level == PitrLevelTable {
-			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[4])[r]
-			created := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[5])[r]
-			bound := types.BuildTS(max(created, pitrTS.Physical()), 0)
-			if pitrInfo.pitrHistoryStart.IsEmpty() || bound.LT(&pitrInfo.pitrHistoryStart) {
-				pitrInfo.pitrHistoryStart = bound
+		} else if level == PitrLevelDatabase {
+			id := uint64(account)
+			if len(pitrInfo.database[id]) > 0 {
+				p := pitrInfo.database[id][0]
+				logutil.Warn("GC-PANIC-DUP-PIRT-P2",
+					zap.String("level", "database"),
+					zap.Uint64("id", id),
+					zap.String("old", p.ToString()),
+					zap.String("new", pitrTS.ToString()),
+				)
+				if !p.IsEmpty() && p.LT(&pitrTS) {
+					return nil
+				}
+			} else {
+				pitrInfo.database[id] = make([]types.TS, 1)
 			}
-			binding := pitrBinding{database: level == PitrLevelDatabase, start: bound}
-			bindings[policy] = binding
-			binding.protect(pitrInfo, account)
+			pitrInfo.database[id][0] = pitrTS
+		} else if level == PitrLevelTable {
+			id := uint64(account)
+			if len(pitrInfo.tables[id]) > 0 {
+				p := pitrInfo.tables[id][0]
+				logutil.Warn("GC-PANIC-DUP-PIRT-P3",
+					zap.String("level", "table"),
+					zap.Uint64("id", id),
+					zap.String("old", p.ToString()),
+					zap.String("new", pitrTS.ToString()),
+				)
+				if !p.IsEmpty() && p.LT(&pitrTS) {
+					return nil
+				}
+			} else {
+				pitrInfo.tables[id] = make([]types.TS, 1)
+			}
+			pitrInfo.tables[id][0] = pitrTS
 		}
 		logutil.Info(
 			"GC-GetPITR",
@@ -1610,7 +1655,10 @@ func (sm *SnapshotMeta) GetPITR(
 		err := history.processObjects(ctx, fs, []uint16{ColPitrId, ColPitrObjId}, raw, mp, func(bat *batch.Batch, r int) error {
 			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[0])[r]
 			if binding, ok := bindings[policy]; ok {
-				binding.protect(pitrInfo, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])[r])
+				id := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])[r]
+				if prev := binding.objects[id]; len(prev) == 0 || binding.start.LT(&prev[0]) {
+					binding.objects[id] = []types.TS{binding.start}
+				}
 			}
 			return nil
 		})
@@ -2335,18 +2383,19 @@ func (sm *SnapshotMeta) GetPitrByTable(
 		accountID = tableInfo.accountID
 	}
 	ts := pitr.GetTS(accountID, dbID, tableID)
-	// A partition can itself own indexes. Follow only physical ownership
-	// edges inside the same database, never sibling names or creation times.
-	child := sm.tableIDIndex[tableID]
-	for depth := 0; depth < 2 && child != nil && child.parentID != 0; depth++ {
-		parent := sm.tableIDIndex[child.parentID]
-		if parent == nil || parent.dbID != dbID || parent.accountID != accountID {
+	// Legacy table policies used the stable logical ID. A physical index
+	// can also inherit its partition's or the partitioned table's policy.
+	table := sm.tableIDIndex[tableID]
+	for depth := 0; depth <= 2 && table != nil && table.dbID == dbID && table.accountID == accountID; depth++ {
+		for _, id := range []uint64{table.tid, table.owner.logicalID} {
+			if bounds := pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
+				ts = bounds[0]
+			}
+		}
+		if table.owner.parentID == 0 {
 			break
 		}
-		if bounds := pitr.tables[parent.tid]; len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
-			ts = bounds[0]
-		}
-		child = parent
+		table = sm.tableIDIndex[table.owner.parentID]
 	}
 	return &ts
 }

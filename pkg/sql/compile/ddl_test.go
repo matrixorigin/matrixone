@@ -4316,7 +4316,7 @@ func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
 		require.Contains(t, sql, "t.account_id = p.account_id")
 		require.Contains(t, sql, "mo_pitr {MO_TS = 77} h on h.pitr_id = p.pitr_id")
 		require.Contains(t, sql, "{MO_TS = 77} s on s.account_id = p.account_id")
-		require.Contains(t, sql, "= ifnull(h.obj_id,p.obj_id)")
+		require.Contains(t, sql, "ifnull(h.obj_id,p.obj_id) in (")
 		require.Contains(t, sql, "p.pitr_status = 1")
 		statements = append(statements, sql)
 		return nil

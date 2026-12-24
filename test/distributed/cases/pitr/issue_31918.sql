@@ -89,15 +89,20 @@ drop pitr if exists old31918;
 drop database if exists old31918_db;
 create database old31918_db;
 create table old31918_db.t (id int primary key);
+truncate table old31918_db.t;
 create pitr old31918 for table old31918_db t range 1 'h';
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'old31918' and p.pitr_status = 1 and t.reldatabase = 'old31918_db' and t.relname = 't';
 insert into old31918_db.t values (17);
 select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
 -- @sleep:1
 -- @capture:i31918_table_old
 select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 -- @sleep:1
-truncate table old31918_db.t;
-alter table old31918_db.t add column z int, add index(z);
+rename table old31918_db.t to old31918_db.u;
+truncate table old31918_db.u;
+alter table old31918_db.u add column z int, add index(z);
+rename table old31918_db.u to old31918_db.t;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'old31918' and p.pitr_status = 1 and t.reldatabase = 'old31918_db' and t.relname = 't';
 insert into old31918_db.t values (23,1);
 select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
 -- @sleep:1
@@ -115,8 +120,35 @@ restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
 select id, z from old31918_db.t;
 -- @regex("table +¦ +sys +¦ +old31918_db +¦ +t +¦ +.*'source_name':'old31918'.*'source_name':'old31918'.*",true)
 show recovery_window for table old31918_db t;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'old31918' and p.pitr_status = 1 and t.reldatabase = 'old31918_db' and t.relname = 't';
 drop pitr old31918;
 drop database old31918_db;
+
+-- INTERNAL policies created after a physical replacement must survive GC.
+drop pitr if exists internal31918;
+drop database if exists ic31918;
+create database ic31918;
+create table ic31918.t(id int primary key);
+alter table ic31918.t add column z int, add index(z);
+create pitr internal31918 for table ic31918 t range 1 'h' internal;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'internal31918' and p.pitr_status = 1 and t.reldatabase = 'ic31918' and t.relname = 't';
+insert into ic31918.t values (31,7);
+select mo_ctl('dn','flush','ic31918.t') like '%OK%' as succeeded;
+-- @sleep:1
+-- @capture:i31918_internal
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+delete from ic31918.t;
+select mo_ctl('dn','flush','ic31918.t') like '%OK%' as succeeded;
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+restore database ic31918 table t from pitr internal31918 '{{i31918_internal}}';
+select id, z from ic31918.t;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'internal31918' and p.pitr_status = 1 and t.reldatabase = 'ic31918' and t.relname = 't';
+drop pitr internal31918;
+drop database ic31918;
 
 -- Repartitioning also replaces the physical parent.
 drop pitr if exists p_part31918;

@@ -2459,7 +2459,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	if isTemp {
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
-	} else if err = c.rebindTablePitr(accountId, dbName, tblName, oldId, newId); err != nil {
+	} else if err = c.rebindTablePitr(accountId, dbName, oldId, sourceLogicalID, newId); err != nil {
 		return err
 	}
 
@@ -3259,7 +3259,7 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		if err != nil {
 			return err
 		}
-		return c.rebindTablePitr(accountID, qry.Database, qry.TableDef.Name, qry.TableDef.TblId, rel.GetTableID(ctx))
+		return c.rebindTablePitr(accountID, qry.Database, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef), rel.GetTableID(ctx))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }

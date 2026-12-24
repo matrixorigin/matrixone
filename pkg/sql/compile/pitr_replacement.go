@@ -24,21 +24,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
 
-// Atomically move the policy. GC follows prior bindings by pitr_id.
-func (c *Compile) rebindTablePitr(account uint32, db, table string, oldID, newID uint64) error {
+// A rename preserves identity, but the policy retains its original name.
+// Older policies can reference the logical ID instead of the physical one.
+func (c *Compile) rebindTablePitr(account uint32, db string, oldID, logicalID, newID uint64) error {
 	if needSkipDbs[db] {
 		return nil
 	}
 	return c.runSqlWithSystemTenant(fmt.Sprintf(
 		"update mo_catalog.mo_pitr set obj_id = %d where account_id = %d and level = 'table' "+
-			"and database_name = '%s' and table_name = '%s' and obj_id = %d and pitr_status = 1",
-		newID, account, sqlquote.EscapeString(db), sqlquote.EscapeString(table), oldID))
+			"and obj_id in (%d,%d) and pitr_status = 1",
+		newID, account, oldID, logicalID))
 }
 
 type pitrRestoreKey struct{}
 type pitrDrop struct {
-	id        uint64
-	db, table string
+	id, logical uint64
+	db, table   string
 }
 type pitrRestoreScope struct {
 	account  uint32
@@ -57,17 +58,21 @@ func deferPitrDrop(ctx context.Context, account uint32, drop pitrDrop) bool {
 	}
 	scope := pitrRestoreScope{account, drop.table == ""}
 	pending[scope] = append(pending[scope], drop)
+	if drop.logical != 0 && drop.logical != drop.id {
+		drop.id = drop.logical
+		pending[scope] = append(pending[scope], drop)
+	}
 	return true
 }
 
 // PitrRestoreSource joins the name and the policy UUID at the clone timestamp.
-func PitrRestoreSource(database bool, at int64) (joins, id string) {
-	catalog, name, id := "mo_tables", "s.reldatabase = p.database_name and s.relname = p.table_name", "s.rel_id"
+func PitrRestoreSource(database bool, at int64) (joins, id, logical string) {
+	catalog, name, id, logical := "mo_tables", "s.reldatabase = p.database_name and s.relname = p.table_name", "s.rel_id", "s.rel_logical_id"
 	if database {
-		catalog, name, id = "mo_database", "s.datname = p.database_name", "s.dat_id"
+		catalog, name, id, logical = "mo_database", "s.datname = p.database_name", "s.dat_id", "s.dat_id"
 	}
 	return fmt.Sprintf("left join mo_catalog.mo_pitr {MO_TS = %d} h on h.pitr_id = p.pitr_id and h.account_id = p.account_id "+
-		"left join mo_catalog.%s {MO_TS = %d} s on s.account_id = p.account_id and %s ", at, catalog, at, name), id
+		"left join mo_catalog.%s {MO_TS = %d} s on s.account_id = p.account_id and %s ", at, catalog, at, name), id, logical
 }
 
 // RebindRestoredPitrs retires a dropped policy unless both the historical
@@ -79,7 +84,7 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 		if scope.database {
 			level, catalog, on, id = "database", "mo_database", "t.datname = p.database_name", "t.dat_id"
 		}
-		source, sourceID := PitrRestoreSource(scope.database, at)
+		source, sourceID, logical := PitrRestoreSource(scope.database, at)
 		for chunk := range slices.Chunk(drops, batchSize) {
 			// A rename preserves the physical ID but not the bound name.
 			ids, matches := make([]string, len(chunk)), make([]string, len(chunk))
@@ -92,11 +97,11 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 				matches[i] = "(" + match + ")"
 			}
 			sql := fmt.Sprintf("update mo_catalog.mo_pitr p %s"+
-				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and (%s = ifnull(h.obj_id,p.obj_id) or cast(p.pitr_id as varchar(36)) = '%s') "+
+				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and (ifnull(h.obj_id,p.obj_id) in (%s,%s) or cast(p.pitr_id as varchar(36)) = '%s') "+
 				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
 				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) "+
 				"where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
-				source, catalog, on, strings.Join(matches, " or "), sourceID, sqlquote.EscapeString(verifiedPolicy), id, id, id, now, scope.account, level, strings.Join(ids, ","))
+				source, catalog, on, strings.Join(matches, " or "), sourceID, logical, sqlquote.EscapeString(verifiedPolicy), id, id, id, now, scope.account, level, strings.Join(ids, ","))
 			if err := exec(sql); err != nil {
 				return err
 			}

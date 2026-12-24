@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -399,6 +402,91 @@ func TestRestoreTableAfterRenameBack(t *testing.T) {
 	})
 }
 
+func TestPitrReplacementIdentity(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		for _, mode := range []string{"ordinary", "internal", "rename-truncate", "rename-copy", "legacy"} {
+			t.Run(mode, func(t *testing.T) {
+				exec := func(q string) {
+					t.Helper()
+					_, err := db.ExecContext(ctx, q)
+					require.NoError(t, err, q)
+				}
+				cleanup := func() {
+					exec("drop pitr if exists identity31918")
+					exec("drop database if exists recovery_window_34635")
+				}
+				cleanup()
+				defer cleanup()
+				exec("set time_zone = '+00:00'")
+				exec("create database recovery_window_34635")
+				exec("create table recovery_window_34635.t(id int primary key)")
+				const create = "create pitr identity31918 for table recovery_window_34635 t range 1 'h'"
+				const binding = "select count(*) from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on t.account_id=p.account_id and t.reldatabase=p.database_name and t.relname=p.table_name where p.pitr_name='identity31918' and p.pitr_status=1 and p.obj_id=t.rel_id"
+				checkBinding := func() {
+					t.Helper()
+					var n int
+					require.NoError(t, db.QueryRowContext(ctx, binding).Scan(&n))
+					assert.Equal(t, 1, n)
+				}
+				switch mode {
+				case "rename-truncate", "rename-copy":
+					exec(create)
+					exec("rename table recovery_window_34635.t to recovery_window_34635.u")
+					exec("create table recovery_window_34635.t(id int primary key)")
+					if mode == "rename-copy" {
+						exec("alter table recovery_window_34635.u add column z int, add index(z)")
+					} else {
+						exec("truncate table recovery_window_34635.u")
+					}
+					const owner = "select t.relname from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id=t.rel_id where p.pitr_name='identity31918' and p.table_name='t'"
+					var name string
+					require.NoError(t, db.QueryRowContext(ctx, owner).Scan(&name))
+					assert.Equal(t, "u", name)
+					exec("drop table recovery_window_34635.t")
+					exec("rename table recovery_window_34635.u to recovery_window_34635.t")
+				case "internal":
+					exec("alter table recovery_window_34635.t add column z int, add index(z)")
+					exec(create + " internal")
+				default:
+					exec("truncate table recovery_window_34635.t")
+					exec(create)
+				}
+				if mode == "legacy" {
+					// Simulate the row written by an older ordinary CREATE PITR.
+					internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+					const legacy = "update mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id=t.rel_id set p.obj_id=t.rel_logical_id where p.pitr_name='identity31918' and t.rel_id<>t.rel_logical_id"
+					result, err := internal.Exec(defines.AttachAccountId(ctx, 0), legacy, executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied())
+					require.NoError(t, err)
+					result.Close()
+					var n int
+					require.NoError(t, db.QueryRowContext(ctx, binding).Scan(&n))
+					require.Zero(t, n)
+				} else {
+					checkBinding()
+				}
+				exec("insert into recovery_window_34635.t(id) values (31918)")
+				var at string
+				require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&at))
+				point, err := time.Parse("2006-01-02 15:04:05.999999", at)
+				require.NoError(t, err)
+				windows := readPitrWindows(t, ctx, db, "show recovery_window for account sys", "sys", "t", "identity31918")
+				require.True(t, slices.ContainsFunc(windows, func(w observedRecoveryWindow) bool { return w.covers(point) }))
+				exec("delete from recovery_window_34635.t")
+				exec("restore database recovery_window_34635 table t from pitr identity31918 '" + at + "'")
+				var id int
+				require.NoError(t, db.QueryRowContext(ctx, "select id from recovery_window_34635.t").Scan(&id))
+				require.Equal(t, 31918, id)
+				checkBinding()
+			})
+		}
+	})
+}
+
 func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -424,6 +512,9 @@ func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 				defer cleanup()
 				exec("create database recovery_window_34635")
 				exec("create table recovery_window_34635.t (id int primary key)")
+				if tc.level == "table" {
+					exec("truncate table recovery_window_34635.t")
+				}
 				exec("insert into recovery_window_34635.t values (1)")
 				target, scope := "database recovery_window_34635", "database recovery_window_34635"
 				if tc.level == "table" {

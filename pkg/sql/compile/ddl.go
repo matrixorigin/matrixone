@@ -4589,7 +4589,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
 	if !isTemp {
-		if err = c.rebindTablePitr(accountID, db, table, oldID, newID); err != nil {
+		if err = c.rebindTablePitr(accountID, db, oldID, plan2.SnapshotTableID(tableDef), newID); err != nil {
 			return err
 		}
 		// TRUNCATE recreates the same schema from SHOW CREATE. Its existing
@@ -5381,19 +5381,17 @@ func (s *Scope) dropTableSingleResolved(
 	}
 
 	replacing := c.replacementTable.LogicalID != 0 && c.replacementTable.LogicalID == droppedObjectID
-	if !needSkipDbs[dbName] && !replacing && !deferPitrDrop(c.proc.Ctx, accountID, pitrDrop{id: droppedRelationID, db: dbName, table: tblName}) {
+	if !needSkipDbs[dbName] && !replacing && !deferPitrDrop(c.proc.Ctx, accountID, pitrDrop{id: droppedRelationID, logical: droppedObjectID, db: dbName, table: tblName}) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf(
-			"update `%s`.`%s` set `%s` = %d, `%s` = %d where `%s` = %d and `%s` = '%s' and `%s` = '%s' and `%s` = %d and `%s` = %d",
+			"update `%s`.`%s` set `%s` = %d, `%s` = %d where `%s` = %d and `level` = 'table' and `%s` = %d and `%s` in (%d,%d)",
 			catalog.MO_CATALOG, catalog.MO_PITR,
 			catalog.MO_PITR_STATUS, 0,
 			catalog.MO_PITR_CHANGED_TIME, now,
 
 			catalog.MO_PITR_ACCOUNT_ID, accountID,
-			catalog.MO_PITR_DB_NAME, sqlquote.EscapeString(dbName),
-			catalog.MO_PITR_TABLE_NAME, sqlquote.EscapeString(tblName),
 			catalog.MO_PITR_STATUS, 1,
-			catalog.MO_PITR_OBJECT_ID, tblID,
+			catalog.MO_PITR_OBJECT_ID, droppedRelationID, droppedObjectID,
 		)
 
 		err = c.runSqlWithSystemTenant(updatePitrSql)

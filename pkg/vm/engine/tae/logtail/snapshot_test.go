@@ -864,6 +864,7 @@ func TestPitrPhysicalDependencies(t *testing.T) {
 		buf, err := extra.Marshal()
 		require.NoError(t, err)
 		require.NoError(t, vector.AppendBytes(v, buf, false, mp))
+		require.Zero(t, pitrLogicalID(v, i))
 		parent, err := pitrParent(v, i)
 		require.NoError(t, err)
 		require.Equal(t, []uint64{10, 11, 0}[i], parent)
@@ -876,12 +877,12 @@ func TestPitrPhysicalDependencies(t *testing.T) {
 	p.tables[11] = []types.TS{types.BuildTS(105, 0)}
 	drop := types.BuildTS(120, 0)
 	meta.tableIDIndex = map[uint64]*tableInfo{
-		10: {tid: 10, dbID: 50, accountID: 1, deleteAt: drop},
-		11: {tid: 11, dbID: 50, accountID: 1, parentID: 10, deleteAt: drop},
-		12: {tid: 12, dbID: 50, accountID: 1, parentID: 11, deleteAt: drop},
+		10: {tid: 10, dbID: 50, accountID: 1, owner: pitrOwnership{logicalID: 9}, deleteAt: drop},
+		11: {tid: 11, dbID: 50, accountID: 1, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
+		12: {tid: 12, dbID: 50, accountID: 1, owner: pitrOwnership{parentID: 11}, deleteAt: drop},
 		13: {tid: 13, dbID: 50, accountID: 1, deleteAt: drop},
-		14: {tid: 14, dbID: 51, accountID: 1, parentID: 10, deleteAt: drop},
-		15: {tid: 15, dbID: 50, accountID: 2, parentID: 10, deleteAt: drop},
+		14: {tid: 14, dbID: 51, accountID: 1, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
+		15: {tid: 15, dbID: 50, accountID: 2, owner: pitrOwnership{parentID: 10}, deleteAt: drop},
 	}
 	for id, table := range meta.tableIDIndex {
 		if meta.tables[table.accountID] == nil {
@@ -896,6 +897,13 @@ func TestPitrPhysicalDependencies(t *testing.T) {
 	}
 	for _, id := range []uint64{13, 14, 15} {
 		require.True(t, bounds[id].IsEmpty())
+	}
+	// The original physical row can already be gone on upgrade.
+	delete(p.tables, 10)
+	p.tables[9] = []types.TS{start}
+	_, bounds = meta.AccountToTableSnapshots(snapshots, p)
+	for _, id := range []uint64{10, 11, 12} {
+		require.Equal(t, start, *bounds[id])
 	}
 	require.NoError(t, meta.MergeTableInfo(snapshots, p))
 	require.Len(t, meta.tableIDIndex, 3)

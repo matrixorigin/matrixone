@@ -391,7 +391,7 @@ func appendRecoveryPolicyWindows(items []pitrItem, name recoveryTableName, table
 			if name.db != policy.databaseName || name.table != policy.tableName {
 				continue
 			}
-			if table.physical != policy.objectID && table.logical != policy.objectID && !policy.objects[table.physical] {
+			if table.physical != policy.objectID && table.logical != policy.objectID && !policy.objects[table.physical] && !policy.objects[table.logical] {
 				continue
 			}
 		default:

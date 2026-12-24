@@ -570,10 +570,9 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 		}
 		getTableIdFunc := func(dbName, tblName string) (tblId uint64, rtnErr error) {
 			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabaseTable(ctx, dbName, tblName)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
+			// PITR, like INTERNAL CREATE, protects the physical generation.
+			sql = fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s and account_id = %d;",
+				escapeSQLString(tblName), escapeSQLString(dbName), createAcc)
 			bh.ClearExecResultSet()
 			rtnErr = bh.Exec(ctx, sql)
 			if rtnErr != nil {
@@ -1056,15 +1055,15 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	// At SHOW's first valid instant CREATE may not have committed yet.
-	// In that gap require a physical binding from the UUID's change history.
+	// In that gap require a binding from the UUID's change history.
 	if pitr.hasStatus && (pitr.level == "database" || pitr.level == "table") {
-		source, id := compile.PitrRestoreSource(pitr.level == "database", ts)
+		source, id, logical := compile.PitrRestoreSource(pitr.level == "database", ts)
 		sysCtx := defines.AttachAccountId(ctx, sysAccountID)
 		rows, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
-			"select if(h.obj_id is null,ifnull(%s,0),0) from mo_catalog.mo_pitr p %s"+
+			"select if(h.obj_id is null,ifnull(%s,0),0), ifnull(%s,0) from mo_catalog.mo_pitr p %s"+
 				"where p.create_account = %d and p.pitr_id = '%s' and (p.pitr_status = 1 or p.pitr_status_changed_time >= %d) "+
-				"and (%s is null or h.obj_id is null or %s = h.obj_id)",
-			id, source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id))
+				"and (%s is null or h.obj_id is null or h.obj_id in (%s,%s))",
+			id, logical, source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id, logical))
 		if err != nil {
 			return stats, err
 		}
@@ -1076,11 +1075,15 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 		if sourceID != 0 && sourceID != pitr.objId {
-			versions := map[uint64]bool{}
+			logicalID, err := rows[0].GetUint64(sysCtx, 0, 1)
+			if err != nil {
+				return stats, err
+			}
+			versions := map[uint64]bool{pitr.objId: true}
 			if err = collectPitrVersions(sysCtx, ses, bh, ts, backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime-1, map[string]map[uint64]bool{pitr.pitrId: versions}); err != nil {
 				return stats, err
 			}
-			if !versions[sourceID] {
+			if !versions[sourceID] && !versions[logicalID] {
 				return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
 			}
 			verifiedPolicy = pitr.pitrId
