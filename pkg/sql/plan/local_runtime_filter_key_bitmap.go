@@ -34,8 +34,9 @@ const (
 
 // localDomainBitmapFaster says that a bitmap is known to be tested faster than a
 // bloom filter on this machine. That is measured on arm64 only. On amd64 the
-// bloom filter's AVX2 loop takes 34 instructions per key and the bitmap's 21,
-// too close to rely on without a measurement. It is a variable for tests.
+// bloom filter's AVX2 loop takes 34 instructions per key and the bitmap's 19
+// (GOAMD64=v3), too close to rely on without a measurement. It is a variable
+// for tests.
 var localDomainBitmapFaster = runtime.GOARCH == "arm64"
 
 // localRuntimeFilterDomainsWithStats plans the domains of q with the table
