@@ -206,9 +206,15 @@ class MatrixOneSQLBuilder:
         if self._query_type != "UPDATE":
             raise ValueError("set() can only be used with UPDATE operations")
 
+        from sqlalchemy.sql.elements import ClauseElement
+        from ._query_compilation import compile_expression
+
         for key, value in kwargs.items():
-            self._update_set_columns.append(f"{key} = ?")
-            self._update_set_values.append(value)
+            if isinstance(value, ClauseElement):
+                self._update_set_columns.append(f"{key} = {compile_expression(value)}")
+            else:
+                self._update_set_columns.append(f"{key} = ?")
+                self._update_set_values.append(value)
         return self
 
     # DELETE methods
