@@ -18,13 +18,16 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -906,7 +909,8 @@ func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
 	}
 	// Argument 4 is a score range. Its SQL recheck needs the full stream.
 	if search.NodeType != plan.Node_FUNCTION_SCAN || search.TableDef.GetTblFunc().GetName() != fulltext2_search_func_name ||
-		!clearPath(search) || len(search.BindingTags) != 1 || len(search.TblFuncExprList) > 4 {
+		!clearPath(search) || len(search.BindingTags) != 1 || len(search.TblFuncExprList) > 4 ||
+		!fulltext2StableTopKScore(search.TblFuncExprList) {
 		return
 	}
 	isScore := func(expr *plan.Expr) bool {
@@ -926,6 +930,40 @@ func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
 		return
 	}
 	search.Limit = bound
+}
+
+// searchWAND reorders cursors by document, while streamWAND sums in clause
+// order. With three or more contributions float32 rounding can swap the last
+// qualifying row. Only bound disjunctions we can prove have at most two terms.
+func fulltext2StableTopKScore(args []*plan.Expr) bool {
+	if len(args) < 3 || args[2].GetLit() == nil {
+		return false
+	}
+	mode := tree.FullTextSearchType(args[2].GetLit().GetI64Val())
+	if mode != tree.FULLTEXT_BOOLEAN && mode != tree.FULLTEXT_BM25 {
+		return true // Both natural-language paths score one positional phrase.
+	}
+	pattern := args[1].GetLit().GetSval()
+	if pattern == "" || strings.Count(pattern, " ") > 1 {
+		return false // Includes parameters whose term count is unknown.
+	}
+	if mode == tree.FULLTEXT_BOOLEAN {
+		// Each ungrouped, unquoted space-delimited operand is one clause.
+		return !strings.ContainsAny(pattern, `()"`)
+	}
+	// BM25 tokenizes the entire pattern. Punctuation, CJK ngrams and
+	// dictionary segmentation can produce more terms than spaces suggest.
+	switch fulltext2ParserFromParams(args[0].GetLit().GetSval()) {
+	case "", fulltext2.ParserDefault, fulltext2.ParserNgram, fulltext2.ParserJSON, fulltext2.ParserJSONValue:
+	default:
+		return false
+	}
+	for _, r := range pattern {
+		if r != ' ' && (!tokenizer.IsNgramLatin(r) || tokenizer.IsNgramSeparator(r)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (builder *QueryBuilder) buildFullTextCandidateLimit(

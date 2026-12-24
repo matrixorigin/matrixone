@@ -128,4 +128,21 @@ set @k = 2;
 execute ft_page using @k;
 deallocate prepare ft_page;
 
+-- The first two scores differ by one float32 ULP. Reordering the three
+-- contributions swaps their IDs. Compare each page with the unbounded sort.
+create table close_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into close_scores values (1,'fox red red red',11,11),(2,'cat dog fox fox',22,22),(3,'cat dog dog fox',33,33),(4,'cat dog red red',44,44);
+create fulltext2 index ft_close on close_scores(body) include(tag);
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc, id;
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1;
+select id, extra, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1 offset 1;
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc, id;
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1 offset 1;
+select id, extra, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1;
+prepare ft_terms from 'select id, extra, match(body) against(? in bm25 mode) as score from close_scores where match(body) against(? in bm25 mode) order by score desc limit 1';
+set @terms = 'cat dog fox';
+execute ft_terms using @terms, @terms;
+deallocate prepare ft_terms;
+drop table close_scores;
+
 drop database fulltext2_covered;

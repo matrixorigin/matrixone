@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -726,6 +727,17 @@ func newFulltext2ScoreOptimizer() *issue24822Optimizer {
 	return opt
 }
 
+func TestFulltext2StableTopKScore(t *testing.T) {
+	cfg := makePlan2StringConstExprWithType(`{"parser":"gojieba"}`)
+	pattern := makePlan2StringConstExprWithType("cat dog")
+	param := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+	bm25 := makePlan2Int64ConstExprWithType(int64(tree.FULLTEXT_BM25))
+	boolean := makePlan2Int64ConstExprWithType(int64(tree.FULLTEXT_BOOLEAN))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, pattern, bm25}))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, param, boolean}))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, param, bm25}))
+}
+
 func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 	const match = "match(title, body) against('hello' in boolean mode)"
 	const page = " order by score desc limit 2"
@@ -736,11 +748,23 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 		t.Run(path.name, func(t *testing.T) {
 			cols := "ft.id, " + path.column + ", " + match + " as score"
 			query := "select " + cols + " from ft where " + match
+			withPattern := func(pattern string) string {
+				return strings.ReplaceAll(query, "'hello' in boolean mode", pattern)
+			}
 			for _, tc := range []struct {
 				name, sql string
 				want      int // -1 leaves the TVF unbounded
 			}{
 				{"alias", query + page, 2},
+				{"two boolean terms", withPattern("'cat dog' in boolean mode") + page, 2},
+				{"two bm25 terms", withPattern("'cat dog' in bm25 mode") + page, 2},
+				{"phrase", withPattern("'cat dog fox'") + page, 2},
+				{"boolean disjunction", withPattern("'cat dog fox' in boolean mode") + page, -1},
+				{"bm25 disjunction", withPattern("'cat dog fox' in bm25 mode") + page + " offset 1", -1},
+				{"bm25 separators", withPattern("'cat-dog-fox' in bm25 mode") + page, -1},
+				{"bm25 ngrams", withPattern("'一二三四五六七' in bm25 mode") + page, -1},
+				{"bound boolean", "prepare p from \"" + withPattern("? in boolean mode") + page + "\"", -1},
+				{"bound bm25", "prepare p from \"" + withPattern("? in bm25 mode") + page + " offset 1\"", -1},
 				{"match", query + " order by " + match + " desc limit 2", 2},
 				{"offset", query + page + " offset 1", 3},
 				{"zero", query + " order by score desc limit 0", 0},
