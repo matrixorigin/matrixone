@@ -412,8 +412,10 @@ func estimateLoadRowsize(param *tree.ExternParam, tableDef *TableDef, inputSize 
 			return clampLoadRowsize(rowSize, inputSize)
 		}
 	}
-	if rowSize := estimateLoadRowsizeFromFirstLine(param, inputSize, offset, ctx); rowSize > 0 {
-		return rowSize
+	if param == nil || param.Format != tree.MCAP {
+		if rowSize := estimateLoadRowsizeFromFirstLine(param, inputSize, offset, ctx); rowSize > 0 {
+			return rowSize
+		}
 	}
 	if tableDef != nil {
 		estimateDef := tableDef
@@ -577,7 +579,8 @@ func LoadFilepathHasGlob(param *tree.ExternParam) bool {
 // LOCAL names a client-side file the server cannot list.
 //
 // checkFileExist collapses a pattern that matched exactly one file back to that
-// plain path, so downstream a still-glob Filepath means "more than one file".
+// plain path for ordinary LOAD formats. MCAP retains the pattern so each
+// execution discovers the complete current file set.
 func LoadMayListFiles(param *tree.ExternParam) bool {
 	return param != nil &&
 		!param.Local &&
@@ -983,7 +986,7 @@ func checkFileExist(param *tree.ExternParam, ctx CompilerContext) (string, error
 		if len(fileList) == 0 {
 			return "", moerr.NewInvalidInput(ctx.GetContext(), "the file does not exist in load flow")
 		}
-		if len(fileList) == 1 {
+		if len(fileList) == 1 && param.Format != tree.MCAP {
 			// One match is not a fanout.  Rewriting the pattern to the file it
 			// resolved to keeps the single-file paths (byte-offset split and its
 			// IGNORE-lines prescan) reachable, and makes "Filepath is still a
