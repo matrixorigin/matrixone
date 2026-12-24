@@ -449,6 +449,7 @@ async def test_joined_base_loads_subtype_state(asynchronous):
         __tablename__ = "people"
         id = sa.Column(sa.Integer, primary_key=True)
         kind = sa.Column(sa.String)
+        marker = sa.Column("_mo_subtype_0", sa.Integer, default=17)
         __mapper_args__ = {"polymorphic_on": kind, "polymorphic_identity": "person"}
 
     class Employee(Person):
@@ -482,6 +483,7 @@ async def test_joined_base_loads_subtype_state(asynchronous):
             rows = await result if asynchronous else result
             assert [type(row) for row in rows] == [Employee, Person, Contractor]
             assert (rows[0].salary, rows[2].salary) == (100, 300)
+            assert rows[0].marker == 17
 
             for target in (Person, sa.orm.aliased(Person, name="ap")):
                 result = client.query(target).filter("id = ?", 1).first()
@@ -490,10 +492,11 @@ async def test_joined_base_loads_subtype_state(asynchronous):
 
             # The caller can still join the child table and reference its columns.
             child = Employee.__table__
-            joined = client.query(Person).join(child, Person.id == child.c.id).filter(child.c.salary == 100)
-            result = joined.all()
-            rows = await result if asynchronous else result
-            assert [(type(row), row.id, row.salary) for row in rows] == [(Employee, 1, 100)]
+            for predicate in [(child.c.salary == 100,), ("salary = ?", 100)]:
+                joined = client.query(Person).join(child, Person.id == child.c.id).filter(*predicate)
+                result = joined.all()
+                rows = await result if asynchronous else result
+                assert [(type(row), row.id, row.salary) for row in rows] == [(Employee, 1, 100)]
 
             mixed = client.query(Person, Person.kind).alias("p").order_by(Person.id)
             result = mixed.all()

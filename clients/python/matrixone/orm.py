@@ -1053,6 +1053,8 @@ class BaseMatrixOneQuery:
     @cached_property
     def _read_entity(self):
         """Let SQLAlchemy own joined inheritance conditions for buffered entity reads."""
+        from itertools import count
+
         from sqlalchemy import select
         from sqlalchemy.orm import with_polymorphic
         from sqlalchemy.sql.selectable import Alias, Join
@@ -1077,18 +1079,16 @@ class BaseMatrixOneQuery:
         if isinstance(source, Join):
             # An intermediate subclass already exposes multiple table qualifiers.
             return joined
-        # SQLAlchemy anonymous duplicate labels are local to a single
-        # compilation. Our SELECT and FROM fragments compile independently.
+        # Keep child names out of the caller's namespace even when the
+        # caller explicitly joins a child. SELECT and FROM compile separately.
         columns = list(mapper.local_table.c)
-        names = {column.name.lower() for column in columns}
+        physical = {col.name.lower() for col in selectable_of(joined).c}
+        labels = (f"_mo_subtype_{i}" for i in count())
+        available = (name for name in labels if name not in physical)
         for key, column in entity_columns(joined, _entity_info(joined)).items():
             if isinstance(key, str) or column.table is mapper.local_table:
                 continue
-            name = column.name
-            while name.lower() in names:
-                name = "_" + name
-            names.add(name.lower())
-            columns.append(column.label(name))
+            columns.append(column.label(next(available)))
         derived = select(*columns).select_from(selectable_of(joined)).subquery(source.name)
         return with_polymorphic(mapper.class_, children, selectable=derived)
 
