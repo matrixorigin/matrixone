@@ -680,6 +680,8 @@ message ProcessInfo {
   // The coordinator installed max_execution_time for this read-only statement.
   // The RPC context separately carries the effective timeout.
   bool max_execution_time_active = 14;
+  // Positive outer DML classification. Absent on legacy senders.
+  bool statement_runtime_dml = 18;
   // Attempt-owned diagnostics requested by the initiating statement.
   bool collect_warning_diagnostics = 20;
   uint32 warning_retention_limit = 21;

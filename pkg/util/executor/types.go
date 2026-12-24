@@ -75,6 +75,7 @@ const (
 	InternalInsertCopy InternalInsertPurpose = iota + 1
 	InternalInsertIndexBackfill
 	InternalInsertRepartition
+	InternalInsertCTAS
 )
 
 type InternalInsertOptions struct {
