@@ -34,13 +34,18 @@ import (
 )
 
 func TestCDCManagedRecoveryAndUserRestart(t *testing.T) {
-	const heartbeatTimeout = 5 * time.Second
+	// Keep the runner's default fetch:heartbeat:lease ratio (10s:5s:30s).
+	// Aggressive polling and heartbeats compete with the recovery transaction
+	// for the same daemon row. TestOwnedCDCTaskLeaseGuardsCatalog exercises
+	// that conflict deterministically.
+	const heartbeat = time.Second
+	const heartbeatTimeout = 6 * heartbeat
 	path := t.TempDir()
 	cluster, err := embed.NewCluster(embed.WithTesting(), embed.WithDataPath(path), embed.WithCNCount(2), embed.WithPreStart(func(s embed.ServiceOperator) {
 		if s.ServiceType() == metadata.ServiceType_CN {
 			s.Adjust(func(cfg *embed.ServiceConfig) {
-				cfg.CN.TaskRunner.FetchInterval.Duration = 100 * time.Millisecond
-				cfg.CN.TaskRunner.HeartbeatInterval.Duration = 250 * time.Millisecond
+				cfg.CN.TaskRunner.FetchInterval.Duration = 2 * heartbeat
+				cfg.CN.TaskRunner.HeartbeatInterval.Duration = heartbeat
 				cfg.CN.TaskRunner.HeartbeatTimeout.Duration = heartbeatTimeout
 			})
 		}
