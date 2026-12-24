@@ -1017,3 +1017,60 @@ func TestIndexCollationAdmittedAtBootstrap(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, floor, "STATISTICS is created before the cluster authoring floor is set")
 }
+
+type protectionShowContext struct{ *MockCompilerContext }
+
+// The mock normally mutates its shared ObjectRef for published reads.
+// Real catalogs return independent references for the two physical tables.
+func (c *protectionShowContext) ResolveIndexTableByRef(parent *ObjectRef, name string, snapshot *Snapshot, output *TableResolution) (*ObjectRef, *TableDef, error) {
+	obj, def, err := c.Resolve(parent.SchemaName, name, snapshot, output)
+	if err != nil || obj == nil {
+		return obj, def, err
+	}
+	obj = DeepCopyObjectRef(obj)
+	obj.PubInfo = parent.PubInfo
+	return obj, def, nil
+}
+
+func TestTenantProtectionShowSources(t *testing.T) {
+	ctx := &protectionShowContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
+	ctx.GetAccountNameFunc = func() string { return "protected_a" }
+	previous := ctx.GetContext()
+	for _, tc := range []struct {
+		sql         string
+		systemTable string
+		localScans  int
+	}{
+		{"show snapshots", catalog.MO_SNAPSHOTS, 1},
+		{"show snapshots where creator_account = 'sys'", catalog.MO_SNAPSHOTS, 1},
+		{"show pitr where creator_account = 'protected_a'", catalog.MO_PITR, 0},
+		{"show snapshots where snapshot_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_SNAPSHOTS, 2},
+		{"show pitr where pitr_name in (select sname from mo_catalog.mo_snapshots)", catalog.MO_PITR, 1},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, previous, ctx.GetContext())
+			var local, system int
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType != plan.Node_TABLE_SCAN {
+					continue
+				}
+				if node.ObjRef.PubInfo == nil {
+					require.Equal(t, catalog.MO_SNAPSHOTS, node.ObjRef.ObjName)
+					local++
+				} else {
+					require.Equal(t, int32(catalog.System_Account), node.ObjRef.PubInfo.TenantId)
+					require.Equal(t, tc.systemTable, node.ObjRef.ObjName)
+					system++
+				}
+			}
+			require.Equal(t, tc.localScans, local)
+			require.Equal(t, 1, system)
+		})
+	}
+}
