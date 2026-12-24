@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -114,7 +116,7 @@ func (builder *QueryBuilder) singletonPointSubtree(nodeID int32, seen map[int32]
 			return builder.singletonPointSubtree(node.Children[0], seen, depth+1)
 		}
 	case plan.Node_TABLE_SCAN:
-		if singletonIntegerPKScan(node) {
+		if singletonPKScan(node, node.FilterList, false) {
 			return node
 		}
 	case plan.Node_JOIN:
@@ -249,7 +251,8 @@ func singletonStableJoinKey(expr *plan.Expr, buildTags map[int32]bool) bool {
 	return true
 }
 
-func singletonIntegerPKScan(scan *plan.Node) bool {
+// Before predicate pushdown, the bound filters can still sit above the scan.
+func singletonPKScan(scan *plan.Node, filters []*plan.Expr, allowFloat bool) bool {
 	table := scan.TableDef
 	if scan.ObjRef == nil || len(scan.Children) != 0 || table == nil || table.TableType != catalog.SystemOrdinaryRel || table.IsTemporary || table.IsDynamic ||
 		table.Partition != nil || table.FeatureFlag&(features.Partitioned|features.Partition) != 0 || table.ClusterBy != nil ||
@@ -271,7 +274,12 @@ func singletonIntegerPKScan(scan *plan.Node) bool {
 	for i, name := range pk.Names {
 		pos, ok := table.Name2ColIndex[name]
 		if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil || (len(pk.Names) > 1 && name == pk.PkeyColName) ||
-			table.Cols[pos].Name != name || !types.T(table.Cols[pos].Typ.Id).IsInteger() {
+			table.Cols[pos].Name != name {
+			return false
+		}
+		key := table.Cols[pos].Typ
+		typ := types.T(key.Id)
+		if !typ.IsInteger() && !(allowFloat && typ.IsFloat() && key.Scale <= 0) {
 			return false
 		}
 		for _, previous := range pk.Names[:i] {
@@ -280,8 +288,8 @@ func singletonIntegerPKScan(scan *plan.Node) bool {
 			}
 		}
 		found := false
-		for _, expr := range scan.FilterList {
-			if pointIntegerEquality(expr, scan.BindingTags[0], pos, table.Cols[pos].Typ.Id) {
+		for _, expr := range filters {
+			if pointKeyEquality(expr, scan.BindingTags[0], pos, typ) {
 				found = true
 				break
 			}
@@ -293,9 +301,7 @@ func singletonIntegerPKScan(scan *plan.Node) bool {
 	return true
 }
 
-// pointIntegerEquality reuses the index classifier on a local argument slice:
-// its normalization of commuted equality must not rewrite the original plan.
-func pointIntegerEquality(expr *plan.Expr, tag, pos, typeID int32) bool {
+func pointKeyEquality(expr *plan.Expr, tag, pos int32, typ types.T) bool {
 	if expr == nil || expr.GetF() == nil {
 		return false
 	}
@@ -307,18 +313,47 @@ func pointIntegerEquality(expr *plan.Expr, tag, pos, typeID int32) bool {
 	if functionID != function.EQUAL {
 		return false
 	}
-	args := [2]*plan.Expr{fn.Args[0], fn.Args[1]}
-	// Only a literal or prepared parameter, optionally converted by a supported
-	// context-independent scalar CAST, is known to be invariant across workers.
-	if !(args[0].GetCol() != nil && pointScalar(args[1])) &&
-		!(args[1].GetCol() != nil && pointScalar(args[0])) {
+	left, right := fn.Args[0], fn.Args[1]
+	if left.GetCol() == nil {
+		left, right = right, left
+	}
+	col := left.GetCol()
+	if col == nil || col.RelPos != tag || col.ColPos != pos || left.Typ.Id != int32(typ) || right.Typ.Id != int32(typ) {
+		return false
+	}
+	if typ.IsFloat() {
+		return left.Typ.Scale <= 0 && nonzeroFloatPoint(right)
+	}
+	// Keep integer eligibility in sync with the index classifier, without
+	// allowing it to commute the original comparison.
+	if !pointScalar(right) {
 		return false
 	}
 	local := *fn
-	local.Args = args[:]
-	kind, col := checkIndexFilter(&local)
-	return kind == EqualIndexCondition && col != nil && col.RelPos == tag && col.ColPos == pos &&
-		local.Args[0].Typ.Id == typeID && local.Args[1].Typ.Id == typeID && pointScalar(local.Args[1])
+	local.Args = []*plan.Expr{left, right}
+	kind, _ := checkIndexFilter(&local)
+	return kind == EqualIndexCondition
+}
+
+// A floating PK can have two physical owners for zero. Only trust a typed
+// literal or a cast from an integer literal, which cannot underflow to zero.
+// Parameters, scaled comparisons and other conversions stay on the ordered path.
+func nonzeroFloatPoint(e *plan.Expr) bool {
+	if e.Typ.Scale > 0 {
+		return false
+	}
+	if f := e.GetF(); f != nil {
+		if f.Func == nil || len(f.Args) != 2 || f.Args[0] == nil || f.Args[1].GetT() == nil ||
+			!types.T(f.Args[0].Typ.Id).IsInteger() {
+			return false
+		}
+		if id, _ := function.DecodeOverloadID(f.Func.Obj); id != function.CAST {
+			return false
+		}
+		e = f.Args[0]
+	}
+	v, ok := constValueAsFloat(e)
+	return ok && v != 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func pointScalar(expr *plan.Expr) bool {

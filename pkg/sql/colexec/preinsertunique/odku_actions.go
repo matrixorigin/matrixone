@@ -156,6 +156,14 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	}
 	preInsertUnique.ctr.actions = a // Reset owns partial preparation too.
 	preInsertUnique.ctr.acceptedKeys = make([]odkuKeyIndex, len(keys))
+	for i, constraint := range c.Constraints {
+		for _, part := range constraint.Types {
+			if types.T(part.Id).IsFloat() {
+				preInsertUnique.ctr.acceptedKeys[i].hasFloat = true
+				break
+			}
+		}
+	}
 	var err error
 	if a.assignments, err = hashbuild.NewExpressionExecutors(proc, c.UpdateExprs, preInsertUnique.allocationAccount); err != nil {
 		return err
@@ -305,13 +313,9 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 	return nil
 }
 
-// odkuConstSourceCompatible reports whether a constant source column differs
-// from the plan type only in metadata that does not change its stored bytes. When projection removal lifts a folded column default (for
-// example INSERT ... SELECT ... ORDER BY ... ON DUPLICATE KEY UPDATE), the
-// literal executor builds string constants as VARCHAR(65535) and float
-// constants without the column scale, although the value was already cast to
-// the column type while folding. Key and ordinal columns stay exact, and
-// decimal or temporal scales are never rewritten.
+// Projection removal can lift folded defaults with generic string or
+// floating-point metadata. Only accept constants with the same physical
+// representation. Key and ordinal columns still require an exact match.
 func odkuConstSourceCompatible(v *vector.Vector, want types.Type) bool {
 	if !v.IsConst() {
 		return false
@@ -483,7 +487,13 @@ func (a *odkuActions) useIncomingImage(columns []int32) {
 func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	ordinal := a.source.Vecs[c.SourceOrdinal.GetCol().ColPos]
-	if odkuSourceOrdinalAt(ordinal, a.sourceRow) <= preInsertUnique.ctr.lastOrdinal {
+	// A legacy pair can fan out one source row to multiple physical targets.
+	// Never pick one arbitrarily or apply the update twice.
+	ord := odkuSourceOrdinalAt(ordinal, a.sourceRow)
+	if ord > 0 && ord == preInsertUnique.ctr.lastOrdinal {
+		return moerr.NewDuplicateEntry(proc.Ctx, "multiple matching rows", "ON DUPLICATE KEY UPDATE")
+	}
+	if ord <= preInsertUnique.ctr.lastOrdinal {
 		return moerr.NewInternalError(proc.Ctx, "ODKU source ordinals must be positive and strictly increasing")
 	}
 	if !a.directInsert {
@@ -569,6 +579,27 @@ func (preInsertUnique *PreInsertUnique) loadODKUUpdate(proc *process.Process) er
 	return nil
 }
 
+// Only a floating constraint can have multiple physical originals. A
+// packed marker in another tuple field merely defers the claim to lookup.
+func (key *odkuKeyIndex) mayAliasZero(vec *vector.Vector, row int) bool {
+	return key.hasFloat && !vec.IsNull(uint64(row)) && colexec.MayMatchBothZeroSigns(vec, row)
+}
+
+// A normalized key hides a change of zero sign. Compare its actual inputs
+// before reusing an existing claim: changing the stored encoding must still
+// check for a second physical owner in the snapshot.
+func odkuKeyInputsChanged(e *plan.Expr, before, after *batch.Batch) bool {
+	if col := e.GetCol(); col != nil {
+		return col.RelPos == 0 && !sameODKUKey(before.Vecs[col.ColPos], 0, after.Vecs[col.ColPos], 0)
+	}
+	for _, arg := range e.GetF().GetArgs() {
+		if odkuKeyInputsChanged(arg, before, after) {
+			return true
+		}
+	}
+	return false
+}
+
 func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	owner := a.target
@@ -647,8 +678,16 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 			return err
 		}
 	}
+	write := changed
 	if c.PriorData != nil {
 		for slot, key := range a.keys.Vecs {
+			if !insert && sameODKUKey(preInsertUnique.ctr.actionRows.keys.Vecs[slot], int(owner), key, 0) {
+				if !preInsertUnique.ctr.acceptedKeys[slot].mayAliasZero(key, 0) ||
+					!odkuKeyInputsChanged(c.Constraints[slot].CurrentKey, a.before, a.image) {
+					continue
+				}
+				write = true
+			}
 			foundOwner, found, err := preInsertUnique.resolveODKUKey(proc, slot, key, 0, a.image.Vecs[c.PkColumn], 0)
 			if err != nil {
 				return err
@@ -686,7 +725,7 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 	if freshOriginal {
 		origin = a.old
 	}
-	conflict, _, err := preInsertUnique.publishODKUAction(proc, owner, a.proposed, a.keys, origin, changed)
+	conflict, _, err := preInsertUnique.publishODKUAction(proc, owner, a.proposed, a.keys, origin, write)
 	if err != nil {
 		return err
 	}

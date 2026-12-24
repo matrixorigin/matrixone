@@ -46,6 +46,7 @@ type container struct {
 // odkuKeyIndex owns one constraint's mapping from a physical key to a stable
 // logical row ordinal. Negative ordinals represent vacated hash groups.
 type odkuKeyIndex struct {
+	hasFloat  bool
 	keyType   types.Type
 	key       [1]*vector.Vector
 	hashKey   [1]*vector.Vector

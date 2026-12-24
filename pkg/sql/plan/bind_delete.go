@@ -459,10 +459,11 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				leftExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-				leftExpr,
-				rightExpr,
-			})
+			// A pre-upgrade index can contain both signs. Delete only the stored key.
+			joinCond, err := bindStoredKeyEquality(builder, leftExpr, rightExpr, rightExpr.Typ)
+			if err != nil {
+				return 0, err
+			}
 
 			joinType := plan.Node_INNER
 			if idxDef.Unique || isSpatialIndexDef(idxDef) {
