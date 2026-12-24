@@ -105,6 +105,27 @@ func TestExplicitRangeCollation(t *testing.T) {
 		defer conn.Close()
 		_, err = conn.ExecContext(ctx, "set names utf8mb4 collate utf8mb4_bin")
 		require.NoError(t, err)
+		t.Run("scalar subquery in selective range", func(t *testing.T) {
+			for _, stmt := range []string{"create database range_subqueries", "create table range_subqueries.t(n int)", "insert into range_subqueries.t values (2),(5)"} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err)
+			}
+			defer conn.ExecContext(ctx, "drop database range_subqueries")
+			rows, err := conn.QueryContext(ctx, `select n,
+ case when n>0 then (select max(n) from range_subqueries.t) not between 2 and 10 else false end,
+ (select max(n) from range_subqueries.t) not between 2 and 10
+ from range_subqueries.t order by n`)
+			require.NoError(t, err)
+			defer rows.Close()
+			for _, want := range []int{2, 5} {
+				require.True(t, rows.Next())
+				var n, conditional, plain int
+				require.NoError(t, rows.Scan(&n, &conditional, &plain))
+				require.Equal(t, []int{want, 0, 0}, []int{n, conditional, plain})
+			}
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		})
 		for _, tc := range []struct {
 			sql  string
 			want int

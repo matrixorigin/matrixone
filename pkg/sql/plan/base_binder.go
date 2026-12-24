@@ -931,10 +931,10 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		return nil, moerr.NewNYI(b.GetContext(), "repeated correlated scalar operand may vary")
 	}
 	// Preserve the ordinary OR plan and independently coerce its two sides.
-	// A lower-bound subquery can change the evaluation context between
-	// comparisons. Copying the subject would reuse its subquery ID.
+	// Split comparisons need distinct subquery IDs. Selective CASE arms
+	// cannot reuse a scalar result even when both bounds are constants.
 	first := args[0]
-	if hasSubquery(first) && hasSubquery(args[1]) {
+	if hasSubquery(first) {
 		second, err := b.impl.BindExpr(r.Left, depth, false)
 		if err != nil {
 			return nil, err
