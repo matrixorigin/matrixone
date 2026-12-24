@@ -215,6 +215,8 @@ const (
 	// JsonModifyArrayAppend appends a value to the array selected by a path.
 	// A selected scalar or object is autowrapped as an array first.
 	JsonModifyArrayAppend JsonModifyType = 0x04
+	// JsonModifyArrayInsert inserts a value before the selected array cell.
+	JsonModifyArrayInsert JsonModifyType = 0x05
 )
 
 func CompareByteJson(left, right ByteJson) int {

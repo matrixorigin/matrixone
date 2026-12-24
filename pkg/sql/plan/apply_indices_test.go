@@ -6036,3 +6036,76 @@ func TestForceIndexForOrderSQLCalcFoundRowsSkipsOrderedLimit(t *testing.T) {
 	require.NotEmpty(t, indexScan.OrderBy)
 	require.Nil(t, indexScan.IndexReaderParam)
 }
+
+func TestClassicFullTextScorePage(t *testing.T) {
+	const match = "match(title, body) against('+alpha beta -gamma' in boolean mode)"
+	const query = "select id, " + match + " as score from ft where " + match + " and base_id is null"
+	const page = " order by score desc limit 2 offset 1"
+	for _, tc := range []struct {
+		name, sql    string
+		prefilter    int8
+		sorts, joins int
+	}{
+		{"default", query + page, 0, 1, 1},
+		{"prefilter", query + page, 1, 1, 1},
+		{"score first", "select " + match + " as score, id from ft where " + match + " and base_id is null" + page, 1, 1, 1},
+		{"no page", query + " order by score desc", 1, 2, 2},
+		{"no residual", strings.TrimSuffix(query, " and base_id is null") + page, 1, 2, 1},
+		{"secondary", query + " order by score desc, id limit 2 offset 1", 1, 2, 2},
+		{"ascending", query + " order by score limit 2", 1, 2, 2},
+		{"expression", query + " order by score + 1 desc limit 2", 1, 2, 2},
+		{"payload", strings.Replace(query, "select id", "select title", 1) + page, 1, 2, 2},
+		{"intersection", query + " and match(title, body) against('delta')" + page, 1, 2, 3},
+		{"found rows", strings.Replace(query, "select", "select sql_calc_found_rows", 1) + page, 1, 2, 2},
+		{"overflow", query + " order by score desc limit 18446744073709551615 offset 1", 1, 2, 2},
+		{"oversized", query + " order by score desc limit 2147483647 offset 1", 1, 2, 2},
+		{"dynamic limit", "prepare p from \"" + query + " order by score desc limit ?\"", 1, 2, 2},
+		{"dynamic offset", "prepare p from \"" + query + " order by score desc limit 2 offset ?\"", 1, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newIssue24822Optimizer()
+			defaults := NewMockCompilerContext(true)
+			opt.ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "fulltext_bloom_filter_pushdown" {
+					return tc.prefilter, nil
+				}
+				return defaults.ResolveVariable(name, system, global)
+			}
+			p, err := runOneStmt(opt, t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if prep := p.GetDcl().GetPrepare(); prep != nil {
+				q = prep.Plan.GetQuery()
+			}
+			var sorts, joins, scans, searches int
+			var visit func(int32)
+			visit = func(id int32) {
+				n := q.Nodes[id]
+				switch n.NodeType {
+				case planpb.Node_SORT:
+					sorts++
+				case planpb.Node_JOIN:
+					joins++
+					require.NotEmpty(t, n.OnList)
+				case planpb.Node_TABLE_SCAN:
+					scans++
+				case planpb.Node_FUNCTION_SCAN:
+					searches++
+					require.Nil(t, n.Limit)
+					require.Nil(t, n.Offset)
+				}
+				for _, child := range n.Children {
+					visit(child)
+				}
+			}
+			visit(q.Steps[0])
+			require.Positive(t, searches)
+			require.Equal(t, tc.sorts, sorts)
+			require.Equal(t, tc.joins, joins)
+			if tc.sorts == 1 {
+				require.Equal(t, 1, scans)
+				require.Equal(t, 1, searches)
+			}
+		})
+	}
+}
