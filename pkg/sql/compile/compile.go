@@ -543,6 +543,7 @@ func (c *Compile) clear() {
 	}
 	c.productL2IgnoredOf = nil
 	c.nullAwarePlain = nil
+	c.nullAwareLimit = nullAwareLimitIgnored
 	// Materialized sources own allocation-account-backed retained and decoded
 	// batches but are not VM operators. Close their compile-owned safety nets
 	// before sealing the execution account, especially on partial-run failures

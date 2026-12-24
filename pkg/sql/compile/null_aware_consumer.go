@@ -35,7 +35,10 @@ func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
 	if qry == nil || len(qry.Steps) == 0 {
 		return nil
 	}
-	// A cached prepared compile adds the session's sql_select_limit at run time.
+	// A cached prepared compile adds the session's sql_select_limit at run
+	// time. It is built for the setting the session has now and records it
+	// when the setting decides a join, so that an execution under the other
+	// setting takes a compile of its own (frontend preparedCompiles).
 	dynamicLimit := c.isPrepare && qry.ApplySqlSelectLimit && c.proc != nil &&
 		c.proc.Base.SessionInfo.ApplySQLSelectLimit && c.proc.GetResolveVariableFunc() != nil
 	type facts struct {
@@ -44,6 +47,14 @@ func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
 	}
 	var cleared []facts
 	var walk func(id int32, full bool)
+	run := func(rootFull bool) []facts {
+		cleared = cleared[:0:0]
+		main := int(qry.MainOutputStep())
+		for i, step := range qry.Steps {
+			walk(step, i == main && rootFull)
+		}
+		return cleared
+	}
 	walk = func(id int32, full bool) {
 		node := qry.Nodes[id]
 		full = full && node.Limit == nil
@@ -66,9 +77,20 @@ func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
 			walk(child, childFull)
 		}
 	}
-	main := int(qry.MainOutputStep())
-	for i, step := range qry.Steps {
-		walk(step, i == main && !dynamicLimit)
+	c.nullAwareLimit = nullAwareLimitIgnored
+	if dynamicLimit {
+		// The session's setting is read only when it decides a join.
+		unlimitedCleared := run(true)
+		if len(run(false)) != len(unlimitedCleared) {
+			c.nullAwareLimit = nullAwareLimitUnlimited
+			if c.sessionLimitFinite() {
+				c.nullAwareLimit = nullAwareLimitFinite
+			} else {
+				cleared = unlimitedCleared
+			}
+		}
+	} else {
+		run(true)
 	}
 	for _, f := range cleared {
 		f.node.NullAwareOuter, f.node.NullAwareList = false, false
@@ -100,4 +122,39 @@ func probeNeverStops(node *plan.Node) bool {
 		return !node.IsRightJoin
 	}
 	return false
+}
+
+// nullAwareLimit is what a cached prepared compile assumed about the
+// session's sql_select_limit, when that decided whether a NOT IN join keeps
+// its null-aware handling.
+type nullAwareLimit int8
+
+const (
+	nullAwareLimitIgnored   nullAwareLimit = iota // no join depends on it
+	nullAwareLimitUnlimited                       // built for an unlimited session
+	nullAwareLimitFinite                          // built for a finite limit
+)
+
+// sessionLimitFinite reports whether the session's sql_select_limit is
+// finite now; an unknown value counts as finite (main's join).
+func (c *Compile) sessionLimitFinite() bool {
+	value, err := c.proc.GetResolveVariableFunc()(plan2.SQLSelectLimitVariable, true, false)
+	limit, ok := value.(uint64)
+	return err != nil || !ok || limit != ^uint64(0)
+}
+
+// NullAwareSessionLimit reports whether this compile depends on the session's
+// sql_select_limit being finite (sensitive), and which setting it was built
+// for. A caller reusing the compile under the other setting must not.
+func (c *Compile) NullAwareSessionLimit() (sensitive, limited bool) {
+	return c.nullAwareLimit != nullAwareLimitIgnored, c.nullAwareLimit == nullAwareLimitFinite
+}
+
+// SetNullAwareSessionLimitForTest marks c as built for an unlimited or a
+// finite sql_select_limit, as clearNullAwareWithoutFullConsumer records it.
+func (c *Compile) SetNullAwareSessionLimitForTest(limited bool) {
+	c.nullAwareLimit = nullAwareLimitUnlimited
+	if limited {
+		c.nullAwareLimit = nullAwareLimitFinite
+	}
 }
