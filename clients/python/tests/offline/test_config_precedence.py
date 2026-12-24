@@ -18,6 +18,7 @@ import pytest
 
 from matrixone.config import (
     MatrixOneConfig,
+    get_client_kwargs,
     get_config,
     get_connection_kwargs,
     get_connection_params,
@@ -75,3 +76,44 @@ def test_environment_and_defaults_still_apply(monkeypatch):
     assert config['host'] == '127.0.0.1'
     monkeypatch.delenv('MATRIXONE_PORT')
     assert get_config()['port'] == 6001
+
+
+@pytest.mark.parametrize('entry,key', [
+    (get_config, 'autocommit'),
+    (get_connection_kwargs, 'auto_commit'),
+    (get_client_kwargs, 'auto_commit'),
+])
+@pytest.mark.parametrize('value,expected', [
+    ('true', True),
+    ('1', True),
+    ('yes', True),
+    ('on', True),
+    ('false', False),
+    ('0', False),
+    ('no', False),
+    ('off', False),
+    (' TRUE ', True),
+    ('\tOfF\n', False),
+])
+def test_autocommit_environment_parses_explicit_booleans(monkeypatch, entry, key, value, expected):
+    monkeypatch.setenv('MATRIXONE_AUTOCOMMIT', value)
+    assert entry()[key] is expected
+
+
+@pytest.mark.parametrize('entry', [get_config, get_connection_kwargs, get_client_kwargs])
+@pytest.mark.parametrize('value', ['treu', '2', 'enabled', '', '   '])
+def test_autocommit_environment_rejects_unknown_values(monkeypatch, entry, value):
+    monkeypatch.setenv('MATRIXONE_AUTOCOMMIT', value)
+    with pytest.raises(ValueError, match='MATRIXONE_AUTOCOMMIT'):
+        entry()
+
+
+@pytest.mark.parametrize('entry,key', [
+    (get_config, 'autocommit'),
+    (get_connection_kwargs, 'auto_commit'),
+    (get_client_kwargs, 'auto_commit'),
+])
+@pytest.mark.parametrize('value', [True, False])
+def test_autocommit_override_ignores_invalid_environment(monkeypatch, entry, key, value):
+    monkeypatch.setenv('MATRIXONE_AUTOCOMMIT', 'treu')
+    assert entry(autocommit=value)[key] is value
