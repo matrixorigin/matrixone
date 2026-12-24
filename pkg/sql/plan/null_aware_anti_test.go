@@ -48,6 +48,10 @@ func TestNullAwareAntiFacts(t *testing.T) {
 		{"not in, outer behind a left join", "select n.n_name from tpch.nation n left join tpch.region r on n.n_regionkey = r.r_regionkey where r.r_regionkey not in (select n_nationkey from tpch.nation)", true, false},
 		{"not in, list from a group key over columns", "select n_name from tpch.nation n where n.n_regionkey not in (select r_regionkey from tpch.region group by r_regionkey)", false, false},
 		{"not in, list from an aggregate result", "select n_name from tpch.nation n where n.n_regionkey not in (select max(r_regionkey) from tpch.region group by r_name)", false, true},
+		{"not in under a limit: main's join", "select n_name from tpch.nation n where n.n_regionkey not in (select max(r_regionkey) from tpch.region r where r_regionkey < 0) limit 10", false, false},
+		{"all under a limit: main's join", "select n_name from tpch.nation n where n.n_regionkey > all (select max(r_regionkey) from tpch.region r where r_regionkey < 0) limit 10", false, false},
+		{"not in under order by limit", "select n_name from tpch.nation n where n.n_regionkey not in (select max(r_regionkey) from tpch.region r where r_regionkey < 0) order by n_name limit 10", false, true},
+		{"not in under count with a limit", "select count(*) from tpch.nation n where n.n_regionkey not in (select max(r_regionkey) from tpch.region r where r_regionkey < 0) limit 1", false, true},
 		{"tpch q16", "select p_brand, p_type, p_size, count(distinct ps_suppkey) as supplier_cnt from tpch.partsupp, tpch.part where p_partkey = ps_partkey and p_brand <> 'Brand#35' and p_type not like 'ECONOMY BURNISHED%' and p_size in (14, 7, 21, 24, 35, 33, 2, 20) and ps_suppkey not in (select s_suppkey from tpch.supplier where s_comment like '%Customer%Complaints%') group by p_brand, p_type, p_size order by supplier_cnt desc, p_brand, p_type, p_size", false, false},
 		{"correlated all", "select n_name from tpch.nation n where n.n_regionkey > all (select r.r_regionkey from tpch.region r where r.r_name = n.n_name)", false, false},
 	} {

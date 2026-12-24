@@ -143,6 +143,12 @@ insert into ex1 values (1),(2);
 insert into ey1 values (1);
 select count(*) from (select id * 9223372036854775807 as v from ex1) o where v not in (select max(k) from ey1 where k < 0);
 select count(*) from (select id * 9223372036854775807 as v from ex1 limit 2) o where v not in (select max(k) from ey1 where k < 0);
+-- A constant error in the list key is no NULL of the list: it fails the
+-- statement when both sides have rows, and is not evaluated otherwise.
+select count(*) from ex1 where id not in (select k + (9223372036854775807 * 2) from ey1);
+select count(*) from ex1 where id not in (select k + (9223372036854775807 * 0) from ey1);
+select count(*) from ex1 where id not in (select k + (9223372036854775807 * 2) from ey1 where k < 0);
+select count(*) from ex1 where id < 0 and id not in (select k + (9223372036854775807 * 2) from ey1);
 -- A domain the planner chose but the compiler did not bind (a TP query, a
 -- prepared statement) leaves the join null-aware.
 create table pa (id int not null);

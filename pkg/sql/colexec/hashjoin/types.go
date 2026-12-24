@@ -127,14 +127,13 @@ type container struct {
 	// Null-aware ANTI join (HashJoin.NullAwareOuter, NullAwareList). The list
 	// is the build of a left ANTI join and the probe of a RIGHT ANTI join.
 	naLeftOuter          bool // left ANTI, outer key may be NULL: drop it while the list has rows
-	naLeftList           bool // left ANTI, list key may be NULL: a NULL list key ends the join
+	naLeftList           bool // left ANTI, list key may be NULL: a NULL list key drops every row
 	naRightOuter         bool // RIGHT ANTI, outer key may be NULL: match those build rows while the list has rows
 	naRightList          bool // RIGHT ANTI, list key may be NULL: a NULL probe key matches every build row
 	naProbeRows          bool // the list (probe of a RIGHT ANTI join) has a row
 	naProbeNull          bool // ... and a NULL key
 	naFactsDone          bool // this bucket told the others that its part of the list is complete
 	naListHasRow         bool // the build got the mark: another bucket's part of the list has a row
-	naDrain              bool // the list has a NULL key: read the probe input, emit nothing
 	asofLeftCol          int
 	asofResidualEquality bool
 	asofStrict           bool

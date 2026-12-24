@@ -189,6 +189,21 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 	return err
 }
 
+// dropRowsUnderNullList empties the result of a left ANTI join for x NOT IN
+// (list) when the list has a NULL key: the predicate is then never TRUE. The
+// probe has run exactly as for the plain join (key evaluation, diagnostics,
+// errors, spilled buckets); only its rows are dropped. An empty batch is not
+// the end of the join. A NULL that only stands in for a deferred diagnostic
+// is no NULL key: the diagnostic fails the statement before any probe row.
+func (hashJoin *HashJoin) dropRowsUnderNullList(result *vm.CallResult) {
+	ctr := &hashJoin.ctr
+	if !ctr.naLeftList || !ctr.buildHasNullKey || result.Batch == nil || result.Batch.IsEmpty() ||
+		hashJoin.JoinDiagnostic.HasDeferredError() {
+		return
+	}
+	result.Batch.CleanOnlyData()
+}
+
 func (hashJoin *HashJoin) activateJoinDiagnostic(proc *process.Process) error {
 	ctr := &hashJoin.ctr
 	if ctr.joinDiagnosticActivated {
@@ -283,20 +298,6 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				hashJoin.Facts.Done()
 				ctr.naFactsDone = true
 			}
-			if ctr.naLeftList && ctr.buildHasNullKey {
-				// x NOT IN (list) is never TRUE when the list has a NULL key
-				// (buildHasNullKey covers the whole build, spilled or not).
-				// The probe input is still read and its join keys evaluated, as
-				// main does, so that their errors surface and a recursive
-				// probe's round markers pass; no row is emitted. A spilled
-				// build has read it already.
-				if ctr.spillEngine != nil {
-					hashJoin.decideProbe(true)
-					ctr.state = End
-					continue
-				}
-				ctr.naDrain = true
-			}
 			hashJoin.decideProbe(false)
 
 			if hashJoin.CanSkipProbe && ctr.mp != nil && ctr.mp.PushedRuntimeFilterIn() && hashJoin.NonEqCond == nil {
@@ -333,16 +334,6 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				if bat.Last() {
 					result.Batch = input.Batch
 					return result, nil
-				}
-				if ctr.naDrain {
-					// Evaluate the join keys as the probe would, so that their
-					// errors surface; no lookup, no output.
-					if !bat.IsEmpty() && !bat.IsListHasRowMark() {
-						if err = ctr.evalJoinCondition(bat, proc); err != nil {
-							return result, err
-						}
-					}
-					continue
 				}
 
 				if bat.IsListHasRowMark() {
@@ -452,6 +443,7 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				(result.Batch == nil || result.Batch.IsEmpty()) {
 				return result, moerr.NewInternalErrorNoCtx("hash join hanging")
 			}
+			hashJoin.dropRowsUnderNullList(&result)
 
 			return result, nil
 
@@ -611,7 +603,6 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.naRightOuter = hashJoin.NullAwareOuter && hashJoin.IsRightAnti()
 	ctr.naRightList = hashJoin.NullAwareList && hashJoin.IsRightAnti()
 	ctr.naProbeRows, ctr.naProbeNull = false, false
-	ctr.naDrain = false
 	ctr.naFactsDone = false
 
 	if ctr.mp != nil {
