@@ -70,6 +70,20 @@ func patternCharset(parameters []*vector.Vector) (bool, bool) {
 	return binary, generalCI
 }
 
+func regexpMatchTypeDefaultCI(parameters []*vector.Vector) bool {
+	if parameters[0].GetType().Charset != types.CharsetUTF8 {
+		return false
+	}
+	for _, parameter := range parameters[:2] {
+		if parameter.GetType().Charset == types.CharsetBinary ||
+			parameter.GetIsBin() ||
+			parameter.GetPrepareParamKind() == vector.PrepareParamBinaryString {
+			return false
+		}
+	}
+	return true
+}
+
 func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	binary, generalCI := patternCharset(parameters)
 	if len(parameters) == 3 {
@@ -626,6 +640,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	var positions, occurrences vector.FunctionParameterWrapper[int64]
 	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
 	if len(parameters) >= 3 {
 		positions = vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 	}
@@ -634,6 +649,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 	}
 	if len(parameters) == 5 {
 		matchTypes = vector.GenerateFunctionStrParameter(parameters[4])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
@@ -645,7 +661,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), false)
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -717,6 +733,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	var occurrences vector.FunctionParameterWrapper[int64]
 	var resultOption vector.FunctionParameterWrapper[int8]
 	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
 	if len(parameters) >= 4 {
 		occurrences = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 	}
@@ -725,6 +742,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	}
 	if len(parameters) == 6 {
 		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
@@ -736,7 +754,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), false)
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -861,6 +879,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 	p3 := vector.GenerateFunctionStrParameter(parameters[2]) // repl
 	var p4, p5 vector.FunctionParameterWrapper[int64]
 	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
+	var defaultCI bool
 	if len(parameters) >= 4 {
 		p4 = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 	}
@@ -869,6 +888,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 	}
 	if len(parameters) == 6 {
 		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
+		defaultCI = regexpMatchTypeDefaultCI(parameters)
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
@@ -880,7 +900,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), false)
+				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}

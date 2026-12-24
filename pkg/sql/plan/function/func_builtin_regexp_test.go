@@ -2364,3 +2364,346 @@ func Test_BuiltIn_RegexpR4ClassifierParityAndEscapes(t *testing.T) {
 		}
 	})
 }
+
+func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	str := types.T_varchar.ToType()
+	i64 := types.T_int64.ToType()
+	i8 := types.T_int8.ToType()
+	boolType := types.T_bool.ToType()
+
+	type flagCase struct {
+		name    string
+		charset uint8
+		flags   string
+		wantCI  bool
+	}
+	for _, tc := range []flagCase{
+		// Nonbinary utf8mb4_general_ci keeps CI unless explicitly overridden by c / rightmost c.
+		{"general_ci_u", types.CharsetUTF8, "u", true},
+		{"general_ci_m", types.CharsetUTF8, "m", true},
+		{"general_ci_n", types.CharsetUTF8, "n", true},
+		{"general_ci_mu", types.CharsetUTF8, "mu", true},
+		{"general_ci_empty", types.CharsetUTF8, "", true},
+		{"general_ci_i", types.CharsetUTF8, "i", true},
+		{"general_ci_ci", types.CharsetUTF8, "ci", true},
+		{"general_ci_iu", types.CharsetUTF8, "iu", true},
+		{"general_ci_c", types.CharsetUTF8, "c", false},
+		{"general_ci_ic", types.CharsetUTF8, "ic", false},
+		{"general_ci_cu", types.CharsetUTF8, "cu", false},
+		// Case-sensitive controls: utf8mb4_bin, binary, and legacy unset charset.
+		{"utf8mb4_bin_u", types.CharsetUTF8MB4Bin, "u", false},
+		{"utf8mb4_bin_m", types.CharsetUTF8MB4Bin, "m", false},
+		{"utf8mb4_bin_n", types.CharsetUTF8MB4Bin, "n", false},
+		{"utf8mb4_bin_empty", types.CharsetUTF8MB4Bin, "", false},
+		{"utf8mb4_bin_c", types.CharsetUTF8MB4Bin, "c", false},
+		{"utf8mb4_bin_ic", types.CharsetUTF8MB4Bin, "ic", false},
+		{"utf8mb4_bin_i", types.CharsetUTF8MB4Bin, "i", true},
+		{"utf8mb4_bin_ci", types.CharsetUTF8MB4Bin, "ci", true},
+		{"utf8mb4_bin_iu", types.CharsetUTF8MB4Bin, "iu", true},
+		{"binary_u", types.CharsetBinary, "u", false},
+		{"binary_i", types.CharsetBinary, "i", true},
+		{"legacy_unset_u", 0, "u", false},
+		{"legacy_unset_i", 0, "i", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subjType := str
+			subjType.Charset = tc.charset
+
+			wantInstr := int64(5)
+			wantSubstr := "abc"
+			wantReplace := "Abc X"
+			wantLikeAbc := false
+			if tc.wantCI {
+				wantInstr = 1
+				wantSubstr = "Abc"
+				wantReplace = "X X"
+				wantLikeAbc = true
+			}
+
+			cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
+				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(i64, []int64{1}, nil),
+				NewFunctionTestConstInput(i64, []int64{1}, nil),
+				NewFunctionTestConstInput(i8, []int8{0}, nil),
+				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
+			}, NewFunctionTestResult(i64, false, []int64{wantInstr}, nil),
+				newOpBuiltInRegexp().builtInRegexpInstr)
+			ok, info := cInstr.RunAndFree()
+			require.True(t, ok, "instr: %s", info)
+
+			cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
+				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(i64, []int64{1}, nil),
+				NewFunctionTestConstInput(i64, []int64{1}, nil),
+				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
+			}, NewFunctionTestResult(str, false, []string{wantSubstr}, nil),
+				newOpBuiltInRegexp().builtInRegexpSubstr)
+			ok, info = cSubstr.RunAndFree()
+			require.True(t, ok, "substr: %s", info)
+
+			cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(subjType, []string{"Abc abc"}, nil),
+				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(str, []string{"X"}, nil),
+				NewFunctionTestConstInput(i64, []int64{1}, nil),
+				NewFunctionTestConstInput(i64, []int64{0}, nil),
+				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
+			}, NewFunctionTestResult(str, false, []string{wantReplace}, nil),
+				newOpBuiltInRegexp().builtInRegexpReplace)
+			ok, info = cReplace.RunAndFree()
+			require.True(t, ok, "replace: %s", info)
+
+			cLike := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(subjType, []string{"Abc"}, nil),
+				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
+			}, NewFunctionTestResult(boolType, false, []bool{wantLikeAbc}, nil),
+				newOpBuiltInRegexp().builtInRegexpLike)
+			ok, info = cLike.RunAndFree()
+			require.True(t, ok, "like: %s", info)
+		})
+	}
+
+	// Non-const per-row match_type batch on a utf8mb4_general_ci subject.
+	t.Run("general_ci_non_const_match_type_batch", func(t *testing.T) {
+		ciType := str
+		ciType.Charset = types.CharsetUTF8
+		subjs := []string{"Abc abc", "Abc abc", "Abc abc", "Abc abc", "Abc abc", "Abc abc", "Abc abc"}
+		pats := []string{"abc", "abc", "abc", "abc", "abc", "abc", "abc"}
+		repls := []string{"X", "X", "X", "X", "X", "X", "X"}
+		pos1 := []int64{1, 1, 1, 1, 1, 1, 1}
+		occ1 := []int64{1, 1, 1, 1, 1, 1, 1}
+		occ0 := []int64{0, 0, 0, 0, 0, 0, 0}
+		opt0 := []int8{0, 0, 0, 0, 0, 0, 0}
+		flags := []string{"u", "c", "ic", "ci", "m", "n", ""}
+
+		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, subjs, nil),
+			NewFunctionTestInput(str, pats, nil),
+			NewFunctionTestInput(i64, pos1, nil),
+			NewFunctionTestInput(i64, occ1, nil),
+			NewFunctionTestInput(i8, opt0, nil),
+			NewFunctionTestInput(str, flags, nil),
+		}, NewFunctionTestResult(i64, false, []int64{1, 5, 5, 1, 1, 1, 1}, nil),
+			newOpBuiltInRegexp().builtInRegexpInstr)
+		ok, info := cInstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, subjs, nil),
+			NewFunctionTestInput(str, pats, nil),
+			NewFunctionTestInput(i64, pos1, nil),
+			NewFunctionTestInput(i64, occ1, nil),
+			NewFunctionTestInput(str, flags, nil),
+		}, NewFunctionTestResult(str, false, []string{"Abc", "abc", "abc", "Abc", "Abc", "Abc", "Abc"}, nil),
+			newOpBuiltInRegexp().builtInRegexpSubstr)
+		ok, info = cSubstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, subjs, nil),
+			NewFunctionTestInput(str, pats, nil),
+			NewFunctionTestInput(str, repls, nil),
+			NewFunctionTestInput(i64, pos1, nil),
+			NewFunctionTestInput(i64, occ0, nil),
+			NewFunctionTestInput(str, flags, nil),
+		}, NewFunctionTestResult(str, false, []string{"X X", "Abc X", "Abc X", "X X", "X X", "X X", "X X"}, nil),
+			newOpBuiltInRegexp().builtInRegexpReplace)
+		ok, info = cReplace.RunAndFree()
+		require.True(t, ok, info)
+	})
+
+	// Binary flags on subject or pattern override general_ci -> case-sensitive;
+	// binary flags on replacement or match_type do NOT alter subject/pattern collation.
+	t.Run("binary_subject_or_pattern_controls_only", func(t *testing.T) {
+		ciType := str
+		ciType.Charset = types.CharsetUTF8
+
+		for _, tc := range []struct {
+			name        string
+			mutator     func(vecs []*vector.Vector)
+			wantInstr   int64
+			wantSubstr  string
+			wantReplace string
+		}{
+			{
+				name:        "binary_subject",
+				mutator:     func(vecs []*vector.Vector) { vecs[0].SetIsBin(true) },
+				wantInstr:   5,
+				wantSubstr:  "abc",
+				wantReplace: "Abc X",
+			},
+			{
+				name:        "binary_pattern",
+				mutator:     func(vecs []*vector.Vector) { vecs[1].SetIsBin(true) },
+				wantInstr:   5,
+				wantSubstr:  "abc",
+				wantReplace: "Abc X",
+			},
+			{
+				name:        "prepare_binary_pattern",
+				mutator:     func(vecs []*vector.Vector) { vecs[1].SetPrepareParamKind(vector.PrepareParamBinaryString) },
+				wantInstr:   5,
+				wantSubstr:  "abc",
+				wantReplace: "Abc X",
+			},
+			{
+				name: "charset_binary_pattern_without_isbin",
+				mutator: func(vecs []*vector.Vector) {
+					t := *vecs[1].GetType()
+					t.Charset = types.CharsetBinary
+					vecs[1].SetType(t)
+				},
+				wantInstr:   5,
+				wantSubstr:  "abc",
+				wantReplace: "Abc X",
+			},
+			{
+				name: "binary_non_operand_args_do_not_disable_ci",
+				mutator: func(vecs []*vector.Vector) {
+					mtType := *vecs[len(vecs)-1].GetType()
+					mtType.Charset = types.CharsetBinary
+					vecs[len(vecs)-1].SetType(mtType)
+					vecs[len(vecs)-1].SetIsBin(true)
+					if len(vecs) == 6 && vecs[2].GetType().Oid == types.T_varchar {
+						replType := *vecs[2].GetType()
+						replType.Charset = types.CharsetBinary
+						vecs[2].SetType(replType)
+						vecs[2].SetIsBin(true)
+					}
+				},
+				wantInstr:   1,
+				wantSubstr:  "Abc",
+				wantReplace: "X X",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mkStr := func(typ types.Type, val string) *vector.Vector {
+					v := vector.NewVec(typ)
+					require.NoError(t, vector.AppendBytes(v, []byte(val), false, proc.Mp()))
+					t.Cleanup(func() { v.Free(proc.Mp()) })
+					return v
+				}
+				mkI64 := func(val int64) *vector.Vector {
+					v := vector.NewVec(i64)
+					require.NoError(t, vector.AppendFixed(v, val, false, proc.Mp()))
+					t.Cleanup(func() { v.Free(proc.Mp()) })
+					return v
+				}
+				mkI8 := func(val int8) *vector.Vector {
+					v := vector.NewVec(i8)
+					require.NoError(t, vector.AppendFixed(v, val, false, proc.Mp()))
+					t.Cleanup(func() { v.Free(proc.Mp()) })
+					return v
+				}
+
+				instrVecs := []*vector.Vector{mkStr(ciType, "Abc abc"), mkStr(str, "abc"), mkI64(1), mkI64(1), mkI8(0), mkStr(str, "u")}
+				tc.mutator(instrVecs)
+				resI := vector.NewFunctionResultWrapper(i64, proc.Mp())
+				defer resI.Free()
+				require.NoError(t, resI.PreExtendAndReset(1))
+				require.NoError(t, newOpBuiltInRegexp().builtInRegexpInstr(instrVecs, resI, proc, 1, nil))
+				require.Equal(t, tc.wantInstr, vector.MustFixedColNoTypeCheck[int64](resI.GetResultVector())[0])
+
+				substrVecs := []*vector.Vector{mkStr(ciType, "Abc abc"), mkStr(str, "abc"), mkI64(1), mkI64(1), mkStr(str, "u")}
+				tc.mutator(substrVecs)
+				resS := vector.NewFunctionResultWrapper(str, proc.Mp())
+				defer resS.Free()
+				require.NoError(t, resS.PreExtendAndReset(1))
+				require.NoError(t, newOpBuiltInRegexp().builtInRegexpSubstr(substrVecs, resS, proc, 1, nil))
+				require.Equal(t, tc.wantSubstr, resS.GetResultVector().GetStringAt(0))
+
+				replaceVecs := []*vector.Vector{mkStr(ciType, "Abc abc"), mkStr(str, "abc"), mkStr(str, "X"), mkI64(1), mkI64(0), mkStr(str, "u")}
+				tc.mutator(replaceVecs)
+				resR := vector.NewFunctionResultWrapper(str, proc.Mp())
+				defer resR.Free()
+				require.NoError(t, resR.PreExtendAndReset(1))
+				require.NoError(t, newOpBuiltInRegexp().builtInRegexpReplace(replaceVecs, resR, proc, 1, nil))
+				require.Equal(t, tc.wantReplace, resR.GetResultVector().GetStringAt(0))
+			})
+		}
+	})
+
+	// Multiline m (wide CR) vs mu (LF-only) combined with utf8mb4_general_ci default.
+	t.Run("general_ci_multiline_m_vs_mu", func(t *testing.T) {
+		ciType := str
+		ciType.Charset = types.CharsetUTF8
+
+		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
+			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
+			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
+			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
+			NewFunctionTestInput(i8, []int8{0, 0, 0}, nil),
+			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
+		}, NewFunctionTestResult(i64, false, []int64{3, 0, 3}, nil),
+			newOpBuiltInRegexp().builtInRegexpInstr)
+		ok, info := cInstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
+			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
+			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
+			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
+			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
+		}, NewFunctionTestResult(str, false, []string{"B", "", "B"}, []bool{false, true, false}),
+			newOpBuiltInRegexp().builtInRegexpSubstr)
+		ok, info = cSubstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"a\rB", "a\rB", "a\nB"}, nil),
+			NewFunctionTestInput(str, []string{"^b", "^b", "^b"}, nil),
+			NewFunctionTestInput(str, []string{"X", "X", "X"}, nil),
+			NewFunctionTestInput(i64, []int64{1, 1, 1}, nil),
+			NewFunctionTestInput(i64, []int64{0, 0, 0}, nil),
+			NewFunctionTestInput(str, []string{"m", "mu", "mu"}, nil),
+		}, NewFunctionTestResult(str, false, []string{"a\rX", "a\rB", "a\nX"}, nil),
+			newOpBuiltInRegexp().builtInRegexpReplace)
+		ok, info = cReplace.RunAndFree()
+		require.True(t, ok, info)
+	})
+
+	// Legacy arities without match_type keep historical case-sensitive semantics.
+	t.Run("legacy_arities_preserved_on_general_ci", func(t *testing.T) {
+		ciType := str
+		ciType.Charset = types.CharsetUTF8
+
+		cInstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
+			NewFunctionTestConstInput(str, []string{"abc"}, nil),
+			NewFunctionTestConstInput(i64, []int64{1}, nil),
+			NewFunctionTestConstInput(i64, []int64{1}, nil),
+			NewFunctionTestConstInput(i8, []int8{0}, nil),
+		}, NewFunctionTestResult(i64, false, []int64{5}, nil),
+			newOpBuiltInRegexp().builtInRegexpInstr)
+		ok, info := cInstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cSubstr := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
+			NewFunctionTestConstInput(str, []string{"abc"}, nil),
+			NewFunctionTestConstInput(i64, []int64{1}, nil),
+			NewFunctionTestConstInput(i64, []int64{1}, nil),
+		}, NewFunctionTestResult(str, false, []string{"abc"}, nil),
+			newOpBuiltInRegexp().builtInRegexpSubstr)
+		ok, info = cSubstr.RunAndFree()
+		require.True(t, ok, info)
+
+		cReplace := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(ciType, []string{"Abc abc"}, nil),
+			NewFunctionTestConstInput(str, []string{"abc"}, nil),
+			NewFunctionTestConstInput(str, []string{"X"}, nil),
+			NewFunctionTestConstInput(i64, []int64{1}, nil),
+			NewFunctionTestConstInput(i64, []int64{0}, nil),
+		}, NewFunctionTestResult(str, false, []string{"Abc X"}, nil),
+			newOpBuiltInRegexp().builtInRegexpReplace)
+		ok, info = cReplace.RunAndFree()
+		require.True(t, ok, info)
+	})
+}

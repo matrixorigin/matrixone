@@ -637,6 +637,351 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				[]int64{rawM, rawMU, lfM, lfMU, bothM, bothMU, subM, subMU, escM, escMU, exBrM, keepAM, keepAMU})
 		})
 
+		t.Run("r7_subject_collation_default_with_match_type", func(t *testing.T) {
+			exec("DROP TABLE IF EXISTS t_regexp_collation")
+			exec(`CREATE TABLE t_regexp_collation (
+				id INT,
+				s_ci VARCHAR(40) COLLATE utf8mb4_general_ci,
+				s_bin VARCHAR(40) COLLATE utf8mb4_bin,
+				p VARCHAR(20)
+			)`)
+			defer exec("DROP TABLE IF EXISTS t_regexp_collation")
+			exec(`INSERT INTO t_regexp_collation VALUES (1, 'Abc abc', 'Abc abc', 'abc')`)
+
+			// Column subjects: utf8mb4_general_ci keeps CI under u/m/n/'' and honors explicit c/ic/ci;
+			// utf8mb4_bin stays CS under u/m/n/'' and honors explicit i/ci.
+			var (
+				ciInstrU, ciInstrM, ciInstrN, ciInstrEmpty, ciInstrC, ciInstrIC, ciInstrCI int64
+				binInstrU, binInstrI, binInstrCI, binInstrIC, legacyInstrCI                int64
+				ciSubU, ciSubM, ciSubC, ciSubIC, ciSubCI, binSubU, binSubI, legacySubCI    string
+				ciRepU, ciRepM, ciRepC, ciRepIC, ciRepCI, binRepU, binRepI, legacyRepCI    string
+			)
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'm'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'n'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, ''),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'c'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'ic'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0, 'ci'),
+					REGEXP_INSTR(s_bin, p, 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_bin, p, 1, 1, 0, 'i'),
+					REGEXP_INSTR(s_bin, p, 1, 1, 0, 'ci'),
+					REGEXP_INSTR(s_bin, p, 1, 1, 0, 'ic'),
+					REGEXP_INSTR(s_ci, p, 1, 1, 0),
+					REGEXP_SUBSTR(s_ci, p, 1, 1, 'u'),
+					REGEXP_SUBSTR(s_ci, p, 1, 1, 'm'),
+					REGEXP_SUBSTR(s_ci, p, 1, 1, 'c'),
+					REGEXP_SUBSTR(s_ci, p, 1, 1, 'ic'),
+					REGEXP_SUBSTR(s_ci, p, 1, 1, 'ci'),
+					REGEXP_SUBSTR(s_bin, p, 1, 1, 'u'),
+					REGEXP_SUBSTR(s_bin, p, 1, 1, 'i'),
+					REGEXP_SUBSTR(s_ci, p, 1, 1),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0, 'm'),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0, 'c'),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0, 'ic'),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0, 'ci'),
+					REGEXP_REPLACE(s_bin, p, 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(s_bin, p, 'X', 1, 0, 'i'),
+					REGEXP_REPLACE(s_ci, p, 'X', 1, 0)
+				FROM t_regexp_collation WHERE id = 1
+			`).Scan(
+				&ciInstrU, &ciInstrM, &ciInstrN, &ciInstrEmpty, &ciInstrC, &ciInstrIC, &ciInstrCI,
+				&binInstrU, &binInstrI, &binInstrCI, &binInstrIC, &legacyInstrCI,
+				&ciSubU, &ciSubM, &ciSubC, &ciSubIC, &ciSubCI, &binSubU, &binSubI, &legacySubCI,
+				&ciRepU, &ciRepM, &ciRepC, &ciRepIC, &ciRepCI, &binRepU, &binRepI, &legacyRepCI,
+			))
+			require.Equal(t, []int64{1, 1, 1, 1, 5, 5, 1, 5, 1, 1, 5, 5},
+				[]int64{ciInstrU, ciInstrM, ciInstrN, ciInstrEmpty, ciInstrC, ciInstrIC, ciInstrCI, binInstrU, binInstrI, binInstrCI, binInstrIC, legacyInstrCI})
+			require.Equal(t, []string{"Abc", "Abc", "abc", "abc", "Abc", "abc", "Abc", "abc"},
+				[]string{ciSubU, ciSubM, ciSubC, ciSubIC, ciSubCI, binSubU, binSubI, legacySubCI})
+			require.Equal(t, []string{"X X", "X X", "Abc X", "Abc X", "X X", "Abc X", "X X", "Abc X"},
+				[]string{ciRepU, ciRepM, ciRepC, ciRepIC, ciRepCI, binRepU, binRepI, legacyRepCI})
+
+			// Explicit literal COLLATE subject control: utf8mb4_general_ci vs utf8mb4_bin.
+			var litCIInstr, litBinInstr int64
+			var litCISub, litBinSub, litCIRep, litBinRep string
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 1, 1, 0, 'u'),
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 1, 1, 'u'),
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 'X', 1, 0, 'u'),
+					REGEXP_INSTR('Abc abc' COLLATE utf8mb4_bin, 'abc', 1, 1, 0, 'u'),
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_bin, 'abc', 1, 1, 'u'),
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_bin, 'abc', 'X', 1, 0, 'u')
+			`).Scan(&litCIInstr, &litCISub, &litCIRep, &litBinInstr, &litBinSub, &litBinRep))
+			require.Equal(t, int64(1), litCIInstr)
+			require.Equal(t, "Abc", litCISub)
+			require.Equal(t, "X X", litCIRep)
+			require.Equal(t, int64(5), litBinInstr)
+			require.Equal(t, "abc", litBinSub)
+			require.Equal(t, "Abc X", litBinRep)
+		})
+
+		t.Run("r8_planner_collation_and_cast_boundary", func(t *testing.T) {
+			exec("DROP TABLE IF EXISTS t_regexp_collation_casts")
+			exec(`CREATE TABLE t_regexp_collation_casts (
+				id INT,
+				s_char CHAR(7) COLLATE utf8mb4_general_ci,
+				s_text TEXT COLLATE utf8mb4_general_ci,
+				v_ci VARCHAR(40) COLLATE utf8mb4_general_ci,
+				v_bin VARCHAR(40) COLLATE utf8mb4_bin,
+				v_plain VARCHAR(40),
+				p_ci VARCHAR(20) COLLATE utf8mb4_general_ci,
+				p_bin VARCHAR(20) COLLATE utf8mb4_bin,
+				p_binary BINARY(3),
+				p_varbin VARBINARY(3),
+				p_blob BLOB,
+				s_binary BINARY(7),
+				s_varbin VARBINARY(7),
+				s_blob BLOB
+			)`)
+			defer exec("DROP TABLE IF EXISTS t_regexp_collation_casts")
+			exec(`INSERT INTO t_regexp_collation_casts VALUES (
+				1, 'Abc abc', 'Abc abc', 'Abc abc', 'Abc abc', 'Abc abc',
+				'abc', 'abc', 'abc', 'abc', 'abc',
+				'Abc abc', 'Abc abc', 'Abc abc'
+			)`)
+
+			// 1. Explicit pattern COLLATE in BOTH directions (vs REGEXP_LIKE parity).
+			var (
+				expBinInstr, expBinLike, revPlainInstr, revBinInstr, revLike int64
+				expBinSub, expBinRep, revPlainSub, revPlainRep               string
+				revBinSub, revBinRep                                         string
+			)
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR(v_ci, 'abc' COLLATE utf8mb4_bin, 1, 1, 0, 'u'),
+					REGEXP_SUBSTR(v_ci, 'abc' COLLATE utf8mb4_bin, 1, 1, 'u'),
+					REGEXP_REPLACE(v_ci, 'abc' COLLATE utf8mb4_bin, 'X', 1, 0, 'u'),
+					REGEXP_LIKE(v_ci, '^abc' COLLATE utf8mb4_bin, 'u'),
+					REGEXP_INSTR(v_plain, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u'),
+					REGEXP_SUBSTR(v_plain, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 'u'),
+					REGEXP_REPLACE(v_plain, 'abc' COLLATE utf8mb4_general_ci, 'X', 1, 0, 'u'),
+					REGEXP_INSTR(v_bin, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u'),
+					REGEXP_SUBSTR(v_bin, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 'u'),
+					REGEXP_REPLACE(v_bin, 'abc' COLLATE utf8mb4_general_ci, 'X', 1, 0, 'u'),
+					REGEXP_LIKE(v_plain, '^abc' COLLATE utf8mb4_general_ci, 'u')
+				FROM t_regexp_collation_casts WHERE id = 1
+			`).Scan(
+				&expBinInstr, &expBinSub, &expBinRep, &expBinLike,
+				&revPlainInstr, &revPlainSub, &revPlainRep,
+				&revBinInstr, &revBinSub, &revBinRep, &revLike,
+			))
+			require.Equal(t, []int64{5, 0, 1, 1, 1}, []int64{expBinInstr, expBinLike, revPlainInstr, revBinInstr, revLike})
+			require.Equal(t, []string{"abc", "Abc X", "Abc", "X X", "Abc", "X X"},
+				[]string{expBinSub, expBinRep, revPlainSub, revPlainRep, revBinSub, revBinRep})
+
+			// Explicit literal COLLATE pattern against plain literal & unicode_ci literal parity.
+			var litRevInstr, litUniInstr, litSubjBeatsBinCol int64
+			var litRevSub, litRevRep, litUniSub, litUniRep string
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR('Abc abc', 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u'),
+					REGEXP_SUBSTR('Abc abc', 'abc' COLLATE utf8mb4_general_ci, 1, 1, 'u'),
+					REGEXP_REPLACE('Abc abc', 'abc' COLLATE utf8mb4_general_ci, 'X', 1, 0, 'u'),
+					REGEXP_INSTR('Abc abc', 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 0, 'u'),
+					REGEXP_SUBSTR('Abc abc', 'abc' COLLATE utf8mb4_unicode_ci, 1, 1, 'u'),
+					REGEXP_REPLACE('Abc abc', 'abc' COLLATE utf8mb4_unicode_ci, 'X', 1, 0, 'u'),
+					REGEXP_INSTR('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 1, 1, 0, 'u')
+				FROM t_regexp_collation_casts WHERE id = 1
+			`).Scan(&litRevInstr, &litRevSub, &litRevRep, &litUniInstr, &litUniSub, &litUniRep, &litSubjBeatsBinCol))
+			require.Equal(t, []int64{1, 1, 1}, []int64{litRevInstr, litUniInstr, litSubjBeatsBinCol})
+			require.Equal(t, []string{"Abc", "X X", "Abc", "X X"}, []string{litRevSub, litRevRep, litUniSub, litUniRep})
+
+			// Conflicting explicit COLLATE on (subject, pattern) -> ER_CANT_AGGREGATE_2COLLATIONS.
+			for _, q := range []string{
+				"SELECT REGEXP_INSTR('a' COLLATE utf8mb4_general_ci, 'A' COLLATE utf8mb4_bin, 1, 1, 0, 'u')",
+				"SELECT REGEXP_SUBSTR('a' COLLATE utf8mb4_general_ci, 'A' COLLATE utf8mb4_bin, 1, 1, 'u')",
+				"SELECT REGEXP_REPLACE('a' COLLATE utf8mb4_general_ci, 'A' COLLATE utf8mb4_bin, 'X', 1, 0, 'u')",
+			} {
+				var dummy any
+				err := conn.QueryRowContext(ctx, q).Scan(&dummy)
+				require.Error(t, err, q)
+				require.Contains(t, err.Error(), "Illegal mix of collations", q)
+			}
+
+			// 2. CHAR / TEXT COLLATE utf8mb4_general_ci subjects preserve CI across implicit VARCHAR cast,
+			// while legacy arities and explicit 'c' override remain CS.
+			var charInstrU, textInstrU, charInstrC, textInstrC, charLegacyInstr, textLegacyInstr int64
+			var charSubU, textSubU, charRepU, textRepU, charSubC, textSubC, charLegacySub, textLegacyRep string
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR(s_char, 'abc', 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_text, 'abc', 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_char, 'abc', 1, 1, 0, 'c'),
+					REGEXP_INSTR(s_text, 'abc', 1, 1, 0, 'c'),
+					REGEXP_INSTR(s_char, 'abc', 1, 1, 0),
+					REGEXP_INSTR(s_text, 'abc', 1, 1, 0),
+					REGEXP_SUBSTR(s_char, 'abc', 1, 1, 'u'),
+					REGEXP_SUBSTR(s_text, 'abc', 1, 1, 'u'),
+					REGEXP_REPLACE(s_char, 'abc', 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(s_text, 'abc', 'X', 1, 0, 'u'),
+					REGEXP_SUBSTR(s_char, 'abc', 1, 1, 'c'),
+					REGEXP_SUBSTR(s_text, 'abc', 1, 1, 'c'),
+					REGEXP_SUBSTR(s_char, 'abc', 1, 1),
+					REGEXP_REPLACE(s_text, 'abc', 'X', 1, 0)
+				FROM t_regexp_collation_casts WHERE id = 1
+			`).Scan(
+				&charInstrU, &textInstrU, &charInstrC, &textInstrC, &charLegacyInstr, &textLegacyInstr,
+				&charSubU, &textSubU, &charRepU, &textRepU, &charSubC, &textSubC, &charLegacySub, &textLegacyRep,
+			))
+			require.Equal(t, []int64{1, 1, 5, 5, 5, 5}, []int64{charInstrU, textInstrU, charInstrC, textInstrC, charLegacyInstr, textLegacyInstr})
+			require.Equal(t, []string{"Abc", "Abc", "X X", "X X", "abc", "abc", "abc", "Abc X"},
+				[]string{charSubU, textSubU, charRepU, textRepU, charSubC, textSubC, charLegacySub, textLegacyRep})
+
+			// 3. Native BINARY / VARBINARY / BLOB patterns and utf8mb4_bin pattern column against
+			// general-CI subject stay CS under 'u' and honor explicit 'i'; plain literal subject with
+			// general-CI column pattern uses CI; non-operand binary replacement/match_type stay CI.
+			var (
+				pBinInstrU, pVarbinInstrU, pBlobInstrU, pBinColInstrU     int64
+				pBinInstrI, pVarbinInstrI, pBlobInstrI, litSubjPatCIInstr int64
+				nonOpBinInstr                                             int64
+				pBinSubU, pVarbinSubU, pBlobSubU, pBinRepU, pVarbinRepU   string
+				pBlobRepU, pBinRepI, nonOpBinSub, nonOpBinRep             string
+			)
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR(v_ci, p_binary, 1, 1, 0, 'u'),
+					REGEXP_INSTR(v_ci, p_varbin, 1, 1, 0, 'u'),
+					REGEXP_INSTR(v_ci, p_blob, 1, 1, 0, 'u'),
+					REGEXP_INSTR(v_ci, p_bin, 1, 1, 0, 'u'),
+					REGEXP_INSTR(v_ci, p_binary, 1, 1, 0, 'i'),
+					REGEXP_INSTR(v_ci, p_varbin, 1, 1, 0, 'i'),
+					REGEXP_INSTR(v_ci, p_blob, 1, 1, 0, 'i'),
+					REGEXP_INSTR('Abc abc', p_ci, 1, 1, 0, 'u'),
+					REGEXP_INSTR(v_ci, 'abc', 1, 1, 0, BINARY 'u'),
+					REGEXP_SUBSTR(v_ci, p_binary, 1, 1, 'u'),
+					REGEXP_SUBSTR(v_ci, p_varbin, 1, 1, 'u'),
+					REGEXP_SUBSTR(v_ci, p_blob, 1, 1, 'u'),
+					REGEXP_REPLACE(v_ci, p_binary, 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(v_ci, p_varbin, 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(v_ci, p_blob, 'X', 1, 0, 'u'),
+					REGEXP_REPLACE(v_ci, p_binary, 'X', 1, 0, 'i'),
+					REGEXP_SUBSTR(v_ci, 'abc', 1, 1, BINARY 'u'),
+					REGEXP_REPLACE(v_ci, 'abc', BINARY 'X', 1, 0, BINARY 'u')
+				FROM t_regexp_collation_casts WHERE id = 1
+			`).Scan(
+				&pBinInstrU, &pVarbinInstrU, &pBlobInstrU, &pBinColInstrU,
+				&pBinInstrI, &pVarbinInstrI, &pBlobInstrI, &litSubjPatCIInstr, &nonOpBinInstr,
+				&pBinSubU, &pVarbinSubU, &pBlobSubU, &pBinRepU, &pVarbinRepU,
+				&pBlobRepU, &pBinRepI, &nonOpBinSub, &nonOpBinRep,
+			))
+			require.Equal(t, []int64{5, 5, 5, 5, 1, 1, 1, 1, 1},
+				[]int64{pBinInstrU, pVarbinInstrU, pBlobInstrU, pBinColInstrU, pBinInstrI, pVarbinInstrI, pBlobInstrI, litSubjPatCIInstr, nonOpBinInstr})
+			require.Equal(t, []string{"abc", "abc", "abc", "Abc X", "Abc X", "Abc X", "X X", "Abc", "X X"},
+				[]string{pBinSubU, pVarbinSubU, pBlobSubU, pBinRepU, pVarbinRepU, pBlobRepU, pBinRepI, nonOpBinSub, nonOpBinRep})
+
+			// 4. Native BINARY / VARBINARY / BLOB subjects default CS under 'u' and honor explicit 'i'
+			// and explicit pattern COLLATE utf8mb4_general_ci.
+			var sbU, svbU, sblU, sbI, svbI, sblI, sbExpCI int64
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_INSTR(s_binary, 'abc', 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_varbin, 'abc', 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_blob, 'abc', 1, 1, 0, 'u'),
+					REGEXP_INSTR(s_binary, 'abc', 1, 1, 0, 'i'),
+					REGEXP_INSTR(s_varbin, 'abc', 1, 1, 0, 'i'),
+					REGEXP_INSTR(s_blob, 'abc', 1, 1, 0, 'i'),
+					REGEXP_INSTR(s_binary, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 0, 'u')
+				FROM t_regexp_collation_casts WHERE id = 1
+			`).Scan(&sbU, &svbU, &sblU, &sbI, &svbI, &sblI, &sbExpCI))
+			require.Equal(t, []int64{5, 5, 5, 1, 1, 1, 1}, []int64{sbU, svbU, sblU, sbI, svbI, sblI, sbExpCI})
+
+			// 5. PREPARE with runtime binary vs text pattern parameter on general-CI subject.
+			exec("PREPARE regexp_r8_param_collation FROM 'SELECT REGEXP_INSTR(v_ci, ?, 1, 1, 0, ''u''), REGEXP_SUBSTR(v_ci, ?, 1, 1, ''u''), REGEXP_REPLACE(v_ci, ?, ''X'', 1, 0, ''u'') FROM t_regexp_collation_casts WHERE id = 1'")
+			defer exec("DEALLOCATE PREPARE regexp_r8_param_collation")
+			var prepInstr int64
+			var prepSub, prepRep string
+			exec("SET @r8_pat = BINARY 'abc'")
+			require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE regexp_r8_param_collation USING @r8_pat, @r8_pat, @r8_pat").Scan(&prepInstr, &prepSub, &prepRep))
+			require.Equal(t, int64(5), prepInstr)
+			require.Equal(t, "abc", prepSub)
+			require.Equal(t, "Abc X", prepRep)
+			exec("SET @r8_pat = 'abc'")
+			require.NoError(t, conn.QueryRowContext(ctx, "EXECUTE regexp_r8_param_collation USING @r8_pat, @r8_pat, @r8_pat").Scan(&prepInstr, &prepSub, &prepRep))
+			require.Equal(t, int64(1), prepInstr)
+			require.Equal(t, "Abc", prepSub)
+			require.Equal(t, "X X", prepRep)
+		})
+
+		t.Run("r9_value_result_collation_downstream_consumers", func(t *testing.T) {
+			exec("DROP TABLE IF EXISTS r8_result_collation")
+			exec(`CREATE TABLE r8_result_collation (
+				p VARCHAR(20),
+				p_bin VARCHAR(20) COLLATE utf8mb4_bin,
+				v_ci VARCHAR(40) COLLATE utf8mb4_general_ci,
+				v_plain VARCHAR(40),
+				s_char CHAR(7) COLLATE utf8mb4_general_ci
+			)`)
+			defer exec("DROP TABLE IF EXISTS r8_result_collation")
+			exec(`INSERT INTO r8_result_collation VALUES ('abc', 'abc', 'Abc abc', 'Abc abc', 'Abc abc')`)
+
+			// 1. Explicit general-CI subject vs plain VARCHAR and declared utf8mb4_bin pattern columns:
+			// output of 5-arg SUBSTR and 6-arg REPLACE must retain CI identity & explicit rank 0
+			// for downstream REGEXP_LIKE and equality consumers.
+			var (
+				subPlain, repPlain, subBin, repBin                 string
+				likeSubPlain, likeRepPlain, eqSubPlain, eqRepPlain int64
+				likeSubBin, likeRepBin, eqSubBin, eqRepBin         int64
+			)
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p, 1, 1, 'u'),
+					REGEXP_LIKE(REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p, 1, 1, 'u'), '^abc$', 'u'),
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p, 1, 1, 'u') = 'abc',
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p, 'Abc', 1, 0, 'u'),
+					REGEXP_LIKE(REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p, 'Abc', 1, 0, 'u'), '^abc abc$', 'u'),
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p, 'Abc', 1, 0, 'u') = 'abc abc',
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 1, 1, 'u'),
+					REGEXP_LIKE(REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 1, 1, 'u'), '^abc$', 'u'),
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 1, 1, 'u') = 'abc',
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 'Abc', 1, 0, 'u'),
+					REGEXP_LIKE(REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 'Abc', 1, 0, 'u'), '^abc abc$', 'u'),
+					REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, p_bin, 'Abc', 1, 0, 'u') = 'abc abc'
+				FROM r8_result_collation
+			`).Scan(
+				&subPlain, &likeSubPlain, &eqSubPlain,
+				&repPlain, &likeRepPlain, &eqRepPlain,
+				&subBin, &likeSubBin, &eqSubBin,
+				&repBin, &likeRepBin, &eqRepBin,
+			))
+			require.Equal(t, []string{"Abc", "Abc Abc", "Abc", "Abc Abc"}, []string{subPlain, repPlain, subBin, repBin})
+			require.Equal(t, []int64{1, 1, 1, 1, 1, 1, 1, 1},
+				[]int64{likeSubPlain, eqSubPlain, likeRepPlain, eqRepPlain, likeSubBin, eqSubBin, likeRepBin, eqRepBin})
+
+			// 2. Opposite direction (explicit pattern COLLATE), folded literal composition,
+			// CHAR general-CI subject consumer, and legacy arity control.
+			var (
+				oppBinSubLike, oppBinRepLike, oppCISubLike, oppCIRepLike     int64
+				foldSubLike, foldRepLike, foldSubEq, charSubLike, legacyLike int64
+				legacySub                                                    string
+			)
+			require.NoError(t, conn.QueryRowContext(ctx, `
+				SELECT
+					REGEXP_LIKE(REGEXP_SUBSTR(v_ci, 'abc' COLLATE utf8mb4_bin, 1, 1, 'u'), '^ABC$', 'u'),
+					REGEXP_LIKE(REGEXP_REPLACE(v_ci, 'abc' COLLATE utf8mb4_bin, 'X', 1, 0, 'u'), '^abc x$', 'u'),
+					REGEXP_LIKE(REGEXP_SUBSTR(v_plain, 'abc' COLLATE utf8mb4_general_ci, 1, 1, 'u'), '^abc$', 'u'),
+					REGEXP_LIKE(REGEXP_REPLACE(v_plain, 'abc' COLLATE utf8mb4_general_ci, 'Abc', 1, 0, 'u'), '^abc abc$', 'u'),
+					REGEXP_LIKE(REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 1, 1, 'u'), '^abc$', 'u'),
+					REGEXP_LIKE(REGEXP_REPLACE('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 'Abc', 1, 0, 'u'), '^abc abc$', 'u'),
+					REGEXP_SUBSTR('Abc abc' COLLATE utf8mb4_general_ci, 'abc', 1, 1, 'u') = 'abc',
+					REGEXP_LIKE(REGEXP_SUBSTR(s_char, 'abc', 1, 1, 'u'), '^abc$', 'u'),
+					REGEXP_SUBSTR(v_ci, p, 1, 1),
+					REGEXP_LIKE(REGEXP_SUBSTR(v_ci, p, 1, 1), '^ABC$', 'u')
+				FROM r8_result_collation
+			`).Scan(
+				&oppBinSubLike, &oppBinRepLike, &oppCISubLike, &oppCIRepLike,
+				&foldSubLike, &foldRepLike, &foldSubEq, &charSubLike,
+				&legacySub, &legacyLike,
+			))
+			require.Equal(t, []int64{0, 0, 1, 1, 1, 1, 1, 1, 0},
+				[]int64{oppBinSubLike, oppBinRepLike, oppCISubLike, oppCIRepLike, foldSubLike, foldRepLike, foldSubEq, charSubLike, legacyLike})
+			require.Equal(t, "abc", legacySub)
+		})
+
 		t.Run("bvt_new_cases_2x_same_instance_zero_residue", func(t *testing.T) {
 			assertZeroResidue := func(round int) {
 				t.Helper()
