@@ -822,7 +822,7 @@ func TestIndexUpdateDatabaseDeleteError(t *testing.T) {
 func TestTickReportsStatusFailureAndContinuesSiblings(t *testing.T) {
 	defer stubIdxcronTxnRunner().Reset()
 	defer gostub.Stub(&getTasks, func(context.Context, engine.Engine, client.TxnClient, string) ([]*IndexUpdateTaskInfo, error) {
-		return []*IndexUpdateTaskInfo{{IndexName: "first", Action: "missing"}, {IndexName: "second", Action: "missing"}}, nil
+		return []*IndexUpdateTaskInfo{{TableId: 42, IndexName: "first", Action: "missing"}, {TableId: 42, IndexName: "second", Action: "missing"}}, nil
 	}).Reset()
 	var writes []string
 	failure := errors.New("status write failed")
@@ -835,6 +835,8 @@ func TestTickReportsStatusFailureAndContinuesSiblings(t *testing.T) {
 	}).Reset()
 	err := new(IndexUpdateTaskExecutor).run(t.Context())
 	require.ErrorIs(t, err, failure)
+	require.ErrorContains(t, err, `table 42 index "first"`)
+	require.NotContains(t, err.Error(), "second")
 	require.Len(t, writes, 2)
 	require.Contains(t, writes[0], "first")
 	require.Contains(t, writes[1], "second")

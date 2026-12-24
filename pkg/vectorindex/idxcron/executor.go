@@ -578,7 +578,8 @@ func (e *IndexUpdateTaskExecutor) run(ctx context.Context) (err error) {
 			})
 		if saveErr != nil {
 			// A failed status write must not suppress independent sibling tasks.
-			statusErrors = append(statusErrors, fmt.Errorf("save status for table %d index %q: %w", t.TableId, t.IndexName, saveErr))
+			statusErrors = append(statusErrors, errors.Join(saveErr,
+				moerr.NewInternalErrorf(ctx, "failed to save status for table %d index %q", t.TableId, t.IndexName)))
 		}
 	}
 
