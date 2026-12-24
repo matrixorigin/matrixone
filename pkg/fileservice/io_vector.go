@@ -19,6 +19,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -57,11 +58,12 @@ const maxPooledEntries = 64
 
 // ioEntryBox is an entry slice of a block read, kept between two reads.
 // gen changes whenever the slice changes hands, so that a copy of a vector
-// that has given it back cannot give it back again. gen is not atomic: a vector
-// and its copies must be released by one goroutine, or one after the other.
+// that has given it back cannot give it back again. It is atomic because such a
+// copy may look at it while another reader already has the slice. A vector and its
+// copies must still be released by one goroutine, or one after the other.
 type ioEntryBox struct {
 	entries []IOEntry
-	gen     uint64
+	gen     atomic.Uint64
 }
 
 var ioEntryPool sync.Pool
@@ -79,17 +81,22 @@ func (i *IOVector) UsePooledEntries(n int) {
 	if box == nil || cap(box.entries) < n {
 		box = &ioEntryBox{entries: make([]IOEntry, 0, n)}
 	}
-	box.gen++
+	i.takeEntries(box, n)
+}
+
+// takeEntries makes the vector the owner of box, with room for n entries.
+func (i *IOVector) takeEntries(box *ioEntryBox, n int) {
+	gen := box.gen.Add(1)
 	// The capacity ends at n, so this read cannot write behind it, and
 	// RecycleEntries has only n entries to clear.
-	i.entryBox, i.entryGen, i.entryCap, i.Entries = box, box.gen, n, box.entries[:0:n]
+	i.entryBox, i.entryGen, i.entryCap, i.Entries = box, gen, n, box.entries[:0:n]
 }
 
 // ownsEntries reports whether Entries is still this vector's: false for a copy
 // of a vector whose pooled entry slice has been given back since, by the
 // original or by another copy.
 func (i *IOVector) ownsEntries() bool {
-	return i.entryBox == nil || i.entryBox.gen == i.entryGen
+	return i.entryBox == nil || i.entryBox.gen.Load() == i.entryGen
 }
 
 // RecycleEntries gives a pooled entry slice back, cleared. The vector has no
@@ -101,12 +108,10 @@ func (i *IOVector) RecycleEntries() {
 	if box == nil {
 		return
 	}
-	owned := i.ownsEntries()
 	i.entryBox, i.Entries = nil, nil
-	if !owned {
+	if !box.gen.CompareAndSwap(i.entryGen, i.entryGen+1) {
 		return
 	}
-	box.gen++
 	used := box.entries[:i.entryCap]
 	if poisonRecycledEntries {
 		// Test build: no other read ever gets this slice.

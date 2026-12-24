@@ -63,6 +63,43 @@ func TestIOVectorPooledEntries(t *testing.T) {
 	w.RecycleEntries()
 }
 
+// A copy may be released while another goroutine already reads with the same slice. It
+// must see that the slice is not its own, without a race, and leave it alone.
+func TestIOVectorStaleCopyWhileNextReaderUsesSlice(t *testing.T) {
+	for range 100 {
+		var v IOVector
+		v.UsePooledEntries(3)
+		v.Entries = append(v.Entries, IOEntry{Offset: 1, Size: 2})
+		stale, box := v, v.entryBox
+		v.Release()
+		v.RecycleEntries()
+		// Take the slice out of the pool, so that only the next reader below has it.
+		for ioEntryPool.Get() != nil {
+		}
+
+		released := 0
+		var next IOVector
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			next.takeEntries(box, 3)
+			next.Entries = append(next.Entries, IOEntry{Offset: 7, Size: 8, releaseData: func() { released++ }})
+		}()
+		// Nothing orders this with the goroutine above.
+		stale.Release()
+		stale.RecycleEntries()
+		<-done
+		require.Nil(t, stale.Entries)
+		require.Zero(t, released)
+		require.Len(t, next.Entries, 1)
+		require.Equal(t, int64(7), next.Entries[0].Offset)
+		require.True(t, next.ownsEntries())
+		next.Release()
+		next.RecycleEntries()
+		require.Equal(t, 1, released)
+	}
+}
+
 // A slice goes back without anything of the read that used it, and an owner that
 // has copied its entries may replace them.
 func TestIOVectorRecycledEntriesAreCleared(t *testing.T) {
