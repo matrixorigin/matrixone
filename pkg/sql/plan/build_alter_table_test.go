@@ -1215,6 +1215,42 @@ func TestAlterPrimaryKeyDropControls(t *testing.T) {
 	}
 }
 
+func TestStoredGeneratedIndexCopy(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table a(id int primary key, v int, doubled int generated always as (v*2) virtual, key old_v(v))")
+	require.NoError(t, err)
+	for i, col := range source.Cols {
+		col.ColId = uint64(i + 10)
+	}
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+	const prefix = "alter table a add bill int generated always as (doubled+1) stored, add index "
+	p, err := buildSingleStmt(mock, t, prefix+"by_bill(bill)")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	require.Len(t, alter.CopyTableDef.Indexes, 2)
+	require.Contains(t, alter.CreateTmpTableSql, "by_bill")
+	require.False(t, alter.Options.SkipIndexesCopy["by_bill"])
+	require.Len(t, source.Indexes, 1)
+	for _, suffix := range []string{"OLD_V(bill)", "by_bill(v)", "by_bill((bill+1))"} {
+		_, err = buildSingleStmt(mock, t, prefix+suffix)
+		require.Error(t, err, suffix)
+	}
+	for _, sql := range []string{
+		"alter table a add bill int, add index by_bill(bill)",
+		"alter table a add bill int generated always as (doubled+1) virtual, add index by_bill(bill)",
+		prefix + "by_bill(bill, v)",
+	} {
+		_, err = buildSingleStmt(mock, t, sql)
+		require.ErrorContains(t, err, "unsupported alter option in copy mode", sql)
+	}
+	_, err = buildSingleStmt(mock, t, "alter table a drop column v")
+	require.ErrorContains(t, err, "depends on it")
+	require.Equal(t, uint16(3108), err.(interface{ MySQLCode() uint16 }).MySQLCode())
+	_, err = buildSingleStmt(mock, t, "create unique index ux on a ((abs(v)))")
+	require.ErrorContains(t, err, "unique expression indexes")
+}
+
 func TestBuildAlterTableCopyAutoIncrementStructuralDDL(t *testing.T) {
 	const (
 		tableComment = "contains partition by and cluster by İ marker"
