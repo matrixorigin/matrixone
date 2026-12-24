@@ -7155,7 +7155,8 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
+		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) ||
+			isNullAwareAnti(node) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
@@ -7587,7 +7588,7 @@ func (c *Compile) broadcastJoinUsesHash(node *plan.Node) bool {
 	if isMixedJSONNumericAsof(node) {
 		return true
 	}
-	isEq := plan2.IsEquiJoin2(node.OnList)
+	isEq := plan2.IsEquiJoin2(node.OnList) && !isNullAwareAnti(node)
 	if isEq && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT ||
 		node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_SEMI ||
 		node.JoinType == plan.Node_ANTI || node.JoinType == plan.Node_SINGLE ||

@@ -862,6 +862,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			LeftTypes:  convertToPlanTypes(t.LeftTypes),
 			RightTypes: convertToPlanTypes(t.RightTypes),
 			JoinMapTag: t.JoinMapTag,
+			NullAware:  t.NullAware,
 		}
 	case *offset.Offset:
 		in.Offset = t.OffsetExpr
@@ -1505,6 +1506,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.NonEqCond = t.NonEqCond
 		arg.JoinMapTag = t.JoinMapTag
 		arg.JoinType = t.JoinType
+		arg.NullAware = t.NullAware
 		op = arg
 	case vm.IndexJoin:
 		t := opr.GetIndexJoin()

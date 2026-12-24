@@ -1,0 +1,94 @@
+drop database if exists all_subquery_null;
+create database all_subquery_null;
+use all_subquery_null;
+create table a (id int not null);
+create table b (id int not null, k int not null);
+insert into a values (1),(2),(3);
+insert into b values (1,1),(5,5);
+select count(*) from a where a.id <> all (select max(k) from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id > all (select max(k) from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id = all (select max(k) from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id > all (select k from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from a where a.id > all (select b.k from a x left join b on x.id = b.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id < all (select b.k from a x left join b on x.id = b.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id <= all (select b.k from a x left join b on x.id = b.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id >= all (select k from b where k = 1);
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from a where a.id = all (select k from b where k = 1);
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from a where a.id <> all (select k from b);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a left join b on a.id = b.id where b.k > all (select id from a where id < 0);
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from a left join b on a.id = b.id where b.k >= all (select id from a where id = 1);
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from a left join b on a.id = b.id where b.k <> all (select id from a where id = 3);
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from a where (a.id not in (select max(k) from b where k < 0)) is not true;
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from a where a.id not in (select max(k) from b where k < 0) or a.id = 1;
+➤ count(*)[-5,64,0]  𝄀
+1
+select a.id from a where a.id <= all (select b.k from a x left join b on x.id = b.id where x.id <> 1) order by a.id;
+➤ id[4,32,0]
+select a.id, b.k from a left join b on a.id = b.id where b.k >= all (select id from a where id = 1) order by a.id;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1
+select count(*) from a left join b on a.id = b.id where not exists (select 1 from a i where i.id = b.k);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a where not exists (select 1 from (select b.k from a x left join b on x.id = b.id) l where l.k = a.id);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a where not exists (select 1 from (select max(k) mk from b where k < 0) l where l.mk = a.id);
+➤ count(*)[-5,64,0]  𝄀
+3
+prepare s from 'select count(*) from a where a.id > all (select b.k from a x left join b on x.id = b.id where x.id <= ?)';
+set @n = 1;
+execute s using @n;
+➤ count(*)[-5,64,0]  𝄀
+2
+set @n = 3;
+execute s using @n;
+➤ count(*)[-5,64,0]  𝄀
+0
+set @n = 0;
+execute s using @n;
+➤ count(*)[-5,64,0]  𝄀
+3
+deallocate prepare s;
+create table big (id int not null);
+insert into big select result from generate_series(1, 20000) g;
+create table lst (id int not null, k int not null);
+insert into lst select result, result from generate_series(1, 100) g;
+select count(*) from big where big.id > all (select lst.k from lst where lst.k > 50);
+➤ count(*)[-5,64,0]  𝄀
+19900
+select count(*) from big where big.id > all (select l.k from big x left join lst l on x.id = l.id where x.id <= 200);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from big left join lst on big.id = lst.id where lst.k <= all (select k from lst where k >= 60);
+➤ count(*)[-5,64,0]  𝄀
+60
+drop database all_subquery_null;
