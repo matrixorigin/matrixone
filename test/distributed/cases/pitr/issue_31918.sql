@@ -81,3 +81,35 @@ restore database ga from pitr pp_ga '{{i31918_ga_original}}';
 select count(*) as n, max(id) as last_id from ga.t;
 drop pitr pp_ga;
 drop database ga;
+
+-- Recover a pre-TRUNCATE table generation after publishing two successors.
+drop pitr if exists old31918;
+drop database if exists old31918_db;
+create database old31918_db;
+create table old31918_db.t (id int primary key);
+create pitr old31918 for table old31918_db t range 1 'h';
+insert into old31918_db.t values (17);
+select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
+-- @sleep:1
+-- @capture:i31918_table_old
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+truncate table old31918_db.t;
+alter table old31918_db.t add column z int, add index(z);
+insert into old31918_db.t values (23,1);
+select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
+-- @sleep:1
+-- @capture:i31918_table_new
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+select mo_ctl('dn','flush','mo_catalog.mo_pitr') like '%OK%' as succeeded;
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+restore database old31918_db table t from pitr old31918 '{{i31918_table_old}}';
+select id from old31918_db.t;
+restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
+select id, z from old31918_db.t;
+drop pitr old31918;
+drop database old31918_db;

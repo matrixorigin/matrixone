@@ -17,24 +17,24 @@ insert into gd.t select result, repeat('x',100), 1 from generate_series(1,20000)
 insert into gd.t values (999999,'marker',1);
 select mo_ctl('dn','flush','gd.t') like '%OK%' as succeeded;
 succeeded
-true
+1
 select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 delete from gd.t;
 select mo_ctl('dn','flush','gd.t') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 restore database gd table t from pitr pq '{{i31918_gd_marker}}';
 select count(*) as n, max(id) as last_id from gd.t;
 n    last_id
@@ -65,7 +65,7 @@ create table ga.t(id int primary key, pad varchar(100));
 insert into ga.t select result, repeat('x',100) from generate_series(1,20000) g;
 select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
 succeeded
-true
+1
 select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 restore database ga from pitr pp_ga '{{i31918_ga_original}}';
 select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'ga' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.reldatabase_id;
@@ -83,24 +83,24 @@ insert into ga.t select result, repeat('x',100), 1 from generate_series(1,20000)
 insert into ga.t values (999999,'marker',1);
 select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
 succeeded
-true
+1
 select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 delete from ga.t;
 select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 restore database ga from pitr pp_ga '{{i31918_ga_marker}}';
 select count(*) as n, max(id) as last_id from ga.t;
 n    last_id
@@ -112,22 +112,64 @@ create pitr dup31918 for database ga range 1 'h';
 internal error: database `ga` already has a pitr
 select mo_ctl('dn','flush','mo_catalog.mo_pitr') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 succeeded
-true
+1
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 succeeded
-true
+1
 restore database ga from pitr pp_ga '{{i31918_ga_original}}';
 select count(*) as n, max(id) as last_id from ga.t;
 n    last_id
 20000    20000
 drop pitr pp_ga;
 drop database ga;
+drop pitr if exists old31918;
+drop database if exists old31918_db;
+create database old31918_db;
+create table old31918_db.t (id int primary key);
+create pitr old31918 for table old31918_db t range 1 'h';
+insert into old31918_db.t values (17);
+select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
+succeeded
+1
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+truncate table old31918_db.t;
+alter table old31918_db.t add column z int, add index(z);
+insert into old31918_db.t values (23,1);
+select mo_ctl('dn','flush','old31918_db.t') like '%OK%' as succeeded;
+succeeded
+1
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select mo_ctl('dn','flush','mo_catalog.mo_pitr') like '%OK%' as succeeded;
+succeeded
+1
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+1
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+1
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+1
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+1
+restore database old31918_db table t from pitr old31918 '{{i31918_table_old}}';
+select id from old31918_db.t;
+id
+17
+restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
+select id, z from old31918_db.t;
+id    z
+23    1
+drop pitr old31918;
+drop database old31918_db;
