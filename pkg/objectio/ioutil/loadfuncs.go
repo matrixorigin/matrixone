@@ -202,6 +202,18 @@ func LoadColumnsDataInto(
 		column := uint16(objectio.SEQNUM_COMMITTS)
 		commitTSColumn = &column
 	}
+	// A point UPDATE may need the old CHAR value for its changed-row
+	// count. Overlapping misses can share the immutable decoded block:
+	// CopyCachedVectorRows owns its output before the IOVector is released.
+	var options []objectio.ReadOneBlockOption
+	if len(sels) == 1 {
+		for _, typ := range typs {
+			if typ.Oid == types.T_char {
+				options = []objectio.ReadOneBlockOption{objectio.ShareScopedDecodedColumn}
+				break
+			}
+		}
+	}
 	ioVectors, fromCache, err := readColumnsData(
 		ctx,
 		columns,
@@ -211,6 +223,7 @@ func LoadColumnsDataInto(
 		commitTSColumn,
 		m,
 		policy,
+		options...,
 	)
 	if err != nil {
 		return deleteMask, false, err
