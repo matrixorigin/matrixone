@@ -19886,12 +19886,10 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 	switch lit := exprLit.Lit.Value.(type) {
 	case *plan.Literal_Sval:
 		if tsExpr.Type == tree.ATTIMESTAMPTIME {
-			var ts time.Time
-			if ts, err = time.Parse("2006-01-02 15:04:05.999999999", lit.Sval); err != nil {
-				return
+			tsNano, parseErr := ParseTimeTravelTimestamp(lit.Sval, time.UTC)
+			if parseErr != nil {
+				return nil, moerr.NewInvalidArg(builder.GetContext(), "TIMESTAMP (default UTC, optional Z or ±HH:MM): "+parseErr.Error(), lit.Sval)
 			}
-
-			tsNano := ts.UTC().UnixNano()
 			if err = builder.validateTimestampHint(tsNano, lit.Sval, true); err != nil {
 				return
 			}
@@ -19974,8 +19972,15 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 // Raw MO_TS and AS OF TIMESTAMP are also used by internal PITR and restore paths,
 // while only the TIMESTAMP hint has an existing catalog-snapshot requirement.
 func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireCatalogSnapshot bool) error {
+	invalidTimestamp := func(message string) error {
+		if _, literal := value.(string); literal && requireCatalogSnapshot {
+			message = fmt.Sprintf("%s (interpreted as %s, default UTC, valid window [now - %s, now] or a matching snapshot)",
+				strings.TrimSpace(message), time.Unix(0, ts).UTC().Format(time.RFC3339Nano), options.DefaultGCTTL)
+		}
+		return moerr.NewInvalidArg(builder.GetContext(), message, value)
+	}
 	if ts <= 0 {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value", value)
+		return invalidTimestamp("invalid timestamp value")
 	}
 
 	if !requireCatalogSnapshot {
@@ -19992,7 +19997,7 @@ func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireC
 		return err
 	}
 	if !valid {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value, no corresponding snapshot ", value)
+		return invalidTimestamp("invalid timestamp value, no corresponding snapshot ")
 	}
 	return nil
 }
