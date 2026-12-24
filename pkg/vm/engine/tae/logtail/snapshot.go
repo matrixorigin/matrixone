@@ -35,6 +35,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
@@ -178,6 +180,7 @@ type objectInfo struct {
 }
 
 type tableInfo struct {
+	parentID  uint64
 	accountID uint32
 	dbID      uint64
 	tid       uint64
@@ -853,7 +856,12 @@ func (sm *SnapshotMeta) updateTableInfo(
 				}
 				createAt = tInfo.createAt
 			}
+			parent, err := pitrParent(objectBat.Vecs[catalog2.MO_TABLES_EXTRA_INFO_IDX], i)
+			if err != nil {
+				return err
+			}
 			tInfo = &tableInfo{
+				parentID:  parent,
 				accountID: account,
 				dbID:      db,
 				tid:       tid,
@@ -1409,6 +1417,69 @@ func AddDate(t time.Time, year, month, day int) time.Time {
 	}
 	targetDate = targetDate.AddDate(0, 0, targetDay-1+day)
 	return targetDate
+}
+
+func pitrParent(extra *vector.Vector, row int) (uint64, error) {
+	if extra.IsNull(uint64(row)) {
+		return 0, nil
+	}
+	var schema api.SchemaExtra
+	if err := schema.Unmarshal(extra.GetBytesAt(row)); err != nil {
+		return 0, err
+	}
+	if features.IsPartition(schema.FeatureFlag) || features.IsIndexTable(schema.FeatureFlag) {
+		return schema.ParentTableID, nil
+	}
+	return 0, nil
+}
+
+// ReplayPitrParents rebuilds the in-memory ownership edges omitted by the
+// GC table cache. Read only mo_tables IDs and extra_info, including versions
+// superseded within the retention window. A physical child never changes
+// owners. Reuse the authoritative catalog instead of extending the GC format.
+func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, start types.TS, readers []*CKPReader) error {
+	history := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+	for _, reader := range readers {
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		err := reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
+			if !tombstone {
+				id := obj.ObjectName().SegmentId()
+				if prev := history.objects[id]; prev == nil || !obj.DeleteTime.IsEmpty() {
+					history.objects[id] = &objectInfo{stats: obj.ObjectStats, deleteAt: obj.DeleteTime}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	history.trimPitrHistory(start)
+	parents := make(map[uint64]uint64)
+	ds := NewSnapshotDataSource(ctx, fs, types.BuildTS(time.Now().UnixNano(), 0), nil)
+	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX}, ds, mp, func(b *batch.Batch, r int) error {
+		parent, err := pitrParent(b.Vecs[1], r)
+		if err != nil {
+			return err
+		}
+		if parent != 0 {
+			parents[vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r]] = parent
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sm.Lock()
+	defer sm.Unlock()
+	for id, parent := range parents {
+		if table := sm.tableIDIndex[id]; table != nil {
+			table.parentID = parent
+		}
+	}
+	return nil
 }
 
 type pitrBinding struct {
@@ -2249,7 +2320,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 		if info.dbID == catalog2.MO_CATALOG_ID {
 			ts = sysPitr
 		} else {
-			ts = pitr.GetTS(info.accountID, info.dbID, tid)
+			ts = *sm.GetPitrByTable(pitr, info.dbID, tid)
 		}
 		tablePitrs[tid] = &ts
 	}
@@ -2264,6 +2335,19 @@ func (sm *SnapshotMeta) GetPitrByTable(
 		accountID = tableInfo.accountID
 	}
 	ts := pitr.GetTS(accountID, dbID, tableID)
+	// A partition can itself own indexes. Follow only physical ownership
+	// edges inside the same database, never sibling names or creation times.
+	child := sm.tableIDIndex[tableID]
+	for depth := 0; depth < 2 && child != nil && child.parentID != 0; depth++ {
+		parent := sm.tableIDIndex[child.parentID]
+		if parent == nil || parent.dbID != dbID || parent.accountID != accountID {
+			break
+		}
+		if bounds := pitr.tables[parent.tid]; len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
+			ts = bounds[0]
+		}
+		child = parent
+	}
 	return &ts
 }
 

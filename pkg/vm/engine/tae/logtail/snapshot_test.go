@@ -28,6 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/stretchr/testify/assert"
@@ -847,4 +849,57 @@ func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), p))
 		require.Len(t, sm.pitr.objects, 2)
 	}
+}
+
+func TestPitrPhysicalDependencies(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	v := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer v.Free(mp)
+	for i, extra := range []api.SchemaExtra{
+		{FeatureFlag: features.Partition, ParentTableID: 10},
+		{FeatureFlag: features.IndexTable, ParentTableID: 11},
+		{ParentTableID: 10},
+	} {
+		buf, err := extra.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendBytes(v, buf, false, mp))
+		parent, err := pitrParent(v, i)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{10, 11, 0}[i], parent)
+	}
+
+	meta := NewSnapshotMeta()
+	p := NewPitrInfo()
+	start := types.BuildTS(100, 0)
+	p.tables[10] = []types.TS{start}
+	p.tables[11] = []types.TS{types.BuildTS(105, 0)}
+	drop := types.BuildTS(120, 0)
+	meta.tableIDIndex = map[uint64]*tableInfo{
+		10: {tid: 10, dbID: 50, accountID: 1, deleteAt: drop},
+		11: {tid: 11, dbID: 50, accountID: 1, parentID: 10, deleteAt: drop},
+		12: {tid: 12, dbID: 50, accountID: 1, parentID: 11, deleteAt: drop},
+		13: {tid: 13, dbID: 50, accountID: 1, deleteAt: drop},
+		14: {tid: 14, dbID: 51, accountID: 1, parentID: 10, deleteAt: drop},
+		15: {tid: 15, dbID: 50, accountID: 2, parentID: 10, deleteAt: drop},
+	}
+	for id, table := range meta.tableIDIndex {
+		if meta.tables[table.accountID] == nil {
+			meta.tables[table.accountID] = make(map[uint64]*tableInfo)
+		}
+		meta.tables[table.accountID][id] = table
+	}
+	snapshots := NewSnapshotInfo()
+	_, bounds := meta.AccountToTableSnapshots(snapshots, p)
+	for _, id := range []uint64{10, 11, 12} {
+		require.Equal(t, start, *bounds[id])
+	}
+	for _, id := range []uint64{13, 14, 15} {
+		require.True(t, bounds[id].IsEmpty())
+	}
+	require.NoError(t, meta.MergeTableInfo(snapshots, p))
+	require.Len(t, meta.tableIDIndex, 3)
+	require.Contains(t, meta.tableIDIndex, uint64(12))
+	require.NoError(t, meta.MergeTableInfo(snapshots, NewPitrInfo()))
+	require.Empty(t, meta.tableIDIndex)
 }
