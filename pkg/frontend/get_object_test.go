@@ -17,9 +17,11 @@ package frontend
 import (
 	"context"
 	"iter"
+	"math"
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
 	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/require"
@@ -27,9 +29,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -91,6 +97,84 @@ func TestGetObjectResultColumnsUseBinaryBlobMetadata(t *testing.T) {
 	require.Equal(t, uint16(charsetBinary), data.Charset())
 	require.Equal(t, uint32(getObjectChunkSize), data.Length())
 	require.Equal(t, uint16(defines.BLOB_FLAG|defines.BINARY_FLAG), data.Flag())
+}
+
+func TestGetObjectSavedResult(t *testing.T) {
+	ioutil.RunPipelineTest(func() {
+		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+		ses := newTestSession(t, gomock.NewController(t))
+		defer ses.Close()
+		ses.SetFromRealUser(true)
+		ses.SetSqlSourceType(constant.ExternSql)
+		require.NoError(t, ses.SetSessionSysVar(ctx, "save_query_result", int8(1)))
+
+		payload := []byte{0, 0xff, 0x80}
+		fileSize := getObjectChunkSize + int64(len(payload))
+		fs := &stubFileService{statFileFunc: func(context.Context, string) (*fileservice.DirEntry, error) {
+			return &fileservice.DirEntry{Size: fileSize}, nil
+		}}
+		stubs := gostub.StubFunc(&GetObjectFSProvider, fs, nil)
+		defer stubs.Reset()
+		stubs.StubFunc(&GetObjectPermissionChecker, uint64(0), nil)
+		stubs.StubFunc(&getAccountFromPublicationFunc, uint64(0), sysAccountName, nil)
+		stubs.Stub(&GetObjectDataReader, func(_ context.Context, _ *Session, _ string, offset, size int64) ([]byte, error) {
+			require.Equal(t, getObjectChunkSize, offset)
+			require.Equal(t, int64(len(payload)), size)
+			return payload, nil
+		})
+
+		for _, internal := range []bool{false, true} {
+			for _, index := range []int64{0, 2} {
+				ses.mrs = &MysqlResultSet{}
+				id := uuid.New()
+				ses.SetStmtId(id)
+				if internal {
+					cmd := &InternalCmdGetObject{objectName: "obj", chunkIndex: index}
+					ses.ast = cmd
+					require.NoError(t, handleInternalGetObject(ses, &ExecCtx{reqCtx: ctx}, cmd))
+				} else {
+					stmt := &tree.GetObject{ObjectName: "obj", ChunkIndex: index}
+					ses.ast = stmt
+					require.NoError(t, handleGetObject(ctx, ses, stmt))
+				}
+
+				path := catalog.BuildQueryResultPath(sysAccountName, id.String(), 1)
+				reader, err := ioutil.NewFileReader(getPu("").FileService, path)
+				require.NoError(t, err)
+				mp := ses.GetMemPool()
+				blocks, err := reader.LoadAllBlocks(ctx, mp)
+				require.NoError(t, err)
+				require.Len(t, blocks, 1)
+				bat, release, err := reader.LoadColumns(ctx, []uint16{0, 1, 2, 3, 4}, nil, blocks[0].BlockHeader().BlockID().Sequence(), mp)
+				require.NoError(t, err)
+				defer release()
+				require.Equal(t, 1, bat.RowCount())
+				require.Equal(t, types.T_blob, bat.Vecs[0].GetType().Oid)
+				require.False(t, bat.Vecs[0].GetNulls().Contains(0))
+				require.Equal(t, fileSize, vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[1], 0))
+				require.Equal(t, int32(index), vector.GetFixedAtWithTypeCheck[int32](bat.Vecs[2], 0))
+				require.Equal(t, int32(2), vector.GetFixedAtWithTypeCheck[int32](bat.Vecs[3], 0))
+				complete := vector.GetFixedAtWithTypeCheck[int8](bat.Vecs[4], 0)
+				if index == 0 {
+					require.Empty(t, bat.Vecs[0].GetBytesAt(0))
+					require.Zero(t, complete)
+				} else {
+					require.Equal(t, payload, bat.Vecs[0].GetBytesAt(0))
+					require.Equal(t, int8(1), complete)
+				}
+			}
+		}
+
+		fileSize = math.MaxInt64
+		ses.mrs = &MysqlResultSet{}
+		stmt := &tree.GetObject{ObjectName: "obj", ChunkIndex: 1}
+		ses.ast = stmt
+		before := ses.GetMemPool().CurrNB()
+		require.ErrorContains(t, handleGetObject(ctx, ses, stmt), "total_chunks")
+		require.Empty(t, ses.mrs.Data)
+		require.Zero(t, ses.blockIdx)
+		require.Equal(t, before, ses.GetMemPool().CurrNB())
+	})
 }
 
 func Test_handleGetObject(t *testing.T) {
@@ -326,9 +410,9 @@ func Test_handleGetObject_WithMockCheckers(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(row[0], convey.ShouldBeNil)                  // data
 			convey.So(row[1], convey.ShouldEqual, int64(500*1024)) // fileSize
-			convey.So(row[2], convey.ShouldEqual, int64(0))        // chunkIndex
-			convey.So(row[3], convey.ShouldEqual, int64(1))        // totalChunks
-			convey.So(row[4], convey.ShouldEqual, false)           // isComplete
+			convey.So(row[2], convey.ShouldEqual, int32(0))        // chunkIndex
+			convey.So(row[3], convey.ShouldEqual, int32(1))        // totalChunks
+			convey.So(row[4], convey.ShouldEqual, int8(0))         // isComplete
 		})
 
 		// Test case 2: chunk index = 1 (first and only data chunk for small file)
@@ -371,9 +455,9 @@ func Test_handleGetObject_WithMockCheckers(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(row[0], convey.ShouldResemble, testData)     // data
 			convey.So(row[1], convey.ShouldEqual, int64(500*1024)) // fileSize
-			convey.So(row[2], convey.ShouldEqual, int64(1))        // chunkIndex
-			convey.So(row[3], convey.ShouldEqual, int64(1))        // totalChunks
-			convey.So(row[4], convey.ShouldEqual, true)            // isComplete
+			convey.So(row[2], convey.ShouldEqual, int32(1))        // chunkIndex
+			convey.So(row[3], convey.ShouldEqual, int32(1))        // totalChunks
+			convey.So(row[4], convey.ShouldEqual, int8(1))         // isComplete
 		})
 
 		// Test case 3: Multi-chunk file - chunk index = 1 (not last chunk)
@@ -418,9 +502,9 @@ func Test_handleGetObject_WithMockCheckers(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(row[0], convey.ShouldResemble, testData) // data
 			convey.So(row[1], convey.ShouldEqual, fileSize)    // fileSize
-			convey.So(row[2], convey.ShouldEqual, int64(1))    // chunkIndex
-			convey.So(row[3], convey.ShouldEqual, int64(3))    // totalChunks (250MB / 100MB = 3)
-			convey.So(row[4], convey.ShouldEqual, false)       // isComplete (not last chunk)
+			convey.So(row[2], convey.ShouldEqual, int32(1))    // chunkIndex
+			convey.So(row[3], convey.ShouldEqual, int32(3))    // totalChunks (250MB / 100MB = 3)
+			convey.So(row[4], convey.ShouldEqual, int8(0))     // isComplete (not last chunk)
 		})
 
 		// Test case 4: Multi-chunk file - last chunk (isComplete = true)
@@ -465,9 +549,9 @@ func Test_handleGetObject_WithMockCheckers(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(row[0], convey.ShouldResemble, testData) // data
 			convey.So(row[1], convey.ShouldEqual, fileSize)    // fileSize
-			convey.So(row[2], convey.ShouldEqual, int64(3))    // chunkIndex
-			convey.So(row[3], convey.ShouldEqual, int64(3))    // totalChunks
-			convey.So(row[4], convey.ShouldEqual, true)        // isComplete
+			convey.So(row[2], convey.ShouldEqual, int32(3))    // chunkIndex
+			convey.So(row[3], convey.ShouldEqual, int32(3))    // totalChunks
+			convey.So(row[4], convey.ShouldEqual, int8(1))     // isComplete
 		})
 
 		// Test case 5: Invalid chunk index (negative)
@@ -735,8 +819,8 @@ func Test_handleInternalGetObject_GoodPath(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(row[0], convey.ShouldResemble, testData)     // data
 		convey.So(row[1], convey.ShouldEqual, int64(500*1024)) // fileSize
-		convey.So(row[2], convey.ShouldEqual, int64(1))        // chunkIndex
-		convey.So(row[3], convey.ShouldEqual, int64(1))        // totalChunks
-		convey.So(row[4], convey.ShouldEqual, true)            // isComplete
+		convey.So(row[2], convey.ShouldEqual, int32(1))        // chunkIndex
+		convey.So(row[3], convey.ShouldEqual, int32(1))        // totalChunks
+		convey.So(row[4], convey.ShouldEqual, int8(1))         // isComplete
 	})
 }
