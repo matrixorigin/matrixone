@@ -2367,6 +2367,34 @@ func TestUnionAllNullabilitySurvivesColumnPruning(t *testing.T) {
 		"the retained column must combine the corresponding post-prune child types")
 }
 
+func TestUnionAllPrunesAfterNestedUnionDistinct(t *testing.T) {
+	logical, err := runOneStmt(NewMockOptimizer(true), t, `
+        select d.regionkey from (
+            select n_nationkey as k, n_regionkey as regionkey from tpch.nation
+            union select r_regionkey, r_regionkey from tpch.region
+            union all select n_nationkey, cast(null as int) from tpch.nation
+        ) d`)
+	require.NoError(t, err)
+	nodes := logical.GetQuery().Nodes
+	var concat, distinct *plan.Node
+	for _, n := range nodes {
+		switch n.NodeType {
+		case plan.Node_UNION_ALL:
+			concat = n
+		case plan.Node_UNION:
+			distinct = n
+		}
+	}
+	require.NotNil(t, distinct)
+	require.NotNil(t, concat)
+	require.Len(t, distinct.ProjectList, 2, "both columns determine duplicates")
+	require.Len(t, concat.ProjectList, 1)
+	require.False(t, concat.ProjectList[0].Typ.NotNullable)
+	for _, id := range concat.Children {
+		require.Len(t, nodes[id].ProjectList, 1)
+	}
+}
+
 func makeMarkShuffleEquality(t *testing.T, notNullable bool, leftRel, rightRel int32) *plan.Expr {
 	t.Helper()
 

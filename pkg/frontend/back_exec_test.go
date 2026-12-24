@@ -84,6 +84,28 @@ func TestBackSessionProcedureScope(t *testing.T) {
 	require.Empty(t, ses.diagnosticsSnapshot().records)
 }
 
+func TestBackSessionErrorCount(t *testing.T) {
+	back := &backSession{}
+	count, err := back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+	back.procedure = &procedureExecutionScope{}
+	count, err = back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+	ses := &Session{errInfo: &errInfo{}}
+	back.procedure.diagnostics = ses
+	ses.appendErrorDiagnostic(1050, "duplicate table")
+	ses.resetDiagnostics()
+	count, err = back.GetSessionSysVar("ERROR_COUNT")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	ses.resetDiagnostics()
+	count, err = back.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
 func TestBackSessionWarningCountWithoutDiagnostics(t *testing.T) {
 	back := &backSession{procedure: &procedureExecutionScope{}}
 	count, err := back.GetSessionSysVar("warning_count")
