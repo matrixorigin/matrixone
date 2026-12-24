@@ -149,6 +149,12 @@ type Session struct {
 	//cmd from the client
 	cmd CommandType
 
+	// Protected by mu. SHOW reports the current command or idle interval, while
+	// the legacy session snapshot keeps its post-query grace period.
+	processListSince  time.Time
+	processListActive bool
+	processListInfo   string
+
 	// the process of the session
 	proc *process.Process
 
@@ -2512,7 +2518,10 @@ func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d
 }
 
 // StatusSession implements the queryservice.Session interface.
-func (ses *Session) StatusSession() *status.Session {
+func (ses *Session) StatusSession(format query.ProcessListFormat) *status.Session {
+	if format != query.ProcessListFormat_LegacyProcessList {
+		return ses.mysqlProcessListSession(format)
+	}
 	var (
 		accountName string
 		userName    string
@@ -2573,6 +2582,73 @@ func (ses *Session) StatusSession() *status.Session {
 		Role:          roleName,
 		FromProxy:     ses.fromProxy,
 		ProxyHost:     ses.proxyAddr,
+	}
+}
+
+func (ses *Session) beginProcessListCommand(cmd CommandType) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.cmd = cmd
+	ses.processListSince = time.Now()
+	ses.processListActive = true
+}
+
+func (ses *Session) finishProcessListCommand() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.processListSince = time.Now()
+	ses.processListActive = false
+	ses.processListInfo = ""
+}
+
+func (ses *Session) setProcessListInfo(info string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.processListActive {
+		ses.processListInfo = info
+	}
+}
+
+func (ses *Session) mysqlProcessListSession(format query.ProcessListFormat) *status.Session {
+	ses.mu.Lock()
+	if !ses.fromRealUser {
+		ses.mu.Unlock()
+		// Internal executors can carry synthetic protocol IDs.
+		return &status.Session{}
+	}
+	since, command, info := ses.processListSince, ses.cmd, ses.processListInfo
+	start, host := ses.startedAt, ses.clientAddr
+	if !ses.processListActive {
+		command = COM_SLEEP
+	}
+	ses.mu.Unlock()
+
+	if since.IsZero() {
+		since = start
+	}
+	if format == query.ProcessListFormat_MySQLProcessList {
+		// A range index counts characters without splitting a UTF-8 sequence.
+		left := 100
+		for i := range info {
+			if left == 0 {
+				info = info[:i]
+				break
+			}
+			left--
+		}
+	}
+	account, user, _ := getUserProfile(ses.GetTenantInfo())
+	return &status.Session{
+		ConnID:       ses.GetConnectionID(),
+		Account:      account,
+		User:         user,
+		DB:           ses.GetDatabaseName(),
+		SessionStart: start,
+		Command:      command.processListName(),
+		Info:         info,
+		// For SHOW this timestamp starts the current command or the idle interval.
+		QueryStart: since,
+		ClientHost: host,
 	}
 }
 
