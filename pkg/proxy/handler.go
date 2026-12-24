@@ -97,7 +97,13 @@ func newProxyHandler(
 	)
 
 	// Create the MO cluster.
-	mc := clusterservice.NewMOCluster(cfg.UUID, haKeeperClient, cfg.Cluster.RefreshInterval.Duration)
+	clusterClient := haKeeperClient
+	var resources *resourceClient
+	if cfg.resourceAwareEnabled() {
+		resources = &resourceClient{ProxyHAKeeperClient: haKeeperClient}
+		clusterClient = resources
+	}
+	mc := clusterservice.NewMOCluster(cfg.UUID, clusterClient, cfg.Cluster.RefreshInterval.Duration)
 	rt.SetGlobalVariables(runtime.ClusterService, mc)
 
 	// Create the rebalancer.
@@ -106,6 +112,9 @@ func newProxyHandler(
 		withRebalancerInterval(cfg.RebalanceInterval.Duration),
 		withRebalancerTolerance(cfg.RebalanceTolerance),
 	)
+	if cfg.loadAwareEnabled() {
+		opts = append(opts, withLoadBalancing(resources))
+	}
 	if cfg.RebalanceDisabled {
 		opts = append(opts, withRebalancerDisabled())
 	}

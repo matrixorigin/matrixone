@@ -4462,6 +4462,27 @@ func TestReplaceSelfRefPlanStructure(t *testing.T) {
 	assert.True(t, hasMultiUpdate, "self-ref FK REPLACE should contain MULTI_UPDATE node")
 }
 
+func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	fk := mock.ctxt.tables["self_ref_cascade"].Fkeys[0]
+
+	for _, tc := range []struct {
+		sql   string
+		check bool
+	}{
+		{"DELETE FROM self_ref_cascade WHERE id = 2", true},
+		{"DELETE FROM self_ref_cascade ORDER BY id LIMIT 1", true},
+		{"DELETE FROM self_ref_cascade", false},
+	} {
+		logicPlan, err := runOneStmt(mock, t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		query := logicPlan.GetQuery()
+		require.NotNil(t, query)
+		require.Equal(t, tc.check, updateFkPlanContainsTypedAssert(query, foreignKeyRowIsReferencedAssert), tc.sql)
+		require.Equal(t, plan.ForeignKeyDef_CASCADE, fk.OnDelete)
+	}
+}
+
 func TestDeleteSelfReferSetNull(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	tableDef := mock.ctxt.tables["self_ref_cascade"]
