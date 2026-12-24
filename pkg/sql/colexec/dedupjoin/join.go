@@ -281,6 +281,11 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
+	if err = dedupJoin.ctr.prepareSetChecks(proc, dedupJoin.UpdateColExprList, dedupJoin.UpdateColIdxList); err != nil {
+		dedupJoin.ctr.cleanEvalVectors()
+		dedupJoin.ctr.cleanExprExecutor()
+		return err
+	}
 	if len(dedupJoin.ctr.rowChecks) == 0 && len(dedupJoin.UpdateRowChecks) > 0 {
 		dedupJoin.ctr.rowChecks, err = hashbuild.NewExpressionExecutors(proc, dedupJoin.UpdateRowChecks, dedupJoin.allocationAccount)
 		if err != nil {
@@ -770,7 +775,7 @@ func (ctr *container) finalizeODKUActionRows(
 				}
 				ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 				outcome, err := ctr.applyUpdateExpressions(
-					proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+					proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, ctr.finalizeActionIdx == count-1)
 				if err != nil {
 					return err
 				}
@@ -1186,14 +1191,14 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 				}
 				err = ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
 					ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-					for _, sel := range sels[1:] {
+					for i, sel := range sels[1:] {
 						idx1, idx2 = sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
 						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
 							return err
 						}
 						ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, i == len(sels)-2)
 						if err != nil {
 							return err
 						}
@@ -1268,6 +1273,7 @@ func (ctr *container) withRestoredJoinBat1Vectors(updateCols []int32, fn func() 
 func (ctr *container) applyUpdateExpressions(
 	proc *process.Process,
 	updateCols, checkCols []int32,
+	lastAction bool, // no other action follows for this row
 ) (updateOutcome, error) {
 	// Callers seed joinBat1 from SetJoinBatchValues; after the first action this
 	// method leaves it materialized in stableUpdateVecs. Thus the current image
@@ -1310,6 +1316,9 @@ func (ctr *container) applyUpdateExpressions(
 	changed := snapshotChanged(ctr.actionBeforeVecs, ctr.joinBat1, checkCols)
 	if !changed {
 		restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
+		if lastAction {
+			ctr.checkFinishedRow()
+		}
 		return updateUnchanged, nil
 	}
 	for _, check := range ctr.rowChecks {
@@ -1339,6 +1348,9 @@ func (ctr *container) applyUpdateExpressions(
 		}
 	}
 
+	if lastAction {
+		ctr.checkFinishedRow()
+	}
 	if err := ctr.stabilizeUpdateVectors(proc); err != nil {
 		return updateUnchanged, err
 	}
@@ -1856,7 +1868,7 @@ func (ctr *container) recordODKUExplicitAction(
 }
 
 func (ctr *container) flushODKUResult(proc *process.Process) {
-	if !ctr.odkuSummary.HasGenerated && !ctr.odkuSummary.HasAction && !ctr.odkuSummary.HasSuccessfulAction {
+	if ctr.odkuSummary == (process.ODKUResultSummary{}) {
 		return
 	}
 	proc.MergeODKUResultSummary(ctr.odkuSummary)
@@ -2046,7 +2058,7 @@ func (ctr *container) probeODKUActionRows(
 					}
 					ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 					outcome, err := ctr.applyUpdateExpressions(
-						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, ctr.probeActionIdx == actionCount-1)
 					if err != nil {
 						return err
 					}
@@ -2263,7 +2275,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 							ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						}
 						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
+							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList, actionIdx == len(actionSels)-1)
 						if err != nil {
 							return err
 						}
