@@ -1005,6 +1005,35 @@ func (op *deferredRollbackTxn) TryEnterRunSqlWithTokenAndSQL(context.CancelFunc,
 }
 func (op *deferredRollbackTxn) ExitRunSqlWithToken(uint64) {}
 
+type rejectedAdmissionTxn struct {
+	deferredRollbackTxn
+	rejection error
+}
+
+func (op *rejectedAdmissionTxn) TryEnterRunSqlWithTokenAndSQLCause(context.CancelCauseFunc, string) (uint64, error) {
+	return 0, op.rejection
+}
+
+func (*rejectedAdmissionTxn) ExitRunSqlWithToken(uint64) {
+	panic("rejected SQL has no token to release")
+}
+
+func TestBorrowedExecutorRollbackOnRejectedAdmission(t *testing.T) {
+	for _, rejection := range []error{moerr.NewCannotCommitOnInvalidCNNoCtx(), moerr.NewTxnClosedNoCtx(nil)} {
+		mock := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		mock.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		owner := &rejectedAdmissionTxn{deferredRollbackTxn: deferredRollbackTxn{TxnOperator: mock}, rejection: rejection}
+		exec := &txnExecutor{ctx: context.Background(), opts: executor.Options{}.WithTxn(owner).WithKeepTxnAlive()}
+		_, err := exec.Exec("select 1", executor.StatementOption{})
+		require.ErrorIs(t, err, rejection)
+		if moerr.IsMoErrCode(rejection, moerr.ErrCannotCommitOnInvalidCN) {
+			require.ErrorIs(t, owner.sealed, rejection)
+		} else {
+			require.NoError(t, owner.sealed)
+		}
+	}
+}
+
 func TestBorrowedExecutorSealsFatalErrorBeforeCallbackCanSuppressIt(t *testing.T) {
 	for _, fatal := range []bool{false, true} {
 		t.Run(map[bool]string{false: "statement error", true: "joined fatal error"}[fatal], func(t *testing.T) {
@@ -1225,4 +1254,161 @@ func TestCompilerContextResolveWithoutTemporaryAlias(t *testing.T) {
 	require.True(t, obj.NotLockMeta)
 	_, _, err = (&recoveryCompilerContext{compilerContext: c}).ResolveWithoutTemporaryAlias("db", "t", nil, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+}
+
+type newTxnStubEngine struct {
+	*stubEngine
+}
+
+func (e *newTxnStubEngine) New(context.Context, client.TxnOperator) error {
+	return nil
+}
+
+func TestSqlExecutorExecClosesResultOnCommitFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		commitErr error
+	}{
+		{name: "commit fails", commitErr: moerr.NewCannotCommitOnInvalidCNNoCtx()},
+		{name: "commit succeeds", commitErr: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			mp, err := mpool.NewMPool("test-sql-executor-exec-close", 0, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(mp)
+
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			ws := &Ws{}
+			txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txnOp, nil)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{
+				Mode:      txn.TxnMode_Pessimistic,
+				Isolation: txn.TxnIsolation_RC,
+			}).AnyTimes()
+			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(ws).AnyTimes()
+			txnOp.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+			txnOp.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+			txnOp.EXPECT().Commit(gomock.Any()).Return(tc.commitErr)
+
+			exec := &sqlExecutor{
+				addr:      proc.GetService(),
+				eng:       &newTxnStubEngine{stubEngine: newStubEngine()},
+				mp:        mp,
+				txnClient: txnClient,
+			}
+			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+			res, err := exec.Exec(
+				ctx,
+				"select 'buffered-payload-for-commit-ownership-check'",
+				executor.Options{}.WithStatementOption(executor.StatementOption{}.WithDisableLog()),
+			)
+			if tc.commitErr != nil {
+				require.ErrorIs(t, err, tc.commitErr)
+				require.Empty(t, res.Batches)
+				require.Zero(t, mp.CurrNB(), "outer executor must close buffered batches when Commit fails")
+			} else {
+				require.NoError(t, err)
+				require.Len(t, res.Batches, 1)
+				require.Positive(t, mp.CurrNB(), "caller owns buffered batches when Commit succeeds")
+				res.Close()
+				require.Zero(t, mp.CurrNB())
+			}
+		})
+	}
+}
+
+type hookedStatementWorkspace struct {
+	Ws
+	onIncr func(context.Context) error
+}
+
+func (w *hookedStatementWorkspace) IncrStatementID(ctx context.Context, _ bool) error {
+	return w.onIncr(ctx)
+}
+
+type causeAwareDeferredRollbackTxn struct {
+	deferredRollbackTxn
+	cancelFn context.CancelCauseFunc
+}
+
+func (op *causeAwareDeferredRollbackTxn) TryEnterRunSqlWithTokenAndSQLCause(
+	cancel context.CancelCauseFunc,
+	_ string,
+) (uint64, error) {
+	if op.sealed != nil {
+		return 0, moerr.NewTxnClosedNoCtx(nil)
+	}
+	op.cancelFn = cancel
+	return 1, nil
+}
+
+func TestBorrowedExecutorPreservesFatalErrorAndDeadlineAcrossTimeoutCause(t *testing.T) {
+	t.Run("deadlock preserved when parent WithTimeoutCause expires", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mock := mock_frontend.NewMockTxnOperator(ctrl)
+		deadlockErr := moerr.NewDeadLockDetectedNoCtx()
+		mock.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		workspace := &hookedStatementWorkspace{
+			onIncr: func(ctx context.Context) error {
+				<-ctx.Done()
+				return deadlockErr
+			},
+		}
+		mock.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
+		owner := &causeAwareDeferredRollbackTxn{deferredRollbackTxn: deferredRollbackTxn{TxnOperator: mock}}
+		ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Millisecond, moerr.CauseHandleRequest)
+		defer cancel()
+
+		exec := &txnExecutor{ctx: ctx, opts: executor.Options{}.WithTxn(owner)}
+		_, err := exec.Exec("select 1", executor.StatementOption{})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrDeadLockDetected), "got %v", err)
+		require.True(t, moerr.MustRollbackTxn(err))
+		require.ErrorIs(t, owner.sealed, deadlockErr)
+	})
+
+	t.Run("ordinary deadline stays classifiable across WithTimeoutCause", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mock := mock_frontend.NewMockTxnOperator(ctrl)
+		mock.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		workspace := &hookedStatementWorkspace{
+			onIncr: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		mock.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
+		owner := &causeAwareDeferredRollbackTxn{deferredRollbackTxn: deferredRollbackTxn{TxnOperator: mock}}
+		ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Millisecond, moerr.CauseHandleRequest)
+		defer cancel()
+
+		exec := &txnExecutor{ctx: ctx, opts: executor.Options{}.WithTxn(owner)}
+		_, err := exec.Exec("select 1", executor.StatementOption{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, owner.sealed)
+	})
+
+	t.Run("fencing abort cause replaces interrupted error and schedules rollback", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mock := mock_frontend.NewMockTxnOperator(ctrl)
+		fencingErr := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		mock.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		owner := &causeAwareDeferredRollbackTxn{deferredRollbackTxn: deferredRollbackTxn{TxnOperator: mock}}
+		workspace := &hookedStatementWorkspace{
+			onIncr: func(ctx context.Context) error {
+				owner.cancelFn(fencingErr)
+				<-ctx.Done()
+				return moerr.NewQueryInterrupted(ctx)
+			},
+		}
+		mock.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
+
+		exec := &txnExecutor{ctx: context.Background(), opts: executor.Options{}.WithTxn(owner)}
+		_, err := exec.Exec("select 1", executor.StatementOption{})
+		require.ErrorIs(t, err, fencingErr)
+		require.ErrorIs(t, owner.sealed, fencingErr)
+	})
 }
