@@ -3173,12 +3173,15 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			})
 		}
 
-	case plan.Node_PRE_INSERT_UK:
-		actions := node.PreInsertUkCtx.GetOdkuActions()
-		if actions == nil {
-			return nil, moerr.NewNotSupported(builder.GetContext(), "ODKU requires the ordered action operator")
+	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
+		exprs := node.ProjectList
+		if node.NodeType == plan.Node_PRE_INSERT_UK {
+			actions := node.PreInsertUkCtx.GetOdkuActions()
+			if actions == nil {
+				return nil, moerr.NewNotSupported(builder.GetContext(), "ODKU requires the ordered action operator")
+			}
+			exprs = append(append([]*plan.Expr{}, node.ProjectList...), odkuSourceExpressions(actions)...)
 		}
-		exprs := append(append([]*plan.Expr{}, node.ProjectList...), odkuSourceExpressions(actions)...)
 		for _, expr := range exprs {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}

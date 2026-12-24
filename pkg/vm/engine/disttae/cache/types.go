@@ -66,12 +66,11 @@ type CatalogCache struct {
 	// gcDeleteObserverForTesting is nil in production. Tests use it to inspect
 	// the reader-visible state between separately locked B-tree deletions.
 	gcDeleteObserverForTesting func(catalogGCDeleteKind)
-	tableChange                struct {
+	// Writers remain serialized. A marker reader only needs its own bucket.
+	tableChange struct {
 		sync.RWMutex
-		// Account IDs hash into a fixed number of monotonic high-watermark
-		// buckets. Collisions can only cause conservative replanning; they
-		// cannot hide a change, and memory use is independent of tenant churn.
-		byAccount [tableChangeBucketCount]timestamp.Timestamp
+		byAccount [tableChangeBucketCount]tableChangeWatermark
+		touched   []uint32
 	}
 	preparedMetadata struct {
 		sync.RWMutex
@@ -80,6 +79,14 @@ type CatalogCache struct {
 	//tables and database is safe to be read concurrently.
 	tables    *tableCache
 	databases *databaseCache
+}
+
+// Collisions can cause conservative replanning, never a missed change.
+// Only the serialized writer accesses held and the list of touched buckets.
+type tableChangeWatermark struct {
+	sync.RWMutex
+	latest timestamp.Timestamp
+	held   bool
 }
 
 // database cache:
@@ -98,6 +105,10 @@ type databaseCache struct {
 //	    . del by consulting cpkey
 //	    . gc by timestamp
 type tableCache struct {
+	// idMu pairs the ID index with the name tree for one mutation or lookup.
+	// When both are needed, lock idMu before the data tree.
+	idMu       sync.RWMutex
+	byID       *btree.BTreeG[*TableItem]
 	data       *btree.BTreeG[*TableItem]
 	cpkeyIndex *btree.BTreeG[*TableItem]
 }
@@ -243,6 +254,16 @@ func databaseItemLess(a, b *DatabaseItem) bool {
 		}
 	}
 	return a.Ts.Greater(b.Ts)
+}
+
+func tableItemIDLess(a, b *TableItem) bool {
+	if a.AccountId != b.AccountId {
+		return a.AccountId < b.AccountId
+	}
+	if a.Id != b.Id {
+		return a.Id < b.Id
+	}
+	return tableItemLess(a, b)
 }
 
 func tableItemLess(a, b *TableItem) bool {

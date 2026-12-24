@@ -541,15 +541,16 @@ func (v *statementKeyView) Validate(ctx context.Context) error {
 	return statementViewCause(ctx, v)
 }
 
-func (v *statementKeyView) Lookup(ctx context.Context, tableID uint64, key *vector.Vector, row int) (result *batch.Batch, err error) {
+func (v *statementKeyView) Lookup(ctx context.Context, tableID uint64, key *vector.Vector, row int, parts []plan.Type) (result *batch.Batch, err error) {
 	v.Lock()
 	defer v.Unlock()
+	match := statementKeyMatch{key: key, row: row}
 	defer func() {
 		if err != nil {
 			err = primaryShardReadError(ctx, err)
 			v.cancel(err)
-			if result != nil {
-				result.Clean(v.proc.Mp())
+			if match.result != nil {
+				match.result.Clean(v.proc.Mp())
 				result = nil
 			}
 		}
@@ -571,9 +572,29 @@ func (v *statementKeyView) Lookup(ctx context.Context, tableID uint64, key *vect
 	stop := context.AfterFunc(v.ctx, func() { cancel(context.Cause(v.ctx)) })
 	defer func() { stop(); cancel(nil) }()
 	ctx = lookupCtx
+	if len(parts) > 1 && key.GetType().IsVarlen() {
+		for _, part := range parts {
+			if types.T(part.Id).IsFloat() {
+				match.lower, err = types.ConstraintTupleLower(key.GetBytesAt(row))
+				if err != nil {
+					return nil, err
+				}
+				match.zero = match.lower != nil
+				break
+			}
+		}
+	} else if len(parts) == 1 {
+		switch key.GetType().Oid {
+		case types.T_float32:
+			match.zero = vector.GetFixedAtNoTypeCheck[float32](key, row) == 0
+		case types.T_float64:
+			match.zero = vector.GetFixedAtNoTypeCheck[float64](key, row) == 0
+		}
+	}
+
 	for _, t := range tables {
-		if result, err = v.lookupWorkspace(ctx, t, key, row); err != nil || result != nil {
-			return result, err
+		if err = v.lookupWorkspace(ctx, t, &match); err != nil || match.result != nil && !match.zero {
+			return match.result, err
 		}
 	}
 	// Physical members have the same key and column layout. The physical key
@@ -598,60 +619,97 @@ func (v *statementKeyView) Lookup(ctx context.Context, tableID uint64, key *vect
 		return nil, err
 	}
 	defer temporary.Release()
-	expr, err := statementKeyProbe(ctx, t, queryKey)
+	expr, err := statementKeyProbe(ctx, t, queryKey, match.lower)
 	if err != nil {
 		return nil, err
 	}
 	for _, t := range tables {
-		if result, err = v.lookupCommitted(ctx, t, queryKey, expr); err != nil || result != nil {
-			return result, err
+		if err = v.lookupCommitted(ctx, t, &match, expr); err != nil || match.result != nil && !match.zero {
+			return match.result, err
 		}
 	}
-	return nil, nil
+	return match.result, nil
 }
 
-func (v *statementKeyView) lookupCommitted(ctx context.Context, t *statementKeyTable, key *vector.Vector, expr *plan.Expr) (result *batch.Batch, err error) {
+// Keep the physical lookup fast path. Only a signed-zero constraint probe can
+// match multiple physical keys. Its second live match makes the update ambiguous.
+type statementKeyMatch struct {
+	key    *vector.Vector
+	row    int
+	zero   bool
+	lower  []byte
+	result *batch.Batch
+}
+
+func (m *statementKeyMatch) matches(pk *vector.Vector, i int) (bool, error) {
+	if sameStatementKey(pk, i, m.key, m.row) {
+		return true, nil
+	}
+	if !m.zero || pk.IsNull(uint64(i)) {
+		return false, nil
+	}
+	switch pk.GetType().Oid {
+	case types.T_float32:
+		return vector.GetFixedAtNoTypeCheck[float32](pk, i) == 0, nil
+	case types.T_float64:
+		return vector.GetFixedAtNoTypeCheck[float64](pk, i) == 0, nil
+	}
+	b, err := types.ConstraintTupleKey(pk.GetBytesAt(i))
+	return bytes.Equal(b, m.key.GetBytesAt(m.row)), err
+}
+
+func (v *statementKeyView) captureMatch(m *statementKeyMatch, t *statementKeyTable, b *batch.Batch, i int, cols []int) error {
+	if m.result != nil {
+		return moerr.NewDuplicateEntry(v.ctx, "multiple matching rows", "ON DUPLICATE KEY UPDATE")
+	}
+	var err error
+	m.result, err = v.copyRow(t, b, i, cols)
+	return err
+}
+
+func (v *statementKeyView) lookupCommitted(ctx context.Context, t *statementKeyTable, match *statementKeyMatch, expr *plan.Expr) (err error) {
 	reader, rangeReservations, err := v.newReader(ctx, t, expr)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		err = closeStatementKeyReader(reader, err)
 		for _, reservation := range rangeReservations {
 			reservation.Release()
 		}
-		if err != nil && result != nil {
-			result.Clean(v.proc.Mp())
-			result = nil
-		}
 	}()
 	b, err := v.newBatch(t)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer b.Clean(v.proc.Mp())
 	for {
 		if err = v.validateSnapshot(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		b.CleanOnlyData()
 		end, readErr := reader.Read(ctx, t.attrs, expr, v.proc.Mp(), b)
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		if remote, ok := reader.(*shardingLocalReader); ok && remote.iteratePhase == InRemote {
 			if err = v.applyRemoteDeletes(ctx, t, b); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		for i := 0; i < b.RowCount(); i++ {
-			if sameStatementKey(b.Vecs[t.pk], i, key, 0) {
-				result, err = v.copyRow(t, b, i, nil)
-				return result, err
+			ok, e := match.matches(b.Vecs[t.pk], i)
+			if e != nil {
+				return e
+			}
+			if ok {
+				if err = v.captureMatch(match, t, b, i, nil); err != nil || !match.zero {
+					return err
+				}
 			}
 		}
 		if end {
-			return nil, nil
+			return nil
 		}
 	}
 }
@@ -678,7 +736,7 @@ func sameStatementKey(a *vector.Vector, ar int, b *vector.Vector, br int) bool {
 
 // statementKeyProbe narrows candidates only. The caller always applies
 // sameStatementKey, including exact physical PK bits, to every returned row.
-func statementKeyProbe(ctx context.Context, table *statementKeyTable, key *vector.Vector) (*plan.Expr, error) {
+func statementKeyProbe(ctx context.Context, table *statementKeyTable, key *vector.Vector, lower []byte) (*plan.Expr, error) {
 	column := func() *plan.Expr {
 		return readutil.NewColumnExpr(table.pk, table.def.Cols[table.pk].Typ, table.def.Pkey.PkeyColName)
 	}
@@ -697,6 +755,9 @@ func statementKeyProbe(ctx context.Context, table *statementKeyTable, key *vecto
 			return nil, err
 		}
 		return plan2.BindFuncExprImplByPlanExpr(ctx, "and", []*plan.Expr{ge, le})
+	}
+	if lower != nil {
+		return closedRange(lower, key.GetBytesAt(0))
 	}
 	switch key.GetType().Oid {
 	case types.T_float32:
@@ -768,9 +829,9 @@ func (v *statementKeyView) newBatch(t *statementKeyTable) (*batch.Batch, error) 
 	return b, nil
 }
 
-func (v *statementKeyView) lookupWorkspace(ctx context.Context, t *statementKeyTable, key *vector.Vector, row int) (*batch.Batch, error) {
-	if !t.indexed {
-		if !t.workspaceProbed {
+func (v *statementKeyView) lookupWorkspace(ctx context.Context, t *statementKeyTable, match *statementKeyMatch) error {
+	if !t.indexed || match.zero {
+		if !t.workspaceProbed || match.zero {
 			t.workspaceProbed = true
 			for entry, e := range t.entries {
 				if e.typ != INSERT || e.fileName != "" || e.bat.IsEmpty() {
@@ -781,22 +842,30 @@ func (v *statementKeyView) lookupWorkspace(ctx context.Context, t *statementKeyT
 				for i, id := range ids {
 					if i%hashmap.UnitLimit == 0 {
 						if err := statementViewCause(ctx, v); err != nil {
-							return nil, err
+							return err
 						}
 					}
 					offset := [1]int64{int64(id.GetRowOffset())}
-					if sameStatementKey(pk, i, key, row) && len(t.tombstones.ApplyInMemTombstones(id.BorrowBlockID(), offset[:], nil)) != 0 {
-						return v.copyRow(t, e.bat, i, t.columnPositions[entry])
+					ok, matchErr := match.matches(pk, i)
+					if matchErr != nil {
+						return matchErr
+					}
+					if ok && len(t.tombstones.ApplyInMemTombstones(id.BorrowBlockID(), offset[:], nil)) != 0 {
+						if err := v.captureMatch(match, t, e.bat, i, t.columnPositions[entry]); err != nil || !match.zero {
+							return err
+						}
 					}
 				}
 			}
-			return nil, nil
+			return nil
 		}
 		if err := v.indexWorkspace(ctx, t); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return v.lookupIndex(t, key, row)
+	var err error
+	match.result, err = v.lookupIndex(t, match.key, match.row)
+	return err
 }
 
 func (v *statementKeyView) lookupIndex(t *statementKeyTable, key *vector.Vector, row int) (*batch.Batch, error) {

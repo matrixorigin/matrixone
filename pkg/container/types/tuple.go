@@ -482,10 +482,82 @@ func decodeTuple(b []byte) (Tuple, int, []T, error) {
 	var t Tuple
 	schema := make([]T, 0)
 
-	return decodeTupleTo(b, t, schema)
+	return decodeTupleTo(b, t, schema, nil)
 }
 
-func decodeTupleTo(b []byte, t Tuple, schema []T) (Tuple, int, []T, error) {
+// ConstraintTupleKey folds signed zeros only at typed element boundaries.
+// The common case borrows the original bytes. Never edit a stored tuple or
+// replace a matching byte pattern inside a string, decimal or NaN payload.
+func ConstraintTupleKey(b []byte) ([]byte, error) {
+	if !bytes.Contains(b, []byte{float32Code, 0x7f, 0xff, 0xff, 0xff}) &&
+		!bytes.Contains(b, []byte{float64Code, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}) {
+		return b, nil
+	}
+	return tupleZeroKey(b, false)
+}
+
+var (
+	packedZero32 = []byte{float32Code, 0x80, 0, 0, 0}
+	packedZero64 = []byte{float64Code, 0x80, 0, 0, 0, 0, 0, 0, 0}
+)
+
+// MayContainConstraintZero cheaply excludes canonical packed keys that
+// cannot match a second physical encoding. Payload matches are conservative.
+func MayContainConstraintZero(b []byte) bool {
+	return bytes.Contains(b, packedZero32) || bytes.Contains(b, packedZero64)
+}
+
+// AdditionalZeroProbe is only for conservative membership probes, never for
+// equality or storage. A hidden unique index can also hold opaque strings,
+// so do not decode these bytes as a tuple. Keep the original probe: a
+// payload match can only add an extra candidate. Multiple markers require
+// fallback because two endpoints would miss mixed signs.
+func AdditionalZeroProbe(b []byte) ([]byte, bool) {
+	pos, width := -1, 0
+	for _, marker := range [][]byte{packedZero32, packedZero64} {
+		if i := bytes.Index(b, marker); i >= 0 {
+			if pos >= 0 || bytes.Contains(b[i+len(marker):], marker) {
+				return nil, false
+			}
+			pos, width = i+1, len(marker)-1
+		}
+	}
+	if pos < 0 {
+		return nil, true
+	}
+	alt := bytes.Clone(b)
+	alt[pos] = 0x7f
+	for i := pos + 1; i < pos+width; i++ {
+		alt[i] = 0xff
+	}
+	return alt, true
+}
+
+// ConstraintTupleLower returns the lower bound of an already canonical tuple,
+// or nil for an exact probe. A closed range avoids enumerating 2^N signs.
+func ConstraintTupleLower(b []byte) ([]byte, error) {
+	if !MayContainConstraintZero(b) {
+		return nil, nil
+	}
+	key, err := tupleZeroKey(b, true)
+	if bytes.Equal(key, b) {
+		return nil, err
+	}
+	return key, err
+}
+
+func tupleZeroKey(b []byte, negative bool) ([]byte, error) {
+	key := bytes.Clone(b)
+	var values [8]TupleElement
+	var schema [8]T
+	_, n, _, err := decodeTupleTo(key, values[:0], schema[:0], &negative)
+	if err == nil && n != len(key) {
+		return nil, moerr.NewInternalErrorNoCtx("truncated constraint key")
+	}
+	return key, err
+}
+
+func decodeTupleTo(b []byte, t Tuple, schema []T, negativeZero *bool) (Tuple, int, []T, error) {
 	// Helper function to check if we have enough bytes remaining
 	checkBytes := func(pos, need int) error {
 		if pos+need > len(b) {
@@ -567,6 +639,13 @@ func decodeTupleTo(b []byte, t Tuple, schema []T) (Tuple, int, []T, error) {
 			}
 			schema = append(schema, T_float32)
 			el, off = decodeFloat32(b[i:])
+			if negativeZero != nil && el.(float32) == 0 {
+				bits := uint32(1 << 31)
+				if *negativeZero {
+					bits--
+				}
+				binary.BigEndian.PutUint32(b[i+1:], bits)
+			}
 
 		case float64Code:
 			if err = checkBytes(i, 9); err != nil {
@@ -574,6 +653,13 @@ func decodeTupleTo(b []byte, t Tuple, schema []T) (Tuple, int, []T, error) {
 			}
 			schema = append(schema, T_float64)
 			el, off = decodeFloat64(b[i:])
+			if negativeZero != nil && el.(float64) == 0 {
+				bits := uint64(1 << 63)
+				if *negativeZero {
+					bits--
+				}
+				binary.BigEndian.PutUint64(b[i+1:], bits)
+			}
 
 		case dateCode:
 			schema = append(schema, T_date)
@@ -667,7 +753,7 @@ func Unpack(b []byte) (Tuple, error) {
 }
 
 func UnpackTo(b []byte, t Tuple, schema []T) (Tuple, []T, error) {
-	t, _, schema, err := decodeTupleTo(b, t, schema)
+	t, _, schema, err := decodeTupleTo(b, t, schema, nil)
 	return t, schema, err
 }
 

@@ -16,6 +16,7 @@ package dedupjoin
 import (
 	"bytes"
 	"context"
+	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -731,11 +733,29 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 			if zvals[k] == 0 || vals[k] == 0 {
 				continue
 			}
-			switch ap.OnDuplicateAction {
-			case plan.Node_FAIL:
-				if ctr.mp.IsDeleted(vals[k] - 1) {
+			if ctr.mp.IsDeleted(vals[k] - 1) {
+				keys := ctr.mp.DeletedZeroKeys
+				if keys == nil || !colexec.MayMatchBothZeroSigns(ctr.vecs[0], i+k) {
 					continue
 				}
+				// The hash key can have lost the sign. Compare with the stored
+				// column, never the result of _constraint_key.
+				probe := ap.Conditions[0][0]
+				if raw := function.ConstraintKeyInput(probe); raw != nil {
+					probe = raw
+				}
+				col := probe.GetCol()
+				if col == nil || col.ColPos < 0 || int(col.ColPos) >= len(bat.Vecs) {
+					return moerr.NewInternalError(proc.Ctx, "missing physical UPDATE key")
+				}
+				raw := bat.Vecs[col.ColPos].GetRawBytesAt(i + k)
+				idx := sort.Search(keys.Length(), func(j int) bool { return bytes.Compare(keys.GetBytesAt(j), raw) >= 0 })
+				if idx < keys.Length() && bytes.Equal(keys.GetBytesAt(idx), raw) {
+					continue
+				}
+			}
+			switch ap.OnDuplicateAction {
+			case plan.Node_FAIL:
 				// REPLACE INTO merged-scan path: on bucket hit, capture the
 				// probe-side old-column values into per-bucket buffers instead
 				// of raising DuplicateEntry. The captured values are emitted
@@ -780,12 +800,6 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 				}
 				return moerr.NewDuplicateEntry(proc.Ctx, rowStr, ap.DedupColName)
 			case plan.Node_IGNORE:
-				// The build side marks the old key of every UPDATE target as
-				// deleted.  A match to that key is the row updating itself, not a
-				// conflicting row to be ignored.
-				if ctr.mp.IsDeleted(vals[k] - 1) {
-					continue
-				}
 				if sels := ctr.mp.GetSels(vals[k]); len(sels) > 0 {
 					for _, sel := range sels {
 						ctr.matched.Add(uint64(sel))

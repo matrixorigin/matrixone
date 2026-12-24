@@ -75,6 +75,7 @@ var (
 var (
 	// register all supported debug command here
 	supportedCmds = map[string]handleFunc{
+		"STATEMENTEXPORTLOCK":                 handleStatementExportLock,
 		PingMethod:                            handlePing(),
 		FlushMethod:                           handleFlush(),
 		TaskMethod:                            handleTask,

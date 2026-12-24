@@ -17,7 +17,10 @@ package etl
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
+	"io"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -224,7 +227,20 @@ func (f *SQLFlusher) FlushBuffer(buf *bytes.Buffer) (int, error) {
 	loadSQLStr := loadSQL.String()
 	v2.TraceMOLoggerExportSqlHistogram.Observe(float64(len(loadSQLStr)))
 
-	_, err = conn.Exec(loadSQLStr)
+	if db_holder.IsStatementInfo(f.database, f.table) {
+		first, readErr := csv.NewReader(bytes.NewReader(src)).Read()
+		if readErr == io.EOF {
+			return 0, nil
+		}
+		if readErr != nil {
+			return 0, readErr
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err = db_holder.WriteStatementBatch(ctx, conn, first, loadSQLStr)
+	} else {
+		_, err = conn.Exec(loadSQLStr)
+	}
 	if len(loadSQLStr) > 10*mpool.MB {
 		logutil.Info("generate req sql", zap.String("type", f.table), zap.Int("csv", buf.Len()), zap.Int("sql", len(loadSQLStr)))
 	}
