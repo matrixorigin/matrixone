@@ -319,21 +319,23 @@ func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
 // around its hand-over from the first chunk, and for the limits of each width.
 func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
 	lengths := []int{0, 1, 2, 7, 8, 9, 15, 16, 17, 33, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	require.Len(t, newTestBlockedFilter(t, 1).blocks, 1)
 	for _, size := range []int64{1, 20_000} {
 		f := newTestBlockedFilter(t, size)
 		blockedFilterAddScalar(f.blocks, []int64{math.MinInt64, math.MaxInt64, math.MinInt32, math.MaxInt32,
 			math.MinInt16, math.MaxInt16, math.MinInt8, math.MaxInt8, -1, 0}, nil)
 		for _, n := range lengths {
-			checkTestKeysMatchesScalar[int64](t, f, types.T_int64, n, math.MinInt64, math.MaxInt64)
-			checkTestKeysMatchesScalar[int32](t, f, types.T_int32, n, math.MinInt32, math.MaxInt32)
-			checkTestKeysMatchesScalar[int16](t, f, types.T_int16, n, math.MinInt16, math.MaxInt16)
-			checkTestKeysMatchesScalar[int8](t, f, types.T_int8, n, math.MinInt8, math.MaxInt8)
+			checkTestKeysMatchesScalar[int64](t, mp, f, types.T_int64, n, math.MinInt64, math.MaxInt64)
+			checkTestKeysMatchesScalar[int32](t, mp, f, types.T_int32, n, math.MinInt32, math.MaxInt32)
+			checkTestKeysMatchesScalar[int16](t, mp, f, types.T_int16, n, math.MinInt16, math.MaxInt16)
+			checkTestKeysMatchesScalar[int8](t, mp, f, types.T_int8, n, math.MinInt8, math.MaxInt8)
 		}
 	}
 }
 
-func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, f *BlockedFilter, oid types.T, n int, lowest, highest T) {
+func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, mp *mpool.MPool, f *BlockedFilter, oid types.T, n int, lowest, highest T) {
 	t.Helper()
 	present := []T{lowest, highest, 0}
 	mixed, all, null := make([]T, n), make([]T, n), func(i int) bool { return i%7 == 3 }
@@ -343,20 +345,25 @@ func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, f *BlockedFilt
 			mixed[i] = all[i]
 		}
 	}
-	mp := mpool.MustNewZero()
 	for _, keys := range [][]T{mixed, all} {
 		want, got := make([]uint8, n), make([]uint8, n)
+		unset := func() []uint8 { // every answer must be written
+			for i := range got {
+				got[i] = 9
+			}
+			return got
+		}
 		blockedFilterTestKeysScalar(f.blocks, keys, want)
-		blockedFilterTestKeys(f.blocks, keys, got)
+		blockedFilterTestKeys(f.blocks, keys, unset())
 		require.Equal(t, want, got)
-		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, nil), got))
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, nil), unset()))
 		require.Equal(t, want, got)
 		for i := range want {
 			if null(i) {
 				want[i] = 0
 			}
 		}
-		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, null), got))
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, null), unset()))
 		require.Equal(t, want, got)
 	}
 }
