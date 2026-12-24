@@ -1,0 +1,27 @@
+drop database if exists func_json_member_of;
+create database func_json_member_of;
+use func_json_member_of;
+select 'a' member of ('["a", "b", "c"]');
+➤ a member of (["a", "b", "c"])[-5,64,0]  𝄀
+1
+select 1 member of ('[1,2,3]'), 4 member of ('[1,2,3]');
+➤ 1 member of ([1,2,3])[-5,64,0]  ¦  4 member of ([1,2,3])[-5,64,0]  𝄀
+1  ¦  0
+select '1' member of ('[1, "1"]'), 1 member of ('["1"]');
+➤ 1 member of ([1, "1"])[-5,64,0]  ¦  1 member of (["1"])[-5,64,0]  𝄀
+1  ¦  0
+select null member of ('[null, 1]'), cast('null' as json) member of ('[null]'), 'x' member of (null), 'null' member of ('[null]');
+➤ null member of ([null, 1])[-5,64,0]  ¦  cast(null as json) member of ([null])[-5,64,0]  ¦  x member of (null)[-5,64,0]  ¦  null member of ([null])[-5,64,0]  𝄀
+null  ¦  1  ¦  null  ¦  0
+select 1 member;
+➤ member[-5,64,0]  𝄀
+1
+select cast('2024' as year) member of ('[2024]'), cast('2024' as year) member of ('["2024"]');
+➤ cast(2024 as year) member of ([2024])[-5,64,0]  ¦  cast(2024 as year) member of (["2024"])[-5,64,0]  𝄀
+1  ¦  0
+select 1 member of (cast('[1]' as binary(3)));
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select null member of (cast('[1]' as binary(3))) as lhs_null, 1 member of (cast(null as binary(3))) as rhs_null;
+➤ lhs_null[-5,64,0]  ¦  rhs_null[-5,64,0]  𝄀
+null  ¦  null
+drop database func_json_member_of;
