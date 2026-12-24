@@ -6459,6 +6459,12 @@ func (builder *QueryBuilder) coalesceGeneratedColIgnoreFillRefs(
 			return expr, nil
 		}
 		ref := DeepCopyExpr(expr)
+		// coalesce has no ENUM overload: it would return the index number,
+		// while the expression around the reference was bound to the ENUM
+		// type (#35858). Both values are stored values of this ENUM.
+		if isEnumPlanType(&col.Typ) && isEnumPlanType(&constExpr.Typ) {
+			return enumIgnoreFillExpr(ref, constExpr, col.Typ), nil
+		}
 		return BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce",
 			[]*plan.Expr{ref, constExpr})
 	case *plan.Expr_F:
