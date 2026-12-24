@@ -1,0 +1,198 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/stretchr/testify/require"
+)
+
+func schemaJSONCastCalls(t *testing.T, expr *Expr) []*Expr {
+	t.Helper()
+	var calls []*Expr
+	require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
+		id, _ := function.DecodeOverloadID(node.GetF().GetFunc().GetObj())
+		if id == function.CAST && node.Typ.Id == int32(types.T_json) {
+			calls = append(calls, node)
+		}
+		return nil
+	}))
+	return calls
+}
+
+func requireSchemaJSONCastSlots(t *testing.T, expr *Expr, want ...int32) {
+	t.Helper()
+	calls := schemaJSONCastCalls(t, expr)
+	require.Len(t, calls, len(want))
+	for i, call := range calls {
+		_, slot := function.DecodeOverloadID(call.GetF().GetFunc().GetObj())
+		require.Equal(t, want[i], slot)
+	}
+}
+
+// Both v4.2.9 and the pre-fix base bound explicit JSON CAST and CONVERT to
+// overload 0. Reproduce that stored function ID independently of the replay
+// binder, retaining the rest of the executable expression.
+func storeReleasedJSONCast(t *testing.T, expr *Expr) {
+	t.Helper()
+	replaced := 0
+	for _, call := range schemaJSONCastCalls(t, expr) {
+		_, slot := function.DecodeOverloadID(call.GetF().Func.Obj)
+		if slot == 1 {
+			call.GetF().Func.Obj = function.EncodeOverloadID(function.CAST, 0)
+			replaced++
+		}
+	}
+	require.Equal(t, 1, replaced)
+}
+
+func TestReleasedJSONCastGeneratedReplay(t *testing.T) {
+	for _, tc := range []struct{ name, cast string }{
+		{"cast", "cast(`a b` as json)"},
+		{"convert", "convert(`a b`, json)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mock := NewMockOptimizer(false)
+			// The generated JSON column also requires an implicit assignment
+			// cast, exercising the fresh plan containing both overloads.
+			sql := "create table p_json (id int primary key, `a b` varchar(16), " +
+				"g json as (concat('[', json_length(" + tc.cast + "), ']')) stored) " +
+				"partition by hash(id) partitions 2"
+			built, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			source := built.GetDdl().GetCreateTable().GetTableDef()
+			source.Createsql = sql
+			source.TableType = catalog.SystemOrdinaryRel
+			gen := FindColumn(source.Cols, "g").GeneratedCol
+			requireSchemaJSONCastSlots(t, gen.Expr, 0, 1)
+
+			stmt, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			decl := extractGeneratedAttr(create.Defs[2].(*tree.ColumnTableDef))
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, source, create))
+			gen = FindColumn(source.Cols, "g").GeneratedCol
+
+			// Released generated origins omitted identifier quotes. Recovery
+			// must prove the saved executable tree before repairing the text.
+			storeReleasedJSONCast(t, gen.Expr)
+			requireSchemaJSONCastSlots(t, gen.Expr, 0, 0)
+			gen.OriginString = generatedExprSQL(decl.Expr)
+			require.NotContains(t, gen.OriginString, "`")
+			legacyOrigin := gen.OriginString
+			savedExpr := DeepCopyExpr(gen.Expr)
+
+			recovered, err := GeneratedOriginsForSchemaHash(ctx, source, false)
+			require.NoError(t, err)
+			recoveredGen := FindColumn(recovered.Cols, "g").GeneratedCol
+			require.Contains(t, recoveredGen.OriginString, "`a b`")
+			require.True(t, proto.Equal(savedExpr, recoveredGen.Expr))
+			require.Equal(t, legacyOrigin, gen.OriginString)
+
+			legacyHash, err := GeneratedOriginsForSchemaHash(ctx, recovered, true)
+			require.NoError(t, err)
+			require.Equal(t, legacyOrigin, FindColumn(legacyHash.Cols, "g").GeneratedCol.OriginString)
+
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, recovered, create))
+			create.InheritedGenerated = tree.InheritedGenerated(recovered)
+			create.PartitionOption.PartBy.Num = 4
+			replayed, err := BuildPlan(mock.CurrentContext(), create, false)
+			require.NoError(t, err)
+			replayedGen := FindColumn(replayed.GetDdl().GetCreateTable().GetTableDef().Cols, "g").GeneratedCol
+			require.True(t, proto.Equal(savedExpr, replayedGen.Expr))
+		})
+	}
+}
+
+func TestAlterModifyPreservesSchemaJSONCastOverloads(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		slot int32
+	}{
+		{"released", 0},
+		{"fresh", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			const sql = "create table source_t (id int primary key, s int, c int, " +
+				"g json as (concat('[', json_length(cast(s as json)), ']')) stored, " +
+				"constraint keep_rule check (json_length(convert(c, json)) >= 0))"
+			built, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			source := built.GetDdl().GetCreateTable().GetTableDef()
+			source.Createsql = sql
+			source.TableType = catalog.SystemOrdinaryRel
+			source.TblId = 817
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+			}
+			gen := FindColumn(source.Cols, "g").GeneratedCol
+			check := source.Checks[0]
+			requireSchemaJSONCastSlots(t, gen.Expr, 0, 1)
+			requireSchemaJSONCastSlots(t, check.Check, 1)
+			if tc.slot == 0 {
+				storeReleasedJSONCast(t, gen.Expr)
+				storeReleasedJSONCast(t, check.Check)
+			}
+			genBefore, checkBefore := DeepCopyExpr(gen.Expr), DeepCopyExpr(check.Check)
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+
+			// CHANGE supports retyping a generated column's input while
+			// MODIFY supports retyping a CHECK-only input.
+			alterPlan, err := runOneStmt(mock, t,
+				"alter table source_t algorithm=copy, change column s s bigint, modify column c bigint")
+			require.NoError(t, err)
+			alter := alterPlan.GetDdl().GetAlterTable()
+			target := alter.CopyTableDef
+			require.EqualValues(t, types.T_int64, FindColumn(target.Cols, "s").Typ.Id)
+			require.EqualValues(t, types.T_int64, FindColumn(target.Cols, "c").Typ.Id)
+			targetGen := FindColumn(target.Cols, "g").GeneratedCol
+			requireSchemaJSONCastSlots(t, targetGen.Expr, 0, tc.slot)
+			requireSchemaJSONCastSlots(t, target.Checks[0].Check, tc.slot)
+			for _, bound := range []*Expr{targetGen.Expr, target.Checks[0].Check} {
+				calls := schemaJSONCastCalls(t, bound)
+				operand := calls[len(calls)-1].GetF().Args[0]
+				require.NotNil(t, operand.GetCol())
+				require.EqualValues(t, types.T_int64, operand.Typ.Id)
+			}
+
+			// Reopen the replacement CREATE with the final inherited catalog
+			// expressions, as the ALTER COPY executor does.
+			stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			create.InheritedGenerated = tree.InheritedGeneratedForReplay(target)
+			create.InheritedChecks = tree.InheritedChecks(target)
+			reopened, err := BuildPlan(mock.CurrentContext(), create, false)
+			require.NoError(t, err)
+			table := reopened.GetDdl().GetCreateTable().GetTableDef()
+			require.True(t, proto.Equal(targetGen.Expr, FindColumn(table.Cols, "g").GeneratedCol.Expr))
+			require.True(t, proto.Equal(target.Checks[0].Check, table.Checks[0].Check))
+			require.True(t, proto.Equal(genBefore, gen.Expr))
+			require.True(t, proto.Equal(checkBefore, check.Check))
+		})
+	}
+}

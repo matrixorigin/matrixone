@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1206,6 +1207,43 @@ func TestDedupBuildKeepLastMarksConflictBucketForDiscardedFanout(t *testing.T) {
 	require.False(t, out.Vecs[1].IsNull(2))
 	oldPks := vector.MustFixedColNoTypeCheck[int32](out.Vecs[1])[:out.RowCount()]
 	require.ElementsMatch(t, []int32{1, 2}, []int32{oldPks[1], oldPks[2]})
+}
+
+func TestDedupUpdateRetainsOnlyReleasedZeroSigns(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	for _, action := range []plan.Node_OnDuplicateAction{plan.Node_FAIL, plan.Node_IGNORE} {
+		hb := newTestHashmapBuilder(t)
+		hb.IsDedup = true
+		hb.OnDuplicateAction = action
+		typ := types.T_float64.ToType()
+		require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, typ)}, 1, -1, []int32{1, 2}, proc))
+		// A swap releases -0 for a different row. IGNORE may only release
+		// the candidate's own key, so it cannot make this exclusion.
+		input := batch.New([]string{"new", "old", "stored"})
+		for i, values := range [][]float64{{1, 0}, {0, 1}, {math.Copysign(0, -1), 1}} {
+			input.Vecs[i] = vector.NewVec(typ)
+			require.NoError(t, vector.AppendFixedList(input.Vecs[i], values, nil, proc.Mp()))
+		}
+		input.SetRowCount(2)
+		require.NoError(t, hb.CopyBuildBatch(input, proc))
+		hb.InputBatchRowCount = input.RowCount()
+		input.Clean(proc.Mp())
+		require.NoError(t, hb.BuildHashmap(false, false, false, proc))
+		jm := hb.GetJoinMap(proc.Mp())
+		jm.IncRef(1)
+		hb.Reset(proc, false)
+		if action == plan.Node_FAIL {
+			require.NotNil(t, jm.DeletedZeroKeys)
+			require.Equal(t, 1, jm.DeletedZeroKeys.Length())
+			require.True(t, math.Signbit(types.DecodeFloat64(jm.DeletedZeroKeys.GetBytesAt(0))))
+		} else {
+			require.Nil(t, jm.DeletedZeroKeys)
+		}
+		jm.Free()
+		hb.Free(proc)
+		require.Zero(t, proc.Mp().CurrNB())
+	}
 }
 
 func TestDedupBuildIgnoreOnlyMarksCandidateOwnOldKey(t *testing.T) {

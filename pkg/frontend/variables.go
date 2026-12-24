@@ -2572,6 +2572,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableIntType("max_digest_length", 0, 1048576, false),
 		Default:           int64(1024),
 	},
+	"warning_count": {
+		Name:              "warning_count",
+		Scope:             ScopeSession,
+		Dynamic:           false,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableUintType("warning_count", 0, math.MaxUint64),
+		Default:           uint64(0),
+	},
 	"max_error_count": {
 		Name:              "max_error_count",
 		Scope:             ScopeBoth,

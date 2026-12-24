@@ -27,9 +27,8 @@ import (
 )
 
 // Issue #34329: INSERT ... SELECT ... ORDER BY ... ON DUPLICATE KEY UPDATE
-// lifts a folded column default into the final projection. The literal
-// executor returns VARCHAR(65535) (or a float without the column scale) while
-// the plan keeps the column type, and the source check rejected the batch.
+// can lift a folded default with generic metadata into a projection
+// whose plan still carries the declared column type.
 func TestODKUSourceAcceptsFoldedConstantDefaults(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ref := func(pos int32, typ plan.Type) *plan.Expr {

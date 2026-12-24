@@ -27,6 +27,94 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		exec := func(q string) { _, err := db.ExecContext(ctx, q); require.NoError(t, err, q) }
+		exec("create database prefix_headers")
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanup, "drop database if exists prefix_headers")
+			require.NoError(t, err)
+		}()
+		exec("use prefix_headers")
+		exec("create table demo_index_log(i int) partition by hash(i) partitions 2")
+		exec("create table demo_index_plain(i int, key idx(i))")
+		for name, want := range map[string]int{"demo_index_log": 2, "demo_index_plain": 1, "__mo_index_": 0} {
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema='prefix_headers' and left(table_name,?)=?", len(name), name).Scan(&count))
+			require.Equal(t, want, count, name)
+		}
+		for i, sep := range []string{"", " "} {
+			name := fmt.Sprintf("view%d", i)
+			exec("CREATE VIEW `" + name + "`" + sep + "AS SELECT i AS k FROM demo_index_plain WITH LOCAL CHECK OPTION")
+			var def string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def))
+			require.Equal(t, "SELECT i AS k FROM demo_index_plain", def)
+		}
+		for i, tc := range []struct{ suffix, want string }{
+			{" -- WITH LOCAL CHECK OPTION\n;", "NONE"},
+			{" WITH /*policy*/ LOCAL CHECK OPTION", "LOCAL"},
+			{" # WITH CHECK OPTION\n;", "NONE"},
+		} {
+			name := fmt.Sprintf("comment%d", i)
+			body := "SELECT i FROM demo_index_plain WHERE '/*text*/'='/*text*/'"
+			exec("CREATE VIEW " + name + " AS " + body + tc.suffix)
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, tc.want, option)
+			require.Equal(t, body, def)
+		}
+		exec("create table string_filter(i int, code varchar(20))")
+		// The reader's mode differs from the creator's. A backslash is the
+		// final character of the string, not an escape for the closing quote.
+		body := `SELECT i FROM string_filter WHERE code='a\'`
+		exec("set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec("CREATE VIEW real_option AS " + body + " WITH /*policy*/ LOCAL CHECK OPTION")
+		exec("CREATE VIEW fake_option AS " + body + " -- WITH LOCAL CHECK OPTION\n;")
+		exec("CREATE VIEW slash_option AS " + body + " // WITH CHECK OPTION\n;")
+		exec("set sql_mode=''")
+		for _, tc := range []struct{ name, want string }{
+			{"real_option", "LOCAL"}, {"fake_option", "NONE"}, {"slash_option", "NONE"},
+		} {
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", tc.name).Scan(&def, &option))
+			require.Equal(t, tc.want, option, tc.name)
+			require.Equal(t, body, def, tc.name)
+		}
+		for j, gap := range []string{"", " "} {
+			name := fmt.Sprintf("literal%d", j)
+			body := "SELECT i FROM string_filter WHERE code='active'"
+			exec("CREATE VIEW " + name + " AS " + body + gap + "WITH LOCAL CHECK OPTION")
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+			require.Equal(t, "LOCAL", option, name)
+			require.Equal(t, body, def, name)
+		}
+
+		exec("set sql_mode='ANSI_QUOTES'")
+		for i, quote := range []string{"\x60", `"`} {
+			for j, gap := range []string{"", " "} {
+				name := fmt.Sprintf("quoted%d%d", i, j)
+				body := "SELECT i AS k FROM " + quote + "demo_index_plain" + quote
+				exec("CREATE VIEW " + quote + name + quote + gap + "AS " + body + gap + "WITH LOCAL CHECK OPTION")
+				var def, option string
+				require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", name).Scan(&def, &option))
+				require.Equal(t, "LOCAL", option, name)
+				require.Equal(t, body, def, name)
+			}
+		}
+	})
+}
+
 func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
@@ -47,7 +135,7 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 			{"ILIKE", "show variables where value ilike '%matrixone%' and variable_name = 'version_comment'", [][][]string{{{"version_comment", "MatrixOne"}}}},
 			{"collation", "show collation where Charset = 'utf8mb4' and Collation like '%bin%'", [][][]string{{
 				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
-				{"utf8mb4_bin", "utf8mb4", "46", "YES", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
 			}}},
 			{"empty result", "show variables where variable_name like 'system%' and variable_name != 'system_time_zone'", [][][]string{nil}},
 			{"multi statement", "select 1; show variables where variable_name like 'version_comm%'; select 2; show variables where variable_name like 'version_comm%'", [][][]string{{{"1"}}, {{"version_comment", "MatrixOne"}}, {{"2"}}, {{"version_comment", "MatrixOne"}}}},
@@ -87,6 +175,74 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 				require.NoError(t, rows.Err())
 				require.Equal(t, len(tc.want), resultSet)
 			})
+		}
+	})
+}
+
+func TestExplicitRangeCollation(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set names utf8mb4 collate utf8mb4_bin")
+		require.NoError(t, err)
+		t.Run("scalar subquery in selective range", func(t *testing.T) {
+			for _, stmt := range []string{"create database range_subqueries", "create table range_subqueries.t(n int)", "insert into range_subqueries.t values (2),(5)"} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err)
+			}
+			defer conn.ExecContext(ctx, "drop database range_subqueries")
+			rows, err := conn.QueryContext(ctx, `select n,
+ case when n>0 then (select max(n) from range_subqueries.t) not between 2 and 10 else false end,
+ (select max(n) from range_subqueries.t) not between 2 and 10
+ from range_subqueries.t order by n`)
+			require.NoError(t, err)
+			defer rows.Close()
+			for _, want := range []int{2, 5} {
+				require.True(t, rows.Next())
+				var n, conditional, plain int
+				require.NoError(t, rows.Scan(&n, &conditional, &plain))
+				require.Equal(t, []int{want, 0, 0}, []int{n, conditional, plain})
+			}
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		})
+		for _, tc := range []struct {
+			sql  string
+			want int
+		}{
+			{"(select max(n) from (select 2 n union all select 5) t) not between (select min(n) from (select 2 n union all select 5) t) and 10", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_bin and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_bin and 'b'", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_general_ci and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_general_ci and 'b'", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_unicode_ci and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_unicode_ci and 'b'", 0},
+			{"'a\t' < 'a ' collate utf8mb4_unicode_ci", 1},
+			{"'a\u00a0' = 'a ' collate utf8mb4_unicode_ci", 1},
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c'", 1},
+			{"'Z' between lower('a' collate utf8mb4_unicode_ci) and 'c'", 0},
+			{"'Z' not between lower('a' collate utf8mb4_unicode_ci) and 'c'", 1},
+			{"'B' not between 'a' and lower('C' collate utf8mb4_unicode_ci)", 0},
+			{"('B' not between null and lower('C' collate utf8mb4_unicode_ci)) is null", 1},
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c'", 0},
+			{"'Z' not between null and 'c' collate utf8mb4_unicode_ci", 1},
+			{"('B' not between null and 'c' collate utf8mb4_unicode_ci) is null", 1},
+			{"'A' not between 'b' collate utf8mb4_general_ci and null", 1},
+			{"(null between 'b' collate utf8mb4_general_ci and 'c') is null", 1},
+		} {
+			var got int
+			require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.sql).Scan(&got), tc.sql)
+			require.Equal(t, tc.want, got, tc.sql)
 		}
 	})
 }
@@ -355,6 +511,57 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 			require.ErrorAs(t, err, &sqlErr)
 			require.Equal(t, uint16(moerr.ER_NO_SUCH_TABLE), sqlErr.Number)
 			require.Contains(t, sqlErr.Message, `table "mo_pitr" does not exist`, "a later direct query must use the tenant catalog")
+		}
+	})
+}
+
+func TestShowCollationTextAndPreparedFilters(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		read := func(t *testing.T, rows *sql.Rows) [][7]string {
+			t.Helper()
+			var result [][7]string
+			for rows.Next() {
+				var row [7]string
+				require.NoError(t, rows.Scan(&row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6]))
+				result = append(result, row)
+			}
+			return result
+		}
+		for _, tc := range []struct {
+			query string
+			want  [][7]string
+		}{
+			{"show collation like '%bin' where Charset = 'utf8mb4'", [][7]string{
+				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
+			}},
+			{"show collation where Collation = 'utf8mb4_0900_ai_ci'", [][7]string{
+				{"utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes", "Yes", "0", "NO PAD"},
+			}},
+			{"show collation like '%bin' where Collation = 'utf8mb4_0900_ai_ci'", nil},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				rows, err := db.QueryContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer rows.Close()
+				require.ElementsMatch(t, tc.want, read(t, rows))
+				require.NoError(t, rows.Err())
+				stmt, err := db.PrepareContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				preparedRows, err := stmt.QueryContext(ctx)
+				require.NoError(t, err)
+				defer preparedRows.Close()
+				require.ElementsMatch(t, tc.want, read(t, preparedRows))
+				require.NoError(t, preparedRows.Err())
+			})
 		}
 	})
 }

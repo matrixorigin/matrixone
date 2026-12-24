@@ -12,9 +12,32 @@
 package function
 
 import (
-	"github.com/stretchr/testify/require"
+	"context"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestUnicodeCICharacterLike(t *testing.T) {
+	for _, tc := range []struct {
+		value, pattern string
+		want           bool
+	}{
+		{"ß", "s%", false}, {"ß", "ss", false}, {"ss", "ß", false},
+		{"S", "s%", true}, {"ß", "_", true}, {"ß", "__", false},
+		{"ßßÉ", "%ße", true}, {"ßé", "%se", false}, {"É_", "e!_", true},
+		{"e1", "E!_", false}, {"e ", "E", false}, {"", "%%", true},
+		{"!", "!", true}, {"é%", "E!%", true}, {"aaab", "%a_ab", true},
+	} {
+		got, err := matchUnicodeCI(t.Context(), []byte(tc.value), []byte(tc.pattern), '!', true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "%q LIKE %q", tc.value, tc.pattern)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := matchUnicodeCI(ctx, []byte("a"), []byte("%"), '!', false)
+	require.ErrorIs(t, err, context.Canceled)
+}
 
 func TestUnicodeCIWeightStrings(t *testing.T) {
 	for _, pair := range [][2]string{{"café", "CAFE"}, {"café", "Café"}, {"straße", "STRASSE"}} {

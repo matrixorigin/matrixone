@@ -151,7 +151,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	}
 
 	switch node.NodeType {
-	case plan.Node_PRE_INSERT_UK:
+	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
 		// Ordered actions consume every input row before producing the final
 		// image. A predicate on that image cannot filter attempted actions.
 		childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)

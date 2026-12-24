@@ -35,11 +35,6 @@ const (
 	DefaultPackerSize = 4096
 )
 
-var SerialWithCompacted = serialWithCompacted
-var SerialWithoutCompacted = serialWithoutCompacted
-var CompactSingleIndexCol = compactSingleIndexCol
-var CompactPrimaryCol = compactPrimaryCol
-
 type PackerList struct {
 	ps []*types.Packer
 }
@@ -100,95 +95,90 @@ func IsIndexTableName(tableName string) bool {
 	return false // Not an index table name
 }
 
-// BuildUniqueKeyBatch used in test to validate
-// serialWithCompacted(), compactSingleIndexCol() and compactPrimaryCol()
-func BuildUniqueKeyBatch(
-	vecs []*vector.Vector,
-	attrs []string,
-	parts []string,
-	originTablePrimaryKey string,
-	proc *process.Process,
-	packers *PackerList,
-) (*batch.Batch, int, error) {
-	var (
-		b               *batch.Batch
-		err             error
-		isCompoundIndex bool
-		bitMap          *nulls.Nulls
-	)
-
-	if originTablePrimaryKey == "" {
-		b = &batch.Batch{
-			Attrs: make([]string, 1),
-			Vecs:  make([]*vector.Vector, 1),
+// BuildIndexBatch writes the index key, owner and optional old index RowID.
+// Only a compound secondary index encodes NULL parts instead of dropping rows.
+func BuildIndexBatch(
+	input, output *batch.Batch, columns []int32, pkPos int,
+	packers *PackerList, unique bool, proc *process.Process,
+) error {
+	if len(columns) == 0 {
+		return moerr.NewInternalError(proc.Ctx, "missing index key columns")
+	}
+	key := input.Vecs[columns[0]]
+	var removed *nulls.Nulls
+	src := [3]*vector.Vector{key, input.Vecs[pkPos]}
+	if len(output.Vecs) == 3 {
+		src[2] = input.Vecs[len(input.Vecs)-1]
+	}
+	start := 0
+	if len(columns) == 1 {
+		removed = key.GetNulls()
+		if key.IsConstNull() {
+			// A constant NULL has no per-row bitmap.
+			output.SetRowCount(0)
+			return nil
 		}
-		b.Attrs[0] = catalog.IndexTableIndexColName
 	} else {
-		b = &batch.Batch{
-			Attrs: make([]string, 2),
-			Vecs:  make([]*vector.Vector, 2),
-		}
-		b.Attrs[0] = catalog.IndexTableIndexColName
-		b.Attrs[1] = catalog.IndexTablePrimaryColName
-	}
-	if len(parts) > 1 {
-		isCompoundIndex = true
-	}
-	if isCompoundIndex {
-		cIndexVecMap := make(map[string]*vector.Vector)
-		for num, attrName := range attrs {
-			for _, name := range parts {
-				if attrName == name {
-					cIndexVecMap[name] = vecs[num]
-				}
+		parts := make([]*vector.Vector, len(columns))
+		for i, pos := range columns {
+			parts[i] = input.Vecs[pos]
+			if unique && parts[i].IsConstNull() {
+				output.SetRowCount(0)
+				return nil
 			}
 		}
-		vs := make([]*vector.Vector, 0)
-		for _, part := range parts {
-			v := cIndexVecMap[part]
-			vs = append(vs, v)
+		serialize := serialWithoutCompacted
+		if unique {
+			serialize = serialWithCompacted
 		}
-		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
-		bitMap, err = serialWithCompacted(vs, b.Vecs[0], proc, packers, DefaultPackerSize)
-	} else {
-		var vec *vector.Vector
-		for i, name := range attrs {
-			if parts[0] == name {
-				vec = vecs[i]
-				break
-			}
+		var err error
+		removed, err = serialize(parts, output.Vecs[0], proc, packers, DefaultPackerSize)
+		if err != nil {
+			return err
 		}
-		b.Vecs[0] = vector.NewVec(*vec.GetType())
-		bitMap, err = compactSingleIndexCol(vec, b.Vecs[0], proc)
+		// Serialization already emitted the surviving keys.
+		start = 1
 	}
-
-	if len(b.Attrs) > 1 {
-		var vec *vector.Vector
-		for i, name := range attrs {
-			if originTablePrimaryKey == name {
-				vec = vecs[i]
-			}
+	if err := compactIndexColumns(src[start:len(output.Vecs)], output.Vecs[start:], removed, proc); err != nil {
+		return err
+	}
+	rows := output.Vecs[0].Length()
+	for _, v := range output.Vecs[1:] {
+		if v.Length() != rows {
+			return moerr.NewInternalError(proc.Ctx, "misaligned index batch")
 		}
-		b.Vecs[1] = vector.NewVec(*vec.GetType())
-		err = compactPrimaryCol(vec, nil, bitMap, proc)
 	}
-
-	if err != nil {
-		b.Clean(proc.Mp())
-		return nil, -1, err
-	}
-	b.SetRowCount(b.Vecs[0].Length())
-	return b, b.RowCount(), nil
+	output.SetRowCount(rows)
+	return nil
 }
 
-// SerialWithCompacted have a similar function named Serial
-// SerialWithCompacted function is used by BuildUniqueKeyBatch
-// when vs have null value, the function will ignore the row in
-// the vs
-// for example:
-// input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
-// result vec is [serial(1, 2, 3), serial(1, 2, 3)]
-// result bitmap is [2]
+// Apply one selection to every column. Union appends into the caller's
+// vectors and preserves physical values, including the sign of zero.
+func compactIndexColumns(src, dst []*vector.Vector, removed *nulls.Nulls, proc *process.Process) error {
+	if removed.IsEmpty() {
+		for i, v := range src {
+			if err := dst[i].UnionBatch(v, 0, v.Length(), nil, proc.Mp()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	sels := vector.GetSels()
+	for i := 0; i < src[0].Length(); i++ {
+		if !removed.Contains(uint64(i)) {
+			sels = append(sels, int64(i))
+		}
+	}
+	defer vector.PutSels(sels)
+	for i, v := range src {
+		if err := dst[i].Union(v, sels, proc.Mp()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Unique indexes omit a row if any key part is NULL.
 func serialWithCompacted(
 	vs []*vector.Vector,
 	vec *vector.Vector,
@@ -559,14 +549,7 @@ func serialWithCompacted(
 	return bitMap, err
 }
 
-// serialWithoutCompacted is similar to serialWithCompacted and builtInSerial
-// serialWithoutCompacted function is used by Secondary Index to support rows containing null entries
-// for example:
-// input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
-// result vec is [serial(1, 2, 3), serial(1, 2, null), serial(1, 2, 3)]
-// result bitmap is [] (empty)
-// Here we are keeping the same function signature of serialWithCompacted so that we can duplicate the same code of
-// `preinsertunique` in `preinsertsecondaryindex`
+// Secondary indexes retain NULL parts in the encoded tuple.
 func serialWithoutCompacted(
 	vs []*vector.Vector,
 	vec *vector.Vector,
@@ -574,11 +557,6 @@ func serialWithoutCompacted(
 	packers *PackerList,
 	packerSize uint64,
 ) (*nulls.Nulls, error) {
-	if len(vs) == 0 {
-		// return empty bitmap
-		return new(nulls.Nulls), nil
-	}
-
 	rowCount := vs[0].Length()
 	if rowCount > cap(packers.ps) {
 		packers.Free()
@@ -606,463 +584,6 @@ func serialWithoutCompacted(
 	}
 
 	return new(nulls.Nulls), nil
-}
-
-func compactSingleIndexCol(
-	v *vector.Vector,
-	vec *vector.Vector,
-	proc *process.Process,
-) (*nulls.Nulls, error) {
-	var err error
-
-	hasNull := v.HasNull()
-	if !hasNull {
-		err = vector.GetUnionAllFunction(*v.GetType(), proc.GetMPool())(vec, v)
-		return v.GetNulls(), err
-	}
-	length := v.Length()
-	switch v.GetType().Oid {
-	case types.T_bool:
-		s := vector.MustFixedColNoTypeCheck[bool](v)
-		ns := make([]bool, 0, length)
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_bit:
-		s := vector.MustFixedColNoTypeCheck[uint64](v)
-		ns := make([]uint64, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int8:
-		s := vector.MustFixedColNoTypeCheck[int8](v)
-		ns := make([]int8, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int16:
-		s := vector.MustFixedColNoTypeCheck[int16](v)
-		ns := make([]int16, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int32:
-		s := vector.MustFixedColNoTypeCheck[int32](v)
-		ns := make([]int32, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int64:
-		s := vector.MustFixedColNoTypeCheck[int64](v)
-		ns := make([]int64, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint8:
-		s := vector.MustFixedColNoTypeCheck[uint8](v)
-		ns := make([]uint8, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint16:
-		s := vector.MustFixedColNoTypeCheck[uint16](v)
-		ns := make([]uint16, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint32:
-		s := vector.MustFixedColNoTypeCheck[uint32](v)
-		ns := make([]uint32, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		vec = vector.NewVec(*v.GetType())
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint64:
-		s := vector.MustFixedColNoTypeCheck[uint64](v)
-		ns := make([]uint64, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_float32:
-		s := vector.MustFixedColNoTypeCheck[float32](v)
-		ns := make([]float32, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_float64:
-		s := vector.MustFixedColNoTypeCheck[float64](v)
-		ns := make([]float64, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		vec = vector.NewVec(*v.GetType())
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_date:
-		s := vector.MustFixedColNoTypeCheck[types.Date](v)
-		ns := make([]types.Date, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		vec = vector.NewVec(*v.GetType())
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_time:
-		s := vector.MustFixedColNoTypeCheck[types.Time](v)
-		ns := make([]types.Time, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_datetime:
-		s := vector.MustFixedColNoTypeCheck[types.Datetime](v)
-		ns := make([]types.Datetime, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_timestamp:
-		s := vector.MustFixedColNoTypeCheck[types.Timestamp](v)
-		ns := make([]types.Timestamp, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_enum:
-		s := vector.MustFixedColNoTypeCheck[types.Enum](v)
-		ns := make([]types.Enum, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_year:
-		s := vector.MustFixedColNoTypeCheck[types.MoYear](v)
-		ns := make([]types.MoYear, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal64:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal64](v)
-		ns := make([]types.Decimal64, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal128:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal128](v)
-		ns := make([]types.Decimal128, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal256:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal256](v)
-		ns := make([]types.Decimal256, 0, len(s))
-		for i, b := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_json, types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob,
-		types.T_array_float32, types.T_array_float64:
-		s, area := vector.MustVarlenaRawData(v)
-		ns := make([][]byte, 0, len(s))
-		for i := range s {
-			if !nulls.Contains(v.GetNulls(), uint64(i)) {
-				ns = append(ns, s[i].GetByteSlice(area))
-			}
-		}
-		err = vector.AppendBytesList(vec, ns, nil, proc.Mp())
-	}
-	return v.GetNulls(), err
-}
-
-func compactPrimaryCol(
-	v *vector.Vector,
-	vec *vector.Vector,
-	bitMap *nulls.Nulls,
-	proc *process.Process,
-) error {
-	var err error
-
-	if bitMap.IsEmpty() {
-		err = vector.GetUnionAllFunction(*v.GetType(), proc.GetMPool())(vec, v)
-		return err
-	}
-	length := v.Length()
-	switch v.GetType().Oid {
-	case types.T_bool:
-		s := vector.MustFixedColNoTypeCheck[bool](v)
-		ns := make([]bool, 0, length)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_bit:
-		s := vector.MustFixedColNoTypeCheck[uint64](v)
-		ns := make([]uint64, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int8:
-		s := vector.MustFixedColNoTypeCheck[int8](v)
-		ns := make([]int8, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int16:
-		s := vector.MustFixedColNoTypeCheck[int16](v)
-		ns := make([]int16, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int32:
-		s := vector.MustFixedColNoTypeCheck[int32](v)
-		ns := make([]int32, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_int64:
-		s := vector.MustFixedColNoTypeCheck[int64](v)
-		ns := make([]int64, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint8:
-		s := vector.MustFixedColNoTypeCheck[uint8](v)
-		ns := make([]uint8, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint16:
-		s := vector.MustFixedColNoTypeCheck[uint16](v)
-		ns := make([]uint16, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint32:
-		s := vector.MustFixedColNoTypeCheck[uint32](v)
-		ns := make([]uint32, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_uint64:
-		s := vector.MustFixedColNoTypeCheck[uint64](v)
-		ns := make([]uint64, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_float32:
-		s := vector.MustFixedColNoTypeCheck[float32](v)
-		ns := make([]float32, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_float64:
-		s := vector.MustFixedColNoTypeCheck[float64](v)
-		ns := make([]float64, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_date:
-		s := vector.MustFixedColNoTypeCheck[types.Date](v)
-		ns := make([]types.Date, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_time:
-		s := vector.MustFixedColNoTypeCheck[types.Time](v)
-		ns := make([]types.Time, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_datetime:
-		s := vector.MustFixedColNoTypeCheck[types.Datetime](v)
-		ns := make([]types.Datetime, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_timestamp:
-		s := vector.MustFixedColNoTypeCheck[types.Timestamp](v)
-		ns := make([]types.Timestamp, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_enum:
-		s := vector.MustFixedColNoTypeCheck[types.Enum](v)
-		ns := make([]types.Enum, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_year:
-		s := vector.MustFixedColNoTypeCheck[types.MoYear](v)
-		ns := make([]types.MoYear, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal64:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal64](v)
-		ns := make([]types.Decimal64, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal128:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal128](v)
-		ns := make([]types.Decimal128, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_decimal256:
-		s := vector.MustFixedColNoTypeCheck[types.Decimal256](v)
-		ns := make([]types.Decimal256, 0)
-		for i, b := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, b)
-			}
-		}
-		err = vector.AppendFixedList(vec, ns, nil, proc.Mp())
-	case types.T_json, types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob,
-		types.T_array_float32, types.T_array_float64:
-		s, area := vector.MustVarlenaRawData(v)
-		ns := make([][]byte, 0, len(s))
-		for i := range s {
-			if !nulls.Contains(bitMap, uint64(i)) {
-				ns = append(ns, s[i].GetByteSlice(area))
-			}
-		}
-		err = vector.AppendBytesList(vec, ns, nil, proc.Mp())
-	}
-	return err
-}
-
-// CompactRowIdCol copies the Rowids whose input positions are not present in
-// bitMap. Callers keep the empty-bitmap path on UnionBatch so the common case
-// remains a bulk copy.
-func CompactRowIdCol(
-	v *vector.Vector,
-	vec *vector.Vector,
-	bitMap *nulls.Nulls,
-	proc *process.Process,
-) error {
-	sels := vector.GetSels()
-	for i := 0; i < v.Length(); i++ {
-		if !nulls.Contains(bitMap, uint64(i)) {
-			sels = append(sels, int64(i))
-		}
-	}
-	err := vec.Union(v, sels, proc.Mp())
-	vector.PutSels(sels)
-	return err
 }
 
 func XXHashVectors(vs []*vector.Vector,

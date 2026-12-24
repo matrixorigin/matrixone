@@ -302,19 +302,19 @@ select json_contains('{"a":"x"}', '"x"', '$.a');
 ➤ json_contains({"a":"x"}, "x", $.a)[-5,64,0]  𝄀
 1
 select json_contains('{"a":"x"}', 'x', '$.a');
-invalid argument json_contains, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 2 to function json_contains: invalid JSON document.
 select json_contains('invalid', '1');
-invalid argument json_contains, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 1 to function json_contains: invalid JSON document.
 select json_contains('{"a":1}', 'invalid');
-invalid argument json_contains, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 2 to function json_contains: invalid JSON document.
 select json_contains('{"a":1}', '1', '');
-invalid argument json_contains, bad value invalid path expression
+Invalid JSON path expression.
 select json_contains('{"a":[1,2]}', '1', '$.a[*]');
-invalid argument json_contains, bad value invalid path expression
+In this situation, path expressions may not contain the * and ** tokens or an array range.
 select json_contains('{"a":{"b":1}}', '1', '$**.b');
-invalid argument json_contains, bad value invalid path expression
+In this situation, path expressions may not contain the * and ** tokens or an array range.
 select json_contains(cast('{"a":1}' as json), '1', '$.*');
-invalid argument json_contains, bad value invalid path expression
+In this situation, path expressions may not contain the * and ** tokens or an array range.
 drop table if exists t_json_contains_varchar;
 create table t_json_contains_varchar (id int, doc varchar(200));
 insert into t_json_contains_varchar values

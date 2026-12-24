@@ -56,7 +56,7 @@ select json_length('[1,2]', null);
 ➤ json_length([1,2], null)[-5,64,0]  𝄀
 null
 select json_length('invalid');  -- should error
-invalid input: json text invalid
+Data truncation: Invalid JSON text in argument 1 to function json_length: invalid JSON document.
 select json_length(json_array(1, 2, 3));
 ➤ json_length(json_array(1, 2, 3))[-5,64,0]  𝄀
 3

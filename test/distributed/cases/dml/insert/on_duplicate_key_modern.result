@@ -399,7 +399,12 @@ drop table if exists t_odku_fk_uk_parent;
 
 drop table if exists t_odku_float_identity;
 create table t_odku_float_identity(id double primary key, u int unique, v int);
+set @odku_saved_hints=@@optimizer_hints;
+set session optimizer_hints='skipDedup=1';
 insert into t_odku_float_identity values(cast('-0' as double),10,100),(cast('0' as double),20,200);
+set session optimizer_hints=@odku_saved_hints;
+insert into t_odku_float_identity values(0,30,300);
+Duplicate entry '0' for key 'id'
 select u, v from t_odku_float_identity order by u;
 ➤ u[4,32,0]  ¦  v[4,32,0]  𝄀
 10  ¦  100  𝄀

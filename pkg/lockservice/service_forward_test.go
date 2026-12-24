@@ -62,6 +62,42 @@ func TestForwardLock(t *testing.T) {
 	)
 }
 
+func TestForwardLockRecordsProxySharedCohort(t *testing.T) {
+	runLockServiceTests(t, []string{"s1"}, func(_ *lockTableAllocator, services []*service) {
+		s := services[0]
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		const tableID = uint64(501)
+		_, err := s.getLockTableWithCreate(ctx, 0, tableID, nil, pb.Sharding_None)
+		require.NoError(t, err)
+		bind := s.tableGroups.get(0, tableID).getBind()
+		txnID := []byte("forwarded-proxy-shared")
+		req := &pb.Request{
+			Method:    pb.Method_ForwardLock,
+			LockTable: bind,
+			Lock: pb.LockRequest{
+				TxnID:       txnID,
+				ServiceID:   "source",
+				Rows:        [][]byte{{1}},
+				Options:     newTestRowSharedOptions(),
+				ProxyShared: true,
+			},
+		}
+		resp := acquireResponse()
+		defer releaseResponse(resp)
+		cs := &testClientSession{ctx: ctx}
+		s.handleForwardLock(ctx, nil, req, resp, cs)
+		require.True(t, cs.writeCalled)
+		require.NoError(t, resp.UnwrapError())
+		txn := s.activeTxnHolder.getActiveTxn(txnID, false, "")
+		require.NotNil(t, txn)
+		txn.Lock()
+		require.True(t, txn.representsReaders(), "forwarded proxy evidence must reach the owner before response")
+		txn.Unlock()
+		require.NoError(t, s.Unlock(ctx, txnID, timestamp.Timestamp{}))
+	})
+}
+
 func TestForwardLockUsesEffectiveLockDeadline(t *testing.T) {
 	holderTxn := []byte("holder")
 	waiterTxn := []byte("waiter")
@@ -465,8 +501,11 @@ func TestForwardLockColdBindingObservesCoordinatorFence(t *testing.T) {
 		result, err := mirror.Lock(ctx, cold, rows, control, opts)
 		require.NoError(t, err)
 		defer coordinator.Unlock(context.Background(), control, timestamp.Timestamp{})
-		require.Equal(t, mirror.tableGroups.get(0, cold).getBind(), result.LockedOn)
-		require.Equal(t, coordinator.tableGroups.get(0, cold).getBind(), result.LockedOn)
+		expected := mirror.tableGroups.get(0, cold).getBind()
+		require.Equal(t, expected, coordinator.tableGroups.get(0, cold).getBind())
+		expected.SourceEpoch = alloc.getServiceBinds(coordinator.serviceID).sourceEpoch
+		require.NotZero(t, expected.SourceEpoch)
+		require.Equal(t, expected, result.LockedOn)
 		require.True(t, coordinator.activeTxnHolder.hasRemoteLockBind(mirror.serviceID, result.LockedOn, time.Second))
 	})
 }
@@ -622,6 +661,134 @@ func (c *forwardTestClient) Send(ctx context.Context, req *pb.Request) (*pb.Resp
 	return c.send(ctx, req)
 }
 
+func TestForwardOwnerChangeRefreshesRequesterEpochAfterAllocatorRestart(t *testing.T) {
+	for _, scenario := range []string{"current", "TN changed owner", "coordinator changed owner", "allocator restarted again", "evicted"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := &service{serviceID: "coordinator", logger: getLogger(""),
+				tableGroups: &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}}
+			state := allocatorState{id: "current", version: 301}
+			s.lastAllocatorState.Store(&state)
+			next := pb.LockTable{Valid: true, Table: 273, OriginTable: 273,
+				ServiceID: "new-owner", AllocatorID: state.id, Version: state.version}
+			s.tableGroups.set(0, next.Table, s.createLockTableByBind(next))
+			req := &pb.Request{LockTable: next}
+			req.LockTable.ServiceID, req.LockTable.AllocatorID, req.LockTable.SourceEpoch = "old-owner", "previous", 55
+			req.Lock.ServiceID = "mirror"
+			s.remote.client = &forwardTestClient{send: func(_ context.Context, lookup *pb.Request) (*pb.Response, error) {
+				require.Equal(t, pb.Method_GetBind, lookup.Method)
+				require.Equal(t, req.Lock.ServiceID, lookup.GetBind.ServiceID)
+				require.True(t, lookup.GetBind.WithSourceEpoch)
+				reply := acquireResponse()
+				reply.GetBind = pb.GetBindResponse{LockTable: next, AllocatorID: state.id, AllocatorVersion: state.version}
+				reply.GetBind.LockTable.SourceEpoch = 77
+				// The coordinator can learn of a change after TN built the reply.
+				switch scenario {
+				case "TN changed owner":
+					reply.GetBind.LockTable.Version++
+				case "coordinator changed owner":
+					newer := next
+					newer.Version++
+					newer.ServiceID = "another-owner"
+					require.NoError(t, s.handleBindChangedFromAllocator("forward-lock", next, newer, state, state))
+				case "allocator restarted again":
+					_, accepted := s.observeAllocatorStateWithHoldersFromSnapshot("keepalive",
+						allocatorState{id: "later", version: 400}, state, true, s.tableGroups)
+					require.True(t, accepted)
+				case "evicted":
+					s.ForceRefreshLockTableBinds([]uint64{next.Table}, nil)
+				}
+				return reply, nil
+			}}
+			var resp pb.Response
+			err := s.forwardOwnerChange(t.Context(), &resp, req, next)
+			if scenario == "current" {
+				require.NoError(t, err)
+				next.SourceEpoch = 77
+				require.Equal(t, next, *resp.NewBind)
+				return
+			}
+			require.ErrorIs(t, err, ErrLockTableBindChanged)
+			require.Nil(t, resp.NewBind)
+			require.Empty(t, resp.GetBind.AllocatorID)
+		})
+	}
+}
+
+func TestForwardMirrorLookupLifetime(t *testing.T) {
+	owner := &service{
+		serviceID:       "coordinator",
+		activeTxnHolder: newMapBasedTxnHandler("coordinator", getLogger(""), newFixedSlicePool(32), nil, nil, nil),
+		tableGroups:     &lockTableHolders{holders: make(map[uint32]*lockTableHolder)},
+	}
+	state := allocatorState{id: "current", version: 301}
+	owner.lastAllocatorState.Store(&state)
+	next := pb.LockTable{Valid: true, Table: 273, OriginTable: 273,
+		ServiceID: owner.serviceID, AllocatorID: state.id, Version: state.version}
+	owner.tableGroups.set(0, next.Table, &localLockTable{bind: next})
+	req := &pb.Request{LockTable: next}
+	req.LockTable.AllocatorID, req.LockTable.ServiceID, req.LockTable.SourceEpoch = "old", "previous", 55
+	req.Lock.ServiceID = "mirror"
+
+	// Leave only one slot. A warm refresh must keep that slot for both
+	// lookups, including when the transaction materializes between them.
+	for range maxForwardBindResolvers - 1 {
+		require.NoError(t, owner.acquireForwardBindSlot(t.Context()))
+	}
+	for _, path := range []string{"warm", "owner-change"} {
+		t.Run(path, func(t *testing.T) {
+			req.Lock.TxnID = []byte(path)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls []string
+			owner.remote.client = &forwardTestClient{send: func(rpcCtx context.Context, r *pb.Request) (*pb.Response, error) {
+				require.EqualValues(t, maxForwardBindResolvers, owner.forwardBindResolvers.Load())
+				calls = append(calls, r.GetBind.ServiceID)
+				if r.GetBind.ServiceID == req.Lock.ServiceID {
+					if path == "warm" {
+						owner.activeTxnHolder.getActiveTxn(req.Lock.TxnID, true, "").markFenced()
+					} else {
+						cancel()
+					}
+					select {
+					case <-rpcCtx.Done():
+					case <-time.After(3 * time.Second):
+						t.Fatal("registration lookup ignored cancellation")
+					}
+				}
+				// Simulate a valid reply racing with cancellation.
+				reply := acquireResponse()
+				reply.GetBind = pb.GetBindResponse{LockTable: next, AllocatorID: state.id, AllocatorVersion: state.version}
+				reply.GetBind.LockTable.SourceEpoch = 77
+				return reply, nil
+			}}
+			var out pb.Response
+			if path == "warm" {
+				err := owner.refreshForwardBinding(ctx, &out, req, next, next.Table)
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+				require.Equal(t, []string{owner.serviceID, req.Lock.ServiceID}, calls)
+			} else {
+				require.ErrorIs(t, owner.forwardOwnerChange(ctx, &out, req, next), context.Canceled)
+				require.Equal(t, []string{req.Lock.ServiceID}, calls)
+			}
+			require.Nil(t, out.NewBind)
+			require.EqualValues(t, maxForwardBindResolvers-1, owner.forwardBindResolvers.Load())
+		})
+	}
+
+	require.NoError(t, owner.acquireForwardBindSlot(t.Context()))
+	owner.remote.client = &forwardTestClient{send: func(context.Context, *pb.Request) (*pb.Response, error) {
+		t.Fatal("unexpected TN lookup")
+		return nil, nil
+	}}
+	var out pb.Response
+	req.Lock.TxnID = []byte("overload")
+	require.True(t, moerr.IsMoErrCode(owner.forwardOwnerChange(t.Context(), &out, req, next), moerr.ErrForwardBindBusy))
+	require.Nil(t, out.NewBind)
+	req.LockTable.AllocatorID = state.id
+	require.NoError(t, owner.forwardOwnerChange(t.Context(), &out, req, next))
+	require.Equal(t, req.LockTable.SourceEpoch, out.NewBind.SourceEpoch)
+}
+
 func TestColdForwardBindDistinguishesLookupDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -712,6 +879,8 @@ func TestForwardLockStaleMirrorUsesCoordinatorBinding(t *testing.T) {
 		old, err := mirror.getLockTableWithCreate(ctx, 0, target, rows, pb.Sharding_None)
 		require.NoError(t, err)
 		oldBind := old.getBind()
+		mirrorEpoch := alloc.getServiceBinds(mirror.serviceID).sourceEpoch
+		require.NotZero(t, mirrorEpoch)
 		newBind := oldBind
 		newBind.ServiceID = coordinator.serviceID
 		newBind.Version++
@@ -731,16 +900,21 @@ func TestForwardLockStaleMirrorUsesCoordinatorBinding(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 		require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
 		require.Equal(t, newBind, mirror.tableGroups.get(0, target).getBind())
+		require.Equal(t, mirrorEpoch, cachedSourceEpoch(mirror.tableGroups.get(0, target)),
+			"owner-change reply must preserve the forwarding CN's registration")
 		heldBind := coordinator.tableGroups.get(0, held).getBind()
 		heldBind.Version++
 		coordinator.handleBindChanged(heldBind)
 		_, err = mirror.Lock(ctx, target, rows, id, opts)
 		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
 
+		opts.ForwardTo = ""
 		result, err := mirror.Lock(ctx, target, rows, control, opts)
 		require.NoError(t, err)
 		defer coordinator.Unlock(context.Background(), control, timestamp.Timestamp{})
-		require.Equal(t, newBind, result.LockedOn)
+		expectedResultBind := newBind
+		expectedResultBind.SourceEpoch = mirrorEpoch
+		require.Equal(t, expectedResultBind, result.LockedOn)
 		holder, found, err := coordinator.GetLockHolder(ctx, target, rows[0], opts)
 		require.NoError(t, err)
 		require.True(t, found)
@@ -786,5 +960,36 @@ func TestForwardLockRefreshesAllocatorSnapshotAfterColdResolve(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 		require.Equal(t, refreshed, mirror.allocatorStateSnapshot())
 		require.Equal(t, newBind, mirror.tableGroups.get(0, table).getBind())
+	})
+}
+
+func TestForwardRefreshAfterAllocatorRestartAllowsDirectCommit(t *testing.T) {
+	runLockServiceTests(t, []string{"coordinator", "mirror"}, func(alloc *lockTableAllocator, services []*service) {
+		coordinator, mirror := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		const table = 273
+		rows := [][]byte{{1}}
+		current, err := coordinator.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+		require.NoError(t, err)
+
+		// Only the mirror still has a warm route from the previous TN.
+		old := current.getBind()
+		old.AllocatorID, old.SourceEpoch = "previous-allocator", 77
+		mirror.lastAllocatorState.Store(&allocatorState{id: old.AllocatorID, version: old.Version})
+		mirror.tableGroups.set(0, table, mirror.createLockTableByBind(old))
+		opts := newTestRowExclusiveOptions()
+		opts.ForwardTo = coordinator.serviceID
+		_, err = mirror.Lock(ctx, table, rows, []byte("forward"), opts)
+		require.ErrorIs(t, err, ErrLockTableBindChanged)
+
+		id := []byte("direct")
+		result, err := mirror.Lock(ctx, table, rows, id, newTestRowExclusiveOptions())
+		require.NoError(t, err)
+		defer mirror.Unlock(context.Background(), id, timestamp.Timestamp{})
+		require.NotZero(t, result.LockedOn.SourceEpoch)
+		invalid, err := alloc.Valid(mirror.serviceID, id, []pb.LockTable{result.LockedOn})
+		require.NoError(t, err)
+		require.Empty(t, invalid)
 	})
 }

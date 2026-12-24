@@ -47,6 +47,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 	selectNode *plan.Node,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	ignore bool,
 ) (int32, int32, *plan.Node, error) {
 	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
@@ -70,6 +71,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 			selectNodeTag,
 			oldColName2Idx,
 			newColName2Idx,
+			ignore,
 		)
 		if err != nil {
 			return 0, 0, nil, err
@@ -202,14 +204,7 @@ func (builder *QueryBuilder) updateMayDependOnForeignKeys(
 			continue
 		}
 		alias := dmlCtx.aliases[i]
-		if len(affectedUpdateChildFks(tableDef, alias, newColName2Idx)) > 0 {
-			return true, nil
-		}
-		if tableDef == nil || len(tableDef.RefChildTbls) == 0 {
-			continue
-		}
-
-		dependent, err := builder.changesReferencedKey(bindCtx, tableDef, func(name string) bool {
+		dependent, err := builder.changesForeignKey(bindCtx, tableDef, func(name string) bool {
 			_, ok := newColName2Idx[alias+"."+name]
 			return ok
 		})
@@ -218,6 +213,16 @@ func (builder *QueryBuilder) updateMayDependOnForeignKeys(
 		}
 	}
 	return false, nil
+}
+
+func (builder *QueryBuilder) changesForeignKey(bindCtx *BindContext, table *plan.TableDef, changed func(string) bool) (bool, error) {
+	if len(affectedChildKeys(table, changed)) > 0 {
+		return true, nil
+	}
+	if table == nil || len(table.RefChildTbls) == 0 {
+		return false, nil
+	}
+	return builder.changesReferencedKey(bindCtx, table, changed)
 }
 
 // Resolve references at the statement snapshot. A child referencing the PK
@@ -267,7 +272,14 @@ func affectedUpdateChildFks(
 	alias string,
 	newColName2Idx map[string]int32,
 ) []*plan.ForeignKeyDef {
-	if tableDef == nil {
+	return affectedChildKeys(tableDef, func(name string) bool {
+		_, ok := newColName2Idx[alias+"."+name]
+		return ok
+	})
+}
+
+func affectedChildKeys(tableDef *plan.TableDef, changed func(string) bool) []*plan.ForeignKeyDef {
+	if tableDef == nil || len(tableDef.Fkeys) == 0 {
 		return nil
 	}
 
@@ -279,13 +291,22 @@ func affectedUpdateChildFks(
 	affected := make([]*plan.ForeignKeyDef, 0, len(tableDef.Fkeys))
 	for _, fk := range tableDef.Fkeys {
 		for _, childColID := range fk.Cols {
-			if _, ok := newColName2Idx[alias+"."+colIDToName[childColID]]; ok {
+			if name, ok := colIDToName[childColID]; !ok || changed(name) {
 				affected = append(affected, fk)
 				break
 			}
 		}
 	}
 	return affected
+}
+
+// Neither planner can condition a child mutation on whether the
+// duplicate-key check actually accepted the parent row.
+func checkIgnoreUpdateAction(builder *QueryBuilder, fk *plan.ForeignKeyDef) error {
+	if fk.OnUpdate == plan.ForeignKeyDef_CASCADE || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL {
+		return moerr.NewNotSupported(builder.GetContext(), "UPDATE IGNORE of a referenced key with cascading actions")
+	}
+	return nil
 }
 
 type updateParentForeignKey struct {
@@ -302,6 +323,7 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 	selectNodeTag int32,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	ignore bool,
 ) (int32, int32, error) {
 	if tableDef == nil || len(tableDef.RefChildTbls) == 0 {
 		return lastNodeID, selectNodeTag, nil
@@ -343,6 +365,11 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 			}
 			for _, parentColID := range fk.ForeignCols {
 				if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
+					if ignore {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return 0, 0, err
+						}
+					}
 					affected = append(affected, updateParentForeignKey{
 						childObjRef:   childObjRef,
 						childTableDef: childTableDef,
