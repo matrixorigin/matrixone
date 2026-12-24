@@ -331,9 +331,8 @@ type Session struct {
 	createVersion string
 
 	// Both CHANGE USER and Proxy authenticate a replacement session before
-	// publishing it. Only a cached checkout needs a committed account read.
+	// publishing it.
 	deferAuthRestrictedApply bool
-	proxyReauth              bool
 	authStatusRecorded       bool
 	authRestricted           bool
 	authRestrictedEpoch      uint64
@@ -352,9 +351,9 @@ func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) 
 	return ses.initializeLoginVariables(ctx, sv, snapshot)
 }
 
-// A cached CN may not have observed SET GLOBAL committed on another CN.
-// Order the independent catalog read after committed writes before sending OK.
-func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+// The authentication transaction may predate a peer's completed SET GLOBAL.
+// Read the defaults once at an ordered snapshot before publishing the session.
+func (ses *Session) loadCommittedLoginDefaults(ctx context.Context) error {
 	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
 	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
 	if err != nil {
@@ -2197,14 +2196,9 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, err
 	}
 
-	// TO Check password
-	if ses.proxyReauth {
-		// Read account defaults once, before checking login policy and applying
-		// interactive timeouts. The subsequent SET CONNECTION ID only assigns the ID.
-		err = ses.refreshProxyLogin(tenantCtx)
-	} else {
-		err = ses.InitSystemVariables(tenantCtx, bh)
-	}
+	// Fresh connections and reauthenticated connections must observe the same
+	// account defaults before login policy and interactive timeouts are applied.
+	err = ses.loadCommittedLoginDefaults(tenantCtx)
 	if err != nil {
 		return nil, err
 	}
