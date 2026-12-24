@@ -377,87 +377,53 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 // The filling worker writes only after a worker that was inside its test when
 // the fill was announced has left it.
 func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
-	for _, stuck := range []bool{false, true} {
-		b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-		b.bitmap.testWait = time.Hour
-		if stuck {
-			b.bitmap.testWait = time.Microsecond
-		}
-		b.offer()
-		b.AddProbeRows(manyRows)
-		vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
-		inside, release, announced := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		var tests atomic.Int32
-		var overwritten atomic.Bool
-		setLocalDomainTestHook(t, func(step string) {
-			switch step {
-			case "test":
-				if tests.Add(1) == 1 {
-					close(inside)
-					<-release
-					if overwritten.Load() {
-						t.Error("the filter was overwritten during a test")
-					}
-				}
-			case "announced":
-				close(announced)
-			case "overwrite":
-				overwritten.Store(true)
-			}
-		})
-		held, filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom), b.NewProbe(b.bloom)
-		var wg sync.WaitGroup
-		wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
-		<-inside
-		fill := func() {
-			for range localDomainDecideBatches + 1 {
-				b.check(t, filler, vec, make([]uint8, 8192))
-			}
-		}
-		mask := make([]uint8, 8192)
-		if stuck { // the fill gives up although the other test still runs
-			fill()
-			require.True(t, b.check(t, other, vec, mask))
-			require.Zero(t, other.Stats().Rows)
-			require.Equal(t, LocalDomainFillTestRunning, filler.Stats().Reason)
-		} else {
-			wg.Go(fill)
-			<-announced
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			require.Equal(t, LocalDomainStopped, testBatch(ctx, other, vec, mask))
-		}
-		require.False(t, overwritten.Load())
-		close(release)
-		wg.Wait()
-		require.Equal(t, !stuck, overwritten.Load())
-		require.True(t, b.check(t, other, vec, mask))
-		require.Equal(t, !stuck, other.Stats().Rows == 8192)
-		b.free()
-		vec.Free(b.mp)
-	}
-}
-
-// A filling worker that regains its CPU after its time has passed keeps the
-// bloom filter, also when the last test has ended meanwhile.
-func TestLocalDomainFillGivesUpAfterItsTime(t *testing.T) {
 	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
 	b.offer()
 	b.AddProbeRows(manyRows)
 	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
-	t.Cleanup(func() { vec.Free(b.mp) })
+	inside, release, announced := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var tests atomic.Int32
+	var overwritten atomic.Bool
 	setLocalDomainTestHook(t, func(step string) {
-		if step == "waited" {
-			time.Sleep(2 * b.bitmap.testWait)
+		switch step {
+		case "test":
+			if tests.Add(1) == 1 {
+				close(inside)
+				<-release
+				if overwritten.Load() {
+					t.Error("the filter was overwritten during a test")
+				}
+			}
+		case "announced":
+			close(announced)
+		case "overwrite":
+			overwritten.Store(true)
 		}
 	})
-	p := b.NewProbe(b.bloom)
-	for range localDomainDecideBatches + 2 {
-		require.True(t, b.check(t, p, vec, make([]uint8, 8192)))
+	held, filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+	var wg sync.WaitGroup
+	wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
+	<-inside
+	fill := func() {
+		for range localDomainDecideBatches + 1 {
+			b.check(t, filler, vec, make([]uint8, 8192))
+		}
 	}
-	require.Zero(t, p.Stats().Rows)
-	require.Equal(t, LocalDomainFillTestRunning, p.Stats().Reason)
+	mask := make([]uint8, 8192)
+	wg.Go(fill)
+	<-announced
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, LocalDomainStopped, testBatch(ctx, other, vec, mask))
+	time.Sleep(5 * time.Millisecond) // the fill has no time limit
+	require.False(t, overwritten.Load())
+	close(release)
+	wg.Wait()
+	require.True(t, overwritten.Load())
+	require.True(t, b.check(t, other, vec, mask))
+	require.EqualValues(t, 8192, other.Stats().Rows)
 	b.free()
+	vec.Free(b.mp)
 }
 
 func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
@@ -529,7 +495,6 @@ func TestLocalDomainFillReturnsTheTableOnCancel(t *testing.T) {
 			close(announced)
 		}
 	})
-	b.bitmap.testWait = time.Hour
 	stuck, p := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
 	stuck.busy.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())

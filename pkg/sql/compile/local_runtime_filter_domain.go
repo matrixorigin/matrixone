@@ -224,6 +224,10 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		}
 	}
 	for _, f := range fallbacks {
+		// The fallback takes over when this filter rejects too few rows. An
+		// exact bitmap rejects a few more than the bloom filter, so near that
+		// limit the fallback, which may reject far more, would stay out.
+		f.build.DeclineBitmap()
 		probes := scans[f.target.ScanNodeId][0].scan.LocalDomainProbes
 		for i := range probes {
 			if probes[i].Domain == f.shared && probes[i].Column == f.target.ColumnName {

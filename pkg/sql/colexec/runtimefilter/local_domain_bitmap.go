@@ -53,7 +53,8 @@ import (
 // meets a fill sleeps until it has ended or its statement is canceled. It never
 // passes a batch untested: the reader copies only the rows that pass, and the
 // memory of a scan may not suffice for the whole block. A fill always ends: it
-// waits for running tests for a limited time and after that for nothing.
+// waits only for running tests, and a test only computes. It takes no lock and
+// waits for nothing, and its worker clears the flag also when it panics.
 //
 // After the first write there is no way back to the bloom filter, so a cancel no
 // longer stops the fill. Only a panic can end it there. It leaves
@@ -91,9 +92,6 @@ const (
 	// The saving must be this many times the cost, for a scan whose later rows
 	// are not like its first.
 	localDomainFillMargin = 2
-	// A fill waits for the tests that run when it is announced as long as it
-	// needs for its writes, and at least this long, and then gives up.
-	localDomainMinTestWait = 100 * time.Microsecond
 
 	// A bitmap of up to 128 KiB is tested faster than any bloom filter. A
 	// larger one must not exceed 5/4 of the bloom filter's size: measured with
@@ -123,8 +121,6 @@ const (
 	// LocalDomainFillTrialOver: the trial ended before the tables were ready or
 	// the fill was announced.
 	LocalDomainFillTrialOver
-	// LocalDomainFillTestRunning: a test did not end in time.
-	LocalDomainFillTestRunning
 	LocalDomainFillCanceled
 )
 
@@ -145,9 +141,6 @@ type localDomainBitmap struct {
 	// decision describes the end of the trial. Only the worker that claimed it
 	// writes and reads it.
 	decision LocalDomainBitmapStats
-	// testWait is how long the fill waits for running tests. It is set before
-	// the fill is announced, unless a test has set it.
-	testWait time.Duration
 	// done is closed when the only fill has ended.
 	done chan struct{}
 
@@ -193,7 +186,9 @@ func (d *LocalDomain) AddProbeRows(rows int64) {
 func (d *LocalDomain) ProbeRows() int64 { return d.bitmap.listed.Load() }
 
 // WantsProbeRows reports whether AddProbeRows is of use.
-func (d *LocalDomain) WantsProbeRows() bool { return d.bitmap.planned }
+func (d *LocalDomain) WantsProbeRows() bool {
+	return d.bitmap.planned && d.bitmap.state.Load() == localDomainTrial
+}
 
 // OfferTable tells the domain that a source has published its hash table,
 // whose batches hold its rows, with the keys in column. table is nil for a
@@ -220,8 +215,8 @@ func (d *LocalDomain) OfferTable(table *message.JoinMap, column int, rows int64)
 }
 
 // DeclineBitmap keeps the bloom filter for good: the calling source has no
-// table in memory that holds its keys. It takes the place of the source's
-// OfferTable, without which no fill can start.
+// table in memory that holds its keys, or a probe of the domain has a fallback.
+// It takes the place of a source's OfferTable, without which no fill can start.
 func (d *LocalDomain) DeclineBitmap() {
 	d.bitmap.state.CompareAndSwap(localDomainTrial, localDomainBloomOnly)
 }
@@ -504,18 +499,12 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 	}
 	storage := p.bloom.Storage()
 	bytes, _ := docfilter.CbitmapBytes(nbits)
-	if b.testWait == 0 {
-		b.testWait = max(time.Duration(b.rows*localDomainWriteRowPs/1000), localDomainMinTestWait)
-	}
 	if !b.state.CompareAndSwap(localDomainTrial, localDomainFilling) {
 		return LocalDomainFillTrialOver
 	}
 	localDomainStep("announced")
 	if !p.testsEnded(ctx) {
-		if ctx.Err() != nil {
-			return LocalDomainFillCanceled
-		}
-		return LocalDomainFillTestRunning
+		return LocalDomainFillCanceled
 	}
 	*after = localDomainBroken
 	localDomainStep("overwrite")
@@ -582,23 +571,21 @@ func (p *LocalDomainProbe) bitmapFits(width uint64) bool {
 	return ok && bytes <= uint64(len(p.bloom.Storage()))
 }
 
-// testsEnded yields until no worker tests the bloom filter. A test takes
-// microseconds, but its worker can lose its CPU: then it returns false after
-// testWait, and the bloom filter stays.
+// testsEnded yields until no worker tests the bloom filter. It returns false if
+// ctx is canceled before.
 func (p *LocalDomainProbe) testsEnded(ctx context.Context) bool {
 	b := &p.domain.bitmap
 	b.mu.Lock()
 	probes := b.probes
 	b.mu.Unlock()
-	start := time.Now()
 	for _, probe := range probes {
 		for probe.busy.Load() {
-			if time.Since(start) >= b.testWait || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return false
 			}
 			runtime.Gosched()
 		}
 	}
 	localDomainStep("waited")
-	return ctx.Err() == nil && time.Since(start) < b.testWait
+	return ctx.Err() == nil
 }
