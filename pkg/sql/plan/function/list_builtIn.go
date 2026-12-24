@@ -16427,6 +16427,23 @@ var supportedOthersBuiltIns = []FuncNew{
 		}},
 	},
 
+	// function `mo_enum_ignore_fill` (plan-internal, no SQL name)
+	{
+		functionId: MO_ENUM_IGNORE_FILL,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_enum, types.T_enum},
+				retType:    func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:      func() executeLogicOfOverload { return enumIgnoreFill },
+			},
+		},
+	},
+
 	// function `cast_index_value_to_index`
 	{
 		functionId: CAST_INDEX_VALUE_TO_INDEX,
