@@ -210,12 +210,24 @@ func prepareParamMetadata(
 	if !hasMetadata {
 		return nil
 	}
-	metadata := make([]bool, paramCount*4)
+	// Append subtype bits only when needed. Keep the legacy sections in place.
+	sections := 4
+	for _, kind := range kinds {
+		if kind > vector.PrepareParamTemporal {
+			sections = 6
+			break
+		}
+	}
+	metadata := make([]bool, paramCount*sections)
 	copy(metadata[:paramCount], isBin)
 	for i := 0; i < paramCount && i < len(kinds); i++ {
 		metadata[paramCount+i] = kinds[i]&1 != 0
 		metadata[paramCount*2+i] = kinds[i]&2 != 0
 		metadata[paramCount*3+i] = kinds[i]&4 != 0
+		if sections == 6 {
+			metadata[paramCount*4+i] = kinds[i]&8 != 0
+			metadata[paramCount*5+i] = kinds[i]&16 != 0
+		}
 	}
 	return metadata
 }

@@ -144,6 +144,11 @@ func NewCompile(
 	c.sql = sql
 	c.proc.SetMessageBoard(c.MessageBoard)
 	c.stmt = stmt
+	// Non-frontend callers can supply a bare process. Establish the same
+	// policy as prepared and internal execution before binding pipelines.
+	if name, query, _ := proc.GetStmtProfile().GetStatementRuntimeProfile(); name == "" && query == "" {
+		BindStatementRuntimeProfile(proc, stmt)
+	}
 	c.addr = addr
 	c.isInternal = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
@@ -5910,6 +5915,20 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	return ss, nil
 }
 
+// Cacheable plans can run under different SQL modes. Keep non-transactional
+// writers on the coordinator whenever their input can cut, even if the
+// initial execution is permissive. Source pipelines may still run remotely.
+func hasGroupConcat(nodes []*plan.Node) bool {
+	// DecodeOverloadID retains the DISTINCT flag in the upper bit.
+	matches := func(id int32) bool { return id&int32(function.DistinctMask>>32) == function.GROUP_CONCAT }
+	for _, n := range nodes {
+		if exprsHaveFunction(n.GetAggList(), matches) || exprsHaveFunction(n.GetWinSpecList(), matches) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
 	if ok, err := isIcebergAppendInsert(c.proc.Ctx, node); err != nil {
@@ -5949,7 +5968,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 		if err != nil {
 			return nil, err
 		}
-		if localFileStage {
+		if localFileStage || hasGroupConcat(nodes) {
 			// Only merge scopes on remote CNs onto the current CN.
 			// Same-CN parallel writers share the same filesystem and
 			// use unique filename directives (%U / %<n>N), so they are safe

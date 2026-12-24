@@ -373,6 +373,10 @@ type QueryBuilder struct {
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 
+	// Only a SELECT can request expression warnings independently of the
+	// write policy. Legacy DML also starts with a Query_SELECT plan.
+	collectSelectWarnings bool
+
 	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
 
 	// spill memory for aggregate function
@@ -606,12 +610,16 @@ type BindContext struct {
 	mysqlSpecialRawProjectPositions map[int32]int32
 
 	groupByAst      map[string]int32
+	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
 	sampleByAst     map[string]int32
 	windowByAst     map[string]int32
 	projectByExpr   map[string]int32
 	timeByAst       map[string]int32
+
+	// Track independent GROUP_CONCAT invocations, including references through aliases.
+	groupConcatByExpr map[*tree.FuncExpr]int32
 
 	projectColByAst map[string]int32
 
@@ -798,6 +806,7 @@ type HavingBinder struct {
 
 type ProjectionBinder struct {
 	baseBinder
+	orderAggregates   map[*tree.FuncExpr]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
 }

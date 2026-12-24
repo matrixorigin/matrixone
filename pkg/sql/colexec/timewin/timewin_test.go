@@ -317,6 +317,40 @@ func TestTimeWinApproxPercentileRejectsInvalidExecutorConfig(t *testing.T) {
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
+func TestTimeWinGroupConcatWarningsResetWithReplacedExecutor(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	warnings := process.NewWarningDiagnosticBatch(2, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	input := testutil.MakeVarcharVector([]string{"abcde", "abcd"}, nil, proc.Mp())
+	arg := &TimeWin{
+		Types: []types.Type{types.T_varchar.ToType()},
+		Aggs: []aggexec.AggFuncExecExpression{aggexec.MakeAggFunctionExpression(
+			aggexec.AggIdOfGroupConcat, false, []*plan.Expr{newExpression(0)}, aggexec.EncodeGroupConcatConfig("", 4))},
+	}
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		input.Free(proc.Mp())
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	var err error
+	arg.ctr.aggs, err = makeAggExecutors(arg, proc, true)
+	require.NoError(t, err)
+	arg.ctr.colCnt = 1
+	for i := range 2 {
+		arg.ctr.status = flush
+		require.NoError(t, arg.ctr.aggs[0].Fill(0, i, []*vector.Vector{input}))
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.Equal(t, "abcd", string(result.Batch.Vecs[0].GetBytesAt(0)))
+	}
+	total, records, owner, charge, _ := warnings.Take()
+	owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1260, Message: "Row 1 was cut by GROUP_CONCAT()"}}, records)
+}
+
 // TestTimeWinSplitDistinctResultAndReplace verifies the complete non-final
 // flush transition: split physical results are materialized as one logical
 // batch, and the flushed DISTINCT executor is freed before its replacement is

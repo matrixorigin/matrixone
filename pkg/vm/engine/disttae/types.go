@@ -456,6 +456,8 @@ type Transaction struct {
 	//offsets of the txn.writes for statements in a txn.
 	offsets    []int
 	savepoints []workspaceSavepoint
+	// A failed rollback to a known marker must survive marker release or reuse.
+	savepointRollbackFailed atomic.Bool
 
 	transfer struct {
 		lastTransferred types.TS
