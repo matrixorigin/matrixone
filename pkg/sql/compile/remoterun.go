@@ -2072,6 +2072,14 @@ func validateRemoteExpressionFeatures(proc *process.Process, features plan.Remot
 	if !features.Any() {
 		return nil
 	}
+	if features.GuardedLiteralCase {
+		if proc == nil {
+			return moerr.NewNotSupportedNoCtx("guarded SQL UDF literal requires protocol v135")
+		}
+		if err := plan2.RequirePersistedProtocolVersion(proc.Ctx, proc, defines.MORPCVersion135); err != nil {
+			return err
+		}
+	}
 	if features.InvalidDecimalStatisticalResultContract {
 		return moerr.NewNotSupportedNoCtx("decimal statistical result contract requires rebinding")
 	}
