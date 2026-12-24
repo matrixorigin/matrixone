@@ -93,14 +93,15 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	// FUBAR.
 
 	var mysqlCompatible bool
+	var mysqlFullGroupByCompat bool
 	var noUnsignedSubtraction bool
 
 	mode, err := ctx.ResolveVariable("sql_mode", true, false)
 	if err == nil {
 		if modeStr, ok := mode.(string); ok {
-			if !strings.Contains(modeStr, "ONLY_FULL_GROUP_BY") {
-				mysqlCompatible = true
-			}
+			onlyFullGroupBy := mysql.HasSQLMode(modeStr, "ONLY_FULL_GROUP_BY")
+			mysqlCompatible = !onlyFullGroupBy
+			mysqlFullGroupByCompat = onlyFullGroupBy && !mysql.HasMatrixOneNativeSQLMode(modeStr)
 			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
 		}
 	}
@@ -155,6 +156,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		indexHintOwnerByNode:             make(map[int32]int32),
 		nextBindTag:                      0,
 		mysqlCompatible:                  mysqlCompatible,
+		mysqlFullGroupByCompat:           mysqlFullGroupByCompat,
 		noUnsignedSubtraction:            noUnsignedSubtraction,
 		aggSpillMem:                      aggSpillMem,
 		joinSpillMem:                     joinSpillMem,
@@ -5337,7 +5339,13 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		// sample can ignore these check because it supports the sql like 'select a, b, sample(c) from t group by a' whose b is not in group by clause.
 		if (len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0) && len(projectionBinder.boundCols) > 0 {
 			if !builder.mysqlCompatible {
-				return 0, moerr.NewUngroupedColumn(builder.GetContext(), projectionBinder.boundCols[0], len(ctx.groups) != 0)
+				if builder.mysqlFullGroupByCompat {
+					if rejectedColumn, rejected := builder.mysqlFullGroupByRejectedColumn(ctx, projectionBinder.boundCols); rejected {
+						return 0, moerr.NewUngroupedColumn(builder.GetContext(), rejectedColumn, len(ctx.groups) != 0)
+					}
+				} else {
+					return 0, moerr.NewUngroupedColumn(builder.GetContext(), projectionBinder.boundCols[0].name, len(ctx.groups) != 0)
+				}
 			}
 
 			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
@@ -7294,6 +7302,8 @@ func (builder *QueryBuilder) bindSelectClause(
 	}
 
 	// build FROM clause
+	ctx.fullGroupByInputReady = false
+	ctx.fullGroupByProof = nil
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
 	}
@@ -7334,6 +7344,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 		nodeID = builder.appendWhereNode(ctx, nodeID, boundFilterList, notCacheable)
 	}
+	ctx.fullGroupByInputNode = nodeID
 
 	// Lock_OP must sit above WHERE/subquery rewrites so that EXISTS/IN/scalar
 	// subqueries (which get flattened into SEMI/ANTI joins on top of the FROM
@@ -7399,6 +7410,7 @@ func (builder *QueryBuilder) bindSelectClause(
 	}
 
 	// bind HAVING clause
+	ctx.fullGroupByInputReady = true
 	havingBinder = NewHavingBinder(builder, ctx)
 	if clause.Having != nil {
 		if alias := rowHavingAlias(ctx, clause, selectList, astTimeWindow != nil); alias != nil {

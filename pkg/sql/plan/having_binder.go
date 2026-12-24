@@ -155,10 +155,45 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 				},
 			},
 		}, nil
+	} else if b.builder.mysqlFullGroupByCompat {
+		expr, err := b.baseBindColRef(astExpr, depth, isRoot)
+		if err != nil {
+			return nil, err
+		}
+
+		corr := expr.GetCorr()
+		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
+			corr = raw.GetCorr()
+		}
+		if corr != nil {
+			if b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr) {
+				return expr, nil
+			}
+			return nil, b.newGroupByColumnError(astExpr)
+		}
+		if !b.builder.mysqlFullGroupByAllowsColRef(b.ctx, expr) {
+			return nil, b.newGroupByColumnError(astExpr)
+		}
+
+		newExpr, err := BindFuncExprImplByPlanExpr(b.builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
+		if err != nil {
+			return nil, err
+		}
+		colPos := len(b.ctx.aggregates)
+		b.ctx.aggregates = append(b.ctx.aggregates, newExpr)
+		return &plan.Expr{
+			Typ: b.ctx.aggregates[colPos].Typ,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: b.ctx.aggregateTag,
+					ColPos: int32(colPos),
+				},
+			},
+		}, nil
 	} else {
 		if expr, err := b.baseBindColRef(astExpr, depth, isRoot); err == nil {
 			corr := expr.GetCorr()
-			if raw := enumDisplayColumn(expr); raw != nil {
+			if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
 				corr = raw.GetCorr()
 			}
 			if b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr) {

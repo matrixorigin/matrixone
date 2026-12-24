@@ -300,14 +300,18 @@ type PrepareStmt struct {
 	PrepareStmt           tree.Statement
 	NativeMode            bool
 	NoUnsignedSubtraction bool
-	timeZone              *time.Location
-	ParamTypes            []byte
-	ColDefData            [][]byte
-	IsCloudNonuser        bool
-	proc                  *process.Process
-	remapDb               map[string]string
-	defaultDatabase       string
-	userVariableTypes     []userVariableTypeDependency
+	OnlyFullGroupBy       bool
+	// onlyFullGroupBySet distinguishes a captured disabled mode from legacy or
+	// minimal in-memory fixtures that predate this plan dependency.
+	onlyFullGroupBySet bool
+	timeZone           *time.Location
+	ParamTypes         []byte
+	ColDefData         [][]byte
+	IsCloudNonuser     bool
+	proc               *process.Process
+	remapDb            map[string]string
+	defaultDatabase    string
+	userVariableTypes  []userVariableTypeDependency
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -1685,12 +1689,14 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	val := prepared.value
 	oldMatrixOneNative := false
 	oldNoUnsignedSubtraction := false
+	oldOnlyFullGroupBy := false
 	oldOptimizerHints := ""
 	oldTimeZone := ses.GetTimeZone()
 	var oldForeignKeyChecks any
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
 		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
+		oldOnlyFullGroupBy = ses.sqlModeHasOnlyFullGroupBy()
 	} else if name == "optimizer_hints" {
 		old, _ := ses.GetSessionSysVar(name)
 		oldOptimizerHints, _ = old.(string)
@@ -1715,7 +1721,7 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		ses.SetTimeZone(prepared.timeZone)
 	}
 	if name == "sql_mode" {
-		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)
+		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, oldOnlyFullGroupBy, val)
 	}
 	if name == "optimizer_hints" && oldOptimizerHints != val.(string) {
 		ses.cleanCache()

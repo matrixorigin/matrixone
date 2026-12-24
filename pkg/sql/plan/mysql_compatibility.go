@@ -32,6 +32,13 @@ func (builder *QueryBuilder) wrapBareColRefsInAnyValue(ctx *BindContext) error {
 			return err
 		}
 	}
+	// Window functions run above AGG, so their raw argument, partition, and
+	// ordering expressions must be materialized by the aggregate stage as well.
+	for _, window := range ctx.windows {
+		if err := visitExecutablePlanExprTree(window, rule.bindColumn); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
