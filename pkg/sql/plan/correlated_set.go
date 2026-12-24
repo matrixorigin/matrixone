@@ -29,7 +29,7 @@ import (
 
 func isSetOperation(t plan.Node_NodeType) bool {
 	switch t {
-	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS:
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL:
 		return true
 	default:
 		return false

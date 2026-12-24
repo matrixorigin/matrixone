@@ -63,23 +63,47 @@ type wandIter struct {
 	maxImpact float32 // term-level upper bound of this term's weighted contribution
 }
 
+// newWandIter creates one block-decoding posting cursor. Scoring metadata is filled by
+// the owning search path: disjunctive WAND needs weight/maxImpact, while conjunctive
+// MUST intersection only needs idf2 and the ordered doc/tf cursor.
+func newWandIter(pl *termPostings) *wandIter {
+	b := getWandBuf()
+	it := &wandIter{
+		tp:     pl,
+		curBlk: -1,
+		bDocs:  b.docs,
+		bTfs:   b.tfs,
+		buf:    b,
+	}
+	it.refresh()
+	return it
+}
+
 func (it *wandIter) atEnd() bool { return it.idx >= it.tp.df() }
 
-// ensure decodes the block containing the cursor's current idx into bDocs/bTfs, if
-// not already cached. Cheap (a field compare) when the cursor stays within a block.
-func (it *wandIter) ensure() {
-	b := it.idx / BlockSize
-	if b != it.curBlk {
-		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-		it.curBlk = b
+// loadBlock primes both doc and tf. A short decode leaves stale entries in
+// the pooled buffers, so neither a sequential walk nor skipTo may use it.
+func (it *wandIter) loadBlock(b int) bool {
+	if b == it.curBlk {
+		return true
 	}
+	if b < it.tp.nblk() {
+		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
+		if it.blen == it.tp.blockLen(b) {
+			it.curBlk = b
+			return true
+		}
+	}
+	it.idx = it.tp.df()
+	it.cur = math.MaxInt64
+	return false
 }
 
 // doc returns the cached current doc ord (math.MaxInt64 when exhausted, so an
 // exhausted cursor sorts last). It is read many times per pivot iteration
 // (insertion sort, pivot scan, blockMax, chooseSkip, alignment) while the cursor
 // moves at most once, so cur is recomputed only on move (refresh) — avoiding the
-// atEnd() check, the idx/BlockSize division in ensure, and the modulo per read.
+// atEnd() check, the idx/BlockSize division in refresh, and the modulo per read.
 func (it *wandIter) doc() int64 { return it.cur }
 
 // refresh recomputes cur after idx changes (construction/advance/skipTo).
@@ -88,13 +112,13 @@ func (it *wandIter) refresh() {
 		it.cur = math.MaxInt64
 		return
 	}
-	it.ensure()
-	it.cur = it.bDocs[it.idx%BlockSize]
+	if it.loadBlock(it.idx / BlockSize) {
+		it.cur = it.bDocs[it.idx%BlockSize]
+	}
 }
 
-// tf returns the current posting's capped term frequency.
+// tf reads the current posting primed by refresh or skipTo.
 func (it *wandIter) tf() uint8 {
-	it.ensure()
 	return it.bTfs[it.idx%BlockSize]
 }
 
@@ -102,14 +126,8 @@ func (it *wandIter) tf() uint8 {
 // RESIDENT blockLastDoc (no decode), then binary-search within that one block.
 func (it *wandIter) skipTo(d int64) {
 	b := it.blockIndexAt(d)
-	if b >= it.tp.nblk() {
-		it.idx = it.tp.df() // past the last posting → exhausted
-		it.cur = math.MaxInt64
+	if !it.loadBlock(b) {
 		return
-	}
-	if b != it.curBlk {
-		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-		it.curBlk = b
 	}
 	// d <= blockLastDoc[b] = bDocs[blen-1], so the lower bound is within the block
 	// and never moves the cursor backward (d >= current doc). Inline lower-bound
@@ -232,18 +250,10 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 			continue
 		}
 		idf2 := gs.idfFor(s, c.terms[0], pl)
-		b := getWandBuf()
-		it := &wandIter{
-			tp:        pl,
-			curBlk:    -1,
-			bDocs:     b.docs,
-			bTfs:      b.tfs,
-			buf:       b,
-			idf2:      idf2,
-			weight:    c.weight,
-			maxImpact: c.weight * s.termMaxImpact(algo, idf2, pl, avgDocLen),
-		}
-		it.refresh() // prime cur for idx=0
+		it := newWandIter(pl)
+		it.idf2 = idf2
+		it.weight = c.weight
+		it.maxImpact = c.weight * s.termMaxImpact(algo, idf2, pl, avgDocLen)
 		iters = append(iters, it)
 	}
 	return iters

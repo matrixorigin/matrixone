@@ -79,15 +79,12 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 		// together. All tables also share source object RowIDs, so table-ID
 		// isolation remains essential when retiring and ordering their deletes.
 		for _, surface := range []string{"database_clone", "database_branch"} {
-			for _, failCommit := range []bool{false, true} {
-				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
-					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
-						representation: "unflushed_delete", surface: surface, indexed: true,
-						seed: 19, failCommit: failCommit,
-						additionalTables: 20, forceCommitSpill: true,
-					})
+			t.Run("many_tables/"+surface, func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
+					representation: "unflushed_delete", surface: surface, indexed: true,
+					seed: 19, additionalTables: 20, forceCommitSpill: true,
 				})
-			}
+			})
 		}
 	})
 }
@@ -115,11 +112,21 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	require.NoError(t, err)
 	defer writer.Close()
 	defer func() {
+		// DROP of a database with many indexed tables can consume a full
+		// cleanup budget. Always attempt the source with a live context.
+		for _, db := range []string{cloneMatrixDstDB, cloneMatrixSrcDB} {
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err := dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
+			stop()
+			assert.NoError(t, err, db)
+		}
+		// The next scenario may recreate these names on the other CN.
+		dropped := services[writerCN].GetTxnClient().GetLatestCommitTS()
 		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
-		for _, db := range []string{cloneMatrixDstDB, cloneMatrixSrcDB} {
-			_, err := dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
-			assert.NoError(t, err)
+		applied, err := services[1-writerCN].GetTxnClient().WaitLogTailAppliedAt(cleanup, dropped)
+		if assert.NoError(t, err) {
+			assert.True(t, dropped.Less(applied))
 		}
 	}()
 	exec := cloneMutationExec(t, ctx, writer)
@@ -167,6 +174,18 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 		txnBudget: time.Until(deadline),
 		services:  services, dbs: dbs, writerCN: writerCN, writer: writer,
 		scenario: scenario, initial: initial, extraNames: extraNames,
+	}
+	if scenario.forceCommitSpill {
+		// A failed commit verifies all source rows and the absence of destination
+		// tables on both CNs. Reuse that fixture for the successful commit.
+		if t.Run("fail=true", func(t *testing.T) {
+			failed := fixture
+			failed.scenario.failCommit = true
+			failed.run(t, true)
+		}) {
+			t.Run("fail=false", func(t *testing.T) { fixture.run(t, false) })
+		}
+		return
 	}
 	if !scenario.rollbackThenCommit {
 		fixture.run(t, scenario.failCommit)

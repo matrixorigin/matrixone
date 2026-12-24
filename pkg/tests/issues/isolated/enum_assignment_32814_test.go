@@ -66,9 +66,11 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	c, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	baseDSN := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
-	const sqlTimeout = 4 * time.Minute
-	ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
-	defer cancel()
+	// The subtests share a session, not a cumulative SQL deadline. Each
+	// exchange has driver read/write timeouts and login and route discovery
+	// have their own deadlines. Expiring the session mid-suite would close
+	// the connection for every subsequent subtest.
+	ctx := t.Context()
 	var conn *sql.Conn
 	var db *sql.DB
 	connect := func(t *testing.T) {
@@ -2259,12 +2261,13 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='csv_set_false'").Scan(&tableID))
 		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.csv_set_false')")
 		// A checkpoint flushes the whole TN and can outlast the shared
-		// connection's 25s read timeout. Use the existing SQL deadline for
-		// this command and keep the short timeout on the fixture session.
+		// connection's 25s read timeout. Give this operation its own deadline.
 		checkpointDB, err := sql.Open("mysql", baseDSN)
 		require.NoError(t, err)
 		defer func() { assert.NoError(t, checkpointDB.Close()) }()
-		_, err = checkpointDB.ExecContext(ctx, "select mo_ctl('dn','checkpoint','')")
+		checkpointCtx, cancelCheckpoint := context.WithTimeout(t.Context(), 4*time.Minute)
+		_, err = checkpointDB.ExecContext(checkpointCtx, "select mo_ctl('dn','checkpoint','')")
+		cancelCheckpoint()
 		require.NoError(t, err)
 		reader, err := checkpointtool.Open(ctx, filepath.Join(path, "s3"), checkpointtool.WithKind(objectio.OfflineKindS3))
 		require.NoError(t, err)
@@ -3295,7 +3298,6 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		}
 	})
 	t.Run("restart and catalog reopen", func(t *testing.T) {
-		cancel()
 		closeConnect()
 		start := time.Now()
 		require.NoError(t, cluster.Close(), "close embedded cluster")
@@ -3303,11 +3305,6 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		start = time.Now()
 		require.NoError(t, cluster.Start(), "restart embedded cluster")
 		t.Logf("restarted embedded cluster in %s", time.Since(start))
-		// Restart may wait for shared test-cluster admission. Give SQL its
-		// own budget once the new cluster is running.
-		reopenCtx, cancelReopen := context.WithTimeout(t.Context(), sqlTimeout)
-		defer cancelReopen()
-		ctx = reopenCtx
 		connect(t)
 		exec(t, "use enum_validation_32824")
 		for _, tc := range []struct{ table, wantErr string }{
