@@ -70,7 +70,7 @@ func TestStrToDateDayAndWeekDirectives(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := NewGeneralTime()
-			ok := coreStrToDateWithCalendar(context.Background(), got, tc.input, tc.format, true)
+			ok, _ := coreStrToDateWithCalendar(context.Background(), got, tc.input, tc.format, true)
 			if ok {
 				ok = types.ValidDate(int32(got.year), got.month, got.day)
 			}
@@ -85,11 +85,14 @@ func TestStrToDateDayAndWeekDirectives(t *testing.T) {
 func TestStrToDateReleasedWeekDirectiveSemantics(t *testing.T) {
 	const format = "%Y-%m-%d %W"
 	parsed := NewGeneralTime()
-	require.True(t, coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 %W", format, false))
+	ok, _ := coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 %W", format, false)
+	require.True(t, ok)
 	require.Equal(t, FromDate(2024, 2, 29, 0, 0, 0, 0), *parsed)
 	parsed.ResetTime()
-	require.False(t, coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 Thursday", format, false))
+	ok, _ = coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 Thursday", format, false)
+	require.False(t, ok)
 	parsed.ResetTime()
-	require.True(t, coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 Thursday", format, true))
+	ok, _ = coreStrToDateWithCalendar(t.Context(), parsed, "2024-02-29 Thursday", format, true)
+	require.True(t, ok)
 	require.Equal(t, FromDate(2024, 2, 29, 0, 0, 0, 0), *parsed)
 }

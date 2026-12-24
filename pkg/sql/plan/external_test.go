@@ -210,6 +210,17 @@ func TestExternalFileLevelFilterClassifiesSafeExpressions(t *testing.T) {
 	require.True(t, isSafeFileLevelFunction(&pbplan.ObjectRef{
 		Obj: moLogDateFn.GetEncodedOverloadID(), ObjName: "mo_log_date",
 	}), "the deterministic filepath date extractor remains eligible for pruning")
+
+	strToDateExpr := plannerFilePruningFunction("str_to_date", function.EncodeOverloadID(function.STR_TO_DATE, 1), types.T_date,
+		filepathColumn,
+		plannerFilePruningStringLiteral("%Y-%m-%d"),
+		&pbplan.Expr{Typ: pbplan.Type{Id: int32(types.T_date)}, Expr: &pbplan.Expr_Lit{Lit: &pbplan.Literal{Value: &pbplan.Literal_Dateval{Dateval: 0}}}},
+	)
+	isNotNullFn, err := function.GetFunctionByName(context.Background(), "isnotnull", []types.Type{types.T_date.ToType()})
+	require.NoError(t, err)
+	strToDateFilter := plannerFilePruningFunction("isnotnull", isNotNullFn.GetEncodedOverloadID(), types.T_bool, strToDateExpr)
+	require.False(t, isFileLevelFilter(node, strToDateFilter), "row-scoped diagnostic predicates must stay at row level")
+	require.False(t, isFileLevelFilter(node, plannerFilePruningFunction("or", int64(function.OR)<<32, types.T_bool, filepathFilter, strToDateFilter)), "OR with row-scoped diagnostic branch must stay at row level")
 }
 
 func TestExternalFileFilteringKeepsPhysicalColumnsAtRowLevel(t *testing.T) {

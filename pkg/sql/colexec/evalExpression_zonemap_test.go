@@ -824,3 +824,167 @@ func TestDatetimeFractionalTextZoneMap(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateFilterByZoneMapIsolatesStrToDateDiagnostics(t *testing.T) {
+	newWarningProc := func(t *testing.T) (*process.Process, func() uint64) {
+		t.Helper()
+		proc := testutil.NewProcess(t)
+		t.Cleanup(func() { proc.Free() })
+		proc.SetStmtProfile(&process.StmtProfile{})
+		proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+		proc.SetBaseProcessRunningStatus(true)
+		budget := process.NewWarningDiagnosticBudget(16 << 10)
+		warnings := process.NewWarningDiagnosticBatch(16, true, budget)
+		proc.SetWarningDiagnosticBatch(warnings)
+		return proc, func() uint64 {
+			total, _, owner, charge, _ := warnings.Take()
+			if charge != 0 {
+				owner.Release(charge)
+			}
+			require.Zero(t, budget.Used())
+			return total
+		}
+	}
+
+	sval := func(v string) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar), Width: int32(len(v))},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: v}}},
+		}
+	}
+
+	parseDate := func(t *testing.T, v string) types.Date {
+		t.Helper()
+		d, err := types.ParseDateCast(v)
+		require.NoError(t, err)
+		return d
+	}
+
+	parseDatetime := func(t *testing.T, v string) types.Datetime {
+		t.Helper()
+		dt, err := types.ParseDatetime(v, 0)
+		require.NoError(t, err)
+		return dt
+	}
+
+	makeDateBlockMeta := func(values ...types.Date) objectio.BlockObject {
+		dataMeta := objectio.BuildMetaData(1, 1)
+		meta := dataMeta.GetBlockMeta(0)
+		zm := index.NewZM(types.T_date, 0)
+		for _, value := range values {
+			encoded := int32(value)
+			index.UpdateZM(zm, types.EncodeInt32(&encoded))
+		}
+		meta.MustGetColumn(0).SetZoneMap(zm)
+		return meta
+	}
+
+	dtMeta := makeDatetimeBlockMeta(
+		parseDatetime(t, "2024-01-01 00:00:00"),
+		parseDatetime(t, "2024-01-31 00:00:00"),
+	)
+	dateMeta := makeDateBlockMeta(
+		parseDate(t, "2024-01-01"),
+		parseDate(t, "2024-01-31"),
+	)
+	dtCol := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_datetime)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"}},
+	}
+	dateCol := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_date)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"}},
+	}
+
+	t.Run("zero_column_invalid_str_to_date_is_null", func(t *testing.T) {
+		proc, takeWarnings := newWarningProc(t)
+		std, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "str_to_date", []*plan.Expr{sval("2024-02-31"), sval("%Y-%m-%d")})
+		require.NoError(t, err)
+		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "isnull", []*plan.Expr{std})
+		require.NoError(t, err)
+		zms, vecs := makeZoneMapEvalScratch(expr)
+		defer freeZoneMapEvalVectors(proc, vecs)
+
+		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, dtMeta, map[int]int{}, zms, vecs)
+		require.True(t, selected, "diagnostic-bearing zero-column filter must stay conservative")
+		require.Zero(t, takeWarnings(), "zonemap evaluation must not publish warnings to proc")
+	})
+
+	t.Run("zero_column_valid_str_to_date_is_null_prunes", func(t *testing.T) {
+		proc, takeWarnings := newWarningProc(t)
+		std, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "str_to_date", []*plan.Expr{sval("2024-01-02"), sval("%Y-%m-%d")})
+		require.NoError(t, err)
+		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "isnull", []*plan.Expr{std})
+		require.NoError(t, err)
+		zms, vecs := makeZoneMapEvalScratch(expr)
+		defer freeZoneMapEvalVectors(proc, vecs)
+
+		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, dtMeta, map[int]int{}, zms, vecs)
+		require.False(t, selected, "warning-free false zero-column filter should still prune")
+		require.Zero(t, takeWarnings())
+	})
+
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantKeep bool
+	}{
+		{"nested_cast_invalid_1411", "2024-02-31", true},
+		{"nested_cast_truncated_1292_out_of_range", "2024-02-02xyz", true},
+		{"nested_cast_valid_out_of_range_prunes", "2024-02-02", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc, takeWarnings := newWarningProc(t)
+			std, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "str_to_date", []*plan.Expr{sval(tc.raw), sval("%Y-%m-%d")})
+			require.NoError(t, err)
+			castTarget := &plan.Expr{Typ: plan.Type{Id: int32(types.T_datetime)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
+			casted, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "cast", []*plan.Expr{std, castTarget})
+			require.NoError(t, err)
+			expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{dtCol, casted})
+			require.NoError(t, err)
+			zms, vecs := makeZoneMapEvalScratch(expr)
+			defer freeZoneMapEvalVectors(proc, vecs)
+
+			selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, dtMeta, map[int]int{0: 0}, zms, vecs)
+			require.Equal(t, tc.wantKeep, selected)
+			require.Zero(t, takeWarnings(), "nested zonemap evaluation must not publish warnings to proc")
+		})
+	}
+
+	inFn, err := function.GetFunctionByName(t.Context(), "in", []types.Type{types.T_date.ToType(), types.T_date.ToType()})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantKeep bool
+	}{
+		{"native_in_invalid_1411", "2024-02-31", true},
+		{"native_in_truncated_1292_out_of_range", "2024-02-02xyz", true},
+		{"native_in_valid_out_of_range_prunes", "2024-02-02", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc, takeWarnings := newWarningProc(t)
+			std, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "str_to_date", []*plan.Expr{sval(tc.raw), sval("%Y-%m-%d")})
+			require.NoError(t, err)
+			listExpr := &plan.Expr{
+				Typ:  dateCol.Typ,
+				Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{std}}},
+			}
+			expr := &plan.Expr{
+				Typ: plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_F{F: &plan.Function{
+					Func: &plan.ObjectRef{Obj: inFn.GetEncodedOverloadID(), ObjName: "in"},
+					Args: []*plan.Expr{plan2.DeepCopyExpr(dateCol), listExpr},
+				}},
+			}
+			require.Equal(t, "in", expr.GetF().GetFunc().GetObjName())
+			require.NotNil(t, expr.GetF().Args[1].GetList())
+			zms, vecs := makeZoneMapEvalScratch(expr)
+			defer freeZoneMapEvalVectors(proc, vecs)
+
+			selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, dateMeta, map[int]int{0: 0}, zms, vecs)
+			require.Equal(t, tc.wantKeep, selected)
+			require.Zero(t, takeWarnings(), "native IN zonemap evaluation must not publish warnings to proc")
+		})
+	}
+}
