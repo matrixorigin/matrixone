@@ -906,6 +906,9 @@ type OptimizerHints struct {
 	// rollupSort: 1 forces the sort rollup path, 2 forces the legacy hash/
 	// grouping-set path, and 0 selects using the ROLLUP cost model.
 	rollupSort int
+	// lateGroupFetch: non-zero keeps the wide group columns of a table in
+	// GROUP BY instead of reading them after ORDER BY ... LIMIT.
+	lateGroupFetch int
 }
 
 // cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
@@ -1332,7 +1335,8 @@ type BindContext struct {
 
 	projectColByAst map[string]int32
 
-	projectByAst []SelectField
+	projectByAst          []SelectField
+	groupedAnyValueHaving bool
 	// graphOutputColumns keeps the natural name of a rewritten projection
 	// by position after star expansion. An empty entry denotes an expression
 	// that was anonymous before it was rewritten to a slot.

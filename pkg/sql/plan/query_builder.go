@@ -4656,6 +4656,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		return query, nil
 	}
 	builder.rewriteGroupedExtremumHaving()
+	if standaloneSelect && len(builder.qry.Steps) == 1 {
+		builder.rewriteGroupedAnyValueHaving(builder.qry.Steps[0])
+	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4682,19 +4685,30 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
 			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
+		var rangeExists *rangeExistsCandidate
+		if standaloneSelect {
+			rangeExists = builder.captureRangeExists(rootID)
+		}
 		var points compositePointCapture
 		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
+			return nil, err
+		}
+		if err = builder.rewriteRangeExists(rootID, rangeExists); err != nil {
 			return nil, err
 		}
 		// WHERE predicates are initially represented by a Filter between AGG
@@ -4896,6 +4910,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
@@ -10687,6 +10704,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
+		}
+		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
+			ctx.recordGroupedAnyValueHaving(expandedSelectClause.GroupBy, astHaving)
 		}
 		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
 			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)

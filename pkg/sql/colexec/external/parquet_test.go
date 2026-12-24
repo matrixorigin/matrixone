@@ -21,8 +21,11 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
@@ -3149,6 +3153,74 @@ func TestParquet_openFile_localNYI(t *testing.T) {
 	err := h.openFile(param, false)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI))
+}
+
+// Each open validates the current object once. Footer and column reads then
+// share its identity, including after another writer reuses the same key.
+func TestParquetNamedCacheAcrossOpens(t *testing.T) {
+	type row struct{ ID int64 }
+	file := func(id int64) []byte {
+		var b bytes.Buffer
+		w := parquet.NewGenericWriter[row](&b)
+		_, err := w.Write([]row{{id}})
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return b.Bytes()
+	}
+	versions := [2][]byte{file(11), file(22)}
+	require.Equal(t, len(versions[0]), len(versions[1]))
+	var current, gets, heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := current.Load()
+		w.Header().Set("ETag", fmt.Sprintf("\"rev%d\"", i))
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+		} else {
+			gets.Add(1)
+		}
+		http.ServeContent(w, r, "file.parquet", time.Unix(1, 0), bytes.NewReader(versions[i]))
+	}))
+	defer server.Close()
+	ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
+	dir, capacity := t.TempDir(), toml.ByteSize(4<<20)
+	fs, err := fileservice.NewS3FS(ctx, fileservice.ObjectStorageArguments{
+		Name: "shared", Bucket: "bucket", Endpoint: server.URL, Region: "us-east-1", KeyID: "test", KeySecret: "test",
+	}, fileservice.CacheConfig{DiskPath: &dir, DiskCapacity: &capacity, MemoryCapacity: &capacity}, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(context.Background())
+	scan := func(want int64) {
+		t.Helper()
+		param := &ExternalParam{}
+		param.Ctx = ctx
+		param.Extern = &tree.ExternParam{}
+		param.Extern.ScanType = tree.INFILE
+		param.Extern.Ctx = ctx
+		param.Extern.FileService = fs
+		param.FileSize = []int64{int64(len(versions[0]))}
+		param.Fileparam = &ExFileparam{FileIndex: 1, Filepath: "shared:/file.parquet"}
+		h := &ParquetHandler{}
+		start := heads.Load()
+		require.NoError(t, h.openFile(param, false))
+		defer h.closeFS()
+		r := parquet.NewGenericReader[row](h.file)
+		defer r.Close()
+		var rows [1]row
+		n, err := r.Read(rows[:])
+		if !errors.Is(err, io.EOF) {
+			require.NoError(t, err)
+		}
+		require.Equal(t, 1, n)
+		require.Equal(t, want, rows[0].ID)
+		require.EqualValues(t, 1, heads.Load()-start)
+	}
+	scan(11)
+	fs.FlushCache(ctx)
+	gets.Store(0)
+	scan(11)
+	require.Zero(t, gets.Load())
+	current.Store(1)
+	scan(22)
+	require.Positive(t, gets.Load())
 }
 
 func TestParquetShouldPrefetchS3Parquet(t *testing.T) {
