@@ -1073,7 +1073,7 @@ func doSetVar(
 	assignments := sv.Assignments
 	if execCtx.migrationRuntimeVars != nil {
 		var err error
-		assignments, err = migrationSetAssignments(sv, execCtx.migrationSkipTimestamp)
+		assignments, err = migrationSetAssignmentsForReplay(sv, execCtx.migrationSkipTimestamp)
 		if err != nil {
 			return err
 		}
@@ -1097,6 +1097,7 @@ func doSetVar(
 		userType           types.Type
 		charset, collation string
 		nextAccessMode     tree.AccessModeType
+		nextTxnIsolation   tree.IsolationLevelType
 		skipGlobal         bool
 		useDefault         bool
 	}
@@ -1142,7 +1143,15 @@ func doSetVar(
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			pending.value = def.Default
-			if !assign.Global && def.Scope == ScopeBoth {
+			if setsNextTransactionIsolation(assign) {
+				var found bool
+				if staged != nil {
+					pending.value, found = staged.session[name]
+				}
+				if !found {
+					pending.value, err = ses.GetSessionSysVar(name)
+				}
+			} else if !assign.Global && def.Scope == ScopeBoth {
 				var found bool
 				if staged != nil {
 					pending.value, found = staged.global[name]
@@ -1169,6 +1178,10 @@ func doSetVar(
 					pending.nextAccessMode = tree.ACCESS_MODE_READ_ONLY
 				}
 				return nil
+			}
+			if setsNextTransactionIsolation(assign) {
+				pending.nextTxnIsolation, err = transactionIsolationValue(execCtx.reqCtx, pending.value)
+				return err
 			}
 			if name == "transaction_read_only" {
 				converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, pending.value)
@@ -1209,7 +1222,7 @@ func doSetVar(
 			}
 			continue
 		}
-		if assign.SetsNextTransactionReadOnly() {
+		if setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		if staged == nil {
@@ -1245,7 +1258,7 @@ func doSetVar(
 	var autocommit, autocommitSeen, autocommitChanged, enableAutocommit, commit bool
 	var pkCheckByDN, commitPKCheck *int8
 	for i, assign := range assignments {
-		if !assign.System || assign.Global || assign.SetNames || assign.SetsNextTransactionReadOnly() {
+		if !assign.System || assign.Global || assign.SetNames || setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		name := canonicalSystemVariableName(assign.Name)
@@ -1292,6 +1305,7 @@ func doSetVar(
 		ses.GetTxnHandler().initAutocommit(autocommit)
 	}
 	nextMode := tree.ACCESS_MODE_NONE
+	nextIsolation := tree.ISOLATION_LEVEL_NONE
 	for i, assign := range assignments {
 		pending := values[i]
 		switch {
@@ -1305,6 +1319,9 @@ func doSetVar(
 			continue
 		case assign.SetsNextTransactionReadOnly():
 			nextMode = pending.nextAccessMode
+			continue
+		case setsNextTransactionIsolation(assign):
+			nextIsolation = pending.nextTxnIsolation
 			continue
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
@@ -1322,43 +1339,12 @@ func doSetVar(
 		if assign.IsTransactionReadOnly() && !assign.Global {
 			nextMode = tree.ACCESS_MODE_NONE
 		}
+		if isTransactionIsolationAssignment(assign) && !assign.Global {
+			nextIsolation = tree.ISOLATION_LEVEL_NONE
+		}
 	}
 	execCtx.txnOpt.nextAccessMode = nextMode
-	return nil
-}
-
-func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
-	name = canonicalSystemVariableName(name)
-	if name == "transaction_read_only" {
-		converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		value = converted
-	}
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil
-		}
-		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-			return err
-		}
-		prepared, err := ses.prepareGlobalSysVar(execCtx.reqCtx, name, value)
-		if err != nil {
-			return err
-		}
-		if err := ses.applyGlobalSysVars(execCtx.reqCtx, []globalSysVarAssignment{{name: name, value: prepared}}, nil); err != nil {
-			return err
-		}
-		applySetSystemVariableEffects(ses, execCtx, name, prepared, true)
-		return nil
-	}
-	prepared, err := ses.prepareSessionSysVar(execCtx.reqCtx, name, value)
-	if err != nil {
-		return err
-	}
-	ses.applySessionSysVar(name, prepared)
-	applySetSystemVariableEffects(ses, execCtx, name, prepared.value, false)
+	execCtx.txnOpt.nextTxnIsolation = nextIsolation
 	return nil
 }
 
@@ -1395,6 +1381,14 @@ func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, 
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
+	case "transaction_isolation":
+		if !global {
+			if th := ses.GetTxnHandler(); th != nil {
+				th.mu.Lock()
+				th.nextTxnIsolation = tree.ISOLATION_LEVEL_NONE
+				th.mu.Unlock()
+			}
+		}
 	case "transaction_read_only":
 		if !global {
 			ses.GetTxnHandler().setNextAccessMode(tree.ACCESS_MODE_NONE)
@@ -4934,7 +4928,7 @@ func executeStmtWithWorkspace(ses FeSession,
 		if err != nil {
 			return err
 		}
-		if setsNextTransactionReadOnly(txnStmt) && th.InActiveTxn() {
+		if setsNextTransactionCharacteristics(txnStmt) && th.InActiveTxn() {
 			return moerr.NewCantChangeTxCharacteristics(execCtx.reqCtx)
 		}
 	}
@@ -4962,8 +4956,8 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
-			if mode := execCtx.txnOpt.nextAccessMode; err == nil && mode != tree.ACCESS_MODE_NONE {
-				th.setNextAccessMode(mode)
+			if err == nil {
+				th.publishNextCharacteristics(execCtx.txnOpt.nextAccessMode, execCtx.txnOpt.nextTxnIsolation)
 			}
 		}
 	}()

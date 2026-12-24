@@ -225,12 +225,14 @@ var migrationSnapshotTimestampPrefix = []byte("mo:mig:ts:v1\x00")
 // minimum and evaluated values in one snapshot so a map-only decoder
 // rejects the transfer instead of silently dropping the read minimum.
 type migrationSnapshot struct {
-	LastCommitTS      timestamp.Timestamp
-	FoundRows         uint64
-	ShowFields        uint64
-	UserVars          map[string]*UserDefinedVar
-	AccessMode        tree.AccessModeType
-	TimestampOverride float64
+	LastCommitTS             timestamp.Timestamp
+	FoundRows                uint64
+	ShowFields               uint64
+	UserVars                 map[string]*UserDefinedVar
+	AccessMode               tree.AccessModeType
+	SessionIsolation         string
+	ImplicitSessionIsolation string
+	TimestampOverride        float64
 }
 
 func decodeMigrationSnapshot(data []byte) (migrationSnapshot, error) {
@@ -246,7 +248,7 @@ func decodeMigrationSnapshot(data []byte) (migrationSnapshot, error) {
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
-	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingAccessMode() {
+	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingCharacteristics() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	snapshot := migrationSnapshot{
@@ -257,6 +259,13 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	if value, _ := ses.GetSessionSysVar("transaction_read_only"); value == int64(1) {
 		snapshot.AccessMode = tree.ACCESS_MODE_READ_ONLY
 	}
+	value, _ := ses.GetSessionSysVar("transaction_isolation")
+	level, _ := value.(string)
+	if ses.isolationExplicit.Load() {
+		snapshot.SessionIsolation = level
+	} else {
+		snapshot.ImplicitSessionIsolation = level
+	}
 	if seconds, overridden := ses.rawSessionTimestampOverride(); overridden {
 		snapshot.TimestampOverride = seconds
 	}
@@ -266,7 +275,8 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 		hasUserVars := len(ses.userDefinedVars) != 0
 		ses.mu.Unlock()
 		if snapshot.FoundRows != 0 || snapshot.ShowFields != 0 || hasUserVars || !snapshot.LastCommitTS.IsEmpty() ||
-			snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY || snapshot.TimestampOverride > 0 || ses.hasTimestampSet.Load() {
+			snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY || snapshot.SessionIsolation != "" ||
+			snapshot.TimestampOverride > 0 || ses.hasTimestampSet.Load() {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		return nil, nil
@@ -285,7 +295,11 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 
 // Validate the whole SET before applying any assignments. In particular,
 // DEFAULT late in a list must not leave earlier session or CN changes behind.
-func migrationSetAssignments(sv *tree.SetVar, skipTimestamp bool) ([]*tree.VarAssignmentExpr, error) {
+func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
+	return migrationSetAssignmentsForReplay(sv, false)
+}
+
+func migrationSetAssignmentsForReplay(sv *tree.SetVar, skipTimestamp bool) ([]*tree.VarAssignmentExpr, error) {
 	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
 	for _, assign := range sv.Assignments {
 		if !assign.SetNames && (!assign.System || assign.Global) {
@@ -293,7 +307,7 @@ func migrationSetAssignments(sv *tree.SetVar, skipTimestamp bool) ([]*tree.VarAs
 		}
 		// The evaluated session default is restored from the snapshot.
 		// A previously consumed one-shot assignment has no state to replay.
-		if assign.SetsNextTransactionReadOnly() {
+		if setsNextTransactionCharacteristic(assign) {
 			continue
 		}
 		// When a migration snapshot is present, it owns the evaluated session

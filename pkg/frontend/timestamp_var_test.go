@@ -534,6 +534,78 @@ func TestTimestampProxyMigrationPreservesEvaluatedState(t *testing.T) {
 		})
 		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 	})
+
+	t.Run("coexists_with_session_and_implicit_transaction_isolation", func(t *testing.T) {
+		// Explicit session isolation + read-only access mode + active timestamp override.
+		srcExplicit, srcExplicitWire := newMigSession(t, 740)
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set time_zone = '+00:00'")
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set session transaction isolation level read committed")
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set session transaction read only")
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set session timestamp = 1704067200.25")
+
+		// Pending one-shot isolation blocks snapshot export even when timestamp is also active.
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set transaction isolation level repeatable read")
+		_, err := exportMigrationSnapshot(srcExplicit, true)
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		// Clearing pending one-shot via session-level assignment re-enables snapshot export.
+		scalarSQL(t, srcExplicit, srcExplicitWire, "set session transaction isolation level read committed")
+
+		exportedExplicit := exportFrom(t, srcExplicit)
+		var legacySnapshot migrationSnapshot
+		require.Error(t, gob.NewDecoder(bytes.NewReader(exportedExplicit.UserDefinedVars)).Decode(&legacySnapshot))
+
+		dstExplicit, dstExplicitWire := newMigSession(t, 741)
+		require.NoError(t, dstExplicit.SetSessionSysVar(ctx, "transaction_isolation", "REPEATABLE-READ"))
+		dstExplicit.isolationExplicit.Store(false)
+		require.NoError(t, migrateInto(t, dstExplicit, 741, exportedExplicit, []string{
+			"set time_zone = '+00:00'",
+			"set session timestamp = 1704067200.25",
+		}))
+		iso, err := dstExplicit.GetSessionSysVar("transaction_isolation")
+		require.NoError(t, err)
+		require.Equal(t, "READ-COMMITTED", iso)
+		require.True(t, dstExplicit.isolationExplicit.Load())
+		ro, err := dstExplicit.GetSessionSysVar("transaction_read_only")
+		require.NoError(t, err)
+		require.Equal(t, int64(1), ro)
+		tsVal, err := dstExplicit.GetSessionSysVar("timestamp")
+		require.NoError(t, err)
+		require.Equal(t, 1704067200.25, tsVal)
+		requireScalarText(t, scalarSQL(t, dstExplicit, dstExplicitWire, "select cast(now(6) as char)"), "2024-01-01 00:00:00.250000")
+
+		// Implicit session isolation + active timestamp override preserves implicit flag and timestamp.
+		srcImplicit, srcImplicitWire := newMigSession(t, 742)
+		require.NoError(t, srcImplicit.SetSessionSysVar(ctx, "transaction_isolation", "REPEATABLE-READ"))
+		srcImplicit.isolationExplicit.Store(false)
+		scalarSQL(t, srcImplicit, srcImplicitWire, "set session timestamp = 1704067200.5")
+		exportedImplicit := exportFrom(t, srcImplicit)
+
+		dstImplicit, _ := newMigSession(t, 743)
+		require.NoError(t, dstImplicit.SetSessionSysVar(ctx, "transaction_isolation", "READ-COMMITTED"))
+		dstImplicit.isolationExplicit.Store(false)
+		require.NoError(t, migrateInto(t, dstImplicit, 743, exportedImplicit, []string{
+			"set session timestamp = 1704067200.5",
+		}))
+		iso, err = dstImplicit.GetSessionSysVar("transaction_isolation")
+		require.NoError(t, err)
+		require.Equal(t, "REPEATABLE-READ", iso)
+		require.False(t, dstImplicit.isolationExplicit.Load())
+		tsVal, err = dstImplicit.GetSessionSysVar("timestamp")
+		require.NoError(t, err)
+		require.Equal(t, 1704067200.5, tsVal)
+
+		// Explicit session isolation + reset timestamp stays plain gob and restores live clock.
+		srcReset, srcResetWire := newMigSession(t, 744)
+		scalarSQL(t, srcReset, srcResetWire, "set session transaction isolation level read committed")
+		scalarSQL(t, srcReset, srcResetWire, "set session timestamp = 1704067200.5")
+		scalarSQL(t, srcReset, srcResetWire, "set session timestamp = 0")
+		plainPayload, err := exportMigrationSnapshot(srcReset, true)
+		require.NoError(t, err)
+		var decodedPlain migrationSnapshot
+		require.NoError(t, gob.NewDecoder(bytes.NewReader(plainPayload)).Decode(&decodedPlain))
+		require.Equal(t, "READ-COMMITTED", decodedPlain.SessionIsolation)
+		require.Zero(t, decodedPlain.TimestampOverride)
+	})
 }
 
 func TestTimestampMultiExpressionStatementSingleClock(t *testing.T) {

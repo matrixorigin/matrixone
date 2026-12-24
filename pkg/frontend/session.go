@@ -389,7 +389,8 @@ func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *
 	}
 	ses.mu.Lock()
 	ses.gSysVars, ses.sesSysVars = sv, snapshot
-	ses.isolationExplicit.Store(false)
+	level := snapshot.Get("transaction_isolation")
+	ses.isolationExplicit.Store(level == "READ-COMMITTED" || level == "REPEATABLE-READ")
 	handler := ses.txnHandler
 	ses.mu.Unlock()
 	if handler != nil {
@@ -2405,7 +2406,10 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
-	var legacyReadOnly any
+	// Presence of the canonical value records an account override. Getters
+	// supply the compatibility default when the catalog has no override.
+	delete(gSysVars, "transaction_isolation")
+	var legacyReadOnly, legacyIsolation any
 	var hasReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
@@ -2424,6 +2428,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 					return
 				}
 				switch varName {
+				case "tx_isolation":
+					legacyIsolation = val
 				case "tx_read_only":
 					legacyReadOnly = val
 				case "transaction_read_only":
@@ -2434,6 +2440,9 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		}
 	}
 
+	if _, exists := gSysVars["transaction_isolation"]; !exists && legacyIsolation != nil {
+		gSysVars["transaction_isolation"] = legacyIsolation
+	}
 	if !hasReadOnly && legacyReadOnly != nil {
 		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
@@ -2462,7 +2471,10 @@ func (ses *Session) sessionSysVarDefault(ctx context.Context, name string) (any,
 	if err != nil {
 		return nil, err
 	}
-	return vars[name], nil
+	if value, ok := vars[name]; ok {
+		return value, nil
+	}
+	return gSysVarsDefs[name].Default, nil
 }
 
 func (ses *Session) refreshGlobalSysVars(ctx context.Context, bh BackgroundExec) (err error) {
@@ -2975,6 +2987,17 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY); err != nil {
 			return err
 		}
+	}
+	isolationLevel := snapshot.SessionIsolation
+	explicitIsolation := isolationLevel != ""
+	if !explicitIsolation {
+		isolationLevel = snapshot.ImplicitSessionIsolation
+	}
+	if isolationLevel != "" {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_isolation", isolationLevel); err != nil {
+			return err
+		}
+		ses.isolationExplicit.Store(explicitIsolation)
 	}
 	if hasSnapshot {
 		_, dstOverridden := ses.rawSessionTimestampOverride()
