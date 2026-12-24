@@ -128,6 +128,56 @@ func (op *legacyZeroRunSQLTxnOperator) ExitRunSqlWithToken(token uint64) {
 	op.exited <- token
 }
 
+type fencedFrontendTxn struct {
+	client.TxnOperator
+	exits        int
+	cancel       context.CancelCauseFunc
+	fenceOnEntry error
+}
+
+func (op *fencedFrontendTxn) TryEnterRunSqlWithTokenAndSQLCause(cancel context.CancelCauseFunc, _ string) (uint64, error) {
+	op.cancel = cancel
+	return 1, nil
+}
+
+func (op *fencedFrontendTxn) ExitRunSqlWithToken(uint64) {
+	op.exits++
+}
+
+func (op *fencedFrontendTxn) SetFootPrints(id int, enter bool) {
+	if id == FPExecInFrontEnd && enter {
+		op.cancel(op.fenceOnEntry)
+	}
+}
+
+func TestEnterFrontendRunSQLPropagatesFence(t *testing.T) {
+	parent := context.Background()
+	op := &fencedFrontendTxn{}
+	ses := &Session{}
+	ses.txnHandler = InitTxnHandler("", nil, parent, op)
+	defer ses.txnHandler.txnCtxCancel()
+	execCtx := &ExecCtx{reqCtx: parent, sqlOfStmt: "dump table t"}
+	finish, err := enterFrontendRunSQL(ses, execCtx)
+	require.NoError(t, err)
+	fence := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	op.cancel(fence)
+	require.ErrorIs(t, context.Cause(execCtx.reqCtx), fence)
+	require.ErrorIs(t, finish(), fence)
+	require.Equal(t, parent, execCtx.reqCtx)
+	require.NoError(t, parent.Err())
+	require.Empty(t, ses.runSQLTokens)
+
+	// Even a handler returning success must report the fence to finalization.
+	require.Equal(t, 1, op.exits)
+	op.fenceOnEntry = fence
+	execCtx.stmt = &tree.FlushPrivileges{}
+	_, err = execInFrontend(ses, execCtx)
+	require.Equal(t, 2, op.exits)
+	require.ErrorIs(t, err, fence)
+	require.Equal(t, parent, execCtx.reqCtx)
+	require.Empty(t, ses.runSQLTokens)
+}
+
 func TestEnterFrontendRunSQLRejectsSealedTransaction(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := context.Background()
@@ -1666,17 +1716,18 @@ func TestRetireTemporaryTableRemovesUnknownIndexAliases(t *testing.T) {
 	for _, generated := range []bool{true, false} {
 		t.Run(fmt.Sprint(generated), func(t *testing.T) {
 			ses := &Session{}
+			ses.service = "cn_alias"
 			prefix := ""
 			if generated {
 				prefix = uuid.NewString() + "_"
 			}
-			root := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"root")
-			index := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"index")
-			siblingIndex := defines.GenTempTableName(ses.GetSessId(), "db", uuid.NewString()+"_other_index")
+			root := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"root")
+			index := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"index")
+			siblingIndex := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", uuid.NewString()+"_other_index")
 			ses.PublishTemporaryTable("db", "root", root, nil)
 			ses.AddTempIndexTable("db", "index", index)
 			ses.AddTempIndexTable("db", "other_index", siblingIndex)
-			sibling := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"sibling")
+			sibling := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"sibling")
 			ses.PublishTemporaryTable("db", "sibling", sibling, nil)
 			ses.addTempIndexTable("other_db", "index", index+"_other", "txn", "stmt")
 			ses.RetireTemporaryTable("db", "root", root, nil)
@@ -2257,6 +2308,7 @@ func TestSessionCloseDropsTemporaryTablesAsOwningTenant(t *testing.T) {
 	)
 	require.Equal(t, uint32(42), exec.opts.AccountID())
 	require.True(t, exec.opts.HasAccountID())
+	require.Equal(t, int64(0), exec.opts.LowerCaseTableNames())
 	statementOpts := exec.opts.StatementOption()
 	require.True(t, statementOpts.HasAccountID())
 	require.Equal(t, uint32(42), statementOpts.AccountID())
