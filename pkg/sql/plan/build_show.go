@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -964,9 +965,10 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (p *P
 // and SHOW TABLE STATUS identify a base whose scans need special visibility.
 // User predicates belong to the outer SELECT, never to that base.
 type showMetadataRewrite struct {
-	base   *tree.Select
-	source *tree.AliasedTableExpr
-	sub    *SubscriptionMeta
+	base              *tree.Select
+	source            *tree.AliasedTableExpr
+	sub               *SubscriptionMeta
+	processListFormat query.ProcessListFormat
 }
 
 const showMetadataScanOption = "show-metadata-scan"
@@ -1469,11 +1471,19 @@ func buildShowStatus(stmt *tree.ShowStatus, ctx CompilerContext) (*Plan, error) 
 	return returnByRewriteSQL(ctx, sql, ddlType)
 }
 
-func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
-	ddlType := plan.DataDefinition_SHOW_PROCESSLIST
-	// "show processlist" is implemented by table function processlist().
-	sql := "select * from processlist() a"
-	return returnByRewriteSQL(ctx, sql, ddlType)
+func buildShowProcessList(stmt *tree.ShowProcessList, ctx CompilerContext) (*Plan, error) {
+	format := query.ProcessListFormat_MySQLProcessList
+	if stmt.Full {
+		format = query.ProcessListFormat_MySQLFullProcessList
+	}
+	sql := "select id as `Id`, user as `User`, host as `Host`, db, command as `Command`, " +
+		"`time` as `Time`, state as `State`, info as `Info` from processlist() a"
+	rewrite, err := getRewriteSQLStmt(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	defer rewrite.Free()
+	return (&showMetadataRewrite{processListFormat: format}).build(ctx, rewrite.(*tree.Select))
 }
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {
