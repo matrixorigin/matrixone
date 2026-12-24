@@ -15,8 +15,10 @@
 package queryservice
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"sync"
+
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/status"
 )
 
 // Session is an interface which should have the following methods.
@@ -26,7 +28,7 @@ type Session interface {
 	// GetTenantName returns the tenant name of the session.
 	GetTenantName() string
 	// StatusSession converts the session to status.Session.
-	StatusSession() *status.Session
+	StatusSession(query.ProcessListFormat) *status.Session
 	// SetSessionRoutineStatus set the session Status
 	SetSessionRoutineStatus(status string) error
 }
@@ -98,7 +100,7 @@ func (sm *SessionManager) GetAllSessions() []Session {
 }
 
 // GetAllStatusSessions returns all status sessions in the manager.
-func (sm *SessionManager) GetAllStatusSessions() []*status.Session {
+func (sm *SessionManager) GetAllStatusSessions(format query.ProcessListFormat) []*status.Session {
 	if sm == nil {
 		return []*status.Session{}
 	}
@@ -106,7 +108,7 @@ func (sm *SessionManager) GetAllStatusSessions() []*status.Session {
 	defer sm.mu.RUnlock()
 	sessions := make([]*status.Session, 0, len(sm.mu.sessionsByID))
 	for _, session := range sm.mu.sessionsByID {
-		sessions = append(sessions, session.StatusSession())
+		sessions = append(sessions, session.StatusSession(format))
 	}
 	return sessions
 }
@@ -126,7 +128,7 @@ func (sm *SessionManager) GetSessionsByTenant(tenant string) []Session {
 }
 
 // GetStatusSessionsByTenant returns the status sessions belongs to the tenant.
-func (sm *SessionManager) GetStatusSessionsByTenant(tenant string) []*status.Session {
+func (sm *SessionManager) GetStatusSessionsByTenant(tenant string, format query.ProcessListFormat) []*status.Session {
 	if sm == nil {
 		return []*status.Session{}
 	}
@@ -134,7 +136,7 @@ func (sm *SessionManager) GetStatusSessionsByTenant(tenant string) []*status.Ses
 	defer sm.mu.RUnlock()
 	sessions := make([]*status.Session, 0, len(sm.mu.sessionsByTenant[tenant]))
 	for session := range sm.mu.sessionsByTenant[tenant] {
-		sessions = append(sessions, session.StatusSession())
+		sessions = append(sessions, session.StatusSession(format))
 	}
 	return sessions
 }

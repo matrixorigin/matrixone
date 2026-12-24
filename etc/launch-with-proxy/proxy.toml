@@ -33,3 +33,17 @@ backend = "DISK-ETL"
 [proxy]
 uuid = "rd1dccb4-4d3c-41f8-b482-5251dc7a41bf"
 listen-address = "0.0.0.0:6001"
+
+# Enabled by default. Set false and restart the Proxy to disable.
+# Local to each Proxy. Prefer fewer total connections on ties
+# within a label group. With active rebalancing and no connection cache,
+# also spread frequently used sessions across matching CNs and correct
+# aggregate skew from small groups. Resource hints are configured below.
+# load-aware = false
+
+# With load-aware enabled, use sustained CN heartbeat CPU and memory
+# pressure to break close connection ties and guard load-driven transfers.
+# Enabled by default. Set false and restart to disable CPU and memory
+# hints while retaining active-session balancing. Keep cluster refresh
+# and CN heartbeat intervals below the 30s resource expiry.
+# resource-aware = false
