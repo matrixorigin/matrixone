@@ -42,12 +42,17 @@ func TestReadOnlyMaskMatchesOwned(t *testing.T) {
 		require.NoError(t, AppendBytes(strs, []byte(s), i%13 == 0, mp))
 		require.NoError(t, AppendFixed(plain, int64(i%9), false, mp))
 	}
-	dict := NewVec(types.T_int64.ToType(), mp)
-	ok, err := EncodeDict(dict, plain, mp)
+	encoded := NewVec(types.T_int64.ToType(), mp)
+	ok, err := EncodeDict(encoded, plain, mp)
 	require.NoError(t, err)
 	require.True(t, ok)
+	// A scan's column: a read-only DICT vector, whose windows stay coded.
+	data, err := encoded.MarshalBinary()
+	require.NoError(t, err)
+	dict := new(Vector)
+	require.NoError(t, dict.UnmarshalBinary(data))
 	defer func() {
-		for _, v := range []*Vector{fixed, strs, plain, dict} {
+		for _, v := range []*Vector{fixed, strs, plain, encoded} {
 			v.Free(mp)
 		}
 	}()
@@ -102,6 +107,7 @@ func TestReadOnlyMaskMatchesOwned(t *testing.T) {
 		for _, source := range []*Vector{fixed, strs, dict} {
 			w, err := source.Window(0, rows)
 			require.NoError(t, err)
+			require.Equal(t, source == dict, w.IsDict())
 			want, got := NewVec(*source.GetType(), mp), NewVec(*source.GetType(), mp)
 			require.NoError(t, want.UnionByMask(w, &owned, mp))
 			require.NoError(t, got.UnionByMask(w, &mask, mp))
@@ -110,10 +116,13 @@ func TestReadOnlyMaskMatchesOwned(t *testing.T) {
 			got.Free(mp)
 		}
 		want, got := NewVec(types.T_int64.ToType(), mp), NewVec(types.T_int64.ToType(), mp)
-		_, err = CopyDictByMask(want, dict, &owned, mp)
+		ok, err = CopyDictByMask(want, dict, &owned, mp)
 		require.NoError(t, err)
-		_, err = CopyDictByMask(got, dict, &mask, mp)
+		require.True(t, ok)
+		ok, err = CopyDictByMask(got, dict, &mask, mp)
 		require.NoError(t, err)
+		require.True(t, ok)
+		require.True(t, got.IsDict())
 		same(want, got)
 		want.Free(mp)
 		got.Free(mp)

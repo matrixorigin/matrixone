@@ -135,7 +135,7 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 		return
 	}
 	words := maskWords(mask, rows)
-	mr := newMaskReader(mask)
+	mr := maskReader{mask: mask}
 	for i := 0; i < words; i++ {
 		if word := selectedWord(&mr, i, rows); word != 0 {
 			out = gatherWord(dst, src, word, 64*i, out)

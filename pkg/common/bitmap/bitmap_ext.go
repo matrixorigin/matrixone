@@ -141,8 +141,9 @@ func (n *Bitmap) DirectWords() []uint64 {
 	if n.mp != nil {
 		return n.data
 	}
-	nw := int((n.numBits + 63) / 64)
-	if n.shift != 0 || len(n.data) < nw {
+	// Unsigned: a view without words may be of any length.
+	nw := (uint64(n.numBits) + 63) / 64
+	if n.shift != 0 || uint64(len(n.data)) < nw {
 		return nil
 	}
 	if rem := n.numBits % 64; rem != 0 && n.data[nw-1]>>uint(rem) != 0 {
