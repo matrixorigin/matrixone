@@ -1626,6 +1626,7 @@ func TestSendToAnyLastRemoteDone(t *testing.T) {
 }
 
 func TestSendToAnyRemoteOnlyLastRemoteStopped(t *testing.T) {
+	withTestDispatchPool(t)
 	proc := testutil.NewProcess(t)
 	d := &Dispatch{ctr: &container{
 		prepared:      true,
@@ -1636,6 +1637,7 @@ func TestSendToAnyRemoteOnlyLastRemoteStopped(t *testing.T) {
 			ReceiverStopped: func() bool { return true },
 		}},
 	}}
+	defer d.Free(proc, false, nil)
 	bat := batch.NewWithSize(0)
 	bat.SetRowCount(1)
 
