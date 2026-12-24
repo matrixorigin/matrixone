@@ -72,6 +72,7 @@ func TestPreparedCompilesPerLimitSetting(t *testing.T) {
 	require.True(t, p.owns(other))
 	stranger := newCompile()
 	require.False(t, p.owns(stranger))
+	stranger.SetIsPrepare(false) // a prepared compile does not go back to the pool
 	stranger.Release()
 	require.False(t, p.owns(nil))
 

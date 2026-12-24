@@ -985,7 +985,8 @@ type preparedCompiles struct {
 // get returns the compile for an execution whose sql_select_limit is finite
 // (limited() reports it) or not, and true when a compile for that setting must
 // be built first (then setOther). limited is asked only for a compile that
-// depends on the setting, so other statements pay nothing.
+// depends on the setting: other statements make no session lookup and no
+// allocation for the choice, only a field read.
 func (p *preparedCompiles) get(limited func() bool) (*compile.Compile, bool) {
 	if p.first == nil {
 		return nil, false
