@@ -77,9 +77,9 @@ select json_overlaps('1e100', '[1e101]');
 ➤ json_overlaps(1e100, [1e101])[-5,64,0]  𝄀
 0
 select json_overlaps('{}x', '{}');
-invalid argument json_overlaps, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 1 to function json_overlaps: invalid JSON document.
 select json_overlaps('{}', '[]x');
-invalid argument json_overlaps, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 2 to function json_overlaps: invalid JSON document.
 select json_overlaps(null, 'null');
 ➤ json_overlaps(null, null)[-5,64,0]  𝄀
 null
@@ -93,7 +93,7 @@ select json_overlaps('null', null);
 ➤ json_overlaps(null, null)[-5,64,0]  𝄀
 null
 select json_overlaps('invalid', null);
-invalid argument json_overlaps, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 1 to function json_overlaps: invalid JSON document.
 select json_overlaps(cast('[1,{"a":2}]' as json), '{"a":2}');
 ➤ json_overlaps(cast([1,{"a":2}] as json), {"a":2})[-5,64,0]  𝄀
 1

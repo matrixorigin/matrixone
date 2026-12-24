@@ -677,7 +677,7 @@ func TestJSONOverlapsEvaluationOrder(t *testing.T) {
 		wantError string
 	}{
 		{name: "left null skips invalid right", leftNull: true, right: `invalid`},
-		{name: "invalid left precedes right null", left: `invalid`, rightNull: true, wantError: "invalid JSON document"},
+		{name: "invalid left precedes right null", left: `invalid`, rightNull: true, wantError: "Invalid JSON text in argument 1 to function json_overlaps"},
 		{name: "deep left precedes right null", left: tooDeep, rightNull: true, wantError: "nesting depth exceeds 100"},
 		{name: "left null skips deep right", leftNull: true, right: tooDeep},
 	}
