@@ -16,9 +16,11 @@ package function
 
 import (
 	"context"
+	"fmt"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
@@ -26,6 +28,11 @@ import (
 )
 
 const strToDateMaxFsp = 6
+
+// strToDateWarningInputMax caps how many input bytes one diagnostic message
+// may carry. Diagnostic text must not scale with the input (#30213): the
+// MySQL 1411/1292 formats show the value, not the whole byte string.
+const strToDateWarningInputMax = 128
 
 func normalizeStrToDateScale(scale int32) int32 {
 	if scale < 0 {
@@ -37,6 +44,26 @@ func normalizeStrToDateScale(scale int32) int32 {
 	return scale
 }
 
+// appendStrToDateWarning records one MySQL-style STR_TO_DATE diagnostic.
+// No message is constructed when the process carries no warning batch or
+// retains zero warnings.
+func appendStrToDateWarning(proc *process.Process, code uint16, prefix, suffix string, input []byte) {
+	if proc == nil {
+		return
+	}
+	warnings := proc.GetWarningDiagnosticBatch()
+	if warnings == nil {
+		return
+	}
+	warnings.AddWarning(code, func() string {
+		echo := functionUtil.QuickBytesToStr(input)
+		if len(echo) > strToDateWarningInputMax {
+			echo = echo[:util.UTF8PrefixLen(echo, strToDateWarningInputMax)]
+		}
+		return fmt.Sprintf("%s: '%s'%s", prefix, echo, suffix)
+	})
+}
+
 func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
@@ -44,8 +71,14 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Date](result)
 
 	time := NewGeneralTime()
-	parseCalendar := !parameters[2].IsConstNull()
+	parseCalendar := len(parameters) > 2 && !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
+		if functionRowSkipped(selectList, i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
 		if null1 || null2 {
@@ -55,16 +88,20 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
-			if success {
-				if types.ValidDate(int32(time.year), time.month, time.day) {
-					value := types.DateFromCalendar(int32(time.year), time.month, time.day)
-					if err := rs.Append(value, false); err != nil {
-						return err
-					}
-					continue
+			success, truncated := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
+			if success && types.ValidDate(int32(time.year), time.month, time.day) {
+				value := types.DateFromCalendar(int32(time.year), time.month, time.day)
+				if truncated {
+					appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE,
+						"Truncated incorrect date value", "", v1)
 				}
+				if err := rs.Append(value, false); err != nil {
+					return err
+				}
+				continue
 			}
+			appendStrToDateWarning(proc, moerr.ER_WRONG_VALUE_FOR_TYPE,
+				"Incorrect datetime value", " for function str_to_date", v1)
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -81,8 +118,14 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 	rs := vector.MustFunctionResult[types.Datetime](result)
 
 	time := NewGeneralTime()
-	parseCalendar := !parameters[2].IsConstNull()
+	parseCalendar := len(parameters) > 2 && !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
+		if functionRowSkipped(selectList, i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
 		if null1 || null2 {
@@ -92,16 +135,22 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
+			success, truncated := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
 			if success {
 				if types.ValidDatetime(int32(time.year), time.month, time.day) && types.ValidTimeInDay(time.hour, time.minute, time.second) {
 					value := types.DatetimeFromClock(int32(time.year), time.month, time.day, time.hour, time.minute, time.second, time.microsecond)
+					if truncated {
+						appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE,
+							"Truncated incorrect datetime value", "", v1)
+					}
 					if err := rs.Append(value, false); err != nil {
 						return err
 					}
 					continue
 				}
 			}
+			appendStrToDateWarning(proc, moerr.ER_WRONG_VALUE_FOR_TYPE,
+				"Incorrect datetime value", " for function str_to_date", v1)
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -118,8 +167,14 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	time := NewGeneralTime()
-	parseCalendar := !parameters[2].IsConstNull()
+	parseCalendar := len(parameters) > 2 && !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
+		if functionRowSkipped(selectList, i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
 		if null1 || null2 {
@@ -129,16 +184,22 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
+			success, truncated := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
 			if success {
 				if types.ValidTime(uint64(time.hour), uint64(time.minute), uint64(time.second)) {
 					value := types.TimeFromClock(false, uint64(time.hour), time.minute, time.second, time.microsecond)
+					if truncated {
+						appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE,
+							"Truncated incorrect time value", "", v1)
+					}
 					if err := rs.Append(value, false); err != nil {
 						return err
 					}
 					continue
 				}
 			}
+			appendStrToDateWarning(proc, moerr.ER_WRONG_VALUE_FOR_TYPE,
+				"Incorrect datetime value", " for function str_to_date", v1)
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -149,51 +210,52 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 }
 
 func coreStrToDate(cctx context.Context, t *GeneralTime, date, format string) bool {
-	return coreStrToDateWithCalendar(cctx, t, date, format, false)
+	ok, _ := coreStrToDateWithCalendar(cctx, t, date, format, false)
+	return ok
 }
 
-func coreStrToDateWithCalendar(cctx context.Context, t *GeneralTime, date string, format string, parseCalendar bool) bool {
+func coreStrToDateWithCalendar(cctx context.Context, t *GeneralTime, date string, format string, parseCalendar bool) (bool, bool) {
 	ctx := make(map[string]int)
-	success := strToDate2(cctx, t, date, format, ctx, parseCalendar)
+	success, truncated := strToDate2(cctx, t, date, format, ctx, parseCalendar)
 	if !success {
-		return false
+		return false, false
 	}
 	if err := checkMysqlTime(cctx, t, ctx); err != nil {
-		return false
+		return false, false
 	}
-	return !parseCalendar || (resolveStrToDateOrdinal(t, ctx["%j"]) && resolveStrToDateWeek(t, ctx))
+	if parseCalendar && (!resolveStrToDateOrdinal(t, ctx["%j"]) || !resolveStrToDateWeek(t, ctx)) {
+		return false, false
+	}
+	return true, truncated
 }
 
 // strToDate converts date string according to format,
-// the value will be stored in argument ctx. the second return value is true when success
-func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int, parseCalendar bool) (success bool) {
+// the value will be stored in argument ctx. the first return value is true when success.
+func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int, parseCalendar bool) (success, truncated bool) {
 	date = trimWhiteSpace(date)
 	format = trimWhiteSpace(format)
 
 	token, formatRemain, succ := nextFormatToken(format)
 	if !succ {
-		return false
+		return false, false
 	}
 
 	if token == "" {
-		if len(date) != 0 {
-			// Extra characters at the end of date are ignored
-			return true
-		}
-		// Normal case. Both token and date are empty now.
-		return true
+		// Format exhausted. Characters remaining in date are ignored by
+		// MySQL with warning 1292 (ER_TRUNCATED_WRONG_VALUE).
+		return true, len(date) != 0
 	}
 
 	if len(date) == 0 {
 		if !parseCalendar || token != "%j" {
 			ctx[token] = 0
 		}
-		return true
+		return true, false
 	}
 
 	dateRemain, succ := matchDateWithToken(t, date, token, ctx, parseCalendar)
 	if !succ {
-		return false
+		return false, false
 	}
 
 	return strToDate2(cctx, t, dateRemain, formatRemain, ctx, parseCalendar)

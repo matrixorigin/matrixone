@@ -12435,6 +12435,12 @@ func persistGlobalSysVars(ctx context.Context, ses *Session, assignments []globa
 		if err := writeGlobalSysVar(ctx, ses, bh, assignment.name, assignment.value); err != nil {
 			return err
 		}
+		if assignment.name == "transaction_isolation" {
+			// Keep older CNs that read the legacy catalog name in sync.
+			if err := writeGlobalSysVar(ctx, ses, bh, "tx_isolation", assignment.value); err != nil {
+				return err
+			}
+		}
 	}
 	// Both transactions have passed validation. A failed session commit
 	// rolls these catalog writes back before they can become visible.

@@ -242,6 +242,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 
 				ctr.leftBat = bat
 				ctr.lastIdx = 0
+				// Spill buckets can reuse join map group IDs.
+				if ctr.spillEngine != nil && ctr.probeRows != nil {
+					ctr.probeRows.reset()
+				}
 				if !ctr.skipProbe {
 					hashJoin.prepareBuildOutputAreaCheck()
 				}
@@ -572,6 +576,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	resRowCnt := 0
 	outputLimit := ctr.maxOutputRows()
 	distinctKey := int(hashJoin.SingleDistinctKey) - 1
+	// Keep one distinct-mode check in the ordinary multi-match loop.
+	checkDistinct := distinctKey >= 0 || (hashJoin.DistinctProbe && hashJoin.IsInner() &&
+		!hashJoin.IsRightJoin && hashJoin.NonEqCond == nil)
 	probeColumnsCopied, err := ctr.copyUniqueLeftProbeColumns(hashJoin, proc, outputLimit)
 	if err != nil {
 		return err
@@ -753,14 +760,18 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.sels = ctr.mp.GetSels(uint64(idx))
 				ctr.leftRowMatched = false
 
-				if distinctKey >= 0 {
-					match, err := ctr.singleDistinctMatch(hashJoin, proc, row, distinctKey)
-					if err != nil {
-						return err
-					}
-					ctr.sels = nil
-					if err = emit(match); err != nil {
-						return err
+				if checkDistinct {
+					if distinctKey >= 0 {
+						match, err := ctr.singleDistinctMatch(hashJoin, proc, row, distinctKey)
+						if err != nil {
+							return err
+						}
+						ctr.sels = nil
+						if err = emit(match); err != nil {
+							return err
+						}
+					} else if len(ctr.sels) > 1 && ctr.duplicateProbeRow(v, int(row)) {
+						ctr.sels = nil
 					}
 				} else if !residual {
 					if ctr.probeLeftSingle {

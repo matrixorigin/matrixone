@@ -1601,6 +1601,54 @@ func Test_convertRowsIntoBatch(t *testing.T) {
 	}
 }
 
+func TestConvertRowsIntoBatchUnsigned(t *testing.T) {
+	cases := []struct {
+		mysqlType defines.MysqlType
+		oid       types.T
+		value     any
+	}{
+		{defines.MYSQL_TYPE_TINY, types.T_uint8, uint8(math.MaxUint8)},
+		{defines.MYSQL_TYPE_SHORT, types.T_uint16, uint16(math.MaxUint16)},
+		{defines.MYSQL_TYPE_LONG, types.T_uint32, uint32(math.MaxUint32)},
+		{defines.MYSQL_TYPE_LONGLONG, types.T_uint64, uint64(math.MaxUint64)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			pool := mpool.MustNewZero()
+			defer mpool.DeleteMPool(pool)
+			col := new(MysqlColumn)
+			col.SetName("unsigned_value")
+			col.SetColumnType(tc.mysqlType)
+			col.SetSigned(false)
+			require.NotPanics(t, func() {
+				data, defs, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{tc.value}, {nil}})
+				require.NoError(t, err)
+				defer data.Clean(pool)
+				require.Equal(t, int32(tc.oid), defs.ResultCols[0].Typ.Id)
+				require.Equal(t, tc.oid, data.Vecs[0].GetType().Oid)
+				require.Equal(t, 2, data.RowCount())
+				require.True(t, data.Vecs[0].GetNulls().Contains(1))
+				row := make([]any, 1)
+				require.NoError(t, extractRowFromVector(t.Context(), &Session{}, data.Vecs[0], 0, row, 0, false))
+				require.Equal(t, tc.value, row[0])
+			})
+			require.Zero(t, pool.CurrNB())
+			// An inconsistent producer must return an error without leaking
+			// the partially built vector or panicking.
+			require.NotPanics(t, func() {
+				data, _, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{tc.value}, {"not an unsigned integer"}})
+				require.Error(t, err)
+				require.Nil(t, data)
+			})
+			require.Zero(t, pool.CurrNB())
+			data, _, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{tc.value}, {}})
+			require.ErrorContains(t, err, "missing integer result column")
+			require.Nil(t, data)
+			require.Zero(t, pool.CurrNB())
+		})
+	}
+}
+
 func Test_convertRowsIntoBatchDecimal(t *testing.T) {
 	cases := []struct {
 		name      string
