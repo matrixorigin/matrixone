@@ -278,11 +278,8 @@ func (ctr *container) compactByMask(proc *process.Process, bat *batch.Batch, sel
 	return ctr.buf, nil
 }
 
-// SetMayHoldRows implements vm.RowHolder. A single filter keeps or drops each row, or
-// fails on it, by that row alone, and a failure ends the query in any batch. With
-// several filters, FilterRetry decides for each batch whether one that fails can go
-// last, so the batches must stay.
+// SetMayHoldRows implements vm.RowHolder. The filters keep or drop each row by that
+// row alone, and none of them can fail, so FilterRetry never reorders them.
 func (filter *Filter) SetMayHoldRows(allowed bool) {
-	vm.SetChildMayHoldRows(filter, 0, allowed && !filter.IsAssert &&
-		len(filter.ctr.allExecutors) <= 1 && colexec.CanRegroupRows(filter.FilterExprs))
+	vm.SetChildMayHoldRows(filter, 0, allowed && !filter.IsAssert && colexec.CanRegroupRows(filter.FilterExprs))
 }

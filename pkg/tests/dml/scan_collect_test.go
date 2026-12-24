@@ -56,13 +56,13 @@ func TestScanCollectsForExactAggregates(t *testing.T) {
 		defer cleanupTestDatabases(t, db, name)
 		execSQLDB(t, ctx, db, "create database "+name)
 		execSQLDB(t, ctx, db, "use "+name)
-		execSQLDB(t, ctx, db, "create table f(id bigint primary key, k int, v int, n bigint, d decimal(38,2), x double, s varchar(40), txt text)")
+		execSQLDB(t, ctx, db, "create table f(id bigint primary key, k int, v int, n decimal(12,2), c varchar(10), p varchar(20), big int, d decimal(38,2), x double, s varchar(40), txt text)")
 		execSQLDB(t, ctx, db, "create table dim(k int primary key, name varchar(20))")
-		// 64 blocks; v = 7 keeps about 8 rows of each.
+		// 64 blocks; c = 'c7' keeps about 8 rows of each.
 		const rows, parts = 524288, 4
 		for i := range parts {
-			execSQLDB(t, ctx, db, fmt.Sprintf("insert into f select result, result %% 1000, result %% 1009, result, "+
-				"if(result %% 2 = 0, 1, -1) * cast('99999999999999999999999999999999999.25' as decimal(38,2)), result / 7, concat('row ', result), 'text' "+
+			execSQLDB(t, ctx, db, fmt.Sprintf("insert into f select result, result %% 1000, result %% 1009, result, concat('c', result %% 1009), if(result %% 2 = 0, 'a', 'b'), if(result %% 1009 = 7, 1000000, 0), "+
+				"if(result %% 2 = 0, 1, -1) * cast('99999999999999999999999999999999999.25' as decimal(38,2)), result / 8, concat('row ', result), 'text' "+
 				"from generate_series(%d, %d) g", i*rows/parts, (i+1)*rows/parts-1))
 			execSQLDB(t, ctx, db, fmt.Sprintf("select mo_ctl('dn','flush','%s.f')", name))
 		}
@@ -87,24 +87,30 @@ func TestScanCollectsForExactAggregates(t *testing.T) {
 			return plan
 		}
 
-		const join = "f, dim where f.k = dim.k and f.v = 7 and (dim.name = 'name 3' and f.n > 5000 or dim.name = 'name 4' and f.n < 400000)"
-		check("count", "count(*)", "f where v = 7", true)
-		check("sum of decimals", "sum(d), count(s)", "f where v = 7", true)
+		const join = "f, dim where f.k = dim.k and f.c = 'c7' and (dim.name = 'name 3' and f.n >= 5000 or dim.name = 'name 4' and f.n <= 400000)"
+		check("count", "count(*)", "f where c = 'c7'", true)
+		check("sum of decimals", "sum(d), count(s)", "f where c = 'c7'", true)
 		check("join with a filter above", "sum(f.d), count(*)", join, true)
-		check("no row", "sum(d), count(*)", "f where v = 7 and s = 'none'", false)
-		check("sum of floats", "sum(x), count(*)", "f where v = 7", false)
-		check("text", "count(txt), sum(d)", "f where v = 7", false)
+		check("no row", "sum(d), count(*)", "f where c = 'c7' and s = 'none'", false)
+		check("sum of floats", "sum(x), count(*)", "f where c = 'c7'", false)
+		// prefix_eq takes the prefix from the first row of the batch.
+		check("first row decides", "count(if(prefix_eq(p, p), 1, null))", "f where c = 'c7'", false)
+		check("first row decides in the filter", "count(*)", "f where c = 'c7' and (prefix_eq(p, p) or v < 0)", false)
+		check("large strings", "count(length(space(big)))", "f where c = 'c7'", false)
+		check("large strings in the filter", "count(*)", "f where c = 'c7' and length(space(big)) >= 0", false)
+		check("other filter", "count(*)", "f where v = 7", false)
+		check("text", "count(txt), sum(d)", "f where c = 'c7'", false)
 
 		execSQLDB(t, ctx, db, "begin")
-		execSQLDB(t, ctx, db, "insert into f select id + 1000000, k, v, n, d, x, s, txt from f where v = 7 and id < 100000")
+		execSQLDB(t, ctx, db, "insert into f select id + 1000000, k, v, n, c, p, big, d, x, s, txt from f where v = 7 and id < 100000")
 		execSQLDB(t, ctx, db, "delete from f where v = 7 and id > 400000 and id < 900000")
-		check("own changes", "sum(d), count(*)", "f where v = 7", true)
+		check("own changes", "sum(d), count(*)", "f where c = 'c7'", true)
 		execSQLDB(t, ctx, db, "rollback")
 
 		force := plan2.GetForceScanOnMultiCN()
 		defer plan2.SetForceScanOnMultiCN(force)
 		plan2.SetForceScanOnMultiCN(true)
-		require.Contains(t, check("two CNs", "sum(d), count(*)", "f where v = 7", true), readiness.peerAddr)
+		require.Contains(t, check("two CNs", "sum(d), count(*)", "f where c = 'c7'", true), readiness.peerAddr)
 		require.Contains(t, check("join on two CNs", "sum(f.d), count(*)", join, true), readiness.peerAddr)
 	})
 }

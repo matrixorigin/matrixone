@@ -52,13 +52,14 @@ type memoryBudget interface{ HalfMemoryFree() bool }
 
 // SetMayHoldRows implements vm.RowHolder.
 func (tableScan *TableScan) SetMayHoldRows(allowed bool) {
-	tableScan.ctr.collect.allowed = allowed && tableScan.narrowRows()
+	tableScan.ctr.collect.allowed = allowed && tableScan.narrowRows() && colexec.CanRegroupRows(tableScan.FilterExprs) &&
+		colexec.CanRegroupRows(tableScan.RuntimeFilterExprs) && colexec.CanRegroupRows(tableScan.ProjectList)
 	tableScan.ctr.collect.threads = uint64(max(tableScan.GetMaxParallel(), 1))
 }
 
-// narrowRows reports whether a read needs little memory, whatever its rows are. As
-// rows are only held while much more than that is free, they cannot take what the
-// next read needs.
+// narrowRows reports whether a read needs little memory, whatever its rows are. The
+// scan's own expressions, too, need little for them (CanRegroupRows). As rows are only
+// held while much more than that is free, they cannot take what the next read needs.
 func (tableScan *TableScan) narrowRows() bool {
 	typs := make([]types.Type, len(tableScan.Types))
 	for i, typ := range tableScan.Types {
@@ -72,8 +73,12 @@ func (tableScan *TableScan) narrowRows() bool {
 func (tableScan *TableScan) resumeCollect(proc *process.Process) (*batch.Batch, error) {
 	c := &tableScan.ctr.collect
 	if c.handed {
-		c.pending.CleanOnlyData()
 		c.handed = false
+		if c.readerEnded {
+			c.free() // the rest of the statement may need the memory
+		} else {
+			c.pending.CleanOnlyData()
+		}
 	}
 	if !c.carry {
 		return nil, nil
@@ -98,7 +103,7 @@ func (tableScan *TableScan) collectBatch(proc *process.Process) (*batch.Batch, e
 	}
 	rows := buf.RowCount()
 	added := false
-	if rows <= collectSmallRows && held+rows <= collectRows && c.fits(buf, held) && c.room(proc, mp, buf.Size()) {
+	if rows <= collectSmallRows && held+rows <= collectRows && c.fits(buf, held) && c.room(proc, mp, buf) {
 		var err error
 		if added, err = c.add(buf, mp); err != nil {
 			return nil, err
@@ -121,6 +126,7 @@ func (tableScan *TableScan) collectBatch(proc *process.Process) (*batch.Batch, e
 // endCollect returns the last collected rows when the reader has ended.
 func (c *collectState) endCollect() *batch.Batch {
 	if c.pending == nil || c.pending.RowCount() == 0 {
+		c.free()
 		return nil
 	}
 	c.readerEnded = true
@@ -157,7 +163,7 @@ func (c *collectState) fits(buf *batch.Batch, held int) bool {
 // query and cannot be repeated. When memory gets short it returns the held rows,
 // which go out before the read, and in the next Call it frees their memory.
 func (c *collectState) beforeRead(proc *process.Process, mp *mpool.MPool) *batch.Batch {
-	if c.pending == nil || c.room(proc, mp, 0) {
+	if c.pending == nil || c.room(proc, mp, nil) {
 		return nil
 	}
 	if c.pending.RowCount() > 0 {
@@ -167,22 +173,21 @@ func (c *collectState) beforeRead(proc *process.Process, mp *mpool.MPool) *batch
 	return nil
 }
 
-// room reports whether pending may exist with more bytes added to it: at least
+// room reports whether pending may exist with the rows of more added to it: at least
 // half of the statement's memory limit and half of the CN's memory are free, and
-// pending stays below this thread's part of a small share of the limit. Under a small limit nothing is
-// held: operators such as runtime filters take what is free, so a query can be
-// so close to its limit that a few KB more, or larger batches, make it fail.
-func (c *collectState) room(proc *process.Process, mp *mpool.MPool, more int) bool {
+// pending stays below this thread's part of a small share of the limit, also while it
+// grows. Under a small limit nothing is held: operators such as runtime filters take
+// what is free, so a query can be so close to its limit that a few KB more, or larger
+// batches, make it fail.
+func (c *collectState) room(proc *process.Process, mp *mpool.MPool, more *batch.Batch) bool {
 	account := mp.ViewAccount()
 	if account == nil {
 		c.allowed = false // nothing would count the held rows
 		return false
 	}
-	held := uint64(more)
-	if c.pending != nil {
-		for _, vec := range c.pending.Vecs {
-			held += uint64(vec.Allocated())
-		}
+	held, ok := c.sizeWith(more)
+	if !ok {
+		return false
 	}
 	snapshot := account.Snapshot()
 	share := snapshot.Limit / (collectShare * c.threads)
@@ -203,6 +208,48 @@ func (c *collectState) room(proc *process.Process, mp *mpool.MPool, more int) bo
 		}
 	}
 	return c.budget.HalfMemoryFree()
+}
+
+// sizeWith returns the most memory that pending has while the rows of more are added:
+// a buffer that grows exists twice for a moment.
+func (c *collectState) sizeWith(more *batch.Batch) (size uint64, ok bool) {
+	columns := 0
+	if more != nil {
+		columns = len(more.Vecs)
+	} else if c.pending != nil {
+		columns = len(c.pending.Vecs)
+	}
+	copied := 0
+	grown := func(used, capacity, added int) bool {
+		if used+added <= capacity {
+			return true
+		}
+		next, ok := mpool.GrowCapacity(int64(capacity), int64(used+added))
+		if !ok {
+			return false
+		}
+		size += uint64(next) - uint64(capacity)
+		copied = max(copied, capacity)
+		return true
+	}
+	for i := range columns {
+		var data, area, dataCap, areaCap int
+		if c.pending != nil {
+			vec := c.pending.Vecs[i]
+			data, dataCap = vec.Length()*vec.GetType().TypeSize(), cap(vec.GetData())
+			area, areaCap = len(vec.GetArea()), cap(vec.GetArea())
+			size += uint64(vec.Allocated())
+		}
+		if more == nil {
+			continue
+		}
+		size += collectRows / 8 // its null bitmap
+		vec := more.Vecs[i]
+		if !grown(data, dataCap, vec.Length()*vec.GetType().TypeSize()) || !grown(area, areaCap, len(vec.GetArea())) {
+			return 0, false
+		}
+	}
+	return size + uint64(copied), true
 }
 
 // add copies the rows of buf into pending. It reports false, with pending as it

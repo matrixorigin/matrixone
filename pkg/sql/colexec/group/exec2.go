@@ -1549,10 +1549,12 @@ func (group *Group) ReadsWholeInput(child int) bool {
 	if child != 0 || group.SortRollup || group.DynamicGrouping || len(group.GroupBy) != 0 {
 		return false
 	}
+	var all []*plan.Expr // together, as the memory for a batch is that of all
 	for i := range group.Aggs {
 		agg := &group.Aggs[i]
 		args := agg.GetArgExpressions()
-		if agg.IsDistinct() || !colexec.CanRegroupRows(args) {
+		all = append(all, args...)
+		if agg.IsDistinct() {
 			return false
 		}
 		switch agg.GetAggID() {
@@ -1571,5 +1573,5 @@ func (group *Group) ReadsWholeInput(child int) bool {
 			return false
 		}
 	}
-	return len(group.Aggs) > 0
+	return len(group.Aggs) > 0 && colexec.CanRegroupRows(all)
 }

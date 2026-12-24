@@ -98,7 +98,7 @@ func newCollectScan(proc *process.Process, sizes []int, width int) *TableScan {
 // function checks that nothing is left on it.
 func bindAccount(t *testing.T, proc *process.Process, scan *TableScan, limit uint64) (closeAccount func()) {
 	t.Helper()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 4096)
 	require.NoError(t, err)
 	account, err := registry.Open(limit)
 	require.NoError(t, err)
@@ -166,7 +166,7 @@ func TestScanCollectsSmallBatches(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 			scan := newCollectScan(proc, tc.sizes, tc.width)
-			closeAccount := bindAccount(t, proc, scan, 4<<30)
+			closeAccount := bindAccount(t, proc, scan, 8<<30)
 			require.NoError(t, scan.Prepare(proc))
 			// Twice: the second execution starts afresh.
 			for range 2 {
@@ -276,7 +276,10 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 		return expr
 	}
 	number := column(types.T_int64)
-	positive := call(">", number, plan.MakePlan2Int64ConstExprWithType(0))
+	small := column(types.T_int32)
+	positive := call("between", small, plan.MakePlan2Int32ConstExprWithType(1), plan.MakePlan2Int32ConstExprWithType(9))
+	text := column(types.T_varchar)
+	firstRow, large := call("prefix_eq", text, text), call(">", call("length", call("space", number)), number)
 
 	t.Run("group", func(t *testing.T) {
 		agg := func(id int64, distinct bool, args ...*pbplan.Expr) aggexec.AggFuncExecExpression {
@@ -297,10 +300,22 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 				g.Aggs = append(g.Aggs, count, agg(aggexec.AggIdOfSum, false, column(types.T_float64)))
 			}, false},
 			{"sum of integers", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfSum, false, number)) }, false},
+			{"too many calls together", func(g *group.Group) {
+				for range 65 {
+					g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, false, positive))
+				}
+			}, false},
 			{"distinct", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, true, number)) }, false},
 			{"max", func(g *group.Group) { g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfMax, false, number)) }, false},
 			{"rand", func(g *group.Group) {
 				g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, false, call("rand")))
+			}, false},
+			// The prefix comes from the first row of each batch.
+			{"first row", func(g *group.Group) {
+				g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, false, firstRow))
+			}, false},
+			{"large strings", func(g *group.Group) {
+				g.Aggs = append(g.Aggs, agg(aggexec.AggIdOfCountColumn, false, large))
 			}, false},
 			{"group by", func(g *group.Group) { g.Aggs, g.GroupBy = append(g.Aggs, count), []*pbplan.Expr{number} }, false},
 			{"no aggregate", func(*group.Group) {}, false},
@@ -329,8 +344,11 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 			want  bool
 		}{
 			{"one", []*pbplan.Expr{positive}, true},
+			{"two", []*pbplan.Expr{positive, positive}, true},
 			// Each may fail on a row of its own: that is no error in two batches.
-			{"two", []*pbplan.Expr{positive, positive}, false},
+			{"two that can fail", []*pbplan.Expr{call(">", call("*", number, number), number), call(">", call("+", number, number), number)}, false},
+			{"first row", []*pbplan.Expr{firstRow}, false},
+			{"large strings", []*pbplan.Expr{large}, false},
 			{"rand", []*pbplan.Expr{call(">", call("rand"), plan.MakePlan2Float64ConstExprWithType(0.5))}, false},
 		} {
 			restrict := filter.NewArgument()
@@ -342,11 +360,39 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 		}
 	})
 	t.Run("projection", func(t *testing.T) {
-		for sets, want := range []bool{true, false} {
+		for _, tc := range []struct {
+			name string
+			expr *pbplan.Expr
+			sets int
+			want bool
+		}{
+			{"column", number, 0, true},
+			{"grouping sets", number, 1, false},
+			{"first row", firstRow, 0, false},
+			{"large strings", large, 0, false},
+		} {
 			project := projection.NewArgument()
-			project.ProjectList, project.GroupingSetCount = []*pbplan.Expr{number}, sets
-			require.Equal(t, want, passes(project, project.SetMayHoldRows))
+			project.ProjectList, project.GroupingSetCount = []*pbplan.Expr{number, tc.expr}, tc.sets
+			require.Equal(t, tc.want, passes(project, project.SetMayHoldRows), tc.name)
 			project.Release()
+		}
+	})
+	t.Run("scan", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			set  func(scan *TableScan, exprs []*pbplan.Expr)
+		}{
+			{"filter", func(scan *TableScan, exprs []*pbplan.Expr) { scan.FilterExprs = exprs }},
+			{"runtime filter", func(scan *TableScan, exprs []*pbplan.Expr) { scan.RuntimeFilterExprs = exprs }},
+			{"projection", func(scan *TableScan, exprs []*pbplan.Expr) { scan.ProjectList = exprs }},
+		} {
+			for _, expr := range []*pbplan.Expr{positive, firstRow, large} {
+				scan := newCollectScan(proc, nil, 0)
+				tc.set(scan, []*pbplan.Expr{expr})
+				scan.SetMayHoldRows(true)
+				require.Equal(t, expr == positive, scan.ctr.collect.allowed, "%s: %s", tc.name, expr)
+				scan.Release()
+			}
 		}
 	})
 	t.Run("join", func(t *testing.T) {
@@ -359,6 +405,8 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 			{"right semi", func(j *hashjoin.HashJoin) { j.JoinType, j.IsRightJoin = pbplan.Node_SEMI, true }, false},
 			{"left", func(j *hashjoin.HashJoin) { j.JoinType = pbplan.Node_LEFT }, false},
 			{"other condition", func(j *hashjoin.HashJoin) { j.NonEqCond = positive }, false},
+			{"text key", func(j *hashjoin.HashJoin) { j.EqConds[0] = []*pbplan.Expr{text} }, false},
+			{"computed key", func(j *hashjoin.HashJoin) { j.EqConds[0] = []*pbplan.Expr{positive} }, false},
 			{"wide build side", func(j *hashjoin.HashJoin) { j.RightTypes = []types.Type{types.T_text.ToType()} }, false},
 		} {
 			join := hashjoin.NewArgument()
@@ -366,6 +414,23 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 			tc.set(join)
 			require.Equal(t, tc.want, passes(join, join.SetMayHoldRows), tc.name)
 			join.Release()
+		}
+		// Each join adds its columns, so the batches of the upper ones get larger.
+		scan := newCollectScan(proc, nil, 0)
+		lower, restrict, upper := hashjoin.NewArgument(), filter.NewArgument(), hashjoin.NewArgument()
+		for _, join := range []*hashjoin.HashJoin{lower, upper} {
+			join.JoinType, join.EqConds = pbplan.Node_INNER, [][]*pbplan.Expr{{number}, {number}}
+		}
+		lower.AppendChild(scan)
+		restrict.AppendChild(lower)
+		upper.AppendChild(restrict)
+		scan.SetMayHoldRows(true)
+		upper.SetMayHoldRows(true)
+		require.False(t, scan.ctr.collect.allowed)
+		restrict.SetMayHoldRows(true)
+		require.True(t, scan.ctr.collect.allowed)
+		for _, op := range []vm.Operator{upper, restrict, lower, scan} {
+			op.Release()
 		}
 	})
 	t.Run("limit", func(t *testing.T) {
@@ -381,6 +446,44 @@ func TestScanMayHoldRowsBelow(t *testing.T) {
 		first.Free(proc, false, nil)
 		scan.Free(proc, false, nil)
 	})
+}
+
+// The share counts what a growing buffer really takes, and its copy.
+func TestScanHoldsNoMoreThanItsShare(t *testing.T) {
+	for _, columns := range []int{1, 32, 125, 250} {
+		proc := testutil.NewProcess(t)
+		scan := newCollectScan(proc, nil, 0)
+		const limit = 270 << 20
+		closeAccount := bindAccount(t, proc, scan, limit)
+		mp := scan.OutputAllocation
+		c := &collectState{threads: 1, allowed: true}
+		buf := batch.NewWithSize(columns)
+		for i := range buf.Vecs {
+			buf.Vecs[i] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			require.NoError(t, vector.AppendFixedList(buf.Vecs[i], []int64{1, 2, 3, 4, 5, 6, 7, 8}, nil, proc.Mp()))
+		}
+		buf.SetRowCount(8)
+		added := 0
+		for c.fits(buf, added*8) && added < 1024 {
+			most, ok := c.sizeWith(buf)
+			require.True(t, ok)
+			if most > limit/collectShare {
+				break
+			}
+			ok, err := c.add(buf, mp)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.LessOrEqual(t, mp.ViewAccount().Snapshot().Used, most)
+			require.LessOrEqual(t, mp.ViewAccount().Snapshot().Peak, uint64(limit/collectShare))
+			added++
+		}
+		require.Positive(t, added)
+		c.free()
+		buf.Clean(proc.Mp())
+		scan.Release()
+		closeAccount()
+		proc.Free()
+	}
 }
 
 // scanWithLimit runs a scan whose last batch has strings of lastWidth bytes on
