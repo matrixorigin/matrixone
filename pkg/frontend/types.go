@@ -439,6 +439,8 @@ type PrepareStmt struct {
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode
 	// changes.
 	schedulingSQLMode string
+	// A procedure's PREPARE also uses its creation mode when rebinding.
+	storedSQLMode bool
 }
 
 // preparedStmtCursor is the server-side result retained between
@@ -1238,6 +1240,10 @@ type ExecCtx struct {
 	// txnOpt by executeStmtWithWorkspace. Zero preserves ordinary unbounded
 	// unlock behavior.
 	txnUnlockWait time.Duration
+	// suppressFallbackRollbackAccounting is set only during T1 of an eligible
+	// implicit INSTANT -> COPY fallback so T1's rollback releases locks without
+	// prematurely ending StatementInfo or incrementing error counters before T2.
+	suppressFallbackRollbackAccounting bool
 	//isLastStmt : true denotes the last statement in the query
 	isLastStmt bool
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
@@ -1298,6 +1304,7 @@ func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
 	execCtx.txnUnlockWait = 0
+	execCtx.suppressFallbackRollbackAccounting = false
 	if input != nil {
 		execCtx.effectiveTxnDefaultDatabase = input.preparedDefaultDatabase
 	}
@@ -1337,6 +1344,29 @@ func (execCtx *ExecCtx) diagnosticCountSnapshot(name string) (uint64, bool) {
 	}
 }
 
+func (execCtx *ExecCtx) bindPreparedSQLMode(mode string) func() {
+	previous := execCtx.reqCtx
+	execCtx.reqCtx = context.WithValue(previous, preparedSQLModeKey{}, mode)
+	proc := execCtx.proc
+	if proc == nil || proc.Base == nil {
+		return func() { execCtx.reqCtx = previous }
+	}
+	previousTop := proc.GetTopContext()
+	info := proc.GetSessionInfo()
+	sqlMode, nativeMode := info.SqlMode, info.MatrixOneNativeMode
+	top := previousTop
+	if top == nil {
+		top = previous
+	}
+	proc.ReplaceTopCtx(context.WithValue(top, preparedSQLModeKey{}, mode))
+	refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
+	return func() {
+		execCtx.reqCtx = previous
+		proc.ReplaceTopCtx(previousTop)
+		info.SqlMode, info.MatrixOneNativeMode = sqlMode, nativeMode
+	}
+}
+
 func (execCtx *ExecCtx) withRootSQL(rootSQL string, fn func() error) error {
 	previous := execCtx.rootSQLOverride
 	execCtx.rootSQLOverride = &rootSQL
@@ -1364,6 +1394,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
 	execCtx.txnUnlockWait = 0
+	execCtx.suppressFallbackRollbackAccounting = false
 	execCtx.singleStatementQuery = false
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""

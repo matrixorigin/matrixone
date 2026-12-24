@@ -714,7 +714,7 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 			return false
 		}
 		entry := &vector.Entries[i]
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			return false
 		}
@@ -752,18 +752,19 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		}, m.counterSets...)
 	}()
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}
 	path.File = cleanObjectPath(path.File)
 
-	for i, entry := range vector.Entries {
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		// A stream entry takes its bytes as a stream, which the memory cache does not give.
 		if entry.done || entry.streams() {
 			continue
 		}
-		key, eligible := vector.cacheKey(path.File, i, cacheOnly)
+		key, eligible := vector.cacheKeyClean(path.File, i, cacheOnly)
 		if !eligible {
 			continue
 		}
@@ -820,7 +821,7 @@ func (m *MemCache) Update(
 		return nil
 	}
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}
@@ -834,7 +835,7 @@ func (m *MemCache) Update(
 		if entry.fromCache == m {
 			continue
 		}
-		key, eligible := vector.cacheKey(path.File, i, true)
+		key, eligible := vector.cacheKeyClean(path.File, i, true)
 		if !eligible {
 			continue
 		}

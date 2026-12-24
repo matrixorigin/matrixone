@@ -262,7 +262,12 @@ func classifyStatementWrite(
 		// one, fail closed and require write access.
 		return dispositionForPersistentWrite(!targetsFound)
 	case *tree.Load:
-		return dispositionForPersistentWrite(st.Table == nil || !isSessionTemporaryTable(ses, st.Table, defaultDatabase))
+		for _, target := range st.TargetTables() {
+			if target == nil || !isSessionTemporaryTable(ses, target, defaultDatabase) {
+				return writePersistent
+			}
+		}
+		return dispositionForPersistentWrite(false)
 	case *tree.LoadTable:
 		return dispositionForPersistentWrite(st.Table == nil || !isSessionTemporaryTable(ses, st.Table, defaultDatabase))
 	case *tree.CreateTable:

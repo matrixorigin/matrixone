@@ -265,3 +265,52 @@ func TestScalarAlterCopyExpressionOriginHints(t *testing.T) {
 	b.OnUpdate.Expr.GetF().Func.ObjName = "utc_timestamp"
 	require.False(t, sameAlterCopyColumn(a, b))
 }
+
+func TestAlterCopyRefreshColumns(t *testing.T) {
+	for _, name := range []string{"ordinary", "indexed", "unsigned", "composite", "on_update", "expression", "unique", "async", "partition", "generated", "modified"} {
+		t.Run(name, func(t *testing.T) {
+			q := scalarAlterCopyTestPlan()
+			src, dst := q.TableDef, q.CopyTableDef
+			v := &plan.ColDef{Name: "v", ColId: 2, Typ: plan.Type{Id: int32(types.T_int64)}}
+			src.Cols = append(src.Cols, v)
+			dst.Cols = append(dst.Cols, plan2.DeepCopyColDef(v))
+			for _, def := range []*plan.TableDef{src, dst} {
+				def.Cols[0].Primary = true
+				def.Cols[0].Typ.AutoIncr = true
+				def.Pkey = &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}
+				switch name {
+				case "unsigned":
+					def.Cols[0].Typ.Id = int32(types.T_uint64)
+				case "composite":
+					def.Pkey.Names = append(def.Pkey.Names, "v")
+				case "on_update":
+					def.Cols[len(def.Cols)-1].OnUpdate = &plan.OnUpdate{}
+				case "unique", "indexed", "async":
+					idx := &plan.IndexDef{IndexName: "ix", TableExist: true, Unique: name == "unique"}
+					if name == "async" {
+						idx.IndexAlgoParams = `{"async":"true"}`
+					}
+					def.Indexes = []*plan.IndexDef{idx}
+				case "partition":
+					def.Partition = &plan.Partition{}
+				case "generated":
+					def.Cols[len(def.Cols)-1].GeneratedCol = &plan.GeneratedCol{}
+				}
+			}
+			if name == "expression" {
+				dst.Cols[1].Default = &plan.Default{Expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{}}}}
+			}
+			if name == "modified" {
+				dst.Cols[2].Typ.Id = int32(types.T_int32)
+			}
+			pk, assignments := alterCopyRefreshColumns(q, src)
+			if name == "ordinary" || name == "indexed" {
+				require.Equal(t, "`id`", pk)
+				require.Equal(t, []string{"dst.`v`=src.`v`"}, assignments)
+			} else {
+				require.Empty(t, pk)
+				require.Empty(t, assignments)
+			}
+		})
+	}
+}

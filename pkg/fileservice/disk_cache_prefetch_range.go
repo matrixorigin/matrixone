@@ -257,7 +257,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 		if r, ok := smallestContaining(ranges, b.start, b.end-b.start, nil); ok && d.cache.Contains(r.diskPath) {
 			b.state, b.cached = blockCached, r
-		} else if d.ranges.covers(diskPath, b.start, b.end-b.start) && len(ranges) > 0 {
+		} else if len(ranges) > 0 && d.ranges.covers(diskPath, b.start, b.end-b.start) {
 			b.state = blockCached
 		}
 		return b
@@ -448,7 +448,10 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 			runs = append(runs, run)
 			continue
 		}
-		run.got, run.err = d.registerFill(ctx, p, r.unit > 0)
+		// A concurrent fill may publish and retire after the initial
+		// range snapshot. Recheck at registration even for an exact read.
+		// Index reads bypass the range cache.
+		run.got, run.err = d.registerFill(ctx, p)
 		if run.got == p {
 			own = append(own, p)
 			if r.unit == 0 {
@@ -493,6 +496,9 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	// Take the bytes of each needed block, each once it is known to exist, so bytes past
 	// the end of the object are never allocated. A fill is released once the last needed
 	// block it holds is read.
+	// A run can join an existing fill even after planning a cache miss.
+	// Only a read served entirely by its own fills is known to be fresh.
+	reused := len(own) != len(runs)
 	cached := true
 	// fromFill returns the bytes of b from the fill reading them, holding it while it reads.
 	// It returns nil when they are not read, with the error failing the read.
@@ -543,6 +549,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		if r.index || o != nil && !o.caches() {
 			return nil, nil
 		}
+		reused = true
 		data, _ = d.cachedBytes(ctx, r.filePath, b.start, b.end)
 		return data, nil
 	}
@@ -559,6 +566,9 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 			continue
 		}
 		var data []byte
+		if b.state == blockCached || b.state == blockJoined {
+			reused = true
+		}
 		switch b.state {
 		case blockInFlight, blockJoined:
 			var err error
@@ -583,6 +593,13 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 			out = make([]byte, 0, hi-lo)
 			for _, part := range parts {
 				out = append(out, part...)
+			}
+		}
+	}
+	if reused {
+		for i := range entries {
+			if !entries[i].done {
+				entries[i].reusedRange = true
 			}
 		}
 	}
@@ -1162,9 +1179,9 @@ func (p *cacheFill) finish(err error) {
 
 // registerFill registers p, made by a read under ctx, running, and returns it held, for
 // the caller to run. It returns instead, held, the fill holding the bytes of p that reads
-// can join, promoting it for a foreground read; neither once they are cached, when
-// caching is set; errPrefetchClosed once the cache is closed.
-func (d *DiskCache) registerFill(ctx context.Context, p *cacheFill, caching bool) (*cacheFill, error) {
+// can join, promoting it for a foreground read; neither once a non-index range is cached;
+// errPrefetchClosed once the cache is closed.
+func (d *DiskCache) registerFill(ctx context.Context, p *cacheFill) (*cacheFill, error) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1172,10 +1189,8 @@ func (d *DiskCache) registerFill(ctx context.Context, p *cacheFill, caching bool
 	if !ok {
 		return nil, errPrefetchClosed
 	}
-	if caching {
-		if d.ranges.covers(p.diskPath, p.start, p.size()) {
-			return nil, nil
-		}
+	if !p.index && d.ranges.covers(p.diskPath, p.start, p.size()) {
+		return nil, nil
 	}
 	if j := f.holdingLocked(p); j != nil {
 		if requestClassOf(ctx) != backgroundRequest {

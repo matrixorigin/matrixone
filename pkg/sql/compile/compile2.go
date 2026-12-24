@@ -154,6 +154,9 @@ func (c *Compile) Compile(
 	execTopContext context.Context,
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
+	// A pooled Compile may be reused after any previous terminal path.
+	c.releaseAdaptiveDOPSlot()
+	c.queryNCPU = 0
 	// statistical information record and trace.
 	compileStart := time.Now()
 	hasUnresolvedFullTextPlan := false
@@ -168,6 +171,7 @@ func (c *Compile) Compile(
 		}
 		if err != nil {
 			c.discardLoadPromotionRanges()
+			c.releaseAdaptiveDOPSlot()
 		}
 		c.loadPromotionRangeRetry = nil
 		task.End()
@@ -264,6 +268,9 @@ func (c *Compile) Compile(
 	topContext := context.WithValue(execTopContext, defines.EngineKey{}, c.e)
 	topContext = perfcounter.WithCounterSet(topContext, c.counterSet)
 	c.proc.ReplaceTopCtx(topContext)
+	if qryPlan := queryPlan.GetQuery(); qryPlan != nil {
+		c.admitAdaptiveDOP(topContext, qryPlan, c.classifyQueryExecType(qryPlan))
+	}
 	// Resolve an ordinary statement's session row cap only after optimization,
 	// but before Sirius can export the logical plan. This preserves optimizer
 	// estimates while ensuring both native and offloaded execution see the same
@@ -289,7 +296,7 @@ func (c *Compile) Compile(
 	if restorePreparedLimit != nil {
 		defer restorePreparedLimit()
 	}
-	if offloaded, offloadErr := c.tryCompileSiriusRead(execTopContext, queryPlan); offloadErr != nil {
+	if offloaded, offloadErr := c.tryCompileSiriusRead(c.proc.GetTopContext(), queryPlan); offloadErr != nil {
 		return offloadErr
 	} else if offloaded {
 		return c.proc.GetQueryContextError()
@@ -465,6 +472,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
+	defer c.releaseAdaptiveDOPSlot()
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
 	defer c.discardLoadPromotionRanges()
 	if err = validateTemporalResultContracts(c.pn); err != nil {

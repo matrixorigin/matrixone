@@ -256,6 +256,10 @@ func (bkt *spillBucket) free() error {
 
 // container running context.
 type container struct {
+	// skippedGroups is the number of groups that the scan dropped, as the
+	// current input batch reports it.
+	skippedGroups int64
+
 	state  vm.CtrState
 	mp     *mpool.MPool
 	budget *process.ExecutionResourceGeneration
@@ -287,10 +291,11 @@ type container struct {
 	portableStringGroups bool
 
 	// hash.
-	hr          ResHashRelated
-	mtyp        int32
-	keyWidth    int32
-	keyNullable bool
+	hr            ResHashRelated
+	mtyp          int32
+	keyWidth      int32
+	keyNullable   bool
+	nullableCells bool
 
 	// x, y of `group by x, y`.
 	groupByEvaluate colexec.ExprEvalVector

@@ -1592,10 +1592,23 @@ message Node {
   // other columns hold. Empty compares the whole row.
   repeated int32 recursive_dedup_key = 101;
 
+  // TABLE_SCAN only: the second scan of a late group fetch. It reads the
+  // columns of the top N groups after ORDER BY ... LIMIT; they stand for group
+  // outputs, so result metadata does not trace them to the table.
+  bool late_group_fetch = 102;
+
   reserved "query_publication_output";
 
   // One-based index into Query.query_publication_references.
   uint32 query_publication_ref = 200;
+
+  // ANTI only, set for NOT IN and <op> ALL: the outer (left) operand of the
+  // comparison is not proven NOT NULL. A null-aware ANTI join counts an
+  // UNKNOWN comparison as a match, so an outer row stays only when the
+  // comparison is FALSE for every row of the list. Both false: a plain ANTI.
+  bool null_aware_outer = 103;
+  // The same for the list's (right) operand.
+  bool null_aware_list = 104;
 }
 
 message SnapshotExtraInfo {

@@ -334,7 +334,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.PrepareStmt:
 		remappable = remapDbInStmt(s.Stmt, remap)
 	case *tree.Do:
-		remapDbInExprs(s.Exprs, remap)
+		for _, item := range s.Exprs {
+			remapDbInExpr(item.Expr, remap)
+		}
 	case *tree.Merge:
 		scoped := remapDbInWithScope(s.With, remap)
 		remapDbInTableExpr(s.Target, scoped)
@@ -350,7 +352,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		}
 		remapDbInSelectExprs(s.Returning, scoped)
 	case *tree.Load:
-		remapTableName(s.Table, remap)
+		for _, target := range s.TargetTables() {
+			remapTableName(target, remap)
+		}
 	case *tree.DumpTable:
 		remapTableName(s.Table, remap)
 	case *tree.LoadTable:

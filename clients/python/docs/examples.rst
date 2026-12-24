@@ -698,7 +698,7 @@ Transaction Management Examples
        # Transfer money using transaction - ensuring data consistency
        # All operations must succeed or all are rolled back
        try:
-           with client.transaction() as tx:
+           with client.session() as tx:
                # Update sender balance - deduct $100 from Alice's account
                tx.query("accounts").update({"balance": 900.00}).where("id = ?", 1).execute()
                

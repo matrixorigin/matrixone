@@ -954,6 +954,42 @@ func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	return sameProjectedBoundExpression(a, b, boundExpressionNormalized)
 }
 
+// sameTableDumpLegacyBinaryAfterInplace verifies the one historical divergence
+// produced by released INPLACE widening: the declaration advances, while the
+// persisted direct BINARY column argument retains its previous narrower width.
+// Only the independently rebound candidate is projected. The complete stored
+// tree, including the 255-byte result metadata and all collation fields, must
+// otherwise match exactly.
+func sameTableDumpLegacyBinaryAfterInplace(want, candidate *planpb.Expr) bool {
+	argument := func(expr *planpb.Expr) (*planpb.Expr, int) {
+		var result *planpb.Expr
+		calls := 0
+		_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+			if fn := node.GetF(); legacyBinaryOverload(fn) {
+				calls++
+				if len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					result = fn.Args[0]
+				}
+			}
+			return nil
+		})
+		return result, calls
+	}
+	wantArgument, wantCalls := argument(want)
+	candidateArgument, candidateCalls := argument(candidate)
+	if wantCalls != 1 || candidateCalls != 1 || wantArgument == nil || candidateArgument == nil ||
+		!legacyBinaryVarcharWidening(wantArgument.Typ, candidateArgument.Typ) {
+		return false
+	}
+	projected := DeepCopyExpr(candidate)
+	projectedArgument, projectedCalls := argument(projected)
+	if projectedCalls != 1 || projectedArgument == nil {
+		return false
+	}
+	projectedArgument.Typ.Width = wantArgument.Typ.Width
+	return sameTableDumpBoundExpression(want, projected)
+}
+
 // SQL-only v1 archives can ignore a string overload change only when
 // every affected literal is stable, or when the complete saved target
 // already proves the released binding. Never project a supplied payload.
@@ -2268,6 +2304,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if sameTableDumpBoundExpression(want, candidate) ||
 					previousRegistry && sameProjectedBoundExpression(want, candidate, boundExpressionPreviousMainRegistry) ||
 					mode&tableDumpBindingLegacyFloat != 0 && sameHistoricalFloatBoundExpression(want, candidate) {
+					return true, nil
+				}
+				if item.kind == "generated" && mode&tableDumpBindingV42Binary != 0 &&
+					sameTableDumpLegacyBinaryAfterInplace(want, candidate) {
 					return true, nil
 				}
 				if mode&tableDumpBindingLegacyClock != 0 && recovery == nil && candidate != nil {

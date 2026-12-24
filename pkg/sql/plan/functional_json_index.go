@@ -16,10 +16,12 @@ package plan
 
 import (
 	"context"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -275,4 +277,99 @@ func integerDigitRequirement(from types.T) int {
 		widest >>= 1
 	}
 	return len(strconv.FormatUint(widest, 10))
+}
+
+// addGeneratedJSONIndexFilters supplies necessary conditions for ordinary
+// secondary indexes. Unlike hidden functional keys, the assignment here can
+// be lossy. Only the original predicate may decide which rows qualify.
+func (builder *QueryBuilder) addGeneratedJSONIndexFilters(node *Node) {
+	if node.TableDef == nil || len(node.BindingTags) != 1 || len(node.FilterList) == 0 {
+		return
+	}
+	table, tag := node.TableDef, node.BindingTags[0]
+	originals := node.FilterList
+	for _, idx := range builder.filterRegularIndexesByScanHints(node, table.Indexes) {
+		if idx == nil || len(idx.Parts) == 0 {
+			continue
+		}
+		pos, ok := table.Name2ColIndex[idx.Parts[0]]
+		if !ok || pos < 0 || int(pos) >= len(table.Cols) {
+			continue
+		}
+		col := table.Cols[pos]
+		if col == nil || col.Hidden || col.GeneratedCol == nil || col.Typ.Id != int32(types.T_int32) || isMediumIntPlanType(col.Typ) {
+			continue
+		}
+		if !usableRegularHintIndex(idx) || indexUnsafeForRead(idx, table) {
+			continue
+		}
+		expr := col.GeneratedCol.Expr
+		if !functionalJSONFunction(expr, "cast", function.CAST, 0) || !sameFunctionalValueType(expr.Typ, col.Typ) {
+			continue
+		}
+		cast := expr.GetF()
+		if cast.SyntaxExplicitCast || len(cast.Args) != 2 || cast.Args[1].GetT() == nil || !sameFunctionalValueType(cast.Args[1].Typ, col.Typ) ||
+			!functionalJSONExtractChainEligible(cast.Args[0], table.Cols) {
+			continue
+		}
+		persisted := DeepCopyExpr(cast.Args[0])
+		if !normalizeFunctionalExpression(persisted, 0) {
+			continue
+		}
+		for _, filter := range originals {
+			op, value, ok := generatedJSONBound(filter, persisted, tag)
+			if !ok || !regularIndexFiltersHaveStableEvaluation(node, filter) {
+				continue
+			}
+			probe, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*Expr{GetColExpr(col.Typ, tag, pos), makePlan2Int32ConstExprWithType(value)})
+			if err == nil {
+				probe.Selectivity = estimateExprSelectivity(probe, builder, nil)
+				node.FilterList = append(node.FilterList, probe)
+			}
+		}
+	}
+}
+
+func generatedJSONBound(filter, persisted *Expr, tag int32) (string, int32, bool) {
+	f := filter.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 || !isJSONNumericComparisonArgs(f.Args) {
+		return "", 0, false
+	}
+	op := f.Func.ObjName
+	operand, peer := f.Args[0], f.Args[1]
+	if operand.GetLit() != nil {
+		op, _ = flipComparison(op)
+		operand, peer = peer, operand
+	}
+	if op != "=" && op != "<" && op != "<=" {
+		return "", 0, false
+	}
+	if peer.GetLit() == nil || peer.GetLit().Isnull || !types.T(peer.Typ.Id).IsSignedInt() || peer.PreparedNumeric != nil {
+		return "", 0, false
+	}
+	value, ok := literalSignedValue(peer.GetLit())
+	if !ok || value < math.MinInt32 || value > math.MaxInt32 {
+		return "", 0, false
+	}
+	id, overload := function.DecodeOverloadID(f.Func.Obj)
+	if overload != 1 || !functionalJSONFunction(filter, f.Func.ObjName, id, overload) {
+		return "", 0, false
+	}
+	candidate := DeepCopyExpr(operand)
+	if !normalizeFunctionalExpression(candidate, tag) || !proto.Equal(candidate, persisted) {
+		return "", 0, false
+	}
+
+	// Mixed JSON/integer equality can only match an equal JSON number.
+	// All non-null nonnumbers sort above numbers, so upper bounds also
+	// imply a numeric leaf. Truncation towards zero can move a value up to
+	// the endpoint: use a strict successor for serialized (value, pk) keys.
+	// Lower bounds are unsafe: JSON "1" > 42 but its assigned key is 1.
+	if op == "=" {
+		return op, int32(value), true
+	}
+	if value == math.MaxInt32 {
+		return "", 0, false
+	}
+	return "<", int32(value + 1), true
 }

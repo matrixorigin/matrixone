@@ -2671,6 +2671,8 @@ func handleOptimizerHints(str string, builder *QueryBuilder) {
 		builder.optimizerHints.disableRightJoin = value
 	case "disableRightSingleRF":
 		builder.optimizerHints.disableRightSingleRF = value
+	case "lateGroupFetch":
+		builder.optimizerHints.lateGroupFetch = value
 	case "sharedComputation":
 		builder.optimizerHints.sharedComputation = value
 	case "subqueryPredicatePlanning":

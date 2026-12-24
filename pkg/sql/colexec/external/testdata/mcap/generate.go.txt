@@ -1,0 +1,70 @@
+// Generate the tiny interoperability recordings in this directory with
+// github.com/foxglove/mcap/go/mcap v1.9.0 (MIT). Run from a separate Go module.
+package main
+
+import (
+    "os"
+    "path/filepath"
+    "github.com/foxglove/mcap/go/mcap"
+)
+
+func check(err error) { if err != nil { panic(err) } }
+
+func main() {
+    for i, name := range []string{"direct", "none", "zstd", "lz4"} {
+        f, err := os.Create(filepath.Join(os.Args[1], name+".mcap"))
+        check(err)
+        opts := &mcap.WriterOptions{IncludeCRC:true, Chunked:i!=0, ChunkSize:128}
+        if name == "zstd" || name == "lz4" { opts.Compression = mcap.CompressionFormat(name) }
+        if name == "none" { // A chunk with no index or summary.
+            opts.SkipMessageIndexing=true; opts.SkipChunkIndex=true
+            opts.SkipStatistics=true; opts.SkipRepeatedSchemas=true
+            opts.SkipRepeatedChannelInfos=true; opts.SkipAttachmentIndex=true
+            opts.SkipMetadataIndex=true; opts.SkipSummaryOffsets=true
+        }
+        w, err := mcap.NewWriter(f, opts); check(err)
+        check(w.WriteHeader(&mcap.Header{Profile:"",Library:"mcap-fixture"}))
+        check(w.WriteSchema(&mcap.Schema{ID:1,Name:"example",Encoding:"jsonschema",Data:[]byte(`{"type":"object"}`)}))
+        // File-local IDs permute, including a valid channel ID zero.
+        speed, camera := uint16(i), uint16(3-i)
+        if speed == camera { camera=5 }
+        check(w.WriteChannel(&mcap.Channel{ID:speed,SchemaID:1,Topic:"/speed",MessageEncoding:"json",Metadata:map[string]string{"source":"speed"}}))
+        check(w.WriteChannel(&mcap.Channel{ID:20,SchemaID:1,Topic:"/speed",MessageEncoding:"json"}))
+        check(w.WriteChannel(&mcap.Channel{ID:camera,Topic:"/camera",MessageEncoding:"opaque"}))
+        check(w.WriteChannel(&mcap.Channel{ID:10,Topic:"/unselected",MessageEncoding:"json"}))
+        check(w.WriteChannel(&mcap.Channel{ID:11,Topic:"/empty",MessageEncoding:"json"}))
+        logTime := uint64(9007199254740993 + i)
+        check(w.WriteMessage(&mcap.Message{ChannelID:speed,Sequence:4294967295,LogTime:logTime,PublishTime:logTime+100,Data:[]byte(`{"Speed":17,"pose":{"x":[1,true]},"s":"\\N","j":"null","b":true,"nullable":null}`)}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:10,Data:[]byte(`{"malformed":`)}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:camera,Data:[]byte{0,255,48}}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:20,Sequence:0,LogTime:logTime+1,PublishTime:logTime+200,Data:[]byte(`{"s":"","speed":18,"j":[1,2],"b":false}`)}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:camera,Data:nil}))
+        check(w.Close()); check(f.Close())
+    }
+    // Route declarations spread across files, with a trailing empty recording.
+    routing := filepath.Join(os.Args[1], "routing")
+    check(os.MkdirAll(routing, 0700))
+    writeRouteFile(filepath.Join(routing, "a.mcap"), "/a", `{"x":5}`, true, false)
+    writeRouteFile(filepath.Join(routing, "b.mcap"), "/b", `{"x":"five"}`, false, true)
+    writeRouteFile(filepath.Join(routing, "z.mcap"), "/unused", "", false, false)
+    check(os.MkdirAll(filepath.Join(routing, "matched"), 0700))
+    writeRouteFile(filepath.Join(routing, "matched", "a.mcap"), "/a", `{"x":5}`, false, false)
+}
+
+func writeRouteFile(path, topic, payload string, extra, empty bool) {
+    f, err := os.Create(path); check(err)
+    w, err := mcap.NewWriter(f, &mcap.WriterOptions{IncludeCRC:true}); check(err)
+    check(w.WriteHeader(&mcap.Header{Library:"mcap-fixture"}))
+    check(w.WriteChannel(&mcap.Channel{ID:1,Topic:topic,MessageEncoding:"json"}))
+    if payload != "" {
+        check(w.WriteMessage(&mcap.Message{ChannelID:1,Data:[]byte(payload)}))
+    }
+    if extra {
+        check(w.WriteChannel(&mcap.Channel{ID:2,Topic:"/unselected",MessageEncoding:"json"}))
+        check(w.WriteMessage(&mcap.Message{ChannelID:2,Data:[]byte(`{"malformed":`)}))
+    }
+    if empty {
+        check(w.WriteChannel(&mcap.Channel{ID:3,Topic:"/empty",MessageEncoding:"json"}))
+    }
+    check(w.Close()); check(f.Close())
+}

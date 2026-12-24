@@ -18,6 +18,7 @@ import (
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -61,7 +62,7 @@ func (d *dictEval) free(mp *mpool.MPool) {
 // with row-scoped diagnostics) is never evaluated this way.
 func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCount int) (*vector.Vector, bool, error) {
 	if expr.volatile || expr.timeDependent || expr.rowScopedDiagnostics || expr.allocatesResult ||
-		expr.outputFn != nil || expr.textRows != nil || expr.jsonProjection != nil ||
+		expr.outputFn != nil || expr.textRows != nil ||
 		expr.hasScalarIntegerArgumentSource() || expr.hasScalarDiagnosticValue() {
 		return nil, false, nil
 	}
@@ -87,8 +88,12 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 	}
 	codes := dict.DictCodes()
 	var used [4]uint64
-	for _, c := range codes {
-		used[c>>6] |= 1 << (c & 63)
+	if len(codes) < dictByteMarkRows {
+		for _, c := range codes {
+			used[c>>6] |= 1 << (c & 63)
+		}
+	} else {
+		used = markDictCodes(codes)
 	}
 	n := bits.OnesCount64(used[0]) + bits.OnesCount64(used[1]) + bits.OnesCount64(used[2]) + bits.OnesCount64(used[3])
 	if 2*n > rowCount {
@@ -156,6 +161,15 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 		return nil, false, nil
 	}
 	result.SetType(*entryResult.GetType())
+	if entryResult.GetType().Oid == types.T_bool && !entryResult.IsConst() && !entryResult.HasNull() {
+		// A condition: copy each row's byte.
+		entryValues := vector.MustFixedColNoTypeCheck[bool](entryResult)
+		values := vector.MustFixedColNoTypeCheck[bool](result)[:len(codes)]
+		for i, c := range codes {
+			values[i] = entryValues[slot[c]]
+		}
+		return result, true, nil
+	}
 	result.ResetWithSameType()
 	if cap(d.rows) < rowCount {
 		d.rows = make([]int64, rowCount)
@@ -168,4 +182,21 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 		return nil, false, err
 	}
 	return result, true, nil
+}
+
+// dictByteMarkRows is the number of rows from which marking a byte per code
+// is worth the pass over all 256 of them that follows.
+const dictByteMarkRows = 4096
+
+// markDictCodes returns the set of codes in codes, a bit each. Setting the bits
+// right away makes each row wait for the row before it; bytes do not.
+func markDictCodes(codes []uint8) (used [4]uint64) {
+	var marks [256]uint8
+	for _, c := range codes {
+		marks[c] = 1
+	}
+	for c, m := range marks {
+		used[c>>6] |= uint64(m) << (c & 63)
+	}
+	return used
 }
