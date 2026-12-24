@@ -37,11 +37,20 @@ case "$1" in
  list)
   package=${!#}; leaf=${package##*/}
   dir="$CASE_DIR/${package#github.com/matrixorigin/matrixone/}"
+  if [[ "$MODE" == subset-bad-metadata && "$leaf" == dml && "$*" != *TestGoFiles* ]]; then exit 7; fi
   mkdir -p "$dir"
   printf 'package fixture\n' > "$dir/fixture_test.go"
   printf '%s\t%s\nfixture_test.go\n' "$dir" "$package"
   exit 0 ;;
  test)
+  if [[ "$MODE" == subset-* && " $* " != *' -c '* ]]; then
+   for arg; do
+    if [[ "$arg" == github.com/matrixorigin/matrixone/* ]]; then
+     printf '%s whole\n' "${arg##*/}" >> "$CASE_DIR/executed"
+    fi
+   done
+   exit 0
+  fi
   if [[ "$MODE" == serial ]]; then
    [[ " $* " == *' -p 1 '* && " $* " != *' -c '* ]] || exit 107
    race=0; [[ " $* " == *' -race '* ]] && race=1
@@ -56,6 +65,12 @@ case "$1" in
   [[ "$MODE" != norace-build-failure || "$race" == 1 || "$leaf" != dml ]] || exit 7
   roots='TestA TestB TestC TestD'
   [[ "$leaf" != issues ]] || roots='TestA TestB TestC TestD TestE TestF TestG TestH'
+  if [[ "$leaf" == arrowload ]]; then
+   case "$MODE" in
+    subset-build-failure) exit 7 ;;
+    subset-no-binary) exit 0 ;;
+   esac
+  fi
   while [[ "$1" != -o ]]; do shift; done
   {
    printf '#!/bin/bash\n'
@@ -100,11 +115,11 @@ if [[ "$MODE" == serial ]]; then
  full_cluster_scope=$scope
  scope="$root/first"$'\n'"$root/second"
  RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second"
-elif [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
+elif [[ "$MODE" == subset* || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
  shard_engine=0
  full_cluster_scope=$scope
  scope="$root/arrowload"
- if [[ "$MODE" == subset ]]; then scope+=$'\n'"$root/dml"; fi
+ if [[ "$MODE" == subset* ]]; then scope+=$'\n'"$root/dml"; fi
  if [[ "$MODE" == batched ]]; then scope="$root/issues"; fi
 fi
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
@@ -126,6 +141,15 @@ function list_racy_test_roots() {
 status=0
 run_embedded_tests "$scope" || status=$?
 [[ "$status" == 0 ]] || { cat "$CASE_DIR/messages" >&2; exit 95; }
+if [[ "$MODE" == subset-* ]]; then
+ # The ordinary owner falls back to go test and the batched owner still
+ # executes every root exactly once after the pooled preparation failed.
+ grep -q '^arrowload ' "$CASE_DIR/compiles" || exit 110
+ [[ $(sort "$CASE_DIR/executed") == $'arrowload whole\ndml TestA 1\ndml TestB 1\ndml TestC 1\ndml TestD 1' ]] || {
+  cat "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 109
+ }
+ exit 0
+fi
 if [[ "$MODE" == serial ]]; then
  [[ $(sort "$CASE_DIR/executed") == "$root/first 0"$'\n'"$root/second 1" ]] || exit 108
  exit 0
@@ -175,7 +199,10 @@ else
 fi
 [[ "$(grep ' 1$' "$CASE_DIR/executed" | sort)" == "$expected" ]] || { sort "$CASE_DIR/executed" >&2; exit 102; }
 `
-	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched", "rotated", "bad-plan", "serial"} {
+	for _, mode := range []string{
+		"split", "norace-build-failure", "ordinary", "batched", "rotated", "bad-plan", "serial",
+		"subset", "subset-build-failure", "subset-no-binary", "subset-bad-metadata",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {

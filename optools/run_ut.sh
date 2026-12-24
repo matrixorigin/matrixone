@@ -4175,7 +4175,6 @@ function run_embedded_tests(){
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
                 pooled_ordinary=1
                 prebuild_scope=${build_scope}
-                batched_packages=()
                 finish_embedded_prebuild
                 prebuild_status=$?
                 if (( prebuild_status == 125 )); then return 125; fi
@@ -4242,7 +4241,9 @@ function run_embedded_tests(){
             cleanup_embedded_prebuild || return 1
             return "${test_status}"
         fi
-        # Only unclassified owners remain; the ordinary path runs them alone.
+        # Only a dispatched pool consumes the batched owners. Preparation
+        # failures still need the original list for standalone execution.
+        batched_packages=()
         ordinary_scope=${serial_tail_scope}
     elif [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
