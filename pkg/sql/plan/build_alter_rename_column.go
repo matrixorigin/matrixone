@@ -154,7 +154,6 @@ func updateRenameColumnInTableDef(
 						sqlquote.EscapeString(indexInfo.IndexName),
 					))
 				}
-				break
 			}
 		}
 	}

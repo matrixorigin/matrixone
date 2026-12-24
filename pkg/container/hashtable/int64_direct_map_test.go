@@ -16,6 +16,8 @@ package hashtable
 
 import (
 	"math"
+	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -189,6 +191,136 @@ func TestInt64DirectMapRefusesKeysTooSparseForIt(t *testing.T) {
 	require.Equal(t, make([]uint64, len(sparse)), found)
 	dm.FindBatch([]uint64{1, 2, 3}, found[:3])
 	require.Equal(t, []uint64{1, 2, 3}, found[:3])
+}
+
+// Two of every 1,024 dense keys arrive, as after a scan that dropped the others.
+// The index must stay as with all keys, but not for keys that nobody skipped.
+func TestInt64DirectMapCountsSkippedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		spread  uint64 // distance of two keys
+		skipped uint64
+		stays   bool
+	}{
+		{"dense, not counted", 1, 0, false},
+		{"dense", 1, 1022, true},
+		{"one key in seven slots", 7, 1022, true},
+		{"few skipped", 1, 30, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ht, dm := newTestDirectMap(t, nil)
+			defer ht.Free()
+			defer dm.Free()
+			published := true
+			for i := uint64(0); i < 4096 && published; i++ {
+				dm.AddSkipped(tc.skipped)
+				first := i * 1024 * tc.spread
+				var err error
+				_, published, err = insertDirect(t, dm, []uint64{first, first + 1023*tc.spread})
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.stays, published)
+		})
+	}
+}
+
+// The index must never give up a key domain earlier than with all keys, and not
+// take more memory than all keys may. Several scans take turns; each batch
+// drops some of its keys and is inserted in chunks of 256, as Group does.
+func TestInt64DirectMapStaysAsLongAsWithAllKeys(t *testing.T) {
+	const batches, batchKeys, chunk = 48, 2048, maxHashChunk
+	left := 0
+	for seed := range uint64(300) {
+		rng := rand.New(rand.NewPCG(seed, 1))
+		allTable, all := newTestDirectMap(t, nil)
+		fewTable, few := newTestDirectMap(t, nil)
+		scans := make([]uint64, 1+rng.IntN(4))
+		for i := range scans {
+			scans[i] = uint64(i) << 22
+		}
+		// The bound is one key in 8 slots: a page of 16 KiB
+		// needs 512 keys. Stay close to it, sometimes above and sometimes below.
+		widest := 8 + rng.IntN(16)
+		allStays, fewStays := true, true
+		for b := 0; b < batches && allStays; b++ {
+			next := &scans[rng.IntN(len(scans))]
+			spread, keep := widest/2+rng.IntN(widest), rng.Float64()*rng.Float64()
+			keys := make([]uint64, batchKeys)
+			var kept []uint64
+			var at []int // position in keys
+			for i := range keys {
+				*next += uint64(1 + rng.IntN(spread))
+				keys[i] = *next
+				if rng.Float64() < keep || i == 0 || i == batchKeys-1 {
+					kept, at = append(kept, *next), append(at, i)
+				}
+			}
+			// allUntil is the number of keys that the full index took.
+			allUntil := 0
+			for ; allUntil < batchKeys && allStays; allUntil += chunk {
+				_, published, err := insertDirect(t, all, keys[allUntil:allUntil+chunk])
+				require.NoError(t, err)
+				if allStays = published; !published {
+					break
+				}
+			}
+			few.AddSkipped(uint64(batchKeys - len(kept)))
+			for i := 0; i < len(kept); i += chunk {
+				end := min(i+chunk, len(kept))
+				_, published, err := insertDirect(t, few, kept[i:end])
+				require.NoError(t, err)
+				if !published {
+					fewStays = false
+					require.GreaterOrEqual(t, at[end-1], allUntil, "seed %d batch %d", seed, b)
+					break
+				}
+			}
+			require.LessOrEqual(t, few.Size(), int64(max(directFloorBytes,
+				directBytesPerGroup*((b+1)*batchKeys+chunk))), "seed %d batch %d", seed, b)
+			if !fewStays {
+				require.False(t, allStays)
+			}
+		}
+		if !allStays {
+			left++
+		}
+		all.Free()
+		few.Free()
+		allTable.Free()
+		fewTable.Free()
+	}
+	// Both outcomes must occur, or the test compares nothing.
+	require.Greater(t, left, 30)
+	require.Less(t, left, 270)
+}
+
+// One missing key moves the next page into an earlier chunk, where the keys
+// before it do not pay for that page yet. With all keys the page's own chunk does.
+func TestInt64DirectMapSkippedKeyShiftsChunks(t *testing.T) {
+	const paid, chunks = 156, 157 // paid chunks fill 77 pages; page 78 needs 39,956 keys
+	keys := make([]uint64, chunks*maxHashChunk)
+	for i := range keys {
+		switch {
+		case i < 9*directPageSlots:
+			keys[i] = uint64(i)
+		case i < paid*maxHashChunk:
+			page := 9 + (i-9*directPageSlots)*68/(paid*maxHashChunk-9*directPageSlots)
+			keys[i] = uint64(page*directPageSlots + i%directPageSlots)
+		default:
+			keys[i] = uint64(77*directPageSlots + i%directPageSlots)
+		}
+	}
+	for skipped := range uint64(2) {
+		ht, dm := newTestDirectMap(t, nil)
+		defer ht.Free()
+		defer dm.Free()
+		dm.AddSkipped(skipped)
+		for chunk := range slices.Chunk(keys[skipped:], maxHashChunk) {
+			_, published, err := insertDirect(t, dm, chunk)
+			require.NoError(t, err)
+			require.True(t, published, "%d skipped, %d keys", skipped, dm.Cardinality())
+		}
+	}
 }
 
 func TestInt64DirectMapFailedAllocationChangesNothing(t *testing.T) {

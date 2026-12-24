@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -67,7 +68,11 @@ func TestLoadTargetTableNameAndPrePlanStatementDiscovery(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dbName, tableName, ok := getLoadTargetTableName(tc.stmt, ses)
+			var target *tree.TableName
+			if tc.stmt != nil {
+				target = tc.stmt.Table
+			}
+			dbName, tableName, ok := getLoadTableName(target, ses)
 			require.Equal(t, tc.wantDB, dbName)
 			require.Equal(t, tc.wantTable, tableName)
 			require.Equal(t, tc.wantOK, ok)
@@ -368,5 +373,64 @@ func TestShowIndexIgnoredTableName(t *testing.T) {
 
 	ses.SetDatabaseName("")
 	_, _, ok := getShowIndexTableName(tree.NewUnresolvedObjectName("t"), ses)
+	require.False(t, ok)
+}
+
+func TestMCAPLoadRequiresEveryTargetPrivilege(t *testing.T) {
+	const dbName = "tpch"
+	stmt := parseSingleStatement(t, "load data infile {'filepath'='missing.mcap','format'='mcap'} into table first_target from '/a', into table tpch.second_target from '/b'").(*tree.Load)
+	for _, allowSecond := range []bool{false, true} {
+		name := "deny_later_target"
+		if allowSecond {
+			name = "allow_both"
+		}
+		t.Run(name, func(t *testing.T) {
+			withLoadPrivilegeFixture(t, stmt, dbName, "first_target", true, func(ses *Session, bh *backgroundExecTest) {
+				addTablePrivilegeResultsForRole(t, bh.sql2result, int64(ses.GetTenantInfo().GetDefaultRoleID()), dbName, "second_target",
+					map[PrivilegeType]bool{PrivilegeTypeInsert: allowSecond})
+				_, err := authenticateLoadBeforePlan(context.Background(), ses, stmt, dbName)
+				if allowSecond {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "do not have privilege")
+				}
+				// An existing plan may carry a privilege tip for the first
+				// target. Its presence cannot skip checking the later target.
+				p := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+					StmtType: plan.Query_INSERT,
+					Nodes: []*plan.Node{{
+						NodeType: plan.Node_INSERT,
+						ObjRef:   &plan.ObjectRef{SchemaName: dbName, ObjName: "first_target"},
+						TableDef: &plan.TableDef{DbName: dbName, Name: "first_target"},
+					}},
+				}}}
+				ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(context.Background(), ses, stmt, p)
+				require.NoError(t, err)
+				require.Equal(t, allowSecond, ok)
+				if allowSecond {
+					return
+				}
+				for _, wrapper := range []tree.Statement{
+					stmt,
+					&tree.PrepareStmt{Stmt: stmt},
+					tree.NewExplainStmt(stmt, "text"),
+					tree.NewExplainAnalyze(stmt, "text"),
+					tree.NewExplainPhyPlan(stmt, "text"),
+				} {
+					_, err = buildPlanWithPrepareMode(defines.AttachAccountId(context.Background(), ses.GetTenantInfo().GetTenantID()),
+						ses, plan2.NewEmptyCompilerContext(nil), wrapper, false, nil, nil)
+					require.ErrorContains(t, err, "do not have privilege")
+				}
+			})
+		})
+	}
+}
+
+func TestMCAPLoadIncompleteTargetFailsClosed(t *testing.T) {
+	stmt := &tree.Load{MCAPMappings: []tree.MCAPMapping{{Topic: "/a"}}}
+	ses := newSes(nil, nil)
+	ses.SetDatabaseName("db")
+	ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(context.Background(), ses, stmt, nil)
+	require.NoError(t, err)
 	require.False(t, ok)
 }
