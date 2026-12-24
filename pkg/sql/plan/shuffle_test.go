@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -333,6 +334,38 @@ func TestDetermineShuffleForJoinSkipsRecursiveSubtrees(t *testing.T) {
 					"the same eligible join remains shuffleable without a recursive subtree")
 			})
 		}
+	}
+}
+
+// Without an NDV for n_name, the 1% equality fallback and few-key INNER
+// estimates compound. At SF10 the RIGHT SEMI build falls below 8192 rows,
+// although it actually has 66,229. Losing shuffle gathers the whole l2 scan.
+func TestQ21RightJoinShuffle(t *testing.T) {
+	sql, err := os.ReadFile("tpch/q21.sql")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		scale   float64
+		shuffle bool
+	}{
+		{"SF10", 10, true},
+		{"SF1", 1, true},
+		{"small builds", 0.1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := tpchPlanWithStats(t, string(sql), "", map[string]float64{
+				"nation": 25, "supplier": 10000 * tc.scale,
+				"orders": 1500000 * tc.scale, "lineitem": 6000000 * tc.scale,
+			}, map[string]float64{"n_name": 0, "o_orderstatus": 3})
+			found := make(map[plan.Node_JoinType]bool)
+			for _, n := range q.Nodes {
+				if n.NodeType != plan.Node_JOIN || !n.IsRightJoin || (n.JoinType != plan.Node_SEMI && n.JoinType != plan.Node_ANTI) {
+					continue
+				}
+				found[n.JoinType] = n.Stats.HashmapStats.Shuffle
+			}
+			require.Equal(t, map[plan.Node_JoinType]bool{plan.Node_SEMI: tc.shuffle, plan.Node_ANTI: tc.shuffle}, found)
+		})
 	}
 }
 

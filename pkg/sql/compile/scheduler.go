@@ -867,6 +867,11 @@ func toEngineNode(worker schedule.Worker) engine.Node {
 
 func (c *Compile) materializeScheduledWorker(worker schedule.Worker) engine.Node {
 	node := toEngineNode(worker)
+	// Placement describes physical capacity. Apply the query budget only to
+	// the private execution copy, both for cnList and for subsequent stages.
+	if c.queryNCPU > 0 && worker.Route == schedule.WorkerRouteLocal {
+		node.Mcpu = min(node.Mcpu, int(c.queryNCPU))
+	}
 	// Route is the placement decision; the candidate address is discovery
 	// metadata. Once a worker is identified as the ingress CN, always use the
 	// actual in-process address so a stale/aliased advertised address cannot

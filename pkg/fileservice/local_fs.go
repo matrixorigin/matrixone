@@ -463,6 +463,7 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if err != nil {
 		return err
 	}
+	vector.parsedFor, vector.parsed = vector.FilePath, path
 	if l.diskCache != nil && l.diskCache.retirements.hasAny() && l.diskCache.retirements.has(l.diskCache.objectKey(path.File)) {
 		policy, caches := vector.Policy, vector.Caches
 		vector.Policy |= SkipAllCache | SkipFullFilePreloads

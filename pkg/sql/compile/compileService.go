@@ -23,10 +23,18 @@ import (
 func allocateNewCompile(proc *process.Process) *Compile {
 	runningCompile := reuse.Alloc[Compile](nil)
 	runningCompile.proc = proc
+	runningCompile.queryNCPU = 0
+	runningCompile.adaptiveMarker = nil
+	runningCompile.adaptiveWrappedCtx = nil
+	runningCompile.adaptivePreviousTop = nil
+	runningCompile.dopReleased.Store(false)
 	return runningCompile
 }
 
 func doCompileRelease(c *Compile) {
+	if c != nil {
+		c.releaseAdaptiveDOPSlot()
+	}
 	if !c.isPrepare {
 		reuse.Free[Compile](c, nil)
 	}

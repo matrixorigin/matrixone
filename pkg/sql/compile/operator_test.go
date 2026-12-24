@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2161,4 +2162,39 @@ func TestPreInsertEstimatedRowsAreOnlyBoundedPrefetchHints(t *testing.T) {
 			require.Equal(t, tc.want, op.EstimatedRowCount)
 		})
 	}
+}
+
+// A null-aware ANTI LoopJoin keeps its flag in every parallel copy and across
+// the remote encoding; a lost flag would make a copy count UNKNOWN as no match.
+func TestLoopJoinNullAwareSurvivesDupAndRemote(t *testing.T) {
+	node := &plan.Node{
+		NodeType:      plan.Node_JOIN,
+		JoinType:      plan.Node_ANTI,
+		NullAwareList: true,
+		ProjectList:   []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		SendMsgList:   []plan.MsgHeader{{MsgTag: 1, MsgType: int32(message.MsgJoinMap)}},
+		OnList:        []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)},
+	}
+	op := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer op.Release()
+	require.True(t, op.NullAware)
+	copied := dupOperator(op, 1, 2).(*loopjoin.LoopJoin)
+	defer copied.Release()
+	require.True(t, copied.NullAware)
+	_, instruction, err := convertToPipelineInstruction(copied, nil, nil, 0)
+	require.NoError(t, err)
+	bytes, err := instruction.Marshal()
+	require.NoError(t, err)
+	var decoded pipeline.Instruction
+	require.NoError(t, decoded.Unmarshal(bytes))
+	decodedOp, err := convertToVmOperator(&decoded, nil, nil)
+	require.NoError(t, err)
+	roundtrip := decodedOp.(*loopjoin.LoopJoin)
+	defer roundtrip.Release()
+	require.True(t, roundtrip.NullAware)
+
+	node.NullAwareList = false
+	plain := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer plain.Release()
+	require.False(t, plain.NullAware)
 }
