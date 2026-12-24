@@ -133,7 +133,11 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 			defer stop()
 		}
 	}
-	r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
+	if param.Extern.ExternType == int32(pbplan.ExternType_LOAD) && codec == tree.ZSTD {
+		r.reader = crt.NewZstdLoadReader(baseReader)
+	} else {
+		r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
+	}
 	if err != nil {
 		baseReader.Close()
 		return false, err
@@ -181,6 +185,13 @@ func (r *CsvReader) ReadBatch(
 		return fileFinished, err
 	}
 
+	// Open has validated the parser, and External.Call checks statement locks
+	// before reaching this first read. Admit the decoder before optional workers.
+	if zstd, ok := r.reader.(*crt.ZstdLoadReader); ok {
+		if err = zstd.Start(proc); err != nil {
+			return false, err
+		}
+	}
 	if r.parallel != nil {
 		finished, admitted, err := r.parallel.readBatch(ctx, buf, proc)
 		if admitted || err != nil {
