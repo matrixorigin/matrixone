@@ -136,3 +136,75 @@ func TestLineIsSimple(t *testing.T) {
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 2}, {2, 0}, {0, 2}}))        // self-crossing
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 0}, {1, 0}, {3, 0}}))        // collinear backtrack
 }
+
+func TestCartesianAreaAndCentroidTranslatedRings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset float64
+	}{{"origin", 0}, {"positive", 1e8}, {"negative", -1e8}, {"far", 1e9}} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.offset
+			square := func(start, size float64) []Coord {
+				lo, hi := o+start, o+start+size
+				return []Coord{{lo, lo}, {hi, lo}, {hi, hi}, {lo, hi}, {lo, lo}}
+			}
+			reverse := func(r []Coord) []Coord {
+				p := append([]Coord(nil), r...)
+				for i, j := 0, len(p)-1; i < j; i, j = i+1, j-1 {
+					p[i], p[j] = p[j], p[i]
+				}
+				return p
+			}
+			unit := square(0, 1)
+			for _, shape := range []struct {
+				name         string
+				rings        [][]Coord
+				area, center float64
+			}{
+				{"unit", [][]Coord{unit}, 1, o + 0.5},
+				{"unit reversed", [][]Coord{reverse(unit)}, 1, o + 0.5},
+				{"hole", [][]Coord{square(0, 4), reverse(square(1, 2))}, 12, o + 2},
+			} {
+				t.Run(shape.name, func(t *testing.T) {
+					g := Polygon{Rings: shape.rings}
+					require.InDelta(t, shape.area, CartesianArea(g), delta)
+					got, ok := Centroid(g)
+					require.True(t, ok)
+					require.InDelta(t, shape.center, got.X, delta)
+					require.InDelta(t, shape.center, got.Y, delta)
+				})
+			}
+		})
+	}
+}
+
+func TestSegmentDistanceAcrossScales(t *testing.T) {
+	for _, tc := range []struct {
+		a, b, c Coord
+		want    float64
+	}{
+		{Coord{1e16, 0}, Coord{1, 0}, Coord{0.25, 0}, 0.75},
+		{Coord{}, Coord{1e120, 0}, Coord{5e119, 1e200}, 1e200},
+		{Coord{}, Coord{1e160, 0}, Coord{5e159, 2}, 2},
+		{Coord{}, Coord{1e-200, 0}, Coord{5e-201, 1e-201}, 1e-201},
+		{Coord{-1e16, -1e16}, Coord{1e16, 1e16}, Coord{0, 1}, 0.7071067811865476},
+		{Coord{-1e308, -1e308}, Coord{1e308, 1e308}, Coord{0, 1}, 0.7071067811865476},
+		{Coord{-1e308, 0}, Coord{1e308, 0}, Coord{0, 2}, 2},
+	} {
+		for _, ends := range [][]Coord{{tc.a, tc.b}, {tc.b, tc.a}} {
+			d, ok := CartesianDistance(Point{X: tc.c.X, Y: tc.c.Y}, LineString{Points: ends})
+			require.True(t, ok)
+			require.InEpsilon(t, tc.want, d, 1e-14)
+			line := LineString{Points: []Coord{ends[0], tc.c, ends[1]}}
+			require.Equal(t, line, Simplify(line, tc.want/2))
+		}
+	}
+}
+
+func TestParallelSegmentsWithOverflowingSpan(t *testing.T) {
+	a := LineString{Points: []Coord{{-1e308, 0}, {1e308, 0}}}
+	b := LineString{Points: []Coord{{-1e308, 2}, {1e308, 2}}}
+	d, ok := CartesianDistance(a, b)
+	require.True(t, ok)
+	require.Equal(t, 2.0, d)
+}
