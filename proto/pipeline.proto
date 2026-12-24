@@ -98,6 +98,10 @@ message Shuffle {
   // True when Hash shuffle routes CHAR/VARCHAR/TEXT keys and therefore needs
   // the versioned complete-key owner contract.
   bool string_hash_key = 11;
+  // The list shuffle of a null-aware ANTI join: copy each producer's first
+  // NULL-key row to every bucket, and send "the list has a row" to bucket 0.
+  bool copy_null_key = 12;
+  bool send_row_mark = 13;
 }
 
 message Dispatch {
@@ -322,6 +326,9 @@ message HashJoin {
   bool asof_build_left = 18;
   // Boolean EXISTS marker: NULL keys never witness a TRUE equality match.
   bool existence_only = 19;
+  // ANTI join of x NOT IN (list) whose outer key, or list key, may be NULL.
+  bool null_aware_outer = 20;
+  bool null_aware_list = 21;
 }
 
 message LoopJoin {
@@ -611,6 +618,8 @@ message HashBuild {
   // The join probes only for key presence: an exact integer membership replaces the
   // hash map.
   bool membership_probe = 22;
+  // The outer build of a null-aware RIGHT ANTI join: record NULL-key rows.
+  bool null_aware_outer = 23;
 }
 
 message Indexbuild {
