@@ -1232,6 +1232,14 @@ func NewBadConfig(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrBadConfig, msg)
 }
 
+// NewDropGeneratedDependency keeps the internal invalid-input classification
+// while returning the MySQL diagnostic for DROP COLUMN.
+func NewDropGeneratedDependency(ctx context.Context, column, dependent string) *Error {
+	err := NewInvalidInputf(ctx, "Cannot modify column '%s': generated column '%s' depends on it", column, dependent)
+	err.mysqlCode = ER_DEPENDENT_BY_GENERATED_COLUMN
+	return err
+}
+
 func NewInvalidInputf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrInvalidInput, msg)
