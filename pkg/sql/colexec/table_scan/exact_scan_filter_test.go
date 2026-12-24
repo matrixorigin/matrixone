@@ -15,6 +15,7 @@
 package table_scan
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -49,6 +50,9 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	between.GetF().Func = &pb.ObjectRef{ObjName: "between", Obj: fn.GetEncodedOverloadID()}
 	between.GetF().Args = append(between.GetF().Args, lateTestCompare(t, "<=", 0, 8).GetF().Args[1])
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between}, columns))
+	withString := append(slices.Clone(columns), pb.Type{Id: int32(types.T_varchar), Width: 10})
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{between}, withString), "one BETWEEN beside a string column")
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, withString))
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, columns))
 	andFn, err := function.GetFunctionByName(t.Context(), "and", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
