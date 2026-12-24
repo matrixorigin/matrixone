@@ -3064,9 +3064,16 @@ func checkIndexFilter(fn *plan.Function) (int, *plan.ColRef) {
 			return EqualIndexCondition, col
 		}
 
-	case "in", "between":
+	case "in":
 		col := fn.Args[0].GetCol()
-		if col != nil && !isFloatIndexFilterExpr(fn.Args[0]) {
+		if col != nil && len(fn.Args) == 2 && !isFloatIndexFilterExpr(fn.Args[0]) && isRuntimeConstExpr(fn.Args[1]) {
+			return NonEqualIndexCondition, col
+		}
+
+	case "between":
+		col := fn.Args[0].GetCol()
+		if col != nil && len(fn.Args) == 3 && !isFloatIndexFilterExpr(fn.Args[0]) &&
+			isRuntimeConstExpr(fn.Args[1]) && isRuntimeConstExpr(fn.Args[2]) {
 			return NonEqualIndexCondition, col
 		}
 
