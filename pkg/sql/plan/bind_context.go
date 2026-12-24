@@ -131,7 +131,6 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		sqlUdfArgs:     make(map[string]*plan.Expr),
 		parent:         parent,
 		boundCtes:      make(map[string]*CTERef),
-		boundViews:     make(map[[2]string]*tree.CreateView),
 	}
 
 	if bc.queryPublication {
@@ -143,6 +142,7 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 	}
 
 	if parent != nil {
+		bc.queryBlockOwner = parent.queryBlockOwner
 		bc.publishedView = parent.publishedView
 		bc.viewSubscription = parent.viewSubscription
 		bc.defaultDatabase = parent.defaultDatabase
@@ -257,17 +257,15 @@ func (bc *BindContext) cteInBinding(name string) bool {
 	return false
 }
 
-func (bc *BindContext) viewInBinding(schema, name string, view *tree.CreateView) bool {
-	cur := bc
-	pair := [2]string{schema, name}
-	for cur != nil {
-		if _, ok := cur.boundViews[pair]; ok {
-			return true
+// Match the resolved declaration, not its spelling. A nested WITH can
+// shadow the outer name or temporarily replace the current binding state.
+func (bc *BindContext) activeRecursiveCTE(cte *CTERef) (CteBindState, bool) {
+	for cur := bc; cur != nil; cur = cur.parent {
+		if cur.cteState.cte == cte && cur.bindingRecurCte() {
+			return cur.cteState, true
 		}
-		cur = cur.parent
 	}
-	bc.boundViews[pair] = view
-	return false
+	return CteBindState{}, false
 }
 
 func (bc *BindContext) recordViews(views []string) {

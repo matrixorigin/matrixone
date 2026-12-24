@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -238,6 +239,9 @@ func (ctr *container) fillSpillIncomingOrderColumns(proc *process.Process, dataB
 	}
 	if keyIdx != len(keyCols) {
 		return nil, moerr.NewInternalError(proc.Ctx, "merge-order spill key batch mismatch")
+	}
+	if err := compare.CheckOrderInput(ctr.spillIncomingCols, dataBatch.RowCount(), ctr.compares, nil); err != nil {
+		return nil, err
 	}
 	return ctr.spillIncomingCols, nil
 }
@@ -690,6 +694,9 @@ func (ctr *container) restoreSpillOrderColumns(proc *process.Process, dataBatch,
 	}
 	if keyBatch != nil && keyIdx != len(keyBatch.Vecs) {
 		return nil, moerr.NewInternalError(proc.Ctx, "merge-order spill key batch mismatch")
+	}
+	if err := compare.CheckOrderInput(orderCols, dataBatch.RowCount(), ctr.compares, nil); err != nil {
+		return nil, err
 	}
 	return orderCols, nil
 }
