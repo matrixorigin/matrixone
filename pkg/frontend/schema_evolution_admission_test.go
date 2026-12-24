@@ -369,7 +369,14 @@ func TestExclusivePublicationDatabaseEvolutionDoesNotScan(t *testing.T) {
 	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 0, "*", "*", 0), "schema-evolved table evolved.t")
 	require.NoError(t, rejectEvolvedPublicationTables(ctx, bh, 7, 43, "ordinary", "v", 2))
 	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 42, "evolved", "T", 2), "schema-evolved table evolved.t")
+	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 44, "live", "v\xff", 2), "non-UTF8 publication member")
 	require.Empty(t, bh.executedSQLs)
+
+	// A restored view must be checked by name even when the evolved table is not listed.
+	q := fmt.Sprintf("select relname from mo_catalog.mo_tables where reldatabase_id = 42 and relkind = '%s' and lower(relname) in ('v')", catalog.SystemViewRel)
+	bh.sql2result[q] = newMrsForRestoreStringRows([]string{"relname"}, [][]interface{}{{"v"}})
+	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 42, "evolved", "V", 2), "cannot cover view evolved.v")
+	require.Equal(t, []string{q}, bh.executedSQLs)
 }
 
 func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
@@ -423,4 +430,66 @@ func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got: %v", err)
 		require.ErrorContains(t, err, "cdc_task")
 	})
+}
+
+func TestExclusiveAccountPublicationReplay(t *testing.T) {
+	ctx, batch := compile.WithSchemaEvolutionDeferredBatch(defines.AttachAccountId(context.Background(), 7))
+	ctx = withSchemaEvolutionExclusiveAdmission(ctx)
+	batch.RecordCreatedDatabase(42)
+	bh := &backgroundExecTest{}
+	bh.init()
+	q := fmt.Sprintf("select dat_id from mo_catalog.mo_database where account_id = 7 and datname not in (%s) and coalesce(dat_type, '') <> '%s'", quotedSystemDatabasesSQL(), catalog.SystemDBTypeSubscription)
+	bh.sql2result[q] = newMrsForRestoreStringRows([]string{"dat_id"}, [][]interface{}{{42}, {43}})
+
+	// An existing database cannot be proven safe without scanning its tables.
+	check := func() error {
+		return rejectEvolvedPublicationTables(ctx, bh, 7, 0, pubsub.TableAll, pubsub.TableAll, 0)
+	}
+	require.True(t, moerr.IsMoErrCode(check(), moerr.ErrTxnNeedRetryWithDefChanged))
+	batch.RecordCreatedDatabase(43)
+	require.NoError(t, check())
+	require.Equal(t, []string{q, q}, bh.executedSQLs)
+	require.Equal(t, []uint32{catalog.System_Account, catalog.System_Account}, bh.executionAccountIDs)
+}
+
+func TestSchemaEvolutionCatalogReader(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 7)
+	bh := &backgroundExecTest{}
+	bh.init()
+	reader := bgSchemaEvolutionCatalogReader{bh: bh}
+
+	bh.sql2result["pubs"] = newMrsForRestoreStringRows(
+		[]string{"pub_name", "database_name", "table_list", "scope_kind", "query_definition"},
+		[][]interface{}{{"legacy", "db", "v", nil, nil}, {"query", "db", "", pubsub.PublicationScopeQuery, "definition"}},
+	)
+	pubs, err := reader.QueryMoPubs(ctx, "pubs")
+	require.NoError(t, err)
+	require.Equal(t, []compile.SchemaEvolutionPubRow{
+		{PubName: "legacy", DatabaseName: "db", TableList: "v"},
+		{PubName: "query", DatabaseName: "db", ScopeKind: pubsub.PublicationScopeQuery, QueryDefinition: "definition"},
+	}, pubs)
+
+	bh.sql2result["views"] = newMrsForRestoreStringRows([]string{"relname"}, [][]interface{}{{"v"}, {"v2"}})
+	views, err := reader.QueryMoTablesViews(ctx, "views")
+	require.NoError(t, err)
+	require.Equal(t, []string{"v", "v2"}, views)
+
+	extra := api.MustMarshalTblExtra(&api.SchemaExtra{FeatureFlag: features.SchemaEvolved})
+	bh.sql2result["tables"] = newMrsForRestoreStringRows(
+		[]string{"relname", "extra_info"}, [][]interface{}{{"plain", nil}, {"evolved", string(extra)}},
+	)
+	tables, err := reader.QueryMoTablesOrdinary(ctx, "tables")
+	require.NoError(t, err)
+	require.Equal(t, []compile.SchemaEvolutionTableRow{
+		{TableName: "plain"}, {TableName: "evolved", ExtraInfo: extra},
+	}, tables)
+	require.Equal(t, []uint32{catalog.System_Account, catalog.System_Account, catalog.System_Account}, bh.executionAccountIDs)
+
+	bh.sql2result["pubs"] = newMrsForRestoreStringRows(
+		[]string{"pub_name", "database_name", "table_list", "scope_kind", "query_definition"},
+		[][]interface{}{{"legacy", "db", "v", nil, nil}, {"bad", "db", "", "invalid", nil}},
+	)
+	pubs, err = reader.QueryMoPubs(ctx, "pubs")
+	require.Error(t, err)
+	require.Nil(t, pubs, "never return partial publication coverage on a malformed scope")
 }
