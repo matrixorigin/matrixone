@@ -16,6 +16,7 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -27,6 +28,14 @@ func (c *Compile) constrainRemoteExpressionWorkers(qry *plan.Query) error {
 	features, err := plan.RequiredRemoteExpressionFeatures(qry)
 	if err != nil {
 		return err
+	}
+	if features.GuardedLiteralCase {
+		if c.proc == nil {
+			return moerr.NewNotSupportedNoCtx("guarded SQL UDF literal requires protocol v135")
+		}
+		if err := plan2.RequirePersistedProtocolVersion(c.proc.Ctx, c.proc, defines.MORPCVersion135); err != nil {
+			return err
+		}
 	}
 	if features.InvalidDecimalStatisticalResultContract {
 		return moerr.NewNotSupportedNoCtx("decimal statistical result contract requires rebinding")

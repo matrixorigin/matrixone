@@ -316,7 +316,7 @@ func conditionallyEvaluatesScalarArgument(fn *plan.ObjectRef) bool {
 		return false
 	}
 	switch fn.ObjName {
-	case "case", "if", "ifnull", "coalesce", "nullif", "and", "or":
+	case "case", "if", "iff", "ifnull", "coalesce", "nullif", "and", "or":
 		return true
 	default:
 		return false
