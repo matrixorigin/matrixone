@@ -161,12 +161,29 @@ func TestCoverage_buildShowStatus(t *testing.T) {
 }
 
 func TestCoverage_buildShowProcessList(t *testing.T) {
-	mock := NewMockOptimizer(false)
-
-	sqls := []string{
-		"show processlist",
+	ctx := NewMockOptimizer(false).CurrentContext()
+	for _, sql := range []string{"show processlist", "show full processlist"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			names := make([]string, len(cols))
+			for i, col := range cols {
+				names[i] = col.Name
+			}
+			require.Equal(t, []string{"Id", "User", "Host", "db", "Command", "Time", "State", "Info"}, names)
+			require.Equal(t, int32(types.T_int64), cols[0].Typ.Id)
+			require.Equal(t, int32(types.T_int32), cols[5].Typ.Id)
+			width := int32(100)
+			if stmt.(*tree.ShowProcessList).Full {
+				width = types.MaxVarcharLen
+			}
+			require.Equal(t, width, cols[7].Typ.Width)
+		})
 	}
-	runTestShouldPass(mock, t, sqls, false, false)
 }
 
 func TestCoverage_buildShowVariables(t *testing.T) {
@@ -1466,4 +1483,19 @@ func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShowPluginsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show plugins", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)
 }

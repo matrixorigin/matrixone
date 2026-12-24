@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -706,4 +707,135 @@ func TestFulltext2ProjectionWithoutIndexBecomesScore(t *testing.T) {
 	require.Empty(t, ids)
 	require.Empty(t, defs)
 	require.Equal(t, "fulltext_match_score", project.ProjectList[0].GetF().Func.ObjName)
+}
+
+func newFulltext2ScoreOptimizer() *issue24822Optimizer {
+	opt := newIssue24822Optimizer()
+	ft := opt.ctx.tables["ft"]
+	store := ft.Indexes[0]
+	store.IndexAlgo = catalog.MoIndexFullText2Algo.ToString()
+	store.IndexAlgoTableType = catalog.FullText2Index_TblType_Storage
+	store.IncludedColumns = []string{"base_id"}
+	meta := *store
+	meta.IndexAlgoTableType = catalog.FullText2Index_TblType_Metadata
+	meta.IndexTableName += "_meta"
+	ft.Indexes = append(ft.Indexes, &meta)
+
+	// PREPARE records dependencies on both physical index tables.
+	opt.ctx.objects[meta.IndexTableName] = &plan.ObjectRef{SchemaName: "tpch", ObjName: meta.IndexTableName}
+	opt.ctx.tables[meta.IndexTableName] = &plan.TableDef{Name: meta.IndexTableName}
+	return opt
+}
+
+func TestFulltext2StableTopKScore(t *testing.T) {
+	cfg := makePlan2StringConstExprWithType(`{"parser":"gojieba"}`)
+	pattern := makePlan2StringConstExprWithType("cat dog")
+	param := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+	bm25 := makePlan2Int64ConstExprWithType(int64(tree.FULLTEXT_BM25))
+	boolean := makePlan2Int64ConstExprWithType(int64(tree.FULLTEXT_BOOLEAN))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, pattern, bm25}))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, param, boolean}))
+	require.False(t, fulltext2StableTopKScore([]*plan.Expr{cfg, param, bm25}))
+}
+
+func TestFulltext2ExplicitScoreLimit(t *testing.T) {
+	const match = "match(title, body) against('hello' in boolean mode)"
+	const page = " order by score desc limit 2"
+	for _, path := range []struct{ name, column string }{
+		{"covered", "base_id"},
+		{"lookup", "title"},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			cols := "ft.id, " + path.column + ", " + match + " as score"
+			query := "select " + cols + " from ft where " + match
+			withPattern := func(pattern string) string {
+				return strings.ReplaceAll(query, "'hello' in boolean mode", pattern)
+			}
+			for _, tc := range []struct {
+				name, sql string
+				want      int // -1 leaves the TVF unbounded
+			}{
+				{"alias", query + page, 2},
+				{"two boolean terms", withPattern("'cat dog' in boolean mode") + page, 2},
+				{"less first", withPattern("'<cat dog' in boolean mode") + page, -1},
+				{"less second", withPattern("'cat <dog' in boolean mode") + page + " offset 1", -1},
+				{"greater first", withPattern("'>cat dog' in boolean mode") + page + " offset 1", -1},
+				{"greater second", withPattern("'cat >dog' in boolean mode") + page, -1},
+				{"both weighted", withPattern("'<cat >dog' in boolean mode") + page, -1},
+				{"grouped", withPattern("'(cat dog)' in boolean mode") + page, -1},
+				{"two bm25 terms", withPattern("'cat dog' in bm25 mode") + page, 2},
+				{"phrase", withPattern("'cat dog fox'") + page, 2},
+				{"boolean disjunction", withPattern("'cat dog fox' in boolean mode") + page, -1},
+				{"bm25 disjunction", withPattern("'cat dog fox' in bm25 mode") + page + " offset 1", -1},
+				{"bm25 separators", withPattern("'cat-dog-fox' in bm25 mode") + page, -1},
+				{"bm25 ngrams", withPattern("'一二三四五六七' in bm25 mode") + page, -1},
+				{"bound boolean", "prepare p from \"" + withPattern("? in boolean mode") + page + "\"", -1},
+				{"bound bm25", "prepare p from \"" + withPattern("? in bm25 mode") + page + " offset 1\"", -1},
+				{"match", query + " order by " + match + " desc limit 2", 2},
+				{"offset", query + page + " offset 1", 3},
+				{"zero", query + " order by score desc limit 0", 0},
+				{"secondary", query + " order by score desc, ft.id limit 2", -1},
+				{"ascending", query + " order by score asc limit 2", -1},
+				{"other column", query + " order by ft.id desc limit 2", -1},
+				{"expression", query + " order by score + 1 desc limit 2", -1},
+				{"unbounded", query + " order by score desc", -1},
+				{"overflow", query + " order by score desc limit 18446744073709551615 offset 1", -1},
+				{"max", query + " order by score desc limit 2147483647", 2147483647},
+				{"too large", query + " order by score desc limit 2147483647 offset 1", -1},
+				{"prepared", "prepare p from \"" + query + " order by score desc limit ?\"", -1},
+				{"dynamic offset", "prepare p from \"" + query + page + " offset ?\"", -1},
+				{"residual", query + " and title <> 'excluded'" + page, -1},
+				{"range", query + " and " + match + " > 0.1" + page, -1},
+				{"intersection", query + " and match(title, body) against('world')" + page, -1},
+				{"found rows", "select sql_calc_found_rows " + cols + " from ft where " + match + page, -1},
+				{"user join", "select " + cols + " from ft join t on ft.id = t.id where " + match + page, -1},
+				{"aggregate", "select max(score) as score from (" + query + ") x" + page, -1},
+				{"window", "select score, row_number() over (order by id) from (" + query + ") x" + page, -1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, tc.sql)
+					require.NoError(t, err)
+					q := p.GetQuery()
+					if prep := p.GetDcl().GetPrepare(); prep != nil {
+						q = prep.Plan.GetQuery()
+					}
+					var scans []*plan.Node
+					var joins int
+					var visit func(int32)
+					visit = func(id int32) {
+						n := q.Nodes[id]
+						if n.NodeType == plan.Node_JOIN {
+							joins++
+						}
+						if n.NodeType == plan.Node_FUNCTION_SCAN && n.TableDef.GetTblFunc().GetName() == fulltext2_search_func_name {
+							scans = append(scans, n)
+						}
+						for _, child := range n.Children {
+							visit(child)
+						}
+					}
+					visit(q.Steps[0])
+					require.NotEmpty(t, scans)
+					if tc.want < 0 {
+						for _, s := range scans {
+							require.Nil(t, s.Limit)
+						}
+						return
+					}
+					require.Len(t, scans, 1)
+					require.Equal(t, path.name == "covered", joins == 0)
+					require.NotNil(t, scans[0].Limit)
+					require.Equal(t, makePlan2Uint64ConstExprWithType(uint64(tc.want)).GetLit(), scans[0].Limit.GetLit())
+					require.Nil(t, scans[0].Offset)
+					sorts := collectReachableSortNodes(q)
+					require.NotEmpty(t, sorts)
+					require.NotNil(t, sorts[0].Limit)
+					if tc.name == "offset" {
+						require.Equal(t, uint64(2), sorts[0].Limit.GetLit().GetU64Val())
+						require.Equal(t, uint64(1), sorts[0].Offset.GetLit().GetU64Val())
+					}
+				})
+			}
+		})
+	}
 }

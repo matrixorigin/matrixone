@@ -116,9 +116,10 @@ const (
 	// 68 is reserved for main's coordinator-local Dependent operator.
 	UpdateUnique OpType = 69
 	UpdateCount  OpType = 70
+	MinusAll     OpType = 71
 	// OpTypeEnd is the exclusive upper bound for executable operator types.
 	// New operator types must be added before it.
-	OpTypeEnd OpType = 71
+	OpTypeEnd OpType = 72
 )
 
 var OperatorToStrMap map[OpType]string
@@ -171,6 +172,7 @@ func init() {
 		Minus:                   "Minus",
 		Intersect:               "Intersect",
 		IntersectAll:            "IntersectAll",
+		MinusAll:                "MinusAll",
 		UnionAll:                "UnionAll",
 		HashBuild:               "HashBuild",
 		TableFunction:           "TableFunction",

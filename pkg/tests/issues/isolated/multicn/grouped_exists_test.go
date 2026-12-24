@@ -193,7 +193,11 @@ func testCorrelatedGroupedExists(t *testing.T, cluster embed.Cluster) {
 		exec(t, "insert into having_outer values (0)")
 		query(t, "select case when o.k=1 then "+exists+" else false end"+outer+" order by o.k", "0\n1")
 		_, err := testutils.QueryText(ctx, conn, "select o.k"+outer+" where "+exists)
-		require.ErrorContains(t, err, "json text invalid")
+		var serverErr *mysql.MySQLError
+		require.ErrorAs(t, err, &serverErr)
+		require.Equal(t, moerr.ER_INVALID_JSON_TEXT_IN_PARAM, serverErr.Number)
+		require.Equal(t, "22032", string(serverErr.SQLState[:]))
+		require.Equal(t, "Invalid JSON text in argument 1 to function cast_as_json: invalid JSON document.", serverErr.Message)
 	})
 	t.Run("having_demand_like_escape", func(t *testing.T) {
 		exec(t, "create table ot(k int)")

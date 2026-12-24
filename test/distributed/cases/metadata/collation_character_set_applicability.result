@@ -22,7 +22,7 @@ WHERE cs.CHARACTER_SET_NAME IN ('utf8', 'utf8mb4')
 ORDER BY cs.CHARACTER_SET_NAME;
 ➤ CHARACTER_SET_NAME[12,-1,0]  ¦  DEFAULT_COLLATE_NAME[12,-1,0]  ¦  COLLATION_NAME[12,-1,0]  ¦  IS_DEFAULT[12,-1,0]  𝄀
 utf8  ¦  utf8_bin  ¦  utf8_bin  ¦  YES  𝄀
-utf8mb4  ¦  utf8mb4_bin  ¦  utf8mb4_bin  ¦  YES
+utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci  ¦  YES
 SELECT ccsa.CHARACTER_SET_NAME FROM information_schema.TABLES AS tbl JOIN information_schema.COLLATION_CHARACTER_SET_APPLICABILITY AS ccsa ON ccsa.COLLATION_NAME = tbl.TABLE_COLLATION WHERE tbl.TABLE_SCHEMA = 'information_schema' AND tbl.TABLE_NAME = 'tables' LIMIT 1;
 ➤ CHARACTER_SET_NAME[12,-1,0]  𝄀
 utf8mb4

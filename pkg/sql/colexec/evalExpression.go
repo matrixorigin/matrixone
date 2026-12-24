@@ -1528,9 +1528,11 @@ func generateConstExpressionExecutor(
 				vec, err = newExpressionConstFixed(constU64Type, val.U64Val, 1, proc.Mp(), selection)
 			}
 		case *plan.Literal_Fval:
-			vec, err = newExpressionConstFixed(constFType, val.Fval, 1, proc.Mp(), selection)
+			// A folded assignment keeps the target's width and scale. The
+			// literal variant determines the physical storage width.
+			vec, err = newExpressionConstFixed(types.New(types.T_float32, typ.Width, typ.Scale), val.Fval, 1, proc.Mp(), selection)
 		case *plan.Literal_Dval:
-			vec, err = newExpressionConstFixed(constDType, val.Dval, 1, proc.Mp(), selection)
+			vec, err = newExpressionConstFixed(types.New(types.T_float64, typ.Width, typ.Scale), val.Dval, 1, proc.Mp(), selection)
 		case *plan.Literal_Dateval:
 			vec, err = newExpressionConstFixed(constDateType, types.Date(val.Dateval), 1, proc.Mp(), selection)
 		case *plan.Literal_Timeval:

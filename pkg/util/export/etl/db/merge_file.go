@@ -115,6 +115,32 @@ func writeMergeFile(ctx context.Context, conn *sql.Conn, tbl *table.Table, row [
 			_ = DBConnErrCount.Count()
 		}
 	}()
+	// A statement file and its original SQL batch must acquire the same
+	// fence before either checks the first row or writes any rows.
+	if IsStatementInfo(tbl.Database, tbl.Table) && row != nil {
+		var err error
+		tx, err = conn.BeginTx(ctx, nil)
+		if err != nil {
+			sqlFailed = true
+			return err
+		}
+		queryCtx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseWriteRowRecords)
+		err = lockStatementBatch(queryCtx, tx, row, true)
+		var exists bool
+		if err == nil {
+			exists, err = isStatementRecordExisted(queryCtx, tx, row)
+		}
+		cancel()
+		if err != nil {
+			sqlFailed = true
+			v2.TraceETLMergeExistFailedCounter.Inc()
+			return err
+		}
+		if exists {
+			v2.TraceETLMergeExistCounter.Inc()
+			return nil // rollback releases the fence; the file is already durable
+		}
+	}
 	buf := append([]byte(nil), mergeLoadPrefix...)
 	quotes := make([]bool, len(tbl.Columns))
 

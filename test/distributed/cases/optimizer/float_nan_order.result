@@ -2,9 +2,10 @@ drop database if exists float_nan_order;
 create database float_nan_order;
 use float_nan_order;
 create table t_double_order (
-k double primary key,
+k double,
 tenant int,
 id int,
+primary key(k,id),
 key idx_tenant(tenant)
 );
 insert into t_double_order values

@@ -25,12 +25,13 @@ import (
 // odkuKeyChange borrows the old and proposed physical key for one constraint.
 // old is nil only for a newly inserted logical row; next may contain SQL NULL.
 // Each logical row owns at most one key per constraint. The action owner must
-// have already registered every non-NULL old key and checked the proposed keys
+// have registered old keys (except snapshot-only zeros) and checked proposals
 // against the statement's prior-data view. Neither vector may alias index-owned
 // storage, which can be reallocated while a transition is being published.
 type odkuKeyChange struct {
 	old, next       *vector.Vector
 	oldRow, nextRow int
+	snapshot        bool // Original signed-zero keys stay in the snapshot, addressed by RowID.
 	knownMiss       bool // The same eligible input key missed during target resolution.
 	nextOwned       bool // Scratch from this call's validation phase only.
 }
@@ -55,7 +56,7 @@ func (preInsertUnique *PreInsertUnique) transitionODKUKeys(proc *process.Process
 	}
 	for slot := range changes {
 		change := &changes[slot]
-		change.nextOwned = false
+		change.nextOwned = change.snapshot
 		key := &preInsertUnique.ctr.acceptedKeys[slot]
 		if key.index == nil || key.iterator == nil || key.rows == nil ||
 			change.next == nil || change.next == key.fixedKeys || change.next == key.rows ||
@@ -65,13 +66,24 @@ func (preInsertUnique *PreInsertUnique) transitionODKUKeys(proc *process.Process
 			(change.old != nil && (change.oldRow < 0 || change.oldRow >= change.old.Length() || !odkuKeyTypeEqual(key.keyType, *change.old.GetType()))) {
 			return -1, 0, moerr.NewInternalError(proc.Ctx, "invalid ODKU transition key")
 		}
+		if change.snapshot {
+			continue
+		}
 		oldPresent := change.old != nil && !change.old.IsNull(uint64(change.oldRow))
 		if oldPresent {
 			current, found, e := preInsertUnique.lookupODKUKeyVector(proc, slot, change.old, change.oldRow)
 			if e != nil {
 				return -1, 0, e
 			}
-			if !found || current != owner {
+			if !found && key.mayAliasZero(change.old, change.oldRow) && preInsertUnique.ctr.actionRows.hasOrigin(int(owner)) {
+				// Original zero keys were never claimed. A move away must
+				// not release another physical owner's key.
+				if sameODKUKey(change.old, change.oldRow, change.next, change.nextRow) {
+					change.nextOwned = true
+					continue
+				}
+				change.old = nil
+			} else if !found || current != owner {
 				return -1, 0, moerr.NewInternalError(proc.Ctx, "ODKU transition old key owner mismatch")
 			}
 		}

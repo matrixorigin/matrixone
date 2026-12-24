@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -381,10 +380,11 @@ func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *tab
 
 	// Write each record of the chunk to the CSVWriter
 	for _, record := range records {
+		escaped := make([]string, len(record))
 		for i, col := range record {
-			record[i] = strings.ReplaceAll(strings.ReplaceAll(col, "\\", "\\\\"), "'", "''")
+			escaped[i] = strings.ReplaceAll(strings.ReplaceAll(col, "\\", "\\\\"), "'", "''")
 		}
-		if err := csvWriter.WriteStrings(record); err != nil {
+		if err := csvWriter.WriteStrings(escaped); err != nil {
 			return err
 		}
 	}
@@ -394,48 +394,13 @@ func bulkInsert(ctx context.Context, sqlDb *sql.DB, records [][]string, tbl *tab
 	loadSQL := fmt.Sprintf("LOAD DATA INLINE FORMAT='csv', DATA='%s' INTO TABLE %s.%s FIELDS TERMINATED BY ','", csvData, tbl.Database, tbl.Table)
 	v2.TraceMOLoggerExportSqlHistogram.Observe(float64(len(loadSQL)))
 
-	// Use the transaction to execute the SQL command
-
+	if IsStatementInfo(tbl.Database, tbl.Table) {
+		return WriteStatementBatch(ctx, sqlDb, records[0], loadSQL)
+	}
 	_, execErr := sqlDb.Exec(loadSQL)
 
 	return execErr
 
-}
-
-type DBConnProvider func(forceNewConn bool, randomCN bool) (*sql.DB, error)
-
-func IsRecordExisted(ctx context.Context, record []string, tbl *table.Table, getDBConn DBConnProvider) (bool, error) {
-	if tbl.Table != "statement_info" {
-		return false, nil
-	}
-	dbConn, err := getDBConn(false, false)
-	if err != nil {
-		return false, err
-	}
-
-	const stmtIDIndex = 0           // Replace with actual index for statement ID if different
-	const accountIdIndex = 4        // Replace with actual index for account_id (after account at index 3)
-	const statusIndex = 16          // Replace with actual index for status (shifted by 1 due to account_id)
-	const requestAtIndex = 13       // Replace with actual index for request_at (shifted by 1 due to account_id)
-	if len(record) <= statusIndex { // Use the largest index you will access
-		return false, nil
-	}
-	accountIdStr := record[accountIdIndex]
-	accountId, err := strconv.ParseUint(accountIdStr, 10, 32)
-	if err != nil {
-		return false, err
-	}
-	return isStatementExisted(ctx, dbConn, record[stmtIDIndex], record[statusIndex], record[requestAtIndex], uint32(accountId))
-}
-
-func isStatementExisted(ctx context.Context, db *sql.DB, stmtId string, status string, request_at string, accountId uint32) (bool, error) {
-	var exists bool
-	query := "SELECT EXISTS(SELECT 1 FROM `system`.statement_info WHERE statement_id = ? AND status = ? AND request_at = ? AND account_id = ?)"
-	err := db.QueryRowContext(ctx, query, stmtId, status, request_at, accountId).Scan(&exists)
-	if err != nil {
-		return false, err
-	}
-	return exists, nil
 }
 
 var gLabels map[string]string = nil
