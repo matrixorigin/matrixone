@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -140,7 +141,76 @@ func TestInOnDictLeavesSmallBatches(t *testing.T) {
 	}
 }
 
-// BenchmarkInOnDict evaluates IN with a literal list over a DICT column.
+// TestInOnPartOfDict: the rows use only some entries of the dictionary. IN
+// gives the rows of the FLAT evaluation, or an error when a budget is too
+// small, and then the right rows with a larger one.
+func TestInOnPartOfDict(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	i64, varchar := types.T_int64.ToType(), types.T_varchar.ToType()
+	for _, tc := range []struct {
+		typ     types.Type
+		members []any
+	}{
+		{i64, []any{int64(3), int64(7), int64(150), int64(1000)}},
+		{varchar, []any{"Brand#3", "Brand#7", "Brand#150", "other"}},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			flat, coded := dictBenchFewRows(t, proc, tc.typ, 320, 160)
+			defer func() { flat.Clean(proc.Mp()); coded.Clean(proc.Mp()) }()
+			expr := bindTestFunction(t, proc, "in", dictEvalCol(0, tc.typ), dictInList(t, proc, tc.typ, tc.members...))
+			fx, err := NewExpressionExecutor(proc, expr)
+			require.NoError(t, err)
+			defer fx.Free()
+			want, err := fx.Eval(proc, []*batch.Batch{flat}, nil)
+			require.NoError(t, err)
+
+			used := make(map[uint8]struct{})
+			for _, c := range coded.Vecs[0].DictCodes() {
+				used[c] = struct{}{}
+			}
+			require.Less(t, len(used), coded.Vecs[0].DictLen(), "some entries are in no row")
+
+			// eval reports whether the budget was large enough.
+			evalFailed := 0
+			eval := func(limit uint64) bool {
+				registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+				require.NoError(t, err)
+				account, err := registry.Open(limit)
+				require.NoError(t, err)
+				defer func() {
+					require.Zero(t, account.Seal().Used)
+					_, err := registry.Finalize(account)
+					require.NoError(t, err)
+				}()
+				budget, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				dx, err := NewExpressionExecutorWithAllocation(proc, expr, budget)
+				if err != nil {
+					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+					return false
+				}
+				defer dx.Free()
+				got, err := dx.Eval(proc, []*batch.Batch{coded}, nil)
+				if err != nil {
+					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+					evalFailed++
+					return false
+				}
+				requireSameRows(t, want, got, tc.typ.String())
+				require.NotNil(t, dx.(*FunctionExpressionExecutor).dictEval.result, "evaluated per entry")
+				return true
+			}
+			limit := uint64(64)
+			for limit < 1<<20 && !eval(limit) {
+				limit += 64
+			}
+			require.Positive(t, evalFailed)
+			require.Less(t, limit, uint64(1<<20))
+		})
+	}
+}
+
 // TestOnDictSharesLongStrings: when the rows use some of the entries only, a
 // condition reads their strings in the dictionary instead of copying them.
 func TestOnDictSharesLongStrings(t *testing.T) {
@@ -203,6 +273,7 @@ func TestOnDictSharesLongStrings(t *testing.T) {
 	}
 }
 
+// BenchmarkInOnDict evaluates IN with a literal list over a DICT column.
 func BenchmarkInOnDict(b *testing.B) {
 	proc := testutil.NewProcess(b)
 	defer proc.Free()
