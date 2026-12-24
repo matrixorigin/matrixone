@@ -250,3 +250,59 @@ func TestCatalogOnlyRelationsDoNotSubscribe(t *testing.T) {
 		require.False(t, catalog.IsCatalogOnlyRelation(kind), kind)
 	}
 }
+
+type copyReplayRows struct {
+	rows   []logtailreplay.RowEntry
+	closed bool
+}
+
+func (r *copyReplayRows) Next() bool { return len(r.rows) > 0 }
+func (r *copyReplayRows) Entry() *logtailreplay.RowEntry {
+	row := &r.rows[0]
+	r.rows = r.rows[1:]
+	return row
+}
+func (r *copyReplayRows) Close() error { r.closed = true; return nil }
+
+func TestAlterCopyReplayKeys(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	from, to := types.BuildTS(10, 0), types.BuildTS(10, 2)
+	row := func(i int32) logtailreplay.RowEntry {
+		packer.Reset()
+		packer.EncodeInt32(i)
+		return logtailreplay.RowEntry{Time: from.Next(), PrimaryIndexBytes: packer.Bytes()}
+	}
+	scan := func(ctx context.Context, entries ...logtailreplay.RowEntry) ([]int64, error) {
+		r := &copyReplayRows{rows: entries}
+		got, err := alterCopyReplayKeys(ctx, r, from, to)
+		require.True(t, r.closed)
+		return got, err
+	}
+	deleted := row(300)
+	deleted.Time, deleted.Deleted = to, true
+	got, err := scan(t.Context(), logtailreplay.RowEntry{Time: from}, row(-10), row(-10),
+		deleted, logtailreplay.RowEntry{Time: to.Next()})
+	require.NoError(t, err)
+	require.Equal(t, []int64{-10, 300}, got)
+	for _, invalid := range []logtailreplay.RowEntry{{Time: to}, {Time: to, PrimaryIndexBytes: []byte{255}}, {Time: to, PrimaryIndexBytes: make([]byte, 11)}} {
+		got, err = scan(t.Context(), row(0), invalid)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+	entries := make([]logtailreplay.RowEntry, 257)
+	for i := range entries {
+		entries[i] = row(int32(i))
+	}
+	got, err = scan(t.Context(), entries[:256]...)
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	got, err = scan(t.Context(), entries...)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got, err = scan(ctx, row(0))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+}

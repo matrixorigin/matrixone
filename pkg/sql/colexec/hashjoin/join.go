@@ -2237,3 +2237,31 @@ func (hashJoin *HashJoin) resetResultBat(proc *process.Process) error {
 	}
 	return nil
 }
+
+// SetMayHoldRows implements vm.RowHolder. An inner join on keys alone returns the
+// matches of each probe row in the order of these rows, and it reads them all or, if
+// the build side is empty, none. Its own batches would be large with wide columns of the
+// build side, or with those of another join below.
+func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(hashJoin, 0, allowed && hashJoin.IsInner() && hashJoin.NonEqCond == nil &&
+		len(hashJoin.EqConds) > 0 && fixedColumns(hashJoin.EqConds[0]) && colexec.NarrowRows(hashJoin.RightTypes) &&
+		!joinBelow(hashJoin))
+}
+
+// joinBelow reports whether the rows of op come from another hash join of its pipeline.
+func joinBelow(op vm.Operator) bool {
+	for op.GetOperatorBase().NumChildren() > 0 {
+		op = op.GetOperatorBase().GetChildren(0)
+		if _, ok := op.(*HashJoin); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// fixedColumns reports whether the keys are plain columns of a fixed width.
+func fixedColumns(keys []*plan.Expr) bool {
+	return colexec.PlainColumns(keys) && !slices.ContainsFunc(keys, func(key *plan.Expr) bool {
+		return types.T(key.Typ.Id).ToType().IsVarlen()
+	})
+}

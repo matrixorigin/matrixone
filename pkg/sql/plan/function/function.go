@@ -498,6 +498,9 @@ func RequiresRuntimeEvaluation(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil {
 		return false
 	}
+	if plan.IsGuardedLiteralCase(fn) {
+		return true
+	}
 	fid, _ := DecodeOverloadID(fn.Func.GetObj())
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) && allSupportedFunctions[fid].runtimeOnly
 }
@@ -843,6 +846,8 @@ func getFunctionByName(
 		if check.characterSetMismatch[0] != "" {
 			err = moerr.NewCharacterSetMismatch(
 				ctx, check.characterSetMismatch[0], check.characterSetMismatch[1], name)
+		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+			err = moerr.NewInvalidTypeForJSONParam(ctx, check.invalidJSONArgumentIndex, name)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {

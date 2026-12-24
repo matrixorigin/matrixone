@@ -28,7 +28,7 @@ import (
 func (c *Compile) parallelPartitionWindow(node *plan.Node, ss []*Scope) int {
 	const minOwnerSpill = int64(128 << 20)
 	if node == nil || node.NodeType != plan.Node_WINDOW || c.IsTpQuery() ||
-		c.isPrepare || c.ncpu <= 1 || node.SpillMem < 2*minOwnerSpill ||
+		c.isPrepare || c.effectiveNCPU() <= 1 || node.SpillMem < 2*minOwnerSpill ||
 		len(node.WinSpecList) == 0 || len(ss) != 1 || ss[0] == nil ||
 		ss[0].Proc == nil || ss[0].RootOp == nil || ss[0].NodeInfo.Mcpu != 1 || len(c.cnList) != 1 ||
 		c.addr == "" || c.cnList[0].Addr != c.addr ||
@@ -74,7 +74,7 @@ func (c *Compile) parallelPartitionWindow(node *plan.Node, ss []*Scope) int {
 	if !ok || p.PreReduce || p.Limit != nil || p.WithTies {
 		return 1
 	}
-	return min(c.capFanoutByMaxDop(c.ncpu), int(node.SpillMem/minOwnerSpill))
+	return min(c.capFanoutByMaxDop(int(c.effectiveNCPU())), int(node.SpillMem/minOwnerSpill))
 }
 
 func (c *Compile) compileParallelPartitionWindow(node *plan.Node, source *Scope, dop int) []*Scope {

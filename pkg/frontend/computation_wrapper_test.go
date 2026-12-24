@@ -5079,6 +5079,33 @@ func TestResolveVariableIsBinHonorsStoredProcedureScope(t *testing.T) {
 		require.Equal(t, test.expected, kind, test.name)
 	}
 
+	t.Run("DO scope separates bare locals from explicit user variables", func(t *testing.T) {
+		prevReqCtx := execCtx.reqCtx
+		execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+		defer func() { execCtx.reqCtx = prevReqCtx }()
+
+		const localV1 = plan2.StoredProcedureVariablePrefix + "V1"
+		value, err := ses.txnCompileCtx.ResolveVariable(localV1, false, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(20), value)
+		isBin, err := ses.txnCompileCtx.ResolveVariableIsBin(localV1, false, false)
+		require.NoError(t, err)
+		require.False(t, isBin)
+		kind, err := ses.txnCompileCtx.ResolveVariablePrepareParamKind(localV1, false, false)
+		require.NoError(t, err)
+		require.Equal(t, types.StringConversionInteger, kind)
+
+		value, err = ses.txnCompileCtx.ResolveVariable("V1", false, false)
+		require.NoError(t, err)
+		require.Equal(t, "session-binary", value)
+		isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("V1", false, false)
+		require.NoError(t, err)
+		require.True(t, isBin)
+		kind, err = ses.txnCompileCtx.ResolveVariablePrepareParamKind("V1", false, false)
+		require.NoError(t, err)
+		require.Equal(t, types.StringConversionString, kind)
+	})
+
 	value, err = ses.txnCompileCtx.ResolveVariable("session_only", false, false)
 	require.NoError(t, err)
 	require.Equal(t, "session-binary", value)
@@ -7706,6 +7733,31 @@ func TestDatabaseDefaultDependencyDispatchIsMarkerBased(t *testing.T) {
 	require.False(t, plan2.IsDatabaseDefaultDependency(&plan.ObjectRef{ObjName: "mo_database_defaults"}))
 	require.True(t, plan2.IsDatabaseDefaultDependency(
 		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: plan2.DatabaseDefaultDependencyObjID}))
+}
+
+func TestSQLExecuteUnknownStatement(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 104, "select 1")
+	defer prepared.Close()
+	name := "missing_stmt"
+	_, err := ses.GetPrepareStmt(execCtx.reqCtx, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+
+	check := func(err error) {
+		t.Helper()
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ErrUnknownStmtHandler, sqlErr.ErrorCode())
+		require.Equal(t, moerr.ER_UNKNOWN_STMT_HANDLER, sqlErr.MySQLCode())
+		require.Equal(t, "HY000", sqlErr.SqlState())
+	}
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, &plan.Execute{Name: name}, "")
+	check(err)
+	can, err := statementCanBeExecutedInUncommittedTransaction(execCtx.reqCtx, ses, tree.NewExecute(tree.Identifier(name)))
+	require.False(t, can)
+	check(err)
+
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
 }
 
 func TestRebuildPreparePlanRetainsRadixBinding(t *testing.T) {

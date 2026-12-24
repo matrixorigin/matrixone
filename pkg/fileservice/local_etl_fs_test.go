@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -104,6 +105,35 @@ func TestLocalETLFSListExplicitHiddenEntries(t *testing.T) {
 	cancel()
 	_, err = SortedList(fs.ListWithHidden(cancelled, ""))
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestLocalETLFSListPagesAndCancellation(t *testing.T) {
+	dir := t.TempDir()
+	const entries = 300
+	for i := 0; i < entries; i++ {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), nil, 0600))
+	}
+	fs, err := NewLocalETLFS("etl", dir)
+	require.NoError(t, err)
+	defer fs.Close(context.Background())
+	all, err := SortedList(fs.List(t.Context(), ""))
+	require.NoError(t, err)
+	require.Len(t, all, entries)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	seen := 0
+	var listErr error
+	for _, err := range fs.List(ctx, "") {
+		if err != nil {
+			listErr = err
+			break
+		}
+		seen++
+		cancel()
+	}
+	require.ErrorIs(t, listErr, context.Canceled)
+	require.Equal(t, 1, seen)
 }
 
 func TestLocalETLFS(t *testing.T) {

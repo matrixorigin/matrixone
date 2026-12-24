@@ -1481,4 +1481,210 @@ func TestAppendPreInsertPlanPreservesUpdateRowIDForV1Unique(t *testing.T) {
 	require.Equal(t, int32(2), insertKeyProject.ProjectList[2].GetCol().ColPos)
 	require.Equal(t, int32(types.T_varbinary), insertKeyProject.ProjectList[3].Typ.Id)
 	require.Equal(t, "physical_collation_key", insertKeyProject.ProjectList[3].GetF().Func.ObjName)
+
+	// Regular V1 secondary indexes share the same canonical physical-key
+	// projection boundary before PRE_INSERT_SK, preserving the trailing rowid
+	// on UPDATE and appending on INSERT.
+	tableDef.Indexes = append(tableDef.Indexes, &plan.IndexDef{
+		IndexAlgo:      catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:      "idx_s",
+		IndexTableName: "__mo_index_secondary_00000000-0000-0000-0000-000000000000",
+		Parts:          []string{"s", catalog.CreateAlias("id")},
+		Unique:         false,
+		TableExist:     true,
+		KeyFormat:      collation.KeyFormatV1,
+	})
+	secondaryTableDef := &plan.TableDef{
+		Name: "__mo_index_secondary_00000000-0000-0000-0000-000000000000",
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName},
+	}
+	_, err = appendPreInsertPlan(
+		builder,
+		bindCtx,
+		tableDef,
+		sourceID,
+		1,
+		true,
+		false,
+		secondaryTableDef,
+		false,
+	)
+	require.NoError(t, err)
+	var updateSkPreInsert *plan.Node
+	for i := len(builder.qry.Nodes) - 1; i >= 0; i-- {
+		if builder.qry.Nodes[i].NodeType == plan.Node_PRE_INSERT_SK {
+			updateSkPreInsert = builder.qry.Nodes[i]
+			break
+		}
+	}
+	require.NotNil(t, updateSkPreInsert)
+	updateSkProject := builder.qry.Nodes[updateSkPreInsert.Children[0]]
+	require.Equal(t, plan.Node_PROJECT, updateSkProject.NodeType)
+	require.Len(t, updateSkProject.ProjectList, 4)
+	require.Equal(t, "physical_serial_full", updateSkProject.ProjectList[2].GetF().Func.ObjName)
+	require.Equal(t, int32(types.T_Rowid), updateSkProject.ProjectList[3].Typ.Id)
+	require.Equal(t, []int32{2}, updateSkPreInsert.PreInsertSkCtx.Columns)
+
+	_, err = appendPreInsertPlan(
+		builder,
+		bindCtx,
+		tableDef,
+		sourceID,
+		1,
+		false,
+		false,
+		secondaryTableDef,
+		false,
+	)
+	require.NoError(t, err)
+	var insertSkPreInsert *plan.Node
+	for i := len(builder.qry.Nodes) - 1; i >= 0; i-- {
+		if builder.qry.Nodes[i].NodeType == plan.Node_PRE_INSERT_SK {
+			insertSkPreInsert = builder.qry.Nodes[i]
+			break
+		}
+	}
+	require.NotNil(t, insertSkPreInsert)
+	insertSkProject := builder.qry.Nodes[insertSkPreInsert.Children[0]]
+	require.Equal(t, plan.Node_PROJECT, insertSkProject.NodeType)
+	require.Len(t, insertSkProject.ProjectList, 4)
+	require.Equal(t, int32(types.T_Rowid), insertSkProject.ProjectList[2].Typ.Id)
+	require.Equal(t, "physical_serial_full", insertSkProject.ProjectList[3].GetF().Func.ObjName)
+	require.Equal(t, []int32{3}, insertSkPreInsert.PreInsertSkCtx.Columns)
+}
+
+func TestAppendPreInsertPlanPreservesUpdateRowIDForV1RegularSecondaryIndex(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	bindCtx := NewBindContext(builder, nil)
+	idType := plan.Type{Id: int32(types.T_int32)}
+	binaryType := plan.Type{Id: int32(types.T_binary), Width: 4}
+	rowIDType := plan.Type{Id: int32(types.T_Rowid)}
+	sourceID := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT,
+		ProjectList: []*plan.Expr{
+			{Typ: idType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "id"}}},
+			{Typ: binaryType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: "b"}}},
+			{Typ: rowIDType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2, Name: catalog.Row_ID}}},
+		},
+	}, bindCtx)
+	idxDef := &plan.IndexDef{
+		IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:       "k_b",
+		IndexTableName:  "__mo_index_secondary_prefix",
+		Parts:           []string{"b", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"b:2"}`,
+		KeyFormat:       collation.KeyFormatV1,
+	}
+	tableDef := &plan.TableDef{
+		Cols:    []*plan.ColDef{{Name: "id", Typ: idType}, {Name: "b", Typ: binaryType}},
+		Pkey:    &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Indexes: []*plan.IndexDef{idxDef},
+	}
+	indexTable := &plan.TableDef{Name: idxDef.IndexTableName, Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName}}
+	_, err := appendPreInsertPlan(builder, bindCtx, tableDef, sourceID, 0, true, false, indexTable, false)
+	require.NoError(t, err)
+
+	var preInsert *plan.Node
+	for _, node := range builder.qry.Nodes {
+		if node.NodeType == plan.Node_PRE_INSERT_SK {
+			preInsert = node
+			break
+		}
+	}
+	require.NotNil(t, preInsert)
+	input := builder.qry.Nodes[preInsert.Children[0]].ProjectList
+	require.Equal(t, int32(types.T_Rowid), input[len(input)-1].Typ.Id)
+	require.Equal(t, int32(2), input[len(input)-1].GetCol().ColPos)
+	require.Len(t, input, 4)
+	require.Equal(t, int32(types.T_int32), input[0].Typ.Id)
+	require.Equal(t, int32(types.T_binary), input[1].Typ.Id)
+	require.Equal(t, int32(types.T_varchar), input[2].Typ.Id)
+	require.Equal(t, "physical_serial_full", input[2].GetF().Func.ObjName)
+	prefix := input[2].GetF().Args[0]
+	require.Equal(t, int32(types.T_varbinary), prefix.Typ.Id)
+	require.Equal(t, int32(2), prefix.Typ.Width)
+	require.True(t, exprHasBinaryPrefix(prefix))
+	require.Equal(t, []int32{2}, preInsert.PreInsertSkCtx.Columns)
+	require.Equal(t, int32(0), preInsert.PreInsertSkCtx.PkColumn)
+	require.Len(t, preInsert.ProjectList, 3)
+	require.Equal(t, int32(types.T_varchar), preInsert.ProjectList[0].Typ.Id)
+	require.Equal(t, int32(types.T_int32), preInsert.ProjectList[1].Typ.Id)
+	require.Equal(t, int32(types.T_Rowid), preInsert.ProjectList[2].Typ.Id)
+	require.Equal(t, int32(3), preInsert.ProjectList[2].GetCol().ColPos)
+}
+
+func TestAppendPreInsertPlanAndPrefixProjectionExemptAliasPKSuffix(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	bindCtx := NewBindContext(builder, nil)
+	binaryType := plan.Type{Id: int32(types.T_binary), Width: 4}
+	intType := plan.Type{Id: int32(types.T_int32)}
+	rowIDType := plan.Type{Id: int32(types.T_Rowid)}
+	sourceID := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT,
+		ProjectList: []*plan.Expr{
+			{Typ: binaryType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "id"}}},
+			{Typ: intType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: "n"}}},
+			{Typ: rowIDType, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2, Name: catalog.Row_ID}}},
+		},
+	}, bindCtx)
+	v1Idx := &plan.IndexDef{
+		IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:       "k_id_n",
+		IndexTableName:  "__mo_index_secondary_pk_prefix",
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+		KeyFormat:       collation.KeyFormatV1,
+	}
+	legacyIdx := &plan.IndexDef{
+		IndexAlgo:       catalog.MoIndexDefaultAlgo.ToString(),
+		IndexName:       "k_id_n_legacy",
+		IndexTableName:  "__mo_index_secondary_pk_prefix_legacy",
+		Parts:           []string{"id", "n", catalog.CreateAlias("id")},
+		IndexAlgoParams: `{"prefix_lengths":"id:2"}`,
+	}
+	tableDef := &plan.TableDef{
+		Cols:    []*plan.ColDef{{Name: "id", Typ: binaryType}, {Name: "n", Typ: intType}},
+		Pkey:    &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Indexes: []*plan.IndexDef{v1Idx, legacyIdx},
+	}
+	indexTable := &plan.TableDef{Name: v1Idx.IndexTableName, Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName}}
+
+	_, err := appendPreInsertPlan(builder, bindCtx, tableDef, sourceID, 0, true, false, indexTable, false)
+	require.NoError(t, err)
+	var preInsert *plan.Node
+	for i := len(builder.qry.Nodes) - 1; i >= 0; i-- {
+		if builder.qry.Nodes[i].NodeType == plan.Node_PRE_INSERT_SK {
+			preInsert = builder.qry.Nodes[i]
+			break
+		}
+	}
+	require.NotNil(t, preInsert)
+	input := builder.qry.Nodes[preInsert.Children[0]].ProjectList
+	require.Equal(t, int32(types.T_Rowid), input[len(input)-1].Typ.Id)
+	keyFn := input[preInsert.PreInsertSkCtx.Columns[0]].GetF()
+	require.NotNil(t, keyFn)
+	require.Equal(t, "physical_serial_full", keyFn.Func.ObjName)
+	require.Len(t, keyFn.Args, 3)
+	require.True(t, exprHasBinaryPrefix(keyFn.Args[0]))
+	require.Equal(t, int32(types.T_varbinary), keyFn.Args[0].Typ.Id)
+	require.Equal(t, int32(2), keyFn.Args[0].Typ.Width)
+	require.False(t, exprHasSubstring(keyFn.Args[2]))
+	require.Equal(t, int32(types.T_binary), keyFn.Args[2].Typ.Id)
+	require.Equal(t, int32(4), keyFn.Args[2].Typ.Width)
+
+	// Non-V1 appendIndexPrefixProjection must also leave the alias PK suffix untouched.
+	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(legacyIdx.IndexAlgoParams)
+	require.NoError(t, err)
+	projID, cols, err := appendIndexPrefixProjection(
+		builder, bindCtx, tableDef, sourceID, legacyIdx.Parts,
+		map[string]int{"id": 0, "n": 1}, []int32{0, 1, 0}, prefixLengths,
+	)
+	require.NoError(t, err)
+	require.Len(t, cols, 3)
+	require.Equal(t, int32(3), cols[0], "declared prefixed id uses projected substring column")
+	require.Equal(t, int32(1), cols[1], "unprefixed n uses original column")
+	require.Equal(t, int32(0), cols[2], "alias PK suffix retains full original id column")
+	proj := builder.qry.Nodes[projID].ProjectList
+	require.True(t, exprHasBinaryPrefix(proj[cols[0]]))
+	require.False(t, exprHasSubstring(proj[cols[2]]))
 }

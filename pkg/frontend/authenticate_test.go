@@ -13615,6 +13615,11 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
 		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
 	}
+	if !ok && (strings.Contains(bt.currentSql, "extra_info from mo_catalog.mo_tables where ") ||
+		strings.HasPrefix(bt.currentSql, "select pub_name, database_name, coalesce(table_list, '')") ||
+		strings.HasPrefix(bt.currentSql, "select task_name, tables, coalesce(filters, '') from mo_catalog.mo_cdc_task where ")) {
+		return []interface{}{newMrsForRestoreStringRows(nil, nil)}
+	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
 	if !ok && strings.HasPrefix(bt.currentSql, "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database") {
@@ -19998,6 +20003,43 @@ func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
 			// Released catalog text remains marker-free.
 			_, historicalMagnitude := function.DecodeSQLRadixBody(tc.body)
 			require.False(t, historicalMagnitude)
+		})
+	}
+}
+
+type sqlUDFArgumentCompiler struct{ *plan2.MockCompilerContext }
+
+func (c *sqlUDFArgumentCompiler) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {
+	if name == "f_discard" {
+		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
+	}
+	return c.MockCompilerContext.ResolveUdf(name, args)
+}
+
+func TestSQLUDFArgumentSelectPrivilege(t *testing.T) {
+	for _, sql := range []string{
+		"select f_discard((select r_regionkey from region))",
+		"select exists(select f_discard((select r_regionkey from region)) from nation)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			compiler := &sqlUDFArgumentCompiler{plan2.NewMockCompilerContext(true, newPlanTestProcess(t))}
+			query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			tips, err := extractPrivilegeTipsFromPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: query}})
+			require.NoError(t, err)
+			found := false
+			for _, tip := range tips {
+				if tip.tableName == "region" {
+					require.Equal(t, PrivilegeTypeSelect, tip.typ)
+					require.Equal(t, objectTypeTable, tip.objType)
+					require.Equal(t, "tpch", tip.databaseName)
+					found = true
+				}
+			}
+			require.True(t, found)
 		})
 	}
 }

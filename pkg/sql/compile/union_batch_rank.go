@@ -27,7 +27,7 @@ import (
 // Eager evaluation here requires a total projection: don't change errors,
 // row demand, or observable order. No remote pipeline encoding of the hint.
 func (c *Compile) unionBatchRank(step int32, n *plan.Node, nodes []*plan.Node, demand bool) *partition.BatchRankSpec {
-	if n == nil || demand || c.isPrepare || c.IsTpQuery() || len(c.cnList) != 1 || c.cnList[0].Addr != c.addr || c.ncpu < 2 ||
+	if n == nil || demand || c.isPrepare || c.IsTpQuery() || len(c.cnList) != 1 || c.cnList[0].Addr != c.addr || c.effectiveNCPU() < 2 ||
 		!n.PartitionTopNWithTies || n.Offset != nil || n.Limit.GetLit().GetU64Val() == 0 ||
 		n.PartitionByCount != 1 || len(n.OrderBy) != 2 || n.OrderBy[0].GetExpr() == nil || n.OrderBy[1].GetExpr() == nil ||
 		len(n.Children) != 1 || !c.canCompileParallelUnionAllProjection(step, n.Children[0], nodes, false) {

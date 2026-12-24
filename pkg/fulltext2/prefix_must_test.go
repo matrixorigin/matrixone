@@ -49,9 +49,9 @@ func TestShortCJKBooleanRouting(t *testing.T) {
 			p(phraseSlot{term: "深度学"}, phraseSlot{term: "度学习", off: 3}),
 		}, nil, true},
 		{"+cloud +data", "term MUST", []clause{term("cloud"), term("data")}, nil, true},
-		{"+苹果香蕉hell*", "dense", []clause{
+		{"+苹果香蕉hell*", "DAAT", []clause{
 			p(phraseSlot{term: "苹果香"}, phraseSlot{term: "果香蕉", off: 3}, phraseSlot{term: "hell", off: 12, star: true}),
-		}, nil, false},
+		}, nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.pattern, func(t *testing.T) {
