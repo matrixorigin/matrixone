@@ -990,7 +990,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	// resolve timestamp
 	ts, err = doResolveTimeStampInLocation(stmt.TimeStamp, ses.GetTimeZone())
 	if err != nil {
-		return stats, err
+		return stats, moerr.NewInvalidInputf(ctx, "PITR timestamp (default session time zone, optional Z or ±HH:MM): %v", err)
 	}
 
 	// get pitr name
@@ -2319,11 +2319,7 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 }
 
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (int64, error) {
-	ts, err := plan.ParseTimeTravelTimestamp(timeStamp, loc)
-	if err != nil {
-		return 0, fmt.Errorf("PITR timestamp (default session time zone, optional Z or ±HH:MM): %w", err)
-	}
-	return ts, nil
+	return plan.ParseTimeTravelTimestamp(timeStamp, loc)
 }
 
 // convert utc nano time to Local format string

@@ -2935,7 +2935,8 @@ func Test_RestorePitrBadTimeStamp(t *testing.T) {
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
 		_, err := doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+		require.ErrorContains(t, err, "PITR timestamp (default session time zone, optional Z or ±HH:MM)")
 	})
 }
 
