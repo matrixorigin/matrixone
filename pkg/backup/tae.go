@@ -112,17 +112,13 @@ func BackupData(
 	}
 	exec := v.(executor.SQLExecutor)
 	opts := executor.Options{}
-	fileName, err := getBackupFileNames(ctx, exec, opts)
-	if err != nil {
-		return err
-	}
-
-	// Setup backup protection manager
-	protectionMgr := newBackupProtectionManager(ctx, exec, opts)
-	defer protectionMgr.cleanup()
-
-	count := config.Parallelism
-	return execBackup(ctx, sid, srcFs, dstFs, fileName, int(count), config.BackupTs, config.BackupType, nil, protectionMgr, globalIndex, config.copyFiles)
+	return withBackupProtection(ctx, exec, opts, func(ctx context.Context) error {
+		fileName, err := getBackupFileNames(ctx, exec, opts)
+		if err != nil {
+			return err
+		}
+		return execBackup(ctx, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
+	})
 }
 
 func getParallelCount(count int) int {
@@ -308,7 +304,6 @@ func execBackup(
 	ts types.TS,
 	typ string,
 	filesList *[]*taeFile,
-	protectionMgr *backupProtectionManager, // Optional: nil for tests, non-nil for production
 	globalIndex *GlobalFileIndex, // Optional: global file index for checking if file already backed up
 	copyFiles backupFileCopier,
 ) error {
@@ -426,22 +421,6 @@ func execBackup(
 	}
 	startTime = time.Now()
 	files = selectBackupObjects(oNames, start, dstHave, globalIndex)
-
-	// Set protectedTS to the backup time point
-	// This is the timestamp that should be protected from GC
-	// Use start if available (from trimString), otherwise use baseTS
-	var protectedTS types.TS
-	if !start.IsEmpty() {
-		protectedTS = start
-	} else if !baseTS.IsEmpty() {
-		protectedTS = baseTS
-	}
-
-	// Start backup protection if we have a valid timestamp and protection manager
-	// protectionMgr can be nil in test environments
-	if !protectedTS.IsEmpty() && protectionMgr != nil {
-		protectionMgr.start(protectedTS)
-	}
 
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
@@ -1276,104 +1255,84 @@ func buildRemoveBackupProtectionSQL() string {
 	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s')", backupProtectionRemoveCmd)
 }
 
-// backupProtectionManager manages backup protection lifecycle
-type backupProtectionManager struct {
-	ctx            context.Context
-	exec           executor.SQLExecutor
-	opts           executor.Options
-	protectedTS    types.TS
-	updateTicker   *time.Ticker
-	updateStopChan chan struct{}
-	protectionSet  bool
-}
-
-// newBackupProtectionManager creates a new backup protection manager
-func newBackupProtectionManager(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) *backupProtectionManager {
-	return &backupProtectionManager{
-		ctx:            ctx,
-		exec:           exec,
-		opts:           opts,
-		updateStopChan: make(chan struct{}),
-	}
-}
-
-// start starts backup protection with the given timestamp
-func (mgr *backupProtectionManager) start(protectedTS types.TS) {
-	mgr.protectedTS = protectedTS
-
-	if mgr.exec == nil {
-		logutil.Warn("backup: SQL executor not available, backup protection will not be set")
-		return
-	}
-
-	// Set backup protection via mo_ctl
-	sql := buildBackupProtectionSQL(protectedTS)
-	_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
+// execProtectionSQL requires a positive acknowledgement from every TN.
+// mo_ctl can succeed with an empty result when no TN shard was found.
+func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string) error {
+	res, err := exec.Exec(ctx, sql, opts)
 	if err != nil {
-		logutil.Errorf("backup: failed to set backup protection: %v", err)
-		// Continue backup even if protection setup fails, but log the error
-		return
+		return err
 	}
-
-	mgr.protectionSet = true
-	logutil.Info("backup: backup protection set",
-		zap.Any("protected-ts", protectedTS.ToString()))
-
-	// Start a ticker to update backup protection periodically
-	mgr.updateTicker = time.NewTicker(backupProtectionUpdateInterval)
-	go mgr.updateLoop()
-}
-
-// updateLoop runs in a goroutine to periodically update backup protection
-func (mgr *backupProtectionManager) updateLoop() {
-	for {
-		select {
-		case <-mgr.updateTicker.C:
-			mgr.updateProtection()
-		case <-mgr.updateStopChan:
-			return
-		case <-mgr.ctx.Done():
-			return
+	defer res.Close()
+	if len(res.Batches) != 1 || res.Batches[0].RowCount() != 1 || len(res.Batches[0].Vecs) != 1 {
+		return moerr.NewInternalError(ctx, "invalid backup protection response")
+	}
+	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Result []struct {
+			ReturnStr string `json:"returnStr"`
+		} `json:"result"`
+	}
+	if err = json.Unmarshal(payload, &response); err != nil {
+		return err
+	}
+	if len(response.Result) == 0 {
+		return moerr.NewInternalError(ctx, "no TN acknowledged backup protection")
+	}
+	for _, ack := range response.Result {
+		if ack.ReturnStr != "OK" {
+			return moerr.NewInternalErrorf(ctx, "backup protection rejected: %s", ack.ReturnStr)
 		}
 	}
+	return nil
 }
 
-// updateProtection updates the backup protection timestamp
-func (mgr *backupProtectionManager) updateProtection() {
-	if mgr.exec == nil {
-		return
-	}
-	sql := buildBackupProtectionSQL(mgr.protectedTS)
-	_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
-	if err != nil {
-		logutil.Errorf("backup: failed to update backup protection: %v", err)
-	} else {
-		logutil.Info("backup: backup protection updated")
-	}
-}
-
-// cleanup stops the update ticker and removes backup protection
-// IMPORTANT: Close the channel first to signal the goroutine to exit,
-// then stop the ticker. This prevents deadlock if exec.Exec is blocking
-// in the goroutine. If we stop the ticker first, the goroutine might be
-// stuck in exec.Exec and unable to check updateStopChan channel.
-func (mgr *backupProtectionManager) cleanup() {
-	// Stop the update ticker
-	if mgr.updateTicker != nil {
-		// Close channel first to signal goroutine to exit
-		close(mgr.updateStopChan)
-		// Then stop the ticker (this is safe even if goroutine is still running)
-		mgr.updateTicker.Stop()
+// withBackupProtection covers checkpoint selection, resume validation and copy.
+// Process skips the entire GC cycle while active. This nonzero marker identifies
+// the protection time, not the restore timestamp (which comes from the checkpoint).
+func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, backup func(context.Context) error) error {
+	sql := buildBackupProtectionSQL(types.BuildTS(time.Now().UnixNano(), 0))
+	if err := execProtectionSQL(ctx, exec, opts, sql); err != nil {
+		return err
 	}
 
-	// Remove backup protection if it was set
-	if mgr.protectionSet && mgr.exec != nil {
-		sql := buildRemoveBackupProtectionSQL()
-		_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
-		if err != nil {
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	defer func() {
+		cancel(nil)
+		<-done
+		// Removal must follow the last renewal, even on caller cancellation.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer stop()
+		if err := execProtectionSQL(cleanup, exec, opts, buildRemoveBackupProtectionSQL()); err != nil {
 			logutil.Errorf("backup: failed to remove backup protection: %v", err)
-		} else {
-			logutil.Info("backup: backup protection removed")
 		}
+	}()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(backupProtectionUpdateInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				// Bound renewal well within the cleaner's 20 minute lease.
+				renew, stop := context.WithTimeout(ctx, backupProtectionUpdateInterval)
+				err := execProtectionSQL(renew, exec, opts, sql)
+				stop()
+				if err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	err := backup(ctx)
+	if cause := context.Cause(ctx); cause != nil && (err == nil || errors.Is(err, context.Canceled)) {
+		return cause
 	}
+	return err
 }

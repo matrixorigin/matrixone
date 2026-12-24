@@ -56,6 +56,11 @@ var kAlwaysFalseExpr = &plan.Expr{
 	},
 }
 
+// StoredProcedureVariablePrefix distinguishes bare procedure locals from
+// @user variables in plan.VarRef and the process variable resolvers. Reserve
+// this internal name when binding explicit variables, including quoted names.
+const StoredProcedureVariablePrefix = "\x00sp:"
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	leaveBinding, bindErr := enterViewSchemaBinding(b.GetContext())
 	if bindErr != nil {
@@ -181,38 +186,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		// check existence
-		if b.GetContext() != nil && b.GetContext().Value(defines.InSp{}) != nil && b.GetContext().Value(defines.InSp{}).(bool) {
-			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
-				for i := len(*tmpScope) - 1; i >= 0; i-- {
-					curScope := (*tmpScope)[i]
-					if _, ok := curScope[name]; ok {
-						typ := types.T_text.ToType()
-						expr = &Expr{
-							Typ: makePlan2Type(&typ),
-							Expr: &plan.Expr_V{
-								V: &plan.VarRef{
-									Name:   name,
-									System: false,
-									Global: false,
-								},
-							},
-						}
-						if typeScopeOK && typeScopes != nil && i < len(*typeScopes) {
-							if targetType, ok := (*typeScopes)[i][name]; ok {
-								expr, err = appendCastBeforeExpr(b.GetContext(), expr, targetType)
-							}
-							if err != nil {
-								return nil, err
-							}
-						}
-						err = nil
-						return
+		if exprImpl.NumParts == 1 && !exprImpl.Star {
+			ctx := b.GetContext()
+			name := strings.ToLower(exprImpl.ColName())
+			if scope := storedProcedureVariableScope(ctx, name); scope >= 0 {
+				typ := types.T_text.ToType()
+				expr = &Expr{
+					Typ:  makePlan2Type(&typ),
+					Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
+				}
+				typeScopes, ok := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+				if ok && typeScopes != nil && scope < len(*typeScopes) {
+					if targetType, ok := (*typeScopes)[scope][name]; ok {
+						return appendCastBeforeExpr(ctx, expr, targetType)
 					}
 				}
+				return expr, nil
 			}
 		}
 		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
@@ -726,6 +715,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 }
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+	if strings.HasPrefix(astExpr.Name, StoredProcedureVariablePrefix) {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "invalid variable name")
+	}
 	typ := types.T_text.ToType()
 	var boundStringDomain uint32
 	var nonStringNull bool
@@ -4901,22 +4893,25 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 	return expr, nil
 }
 
-func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
-	if ctx == nil || name.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
-		return false
+func storedProcedureVariableScope(ctx context.Context, name string) int {
+	if ctx == nil || ctx.Value(defines.InSp{}) != true {
+		return -1
 	}
 	scopes, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 	if !ok || scopes == nil {
-		return false
+		return -1
 	}
-	variableName := strings.ToLower(name.ColName())
-	found := false
 	for i := len(*scopes) - 1; i >= 0; i-- {
-		if _, found = (*scopes)[i][variableName]; found {
-			break
+		if _, ok := (*scopes)[i][name]; ok {
+			return i
 		}
 	}
-	if !found {
+	return -1
+}
+
+func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
+	variableName := strings.ToLower(name.ColName())
+	if name.NumParts != 1 || storedProcedureVariableScope(ctx, variableName) < 0 {
 		return false
 	}
 	variable := pattern
@@ -4924,7 +4919,7 @@ func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.Unresolved
 		variable = cast.Args[0]
 	}
 	ref := variable.GetV()
-	return ref != nil && !ref.System && !ref.Global && ref.Name == variableName
+	return ref != nil && !ref.System && !ref.Global && ref.Name == StoredProcedureVariablePrefix+variableName
 }
 
 // coerceBoolNumericAggregateArg gives SUM/AVG over a BOOL argument the MySQL

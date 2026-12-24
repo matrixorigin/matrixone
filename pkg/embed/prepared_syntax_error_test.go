@@ -99,8 +99,13 @@ func TestPreparedSyntaxErrorOverMySQLProtocol(t *testing.T) {
 					}()
 					_, err = conn.ExecContext(ctx, "prepare syntax_stmt from "+source)
 					checkError(t, err, "syntax error")
+					// A failed replacement must have removed the original handle.
 					_, err = conn.ExecContext(ctx, "execute syntax_stmt")
-					require.ErrorContains(t, err, "prepared statement 'syntax_stmt' does not exist")
+					var serverErr *mysql.MySQLError
+					require.ErrorAs(t, err, &serverErr)
+					require.Equal(t, uint16(1243), serverErr.Number)
+					require.Equal(t, "HY000", string(serverErr.SQLState[:]))
+					require.Equal(t, "Unknown prepared statement handler (syntax_stmt) given to EXECUTE", serverErr.Message)
 				})
 			}
 		})

@@ -120,21 +120,27 @@ async def test_pinecone_reserved_identifiers(asynchronous):
     client = Mock()
     client.vector_ops = (AsyncVectorManager if asynchronous else VectorManager)(client)
     schema = SimpleNamespace(rows=[('ilike', '', '', 'PRI'), ('minus',), ('v.x',)])
-    info = {'algorithm': 'ivf', 'metric': 'l2', 'dimensions': 1}
+    ddl = ResultSet(
+        [],
+        [
+            (
+                'items',
+                'CREATE TABLE items (`ilike` INT PRIMARY KEY, `minus` TEXT, `v.x` VECF32(1), KEY iv USING ivfflat (`v.x`) LISTS 1)',
+            )
+        ],
+    )
     result = ResultSet(['ilike', 'minus', 'v.x', 'distance'], [('a', 'g', '[1]', 0)])
-    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, result, schema, None])
+    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, ddl, result, ddl, schema, None])
     index = PineconeCompatibleIndex(client, 'items', 'v.x')
     if asynchronous:
-        index._get_index_info_async = AsyncMock(return_value=info)
         response = await index.query_async([1.0], include_values=True)
         await index.delete_async(['a'])
     else:
-        index._get_index_info = Mock(return_value=info)
         response = index.query([1.0], include_values=True)
         index.delete(['a'])
     assert response.matches[0].metadata == {'minus': 'g'}
     assert response.matches[0].values == [1.0]
-    assert 'SELECT `ilike`, `minus`, `v.x`, l2_distance(`v.x`,' in client.execute.call_args_list[1].args[0]
+    assert 'SELECT `ilike`, `minus`, `v.x`, l2_distance(`v.x`,' in client.execute.call_args_list[2].args[0]
     assert '`ilike` IN' in client.execute.call_args_list[-1].args[0]
 
 
@@ -154,15 +160,16 @@ async def test_pinecone_batch_and_stored_distance(asynchronous):
     client._vector = (AsyncVectorManager if asynchronous else VectorManager)(client)
     schema = ResultSet([], [('ilike', '', '', 'PRI'), ('distance',), ('_distance_0',), ('v.x',)])
     result = ResultSet(['ilike', '_distance_1', '_distance_0', 'distance'], [('a', 'near', 9, 0.25)])
-    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, ResultSet([], []), schema, result])
+    ddl = ResultSet(
+        [], [('items', 'CREATE TABLE items (`ilike` INT PRIMARY KEY, distance TEXT, _distance_0 INT, `v.x` VECF32(1))')]
+    )
+    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, ResultSet([], []), schema, ddl, result])
     index = PineconeCompatibleIndex(client, 'items', 'v.x')
     data = [{'ilike': 'a', 'distance': 'near', '_distance_0': 9, 'v.x': [1.0]}]
     if asynchronous:
-        index._get_index_info_async = AsyncMock(return_value={'metric': 'l2'})
         await index.batch_insert_async(data)
         response = await index.query_async([1.0])
     else:
-        index._get_index_info = Mock(return_value={'metric': 'l2'})
         index.batch_insert(data)
         response = index.query([1.0])
     calls = client.execute.call_args_list

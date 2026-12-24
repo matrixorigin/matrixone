@@ -2016,6 +2016,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	if err = prepareReplica(); err != nil {
 		return err
 	}
+	// A nil clone snapshot uses the same transaction. Only reuse indexes
+	// if its monotone snapshot stayed at the population frontier throughout.
+	canRefresh := !txnHasWorkspaceHistory && !lineagePlan.enabled && qry.Database != "" &&
+		copyReadTS == types.TimestampToTS(lineageTxnOp.SnapshotTS())
 	scopedCopy := false
 	var component databranchutils.BranchReclaimDag
 	var sourceAdmission dropLifecycleAdmission
@@ -2299,19 +2303,32 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			if population.localSetval {
 				return c.alterCopyPostPublicationConflict("cannot rebuild after transaction-local SETVAL")
 			}
-			// G and all source locks are held. Retire the entire stale private
-			// generation and prepare once at the fresh frontier; never enter the
-			// generic RC retry loop with retained publication locks.
-			var authority []dropLifecycleAdmission
-			if scopedCopy {
-				authority = []dropLifecycleAdmission{scopedAlterCopyReceipt(dbName, copyTblName, newRel, c.proc.Ctx)}
+			refreshed := false
+			if canRefresh && !lineagePlan.enabled && len(sourceForeignKeys) == 0 && len(sourceRefChildTbls) == 0 {
+				frontier := types.TimestampToTS(lineageTxnOp.SnapshotTS())
+				refreshed, err = c.refreshAlterCopyUpdates(qry, originRel, newRel, copyReadTS, frontier)
+				if err != nil {
+					return err
+				}
+				if refreshed {
+					copyReadTS = frontier
+				}
 			}
-			if err := c.retireAlterCopyReplica(dbSource, dbName, copyTblName, newRel, oldId, cleanup, authority...); err != nil {
-				return err
-			}
-			sourceTableDef = originRel.CopyTableDef(c.proc.Ctx)
-			if err := prepareReplica(); err != nil {
-				return err
+			if !refreshed {
+				// G and all source locks are held. Retire the entire stale private
+				// generation and prepare once at the fresh frontier; never enter the
+				// generic RC retry loop with retained publication locks.
+				var authority []dropLifecycleAdmission
+				if scopedCopy {
+					authority = []dropLifecycleAdmission{scopedAlterCopyReceipt(dbName, copyTblName, newRel, c.proc.Ctx)}
+				}
+				if err := c.retireAlterCopyReplica(dbSource, dbName, copyTblName, newRel, oldId, cleanup, authority...); err != nil {
+					return err
+				}
+				sourceTableDef = originRel.CopyTableDef(c.proc.Ctx)
+				if err := prepareReplica(); err != nil {
+					return err
+				}
 			}
 			if scopedCopy {
 				if err := c.validateScopedAlterCopyReplica(newRel, oldId, sourceDatabaseID, sourceLogicalID); err != nil {

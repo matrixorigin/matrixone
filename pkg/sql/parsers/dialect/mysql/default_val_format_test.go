@@ -53,3 +53,19 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultFuncInDoAssignment(t *testing.T) {
+	const sql = "do @saved := (select default(`with space`) from t where id = ?)"
+	stmt, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	do := stmt.(*tree.Do)
+	require.True(t, do.HasParameterMarkers)
+	require.Len(t, do.Exprs, 1)
+	require.Equal(t, "saved", do.Exprs[0].Target.Name)
+	sub := do.Exprs[0].Expr.(*tree.Subquery).Select.(*tree.ParenSelect)
+	expr := sub.Select.Select.(*tree.SelectClause).Exprs[0].Expr
+	require.Equal(t, "with space", expr.(*tree.DefaultFunc).Col.ColName())
+	require.Equal(t, sql, tree.String(do, dialect.MYSQL))
+}
