@@ -109,7 +109,8 @@ func TestBackupProtectionCheckpointProtection(t *testing.T) {
 
 	// Set backup protection via HandleDiskCleaner
 	cleaner := db.DiskCleaner.GetCleaner()
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 
 	// Verify protection is set
 	protectedTS, lastUpdateTime, isActive := cleaner.GetBackupProtection()
@@ -293,7 +294,8 @@ func TestBackupProtectionExpiration(t *testing.T) {
 	backupTS := types.BuildTS(now.UnixNano(), 0)
 
 	// Set backup protection
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 	var lastUpdateTime time.Time
 	protectedTS, _, isActive := cleaner.GetBackupProtection()
 	assert.True(t, isActive)
@@ -335,7 +337,8 @@ func TestBackupProtectionUpdate(t *testing.T) {
 	ts2 := types.BuildTS(now.Add(time.Minute).UnixNano(), 0)
 
 	// Set initial protection
-	cleaner.SetBackupProtection(ts1)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(ts1))
 	protectedTS, lastUpdateTime1, isActive := cleaner.GetBackupProtection()
 	assert.True(t, isActive)
 	assert.True(t, protectedTS.EQ(&ts1))
@@ -406,7 +409,8 @@ func TestBackupProtectionCheckpointFiltering(t *testing.T) {
 
 	// Set backup protection
 	cleaner := db.DiskCleaner.GetCleaner()
-	cleaner.SetBackupProtection(backupTS)
+	require.NoError(t, db.DiskCleaner.FlushQueue(t.Context()))
+	require.NoError(t, cleaner.SetBackupProtection(backupTS))
 
 	// Verify protection is active
 	_, _, isActive := cleaner.GetBackupProtection()
@@ -695,89 +699,7 @@ func TestExecBackupWithProtectionUpdate(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, nil, backupFileCopier{})
-		_ = err
-	}()
-}
-
-// TestBackupProtectionManager tests backupProtectionManager lifecycle
-func TestBackupProtectionManager(t *testing.T) {
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Create a mock SQL executor
-	mockExec := &mockSQLExecutor{
-		execFunc: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
-			return executor.Result{}, nil
-		},
-	}
-
-	// Create protection manager
-	opts := executor.Options{}
-	mgr := newBackupProtectionManager(ctx, mockExec, opts)
-
-	// Test start
-	ts := types.BuildTS(time.Now().UnixNano(), 0)
-	mgr.start(ts)
-
-	// Wait a bit to let ticker run
-	time.Sleep(100 * time.Millisecond)
-
-	// Test cleanup
-	mgr.cleanup()
-}
-
-// TestExecBackupWithProtectionMgr tests execBackup with protection manager
-func TestExecBackupWithProtectionMgr(t *testing.T) {
-
-	ctx := context.Background()
-	srcFs, err := fileservice.NewMemoryFS("src", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	dstFs, err := fileservice.NewMemoryFS("dst", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-
-	// Create a minimal checkpoint file
-	now := time.Now()
-	ts := types.BuildTS(now.UnixNano(), 0)
-	ckpName := "meta_" + ioutil.EncodeCKPMetadataName(ts, ts)
-	ckpContent := []byte("checkpoint content")
-	err = srcFs.Write(ctx, fileservice.IOVector{
-		FilePath: ckpName,
-		Entries: []fileservice.IOEntry{
-			{
-				ReaderForWrite: bytes.NewReader(ckpContent),
-				Size:           int64(len(ckpContent)),
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	// Create names array for execBackup with start TS
-	names := []string{
-		"backup_time",
-		"cnLoc|1|" + ts.ToString() + "|tnLoc|" + ts.ToString(),
-		ckpName,
-	}
-
-	// Create mock executor and protection manager
-	mockExec := &mockSQLExecutor{
-		execFunc: func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
-			return executor.Result{}, nil
-		},
-	}
-	opts := executor.Options{}
-	protectionMgr := newBackupProtectionManager(ctx, mockExec, opts)
-	defer protectionMgr.cleanup()
-
-	// Run execBackup with protection manager
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Logf("Expected panic in execBackup: %v", r)
-			}
-		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, protectionMgr, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -821,7 +743,7 @@ func TestExecBackupWithBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -866,7 +788,7 @@ func TestExecBackupWithEmptyBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, nil, backupFileCopier{})
+		err = execBackup(ctx, "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }

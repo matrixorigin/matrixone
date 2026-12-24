@@ -167,6 +167,144 @@ func TestPersistedDDLReplayLegacyBinaryVarcharWidening(t *testing.T) {
 	require.Equal(t, targetBefore, targetAfter, "replay must not mutate the replacement definition")
 }
 
+func TestPersistedDDLReplayLegacyBinaryVarcharWideningAfterInplace(t *testing.T) {
+	newPreviousInplace := func() (*planpb.TableDef, *planpb.TableDef) {
+		original := legacyBinaryReplayTable(384)
+		original.Cols[0].Typ.Charset = uint32(types.CharsetLegacy)
+		argument := original.Cols[1].GeneratedCol.Expr.GetF().Args[0]
+		argument.Typ.Width = 256
+		argument.Typ.Charset = uint32(types.CharsetLegacy)
+		target := DeepCopyTableDef(original, true)
+		target.Cols[0].Typ.Width = 512
+		return original, target
+	}
+
+	t.Run("previous inplace width", func(t *testing.T) {
+		original, target := newPreviousInplace()
+		originalBefore, err := original.Marshal()
+		require.NoError(t, err)
+		targetBefore, err := target.Marshal()
+		require.NoError(t, err)
+
+		replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+		require.NotNil(t, replay)
+		require.NoError(t, replay.err)
+		generated := replay.columns["g"].generated
+		require.NotNil(t, generated, "a compatible narrower argument from INPLACE widening must be retained")
+		fn := generated.Expr.GetF()
+		require.Equal(t, function.EncodeOverloadID(function.BINARY, 0), fn.Func.Obj)
+		require.Equal(t, int32(255), generated.Expr.Typ.Width)
+		require.Equal(t, int32(512), fn.Args[0].Typ.Width)
+
+		originalAfter, err := original.Marshal()
+		require.NoError(t, err)
+		targetAfter, err := target.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, originalBefore, originalAfter)
+		require.Equal(t, targetBefore, targetAfter)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(original, target *planpb.TableDef)
+	}{
+		{name: "narrowing 300", mutate: func(_, target *planpb.TableDef) {
+			target.Cols[0].Typ.Width = 300
+		}},
+		{name: "requested collation change", mutate: func(_, target *planpb.TableDef) {
+			target.Cols[0].Typ.Charset = uint32(types.CharsetUTF8)
+		}},
+		{name: "argument collation change", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Charset = uint32(types.CharsetUTF8)
+		}},
+		{name: "argument type change", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Id = int32(types.T_text)
+		}},
+		{name: "argument scale change", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Scale = 1
+		}},
+		{name: "wider stale argument", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Width = 512
+		}},
+		{name: "other overload", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Func.Obj = function.EncodeOverloadID(function.BINARY, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original, target := newPreviousInplace()
+			tc.mutate(original, target)
+			replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+			require.NotNil(t, replay)
+			require.Nil(t, replay.columns["g"].generated)
+		})
+	}
+}
+
+func TestPersistedDDLReplayLegacyBinaryVarcharWideningAfterDumpRestore(t *testing.T) {
+	newRestored := func() (*planpb.TableDef, *planpb.TableDef) {
+		original := legacyBinaryReplayTable(256)
+		// LOAD spells the restored declaration with the current bytewise text
+		// collation but transplants the released argument unchanged.
+		original.Cols[0].Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+		original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Charset = uint32(types.CharsetLegacy)
+		target := DeepCopyTableDef(original, true)
+		target.Cols[0].Typ.Width = 512
+		return original, target
+	}
+
+	t.Run("width only", func(t *testing.T) {
+		original, target := newRestored()
+		originalBefore, err := original.Marshal()
+		require.NoError(t, err)
+		targetBefore, err := target.Marshal()
+		require.NoError(t, err)
+
+		replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+		require.NotNil(t, replay)
+		require.NoError(t, replay.err)
+		generated := replay.columns["g"].generated
+		require.NotNil(t, generated, "DUMP/LOAD declaration normalization must not reject widening")
+		fn := generated.Expr.GetF()
+		require.Equal(t, function.EncodeOverloadID(function.BINARY, 0), fn.Func.Obj)
+		require.Equal(t, int32(255), generated.Expr.Typ.Width)
+		require.Equal(t, int32(512), fn.Args[0].Typ.Width)
+		require.Equal(t, uint32(types.CharsetLegacy), fn.Args[0].Typ.Charset)
+
+		originalAfter, err := original.Marshal()
+		require.NoError(t, err)
+		targetAfter, err := target.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, originalBefore, originalAfter)
+		require.Equal(t, targetBefore, targetAfter)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(original, target *planpb.TableDef)
+	}{
+		{name: "requested collation change", mutate: func(_, target *planpb.TableDef) {
+			target.Cols[0].Typ.Charset = uint32(types.CharsetUTF8)
+		}},
+		{name: "unproved argument collation", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Charset = uint32(types.CharsetUTF8)
+		}},
+		{name: "argument type change", mutate: func(original, _ *planpb.TableDef) {
+			original.Cols[1].GeneratedCol.Expr.GetF().Args[0].Typ.Id = int32(types.T_text)
+		}},
+		{name: "changed generated expression", mutate: func(_, target *planpb.TableDef) {
+			target.Cols[1].GeneratedCol.Expr = MakePlan2StringConstExprWithType("changed")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original, target := newRestored()
+			tc.mutate(original, target)
+			replay := ddlReplayForTable(WithPersistedDDLReplay(context.Background(), original, target), "legacy_binary")
+			require.NotNil(t, replay)
+			require.Nil(t, replay.columns["g"].generated)
+		})
+	}
+}
+
 func TestPersistedDDLReplayLegacyBinaryRejectsSemanticTypeChange(t *testing.T) {
 	for _, test := range []struct {
 		name   string

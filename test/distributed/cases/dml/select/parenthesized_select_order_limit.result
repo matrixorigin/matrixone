@@ -1,0 +1,119 @@
+drop table if exists psol_t;
+create table psol_t(a int not null default 1, b int not null default 10, c varchar(10) default 'x');
+insert into psol_t values (1, 30, 'a'), (2, 20, 'b'), (3, 10, 'c'), (4, 40, 'd');
+(select a from psol_t order by a limit 2) order by a desc;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1
+(select a, b from psol_t order by b asc limit 2) order by a asc;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+2  ¦  20  𝄀
+3  ¦  10
+((select a from psol_t) order by b limit 2) order by a desc;
+➤ a[4,32,0]  𝄀
+3  𝄀
+2
+((select a from psol_t order by a limit 3) limit 2) order by a desc;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1
+(((select a from psol_t order by a limit 2))) order by a desc;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1
+(select a from psol_t order by a) order by a desc;
+➤ a[4,32,0]  𝄀
+4  𝄀
+3  𝄀
+2  𝄀
+1
+select count(*) from ((select a from psol_t limit 2) limit 1) t;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from ((select a from psol_t limit 1) limit 2) t;
+➤ count(*)[-5,64,0]  𝄀
+1
+(((select a from psol_t order by a limit 3 offset 1) limit 2 offset 1) order by a desc);
+➤ a[4,32,0]  𝄀
+4  𝄀
+3
+(select a, a from psol_t order by 1 limit 2) order by 2 desc;
+➤ a[4,32,0]  ¦  a[4,32,0]  𝄀
+2  ¦  2  𝄀
+1  ¦  1
+(select a as x from psol_t order by b limit 2) order by x desc;
+➤ x[4,32,0]  𝄀
+3  𝄀
+2
+(select a from psol_t order by a limit 2) order by b desc;
+invalid input: column b does not exist
+(select a from psol_t where a <= 2 union all select a from psol_t where a >= 3 order by a limit 3) order by a desc limit 2;
+➤ a[4,32,0]  𝄀
+3  𝄀
+2
+((values row(3), row(1), row(2)) order by column_0 limit 2) order by column_0 desc;
+➤ column_0[-5,64,0]  𝄀
+2  𝄀
+1
+with q as (select a from psol_t) ((select a from q order by a limit 3) limit 2) order by a desc;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1
+select * from ((select a from psol_t order by a limit 2) order by a desc limit 1) sub;
+➤ a[4,32,0]  𝄀
+2
+drop table if exists psol_dst;
+create table psol_dst(a int);
+insert into psol_dst (select a from psol_t order by a limit 2) order by a desc limit 1;
+select a from psol_dst order by a;
+➤ a[4,32,0]  𝄀
+2
+insert into psol_dst (select 1 union all select 2 limit 2) limit 0;
+select count(*) from psol_dst;
+➤ count(*)[-5,64,0]  𝄀
+1
+drop table if exists psol_ctas;
+create table psol_ctas as (select a, b from psol_t order by a limit 2) order by a desc limit 1;
+select a, b from psol_ctas order by a;
+➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
+2  ¦  20
+show create table psol_ctas;
+➤ Table[12,9,0]  ¦  Create Table[12,88,0]  𝄀
+psol_ctas  ¦  CREATE TABLE `psol_ctas` (
+  `a` int NOT NULL DEFAULT 1,
+  `b` int NOT NULL DEFAULT 10
+)
+drop view if exists psol_v;
+drop view if exists psol_v_star;
+create view psol_v as (select a from psol_t order by a limit 2) order by a desc;
+select * from psol_v;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1
+create view psol_v_star as (select * from psol_t order by a limit 2) order by a desc;
+select * from psol_v_star;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[12,10,0]  𝄀
+2  ¦  20  ¦  b  𝄀
+1  ¦  30  ¦  a
+show create view psol_v_star;
+➤ View[12,11,0]  ¦  Create View[12,152,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+psol_v_star  ¦  create view `psol_v_star` as (select `psol_t`.`a` as `a`, `psol_t`.`b` as `b`, `psol_t`.`c` as `c` from `psol_t` order by `a` limit 2) order by `a` desc  ¦  utf8mb4  ¦  utf8mb4_general_ci
+(select a from psol_t) order by b desc;
+➤ a[4,32,0]  𝄀
+4  𝄀
+1  𝄀
+2  𝄀
+3
+(select a from psol_t limit 2) order by psol_t.b desc;
+➤ a[4,32,0]  𝄀
+4  𝄀
+1
+select a from psol_t order by a order by b;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 37 near " order by b;";
+select a from psol_t limit 1 limit 2;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near " limit 2;";
+drop view if exists psol_v_star;
+drop view if exists psol_v;
+drop table if exists psol_ctas;
+drop table if exists psol_dst;
+drop table if exists psol_t;

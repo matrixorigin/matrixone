@@ -120,9 +120,13 @@ func sameAlterCopyColumn(a, b *plan.ColDef) bool {
 // The planner certifies the complete original statement. COPY markers describe
 // the final Cols layout (including hidden columns), not engine ADD instructions.
 func scalarAlterCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
+	return len(source.GetIndexes()) == 0 && len(q.GetCopyTableDef().GetIndexes()) == 0 && addColumnsOnlyCopyPlan(q, source)
+}
+
+func addColumnsOnlyCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
 	if q == nil || q.AlgorithmType != plan.AlterTable_COPY || q.IsClusterTable ||
 		q.AlterPartition != nil || len(q.UpdateFkSqls) != 0 || len(q.DetectSqls) != 0 || len(q.Actions) == 0 ||
-		!scalarAlterCopyDefinition(source) || !scalarAlterCopyDefinition(q.CopyTableDef) {
+		!scopedAlterCopyDefinition(source) || !scopedAlterCopyDefinition(q.CopyTableDef) {
 		return false
 	}
 	target := q.CopyTableDef
