@@ -121,3 +121,30 @@ func TestProcedureSequenceState(t *testing.T) {
 		require.Equal(t, []string{"20"}, secondProc.GetSessionInfo().SeqLastValue)
 	})
 }
+
+func TestCallerSequenceStateRefreshAfterCall(t *testing.T) {
+	owner := newProcedureSequenceTestOwner("5", map[uint64]string{7: "5"})
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	proc.InitSeq()
+	info := proc.GetSessionInfo()
+	info.SeqCurValues[7] = "1"
+	info.SeqCurValues[8] = "stale current"
+	info.SeqAddValues[7] = "4"
+	info.SeqDeleteKeys = append(info.SeqDeleteKeys, 7, 8)
+	info.SeqLastValue[0] = "4"
+	staleObligations := process.NewSequenceObligationSet()
+	info.SeqObligations = staleObligations
+
+	refreshCallerSequenceStateAfterCall(owner, proc)
+
+	require.Equal(t, map[uint64]string{7: "5"}, info.SeqCurValues)
+	require.Empty(t, info.SeqAddValues)
+	require.Empty(t, info.SeqDeleteKeys)
+	require.Equal(t, []string{"5"}, info.SeqLastValue)
+	require.Same(t, owner.seqObligations, info.SeqObligations)
+	require.NotSame(t, staleObligations, info.SeqObligations)
+
+	// The process receives a snapshot, not ownership of the session map.
+	info.SeqCurValues[7] = "6"
+	require.Equal(t, "5", owner.seqCurValues[7])
+}
