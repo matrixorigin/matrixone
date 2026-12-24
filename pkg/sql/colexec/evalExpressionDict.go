@@ -23,6 +23,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// dictMembershipMinRows is the smallest batch for which IN is evaluated per
+// dictionary entry; the lookups of fewer rows cost less than the set-up.
+const dictMembershipMinRows = 64
+
 // dictEval holds the scratch of evaluating a function over a dictionary
 // (FunctionExpressionExecutor.evalOnDict). It is allocated from the
 // expression's pool on first use, reused across batches, and freed with the
@@ -53,12 +57,13 @@ func (d *dictEval) free(mp *mpool.MPool) {
 
 // evalOnDict evaluates the function once per dictionary entry when its only
 // row-aligned argument is a NULL-free DICT vector and its others are
-// constants: the call sees the entries the rows use, and each row takes the
-// result of its entry. It reports false, having done nothing, when the call
-// does not take this path. Only the entries some row uses are evaluated, so
-// an entry no row holds cannot raise an error the rows would not. A call
-// whose result may vary between equal arguments (volatile, time-dependent,
-// with row-scoped diagnostics) is never evaluated this way.
+// constants or the fixed list of an IN: the call sees the entries the rows
+// use, and each row takes the result of its entry. It reports false, having
+// done nothing, when the call does not take this path. Only the entries some
+// row uses are evaluated, so an entry no row holds cannot raise an error the
+// rows would not. A call whose result may vary between equal arguments
+// (volatile, time-dependent, with row-scoped diagnostics) is never evaluated
+// this way.
 func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCount int) (*vector.Vector, bool, error) {
 	if expr.volatile || expr.timeDependent || expr.rowScopedDiagnostics || expr.allocatesResult ||
 		expr.outputFn != nil || expr.textRows != nil ||
@@ -70,7 +75,8 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 		return nil, false, nil
 	}
 	var dict *vector.Vector
-	for _, p := range expr.parameterResults {
+	membership := false
+	for i, p := range expr.parameterResults {
 		if p == nil {
 			return nil, false, nil
 		}
@@ -78,11 +84,21 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 			continue
 		}
 		if !p.IsDict() || p.HasNull() || p.Length() != rowCount || dict != nil && p != dict {
+			if rowCount >= dictMembershipMinRows && i == 1 && (expr.fid == function.IN || expr.fid == function.NOT_IN) && p == expr.fixedMembershipList() {
+				// The list is the same for every row, whatever its length.
+				membership = true
+				continue
+			}
 			return nil, false, nil
 		}
 		dict = p
 	}
 	if dict == nil {
+		return nil, false, nil
+	}
+	if membership && 2*dict.DictLen() > rowCount {
+		// A lookup per row costs less, or may: do not look at the rows to
+		// find out.
 		return nil, false, nil
 	}
 	codes := dict.DictCodes()
