@@ -988,9 +988,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		retiredMongoDBAccountIDs []uint32
 	)
 	// resolve timestamp
-	ts, err = doResolveTimeStampInLocation(stmt.TimeStamp, ses.GetTimeZone())
+	ts, err = resolvePitrRestoreTimestamp(ctx, stmt.TimeStamp, ses.GetTimeZone())
 	if err != nil {
-		return stats, moerr.NewInvalidInputf(ctx, "PITR timestamp (default session time zone, optional Z or ±HH:MM): %v", err)
+		return stats, err
 	}
 
 	// get pitr name
@@ -2311,6 +2311,14 @@ func getPitrByName(ctx context.Context, bh BackgroundExec, pitrName string, acco
 	} else {
 		return records[0], nil
 	}
+}
+
+func resolvePitrRestoreTimestamp(ctx context.Context, timeStamp string, loc *time.Location) (int64, error) {
+	ts, err := doResolveTimeStampInLocation(timeStamp, loc)
+	if err != nil {
+		return 0, moerr.NewInvalidInputf(ctx, "PITR timestamp (default session time zone, optional Z or ±HH:MM): %v", err)
+	}
+	return ts, nil
 }
 
 // change string timeStamp which is local time to utc timeStamp
