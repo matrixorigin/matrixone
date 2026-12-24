@@ -64,9 +64,9 @@ ALTER TABLE tiup.employee MODIFY COLUMN id BIGINT AUTO_INCREMENT;
 
 ## 唯一键和排序规则
 
-[显式列级 `COLLATE utf8mb4_general_ci` 的唯一键](https://github.com/matrixorigin/matrixone/issues/35976) 需要单独验收。升级前创建的表可能仍按字节匹配，而新建表或 COPY ALTER 后的表可能按大小写不敏感规则匹配。仅增加无关列也可能改变匹配结果。
+[显式列级 `COLLATE utf8mb4_general_ci` 的主键和唯一键](https://github.com/matrixorigin/matrixone/issues/35976) 需要单独验收。在 `d6694fdd5f` 上，给旧表增加无关列就可能让原本只命中一行的条件命中两行。包含此修复的版本沿用 4.2.9 的原始字节键语义。新建表和 COPY ALTER 后的表都允许 `AbC` 和 `abc` 作为不同的键共存，`WHERE k='abc'` 只匹配后者。已采用 `utf8mb4_unicode_ci` 权重编码的唯一索引保持原有行为。
 
-在隔离副本上，按业务唯一键测试大小写变体的插入、等值查询、更新和删除，并在计划执行的 DDL 前后比较实际命中的主键。实测单列唯一键同时接受 `AbC` 和 `abc`，随后 `WHERE k='abc'` 命中两行。若应用依赖只命中一行，停止相关表的迁移和写入切换，按业务规则处理冲突并验证唯一约束。临时写入应使用经核对的独立主键。仅检查表定义或 `information_schema.COLUMNS` 不足以确认匹配行为。
+在隔离副本上，按业务键测试大小写变体的插入、等值查询、更新和删除，并在计划执行的 DDL 前后比较实际命中的主键。增加或删除唯一约束时也要复核比较行为。对于要求忽略大小写判重的应用，仅声明 `utf8mb4_general_ci` 仍无法满足要求。若匹配结果或唯一约束不符合业务预期，停止相关表的迁移和写入切换，按业务规则处理冲突。临时写入应使用经核对的独立主键。仅检查表定义或 `information_schema.COLUMNS` 不足以确认匹配行为。
 
 例如，表中已有 `(1, 'AbC')`、`(2, 'abc')`，其中 `id` 是主键，`k` 是上述唯一键。在升级副本上加列前后分别运行下列只读查询。如果结果从 `2` 变成 `1, 2`，使用同一条件的 UPDATE 或 DELETE 也可能影响两行。
 
