@@ -2436,6 +2436,9 @@ func setColFlag(column *MysqlColumn, col *planPb.ColDef) {
 	if col.Unique {
 		column.flag |= uint16(defines.UNIQUE_KEY_FLAG)
 	}
+	if col.MultipleKey {
+		column.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
+	}
 	if column.auto_incr {
 		column.flag |= uint16(defines.AUTO_INCREMENT_FLAG)
 	}

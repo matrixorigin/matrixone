@@ -95,7 +95,7 @@ func Test_openNewFile(t *testing.T) {
 					EscapedBy:  &tree.EscapedBy{},
 				},
 				Header:   true,
-				FilePath: "test/export.csv",
+				FilePath: filepath.Join(t.TempDir(), "export.csv"),
 			},
 			mrs: &MysqlResultSet{},
 		}
@@ -111,6 +111,7 @@ func Test_openNewFile(t *testing.T) {
 		defer stubs.Reset()
 
 		convey.So(openNewFile(context.TODO(), ep, ep.mrs), convey.ShouldBeNil)
+		convey.So(ep.closeFile(nil), convey.ShouldBeNil)
 	})
 }
 
@@ -118,6 +119,7 @@ func Test_openNewFile(t *testing.T) {
 // max_file_size rotation path re-enters openNewFile with ep.ctx. A nil
 // context must not reach errgroup.WithContext as its parent.
 func Test_openNewFile_nilCtx(t *testing.T) {
+	dir := t.TempDir()
 	convey.Convey("openNewFile with nil ctx falls back instead of panicking", t, func() {
 		ep := &ExportConfig{proc: sysFileAccessTestProcess(),
 			userConfig: &tree.ExportParam{
@@ -130,7 +132,7 @@ func Test_openNewFile_nilCtx(t *testing.T) {
 					EscapedBy:  &tree.EscapedBy{},
 				},
 				Header:   false,
-				FilePath: "test/export_nil_ctx.csv",
+				FilePath: filepath.Join(dir, "export_nil_ctx.csv"),
 			},
 			mrs: &MysqlResultSet{},
 		}
@@ -139,30 +141,17 @@ func Test_openNewFile_nilCtx(t *testing.T) {
 		ep.mrs.AddColumn(col1)
 		// MODUMP-style config: only the exported Ctx field is set.
 		ep.Ctx = context.Background()
-		// Keep export paths hermetic: a completed writer really creates the
-		// file, and the ETL writer refuses to overwrite an existing one, so
-		// stale files from a previous run must not leak into this test.
-		const exp1, exp2 = "test/export_nil_ctx.csv", "test/export_nil_ctx_rotated.csv"
-		os.RemoveAll(exp1)
-		os.RemoveAll(exp2)
-		defer func() { os.RemoveAll(exp1); os.RemoveAll(exp2) }()
 
 		var err error
 		convey.So(func() { err = openNewFile(nil, ep, ep.mrs) }, convey.ShouldNotPanic)
 		convey.So(err, convey.ShouldBeNil)
-		// Close the async writer pipeline and join its goroutine BEFORE the
-		// second open rewrites ep's writer fields; otherwise the two writers
-		// race on ep.FileService / ep.AsyncReader (review feedback).
-		convey.So(ep.AsyncWriter.Close(), convey.ShouldBeNil)
-		convey.So(ep.AsyncGroup.Wait(), convey.ShouldBeNil)
-		// the exact failing sequence from the issue: rotation passes ep.ctx.
-		// Fresh output path: a completed rotation actually creates the file,
-		// and openNewFile refuses to overwrite an existing one.
-		ep.userConfig.FilePath = "test/export_nil_ctx_rotated.csv"
+		convey.So(ep.closeFile(nil), convey.ShouldBeNil)
+
+		// Rotation re-enters openNewFile with ep.ctx and a fresh path.
+		ep.userConfig.FilePath = filepath.Join(dir, "export_nil_ctx_rotated.csv")
 		convey.So(func() { err = openNewFile(ep.ctx, ep, ep.mrs) }, convey.ShouldNotPanic)
 		convey.So(err, convey.ShouldBeNil)
-		convey.So(ep.AsyncWriter.Close(), convey.ShouldBeNil)
-		convey.So(ep.AsyncGroup.Wait(), convey.ShouldBeNil)
+		convey.So(ep.closeFile(nil), convey.ShouldBeNil)
 	})
 }
 

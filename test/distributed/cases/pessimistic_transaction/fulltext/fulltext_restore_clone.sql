@@ -1,6 +1,5 @@
 -- Execution-level proof for the clone/restore path of an ASYNC fulltext index
--- (the CDC-backed maintenance path re-registered by Scope.RestoreTable, whose
--- fulltext RestoreInitSQL is the no-op "SELECT 1" with startFromNow=true).
+-- (the CDC-backed maintenance path re-registered by Scope.RestoreTable).
 --
 -- This drives the real surface, not just metadata/wiring:
 --   (a) CREATE TABLE ... CLONE of a table carrying an ASYNC fulltext index
@@ -37,6 +36,8 @@ show create table dst;
 -- (b) the cloned inverted index answers MATCH (no full-scan fallback exists)
 -- @wait_expect(2, 30)
 select id from dst where match(body) against('beta' in boolean mode) order by id;
+-- The beta hit may have come from the copy just before InitSQL cleared it.
+-- @wait_expect(2, 30)
 select id from dst where match(body) against('topic' in boolean mode) order by id;
 
 -- (c) maintenance re-armed: a row inserted AFTER the clone becomes matchable

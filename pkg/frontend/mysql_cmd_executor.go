@@ -1585,10 +1585,13 @@ func doSetVar(
 				// them separately can execute dead CASE branches and loses the
 				// AST-to-plan identity after runtime parameter specialization.
 				var leafIsBin *bool
-				// A scalar subquery result is a computed value. Only a prepared
-				// expression that already reduced to a leaf can carry this flag.
+				// A scalar subquery is a computed value. A leaf or a transparent
+				// SQL UDF argument guard can retain binary provenance.
 				switch preparedItems[index].Value.Expr.(type) {
 				case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V:
+					leafIsBin = &isBin
+				}
+				if plan.IsGuardedLiteralCase(preparedItems[index].Value.GetF()) {
 					leafIsBin = &isBin
 				}
 				value, valueType, evalErr = getExprValueWithPrepareMeta(
@@ -4505,6 +4508,9 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 		baseContext = context.Background()
 	}
 	planContext := baseContext
+	if plan2.ForceCopyAddColumnRequested(reqCtx) && !plan2.ForceCopyAddColumnRequested(planContext) {
+		planContext = plan2.ForceCopyAddColumn(planContext)
+	}
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -6105,7 +6111,7 @@ func executeStmtWithTxn(ses FeSession,
 	// statement's catalog snapshot, so discard entries before planning/dispatch.
 	execCtx.proc.GetStageCache().Clear()
 	if !ses.IsDerivedStmt() {
-		err = executeStmtWithWorkspace(ses, statsArr, execCtx)
+		err = executeStmtWithWorkspaceAndInstantAddFallback(ses, statsArr, execCtx)
 	} else {
 
 		txnOp := ses.GetTxnHandler().GetTxn()
@@ -6138,6 +6144,9 @@ func executeStmtWithTxn(ses FeSession,
 		}
 
 		err = dispatchStmt(ses, statsArr, execCtx)
+		if plan2.IsInstantAddCopyFallback(err) {
+			err = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, err)
+		}
 		recordSessionDDL(ses, execCtx, err)
 	}
 	// Compile resolves EXECUTE to its actual statement. Keep the current
@@ -6721,11 +6730,13 @@ func executeStmt(ses *Session,
 				txnCw.completeCompileExecution(c, err)
 			}
 
-			// Capture detached diagnostics before the current generation is released.
-			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
-				_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
-			} else {
-				_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+			if !(execCtx.suppressFallbackRollbackAccounting && plan2.IsInstantAddCopyFallback(err)) {
+				// Capture detached diagnostics before the current generation is released.
+				if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
+					_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
+				} else {
+					_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+				}
 			}
 			c.Release()
 		}
@@ -7476,6 +7487,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		execCtx.input = currentInput
 
 		err = executeStmtWithResponse(ses, execCtx)
+		if execCtx.cw != nil && execCtx.cw != cws[i] {
+			cws[i] = execCtx.cw
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +48,42 @@ func (i ObjectIdentity) Validate() error {
 		return moerr.NewInvalidInputNoCtx("object identity requires a non-negative size and version ID or ETag")
 	}
 	return nil
+}
+
+// currentReadIdentity selects one condition for every range of a current
+// object. Prefer If-Match to avoid requiring version-read permissions.
+// Keep the original identity for planning and cache keys.
+func (s *S3FS) currentReadIdentity(i ObjectIdentity) (ObjectIdentity, error) {
+	_, minio := s.rawStorage.(*MinioSDK)
+	if singleStrongETag(i.ETag, minio) {
+		i.VersionID = ""
+	} else if i.VersionID == "" || i.VersionID == "null" {
+		// A suspended bucket's null version can be overwritten in place.
+		return ObjectIdentity{}, moerr.NewInvalidInputNoCtx("conditional read requires a strong object validator")
+	}
+	return i, i.Validate()
+}
+
+// MinIO strips the surrounding quotes on HEAD and adds them back on GET.
+// Its value is opaque, so W/ and * are literal there. Only interpret HTTP
+// syntax on adapters that send the raw tag (RFC 9110 §8.8.3).
+func singleStrongETag(tag string, minio bool) bool {
+	if tag == "" {
+		return false
+	}
+	if !minio {
+		if len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
+			tag = tag[1 : len(tag)-1]
+		} else if tag == "*" || strings.HasPrefix(tag, "W/") || strings.Contains(tag, ",") {
+			return false
+		}
+	}
+	for j := 0; j < len(tag); j++ {
+		if tag[j] < 0x21 || tag[j] == '"' || tag[j] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ObjectIdentityFileService is the optional backend capability beneath a

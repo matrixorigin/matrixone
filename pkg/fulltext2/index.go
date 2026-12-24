@@ -207,23 +207,34 @@ func (idx *Index) isLive(si int, ord int64) bool {
 // count is exact without touching compressed blocks. Dirty loaded segments decode
 // one docID block at a time and never materialize the full posting list.
 func (idx *Index) liveTermDF(si int, p *termPostings) int {
+	df, _ := idx.liveTermDFUntil(si, p, nil)
+	return df
+}
+
+func (idx *Index) liveTermDFUntil(si int, p *termPostings, stop func() bool) (int, bool) {
 	live := idx.liveOrd[si]
 	if live == nil {
-		return p.df()
+		return p.df(), true
 	}
 
 	df := 0
 	if p.docIDs != nil {
 		for _, ord := range p.docIDs {
+			if stop != nil && stop() {
+				return 0, false
+			}
 			if live.live(ord) {
 				df++
 			}
 		}
-		return df
+		return df, true
 	}
 
 	var docs [BlockSize]int64
 	for b := 0; b < p.nblk(); b++ {
+		if stop != nil && stop() {
+			return 0, false
+		}
 		n := p.fillBlockDocs(b, docs[:])
 		for _, ord := range docs[:n] {
 			if live.live(ord) {
@@ -231,7 +242,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 			}
 		}
 	}
-	return df
+	return df, true
 }
 
 // SearchPhrase runs an NL phrase query across all segments and returns the
@@ -267,9 +278,15 @@ type globalStats struct {
 	n         int64
 	avgDocLen float64
 	idx       *Index
-	// Ranked DAAT and NL streamPhrase opt in to parallel phrase DF. Boolean
-	// streaming and dense scoring count phrase DF one segment at a time.
+	// DAAT and NL phrase streaming can opt in to parallel phrase DF. DAAT
+	// shares thread and position budgets with its outer scans. The initiating
+	// worker releases its scratch on a cache miss before the DF walk starts.
+
 	parallelPhraseDF bool
+	prefixDFWorkers  int // admitted positional prefix scans with a serial outer walk
+	phraseDFLimit    int // shared stream ceiling, zero for ranked queries
+	phraseDFReserved int
+	phraseDFSlots    int
 	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
 	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
 	// across worker goroutines, so every cache read/write is taken under mu. Each df/
@@ -344,36 +361,42 @@ func (gs *globalStats) phraseHits(seg *Segment, slots []phraseSlot) []docTf {
 // block at a time while fully-live segments use raw df directly; the result is memoized so the
 // scan is paid once per query term.
 func (gs *globalStats) df(term string) int {
+	d, _ := gs.dfUntil(term, nil)
+	return d
+}
+
+func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0, false
+	}
 	if d, ok := gs.dfCache[term]; ok {
-		return d
+		return d, true
 	}
 	d := 0
 	for si, seg := range gs.idx.segments {
-		// A loaded segment with no liveness bitmap is fully live. Its raw df is
-		// already exact, so read only the header varint at the FST offset and
-		// avoid allocating the block-directory metadata that LookupLoaded builds.
-		// Missing or malformed headers stay a miss. Segment search still performs
-		// its independent full lookup before any posting can produce a hit.
-		if seg.dict != nil {
-			if gs.idx.liveOrd[si] == nil {
-				if df, ok := seg.lookupLoadedDF(term); ok {
-					d += df
-				}
-			} else {
-				// A term and a one-slot exact phrase have the same document
-				// membership. Stream the dirty segment's encoded directory.
-				d += gs.idx.liveSinglePhraseDF(si, seg, term)
-			}
+		if stop != nil && stop() {
+			return 0, false
+		}
+		if seg.dict != nil && gs.idx.liveOrd[si] == nil {
+			// Fully-live loaded segments only need the raw DF header, without
+			// allocating metadata or visiting any posting blocks.
+			df, _ := seg.lookupLoadedDF(term)
+			d += df
 			continue
 		}
-		if pl, ok := seg.lookup(term); ok {
-			d += gs.idx.liveTermDF(si, pl)
+		df, ok := gs.idx.liveSinglePhraseDF(si, seg, term, stop)
+		if !ok {
+			return 0, false
 		}
+		d += df
+	}
+	if stop != nil && stop() {
+		return 0, false
 	}
 	gs.dfCache[term] = d
-	return d
+	return d, true
 }
 
 // idfFor is the term's idf² under the global corpus stats, or the segment-local stats
@@ -415,56 +438,103 @@ func (gs *globalStats) idfForDF(seg *Segment, term string, df int) float64 {
 // liveSinglePhraseDF uses term document frequencies for one exact slot. Dirty
 // loaded segments can count live postings from the encoded directory without
 // allocating a directory or decoding positional payloads.
-func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
+func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string, stop func() bool) (int, bool) {
 	if seg.dict == nil {
 		if p := seg.terms[term]; p != nil {
-			return idx.liveTermDF(si, p)
+			return idx.liveTermDFUntil(si, p, stop)
 		}
-		return 0
+		return 0, true
 	}
 	if idx.liveOrd[si] == nil {
 		directory, ok := seg.validatedPhraseDirectory(term)
 		if !ok {
-			return 0
+			return 0, true
 		}
-		return directory.df
+		return directory.df, true
 	}
 	c := seg.newPhraseCursor(term)
 	if c == nil {
-		return 0
+		return 0, true
 	}
 	defer releasePhraseCursors([]*phraseCursor{c})
 	df := 0
 	for !c.atEnd() {
+		if stop != nil && stop() {
+			return 0, false
+		}
 		ord := c.doc()
 		if ord != math.MaxInt64 && idx.isLive(si, ord) {
 			df++
 		}
 		c.idx++
 	}
-	return df
+	return df, true
 }
 
 // phraseDf memoizes the corpus-global LIVE document count for a phrase.
 // The count excludes superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
+	d, _ := gs.phraseDfUntil(slots, nil)
+	return d
+}
+
+func (gs *globalStats) phraseDfUntil(slots []phraseSlot, stop func() bool) (int, bool) {
+	return gs.phraseDfWithScratch(slots, stop, nil)
+}
+
+// scratch, when present, belongs to the DAAT scan requesting this count.
+func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool, scratch *daatPositionScratch) (int, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
+	if stop != nil && stop() {
+		return 0, false
+	}
 	key := slotsKey(slots)
 	if d, ok := gs.phraseDfCache[key]; ok {
-		return d
+		return d, true
+	}
+	if stop != nil {
+		// Remember cancellation observed by any inner walk, including a
+		// walk that stopped midway through a segment.
+		var aborted atomic.Bool
+		check := stop
+		stop = func() bool {
+			if aborted.Load() {
+				return true
+			}
+			if check() {
+				aborted.Store(true)
+				return true
+			}
+			return false
+		}
 	}
 	idx := gs.idx
+	singleExact := len(slots) == 1 && !slots[0].star
 	countSegment := func(si int) int {
+		if stop != nil && stop() {
+			return 0
+		}
 		seg := idx.segments[si]
 		if isLonePrefixPhrase(slots) {
-			return seg.singlePrefixPhraseDF(slots[0].term, idx.liveOrd[si])
+			if stop == nil {
+				return seg.singlePrefixPhraseDF(slots[0].term, idx.liveOrd[si])
+			}
+			count := 0
+			seg.visitPhraseUntil(slots, stop, func(ord int64, _ int) {
+				if idx.isLive(si, ord) {
+					count++
+				}
+			})
+			return count
 		}
-		if len(slots) == 1 {
-			return idx.liveSinglePhraseDF(si, seg, slots[0].term)
+		if singleExact {
+			df, _ := idx.liveSinglePhraseDF(si, seg, slots[0].term, stop)
+			return df
 		}
+
 		count := 0
-		seg.visitPhrase(slots, func(ord int64, _ int) {
+		seg.visitPhraseUntil(slots, stop, func(ord int64, _ int) {
 			if idx.isLive(si, ord) {
 				count++
 			}
@@ -472,27 +542,45 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 		return count
 	}
 	workers := 1
-	if gs.parallelPhraseDF {
-		workers = idx.phraseDFWorkers(slots)
+	if gs.prefixDFWorkers > 0 && len(slots) > 1 && !exactPhraseSlots(slots) {
+		workers = gs.prefixDFWorkers
+	} else if gs.parallelPhraseDF {
+		if gs.phraseDFReserved == 0 {
+			workers = idx.phraseDFWorkers(slots)
+		} else if len(slots) > 1 && exactPhraseSlots(slots) {
+			workers = min(idx.phraseWorkers(slots), idx.positionWorkers(gs.phraseDFSlots))
+		}
+		// Apply the stream ceiling before reserving a thread and position
+		// buffers for each peer. The initiating scan can count inline.
+		if gs.phraseDFLimit > 0 {
+			workers = min(workers, gs.phraseDFLimit)
+		}
+		workers = max(1, workers-gs.phraseDFReserved)
+	}
+	if scratch != nil && !singleExact {
+		scratch.close()
 	}
 	d := 0
 	if workers <= 1 {
 		for si := range idx.segments {
+			if stop != nil && stop() {
+				return 0, false
+			}
 			d += countSegment(si)
 		}
 	} else {
-		order := make([]int, len(idx.segments))
-		for si := range order {
-			order[si] = si
-		}
 		counts := make([]int, workers)
-		fanOut(order, workers, func(w, si int) { counts[w] += countSegment(si) })
+		fanOutSegments(len(idx.segments), workers, func(w, si int) { counts[w] += countSegment(si) })
 		for _, count := range counts {
 			d += count
 		}
 	}
+	// Publish only after every segment completed without cancellation.
+	if stop != nil && stop() {
+		return 0, false
+	}
 	gs.phraseDfCache[key] = d
-	return d
+	return d, true
 }
 
 // phraseIdfFor is a phrase clause's idf² under the global corpus stats (global N +
@@ -532,37 +620,77 @@ func (gs *globalStats) avgdl(seg *Segment) float64 {
 // crossover; below it serial wins.
 const ceilPrepassMinSegPerWorker = 8
 
-// fanOut claims segments in order using at most workers goroutines. Each callback
-// receives a stable worker ID in [0, workers). All segments are attempted even
-// after a panic, and the first captured panic is re-raised on the caller.
-func fanOut(order []int, workers int, fn func(worker, si int)) {
-	var next atomic.Int64
-	var wg sync.WaitGroup
+type fanOutOpt struct {
+	n       int
+	capture bool
+}
+
+// fanOut visits segments in order (or 0..opt.n-1 when order is nil) using at
+// most workers goroutines. Each callback receives a stable worker ID in
+// [0, workers). All visits are attempted even after a panic, and the first
+// panic is re-raised on the caller unless capture is set.
+func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOutOpt) any {
+	n := len(order)
+	capture := false
+	if len(opts) != 0 {
+		if order == nil {
+			n = opts[0].n
+		}
+		capture = opts[0].capture
+	}
+	if workers <= 0 || n <= 0 {
+		return nil
+	}
 	var once sync.Once
 	var panicked any
-	run := func(worker, si int) {
+	run := func(worker, i int) {
 		defer func() {
 			if r := recover(); r != nil {
 				once.Do(func() { panicked = r })
 			}
 		}()
-		fn(worker, si)
+		si := i
+		if order != nil {
+			si = order[i]
+		}
+		visit(worker, si)
 	}
-	for worker := range min(workers, len(order)) {
-		wg.Go(func() {
+	if workers == 1 || n == 1 {
+		for i := range n {
+			run(0, i)
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		walk := func(worker int) {
 			for {
 				i := int(next.Add(1) - 1)
-				if i >= len(order) {
+				if i >= n {
 					return
 				}
-				run(worker, order[i])
+				run(worker, i)
 			}
-		})
+		}
+		// A nested phrase count already owns the initiating scan's worker.
+		// Reuse it so a waiting caller never adds an extra search goroutine.
+		for worker := 1; worker < min(workers, n); worker++ {
+			wg.Go(func() { walk(worker) })
+		}
+		walk(0)
+		wg.Wait()
 	}
-	wg.Wait()
+	if capture {
+		return panicked
+	}
 	if panicked != nil {
 		panic(panicked)
 	}
+	return nil
+}
+
+// fanOutSegments claims ordinals 0..nseg-1 using at most workers goroutines.
+func fanOutSegments(nseg, workers int, fn func(worker, si int)) {
+	fanOut(nil, workers, fn, fanOutOpt{n: nseg})
 }
 
 func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, workers int) (order []int, ceil []float32) {
@@ -667,22 +795,10 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		q.should = idx.highDFKept(clauses, gs, q.dfCutoff)
 	}
 	_, conjunctive := conjunctiveTerms(q)
-	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
-		// Score one segment at a time and retain only k candidates across the
-		// query. The global DF pass has separate scratch and bitmap budgets.
-		gs.parallelPhraseDF = true
-		var top daatTopK
-		for si, seg := range idx.segments {
-			allow := mkAllow(seg, filter)
-			if idx.liveOrd[si] != nil {
-				allow = andAllow(allow, &livenessMembership{idx: idx, si: si})
-			}
-			seg.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
-				top.add(k, daatHit{si: si, ord: ord, score: score})
-			})
-		}
-		return top.results(idx.segments), nil
+	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) && positionalPrefixesFit(q, idx.segments, nil) {
+		return idx.searchBooleanDAAT(q, algo, k, filter, gs), nil
 	}
+
 	nseg := len(idx.segments)
 	// Segments are searched on threadsSearch workers. Each worker collects into its own
 	// heap of k candidates keyed by (segment, ordinal) across every segment it claims,
@@ -813,23 +929,57 @@ func (idx *Index) phraseDFWorkers(slots []phraseSlot) int {
 	if len(slots) <= 1 || !exactPhraseSlots(slots) {
 		return 1
 	}
-	const maxConcurrentSlots = 32
-	workers := min(idx.phraseWorkers(slots), max(1, maxConcurrentSlots/len(slots)))
-	if workers <= 1 {
+	return max(1, min(idx.phraseWorkers(slots), idx.positionWorkers(len(slots))))
+}
+
+func (idx *Index) daatWorkers(q BoolQuery) int {
+	workers := max(1, min(len(idx.segments), int(vectorindex.GetConcurrency(int64(idx.threadsSearch)))))
+	if workers == 1 {
 		return 1
 	}
-	maxEncoded := 1
-	for _, seg := range idx.segments {
-		if seg.dict == nil {
-			return 1
-		}
-		maxEncoded = max(maxEncoded, len(seg.positions))
+	prefixCount := lonePrefixWidth(q)
+	if prefixCount > 0 {
+		workers = min(workers, idx.prefixMustWorkers(prefixCount))
 	}
-	// A position needs at least one encoded byte and four decoded bytes.
-	// Account for 1.5x buffer growth and for multiple slots reading the
-	// same posting. An oversized segment still runs alone.
+	slots := daatPhraseSlots(q)
+	if slots == 0 {
+		return workers
+	}
+	if limit, mixed := positionalPrefixWorkers(q); mixed {
+		workers = min(workers, max(1, limit))
+	}
+	return min(workers, idx.positionWorkers(slots))
+}
+
+func daatPhraseSlots(q BoolQuery) int {
+	var slots int
+	for _, clauses := range [...][]clause{q.must, q.should, q.mustNot} {
+		for _, c := range clauses {
+			if c.kind == clausePhrase {
+				slots = max(slots, len(c.phrase))
+			}
+		}
+	}
+	return slots
+}
+
+// positionWorkers bounds concurrent exact phrase walks, including one-slot
+// phrases that decode positions for uncapped TF. Each slot can decode up to a
+// document's token count (enforced by the loaded cursor), and each encoded
+// position also takes at least one byte. Allow 1.5x growth of int32 buffers and
+// repeated terms across slots. A single oversized walk can always proceed.
+func (idx *Index) positionWorkers(slots int) int {
+	const maxConcurrentSlots = 32
 	const positionBudget = 4 << 20
-	return max(1, min(workers, positionBudget/6/len(slots)/maxEncoded))
+	maxTokens := 1
+	for _, seg := range idx.segments {
+		tokens := int(seg.maxDocLenOrScan())
+		if seg.dict != nil {
+			tokens = min(tokens, len(seg.positions))
+		}
+		maxTokens = max(maxTokens, tokens)
+	}
+	return max(1, min(maxConcurrentSlots/slots, positionBudget/6/slots/maxTokens))
 }
 
 func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *phraseTopK {
@@ -917,36 +1067,51 @@ func (idx *Index) collectPhraseSegment(top *phraseTopK, si int, slots []phraseSl
 	}, mkAllow(seg, filter), offer)
 }
 
-// streamBoolean emits every LIVE, WHERE-admitted boolean match (pk, score) through sink
-// WITHOUT a global top-K heap or an O(corpus) matched map — the streaming analogue of
-// SearchBoolean for the no-LIMIT MUST / MUST-NOT / mixed-phrase path. Liveness is ANDed into
-// each segment's prefilter exactly as SearchBoolean does, so a pk that survives in exactly
-// one live segment is emitted once. Each segment's evalBoolean is O(segment N) (bounded by
-// the segment capacity) and freed before the next, so peak Go heap is O(one segment), NOT
-// O(globalN) — this is what makes the streamed boolean shape genuinely bounded rather than
-// the old SearchQuery(globalN) fallback that materialized the whole live corpus. Ranking is
-// the upstream ORDER BY score node's job (same contract as the other streaming paths).
+func (gs *globalStats) streamDAATWorkers(q BoolQuery) int {
+	idx := gs.idx
+	gs.phraseDFLimit = idx.streamWorkers()
+	workers := min(gs.phraseDFLimit, idx.daatWorkers(q))
+	_, mixed := positionalPrefixWorkers(q)
+	gs.parallelPhraseDF = !mixed
+	gs.phraseDFReserved = workers - 1
+	gs.phraseDFSlots = daatPhraseSlots(q)
+	return workers
+}
+
+// streamBoolean emits live, WHERE-admitted matches in bounded batches.
 func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, sink *streamSink) error {
 	if idx.globalN == 0 {
 		return nil
 	}
 	gs := idx.newGlobalStats()
+	if isDAATBoolean(q) && idx.admitsPrefixCursors(q) && positionalPrefixesFit(q, idx.segments, idx.streamDone) {
+		workers := gs.streamDAATWorkers(q)
+		return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
+			seg := idx.segments[si]
+			allow := idx.daatAllow(si, filter)
+			seg.scanBooleanDAATIn(q, algo, allow, gs, s.done, &s.daat, func(ord int64, score float32) {
+				s.pushPk(seg, ord, score)
+			})
+			// Deliver small segments promptly so the consumer can stop before
+			// scanning the entire index just to fill its first batch.
+			if !s.sent && !s.done() {
+				s.flush()
+			}
+		})
+	}
+	if streamCanceled(idx.streamDone) {
+		return errStreamStopped
+	}
+	// Unadmitted prefixes, groups and score adjustments use the dense evaluator.
+	// Its scratch is O(segment N), so keep that path serial.
 	for si, seg := range idx.segments {
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		err := seg.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
-			sink.pushPk(seg, int64(ord), score) // pushPk no-ops once the sink has stopped
+			sink.pushPk(seg, int64(ord), score)
 		})
 		if err != nil {
 			return err
 		}
-		// Bail before the NEXT segment on an emit error (the expensive per-segment work is
-		// bounded to one segment). Unlike streamWAND's `for !sink.stopped`, evalBoolean is
-		// NOT short-circuited mid-segment on abort: a boolean query must fully score every
-		// clause into the dense array before it can admit any candidate, so that work is
-		// already done by the time an emit can fail — the only remaining cost is the tail of
-		// the candidate forEach running as no-op pushes (a cheap bitset walk, no scoring).
-		// Threading a stop signal through the sink-agnostic evalBoolean to save that tail
-		// isn't worth complicating the helper it shares with searchBooleanFull.
 		if sink.err != nil {
 			return sink.err
 		}

@@ -571,6 +571,16 @@ def requires_version(
 def _initialize_default_features():
     """Initialize default feature requirements for common MatrixOne features"""
 
+    for name, minimum in (("vector_search", "1.2.0"), ("fulltext_search", "2.0.0")):
+        _version_manager.register_feature_requirement(
+            FeatureRequirement(
+                feature_name=name,
+                min_version=_version_manager.parse_version(minimum),
+                description=name.replace("_", " ").capitalize(),
+                alternative="Use a supported backend",
+            )
+        )
+
     # Snapshot features
     _version_manager.register_feature_requirement(
         FeatureRequirement(

@@ -124,6 +124,7 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 		})
 	}
 	hashJoin.siblingLookup = lookupProbeState{eligible: strictIntLookup(hashJoin)}
+	hashJoin.initPayloadProbe()
 	if hashJoin.AsofBuildLeft && hashJoin.recursiveProbe {
 		return moerr.NewInternalError(proc.Ctx,
 			"ASOF build-left does not support a recursive probe")
@@ -378,6 +379,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 
 			startRow := ctr.lastIdx
+			hashJoin.siblingLookup.inputRows = ctr.leftBat.RowCount() - startRow
+			if hashJoin.siblingLookup.borrow != nil {
+				hashJoin.siblingLookup.borrow.siblingLookup.payload.saved = 0
+			}
 
 			if ctr.mp == nil {
 				err = ctr.emptyProbe(hashJoin, proc, &result)
@@ -397,6 +402,9 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 
+			if hashJoin.siblingLookup.payload != nil && result.Batch != nil {
+				hashJoin.observePayload(result.Batch.RowCount(), startRow == 0 && ctr.leftBat == nil)
+			}
 			if ctr.lastIdx == startRow && ctr.leftBat != nil &&
 				(result.Batch == nil || result.Batch.IsEmpty()) {
 				return result, moerr.NewInternalErrorNoCtx("hash join hanging")
@@ -648,7 +656,12 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 func (hashJoin *HashJoin) getInputBatch(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	if hashJoin.ctr.spillEngine == nil {
-		if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
+		if hashJoin.siblingLookup.payload != nil && hashJoin.siblingLookup.payload.active && hashJoin.ctr.mp != nil && hashJoin.ctr.itr != nil && hashJoin.ctr.leftBat == nil && !hashJoin.ctr.skipProbe {
+			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && child.siblingLookup.borrow == nil && !child.recursiveProbe {
+				child.siblingLookup.borrow = hashJoin
+				defer func() { child.siblingLookup.borrow = nil }()
+			}
+		} else if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
 			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && hashJoin.lendLookup(child) {
 				defer func() { child.siblingLookup.parent = nil }()
 			}
@@ -852,6 +865,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				}
 				if !filtered {
 					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, hashBatch, ctr.eqCondVecs)
+					if err == nil && hashJoin.siblingLookup.borrow != nil {
+						hashJoin.prunePayload(ctr.lastIdx, hashBatch)
+					}
 				}
 				if err != nil {
 					return err
@@ -2198,4 +2214,32 @@ func (hashJoin *HashJoin) resetResultBat(proc *process.Process) error {
 		}
 	}
 	return nil
+}
+
+// SetMayHoldRows implements vm.RowHolder. An inner join on keys alone returns the
+// matches of each probe row in the order of these rows, and it reads them all or, if
+// the build side is empty, none. Its own batches would be large with wide columns of the
+// build side, or with those of another join below.
+func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(hashJoin, 0, allowed && hashJoin.IsInner() && hashJoin.NonEqCond == nil &&
+		len(hashJoin.EqConds) > 0 && fixedColumns(hashJoin.EqConds[0]) && colexec.NarrowRows(hashJoin.RightTypes) &&
+		!joinBelow(hashJoin))
+}
+
+// joinBelow reports whether the rows of op come from another hash join of its pipeline.
+func joinBelow(op vm.Operator) bool {
+	for op.GetOperatorBase().NumChildren() > 0 {
+		op = op.GetOperatorBase().GetChildren(0)
+		if _, ok := op.(*HashJoin); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// fixedColumns reports whether the keys are plain columns of a fixed width.
+func fixedColumns(keys []*plan.Expr) bool {
+	return colexec.PlainColumns(keys) && !slices.ContainsFunc(keys, func(key *plan.Expr) bool {
+		return types.T(key.Typ.Id).ToType().IsVarlen()
+	})
 }

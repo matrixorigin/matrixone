@@ -107,9 +107,12 @@ func (builder *QueryBuilder) publishBoundCTE(useCtx *BindContext, ref *CTERef, r
 	}
 	// Stable graphs may be rebound in another dependent program; their mutable
 	// nodes and substituted correlation slots belong to that query block.
-	// Unstable values retain declaration-wide identity (the nil owner).
+	// Unstable values retain declaration-wide identity (the nil owner), and so
+	// does the search of a GRAPH_TABLE path: the lowering writes all its
+	// references into the branches of one query under one WITH, and no SQL
+	// name reaches it, so every branch reads one search.
 	owner := useCtx.queryBlockOwner
-	if evaluation.valueUnstable {
+	if evaluation.valueUnstable || len(ref.ast.DedupKeys) > 0 {
 		owner = nil
 	}
 	publications[owner] = bound
