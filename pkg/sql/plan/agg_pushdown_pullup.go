@@ -599,12 +599,35 @@ func addAnyValueForNonPKInPlan(nodeID int32, exceptID int32, cols []*plan.Expr_C
 	}
 }
 
+// Aggregate pullup can remove every input row of a group before the aggregate
+// evaluates. Admit only inputs whose evaluation is total across that boundary.
+// Function metadata does not cover every execution-time error, so do not try to
+// whitelist individual scalar functions here.
+func aggPullupHasOnlyTotalInputs(agg *plan.Node) bool {
+	for _, aggregate := range agg.AggList {
+		fn := aggregate.GetF()
+		if fn == nil {
+			return false
+		}
+		for _, input := range fn.Args {
+			if input.GetCol() == nil && input.GetLit() == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, builder *QueryBuilder) bool {
 	//rightcol must be primary key of right table
 	// or we  add rowid in group by, implement this in the future
 	pkNames := rightScan.TableDef.Pkey.Names
 
-	if len(join.OnList) != len(pkNames) || len(join.OnList) != len(agg.GroupBy) || !builder.IsEquiJoin(join) {
+	if len(join.OnList) != len(pkNames) || len(join.OnList) != len(agg.GroupBy) {
+		return false
+	}
+	// IsEquiJoin can swap operands in place. Reject unsafe inputs first.
+	if !aggPullupHasOnlyTotalInputs(agg) || !builder.IsEquiJoin(join) {
 		return false
 	}
 

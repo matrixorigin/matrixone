@@ -1,0 +1,54 @@
+drop database if exists agg_pullup_input;
+create database agg_pullup_input;
+use agg_pullup_input;
+create table a(k int, minv bigint);
+insert into a values (1, -7), (2, -9223372036854775808);
+create table b(v int, k int primary key);
+insert into b values (1, 1), (0, 2);
+select mo_ctl('dn', 'flush', 'agg_pullup_input.a');
+➤ mo_ctl(dn, flush, agg_pullup_input.a)[12,-1,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'agg_pullup_input.b');
+➤ mo_ctl(dn, flush, agg_pullup_input.b)[12,-1,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+analyze table a;
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+agg_pullup_input.a  ¦  analyze  ¦  status  ¦  OK
+analyze table b;
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+agg_pullup_input.b  ¦  analyze  ¦  status  ¦  OK
+select d.k, d.s
+from (select k, sum(abs(minv)) as s from a group by k) d
+join b on d.k = b.k where b.v = 1;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Error  ¦  1690  ¦  data out of range: data type int, '-9223372036854775808'
+select d.k, d.s
+from (select k, sum(minv) as s from a group by k) d
+join b on d.k = b.k where b.v = 1;
+➤ k[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  -7
+update a set minv = -9 where k = 2;
+select d.k, d.s
+from (select k, sum(abs(minv)) as s from a group by k) d
+join b on d.k = b.k where b.v = 1;
+➤ k[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  7
+drop database agg_pullup_input;
