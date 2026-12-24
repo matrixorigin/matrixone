@@ -15,6 +15,7 @@
 package defines
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -39,6 +40,46 @@ const (
 func GenTempTableName(sessionID uuid.UUID, dbName, alias string) string {
 	sid := strings.ReplaceAll(sessionID.String(), "-", "")
 	return fmt.Sprintf("%s%s_%s_%s", TempTableNamePrefix, sid, dbName, alias)
+}
+
+// Keep the session and database prefix used by catalog visibility checks.
+// Encode arbitrary service IDs so case folding and underscores are harmless.
+// An empty service produces an invalid owner tag, never a legacy name.
+const tempTableCNTag = "cn$"
+
+func GenTempTableNameForCN(service string, sessionID uuid.UUID, dbName, alias string) string {
+	return GenTempTableName(sessionID, dbName, tempTableCNTag+hex.EncodeToString([]byte(service))+"_"+alias)
+}
+
+// ParseTempTableOwner returns an empty CN for pre-upgrade names. Callers must
+// check the catalog relation kind first: ordinary tables can use this prefix.
+func ParseTempTableOwner(db, name string) (cn string, session uuid.UUID, ok bool) {
+	rest, tagged := strings.CutPrefix(name, TempTableNamePrefix)
+	id, tail, found := strings.Cut(rest, "_")
+	if !tagged || !found || len(id) != 32 || db == "" {
+		return "", uuid.Nil, false
+	}
+	session, err := uuid.Parse(id)
+	if err != nil || session == uuid.Nil {
+		return "", uuid.Nil, false
+	}
+	tail, found = strings.CutPrefix(tail, db+"_")
+	if !found || tail == "" {
+		return "", uuid.Nil, false
+	}
+	owner, tagged := strings.CutPrefix(tail, tempTableCNTag)
+	if !tagged {
+		return "", session, true
+	}
+	encoded, alias, found := strings.Cut(owner, "_")
+	if !found || encoded == "" || alias == "" {
+		return "", uuid.Nil, false
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return "", uuid.Nil, false
+	}
+	return string(raw), session, true
 }
 
 // IsTempTableName reports whether the given name belongs to a session temporary

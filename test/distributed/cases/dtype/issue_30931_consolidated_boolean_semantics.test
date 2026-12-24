@@ -28,6 +28,22 @@ select id, if(b, 1, 0) as if_col from bt order by id;
 select id, b + 0 as col_num from bt order by id;
 drop table bt;
 
+-- Constant JSON conditions must select the same arm during lazy folding (#33507).
+select if(cast('true' as json), 1, 0) as if_json, case when cast('true' as json) then 1 else 0 end as case_json;
+select case when cast('true' as json) then 1 else 0 end as case_json;
+select case when cast('0' as json) then 1 else 0 end as case_zero, case when cast('1' as json) then 1 else 0 end as case_one, case when cast('false' as json) then 1 else 0 end as case_false;
+select case when cast('"a"' as json) then 1 else 0 end as case_text, case when cast('"true"' as json) then 1 else 0 end as case_quoted, case when cast('"2tail"' as json) then 1 else 0 end as case_prefix;
+select case when cast('null' as json) then 1 else 0 end as case_json_null, case when cast(null as json) then 1 else 0 end as case_sql_null;
+select case when cast('0' as json) then 2 when cast('true' as json) then 1 end as later_arm;
+prepare bool_literal from 'select case when cast(''true'' as json) then 1 else 0 end as case_json';
+execute bool_literal;
+execute bool_literal;
+deallocate prepare bool_literal;
+prepare bool_false from 'select if(cast(''false'' as json), 1, 0) as if_json, case when cast(''false'' as json) then 1 else 0 end as case_json';
+execute bool_false;
+execute bool_false;
+deallocate prepare bool_false;
+
 -- ======== JSON scalar conditions (#30932) ========
 -- Row order defines the reference vector 0,1,1,0,1,0,0 for IF and CASE WHEN,
 -- distinguishing the JSON null scalar (row 6) from a SQL NULL value (row 7).

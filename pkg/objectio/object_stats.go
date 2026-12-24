@@ -49,6 +49,9 @@ const (
 	ObjectFlag_Sorted
 	ObjectFlag_CNCreated
 	ObjectFlag_CNDeleted
+	// ObjectFlag_KeyRuns is set only on the copies a scan makes of its objects,
+	// never stored: see engine.KeyRunReader.
+	ObjectFlag_KeyRuns
 )
 
 var ZeroObjectStats ObjectStats

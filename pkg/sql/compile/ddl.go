@@ -134,6 +134,17 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 	if err := c.e.Create(ctx, dbName, c.proc.GetTxnOperator()); err != nil {
 		return err
 	}
+	if batch := SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && !needSkipDbs[dbName] && datType != catalog.SystemDBTypeSubscription {
+		db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		dbID, err := strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
+		if err != nil {
+			return err
+		}
+		batch.RecordCreatedDatabase(dbID)
+	}
 	if createDatabase.Defaults != nil {
 		if err := plan2.RequireDatabaseDefaults(ctx, c.proc.GetService()); err != nil {
 			return err
@@ -1395,13 +1406,13 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				for _, def := range indexInfo.IndexTables {
 					orig := def.Name
 					if !defines.IsTempTableName(orig) {
-						def.Name = defines.GenTempTableName(c.proc.Base.SessionInfo.SessionId, tmpDb, orig)
+						def.Name = defines.GenTempTableNameForCN(c.proc.GetService(), c.proc.Base.SessionInfo.SessionId, tmpDb, orig)
 					}
 					def.TableType = catalog.SystemTemporaryTable
 					def.IsTemporary = true
 					indexNameMap[orig] = def.Name
 				}
-				stage := &temporaryDDLSession{Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
+				stage := &temporaryDDLSession{service: c.proc.GetService(), Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
 					aliases: make(map[temporaryTableAlias]string, len(indexNameMap))}
 				for alias, name := range indexNameMap {
 					stage.AddTempIndexTable(tmpDb, alias, name)
@@ -1769,6 +1780,26 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				}
 				if err != nil {
 					return err
+				}
+			}
+
+			if !isTemp && !needSkipDbs[dbName] && newName != "" && newName != oldName &&
+				isRelationSchemaEvolved(c.proc.Ctx, rel, qry.TableDef) {
+				accountID, accErr := defines.GetAccountId(c.proc.Ctx)
+				if accErr != nil {
+					return accErr
+				}
+				logicalID := plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
+				if logicalID == 0 {
+					logicalID = plan2.SnapshotTableID(qry.TableDef)
+				}
+				s.renamedEvolvedTarget = &SchemaEvolutionTarget{
+					AccountID:  accountID,
+					DatabaseID: did,
+					Database:   dbName,
+					Table:      newName,
+					LogicalID:  logicalID,
+					PhysicalID: tid,
 				}
 			}
 
@@ -2872,7 +2903,7 @@ func physicalTemporaryTableName(proc *process.Process, dbName, alias string) str
 	if names, ok := proc.GetSession().(interface{ TemporaryTableName(string, string) string }); ok {
 		return names.TemporaryTableName(dbName, alias)
 	}
-	return defines.GenTempTableName(proc.Base.SessionInfo.SessionId, dbName, alias)
+	return defines.GenTempTableNameForCN(proc.GetService(), proc.Base.SessionInfo.SessionId, dbName, alias)
 }
 
 // temporaryIndexTableName keeps independently-created temporary indexes in
@@ -3327,13 +3358,14 @@ func (s *Scope) CreateView(c *Compile) error {
 		}
 	}
 
-	if err = lockMoTable(c, dbName, viewName, lock.LockMode_Exclusive); err != nil {
-		getLogger(s.Proc.GetService()).Info("createView",
-			zap.String("databaseName", c.db),
-			zap.String("viewName", qry.GetTableDef().GetName()),
-			zap.Error(err),
-		)
-		return err
+	lockNames := []string{viewName}
+	if qry.GetTableDef().GetViewSql() != nil && !needSkipDbs[dbName] {
+		lockNames = SchemaEvolutionMemberLockNames(lockNames)
+	}
+	for _, name := range lockNames {
+		if err = lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
+			return err
+		}
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
@@ -3361,9 +3393,11 @@ func (s *Scope) CreateView(c *Compile) error {
 		return err
 	}
 	if oldRelationID != 0 {
-		return c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID)
+		if err = c.refreshViewsAfterRelationMutation(dbName, viewName, oldRelationID, oldLogicalID); err != nil {
+			return err
+		}
 	}
-	return nil
+	return checkCreateViewSchemaEvolution(c, dbSource, dbName, viewName)
 }
 
 var checkIndexInitializable = func(dbName string, tblName string) bool {
@@ -3423,7 +3457,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 				idx.IndexTableName = renamed
 			}
 		}
-		stage := &temporaryDDLSession{Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
+		stage := &temporaryDDLSession{service: c.proc.GetService(), Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
 			aliases: make(map[temporaryTableAlias]string, len(indexNameMap))}
 		for alias, name := range indexNameMap {
 			stage.AddTempIndexTable(qry.Database, alias, name)
@@ -5635,6 +5669,9 @@ func (s *Scope) TableClone(c *Compile) error {
 	if err := s.RestoreTable(c, clonePlan); err != nil {
 		return err
 	}
+	if err := checkClonedEvolvedTable(c, clonePlan); err != nil {
+		return err
+	}
 	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
 		source := clonePlan.GetSrcTableDef()
 		receipt.SourcePhysicalID = source.GetTblId()
@@ -5654,8 +5691,9 @@ func (s *Scope) TableClone(c *Compile) error {
 //     seed with `DELETE … WHERE TRUE` (a content delete that keeps the table
 //     and its id — NOT truncate, which re-creates the table);
 //  3. s.Run(c): clone the main table + index hidden tables (append onto empty);
-//  4. re-register each index's CDC startFromNow=true with a PLUGIN-PROVIDED
-//     InitSQL. For a vector index that InitSQL is `ALTER … REINDEX … FORCE_SYNC`,
+//  4. re-register each index's CDC with the plugin's start policy and
+//     InitSQL. Classic fulltext clears copied postings and starts at zero.
+//     For a vector index that InitSQL is `ALTER … REINDEX … FORCE_SYNC`,
 //     so the CDC's first iteration runs the reindex in its own post-commit txn —
 //     rebuilding the model from the committed cloned rows and re-arming the CDC
 //     at the post-clone watermark. Running it as InitSQL (not inline in this
@@ -5730,9 +5768,10 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		return err
 	}
 
-	// 4. group plugin indexes, then re-register each index's CDC startFromNow=true
+	// 4. group plugin indexes, then re-register each index's CDC
 	//    with a plugin-provided InitSQL (vector: ALTER REINDEX … FORCE_SYNC;
-	//    fulltext: "" — none). tblId comes from CreateTable's tableDef.
+	//    classic fulltext: clear copied postings before the initial snapshot).
+	//    tblId comes from CreateTable's tableDef.
 	multiTableIndexes := make(map[string]*MultiTableIndex)
 	for _, idx := range tableDef.GetIndexes() {
 		valid, err := checkValidIndexCdcByIndexdef(idx)

@@ -230,6 +230,24 @@ func (group *Group) hashMode() (mtyp int32, keyWidth int32, nullable bool) {
 	return mtyp, keyWidth, nullable
 }
 
+// A private final group can use the tag-bearing cell without changing
+// PartialHashMode, the merge protocol, or any output vector.
+func (group *Group) useNullableCells() bool {
+	if !group.NeedEval || group.AnyDistinctAgg() || group.ctr.mtyp != HStr || !group.ctr.keyNullable || group.ProducesGroupingSets() ||
+		len(group.GroupByHashKey) != 0 || group.MembershipThreshold != 0 || group.SortRollup || len(group.GroupBy) == 0 {
+		return false
+	}
+	width := 0
+	for _, expr := range group.GroupBy {
+		id := types.T(expr.Typ.Id)
+		if !id.IsInteger() || id.FixedLength() <= 0 || id.FixedLength() > 8-width {
+			return false
+		}
+		width += id.FixedLength()
+	}
+	return true
+}
+
 func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	needMakeAggArg := true
 	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
@@ -264,6 +282,7 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 			}
 		}
 		group.ctr.mtyp, group.ctr.keyWidth, group.ctr.keyNullable = group.hashMode()
+		group.ctr.nullableCells = group.useNullableCells()
 
 		// create group by evaluate
 		group.ctr.groupByEvaluate.Free()
@@ -484,6 +503,11 @@ func (group *Group) Call(
 				}
 			}
 
+			group.ctr.skippedGroups = 0
+			if child, ok := group.GetChildren(0).(colexec.SkippedGroupCounter); ok {
+				group.ctr.skippedGroups = child.TakeSkippedGroups()
+			}
+
 			// build one batch.
 			var needSpill bool
 			input := r.Batch
@@ -631,6 +655,9 @@ func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, has
 	if ctr.portableStringGroups {
 		return hashmap.PreviewStringGroups(hr.TxnItr, keys[0], start, count, hashes, hr.Hash.GroupCount(), ctr.existingStringGroup, &hr.insertPlan)
 	}
+	if ctr.nullableCells {
+		return hashmap.PreviewNullableGroups(hr.TxnItr, start, count, keys, hr.Hash.GroupCount(), &hr.insertPlan)
+	}
 	return hr.TxnItr.PreviewInsert(start, count, keys, hr.Hash.GroupCount(), &hr.insertPlan)
 }
 
@@ -723,6 +750,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64
+		// skippedCounted: this hash table knows the groups skipped up to here.
+		// One that is built within the batch, after a spill, does not.
+		skippedCounted := false
 		compactEligible := !group.ctr.portableStringGroups && !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -748,6 +778,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			for {
 				err = nil
 				if group.ctr.hr.IsEmpty() {
+					skippedCounted = false
 					err = group.ctr.buildInputHashTable(proc.Ctx, group.OpAnalyzer)
 					if err == nil {
 						hashBytesBefore = group.ctr.hr.Hash.Size()
@@ -825,6 +856,12 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					group.ctr.cancelGroupByPreflights()
 				}
 				if err == nil {
+					if skipped := group.ctr.skippedGroups; skipped > 0 && !skippedCounted {
+						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok {
+							h.AddSkippedGroups(skipped)
+						}
+						skippedCounted = true
+					}
 					vals, more, insertErr := group.ctr.commitGroupByChunk(
 						group.ctr.groupByEvaluate.Vec, i, n, preview)
 					if insertErr != nil {
@@ -910,7 +947,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// records. Use the existing chunk check between normal-sized input
 		// boundaries: growth and the hard ledger still check every allocation.
 		refresh := uint64(bat.RowCount()) >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
-		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh)
+		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh, group.NeedEval)
 		if err != nil {
 			return false, err
 		}
@@ -924,7 +961,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					proc, group.OpAnalyzer); err != nil {
 					return false, err
 				}
-				needSpill, err = group.ctr.shouldSpill(group.OpAnalyzer)
+				needSpill, err = group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, true, group.NeedEval)
 				if err != nil {
 					return false, err
 				}
@@ -1103,7 +1140,7 @@ func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) e
 	if err := ctr.hr.BuildHashTable(
 		ctx, ctr.mp,
 		false,
-		ctr.mtyp == HStr,
+		ctr.mtyp == HStr && !ctr.nullableCells,
 		ctr.keyNullable,
 		preAllocated,
 		directIndex,
@@ -1264,7 +1301,7 @@ func (ctr *container) boundedSpillReloadPreAlloc(bucketRows int64) uint64 {
 	available := uint64(ctr.spillMem - used)
 	estimate := hashtable.EstimateInt64HashMapSize
 	initial := hashtable.Int64HashMapInitialAllocationBytes()
-	if ctr.mtyp == HStr {
+	if ctr.mtyp == HStr && !ctr.nullableCells {
 		estimate = hashtable.EstimateStringHashMapSize
 		initial = hashtable.StringHashMapInitialAllocationBytes()
 	}
@@ -1497,4 +1534,44 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	res := vm.NewCallResult()
 	res.Batch = batch
 	return res, hasMore, nil
+}
+
+// ReadsWholeInput implements vm.WholeInputReader for these aggregates over all
+// rows; without a GROUP BY there is one group, so nothing is spilled or returned
+// before the end:
+//   - COUNT adds the number of rows, which is the same in any batches.
+//   - SUM of DECIMAL up to 38 digits adds integers in a type with at least 22 more digits than the
+//     argument, so no partial sum overflows and their order does not matter.
+//
+// Nothing else is proven. A SUM of floats, for example, first adds up each batch by
+// itself, and so depends on the batches.
+func (group *Group) ReadsWholeInput(child int) bool {
+	if child != 0 || group.SortRollup || group.DynamicGrouping || len(group.GroupBy) != 0 {
+		return false
+	}
+	var all []*plan.Expr // together, as the memory for a batch is that of all
+	for i := range group.Aggs {
+		agg := &group.Aggs[i]
+		args := agg.GetArgExpressions()
+		all = append(all, args...)
+		if agg.IsDistinct() {
+			return false
+		}
+		switch agg.GetAggID() {
+		case aggexec.AggIdOfCountStar, aggexec.AggIdOfCountColumn:
+		case aggexec.AggIdOfSum:
+			if len(args) != 1 {
+				return false
+			}
+			// typeswitch:partial a DECIMAL256 argument leaves a partial sum fewer spare digits
+			switch types.T(args[0].Typ.Id) {
+			case types.T_decimal64, types.T_decimal128:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(group.Aggs) > 0 && colexec.CanRegroupRows(all)
 }

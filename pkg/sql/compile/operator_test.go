@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2161,4 +2162,114 @@ func TestPreInsertEstimatedRowsAreOnlyBoundedPrefetchHints(t *testing.T) {
 			require.Equal(t, tc.want, op.EstimatedRowCount)
 		})
 	}
+}
+
+// A null-aware ANTI LoopJoin keeps its flag in every parallel copy and across
+// the remote encoding; a lost flag would make a copy count UNKNOWN as no match.
+func TestLoopJoinNullAwareSurvivesDupAndRemote(t *testing.T) {
+	node := &plan.Node{
+		NodeType:      plan.Node_JOIN,
+		JoinType:      plan.Node_ANTI,
+		NullAwareList: true,
+		ProjectList:   []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		SendMsgList:   []plan.MsgHeader{{MsgTag: 1, MsgType: int32(message.MsgJoinMap)}},
+		OnList:        []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)},
+	}
+	op := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer op.Release()
+	require.True(t, op.NullAware)
+	copied := dupOperator(op, 1, 2).(*loopjoin.LoopJoin)
+	defer copied.Release()
+	require.True(t, copied.NullAware)
+	_, instruction, err := convertToPipelineInstruction(copied, nil, nil, 0)
+	require.NoError(t, err)
+	bytes, err := instruction.Marshal()
+	require.NoError(t, err)
+	var decoded pipeline.Instruction
+	require.NoError(t, decoded.Unmarshal(bytes))
+	decodedOp, err := convertToVmOperator(&decoded, nil, nil)
+	require.NoError(t, err)
+	roundtrip := decodedOp.(*loopjoin.LoopJoin)
+	defer roundtrip.Release()
+	require.True(t, roundtrip.NullAware)
+
+	node.NullAwareList = false
+	plain := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer plain.Release()
+	require.False(t, plain.NullAware)
+}
+
+// The null-aware fields of a NOT IN hash join, its build and the list's
+// shuffle survive parallel copies and the remote encoding, and the copies of
+// one local shuffle join share one ListFacts per generation.
+func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
+	join := hashjoin.NewArgument()
+	join.JoinType = plan.Node_ANTI
+	join.IsRightJoin = true
+	join.IsShuffle = true
+	join.ShuffleIdx = -1
+	join.NullAwareOuter, join.NullAwareList = true, true
+	join.EqConds = [][]*plan.Expr{{}, {}}
+	dupCtx := newOperatorDupContext()
+	j1 := dupOperatorWithContext(join, 0, 2, dupCtx).(*hashjoin.HashJoin)
+	j2 := dupOperatorWithContext(join, 1, 2, dupCtx).(*hashjoin.HashJoin)
+	require.True(t, j1.NullAwareOuter && j1.NullAwareList && j2.NullAwareOuter && j2.NullAwareList)
+	require.NotNil(t, j1.Facts)
+	require.Same(t, j1.Facts, j2.Facts)
+	require.NotSame(t, j1.Facts, dupOperatorWithContext(join, 0, 2, newOperatorDupContext()).(*hashjoin.HashJoin).Facts)
+	join.NullAwareOuter = false
+	require.Nil(t, dupOperatorWithContext(join, 0, 2, newOperatorDupContext()).(*hashjoin.HashJoin).Facts,
+		"only an unproven outer key needs the shared facts")
+
+	build := hashbuild.NewArgument()
+	build.NullAwareOuter, build.TrackNullKeys = true, true
+	b1 := dupOperator(build, 0, 1).(*hashbuild.HashBuild)
+	require.True(t, b1.NullAwareOuter && b1.TrackNullKeys)
+
+	shuf := shuffle.NewArgument()
+	shuf.BucketNum = 2
+	shuf.CopyNullKey, shuf.SendRowMark = true, true
+	s1 := dupOperatorWithContext(shuf, 0, 2, newOperatorDupContext()).(*shuffle.Shuffle)
+	require.True(t, s1.CopyNullKey && s1.SendRowMark)
+
+	_, in, err := convertToPipelineInstruction(s1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.Shuffle.CopyNullKey && in.Shuffle.SendRowMark)
+	_, in, err = convertToPipelineInstruction(b1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.HashBuild.NullAwareOuter)
+	j1.NullAwareOuter = true
+	_, in, err = convertToPipelineInstruction(j1, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, in.HashJoin.NullAwareOuter && in.HashJoin.NullAwareList)
+	decoded, err := convertToVmOperator(in, nil, nil)
+	require.NoError(t, err)
+	dj := decoded.(*hashjoin.HashJoin)
+	require.True(t, dj.NullAwareOuter && dj.NullAwareList)
+	dj.Release()
+}
+
+// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
+// when its list key is unproven, or its outer key is unproven and a bucket
+// runs on another CN; the plan node itself keeps the facts.
+func TestNullAwareStaysPlainOnReuse(t *testing.T) {
+	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
+	for _, tc := range []struct {
+		outer, list, reuse, remote, plain bool
+	}{
+		{false, true, true, false, true},
+		{true, false, true, true, true},
+		{true, false, true, false, false},
+		{true, true, false, true, false},
+		{false, false, true, true, false},
+	} {
+		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
+		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
+	}
+	node.NullAwareOuter, node.NullAwareList = true, true
+	plain := plainNullAwareJoin(node)
+	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
+	require.True(t, node.NullAwareOuter && node.NullAwareList)
+	node.IsRightJoin = false
+	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
 }

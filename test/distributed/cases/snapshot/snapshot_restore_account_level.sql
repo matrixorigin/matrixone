@@ -443,8 +443,8 @@ select count(*) from snapshot_read.students;
 -- @session
 
 
-drop account test_account;
 drop snapshot snapshot_01;
+drop account test_account;
 
 
 -- sys account restore normal account to newAccount
@@ -609,9 +609,9 @@ select count(*) from snapshot_read.users;
 select count(*) from snapshot_read.students;
 -- @session
 
+drop snapshot snapshot_01;
 drop account test_account;
 drop account test_account_01;
-drop snapshot snapshot_01;
 -- @ignore:1
 show snapshots;
 

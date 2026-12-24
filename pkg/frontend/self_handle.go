@@ -28,7 +28,12 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	if err != nil {
 		return stats, err
 	}
-	defer finishRunSQL()
+	defer func() {
+		cause := finishRunSQL()
+		if moerr.MustRollbackTxn(cause) && moerr.FindTxnUnknown(err) == nil && !moerr.MustRollbackTxn(err) {
+			err = cause
+		}
+	}()
 	ses.EnterFPrint(FPExecInFrontEnd)
 	defer ses.ExitFPrint(FPExecInFrontEnd)
 	//check transaction states
@@ -261,6 +266,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		defer ses.ExitFPrint(FPReset)
 		err = handleReset(ses, execCtx, st)
 		if err != nil {
+			return
+		}
+	case *tree.Do:
+		if err = executeDo(ses, execCtx, st); err != nil {
 			return
 		}
 	case *tree.SetVar:
@@ -813,42 +822,49 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	return
 }
 
-func enterFrontendRunSQL(ses *Session, execCtx *ExecCtx) (func(), error) {
+func enterFrontendRunSQL(ses *Session, execCtx *ExecCtx) (func() error, error) {
 	if ses == nil || execCtx == nil {
-		return func() {}, nil
+		return func() error { return nil }, nil
 	}
 	txnHandler := ses.GetTxnHandler()
 	if txnHandler == nil {
-		return func() {}, nil
+		return func() error { return nil }, nil
 	}
 	txnOp := txnHandler.GetTxn()
 	if txnOp == nil {
-		return func() {}, nil
+		return func() error { return nil }, nil
 	}
 	sqlText := execCtx.sqlOfStmt
 	if sqlText == "" {
 		sqlText = ses.GetSql()
 	}
-	ctx := execCtx.reqCtx
+	parent := execCtx.reqCtx
+	ctx := parent
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, cancel := context.WithCancel(ctx)
-	token, err := client.TryEnterRunSqlWithTokenAndSQL(txnOp, cancel, sqlText)
+	statementCtx, cancel := context.WithCancelCause(ctx)
+	token, err := client.TryEnterRunSqlWithTokenAndSQLCause(txnOp, cancel, sqlText)
 	if err != nil {
-		cancel()
-		return func() {}, err
+		cancel(err)
+		return func() error { return nil }, err
 	}
 	// Legacy TxnOperator implementations may use zero as an opaque/no-op token.
 	// Preserve the pre-admission-API session bookkeeping contract for them.
 	if token != 0 {
 		ses.pushRunSQLToken(token)
 	}
-	return func() {
-		txnOp.ExitRunSqlWithToken(token)
+	execCtx.reqCtx = statementCtx
+	return func() error {
+		execCtx.reqCtx = parent
+		cause := client.ExitRunSQLWithCause(txnOp, token, false)
 		if token != 0 {
 			ses.popRunSQLToken()
 		}
-		cancel()
+		cancel(cause)
+		if cause != nil {
+			return cause
+		}
+		return context.Cause(statementCtx)
 	}, nil
 }

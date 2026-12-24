@@ -56,6 +56,11 @@ var kAlwaysFalseExpr = &plan.Expr{
 	},
 }
 
+// StoredProcedureVariablePrefix distinguishes bare procedure locals from
+// @user variables in plan.VarRef and the process variable resolvers. Reserve
+// this internal name when binding explicit variables, including quoted names.
+const StoredProcedureVariablePrefix = "\x00sp:"
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	leaveBinding, bindErr := enterViewSchemaBinding(b.GetContext())
 	if bindErr != nil {
@@ -181,38 +186,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		// check existence
-		if b.GetContext() != nil && b.GetContext().Value(defines.InSp{}) != nil && b.GetContext().Value(defines.InSp{}).(bool) {
-			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
-				for i := len(*tmpScope) - 1; i >= 0; i-- {
-					curScope := (*tmpScope)[i]
-					if _, ok := curScope[name]; ok {
-						typ := types.T_text.ToType()
-						expr = &Expr{
-							Typ: makePlan2Type(&typ),
-							Expr: &plan.Expr_V{
-								V: &plan.VarRef{
-									Name:   name,
-									System: false,
-									Global: false,
-								},
-							},
-						}
-						if typeScopeOK && typeScopes != nil && i < len(*typeScopes) {
-							if targetType, ok := (*typeScopes)[i][name]; ok {
-								expr, err = appendCastBeforeExpr(b.GetContext(), expr, targetType)
-							}
-							if err != nil {
-								return nil, err
-							}
-						}
-						err = nil
-						return
+		if exprImpl.NumParts == 1 && !exprImpl.Star {
+			ctx := b.GetContext()
+			name := strings.ToLower(exprImpl.ColName())
+			if scope := storedProcedureVariableScope(ctx, name); scope >= 0 {
+				typ := types.T_text.ToType()
+				expr = &Expr{
+					Typ:  makePlan2Type(&typ),
+					Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
+				}
+				typeScopes, ok := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+				if ok && typeScopes != nil && scope < len(*typeScopes) {
+					if targetType, ok := (*typeScopes)[scope][name]; ok {
+						return appendCastBeforeExpr(ctx, expr, targetType)
 					}
 				}
+				return expr, nil
 			}
 		}
 		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
@@ -416,7 +405,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if b.builder != nil {
 			var rewritten bool
-			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, typ)
+			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, typ, true)
 			if err != nil {
 				return
 			}
@@ -516,6 +505,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				},
 			},
 		}, nil
+	case *tree.DefaultFunc:
+		if exprImpl.Col == nil {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "invalid argument to DEFAULT function")
+		}
+		expr, err = b.impl.BindDefaultFunc(exprImpl.Col, depth)
+		if err != nil {
+			return nil, err
+		}
+		return b.bindMySQLSpecialValue(expr)
 	case *tree.UpdateVal:
 		return &Expr{
 			Expr: &plan.Expr_Lit{
@@ -717,6 +715,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 }
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+	if strings.HasPrefix(astExpr.Name, StoredProcedureVariablePrefix) {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "invalid variable name")
+	}
 	typ := types.T_text.ToType()
 	var boundStringDomain uint32
 	var nonStringNull bool
@@ -1094,60 +1095,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 	}
 
-	preserveSpecialValue := typ != nil && b.mysqlSpecialTargetType != nil &&
-		((isEnumPlanType(typ) && isEnumPlanType(b.mysqlSpecialTargetType)) ||
-			(isSetPlanType(typ) && isSetPlanType(b.mysqlSpecialTargetType) &&
-				typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues))
-	// ENUM and SET have distinct storage and display representations. Keep their
-	// display value by default. Numeric and bitwise expression binders explicitly
-	// enable raw storage binding so they follow MySQL's numeric semantics.
-	_, physicalMySQLSpecialRef := b.ctx.physicalMySQLSpecialRefs[astExpr]
-	if !b.bindRawMySQLSpecialType && !physicalMySQLSpecialRef && !preserveSpecialValue && isEnumOrSetPlanType(typ) {
-		if err != nil {
-			errutil.ReportError(b.GetContext(), err)
-			return
-		}
-		// Keep correlation depth on the wrapped reference so an outer
-		// ENUM/SET column resolves through the outer scope instead of
-		// leaking a plain column reference into the subquery scope (#31568).
-		refRelPos, refColPos := relPos, colPos
-		if aggRelPos, aggColPos, ok := b.correlatedFullGroupByAggregateRef(relPos, colPos, col, typ); ok {
-			refRelPos, refColPos = aggRelPos, aggColPos
-		}
-		ref := &Expr{
-			Typ: *typ,
-			Expr: &plan.Expr_Corr{
-				Corr: &plan.CorrColRef{
-					RelPos: refRelPos,
-					ColPos: refColPos,
-					Depth:  depth,
-				},
-			},
-		}
-		if depth == 0 {
-			ref.Expr = &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: relPos,
-					ColPos: colPos,
-					Name:   col,
-				},
-			}
-		}
-		if virtualRead != nil {
-			ref = virtualRead
-		}
-		return makeEnumOrSetDisplayValue(b.GetContext(), ref)
-	}
-
 	if colPos != NotFound {
-		if virtualRead != nil {
-			return virtualRead, nil
-		}
 		expr = &plan.Expr{
 			Typ: *typ,
 		}
 
-		if depth == 0 {
+		if virtualRead != nil {
+			expr = virtualRead
+		} else if depth == 0 {
 			expr.Expr = &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: relPos,
@@ -1170,8 +1125,12 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
+			return
 		}
-		return
+		if _, physical := b.ctx.physicalMySQLSpecialRefs[astExpr]; physical {
+			return expr, nil
+		}
+		return b.bindMySQLSpecialValue(expr)
 	}
 
 	parent := b.ctx.parentQuery()
@@ -1392,13 +1351,22 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
 	zeroScalarValidationSpecial := b.builder.zeroScalarValidationSpecialGeneration
+	// Only the direct SELECT list of EXISTS can discard a call. A DISTINCT
+	// with OFFSET can consume its values to determine whether a row survives.
+	bindExists := func(sel *tree.Select) {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && astExpr.Exists {
+			subCtx.discardSQLUDFProjection = !clause.Distinct || sel.Limit == nil || sel.Limit.Offset == nil
+		}
+	}
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
+		bindExists(subquery.Select)
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
 		if err != nil {
 			return nil, err
 		}
 	case *tree.Select:
+		bindExists(subquery)
 		nodeID, err = b.builder.bindSelect(subquery, subCtx, false)
 		if err != nil {
 			return nil, err
@@ -1830,6 +1798,8 @@ type numericAstTypeScan struct {
 	hasVar         bool
 	hasUnknown     bool
 	incompatible   bool
+	// enumColumn is set for a column of type ENUM.
+	enumColumn bool
 }
 
 func (s numericAstTypeScan) merge(other numericAstTypeScan) numericAstTypeScan {
@@ -1861,7 +1831,7 @@ func numericAstTypedOperand(typ Type) numericAstTypeScan {
 		return numericAstTypeScan{temporalHints: []Type{makePlan2Type(&hint)}}
 	}
 	if !makeTypeByPlan2Type(typ).IsNumeric() {
-		return numericAstTypeScan{incompatible: true}
+		return numericAstTypeScan{incompatible: true, enumColumn: oid == types.T_enum}
 	}
 	return numericAstTypeScan{strong: []Type{typ}}
 }
@@ -2049,6 +2019,20 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 		right, err := b.numericAstTypesInternalWithHint(expr.Right, depth, resolveColumn, hint)
 		if err != nil {
 			return numericAstTypeScan{}, err
+		}
+		if expr.Op == tree.INTEGER_DIV {
+			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
+			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
+			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
+			// A string value with a whole number is exact as well.
+			leftEnum := left.enumColumn && isColumnAst(expr.Left)
+			rightEnum := right.enumColumn && isColumnAst(expr.Right)
+			if leftEnum {
+				left, right = bigint, b.wholeNumberStringAsDecimal(expr.Right, right)
+			}
+			if rightEnum {
+				left, right = b.wholeNumberStringAsDecimal(expr.Left, left), bigint
+			}
 		}
 		return left.merge(right), nil
 	case *tree.UnaryExpr:
@@ -2926,6 +2910,63 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 	return Type{}, false
 }
 
+func (b *baseBinder) defaultFuncColumnType(astExpr *tree.UnresolvedName) (Type, bool) {
+	if astExpr == nil {
+		return Type{}, false
+	}
+	if b.ctx == nil {
+		if typ, ok := b.numericColumnTypeForPersistedExpressionBinder(astExpr); ok {
+			return typ, true
+		}
+	} else {
+		ctx := b.ctx
+		for ctx != nil {
+			if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
+				return typ, found
+			}
+			ctx = ctx.parentQuery()
+		}
+	}
+	provider, ok := b.impl.(interface {
+		defaultFuncTableDef() *TableDef
+	})
+	if !ok {
+		return Type{}, false
+	}
+	td := provider.defaultFuncTableDef()
+	if td == nil {
+		return Type{}, false
+	}
+	lowerCaseTableNames := int64(1)
+	if b.ctx != nil {
+		lowerCaseTableNames = b.ctx.lower
+	} else if b.builder != nil && b.builder.compCtx != nil {
+		lowerCaseTableNames = b.builder.compCtx.GetLowerCaseTableNames()
+	}
+	if err := validateInsertColumnQualifiers(b.GetContext(), []*tree.UnresolvedName{astExpr},
+		td.DbName, td.Name, lowerCaseTableNames); err != nil {
+		return Type{}, false
+	}
+	colName := astExpr.ColName()
+	var colDef *plan.ColDef
+	if td.Name2ColIndex != nil {
+		if idx, ok := td.Name2ColIndex[colName]; ok && int(idx) < len(td.Cols) {
+			colDef = td.Cols[idx]
+		}
+	} else {
+		for _, c := range td.Cols {
+			if c != nil && strings.EqualFold(c.Name, colName) {
+				colDef = c
+				break
+			}
+		}
+	}
+	if colDef == nil || colDef.Hidden {
+		return Type{}, false
+	}
+	return colDef.Typ, true
+}
+
 // numericColumnTypeForPersistedExpressionBinder resolves a column's declared
 // type for the display-opt-in persisted-expression binder (CHECK constraints
 // and generated columns), which binds without a BindContext but carries the
@@ -3438,6 +3479,7 @@ func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int3
 }
 
 func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
+	b.builder.quantifiedSubqueries++
 	left, err := b.useStoredMySQLSpecialTypesForNumericSubquery(left, right)
 	if err != nil {
 		return nil, err
@@ -3616,12 +3658,60 @@ func mysqlSpecialTypeInExprs(b *baseBinder, exprs []tree.Expr) bool {
 }
 
 func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
-	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
-	if !ok {
-		return false
+	switch v := unwrapParenExpr(expr).(type) {
+	case *tree.UnresolvedName:
+		typ, ok := b.numericColumnType(v)
+		return ok && isEnumOrSetPlanType(&typ)
+	case *tree.DefaultFunc:
+		if v.Col == nil {
+			return false
+		}
+		typ, ok := b.defaultFuncColumnType(v.Col)
+		return ok && isEnumOrSetPlanType(&typ)
 	}
-	typ, ok := b.numericColumnType(name)
-	return ok && isEnumOrSetPlanType(&typ)
+	return false
+}
+
+// wholeNumberStringAsDecimal adds the exact type of a string parameter to its
+// scan if the value is a whole number or NULL.
+func (b *baseBinder) wholeNumberStringAsDecimal(expr tree.Expr, scan numericAstTypeScan) numericAstTypeScan {
+	param, ok := unwrapParenExpr(expr).(*tree.ParamExpr)
+	if !ok || !scan.hasStringParam || len(scan.weakDecimals) != 0 {
+		return scan
+	}
+	typ, ok := preparedExactNumericStringType(b.GetContext(), param.Offset-1)
+	if ok && typ.Oid.IsInteger() || preparedStringIsNull(b.GetContext(), param.Offset-1) {
+		number := types.New(types.T_decimal128, 20, 0)
+		scan.weakDecimals = []Type{makePlan2Type(&number)}
+	}
+	return scan
+}
+
+// rejectPreparedEnumDivVariable returns the binding error of DIV for an ENUM and
+// a user variable in a prepared statement. The plan keeps the type that the
+// variable has at PREPARE, so a later value could be rounded before DIV.
+func (b *baseBinder) rejectPreparedEnumDivVariable(name string, args []*Expr) error {
+	if name != "div" || len(args) != 2 || b.builder == nil ||
+		!b.builder.isPrepareStatement && preparedSourceBindings(b.GetContext()) == nil {
+		return nil
+	}
+	for i, arg := range args {
+		if arg == nil || arg.Typ.Id != int32(types.T_enum) && implicitlyCastEnum(arg) == nil {
+			continue
+		}
+		variable := false
+		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil && !e.GetV().System })
+		if variable {
+			argTypes := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
+			return moerr.NewInvalidArg(b.GetContext(), "operator div", argTypes)
+		}
+	}
+	return nil
+}
+
+func isColumnAst(expr tree.Expr) bool {
+	_, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok
 }
 
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {
@@ -3795,6 +3885,16 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Prepared parameters use the canonical JSON function name to preserve
+	// their SQL types. Keep the original spelling on the AST for formatting.
+	switch funcName {
+	case "json_member_of":
+		funcName = function.JsonMemberOfFunctionName
+	case "json_group_array":
+		funcName = "json_arrayagg"
+	case "json_group_object":
+		funcName = "json_objectagg"
+	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
 		return nil, err
@@ -3841,6 +3941,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	}
 	if astExpr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(funcName) {
 		return b.bindGenericFunctionExpr(funcName, astExpr.Exprs, depth)
+	}
+	if funcName == function.JsonMemberOfFunctionName && len(astExpr.Exprs) == 2 {
+		// MEMBER OF chooses stored vs display values for ENUM/SET operands
+		// before binding the arguments. Leave invalid arities to the function checker.
+		cmp := tree.NewComparisonExpr(tree.MEMBER_OF, astExpr.Exprs[0], astExpr.Exprs[1])
+		return b.bindComparisonExpr(cmp, depth, isRoot)
 	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
@@ -4788,22 +4894,25 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 	return expr, nil
 }
 
-func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
-	if ctx == nil || name.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
-		return false
+func storedProcedureVariableScope(ctx context.Context, name string) int {
+	if ctx == nil || ctx.Value(defines.InSp{}) != true {
+		return -1
 	}
 	scopes, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 	if !ok || scopes == nil {
-		return false
+		return -1
 	}
-	variableName := strings.ToLower(name.ColName())
-	found := false
 	for i := len(*scopes) - 1; i >= 0; i-- {
-		if _, found = (*scopes)[i][variableName]; found {
-			break
+		if _, ok := (*scopes)[i][name]; ok {
+			return i
 		}
 	}
-	if !found {
+	return -1
+}
+
+func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
+	variableName := strings.ToLower(name.ColName())
+	if name.NumParts != 1 || storedProcedureVariableScope(ctx, variableName) < 0 {
 		return false
 	}
 	variable := pattern
@@ -4811,7 +4920,7 @@ func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.Unresolved
 		variable = cast.Args[0]
 	}
 	ref := variable.GetV()
-	return ref != nil && !ref.System && !ref.Global && ref.Name == variableName
+	return ref != nil && !ref.System && !ref.Global && ref.Name == StoredProcedureVariablePrefix+variableName
 }
 
 // coerceBoolNumericAggregateArg gives SUM/AVG over a BOOL argument the MySQL
@@ -5140,7 +5249,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 					}
 				}
 			} else {
+				previous := b.conditionalSQLUDFCall
+				if idx > 0 && conditionallyEvaluatesScalarArgument(&plan.ObjectRef{ObjName: name}) {
+					b.conditionalSQLUDFCall = true
+				}
 				expr, err = b.impl.BindExpr(arg, depth, false)
+				b.conditionalSQLUDFCall = previous
 			}
 			b.suppressDefaultValueBindType = previousSuppressDefaultValueBindType
 			b.inetNtoaNumericLiteralContext = previousInetNtoaNumericLiteralContext
@@ -5305,6 +5419,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
 	if rewriteErr != nil {
 		return nil, rewriteErr
+	}
+	if err := b.rejectPreparedEnumDivVariable(name, args); err != nil {
+		return nil, err
 	}
 	var numericInLeft *Expr
 	if b.ctx != nil {
@@ -6481,6 +6598,13 @@ func bindFuncExprImplUdf(
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 			}
 		}
+		// The body may never reference an argument, or a later rewrite may
+		// remove the entire call. Preserve its sources before either happens.
+		if b.builder != nil {
+			if err := b.builder.retainSQLUDFSources(boundArgs); err != nil {
+				return nil, err
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -6518,11 +6642,12 @@ func bindFuncExprImplUdf(
 				return bound(expr)
 			}
 		}
-		if requiresUDFSourceValidation {
+		var unused []*plan.Expr
+		if requiresUDFSourceValidation || len(udfArgs) < len(boundArgs) {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
 				used[arg] = struct{}{}
-				if !queryBody {
+				if !requiresUDFSourceValidation || !queryBody {
 					continue
 				}
 				needsRemap, err := udfArgumentNeedsZeroScalarRemap(b.builder, arg)
@@ -6533,13 +6658,12 @@ func bindFuncExprImplUdf(
 					return nil, moerr.NewNYI(b.GetContext(), "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 				}
 			}
-			var unused []*plan.Expr
 			for _, arg := range boundArgs {
 				if _, ok := used[arg]; !ok {
 					unused = append(unused, arg)
 				}
 			}
-			if len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
+			if requiresUDFSourceValidation && len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
 				sources, err := collectUDFArgumentAuthorizationSources(b.builder, unused, nil)
 				if err != nil {
 					return nil, err
@@ -6554,6 +6678,25 @@ func bindFuncExprImplUdf(
 					b.builder.zeroScalarRetentionGeneration++
 				}
 			}
+		}
+		finishSQLCall := func(expr *plan.Expr) (*plan.Expr, error) {
+			result, err := validateBoundResult(expr)
+			if err != nil {
+				return nil, err
+			}
+			_, project := b.impl.(*ProjectionBinder)
+			if project && b.ctx != nil && b.ctx.discardSQLUDFProjection {
+				// Keep diagnostics and dependencies, but don't let flattening
+				// turn the discarded call's subqueries into executable joins.
+				if err := b.builder.retainSQLUDFSources([]*plan.Expr{result}); err != nil {
+					return nil, err
+				}
+				null := makePlan2NullConstExprWithType()
+				null.Typ = result.Typ
+				null.Typ.NotNullable = false
+				return null, nil
+			}
+			return b.evaluateUnusedSQLUDFArgs(unused, result)
 		}
 		if valueBinder, ok := b.impl.(*DefaultBinder); ok && valueBinder.allowSubquery &&
 			b.builder != nil && b.builder.valuesSubqueryBinding.rows != nil {
@@ -6582,7 +6725,7 @@ func bindFuncExprImplUdf(
 			if err != nil {
 				return nil, err
 			}
-			return validateBoundResult(expr)
+			return finishSQLCall(expr)
 		}
 		query := substmts[0]
 		if valueQuery != nil {
@@ -6593,7 +6736,7 @@ func bindFuncExprImplUdf(
 				if err != nil {
 					return nil, err
 				}
-				return validateBoundResult(expr)
+				return finishSQLCall(expr)
 			}
 			query = valueQuery
 		}
@@ -6601,7 +6744,7 @@ func bindFuncExprImplUdf(
 		if err != nil {
 			return nil, err
 		}
-		return validateBoundResult(expr)
+		return finishSQLCall(expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
@@ -6617,6 +6760,79 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+func (builder *QueryBuilder) retainSQLUDFSources(args []*plan.Expr) error {
+	for _, arg := range args {
+		if !hasSubquery(arg) && arg.GetDependent() == nil {
+			continue
+		}
+		sources, err := collectUDFArgumentAuthorizationSources(builder, args, nil)
+		if err != nil {
+			return err
+		}
+		return builder.retainZeroScalarAuthorizationSources(sources)
+	}
+	return nil
+}
+
+// Use a searched CASE with a total, non-null condition for each omitted
+// argument. IS NULL always returns a boolean, even for a NULL input. Its
+// IS NOT NULL test therefore demands the input without changing the body
+// value, duplicating the body or casting unrelated argument types together.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	var guard *plan.Expr
+	for _, arg := range args {
+		if arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		if sub := arg.GetSub(); sub != nil && b.builder != nil && b.builder.scalarRootZeroNeedsDependent(sub) {
+			continue
+		}
+		// A join would check cardinality even for rows that skip this call
+		// or a conditional branch inside the argument itself.
+		if hasSubquery(arg) {
+			var err error
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			if err != nil {
+				return nil, err
+			}
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	result, err := BindFuncExprImplByPlanExpr(b.GetContext(), "case", []*plan.Expr{guard, body})
+	if err != nil {
+		return nil, err
+	}
+	// Binary provenance can be known at bind time (a literal) or arise at
+	// execution (a parameter or user variable). Only transparent leaf values
+	// need the internal overload.
+	source := plan.GuardedValueSource(body)
+	if source.GetLit().GetIsBin() || source.GetP() != nil || source.GetV() != nil {
+		if err := RequirePersistedProtocolVersion(b.GetContext(), b.GetProcess(), defines.MORPCVersion135); err != nil {
+			return nil, err
+		}
+		result.GetF().Func.Obj = function.EncodeOverloadID(function.CASE, plan.GuardedLiteralCaseOverload)
+	}
+	return result, nil
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is
@@ -9349,8 +9565,12 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
-	return bindFuncExprImplByPlanExpr(
+	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
+	if err == nil && plan.IsGuardedLiteralCase(original) {
+		bound.GetF().Func.Obj = original.Func.Obj
+	}
+	return bound, err
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -9552,7 +9772,9 @@ func bindFuncExprImplByPlanExpr(
 		return datetimeRangeExpr, nil
 	}
 	if strings.EqualFold(name, "inet_ntoa") {
-		normalizeInetNtoaBinaryPlanLiteral(args)
+		if err := normalizeInetNtoaBinaryPlanLiteral(ctx, args); err != nil {
+			return nil, err
+		}
 	}
 	// HEX/BIT literals are stored as raw bytes in a VARCHAR-shaped plan
 	// expression. BIN and CONV treat non-empty values up to eight bytes as
@@ -9567,7 +9789,7 @@ func bindFuncExprImplByPlanExpr(
 	// and materialize the wide case as zero; routing either through the binary
 	// cast would otherwise return an error or turn the empty value into 0.
 	if (name == "bin" || name == "conv") && len(args) > 0 && isBinaryNumericLiteral(args[0]) {
-		literal := args[0].GetLit()
+		literal := plan.NumericLiteralSource(args[0])
 		payloadLen := len(literal.GetSval())
 		switch {
 		case payloadLen == 0:
@@ -9577,7 +9799,10 @@ func bindFuncExprImplByPlanExpr(
 			// A raw HEX/BIT value wider than uint64 evaluates to zero for these
 			// functions in MySQL. The result is independent of the requested
 			// base, so a typed zero is sufficient and avoids a cast error.
-			args[0] = makePlan2Uint64ConstExprWithType(0)
+			args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(0))
+			if err != nil {
+				return nil, err
+			}
 		default:
 			target := types.T_uint64.ToType()
 			if name == "conv" {
@@ -10829,7 +11054,7 @@ func bindFuncExprImplByPlanExpr(
 		// IsBin. Integral seconds retain TIME(0) metadata even when overload
 		// resolution casts them to FLOAT, whose result advertises TIME(6).
 		if len(args) == 3 {
-			if literal := args[2].GetLit(); literal != nil && literal.IsBin {
+			if literal := plan.NumericLiteralSource(args[2]); literal != nil && literal.IsBin {
 				returnType.Scale = 0
 			} else if types.T(args[2].Typ.Id).IsInteger() {
 				returnType.Scale = 0
@@ -11175,6 +11400,10 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if name == "json_objectagg" && idx == 0 && argsType[idx].Oid == types.T_json {
+					// Member names use serialized JSON. An implicit cast would
+					// conflate the JSON string "10" with the number 10.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
 					// Only this value/default boundary needs JSON's serialized document.
 					// An implicit JSON string cast would remove quotes, while a JSON
@@ -14622,7 +14851,7 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 		// arithmetic already gives these literals. Binary introducer strings are
 		// excluded on purpose; they keep ordinary string truthiness.
 		if isBinaryNumericLiteral(expr) {
-			if literal := expr.GetLit(); literal != nil && !literal.Isnull {
+			if literal := plan.NumericLiteralSource(expr); literal != nil && !literal.Isnull {
 				nonzero := false
 				for _, b := range []byte(literal.GetSval()) {
 					if b != 0 {
@@ -14632,7 +14861,8 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 				}
 				// The folded BOOL constant is already the boolean value; the
 				// pending cast must not wrap it again.
-				return makePlan2BoolConstExprWithType(nonzero), true, nil
+				replacement, err := replaceGuardedLiteral(ctx, expr, makePlan2BoolConstExprWithType(nonzero))
+				return replacement, true, err
 			}
 		}
 		// Boolean contracts (WHERE/HAVING/ON predicates, AND/OR/NOT, CASE WHEN,
@@ -15679,11 +15909,26 @@ func isCanonicalStringLiteralCast(expr *plan.Expr) bool {
 		types.T(expr.Typ.Id) == types.T_varchar
 }
 
+// replaceGuardedLiteral substitutes a binder-computed value without dropping
+// the UDF argument evaluations that produce it. The replacement is computed,
+// so it uses an ordinary CASE rather than the literal-provenance overload.
+func replaceGuardedLiteral(ctx context.Context, source, replacement *Expr) (*Expr, error) {
+	if !plan.IsGuardedLiteralCase(source.GetF()) {
+		return replacement, nil
+	}
+	args := source.GetF().Args
+	body, err := replaceGuardedLiteral(ctx, args[1], replacement)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{args[0], body})
+}
+
 func isBinaryNumericLiteral(expr *Expr) bool {
 	if expr == nil {
 		return false
 	}
-	literal := expr.GetLit()
+	literal := plan.NumericLiteralSource(expr)
 	if literal == nil || !literal.IsBin {
 		return false
 	}
@@ -15702,21 +15947,23 @@ func isBinaryNumericLiteral(expr *Expr) bool {
 // value has leading zero bytes. Binary introducer strings are deliberately not
 // included: unlike HEX/BIT literals, they retain ordinary string-prefix
 // semantics in INET_NTOA.
-func normalizeInetNtoaBinaryPlanLiteral(args []*Expr) {
+func normalizeInetNtoaBinaryPlanLiteral(ctx context.Context, args []*Expr) error {
 	if len(args) != 1 || !isBinaryNumericLiteral(args[0]) {
-		return
+		return nil
 	}
-	literal := args[0].GetLit()
+	literal := plan.NumericLiteralSource(args[0])
 	payload := []byte(literal.GetSval())
 	if len(payload) == 0 {
-		return
+		return nil
 	}
 	value := new(big.Int).SetBytes(payload)
+	number := value.Uint64()
 	if value.BitLen() > 64 {
-		args[0] = makePlan2Uint64ConstExprWithType(math.MaxUint64)
-		return
+		number = math.MaxUint64
 	}
-	args[0] = makePlan2Uint64ConstExprWithType(value.Uint64())
+	var err error
+	args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(number))
+	return err
 }
 
 func stripNameConstParens(expr tree.Expr) tree.Expr {
@@ -15786,4 +16033,382 @@ func isUnaryPlusTemporalOperand(expr *Expr) bool {
 		return true
 	}
 	return false
+}
+
+// BindDefaultFunc resolves DEFAULT(col_name) at bind time against catalog column
+// metadata without registering a row-level column reference.
+func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) (*plan.Expr, error) {
+	if astExpr == nil {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "invalid argument to DEFAULT function")
+	}
+	if b.ctx == nil {
+		return nil, moerr.NewBadFieldError(b.GetContext(), astExpr.ColNameOrigin(), "field list")
+	}
+
+	col := astExpr.ColName()
+	table := astExpr.TblName()
+	db := astExpr.DbName()
+	name := semanticAstKey(astExpr)
+
+	colPos := NotFound
+	var resolvedBinding *Binding
+
+	if len(table) == 0 {
+		if binding, ok := b.ctx.bindingByCol[col]; ok {
+			if binding == nil {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+			}
+			resolvedBinding = binding
+			colPos = binding.colIdByName[col]
+		}
+	} else {
+		binding, ambiguous := b.resolveTableBinding(b.ctx, db, table)
+		if ambiguous {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous table reference '%s'", table)
+		}
+		if binding != nil {
+			resolvedBinding = binding
+			colPos = binding.FindColumn(col)
+			if colPos == AmbiguousName {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+			}
+			if colPos == NotFound {
+				return nil, moerr.NewBadFieldError(b.GetContext(), astExpr.ColNameOrigin(), "field list")
+			}
+		}
+	}
+
+	if resolvedBinding == nil || colPos == NotFound {
+		parent := b.ctx.parent
+		for parent != nil && parent.binder == nil {
+			parent = parent.parent
+		}
+		if parent != nil {
+			return parent.binder.BindDefaultFunc(astExpr, depth+1)
+		}
+		return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+	}
+
+	if int(colPos) < len(resolvedBinding.colIsHidden) && resolvedBinding.colIsHidden[colPos] {
+		return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+	}
+
+	displayCol := astExpr.ColNameOrigin()
+	if int(colPos) < len(resolvedBinding.originCols) && resolvedBinding.originCols[colPos] != "" {
+		displayCol = resolvedBinding.originCols[colPos]
+	}
+
+	var proc *process.Process
+	if b.builder != nil && b.builder.compCtx != nil {
+		proc = b.builder.compCtx.GetProcess()
+	}
+
+	if resolvedBinding.virtualTimestampTable != nil && int(colPos) < len(resolvedBinding.virtualTimestampTable.Cols) {
+		return resolveColumnDefaultFuncExpr(
+			b.GetContext(),
+			resolvedBinding.virtualTimestampTable.Cols[colPos],
+			displayCol,
+			resolvedBinding.virtualTimestampTable.DbName,
+			proc,
+		)
+	}
+
+	if resolvedBinding.nodeId >= 0 && b.builder != nil && int(resolvedBinding.nodeId) < len(b.builder.qry.Nodes) {
+		if int(colPos) >= len(resolvedBinding.outputColumnProvenance) {
+			return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+		}
+		prov := resolvedBinding.outputColumnProvenance[colPos]
+		if prov.DefaultFuncField == defaultFuncMissingDefault {
+			return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+		}
+
+		node := b.builder.qry.Nodes[resolvedBinding.nodeId]
+		if node.TableDef != nil {
+			if int(colPos) >= len(node.TableDef.Cols) {
+				return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+			}
+			colDef := node.TableDef.Cols[colPos]
+			if colDef != nil && colDef.Hidden {
+				return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+			}
+			return resolveColumnDefaultFuncExpr(
+				b.GetContext(),
+				colDef,
+				displayCol,
+				node.TableDef.DbName,
+				proc,
+			)
+		}
+
+		hasSource := prov.State == ProvenanceSingleSource && prov.Source != nil
+		// An ordinary projected column retains its declared default (including
+		// NOT NULL without a default). Computed fields and generated values
+		// only acquire a default when a query block materializes them.
+		if !hasSource || (prov.DefaultFuncField != defaultFuncNoField && (prov.Source.Metadata.IsGenerated ||
+			isDefaultFuncExpressionDefault(prov.Source.Metadata.Default, prov.Source.Metadata.Typ))) {
+			switch prov.DefaultFuncField {
+			case defaultFuncNullableField:
+				return typedNullExpr(*resolvedBinding.types[colPos]), nil
+			case defaultFuncStrictStringField:
+				if function.StrictSqlModeForAssignment(proc) {
+					return typedNullExpr(*resolvedBinding.types[colPos]), nil
+				}
+				fallthrough
+			case defaultFuncNotNullField:
+				if expr, ok := implicitGeneratedColFillExpr(b.GetContext(), *resolvedBinding.types[colPos]); ok {
+					return expr, nil
+				}
+			}
+			return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+		}
+		meta := prov.Source.Metadata
+		if prov.DefaultFuncField == defaultFuncNoField && meta.Name != "" {
+			displayCol = meta.Name
+		}
+		srcCol := &plan.ColDef{Name: displayCol, Typ: meta.Typ, Default: meta.Default}
+		if meta.SourceNotNullable {
+			srcCol.Typ.NotNullable = true
+		}
+		if meta.IsGenerated {
+			srcCol.GeneratedCol = &plan.GeneratedCol{}
+		}
+		return resolveColumnDefaultFuncExpr(
+			b.GetContext(), srcCol, displayCol, meta.OwnerDb, proc,
+		)
+	}
+
+	return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+}
+
+func resolveColumnDefaultFuncExpr(
+	ctx context.Context,
+	col *plan.ColDef,
+	displayColName string,
+	ownerDb string,
+	proc *process.Process,
+) (*plan.Expr, error) {
+	if col == nil || col.GeneratedCol != nil {
+		return nil, moerr.NewNoDefaultForField(ctx, displayColName)
+	}
+	if isDefaultFuncExpressionDefault(col.Default, col.Typ) {
+		return nil, moerr.NewDefaultAsValGenerated(ctx)
+	}
+	if isTemporalNowDefault(col.Default, col.Typ) {
+		if !col.Typ.NotNullable && col.Default.NullAbility {
+			return typedNullExpr(col.Typ), nil
+		}
+		return temporalZeroDefaultExpr(ctx, col.Typ)
+	}
+	if col.Default == nil || col.Default.Expr == nil {
+		if col.Typ.AutoIncr {
+			return autoIncrImplicitDefaultExpr(ctx, col.Typ)
+		}
+		if col.Typ.NotNullable || (col.Default != nil && !col.Default.NullAbility) {
+			return nil, moerr.NewNoDefaultForField(ctx, displayColName)
+		}
+		return typedNullExpr(col.Typ), nil
+	}
+	defExpr, err := getDefaultExprForAssignment(ctx, col, ownerDb, proc, false)
+	if err != nil {
+		return nil, err
+	}
+	if isEnumOrSetPlanType(&col.Typ) && defExpr != nil {
+		if defExpr.GetLit() == nil {
+			if folded, ok, foldErr := foldConstEnumOrSetDefaultExpr(ctx, col.Typ, defExpr, proc); foldErr != nil {
+				return nil, foldErr
+			} else if ok {
+				return folded, nil
+			}
+		} else if defExpr.Typ.Enumvalues == "" {
+			typ := col.Typ
+			typ.NotNullable = !defExpr.GetLit().Isnull
+			defExpr.Typ = typ
+		}
+	}
+	return defExpr, nil
+}
+
+func typedNullExpr(typ plan.Type) *plan.Expr {
+	typ.NotNullable = false
+	return &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_Lit{
+			Lit: &Const{Isnull: true},
+		},
+	}
+}
+
+func temporalZeroDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	var expr *plan.Expr
+	// typeswitch:partial CURRENT_TIMESTAMP defaults only apply to datetime/timestamp/date/time
+	switch types.T(typ.Id) {
+	case types.T_datetime:
+		expr = makePlan2DateTimeConstExprWithType(int64(types.ZeroDatetime))
+	case types.T_timestamp:
+		expr = makePlan2TimestampConstExprWithType(int64(types.ZeroTimestamp))
+	case types.T_date:
+		expr = makePlan2DateConstExprWithType(int32(types.ZeroDate))
+	case types.T_time:
+		expr = makePlan2TimeConstExprWithType(0)
+	default:
+		return nil, moerr.NewInvalidInputf(ctx, "unsupported temporal default column type %v", types.T(typ.Id))
+	}
+	expr.Typ = typ
+	return expr, nil
+}
+
+func autoIncrImplicitDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	var expr *plan.Expr
+	// typeswitch:partial AUTO_INCREMENT only supports standard float32/float64
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		expr = makePlan2Int8ConstExprWithType(0)
+	case types.T_int16:
+		expr = makePlan2Int16ConstExprWithType(0)
+	case types.T_int32:
+		expr = makePlan2Int32ConstExprWithType(0)
+	case types.T_int64:
+		expr = makePlan2Int64ConstExprWithType(0)
+	case types.T_uint8:
+		expr = makePlan2Uint8ConstExprWithType(0)
+	case types.T_uint16:
+		expr = makePlan2Uint16ConstExprWithType(0)
+	case types.T_uint32:
+		expr = makePlan2Uint32ConstExprWithType(0)
+	case types.T_uint64:
+		expr = makePlan2Uint64ConstExprWithType(0)
+	case types.T_float32:
+		expr = makePlan2Float32ConstExprWithType(0)
+	case types.T_float64:
+		expr = makePlan2Float64ConstExprWithType(0)
+	default:
+		return nil, moerr.NewInvalidInputf(ctx, "unsupported auto_increment column type %v", types.T(typ.Id))
+	}
+	typ.AutoIncr = false
+	expr.Typ = typ
+	return expr, nil
+}
+
+func unwrapDefaultWrapperExpr(expr *plan.Expr) *plan.Expr {
+	inner := expr
+	for inner != nil {
+		fn := inner.GetF()
+		if fn == nil || fn.Func == nil {
+			return inner
+		}
+		switch strings.ToLower(fn.Func.ObjName) {
+		case "cast", "cast_strict", "cast_assign", "cast_ignore",
+			"unary_plus", "unary_minus",
+			"unsigned_decimal_admission", "unsigned_decimal_admission_strict", "unsigned_decimal_admission_ignore":
+			if len(fn.Args) > 0 {
+				inner = fn.Args[0]
+				continue
+			}
+		case "cast_value_to_index", "cast_index_value_to_index",
+			"cast_set_value_to_index", "cast_set_index_value_to_index":
+			if len(fn.Args) >= 2 {
+				inner = fn.Args[1]
+				continue
+			}
+		}
+		return inner
+	}
+	return nil
+}
+
+func isTemporalNowDefault(def *plan.Default, typ plan.Type) bool {
+	if def == nil || def.Expr == nil || isGeneratedExpressionDefault(def) || len(collectRefColPos(def.Expr)) > 0 {
+		return false
+	}
+	// typeswitch:partial CURRENT_TIMESTAMP defaults only apply to datetime/timestamp/date/time
+	switch types.T(typ.Id) {
+	case types.T_datetime, types.T_timestamp, types.T_date, types.T_time:
+	default:
+		return false
+	}
+	inner := unwrapDefaultWrapperExpr(def.Expr)
+	if inner == nil {
+		return false
+	}
+	fn := inner.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	switch strings.ToLower(fn.Func.ObjName) {
+	case "now", "current_timestamp", "localtime", "localtimestamp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDefaultFuncExpressionDefault(def *plan.Default, typ plan.Type) bool {
+	if def == nil {
+		return false
+	}
+	if isGeneratedExpressionDefault(def) || len(collectRefColPos(def.Expr)) > 0 {
+		return true
+	}
+	if def.Expr == nil {
+		return false
+	}
+	if isTemporalNowDefault(def, typ) {
+		return false
+	}
+	inner := unwrapDefaultWrapperExpr(def.Expr)
+	if inner == nil {
+		return true
+	}
+	_, isLit := inner.Expr.(*plan.Expr_Lit)
+	return !isLit
+}
+
+func resolveTableDefColumnDefaultFuncExpr(
+	ctx context.Context,
+	builder *QueryBuilder,
+	bindCtx *BindContext,
+	tableDef *plan.TableDef,
+	astExpr *tree.UnresolvedName,
+) (*plan.Expr, error) {
+	if tableDef == nil {
+		return nil, moerr.NewBadFieldError(ctx, qualifiedInsertColumnName(astExpr), "field list")
+	}
+	lowerCaseTableNames := int64(1)
+	if bindCtx != nil {
+		lowerCaseTableNames = bindCtx.lower
+	} else if builder != nil && builder.compCtx != nil {
+		lowerCaseTableNames = builder.compCtx.GetLowerCaseTableNames()
+	}
+	if err := validateInsertColumnQualifiers(ctx, []*tree.UnresolvedName{astExpr},
+		tableDef.DbName, tableDef.Name, lowerCaseTableNames); err != nil {
+		return nil, err
+	}
+	colName := astExpr.ColName()
+	var colDef *plan.ColDef
+	if tableDef.Name2ColIndex != nil {
+		if idx, ok := tableDef.Name2ColIndex[colName]; ok && int(idx) < len(tableDef.Cols) {
+			colDef = tableDef.Cols[idx]
+		}
+	} else {
+		for _, c := range tableDef.Cols {
+			if c != nil && strings.EqualFold(c.Name, colName) {
+				colDef = c
+				break
+			}
+		}
+	}
+	if colDef == nil || colDef.Hidden {
+		return nil, moerr.NewBadFieldError(ctx, qualifiedInsertColumnName(astExpr), "field list")
+	}
+	var proc *process.Process
+	if builder != nil && builder.compCtx != nil {
+		proc = builder.compCtx.GetProcess()
+	}
+	return resolveColumnDefaultFuncExpr(
+		ctx,
+		colDef,
+		astExpr.ColNameOrigin(),
+		tableDef.DbName,
+		proc,
+	)
 }

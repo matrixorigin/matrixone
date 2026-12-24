@@ -603,6 +603,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	}
 
 	icebergRefName := l.previousToken == FOR_ICEBERG && l.lastToken == REF
+	if typ == ID && l.lastToken != int('.') && !icebergRefName &&
+		(len(str) == len("json_group_array") || len(str) == len("json_group_object")) {
+		switch tree.NewCStr(str, 1).Compare() {
+		case "json_group_array":
+			if l.nextTokenIsOpenParen() {
+				typ = JSON_ARRAYAGG
+			}
+		case "json_group_object":
+			if l.nextTokenIsOpenParen() {
+				typ = JSON_OBJECTAGG
+			}
+		}
+	}
 	if l.whereSources != nil && !icebergRefName {
 		// Both binary introducer forms bind as the same category, even when
 		// the byte string is empty. This token never goes back into the SQL.
@@ -725,9 +738,8 @@ func (l *Lexer) adminOptionAhead() bool {
 	return next == OPTION
 }
 
-// unpivotClauseAhead distinguishes a table suffix from a bare identifier,
-// function call, or derived table alias with a column list.
-func (l *Lexer) unpivotClauseAhead() bool {
+// Start from the live executable-comment state, with independent scratch space.
+func (l *Lexer) lookaheadScanner() Scanner {
 	lookahead := *l.scanner
 	lookahead.strBuilder = bytes.Buffer{}
 	if lookahead.MysqlSpecialComment != nil {
@@ -735,6 +747,21 @@ func (l *Lexer) unpivotClauseAhead() bool {
 		sub.strBuilder = bytes.Buffer{}
 		lookahead.MysqlSpecialComment = &sub
 	}
+	return lookahead
+}
+
+// Keep JSON aggregate aliases as identifiers outside calls. Scan one real
+// token across versioned comments without re-entering Lexer.Lex.
+func (l *Lexer) nextTokenIsOpenParen() bool {
+	lookahead := l.lookaheadScanner()
+	next, _ := lookahead.Scan()
+	return next == int('(')
+}
+
+// unpivotClauseAhead distinguishes a table suffix from a bare identifier,
+// function call, or derived table alias with a column list.
+func (l *Lexer) unpivotClauseAhead() bool {
+	lookahead := l.lookaheadScanner()
 	if token, _ := lookahead.Scan(); token != int('(') {
 		return false
 	}

@@ -194,7 +194,11 @@ func (builder *QueryBuilder) pruneGroupedOuterFilter(filter *plan.Node, owners m
 			active = append(active, i)
 		}
 	}
-	if len(active) == 0 || !builder.outerDomainProfitable(probe, rights, active) {
+	if len(active) == 0 {
+		return
+	}
+	filteredRows, profitable := builder.outerDomainGroupCost(probe, rights, active)
+	if !profitable {
 		return
 	}
 	ctx := builder.ctxByNode[filter.NodeId]
@@ -241,6 +245,7 @@ func (builder *QueryBuilder) pruneGroupedOuterFilter(filter *plan.Node, owners m
 	probe.Children[0] = builder.appendNode(&plan.Node{NodeType: plan.Node_JOIN,
 		JoinType: plan.Node_SEMI, Children: []int32{probe.Children[0], domainID},
 		OnList: ons, SpillMem: builder.joinSpillMem}, ctx)
+	builder.rememberFilteredGroupBuild(joins, rights, positions, filteredRows)
 }
 
 func (builder *QueryBuilder) outerDomainProbeIsTotal(agg *plan.Node) bool {
@@ -440,15 +445,16 @@ func (builder *QueryBuilder) cloneOuterDomainInput(id int32, tags map[int32]int3
 		})
 	}
 	if clone.NodeType == plan.Node_TABLE_SCAN {
+		builder.inheritScanTableAlias(n.BindingTags[0], clone.BindingTags[0])
 		builder.tag2Table[clone.BindingTags[0]] = clone.TableDef
 		builder.addNameByColRef(clone.BindingTags[0], clone.TableDef)
 	}
 	return builder.appendNode(clone, builder.ctxByNode[id])
 }
 
-func (builder *QueryBuilder) outerDomainProfitable(probe *plan.Node, rights []*plan.Node, active []int) bool {
+func (builder *QueryBuilder) outerDomainGroupCost(probe *plan.Node, rights []*plan.Node, active []int) (float64, bool) {
 	if probe.Stats == nil || probe.Stats.Outcnt <= 0 || math.IsNaN(probe.Stats.Outcnt) || math.IsInf(probe.Stats.Outcnt, 0) {
-		return false
+		return 0, false
 	}
 	var keys, payload []plan.Type
 	var domainNDV float64 = 1
@@ -457,7 +463,7 @@ func (builder *QueryBuilder) outerDomainProfitable(probe *plan.Node, rights []*p
 		keys = append(keys, key.Typ)
 		ndv := getExprNdv(key, builder)
 		if ndv <= 0 || math.IsNaN(ndv) || math.IsInf(ndv, 0) {
-			return false
+			return 0, false
 		}
 		domainNDV *= ndv
 	}
@@ -476,11 +482,34 @@ func (builder *QueryBuilder) outerDomainProfitable(probe *plan.Node, rights []*p
 			input = builder.qry.Nodes[input.Children[0]]
 		}
 		if input.Stats == nil || input.Stats.Outcnt <= 0 {
-			return false
+			return 0, false
 		}
 		rows += input.Stats.Outcnt
 	}
 	coverage := math.Min(1, rows/domainNDV)
-	return keyOK && stateOK && !math.IsNaN(coverage) && !math.IsInf(domainNDV, 0) &&
+	return probe.Stats.Outcnt * coverage, keyOK && stateOK && !math.IsNaN(coverage) && !math.IsInf(domainNDV, 0) &&
 		coverage < 0.5 && rows*keyWidth < probe.Stats.Outcnt*(1-coverage)*stateWidth
+}
+
+// A semijoin against a union of domains is costed at 50% by default.
+// Preserve the narrower coverage estimate that justified materializing
+// the domain, but only for build selection. It is neither a cardinality
+// bound nor proof that broadcasting this input is safe.
+func (builder *QueryBuilder) rememberFilteredGroupBuild(joins, rights []*plan.Node, positions [][]int32, rows float64) {
+	if !(rows > 0) || math.IsInf(rows, 0) {
+		return
+	}
+	for i := len(joins) - 1; i >= 0; i-- {
+		if builder.filteredGroupBuildRows == nil {
+			builder.filteredGroupBuildRows = make(map[*plan.Node]float64, len(joins))
+		}
+		builder.filteredGroupBuildRows[joins[i]] = math.Max(1, rows)
+		// Only a complete key makes the previous LEFT join at most one
+		// output per preserved group. Additional grouping columns can fan out.
+		for k := range rights[i].GroupBy {
+			if !slices.Contains(positions[i], int32(k)) {
+				return
+			}
+		}
+	}
 }

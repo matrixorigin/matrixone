@@ -32,7 +32,14 @@ if [[ -n "${resource_dir}" ]]; then
     resource_args=(-s "${resource_dir}")
 fi
 
+# Complete and check discovery before selecting cases: a failed find/sort can
+# still produce paths, and process substitution hides its exit status.
+if ! script_paths=$(find "${case_root}" -type f \( -name '*.sql' -o -name '*.test' \) -print | LC_ALL=C sort); then
+    echo "Failed to enumerate BVT scripts under ${case_root}" >&2
+    exit 1
+fi
 while IFS= read -r script_path; do
+    [[ -n "${script_path}" ]] || continue
     relative_path=${script_path#"${case_root}/"}
     [[ "${relative_path}" == *optimistic* ]] && continue
     top_level=${relative_path%%/*}
@@ -53,7 +60,7 @@ while IFS= read -r script_path; do
     if (( assigned_group == group_id )); then
         included_scripts+=("${script_path}")
     fi
-done < <(find "${case_root}" -type f \( -name '*.sql' -o -name '*.test' \) -print | LC_ALL=C sort)
+done <<< "${script_paths}"
 
 if (( ${#included_scripts[@]} == 0 )); then
     echo "BVT group ${group_id} has no test scripts" >&2
