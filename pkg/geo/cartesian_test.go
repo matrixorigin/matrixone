@@ -136,3 +136,44 @@ func TestLineIsSimple(t *testing.T) {
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 2}, {2, 0}, {0, 2}}))        // self-crossing
 	require.False(t, LineIsSimple([]Coord{{0, 0}, {2, 0}, {1, 0}, {3, 0}}))        // collinear backtrack
 }
+
+func TestCartesianAreaAndCentroidTranslatedRings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset float64
+	}{{"origin", 0}, {"positive", 1e8}, {"negative", -1e8}, {"far", 1e9}} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.offset
+			square := func(start, size float64) []Coord {
+				lo, hi := o+start, o+start+size
+				return []Coord{{lo, lo}, {hi, lo}, {hi, hi}, {lo, hi}, {lo, lo}}
+			}
+			reverse := func(r []Coord) []Coord {
+				p := append([]Coord(nil), r...)
+				for i, j := 0, len(p)-1; i < j; i, j = i+1, j-1 {
+					p[i], p[j] = p[j], p[i]
+				}
+				return p
+			}
+			unit := square(0, 1)
+			for _, shape := range []struct {
+				name         string
+				rings        [][]Coord
+				area, center float64
+			}{
+				{"unit", [][]Coord{unit}, 1, o + 0.5},
+				{"unit reversed", [][]Coord{reverse(unit)}, 1, o + 0.5},
+				{"hole", [][]Coord{square(0, 4), reverse(square(1, 2))}, 12, o + 2},
+			} {
+				t.Run(shape.name, func(t *testing.T) {
+					g := Polygon{Rings: shape.rings}
+					require.InDelta(t, shape.area, CartesianArea(g), delta)
+					got, ok := Centroid(g)
+					require.True(t, ok)
+					require.InDelta(t, shape.center, got.X, delta)
+					require.InDelta(t, shape.center, got.Y, delta)
+				})
+			}
+		})
+	}
+}

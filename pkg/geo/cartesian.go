@@ -114,10 +114,15 @@ func ringSignedArea(ring []Coord) float64 {
 	if n < 3 {
 		return 0
 	}
+	// Translate to a local origin before multiplying coordinates: small
+	// rings far from the global origin otherwise lose their area to cancellation.
+	ox, oy := ring[0].X, ring[0].Y
 	sum := 0.0
 	for i := range n {
 		j := (i + 1) % n
-		sum += ring[i].X*ring[j].Y - ring[j].X*ring[i].Y
+		xi, yi := ring[i].X-ox, ring[i].Y-oy
+		xj, yj := ring[j].X-ox, ring[j].Y-oy
+		sum += xi*yj - xj*yi
 	}
 	return sum / 2
 }
@@ -569,19 +574,22 @@ func ringCentroid(ring []Coord) (cx, cy, area float64) {
 	if n < 3 {
 		return 0, 0, 0
 	}
+	ox, oy := ring[0].X, ring[0].Y
 	for i := range n {
 		j := (i + 1) % n
-		cross := ring[i].X*ring[j].Y - ring[j].X*ring[i].Y
+		xi, yi := ring[i].X-ox, ring[i].Y-oy
+		xj, yj := ring[j].X-ox, ring[j].Y-oy
+		cross := xi*yj - xj*yi
 		area += cross
-		cx += (ring[i].X + ring[j].X) * cross
-		cy += (ring[i].Y + ring[j].Y) * cross
+		cx += (xi + xj) * cross
+		cy += (yi + yj) * cross
 	}
 	area /= 2
 	if area == 0 {
 		return 0, 0, 0
 	}
-	cx /= 6 * area
-	cy /= 6 * area
+	cx = ox + cx/(6*area)
+	cy = oy + cy/(6*area)
 	return cx, cy, area
 }
 
