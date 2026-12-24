@@ -17,6 +17,7 @@ package bitmap
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,4 +51,46 @@ func TestInitReadOnlyWords(t *testing.T) {
 
 	n.Free()
 	require.Equal(t, []uint64{1<<0 | 1<<63, 1<<1 | 1<<40, ^uint64(0)}, words, "Free leaves the words alone")
+}
+
+// PlainWords gives out the words only where reading them equals Word.
+func TestPlainWords(t *testing.T) {
+	mp := mpool.MustNewZero()
+	check := func(name string, n *Bitmap, plain bool) {
+		words := n.PlainWords()
+		require.Equal(t, plain, words != nil, name)
+		for i := range words {
+			require.Equal(t, n.Word(i), words[i], "%s word %d", name, i)
+		}
+		if plain {
+			require.Len(t, words, n.NumWords(), name)
+		}
+	}
+	var owned Bitmap
+	require.NoError(t, owned.InitWithSize(130, mp))
+	for _, row := range []uint64{0, 63, 64, 129} {
+		owned.Add(row)
+	}
+	check("owned", &owned, true)
+
+	var n Bitmap
+	n.InitReadOnlyWords([]uint64{1, 1 << 63, 0b11}, 130)
+	check("read-only, clean", &n, true)
+	n.InitReadOnlyWords([]uint64{1, 1 << 63, 0b111}, 130)
+	check("read-only, a bit at Len", &n, false)
+	n.InitReadOnlyWords([]uint64{1, 1 << 63, ^uint64(0)}, 128)
+	check("read-only, whole words", &n, true)
+	n.InitView(&owned, 0, 130)
+	check("view from row 0", &n, true)
+	n.InitView(&owned, 0, 129)
+	check("view that ends inside a word with later rows", &n, false)
+	n.InitView(&owned, 1, 130)
+	check("shifted view", &n, false)
+	n.InitView(&owned, 64, 300)
+	check("view longer than its words", &n, false)
+	n.InitReadOnlyWords(nil, 0)
+	check("empty", &n, false)
+
+	owned.Free()
+	require.Zero(t, mp.CurrNB())
 }

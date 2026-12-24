@@ -16,7 +16,6 @@ package table_scan
 
 import (
 	"bytes"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -40,14 +39,6 @@ func isBetween(e *pb.Expr) bool {
 
 func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.ExactScanFilter {
 	if len(exprs) == 0 {
-		return nil
-	}
-	if len(exprs) == 1 && isBetween(exprs[0]) && slices.ContainsFunc(columns, func(typ pb.Type) bool {
-		return types.T(typ.Id).ToType().IsVarlen()
-	}) {
-		// The ordinary path tests both bounds in one pass too, and it frees
-		// the strings of a block before it reads the next one. The exact
-		// path would keep their storage and need more memory.
 		return nil
 	}
 	var predicates []objectio.ExactScanPredicate
