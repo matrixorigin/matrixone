@@ -55,8 +55,8 @@ func (CatalogHooks) AlterTableCloneBehavior() catalogplugin.AlterTableCloneBehav
 // restore's block-level clone APPENDS, so it must be emptied with DELETE …
 // WHERE TRUE before the clone re-supplies it — DeleteBeforeClone is the hidden
 // table. (For an async index the table is empty at CreateTable, so the delete is
-// a harmless no-op.) The compile hook's RestoreInitSQL returns "" — no reindex;
-// clone + CDC catch-up rebuild it.
+// a harmless no-op.) RestoreInitSQL clears the async copy before CDC builds
+// from the cloned rows. A synchronous index keeps the copied postings.
 func (h CatalogHooks) RestoreBehavior() catalogplugin.RestoreBehavior {
 	return catalogplugin.RestoreBehavior{DeleteBeforeClone: h.HiddenTableTypes()}
 }

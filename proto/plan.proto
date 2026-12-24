@@ -1592,6 +1592,11 @@ message Node {
   // other columns hold. Empty compares the whole row.
   repeated int32 recursive_dedup_key = 101;
 
+  // TABLE_SCAN only: the second scan of a late group fetch. It reads the
+  // columns of the top N groups after ORDER BY ... LIMIT; they stand for group
+  // outputs, so result metadata does not trace them to the table.
+  bool late_group_fetch = 102;
+
   reserved "query_publication_output";
 
   // One-based index into Query.query_publication_references.

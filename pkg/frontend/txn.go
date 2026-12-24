@@ -32,6 +32,7 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -53,7 +54,14 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	if tenantInfo != nil {
 		tenantId = tenantInfo.GetTenantID()
 	}
-	incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	suppressFallbackAccounting := execCtx.suppressFallbackRollbackAccounting &&
+		plan2.IsInstantAddCopyFallback(execErr)
+	if !suppressFallbackAccounting && plan2.IsInstantAddCopyFallback(execErr) {
+		execErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+	}
+	if !suppressFallbackAccounting {
+		incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	}
 	/*
 		Cases    | set Autocommit = 1/0 | BEGIN statement |
 		---------------------------------------------------
@@ -79,7 +87,39 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback || rejectedFirstRename ||
 		isErrorRollbackWholeTxn(execErr) ||
 		sessionRollsBackTxnOnError(ses, execErr)
+	// Rollback discards the workspace. Only a live, unwritten T1 can be
+	// replayed, regardless of how the ADD reached us (SQL or EXECUTE).
+	var t1 TxnOperator
+	canRestart := false
+	if suppressFallbackAccounting {
+		t1 = ses.GetTxnHandler().GetTxn()
+		if t1 != nil {
+			ws := t1.GetWorkspace()
+			canRestart = ws != nil && ws.WriteOffset() == 0
+		}
+	}
 	txnErr := ses.GetTxnHandler().Rollback(execCtx)
+	if suppressFallbackAccounting {
+		if execCtx.proc != nil {
+			execCtx.proc.Base.TxnOperator = nil
+		}
+		if txnErr != nil {
+			// A failed or queued unlock alone is retryable. Never mask an
+			// independent rollback failure, even if unlock also failed.
+			status := ses.GetTxnHandler().LastBoundedUnlockStatus()
+			outcome, ok := t1.(interface{ RollbackFailedOnlyOnUnlock() bool })
+			if ok && outcome.RollbackFailedOnlyOnUnlock() &&
+				(status == lockservice.BoundedUnlockDeferredQueued || status == lockservice.BoundedUnlockFailed) {
+				ses.Error(execCtx.reqCtx, txnErr.Error())
+				txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+			}
+		} else if !canRestart {
+			txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+		}
+		if txnErr != nil {
+			incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+		}
+	}
 	if txnErr != nil {
 		ses.Error(execCtx.reqCtx, execErr.Error())
 		// A nested fatal error may already have sealed the cleanup owner. Keep
@@ -93,7 +133,9 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, txnErr)
 		return txnErr
 	}
-	logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	if !suppressFallbackAccounting {
+		logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	}
 	return execErr
 }
 
@@ -625,6 +667,21 @@ func (th *TxnHandler) nextTxnIsolationSnapshot() (pbtxn.TxnIsolation, bool) {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return th.nextTxnIsolation, th.hasNextTxnIsolation
+}
+
+func (th *TxnHandler) restoreNextTxnIsolation(isolation pbtxn.TxnIsolation, has bool) {
+	if th == nil {
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if has {
+		th.nextTxnIsolation = isolation
+		th.hasNextTxnIsolation = true
+		return
+	}
+	th.nextTxnIsolation = 0
+	th.hasNextTxnIsolation = false
 }
 
 // txnIsolationUnsafe returns the isolation override for the transaction being
@@ -1591,7 +1648,8 @@ func (th *TxnHandler) rollbackUnsafe(
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafeBeforeRollbackWithTxn)
 		execCtx.ses.SetTxnId(th.txnOp.Txn().ID)
 		tempTxnKey := tempTableTxnKey(th.txnOp)
-		haveDDL := th.txnOp.GetWorkspace().GetHaveDDL()
+		ws := th.txnOp.GetWorkspace()
+		haveDDL := ws != nil && ws.GetHaveDDL()
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})
