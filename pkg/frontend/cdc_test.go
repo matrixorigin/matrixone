@@ -635,6 +635,7 @@ func Test_handleCreateCdc(t *testing.T) {
 			types.T_uint32.ToType(),
 			types.T_blob.ToType(),
 			types.T_bool.ToType(),
+			types.T_blob.ToType(),
 		}, mpool.MustNewZero())
 		res.NewBatchWithRowCount(1)
 		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{relID}))
@@ -645,6 +646,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{0}))
 		require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
 		require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+		require.NoError(t, executor.AppendBytesRows(res, 8, [][]byte{nil}))
 		return res.GetResult()
 	}
 	pitrResult := executor.NewMemResult([]types.Type{
