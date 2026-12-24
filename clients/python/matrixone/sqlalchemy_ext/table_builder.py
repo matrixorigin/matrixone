@@ -42,7 +42,7 @@ from sqlalchemy.dialects.mysql import BLOB, JSON, LONGBLOB, MEDIUMBLOB, TINYBLOB
 from .vector_type import Vectorf32, Vectorf64, VectorPrecision, VectorType
 
 
-def simplified_table(name, columns, primary_key=None, **kwargs):
+def _table_definition(name, columns, primary_key=None, **kwargs):
     """Build the same typed definition for client and transaction APIs."""
     import re
     from sqlalchemy.dialects import mysql
@@ -131,7 +131,12 @@ def simplified_table(name, columns, primary_key=None, **kwargs):
         is_primary = column_name in keys or inline_primary
         definitions.append(Column(column_name, dtype, primary_key=is_primary, **options))
     metadata = kwargs.pop('metadata', None) or MetaData()
-    return Table(name, metadata, *definitions, **kwargs)
+    return name, metadata, definitions, kwargs
+
+
+def simplified_table(name, columns, primary_key=None, **kwargs):
+    name, metadata, definitions, options = _table_definition(name, columns, primary_key, **kwargs)
+    return Table(name, metadata, *definitions, **options)
 
 
 def indexed_table(table_name, columns, indexes, **kwargs):
@@ -139,21 +144,25 @@ def indexed_table(table_name, columns, indexes, **kwargs):
     from ..vector_manager import VectorManager
     from .._sql_literals import sql_identifier
 
-    table = simplified_table(table_name, columns, **kwargs)
-    table_name = '.'.join(sql_identifier(part, force=True) for part in (table.schema, table.name) if part)
+    # Table construction immediately registers it in the caller's MetaData.
+    # Validate against unattached columns so failed plans are safe to retry.
+    table_id, metadata, definitions, options = _table_definition(table_name, columns, **kwargs)
+    fields = {col.name: col for col in definitions}
+    schema = options.get("schema") or metadata.schema
+    table_name = '.'.join(sql_identifier(part, force=True) for part in (schema, table_id) if part)
     statements = []
     names, targets = set(), set()
     for definition in indexes or ():
         name, column, kind = definition["name"], definition["column"], definition["type"]
-        if column not in table.c or name.casefold() in names or (kind, column) in targets:
+        if column not in fields or name.casefold() in names or (kind, column) in targets:
             raise ValueError(f"Unknown column or duplicate index: {column}, {name}")
-        if not isinstance(table.c[column].type, (Vectorf32, Vectorf64, VectorType)):
+        if not isinstance(fields[column].type, (Vectorf32, Vectorf64, VectorType)):
             raise ValueError(f"Vector index requires a vector column: {column}")
         names.add(name.casefold())
         targets.add((kind, column))
         params = definition.get("params", {})
         if kind == "hnsw":
-            keys = list(table.primary_key)
+            keys = [col for col in definitions if col.primary_key]
             if len(keys) != 1 or not isinstance(keys[0].type, BigInteger) or getattr(keys[0].type, "unsigned", False):
                 raise ValueError("HNSW requires a single signed BIGINT primary key")
             setup = [VectorManager._build_enable_hnsw_sql()]
@@ -163,7 +172,7 @@ def indexed_table(table_name, columns, indexes, **kwargs):
         else:
             raise ValueError(f"Unsupported index type: {kind}")
         statements.extend([*setup, sql])
-    return table, statements
+    return Table(table_id, metadata, *definitions, **options), statements
 
 
 class VectorTableBuilder:

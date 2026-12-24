@@ -80,6 +80,74 @@ def test_single_table_sibling_properties_and_write_scope(people):
     assert client.query(person).filter_by(id=3).first().salary == 42
 
 
+def test_subclass_projection_keeps_write_scope(people):
+    client, person, employee = people
+    assert [row[0] for row in client.query(employee.id).all()] == [1]
+    assert client.query(sa.func.count(employee.id)).first()[0] == 1
+    alias = sa.orm.aliased(employee, name="worker")
+    assert [row[0] for row in client.query(alias.id.label("worker_id")).all()] == [1]
+    assert [row[0].id for row in client.query(person, employee.salary).all()] == [1]
+    joined = client.query(person, alias.id).outerjoin(alias, person.id == alias.id).order_by(person.id)
+    assert [(row[0].id, row[1]) for row in joined.all()] == [(1, 1), (2, None)]
+    client.query(employee.id).filter(employee.id == 2).update(display_name="wrong").execute()
+    client.query(employee.id).filter(employee.id == 2).delete()
+    assert client.query(person).filter_by(id=2).first().name == "Ben"
+
+
+def test_mapped_inserts_preserve_polymorphic_identity(people):
+    client, person, employee = people
+    client.insert(employee, {"id": 3, "salary": 200})
+    client.batch_insert(person, [{"id": 4}, {"id": 5, "kind": "employee"}])
+    Query(employee, client).insert(id=6, salary=300).execute()
+    with pytest.raises(ValueError, match="polymorphic"):
+        client.batch_insert(employee, [{"id": 7}, {"id": 8, "kind": "contractor"}])
+    with pytest.raises(ValueError, match="polymorphic"):
+        client.insert(person, {"id": 9, "kind": None})
+    rows = client.query(person).order_by(person.id).all()
+    assert [(r.id, type(r)) for r in rows] == [
+        (1, employee),
+        (2, person),
+        (3, employee),
+        (4, person),
+        (5, employee),
+        (6, employee),
+    ]
+    assert sorted(r.salary or 0 for r in Query(employee, client).all()) == [0, 100, 200, 300]
+    assert {r.id: r.salary for r in Query(person, client).all() if isinstance(r, employee)} == {
+        1: 100,
+        3: 200,
+        5: None,
+        6: 300,
+    }
+
+
+def test_legacy_insert_uses_mapped_bind_processor(people):
+    client, _, _ = people
+
+    class Tagged(sa.TypeDecorator):
+        impl = sa.String
+        cache_ok = True
+
+        def process_bind_param(self, value, dialect):
+            return "tag:" + value
+
+    class Item(client.Base):
+        __tablename__ = "items"
+        id = sa.Column(sa.Integer, primary_key=True)
+        name = sa.Column("stored_name", Tagged)
+
+    client.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, stored_name TEXT)")
+    client.insert(Item, {"id": 1, "name": "a"})
+    Query(Item, client).insert(id=2, name="b").execute()
+    Query(Item, client).bulk_insert([{"id": 3, "name": "c"}, {"id": 4, "stored_name": "d"}]).execute()
+    assert client.execute("SELECT stored_name FROM items ORDER BY id").fetchall() == [
+        ("tag:a",),
+        ("tag:b",),
+        ("tag:c",),
+        ("tag:d",),
+    ]
+
+
 @pytest.mark.parametrize("name", ["derived", None])
 def test_cte_expression_identity(people, name):
     client, person, _ = people
@@ -226,6 +294,24 @@ def test_preflight_before_ddl(kind, column):
             ],
         )
     client.get_sqlalchemy_engine.assert_not_called()
+
+
+def test_invalid_index_leaves_caller_metadata_reusable():
+    client = Client()
+    metadata = sa.MetaData()
+    existing = sa.Table("existing", metadata, sa.Column("id", sa.Integer))
+    engine = sa.create_engine("sqlite://")
+    client.get_sqlalchemy_engine = Mock(return_value=engine)
+    columns = {"id": "bigint", "v": "vecf32(3)"}
+    with pytest.raises(ValueError, match="Unsupported index type"):
+        client.create_table_with_index(
+            "docs", columns, [{"name": "idx", "type": "bad", "column": "v"}], metadata=metadata
+        )
+    assert dict(metadata.tables) == {"existing": existing}
+    client.get_sqlalchemy_engine.assert_not_called()
+    client.create_table_with_index("docs", columns, metadata=metadata)
+    assert sa.inspect(engine).has_table("docs") and "docs" in metadata.tables
+    engine.dispose()
 
 
 @pytest.mark.parametrize("primary", [None, "int", "bigint unsigned"])

@@ -491,7 +491,12 @@ class Projection:
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
-        readable = model.__mapper__.column_attrs
+        mapper = model.__mapper__
+        if mapper.polymorphic_on is not None:
+            for key, column in entity_columns(model, mapper).items():
+                if not isinstance(key, str):
+                    physical[column.name] = key
+        readable = mapper.column_attrs
         declared = {col.name for col in table.columns}
         folded = {}
         for name in declared:

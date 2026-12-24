@@ -32,6 +32,7 @@ import logging
 from ._query_compilation import (
     compile_expression,
     compile_predicate,
+    conjoin_conditions,
     compile_from,
     selectable_of,
     statement_compilation,
@@ -133,6 +134,29 @@ def _entity_info(target):
     return None
 
 
+def _subtype_predicate(entity):
+    """Constrain a single-table subclass and its descendants to their own rows."""
+    inspected = _entity_info(entity)
+    if inspected is None:
+        return None
+    mapper = inspected.mapper
+    if not mapper.single or mapper.polymorphic_on is None:
+        return None
+    prop = mapper.get_property_by_column(mapper.polymorphic_on)
+    identities = [m.polymorphic_identity for m in mapper.self_and_descendants if m.polymorphic_identity is not None]
+    return getattr(entity, prop.key).in_(identities)
+
+
+def _projection_scope(statement, source, model=None):
+    """Only constrain the root here. Joined subtypes belong in their ON clause."""
+    for entity in dict.fromkeys(d.get('entity') for d in statement.column_descriptions):
+        if entity is None or entity is model:
+            continue
+        predicate = _subtype_predicate(entity)
+        if predicate is not None and selectable_of(entity)._deannotate() is source._deannotate():
+            yield predicate
+
+
 def _project_columns(columns):
     projected, keys, entities = [], {}, {}
     for col in columns:
@@ -174,11 +198,15 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
     projection = query._projection.columns
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
-        sources = select(*expressions).get_final_froms() if expressions else []
+        statement = select(*expressions) if expressions else None
+        sources = statement.get_final_froms() if statement is not None else []
         if sources:
             query._source_selectable = query._root_selectable = sources[0]
             query._table_name = getattr(sources[0], 'name', None)
             query._check_projection_sources = True
+            # Retain the original source scope even if select() later replaces the output.
+            for predicate in _projection_scope(statement, sources[0]):
+                query.filter(predicate)
         else:
             for item in projection:
                 if isinstance(item, str) and '.' in item:
@@ -251,6 +279,9 @@ class Query:
         self._insert_values = []
         # For UPDATE
         self._update_values = {}
+        predicate = _subtype_predicate(model_class)
+        if predicate is not None:
+            self.filter(compile_predicate(predicate))
 
     def _execute(self, sql, params=None):
         return self.client.execute(sql, params)
@@ -723,15 +754,13 @@ class Query:
         if not self._insert_values:
             raise ValueError("No values provided for INSERT")
 
-        rows = self._insert_values
         if hasattr(self.model_class, "__mapper__"):
-            from .base_client import mapped_insert_rows
+            from .base_client import compile_mapped_insert
 
-            rows = [
-                {col.name: value for col, value in row.items()}
-                for row in mapped_insert_rows(self.model_class.__mapper__, rows)
-            ]
-        return build_insert_query(table_name=_model_table_name(self.model_class, legacy=True), values=rows)
+            return compile_mapped_insert(self.model_class, self._insert_values), []
+        return build_insert_query(
+            table_name=_model_table_name(self.model_class, legacy=True), values=self._insert_values
+        )
 
     def update(self, *args, **kwargs) -> "Query":
         """Use mapped attribute names for SQLAlchemy models, as in filter_by()."""
@@ -940,14 +969,9 @@ class BaseMatrixOneQuery:
                 mapper = inspected.mapper
                 self._columns = {prop.key: getattr(model_class, prop.key) for prop in mapper.column_attrs}
                 self._read_columns = entity_columns(model_class, inspected, self._columns)
-                if mapper.single and mapper.polymorphic_on is not None:
-                    discriminator = mapper.get_property_by_column(mapper.polymorphic_on)
-                    identities = [
-                        m.polymorphic_identity
-                        for m in mapper.self_and_descendants
-                        if m.polymorphic_identity is not None
-                    ]
-                    self.filter(getattr(model_class, discriminator.key).in_(identities))
+                predicate = _subtype_predicate(model_class)
+                if predicate is not None:
+                    self.filter(predicate)
             else:
                 # Fallback to class name for non-SQLAlchemy model objects.
                 self._table_name = getattr(model_class, "_table_name", model_class.__name__.lower())
@@ -1290,8 +1314,11 @@ class BaseMatrixOneQuery:
                 source = name if isinstance(target, str) else sql_identifier(name, qualified=True)
             clause = f'{kind} {source}'
             condition = inferred_condition() if onclause is None else onclause
-            clause += ' ON ' + self._compile(condition, predicate=True, join_limit=index + 1)
-            return clause
+            predicates = [self._compile(condition, predicate=True, join_limit=index + 1)]
+            subtype = _subtype_predicate(target)
+            if subtype is not None:
+                predicates.append(self._compile(subtype, predicate=True, join_limit=index + 1))
+            return clause + ' ON ' + conjoin_conditions(predicates)
 
         self._append_clause('_joins', render)
         self._joined_selectables.append(right)
@@ -1442,6 +1469,16 @@ class BaseMatrixOneQuery:
         self._offset_count = count
         return self
 
+    def _where_sql(self):
+        clauses = self._clauses('_where_conditions')
+        if self._projection and self._is_sqlalchemy_model and self.model_class.__mapper__.polymorphic_on is not None:
+            from sqlalchemy import select
+
+            statement = select(*(col for col in self._projection.columns if not isinstance(col, str)))
+            for predicate in _projection_scope(statement, self._source_selectable, self.model_class):
+                clauses.append(self._compile(predicate, predicate=True))
+        return clauses
+
     def _validate_projection_sources(self):
         if self._check_projection_sources:
             from sqlalchemy.sql import select
@@ -1503,7 +1540,7 @@ class BaseMatrixOneQuery:
         builder._joins = self._clauses('_joins')
 
         # Add WHERE conditions and parameters
-        builder._where_conditions = self._clauses('_where_conditions')
+        builder._where_conditions = self._where_sql()
         builder._where_params = self._where_params.copy()
 
         # Add GROUP BY columns
@@ -1645,7 +1682,7 @@ class BaseMatrixOneQuery:
         builder = MatrixOneSQLBuilder().update(self._table_target())
         builder._update_set_columns = self._clauses('_update_set_columns')
         builder._update_set_values = self._update_set_values.copy()
-        builder._where_conditions = self._clauses('_where_conditions')
+        builder._where_conditions = self._where_sql()
         builder._where_params = self._where_params.copy()
         builder.order_by(*self._clauses('_order_by_columns'))
         if self._limit_count is not None:
@@ -1670,7 +1707,7 @@ class BaseMatrixOneQuery:
 
         return build_delete_query(
             table_name=self._table_target(),
-            where_conditions=self._clauses('_where_conditions'),
+            where_conditions=self._where_sql(),
             where_params=self._where_params,
             order_by=self._clauses('_order_by_columns'),
             limit=self._limit_count,

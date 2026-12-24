@@ -21,10 +21,15 @@ from functools import cached_property
 from typing import Any, List, Optional, Tuple
 
 
-def mapped_insert_rows(mapper, rows):
-    """Resolve keys before comparing batch shapes. Never silently overwrite aliases."""
-    from sqlalchemy import Column
+def compile_mapped_insert(model, rows):
+    """Resolve physical columns and ORM identity before SQLAlchemy applies bind processors."""
+    from sqlalchemy import Column, insert, inspect
+    from ._query_compilation import compile_expression
 
+    mapper = inspect(model).mapper
+    discriminator = mapper.polymorphic_on
+    if not isinstance(discriminator, Column) or discriminator.table is not mapper.local_table:
+        discriminator = None
     names = {}
     for prop in mapper.column_attrs:
         if len(prop.columns) == 1 and isinstance(prop.columns[0], Column):
@@ -40,10 +45,16 @@ def mapped_insert_rows(mapper, rows):
             if column is None or column in values:
                 raise ValueError(f"Unknown, ambiguous or duplicate INSERT column: {name}")
             values[column] = value
+        if discriminator is not None:
+            identity = values.setdefault(discriminator, mapper.polymorphic_identity)
+            subtype = mapper.polymorphic_map.get(identity)
+            if subtype is None or not subtype.isa(mapper):
+                raise ValueError(f"Invalid polymorphic identity for {mapper.class_.__name__}")
         if result and values.keys() != result[0].keys():
             raise ValueError("All INSERT rows must have the same mapped columns")
         result.append(values)
-    return result
+    statement = insert(mapper.local_table).values(result[0] if len(result) == 1 else result)
+    return compile_expression(statement)
 
 
 def insert_row_values(row, columns, *, allow_missing=False):
@@ -201,12 +212,7 @@ class BaseMatrixOneClient:
         from ._sql_literals import sql_identifier, sql_literal
 
         if hasattr(table_name, '__table__'):
-            from sqlalchemy import insert, inspect
-            from ._query_compilation import compile_expression
-
-            mapper = inspect(table_name).mapper
-            values = mapped_insert_rows(mapper, [data])[0]
-            return compile_expression(insert(mapper.local_table).values(values))
+            return compile_mapped_insert(table_name, [data])
 
         columns = list(data)
         return "INSERT INTO %s (%s) VALUES (%s)" % (
@@ -222,12 +228,7 @@ class BaseMatrixOneClient:
         if not data_list:
             return ""
         if hasattr(table_name, '__table__'):
-            from sqlalchemy import insert, inspect
-            from ._query_compilation import compile_expression
-
-            mapper = inspect(table_name).mapper
-            rows = mapped_insert_rows(mapper, data_list)
-            return compile_expression(insert(mapper.local_table).values(rows))
+            return compile_mapped_insert(table_name, data_list)
         columns = list(data_list[0])
         values = [
             "(" + ", ".join(sql_literal(value) for value in row) + ")"
