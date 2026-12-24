@@ -466,7 +466,7 @@ Basic Transaction Usage
 .. code-block:: python
 
    # ✅ GOOD: Use transaction context manager
-   with client.transaction() as tx:
+   with client.session() as tx:
        # Insert user
        tx.insert("users", {
            "id": 100,
@@ -487,7 +487,7 @@ Basic Transaction Usage
    
    # On exception, transaction rolls back automatically
    try:
-       with client.transaction() as tx:
+       with client.session() as tx:
            tx.insert("users", {"id": 101, "username": "test"})
            raise Exception("Something went wrong")
            tx.insert("orders", {"id": 2, "user_id": 101})  # Never executed
@@ -500,7 +500,7 @@ Advanced Transaction Patterns
 .. code-block:: python
 
    # ✅ GOOD: Transaction with query operations
-   with client.transaction() as tx:
+   with client.session() as tx:
        # Check balance
        result = tx.query("accounts").filter("id = 1").one()
        balance = result[2]  # Assuming balance is 3rd column
@@ -519,7 +519,7 @@ Advanced Transaction Patterns
            })
    
    # ✅ GOOD: Batch operations in transaction
-   with client.transaction() as tx:
+   with client.session() as tx:
        # Batch insert multiple records
        users = [
            {"id": i, "username": f"user{i}", "email": f"user{i}@example.com"}
@@ -589,7 +589,7 @@ Table Cloning
    )
    
    # ✅ GOOD: Clone table within transaction
-   with client.transaction() as tx:
+   with client.session() as tx:
        tx.clone.clone_table(
            target_table="users_temp",
            source_table="users",
@@ -831,7 +831,7 @@ Async Transactions
        
        try:
            # ✅ GOOD: Async transaction
-           async with client.transaction() as tx:
+           async with client.session() as tx:
                await tx.insert("users", {
                    "id": 500,
                    "username": "async_user",
@@ -1240,7 +1240,7 @@ Comprehensive Exception Handling
    
    # ✅ GOOD: Handle transaction errors
    try:
-       with client.transaction() as tx:
+       with client.session() as tx:
            tx.insert("users", {...})
            tx.insert("orders", {...})
    except TransactionError as e:
@@ -1365,7 +1365,7 @@ Essential SDK APIs to Use:
 - ``client.clone.clone_table()`` - Clone table
 
 **Transaction Operations:**
-- ``with client.transaction() as tx:`` - Transaction context
+- ``with client.session() as tx:`` - Transaction context
 
 **Account Operations:**
 - ``AccountManager(client)`` - Initialize account manager
