@@ -779,6 +779,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		in.Shuffle.ShuffleExpr = t.ShuffleExpr
 		in.Shuffle.DrainAllBuckets = t.DrainAllBuckets
 		in.Shuffle.StringHashKey = t.StringHashKey
+		in.Shuffle.CopyNullKey = t.CopyNullKey
+		in.Shuffle.SendRowMark = t.SendRowMark
 	case *dispatch.Dispatch:
 		in.Dispatch = &pipeline.Dispatch{IsSink: t.IsSink, ShuffleType: t.ShuffleType, RecSink: t.RecSink, RecCte: t.RecCTE, FuncId: int32(t.FuncId)}
 		in.Dispatch.ShuffleRegIdxLocal = make([]int32, len(t.ShuffleRegIdxLocal))
@@ -831,6 +833,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *hashjoin.HashJoin:
 		relList, colList := getRelColList(t.ResultCols)
 		in.HashJoin = &pipeline.HashJoin{
+			NullAwareOuter:         t.NullAwareOuter,
+			NullAwareList:          t.NullAwareList,
 			ExistenceOnly:          t.ExistenceOnly,
 			JoinType:               t.JoinType,
 			IsRightJoin:            t.IsRightJoin,
@@ -1048,6 +1052,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		in.UnionAll = &pipeline.UnionAll{}
 	case *hashbuild.HashBuild:
 		in.HashBuild = &pipeline.HashBuild{
+			NullAwareOuter:            t.NullAwareOuter,
 			NeedHashMap:               t.NeedHashMap,
 			HashOnPk:                  t.HashOnPK,
 			NeedBatches:               t.NeedBatches,
@@ -1417,6 +1422,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.ShuffleExpr = t.ShuffleExpr
 		arg.DrainAllBuckets = t.DrainAllBuckets
 		arg.StringHashKey = t.StringHashKey
+		arg.CopyNullKey = t.CopyNullKey
+		arg.SendRowMark = t.SendRowMark
 		op = arg
 	case vm.Dispatch:
 		t := opr.GetDispatch()
@@ -1476,6 +1483,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 	case vm.HashJoin:
 		t := opr.GetHashJoin()
 		arg := hashjoin.NewArgument()
+		arg.NullAwareOuter = t.NullAwareOuter
+		arg.NullAwareList = t.NullAwareList
 		arg.ExistenceOnly = t.ExistenceOnly
 		arg.JoinType = t.JoinType
 		arg.IsRightJoin = t.IsRightJoin
@@ -1735,6 +1744,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.NeedBatches = t.NeedBatches
 		arg.NeedAllocateSels = t.NeedAllocateSels
 		arg.TrackNullKeys = t.TrackNullKeys
+		arg.NullAwareOuter = t.NullAwareOuter
 		arg.IsShuffle = t.IsShuffle
 		arg.Conditions = t.Conditions
 		arg.JoinMapTag = t.JoinMapTag

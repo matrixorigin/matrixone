@@ -131,26 +131,25 @@ func (n *Bitmap) OwnedWords() []uint64 {
 	return n.data
 }
 
-// PlainWords returns the words of n for loops that read a selection a word at
-// a time without a call per word, or nil when n's words cannot be read that
-// way. When it is not nil, word i of the slice is Word(i). That holds for an
-// owned bitmap (see OwnedWords) and for a read-only one whose words start at
-// row 0, cover every row and hold no bit at or beyond Len; the caller reads
-// any other through Word. The words of a read-only bitmap belong to whoever
-// made it: the slice is valid only as long as n itself, and must not be
-// written.
-func (n *Bitmap) PlainWords() []uint64 {
+// DirectWords is OwnedWords for a read-only bitmap too, when its words can be
+// read in place: it starts on a word boundary, references a word for every
+// row, and has no bit set at or beyond Len. Otherwise it returns nil and the
+// caller reads through Word. Nothing is copied, and the check reads one word.
+// The slice is valid until n, or the words a read-only n references, next
+// change, and must not be written.
+func (n *Bitmap) DirectWords() []uint64 {
 	if n.mp != nil {
 		return n.data
 	}
-	nw := n.nwords()
-	if n.shift != 0 || nw == 0 || len(n.data) < nw {
+	// Unsigned: a view without words may be of any length.
+	nw := (uint64(n.numBits) + 63) / 64
+	if n.shift != 0 || uint64(len(n.data)) < nw {
 		return nil
 	}
-	if tail := uint64(n.numBits) % 64; tail != 0 && n.data[nw-1]>>tail != 0 {
+	if rem := n.numBits % 64; rem != 0 && n.data[nw-1]>>uint(rem) != 0 {
 		return nil
 	}
-	return n.data[:nw:nw]
+	return n.data[:nw]
 }
 
 func (n *Bitmap) ToArray() []uint64 {

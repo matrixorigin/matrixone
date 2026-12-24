@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -820,7 +821,8 @@ func TestIssue19551(t *testing.T) {
 			// mark cn1 invalid
 			// txn1 commits first, gets ErrCannotCommitOnInvalidCN, triggers markAllActiveTxnAborted
 			// wait abort active txn completed (service resume)
-			// txn2 commits, gets ErrTxnClosed (already marked aborted)
+			// txn2 is canceled by the local fence and returns the original
+			// ErrCannotCommitOnInvalidCN cause.
 			// start txn3 and commit will success
 			//
 			// Note: txn1 may also get ErrTxnClosed if a background task (e.g. mo_table_stats)
@@ -897,11 +899,12 @@ func TestIssue19551(t *testing.T) {
 						<-txn1CommittedC
 
 						// wait service resume, which means markAllActiveTxnAborted + Resume completed
-						for {
-							if !allocator.HasInvalidService(lockSID) {
-								break
+						for allocator.HasInvalidService(lockSID) {
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							case <-time.After(time.Millisecond * 100):
 							}
-							time.Sleep(time.Millisecond * 100)
 						}
 						return nil
 					},
@@ -910,7 +913,7 @@ func TestIssue19551(t *testing.T) {
 				require.Error(t, err)
 				require.Truef(
 					t,
-					moerr.IsMoErrCode(err, moerr.ErrTxnClosed),
+					moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN),
 					fmt.Sprintf("got: %v", err))
 
 			}()
@@ -949,6 +952,118 @@ func TestIssue19551(t *testing.T) {
 			require.NoError(t, err)
 		},
 	)
+}
+
+func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		var allocator lockservice.LockTableAllocator
+		c.ForeachServices(func(s embed.ServiceOperator) bool {
+			if s.ServiceType() == metadata.ServiceType_TN {
+				allocator = s.RawService().(tnservice.Service).GetLockTableAllocator()
+				return false
+			}
+			return true
+		})
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		lockSID := lockservice.GetLockServiceByServiceID(cn.ServiceID()).GetServiceID()
+		db := testutils.GetDatabaseName(t)
+		testutils.CreateTableAndWaitCNApplied(t, db, "t35405",
+			"create table t35405 (id int primary key, v int)", cn)
+		exec := testutils.GetSQLExecutor(cn)
+
+		orphan := []byte("issue35405-orphan")
+		allocator.AddCannotCommit([]lock.OrphanTxn{{Service: lockSID, Txn: [][]byte{orphan}}})
+		_, err = allocator.Valid(lockSID, orphan, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		longResult := make(chan error, 1)
+		go func() {
+			longResult <- exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+				// Stage an uncommitted write and row lock before blocking so we can
+				// verify workspace and lock cleanup after fence interruption.
+				res, err := txn.Exec("insert into t35405 values (0, 0)", executor.StatementOption{})
+				if err != nil {
+					return err
+				}
+				res.Close()
+				res, err = txn.Exec("select sleep(30)", executor.StatementOption{})
+				res.Close()
+				return err
+			}, executor.Options{}.WithDatabase(db))
+		}()
+		// This embedded cluster runs in process. Observe the blocking function
+		// itself so a rejection at SQL admission cannot satisfy the test.
+		require.Eventually(t, func() bool {
+			var stacks bytes.Buffer
+			if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+				return false
+			}
+			return bytes.Contains(stacks.Bytes(), []byte("/pkg/sql/plan/function.sleepSeconds("))
+		}, 15*time.Second, 100*time.Millisecond, "sleep did not enter execution")
+
+		allocator.AddInvalidService(lockSID)
+		require.True(t, allocator.HasInvalidService(lockSID))
+		fencedAt := time.Now()
+		triggerErr := exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			res, err := txn.Exec("insert into t35405 values (1, 1)", executor.StatementOption{})
+			res.Close()
+			return err
+		}, executor.Options{}.WithDatabase(db))
+		var triggerCodeErr *moerr.Error
+		require.ErrorAs(t, triggerErr, &triggerCodeErr, "trigger txn returned %v", triggerErr)
+		require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, triggerCodeErr.ErrorCode())
+
+		const maxInterruptDelay = 10 * time.Second
+		var longErr error
+		select {
+		case longErr = <-longResult:
+		case <-time.After(maxInterruptDelay):
+			t.Fatalf("long SQL was not interrupted within %v after invalid-CN fence", maxInterruptDelay)
+		}
+		require.Less(t, time.Since(fencedAt), maxInterruptDelay,
+			"long SQL must be interrupted well before sleep(30) completes")
+		var longCodeErr *moerr.Error
+		require.ErrorAs(t, longErr, &longCodeErr, "long SQL returned %v", longErr)
+		require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, longCodeErr.ErrorCode())
+
+		// Post-Resume admission must succeed, and re-inserting key 0 proves the
+		// interrupted long txn rolled back its workspace and released its row lock.
+		err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			res, err := txn.Exec("insert into t35405 values (0, 20), (2, 2)", executor.StatementOption{})
+			if err != nil {
+				return err
+			}
+			res.Close()
+			return nil
+		}, executor.Options{}.WithDatabase(db))
+		require.NoError(t, err)
+		require.False(t, allocator.HasInvalidService(lockSID))
+
+		err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			res, err := txn.Exec("select count(*) from t35405 where id in (0, 2)", executor.StatementOption{})
+			if err != nil {
+				return err
+			}
+			defer res.Close()
+			require.Equal(t, 2, testutils.ReadCount(res))
+			return nil
+		}, executor.Options{}.WithDatabase(db))
+		require.NoError(t, err)
+
+		err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			res, err := txn.Exec("select count(*) from t35405 where id = 1", executor.StatementOption{})
+			if err != nil {
+				return err
+			}
+			defer res.Close()
+			require.Equal(t, 0, testutils.ReadCount(res))
+			return nil
+		}, executor.Options{}.WithDatabase(db))
+		require.NoError(t, err)
+	})
 }
 
 // #15087

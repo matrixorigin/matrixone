@@ -69,6 +69,9 @@ drop table trun_table_02;
 -- @bvt:issue
 
 create external table trun_table_03(clo1 tinyint AUTO_INCREMENT,clo2 smallint not null,clo3 int,clo4 bigint,clo5 tinyint unsigned,clo6 smallint unsigned,clo7 int unsigned,clo8 bigint unsigned,col9 float,col10 double,col11 varchar(255) default 'style',col12 Date,col13 DateTime,col14 timestamp,col15 bool,col16 decimal(5,2),col17 text,col18 json)infile{"filepath"='$resources/external_table_file/trun_table.csv'} fields terminated by '|' lines terminated by '\n';
+select default(col11) from trun_table_03 limit 1;
+select default(p) from (select __mo_filepath as p from trun_table_03) as d;
+select default(p) from (select col11 as p from trun_table_03) as d limit 1;
 select * from  trun_table_03;
 truncate table trun_table_03;
 select * from  trun_table_03;

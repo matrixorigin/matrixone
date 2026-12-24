@@ -445,8 +445,8 @@ count(*)
 select count(*) from snapshot_read.students;
 count(*)
 50
-drop account test_account;
 drop snapshot snapshot_01;
+drop account test_account;
 create account test_account admin_name = 'test_user' identified by '111';
 create database if not exists snapshot_read;
 use snapshot_read;
@@ -616,9 +616,9 @@ count(*)
 select count(*) from snapshot_read.students;
 count(*)
 50
+drop snapshot snapshot_01;
 drop account test_account;
 drop account test_account_01;
-drop snapshot snapshot_01;
 show snapshots;
 SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
 drop snapshot if exists snapshot_01;

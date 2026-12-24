@@ -15,9 +15,9 @@
 package bitmap
 
 import (
+	"math"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,44 +53,26 @@ func TestInitReadOnlyWords(t *testing.T) {
 	require.Equal(t, []uint64{1<<0 | 1<<63, 1<<1 | 1<<40, ^uint64(0)}, words, "Free leaves the words alone")
 }
 
-// PlainWords gives out the words only where reading them equals Word.
-func TestPlainWords(t *testing.T) {
-	mp := mpool.MustNewZero()
-	check := func(name string, n *Bitmap, plain bool) {
-		words := n.PlainWords()
-		require.Equal(t, plain, words != nil, name)
-		for i := range words {
-			require.Equal(t, n.Word(i), words[i], "%s word %d", name, i)
-		}
-		if plain {
-			require.Len(t, words, n.NumWords(), name)
-		}
+// TestDirectWords: words are handed out only where word i is Word(i) for
+// every row, and never past the words the bitmap has.
+func TestDirectWords(t *testing.T) {
+	words := []uint64{0b1010, 0b11, 1 << 40}
+	view := func(start, end int64) *Bitmap {
+		var whole, v Bitmap
+		whole.InitReadOnlyWords(words, 192)
+		v.InitView(&whole, start, end)
+		return &v
 	}
-	var owned Bitmap
-	require.NoError(t, owned.InitWithSize(130, mp))
-	for _, row := range []uint64{0, 63, 64, 129} {
-		owned.Add(row)
+	require.Equal(t, words[:2], view(0, 128).DirectWords())
+	require.Equal(t, words[:2], view(0, 66).DirectWords())
+	require.Equal(t, words[1:2], view(64, 128).DirectWords())
+	require.Nil(t, view(0, 65).DirectWords(), "row 65 is set and beyond the length")
+	require.Nil(t, view(1, 128).DirectWords(), "starts inside a word")
+
+	// Views without words, of any length.
+	for _, n := range []int64{0, 1, 64, math.MaxInt64 - 63, math.MaxInt64 - 62, math.MaxInt64} {
+		var v Bitmap
+		v.InitView(nil, 0, n)
+		require.Empty(t, v.DirectWords(), n)
 	}
-	check("owned", &owned, true)
-
-	var n Bitmap
-	n.InitReadOnlyWords([]uint64{1, 1 << 63, 0b11}, 130)
-	check("read-only, clean", &n, true)
-	n.InitReadOnlyWords([]uint64{1, 1 << 63, 0b111}, 130)
-	check("read-only, a bit at Len", &n, false)
-	n.InitReadOnlyWords([]uint64{1, 1 << 63, ^uint64(0)}, 128)
-	check("read-only, whole words", &n, true)
-	n.InitView(&owned, 0, 130)
-	check("view from row 0", &n, true)
-	n.InitView(&owned, 0, 129)
-	check("view that ends inside a word with later rows", &n, false)
-	n.InitView(&owned, 1, 130)
-	check("shifted view", &n, false)
-	n.InitView(&owned, 64, 300)
-	check("view longer than its words", &n, false)
-	n.InitReadOnlyWords(nil, 0)
-	check("empty", &n, false)
-
-	owned.Free()
-	require.Zero(t, mp.CurrNB())
 }

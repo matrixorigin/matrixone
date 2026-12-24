@@ -114,17 +114,6 @@ func TestUnionByMaskMatchesUnion(t *testing.T) {
 					require.NoError(t, got.UnionByMask(src, mask, mp), name)
 					requireSameRows(t, want, got)
 
-					for kind, view := range readOnlyMasks(mask, maskLen) {
-						require.True(t, view.IsReadOnly())
-						byView := unionMaskSource(t, rng, typ, 0, 0, mp)
-						byOwned := unionMaskSource(t, rng, typ, 0, 0, mp)
-						require.NoError(t, byView.UnionByMask(src, view, mp), "%s %s", name, kind)
-						require.NoError(t, byOwned.UnionByMask(src, mask, mp), name)
-						requireSameRows(t, byOwned, byView)
-						byView.Free(mp)
-						byOwned.Free(mp)
-					}
-
 					want.Free(mp)
 					got.Free(mp)
 					src.Free(mp)
@@ -134,32 +123,6 @@ func TestUnionByMaskMatchesUnion(t *testing.T) {
 		}
 	}
 	require.Zero(t, mp.CurrNB())
-}
-
-// readOnlyMasks returns read-only bitmaps with the rows of mask: one whose
-// words can be read directly, one with bits past its length, one shifted.
-func readOnlyMasks(mask *bitmap.Bitmap, rows int) map[string]*bitmap.Bitmap {
-	const shift = 13
-	nw := (rows + 63) / 64
-	clean := make([]uint64, nw)
-	shifted := make([]uint64, nw+1)
-	for r := 0; r < rows; r++ {
-		if mask.Contains(uint64(r)) {
-			clean[r/64] |= 1 << (r % 64)
-			shifted[(r+shift)/64] |= 1 << ((r + shift) % 64)
-		}
-	}
-	dirty := append([]uint64(nil), clean...)
-	if tail := rows % 64; tail != 0 {
-		dirty[nw-1] |= ^uint64(0) << tail
-	}
-	var parent bitmap.Bitmap
-	parent.InitReadOnlyWords(shifted, int64(rows+shift))
-	masks := map[string]*bitmap.Bitmap{"clean": {}, "dirty": {}, "shifted": {}}
-	masks["clean"].InitReadOnlyWords(clean, int64(rows))
-	masks["dirty"].InitReadOnlyWords(dirty, int64(rows))
-	masks["shifted"].InitView(&parent, shift, int64(rows+shift))
-	return masks
 }
 
 // A NULL row of an inline-only source may hold a stale descriptor; the

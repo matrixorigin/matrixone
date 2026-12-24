@@ -3343,7 +3343,7 @@ func TestTxnComputationWrapperCompileRefreshesProfileForBinaryExecute(t *testing
 		Sql:                 prepareString.Sql,
 		PreparePlan:         preparePlan,
 		PrepareStmt:         stmts[0],
-		compile:             compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now()),
+		compiles:            preparedCompiles{first: compile.NewCompile("", "", prepareString.Sql, "", "", nil, proc, stmts[0], false, nil, time.Now())},
 		getFromSendLongData: make(map[int]struct{}),
 	}
 	defer prepareStmt.Close()
@@ -3390,7 +3390,14 @@ func Test_mce(t *testing.T) {
 		}).AnyTimes()
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		eng.EXPECT().Database(ctx, gomock.Any(), txnOperator).Return(nil, nil).AnyTimes()
+		eng.EXPECT().Database(gomock.Any(), gomock.Any(), txnOperator).Do(
+			func(stmtCtx context.Context, _ string, _ txnclient.TxnOperator) {
+				accountID, err := defines.GetAccountId(stmtCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(sysAccountID), accountID)
+				require.NotNil(t, stmtCtx.Done())
+				require.NoError(t, stmtCtx.Err())
+			}).Return(nil, nil).MinTimes(1)
 
 		txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 		txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
@@ -12099,7 +12106,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			// gets the opportunity to undo registration.
 			captureRegistered := func(stmt *PrepareStmt) error {
 				registered = stmt
-				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compile != nil
+				hadRegisteredCompile = stmt != nil && ses.prepareStmts[stmt.Name] == stmt && stmt.compiles.first != nil
 				return injectedErr
 			}
 			original := ses.respr
@@ -12135,7 +12142,7 @@ func TestExecRequestStmtPrepareReleasesCompileOnFailure(t *testing.T) {
 			require.Equal(t, expectedName, registered.Name)
 			require.NotContains(t, ses.prepareStmts, expectedName)
 			require.Same(t, existing, ses.prepareStmts[existingName])
-			require.Nil(t, registered.compile, "Close must release the compiled statement")
+			require.Nil(t, registered.compiles.first, "Close must release the compiled statement")
 			require.Nil(t, execCtx.prepareStmt)
 		})
 	}
@@ -13809,7 +13816,7 @@ func TestPreparedGroupConcatFloorCapturedWithoutPhysicalCompile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Nil(t, prepared.compile, "explicit placement must exercise uncached prepare")
+		require.Nil(t, prepared.compiles.first, "explicit placement must exercise uncached prepare")
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor)
 		require.NoError(t, ses.SetSessionSysVar(ctx, "group_concat_max_len", int64(5)))
 		require.Equal(t, uint64(1024), prepared.groupConcatMaxLenFloor, "the logical prepared owner retains its original floor")

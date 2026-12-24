@@ -277,29 +277,38 @@ func TestInnerWithPositionsConsumerAndReleasePages(t *testing.T) {
 			// planner level.
 			require.ErrorContains(t, lockErr, "syntax", "the SQL-level negative is the parser boundary: %v", lockErr)
 		})
-		t.Run("finding_94_ordinary_no_WITH_duplicate_clauses_stay_typed_errors", func(t *testing.T) {
-			// The upstream union.sql contract: an ordinary (no-WITH)
-			// parenthesized statement whose clause SETS duplicate ORDER BY or
-			// LIMIT through transparent nested parentheses is a syntax error,
-			// never a silently composed page nest. The consumer composition
-			// engages only for WITH-bearing statements.
-			for _, sqlText := range []string{
-				"(select a from t1 order by a) order by a",
-				"(((select a from t1 order by a))) order by a",
-				"(((select a from t1) order by a)) order by a",
-			} {
-				_, byErr := conn.ExecContext(ctx, sqlText)
-				require.Error(t, byErr, "duplicate ORDER BY must stay a typed syntax error: %s", sqlText)
-				require.ErrorContains(t, byErr, "multiple ORDER BY clauses not allowed", sqlText)
-			}
+		t.Run("finding_94_ordinary_no_WITH_parenthesized_pagination_and_same_level_rejection", func(t *testing.T) {
+			// Under MySQL 8.0.31+ (WL#11350) parenthesized pagination semantics,
+			// distinct parenthesized scopes compose inside out for ordinary
+			// (no-WITH) queries as well, whereas unparenthesized duplicate
+			// clauses on the same query block remain syntax errors.
+			_, tblErr := conn.ExecContext(ctx, "create table t1(a int)")
+			require.NoError(t, tblErr)
+			defer func() { _, _ = conn.ExecContext(ctx, "drop table if exists t1") }()
+			_, insErr := conn.ExecContext(ctx, "insert into t1 values (2), (1)")
+			require.NoError(t, insErr)
+
+			expect(t, "(select a from t1 order by a) order by a desc", []string{"2", "1"})
+			expect(t, "(((select a from t1 order by a))) order by a", []string{"1", "2"})
+			expect(t, "(((select a from t1) order by a)) order by a desc", []string{"2", "1"})
+			expect(t, "((select a from t1 order by a limit 1) limit 2)", []string{"1"})
 			for _, sqlText := range []string{
 				"(select a from t1 limit 1) limit 1",
 				"(((select a from t1 limit 1))) limit 1",
 				"(((select a from t1) limit 1)) limit 1",
 			} {
-				_, lmErr := conn.ExecContext(ctx, sqlText)
-				require.Error(t, lmErr, "duplicate LIMIT must stay a typed syntax error: %s", sqlText)
-				require.ErrorContains(t, lmErr, "multiple LIMIT clauses not allowed", sqlText)
+				got, lmErr := rows(sqlText)
+				require.NoError(t, lmErr, "parenthesized LIMITs must compose: %s", sqlText)
+				require.Len(t, got, 1, "composed LIMIT 1 must return 1 row: %s", sqlText)
+			}
+
+			for _, sqlText := range []string{
+				"select a from t1 order by a order by a",
+				"select a from t1 limit 1 limit 1",
+			} {
+				_, synErr := conn.ExecContext(ctx, sqlText)
+				require.Error(t, synErr, "same-level unparenthesized duplicate clause must stay a syntax error: %s", sqlText)
+				require.ErrorContains(t, synErr, "syntax", sqlText)
 			}
 		})
 		t.Run("glm100_ordinal_carry_of_authored_alias_and_duplicates", func(t *testing.T) {
