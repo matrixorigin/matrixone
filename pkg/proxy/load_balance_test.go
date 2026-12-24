@@ -163,10 +163,7 @@ func testLoadAwareHotSessions(t *testing.T, total, active []int, target, idleTar
 		}
 		return
 	}
-	if target != "" {
-		require.Equal(t, "a", h.hot)
-	}
-	require.Equal(t, target, h.cold)
+	require.Equal(t, target, h.destinations["a"])
 	h = r.balancePool(id, p, h, 2)
 	r.balancePool(id, p, h, 2)
 	moved := 0
@@ -441,41 +438,61 @@ func TestLoadAwareBusySource(t *testing.T) {
 
 func TestLoadAwareActiveConfirmation(t *testing.T) {
 	type observation struct {
-		aInTxn, destinationDown, transientSkew bool
-		observed, scheduled                    string
+		aInTxn, bInTxn, dInTxn bool
+		destinationDown        bool
+		transientSkew          bool
+		observed               []string
+		scheduled              string
 	}
 	for _, tc := range []struct {
 		name         string
+		secondHeavy  bool
 		observations []observation
 	}{
 		{
+			name:        "two heavier sources alternate starting with a",
+			secondHeavy: true,
+			observations: []observation{
+				{dInTxn: true, observed: []string{"a", "b"}},
+				{aInTxn: true, scheduled: "b"},
+			},
+		},
+		{
+			name:        "two heavier sources alternate starting with d",
+			secondHeavy: true,
+			observations: []observation{
+				{aInTxn: true, observed: []string{"b", "d"}},
+				{dInTxn: true, scheduled: "b"},
+			},
+		},
+		{
 			name: "continuously eligible source confirms when heavier source recovers",
 			observations: []observation{
-				{aInTxn: true, observed: "b"},
+				{aInTxn: true, observed: []string{"b"}},
 				{scheduled: "b"},
 			},
 		},
 		{
 			name: "ineligible previous source replaced before confirmation",
 			observations: []observation{
-				{observed: "a"},
-				{aInTxn: true, observed: "b"},
+				{bInTxn: true, observed: []string{"a"}},
+				{aInTxn: true, observed: []string{"b"}},
 				{scheduled: "b"},
 			},
 		},
 		{
 			name: "destination becomes unavailable before confirmation",
 			observations: []observation{
-				{aInTxn: true, observed: "b"},
+				{aInTxn: true, observed: []string{"b"}},
 				{destinationDown: true},
 			},
 		},
 		{
 			name: "transient skew must be observed again",
 			observations: []observation{
-				{aInTxn: true, observed: "b"},
+				{aInTxn: true, observed: []string{"b"}},
 				{transientSkew: true},
-				{aInTxn: true, observed: "b"},
+				{aInTxn: true, observed: []string{"b"}},
 				{scheduled: "b"},
 			},
 		},
@@ -489,6 +506,9 @@ func TestLoadAwareActiveConfirmation(t *testing.T) {
 			rt := newRouter(nil, r, m, true, withCNHealthCheckFailThreshold(1),
 				withCNHealthCheckCooldown(time.Minute, time.Minute)).(*router)
 			ids := []string{"a", "b", "c"}
+			if tc.secondHeavy {
+				ids = append(ids, "d")
+			}
 			id := poolKey(ids)
 			tunnels := []*tunnel{
 				addLoadAwareTestSession(t, r, "a", "g", 0),
@@ -497,13 +517,19 @@ func TestLoadAwareActiveConfirmation(t *testing.T) {
 				addLoadAwareTestSession(t, r, "b", "g", 0),
 				addLoadAwareTestSession(t, r, "b", "g", 0),
 			}
+			if tc.secondHeavy {
+				for range 3 {
+					tunnels = append(tunnels, addLoadAwareTestSession(t, r, "d", "g", 0))
+				}
+			}
 			var history poolHistory
 			for i, obs := range tc.observations {
 				if obs.destinationDown {
 					rt.health.fail("c")
 				}
 				for j, tu := range tunnels {
-					tu.mu.scp.mu.inTxn = j < 3 && obs.aInTxn
+					tu.mu.scp.mu.inTxn = j < 3 && obs.aInTxn ||
+						j >= 3 && j < 5 && obs.bInTxn || j >= 5 && obs.dInTxn
 					requests := uint64(20)
 					if obs.transientSkew && j != 0 && j != 3 {
 						requests = 1
@@ -527,13 +553,17 @@ func TestLoadAwareActiveConfirmation(t *testing.T) {
 				if obs.scheduled != "" {
 					require.Equal(t, []string{obs.scheduled}, scheduled, "observation %d", i+1)
 					require.False(t, history.cooldown.IsZero())
+					require.Empty(t, history.destinations)
 					require.Equal(t, history, r.balancePool(id, p, history, 10))
 					continue
 				}
 				require.Empty(t, scheduled, "observation %d", i+1)
 				wantHistory := poolHistory{}
-				if obs.observed != "" {
-					wantHistory = poolHistory{hot: obs.observed, cold: "c"}
+				if len(obs.observed) != 0 {
+					wantHistory.destinations = make(map[string]string, len(obs.observed))
+					for _, source := range obs.observed {
+						wantHistory.destinations[source] = "c"
+					}
 				}
 				require.Equal(t, wantHistory, history, "observation %d", i+1)
 			}
@@ -582,8 +612,7 @@ func testLoadAwareSources(t *testing.T, active bool, source, unavailable string,
 		require.Nil(t, s.t.activeMove.Load(), "active moves require two observations")
 	}
 	if active && source != "" {
-		require.Equal(t, source, history.hot)
-		require.Equal(t, "c", history.cold)
+		require.Equal(t, "c", history.destinations[source])
 		require.Empty(t, q)
 		history = r.balancePool(id, p, history, 2)
 		require.False(t, history.cooldown.IsZero())
@@ -703,7 +732,7 @@ func testLoadAwareDestination(t *testing.T, blocked, eligible string, active, us
 
 	history := r.balancePool(id, p, poolHistory{}, 2)
 	if active {
-		require.Equal(t, eligible, history.cold)
+		require.Equal(t, map[string]string{"a": eligible}, history.destinations)
 		r.balancePool(id, p, history, 2)
 		var targets []string
 		for _, s := range p.sessions {
