@@ -36,9 +36,9 @@ create table projected_page(d double);
 select l2_distance(v,'[0,0]') as d from small where g=1 and id=2 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 1 by rank with option 'mode=force';
 select l2_distance(v,'[0,0]') as d from small where g=1 and id=2 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 1 by rank with option 'mode=pre';
 create table strict_page(id int primary key);
--- +0 and -0 are distinct stored keys. Only the +0 row qualifies.
+-- Only the smallest positive DOUBLE qualifies, not the negative zero.
 create table signed_keys(k double primary key, seq int, v vecf32(2));
-insert into signed_keys values(cast('0.0' as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]');
+insert into signed_keys values(bit_cast(unhex('0100000000000000') as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]');
 create index iv_signed using ivfflat on signed_keys(v) lists=1 op_type 'vector_l2_ops' quantization 'float32';
 create table signed_page(seq int);
 select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';

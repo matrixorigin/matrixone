@@ -77,7 +77,7 @@ d
 1.4142135381698608
 create table strict_page(id int primary key);
 create table signed_keys(k double primary key, seq int, v vecf32(2));
-insert into signed_keys values(cast('0.0' as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]');
+insert into signed_keys values(bit_cast(unhex('0100000000000000') as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]');
 create index iv_signed using ivfflat on signed_keys(v) lists=1 op_type 'vector_l2_ops' quantization 'float32';
 create table signed_page(seq int);
 select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';

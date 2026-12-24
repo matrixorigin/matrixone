@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -93,53 +92,15 @@ func (preInsertSecIdx *PreInsertSecIdx) Call(proc *process.Process) (vm.CallResu
 		return result, nil
 	}
 	inputBat := result.Batch
-	var bitMap *nulls.Nulls
 
 	secondaryColumnPos := preInsertSecIdx.PreInsertCtx.Columns
 	pkPos := int(preInsertSecIdx.PreInsertCtx.PkColumn)
 	isUpdate := inputBat.Vecs[len(inputBat.Vecs)-1].GetType().Oid == types.T_Rowid
 	preInsertSecIdx.initBuf(inputBat, secondaryColumnPos, pkPos, isUpdate)
 
-	colCount := len(secondaryColumnPos)
-
-	// colCount = 1 means the user chose SK as only PK.
-	// colCount >= 2 is more common.
-	if colCount == 1 {
-		pos := secondaryColumnPos[indexColPos]
-		bitMap, err = util.CompactSingleIndexCol(inputBat.Vecs[pos], preInsertSecIdx.ctr.buf.Vecs[indexColPos], proc)
-		if err != nil {
-			return result, err
-		}
-	} else {
-		vs := make([]*vector.Vector, colCount)
-		for vIdx, pIdx := range secondaryColumnPos {
-			vs[vIdx] = inputBat.Vecs[pIdx]
-		}
-		bitMap, err = util.SerialWithoutCompacted(vs, preInsertSecIdx.ctr.buf.Vecs[indexColPos], proc, &preInsertSecIdx.packers, util.DefaultPackerSize)
-		if err != nil {
-			return result, err
-		}
-	}
-	preInsertSecIdx.ctr.buf.SetRowCount(preInsertSecIdx.ctr.buf.Vecs[indexColPos].Length())
-
-	if err = util.CompactPrimaryCol(inputBat.Vecs[pkPos], preInsertSecIdx.ctr.buf.Vecs[pkColPos], bitMap, proc); err != nil {
+	if err = util.BuildIndexBatch(inputBat, preInsertSecIdx.ctr.buf, secondaryColumnPos, pkPos, &preInsertSecIdx.packers, false, proc); err != nil {
 		return result, err
 	}
-
-	if isUpdate {
-		rowIdInBat := len(inputBat.Vecs) - 1
-		if bitMap.IsEmpty() {
-			err = preInsertSecIdx.ctr.buf.Vecs[rowIdColPos].UnionBatch(
-				inputBat.Vecs[rowIdInBat], 0, inputBat.Vecs[rowIdInBat].Length(), nil, proc.Mp())
-		} else {
-			err = util.CompactRowIdCol(
-				inputBat.Vecs[rowIdInBat], preInsertSecIdx.ctr.buf.Vecs[rowIdColPos], bitMap, proc)
-		}
-		if err != nil {
-			return result, err
-		}
-	}
-
 	result.Batch = preInsertSecIdx.ctr.buf
 	return result, nil
 }

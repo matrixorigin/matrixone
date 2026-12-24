@@ -357,6 +357,27 @@ func planType(typ plan.Type) types.Type {
 	return types.New(types.T(typ.Id), typ.Width, typ.Scale)
 }
 
+// ClosePackedSignedZero extends canonical packed keys for physical scans and
+// version checks. False means the caller must not rely on an exact miss.
+func ClosePackedSignedZero(v *vector.Vector, limit int, mp *mpool.MPool) (bool, error) {
+	for i, n := 0, v.Length(); i < n; i++ {
+		alt, ok := types.AdditionalZeroProbe(v.GetBytesAt(i))
+		if !ok {
+			return false, nil
+		}
+		if alt == nil {
+			continue
+		}
+		if v.Length() >= limit {
+			return false, nil
+		}
+		if err := vector.AppendBytes(v, alt, false, mp); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // CloseFloatSignedZero appends the complementary representation when an exact
 // float payload contains only one of +0 and -0.
 func CloseFloatSignedZero(

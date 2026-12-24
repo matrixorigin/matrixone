@@ -16,18 +16,20 @@ package engine
 
 import (
 	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 // StatementKeyView holds a statement's prior data while its actions are being
-// evaluated. Lookup uses each relation's existing physical primary-key domain;
-// the base table preserves physical PK identity. A returned row is caller-owned.
+// evaluated. Pass constraint types for admission and nil to follow an index
+// reference to an exact physical row. A returned row is caller-owned.
 // Validate runs before physical mutations. Close runs after readers and writers
 // quiesce, including before statement rollback or retry.
 type StatementKeyView interface {
-	Lookup(context.Context, uint64, *vector.Vector, int) (*batch.Batch, error)
+	Lookup(context.Context, uint64, *vector.Vector, int, []plan.Type) (*batch.Batch, error)
 	Validate(context.Context) error
 	Close() error
 }

@@ -61,7 +61,7 @@ func TestStatementKeyProbePreservesPhysicalBits(t *testing.T) {
 			key := vector.NewVec(typ)
 			defer key.Free(proc.Mp())
 			require.NoError(t, vector.AppendFixed(key, value, false, proc.Mp()))
-			expr, err := statementKeyProbe(t.Context(), &statementKeyTable{pk: 0, def: def}, key)
+			expr, err := statementKeyProbe(t.Context(), &statementKeyTable{pk: 0, def: def}, key, nil)
 			require.NoError(t, err)
 			require.Equal(t, math.Float32bits(value), math.Float32bits(vector.GetFixedAtNoTypeCheck[float32](key, 0)))
 			if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
@@ -217,7 +217,7 @@ func TestStatementKeyViewRemoteRangesHaveReaderLifetime(t *testing.T) {
 				key, err := vector.NewConstFixed(typ, float32(1.231), 1, txn.proc.Mp())
 				require.NoError(t, err)
 				defer key.Free(txn.proc.Mp())
-				row, err := view.Lookup(t.Context(), 42, key, 0)
+				row, err := view.Lookup(t.Context(), 42, key, 0, nil)
 				require.Same(t, failure, err)
 				require.Nil(t, row)
 				require.Equal(t, 1, wireDenied)
@@ -240,7 +240,7 @@ func TestStatementKeyViewRemoteRangesHaveReaderLifetime(t *testing.T) {
 					key := vector.NewVec(typ)
 					defer key.Free(txn.proc.Mp())
 					require.NoError(t, vector.AppendFixed(key, value, false, txn.proc.Mp()))
-					row, err := view.Lookup(t.Context(), 42, key, 0)
+					row, err := view.Lookup(t.Context(), 42, key, 0, nil)
 					require.NoError(t, err)
 					if wantIDs[i] == 0 {
 						require.Nil(t, row, "SQL-equal scaled values have distinct physical identities")
@@ -261,7 +261,7 @@ func TestStatementKeyViewRemoteRangesHaveReaderLifetime(t *testing.T) {
 			key := vector.NewVec(typ)
 			defer key.Free(txn.proc.Mp())
 			require.NoError(t, vector.AppendFixed(key, float32(1.234), false, txn.proc.Mp()))
-			row, err := view.Lookup(t.Context(), 42, key, 0)
+			row, err := view.Lookup(t.Context(), 42, key, 0, nil)
 			require.Same(t, failure, err)
 			require.Nil(t, row)
 			require.Equal(t, stableUsage, generation.Snapshot().Used, "a later shard failure releases partially collected ranges")
@@ -605,7 +605,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 			key := vector.NewVec(types.T_int64.ToType())
 			defer key.Free(txn.proc.Mp())
 			require.NoError(t, vector.AppendFixedList(key, []int64{1, 2}, nil, txn.proc.Mp()))
-			owned, err := view.Lookup(t.Context(), 42, key, 0)
+			owned, err := view.Lookup(t.Context(), 42, key, 0, nil)
 			require.NoError(t, err)
 			require.NotNil(t, owned)
 			defer owned.Clean(txn.proc.Mp())
@@ -639,7 +639,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 				return
 			}
 			if loadFS == nil && !remote {
-				absent, e := view.Lookup(t.Context(), 42, key, 1)
+				absent, e := view.Lookup(t.Context(), 42, key, 1, nil)
 				require.NoError(t, e)
 				require.Nil(t, absent, "a prior workspace deletion remains absent")
 			}
@@ -659,7 +659,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 				}
 				done := make(chan lookupResult, 1)
 				go func() {
-					row, e := view.Lookup(t.Context(), 42, key, 1)
+					row, e := view.Lookup(t.Context(), 42, key, 1, nil)
 					done <- lookupResult{row, e}
 				}()
 				<-readEntered
@@ -684,7 +684,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 				if terminal == "remote data owned" {
 					require.NoError(t, result.err, "captured deletion removes the remote pk=2")
 					vector.SetFixedAtNoTypeCheck(key, 1, int64(4))
-					remoteRow, e := view.Lookup(t.Context(), 42, key, 1)
+					remoteRow, e := view.Lookup(t.Context(), 42, key, 1, nil)
 					require.NoError(t, e)
 					require.NotNil(t, remoteRow)
 					defer remoteRow.Clean(txn.proc.Mp())
@@ -777,7 +777,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 				txn.Lock()
 				txn.addBatchSelectionsLocked(raw, []int64{0})
 				txn.Unlock()
-				again, e := view.Lookup(t.Context(), 42, key, 0)
+				again, e := view.Lookup(t.Context(), 42, key, 0, nil)
 				require.NoError(t, e)
 				require.NotNil(t, again)
 				require.Equal(t, originalID, vector.GetFixedAtNoTypeCheck[types.Rowid](again.Vecs[1], 0))
@@ -792,7 +792,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 			}
 			require.True(t, moerr.IsMoErrCode(view.Validate(t.Context()), moerr.ErrTxnNeedRetry))
 			if terminal != "new selection" {
-				failed, e := view.Lookup(t.Context(), 42, key, 0)
+				failed, e := view.Lookup(t.Context(), 42, key, 0, nil)
 				require.True(t, moerr.IsMoErrCode(e, moerr.ErrTxnNeedRetry), "%v", e)
 				require.Nil(t, failed)
 				require.Equal(t, 3, raw.RowCount(), "rollback detaches rather than frees a pinned batch")
@@ -808,7 +808,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 			// and the captured resources' last Close.
 			require.Equal(t, int64(1), vector.GetFixedAtNoTypeCheck[int64](owned.Vecs[0], 0))
 			require.Equal(t, originalID, vector.GetFixedAtNoTypeCheck[types.Rowid](owned.Vecs[1], 0))
-			failed, e := view.Lookup(t.Context(), 42, key, 0)
+			failed, e := view.Lookup(t.Context(), 42, key, 0, nil)
 			require.Error(t, e)
 			require.Nil(t, failed)
 		})
@@ -858,7 +858,7 @@ func TestStatementKeyProbeFloatFallbackKeepsBothZeroOwners(t *testing.T) {
 			for _, row := range []int{1, 2} {
 				key, err := pk.CloneWindow(row, row+1, proc.Mp())
 				require.NoError(t, err)
-				expr, err := statementKeyProbe(t.Context(), &statementKeyTable{pk: 0, def: def}, key)
+				expr, err := statementKeyProbe(t.Context(), &statementKeyTable{pk: 0, def: def}, key, nil)
 				require.NoError(t, err)
 				base, err := readutil.ConstructBasePKFilter(expr, def, proc.Mp())
 				require.NoError(t, err)
@@ -924,7 +924,11 @@ func TestStatementKeyViewFiniteFloatProbeDoesNotRetainCommittedImages(t *testing
 			for row := range count {
 				require.NoError(t, vector.AppendFixed(stored.Vecs[0], rowID(row), false, txn.proc.Mp()))
 				require.NoError(t, vector.AppendFixed(stored.Vecs[1], types.BuildTS(1, 0), false, txn.proc.Mp()))
-				require.NoError(t, vector.AppendFixed(stored.Vecs[2], float32(row+1)+0.001, false, txn.proc.Mp()))
+				value := float32(row+1) + 0.001
+				if row < 2 {
+					value = math.Float32frombits(uint32(row) << 31)
+				}
+				require.NoError(t, vector.AppendFixed(stored.Vecs[2], value, false, txn.proc.Mp()))
 				require.NoError(t, vector.AppendBytes(stored.Vecs[3], payload, false, txn.proc.Mp()))
 			}
 			stored.SetRowCount(count)
@@ -968,7 +972,7 @@ func TestStatementKeyViewFiniteFloatProbeDoesNotRetainCommittedImages(t *testing
 			for _, wanted := range []int{count / 2, count, count + 1} {
 				key := vector.NewVec(typ)
 				require.NoError(t, vector.AppendFixed(key, float32(wanted)+0.001, false, txn.proc.Mp()))
-				row, err := view.Lookup(t.Context(), 42, key, 0)
+				row, err := view.Lookup(t.Context(), 42, key, 0, nil)
 				key.Free(txn.proc.Mp())
 				require.NoError(t, err)
 				if wanted > count {
@@ -982,6 +986,20 @@ func TestStatementKeyViewFiniteFloatProbeDoesNotRetainCommittedImages(t *testing
 				require.Equal(t, native, account.Snapshot().Used, "completed probes retain no native buffers")
 				require.Equal(t, usage, generation.Snapshot().Used, "completed probes retain no committed row images")
 			}
+			// A legacy pair is addressable by physical key, but ambiguous for ODKU.
+			zero := vector.NewVec(typ)
+			defer zero.Free(txn.proc.Mp())
+			require.NoError(t, vector.AppendFixed(zero, float32(0), false, txn.proc.Mp()))
+			row, err := view.Lookup(t.Context(), 42, zero, 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, row)
+			require.Equal(t, rowID(0), vector.GetFixedAtNoTypeCheck[types.Rowid](row.Vecs[2], 0))
+			row.Clean(txn.proc.Mp())
+			row, err = view.Lookup(t.Context(), 42, zero, 0, []plan.Type{tbl.tableDef.Cols[0].Typ})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry), "%v", err)
+			require.Nil(t, row)
+			require.Equal(t, native, account.Snapshot().Used)
+			require.Equal(t, usage, generation.Snapshot().Used)
 			peaks = append(peaks, account.Snapshot().Peak)
 			t.Logf("committed_rows=%d committed_payload_bytes=%d probe_native_peak=%d retained_query_metadata=%d", count, count*len(payload), account.Snapshot().Peak, usage)
 			require.NoError(t, view.Close())
