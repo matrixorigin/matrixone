@@ -538,6 +538,27 @@ const (
 	ignoreOwnerPriority
 )
 
+func (hb *HashmapBuilder) initGroupSels(proc *process.Process, identityRows int) error {
+	if err := hb.Sels.InitWithAllocation(
+		hb.InputBatchRowCount,
+		proc.Mp(),
+		hb.mapAllocationAccount,
+		mpool.AllocationOwnerHashBuild,
+		HashBuildAllocationSiteGroupSels,
+	); err != nil {
+		return err
+	}
+	for row := range identityRows {
+		if row%colexec.DefaultBatchSize == 0 {
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+		}
+		hb.Sels.Insert(int32(row), int32(row))
+	}
+	return nil
+}
+
 func (hb *HashmapBuilder) buildHashmap(
 	hashOnPK bool,
 	needAllocateSels bool,
@@ -720,15 +741,14 @@ func (hb *HashmapBuilder) buildHashmap(
 		}
 	}
 
-	if needAllocateSels {
-		err = hb.Sels.InitWithAllocation(
-			hb.InputBatchRowCount,
-			proc.Mp(),
-			hb.mapAllocationAccount,
-			mpool.AllocationOwnerHashBuild,
-			HashBuildAllocationSiteGroupSels,
-		)
-		if err != nil {
+	// Ordinary joins assign successive group IDs in insertion order.
+	// Finalize discards their row map if every input added a group. Avoid
+	// charging the temporary pairs in the first place while that holds.
+	implicitRows := needAllocateSels && !hashOnPK && !hb.IsDedup &&
+		hb.AuxiliaryRowIdColIdx == 0 && hb.InputBatchRowCount <= math.MaxInt32 &&
+		hb.GetGroupCount() == 0 && hb.Sels.Size() == 0
+	if needAllocateSels && !implicitRows {
+		if err := hb.initGroupSels(proc, 0); err != nil {
 			return err
 		}
 	}
@@ -924,7 +944,20 @@ buildUnits:
 				ignoreCandidatePriority[k] = priority
 			}
 		}
-		for k, v := range vals[:n] {
+		selectionGroups := vals[:n]
+		if implicitRows {
+			if hb.GetGroupCount() == uint64(i+n) {
+				selectionGroups = nil
+			} else {
+				// The first duplicate or skipped key invalidates identity.
+				// Restore only earlier units, then handle this one normally.
+				if err := hb.initGroupSels(proc, i); err != nil {
+					return err
+				}
+				implicitRows = false
+			}
+		}
+		for k, v := range selectionGroups {
 			if hb.IsDedup && hb.OnDuplicateAction == plan.Node_UPDATE {
 				group := int32(v)
 				if zvals[k] == 0 || v == 0 {

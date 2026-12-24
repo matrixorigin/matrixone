@@ -236,6 +236,12 @@ func getDeclaredColumnTypeFromAst(
 	}
 	typ, err := getTypeFromAst(ctx, parseType)
 	if err != nil {
+		if !internal && astType != nil && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			family := strings.ToLower(astType.InternalType.FamilyString)
+			if (family == "char" || family == "binary") && astType.InternalType.DisplayWith > types.MaxCharLen {
+				return plan.Type{}, moerr.NewTooBigFieldLength(ctx, column.Name.ColNameOrigin(), types.MaxCharLen)
+			}
+		}
 		return plan.Type{}, err
 	}
 	// Reconstructed DDL already has a target schema. When its domain matches,
@@ -3661,17 +3667,41 @@ func makeForeignKeyLockExpr(ctx context.Context, child *Expr, parent plan.Type, 
 	return expr, false, err
 }
 
-// InnoDB matches TIME foreign keys using the packed index value, which has
-// zero, one, two or three fractional bytes for precisions 0, 1–2, 3–4 and 5–6.
-// Different lengths cannot match. Within a length, the encoding represents
-// the same value on both sides and the ordinary TIME comparison suffices.
-func foreignKeyTimeTypesCanMatch(child, parent plan.Type) bool {
-	return child.Id != int32(types.T_time) || parent.Id != int32(types.T_time) ||
-		(child.Scale+1)/2 == (parent.Scale+1)/2
+// InnoDB compares packed index values in foreign key lookups. TIME and
+// cross-table DECIMAL keys with different packed lengths cannot match.
+func foreignKeyTypesCanMatch(child, parent plan.Type, selfReference bool) bool {
+	if child.Id != parent.Id {
+		return true
+	}
+	if selfReference {
+		return true
+	}
+	oid := types.T(child.Id)
+	if oid == types.T_time {
+		// Precisions 0, 1–2, 3–4 and 5–6 use 0, 1, 2 and 3 fractional bytes.
+		return (child.Scale+1)/2 == (parent.Scale+1)/2
+	}
+	// Legacy self FKs can reach row-level validation with the physical table ID.
+	// Keep the existing numeric DECIMAL comparison for those checks.
+	if !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
+		return true
+	}
+	childBytes, parentBytes := mysqlDecimalPackedBytes(child), mysqlDecimalPackedBytes(parent)
+	return childBytes == 0 || parentBytes == 0 || childBytes == parentBytes
 }
 
-// A cross-table FK with different packed TIME widths cannot identify any
-// child rows for a parent action. Self references retain their existing rules.
+// mysqlDecimalPackedBytes returns zero for declarations outside MySQL's range.
+// The integer and fractional parts are each packed in nine-digit groups.
+func mysqlDecimalPackedBytes(typ plan.Type) int32 {
+	if typ.Width < 1 || typ.Width > 65 || typ.Scale < 0 || typ.Scale > 30 || typ.Scale > typ.Width {
+		return 0
+	}
+	integerDigits := typ.Width - typ.Scale
+	return 4*(integerDigits/9+typ.Scale/9) + (integerDigits%9+1)/2 + (typ.Scale%9+1)/2
+}
+
+// An external FK whose packed lengths differ cannot identify any child rows
+// for a parent action. Self references retain their existing rules.
 func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *plan.TableDef) bool {
 	if child.TblId == parent.TblId {
 		return fk.ForeignTbl == 0 || fk.ForeignTbl == parent.TblId
@@ -3680,16 +3710,17 @@ func foreignKeyReferencesMatchableParent(fk *plan.ForeignKeyDef, child, parent *
 		return false
 	}
 	for i, id := range fk.Cols {
-		for _, col := range child.Cols {
-			if col.ColId != id || col.Typ.Id != int32(types.T_time) {
-				continue
-			}
-			for _, refCol := range parent.Cols {
-				if refCol.ColId == fk.ForeignCols[i] && !foreignKeyTimeTypesCanMatch(col.Typ, refCol.Typ) {
-					return false
-				}
-			}
-			break
+		col := FindColumnByColId(child.Cols, id)
+		if col == nil {
+			continue
+		}
+		oid := types.T(col.Typ.Id)
+		if oid != types.T_time && !oid.IsDecimal() {
+			continue
+		}
+		refCol := FindColumnByColId(parent.Cols, fk.ForeignCols[i])
+		if refCol != nil && !foreignKeyTypesCanMatch(col.Typ, refCol.Typ, false) {
+			return false
 		}
 	}
 	return true
@@ -3743,7 +3774,7 @@ func genSqlForCheckFKConstraints(ctx context.Context,
 		for i, childID := range fkey.Cols {
 			child := FindColumnByColId(colsOfChild, childID)
 			parent := FindColumnByColId(colsOfParent, fkey.ForeignCols[i])
-			if !foreignKeyTimeTypesCanMatch(child.Typ, parent.Typ) {
+			if !foreignKeyTypesCanMatch(child.Typ, parent.Typ, false) {
 				// A composite foreign key with any NULL is exempt under MATCH SIMPLE.
 				return fmt.Sprintf("select count(*) = 0 from %s %s", childTableClause, where), nil
 			}

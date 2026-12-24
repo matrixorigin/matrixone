@@ -220,6 +220,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		compCtx:                  ctx,
 		ctxByNode:                []*BindContext{},
 		nameByColRef:             make(map[[2]int32]string),
+		scanTableAliasByTag:      make(map[int32]string),
 		protectedScans:           make(map[int32]int),
 		projectSpecialGuards:     make(map[int32]*specialIndexGuard),
 		setBitmapByDisplayNode:   make(map[[2]int32]int32),
@@ -398,6 +399,35 @@ func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
 		if alias, ok := strings.CutSuffix(builder.nameByColRef[ref], suffix); ok {
 			builder.nameByColRef[ref] = strings.ReplaceAll(alias, ".", "_") + suffix
 		}
+	}
+}
+
+// qualifiedColumnTableName removes the known column suffix, which may itself
+// contain dots. Bound column names are normalized to lower case.
+func qualifiedColumnTableName(name, column string) string {
+	if table, ok := strings.CutSuffix(name, "."+column); ok {
+		return table
+	}
+	if table, ok := strings.CutSuffix(name, "."+strings.ToLower(column)); ok {
+		return table
+	}
+	return ""
+}
+
+// inheritScanTableAlias preserves the logical SQL binding when a scan gets a
+// fresh tag, independently of the physical names registered for its columns.
+func (builder *QueryBuilder) inheritScanTableAlias(sourceTag, targetTag int32) {
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[targetTag] = alias
+	}
+}
+
+func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
+	return &plan.ColRef{
+		RelPos:  0,
+		ColPos:  colPos,
+		Name:    builder.nameByColRef[globalRef],
+		TblName: builder.scanTableAliasByTag[globalRef[0]],
 	}
 }
 
@@ -1930,7 +1960,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		if remapping.preserveRowCount && len(newTableDef.Cols) == 0 {
-			carrier := chooseTableRowCarrier(node.NodeType, node.TableDef.Cols)
+			var carrier int
+			if node.NodeType == plan.Node_EXTERNAL_SCAN &&
+				node.ExternScan.GetType() == int32(plan.ExternType_EXTERNAL_TB) &&
+				node.ExternScan.GetFormat() == tree.MCAP {
+				// Keep row cardinality through the regular scan pipeline
+				// without forcing conversion of an unreferenced message field.
+				carrier = slices.IndexFunc(originalCols, func(col *plan.ColDef) bool {
+					return col.ColId == catalog.ExternalFilePathColId && col.Name == catalog.ExternalFilePath
+				})
+			} else {
+				carrier = chooseTableRowCarrier(node.NodeType, originalCols)
+			}
 			if carrier >= 0 {
 				internalRemapping.addColRef([2]int32{colTag, int32(carrier)})
 				newTableDef.Cols = append(newTableDef.Cols, node.TableDef.Cols[carrier])
@@ -2036,14 +2077,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
+				Typ:  col.Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2069,14 +2104,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
+				Typ:  node.TableDef.Cols[0].Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 
@@ -4656,6 +4685,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		return query, nil
 	}
 	builder.rewriteGroupedExtremumHaving()
+	if standaloneSelect && len(builder.qry.Steps) == 1 {
+		builder.rewriteGroupedAnyValueHaving(builder.qry.Steps[0])
+	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4674,23 +4706,38 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
+	if standaloneSelect {
+		builder.removeInSubquerySorts()
+	}
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
+			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
+		var rangeExists *rangeExistsCandidate
+		if standaloneSelect {
+			rangeExists = builder.captureRangeExists(rootID)
+		}
 		var points compositePointCapture
 		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
+			return nil, err
+		}
+		if err = builder.rewriteRangeExists(rootID, rangeExists); err != nil {
 			return nil, err
 		}
 		// WHERE predicates are initially represented by a Filter between AGG
@@ -4892,6 +4939,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
@@ -6387,6 +6437,9 @@ func (builder *QueryBuilder) bindRecursiveCte(
 
 	//3. bind recursive parts
 	for i, r := range stmts {
+		if err = builder.checkPlanningCanceled(); err != nil {
+			return
+		}
 		memberParent := cteRef.declarationCtx
 		if bodyScope != nil {
 			memberParent = bodyScope
@@ -10681,6 +10734,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
 		}
+		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
+			ctx.recordGroupedAnyValueHaving(expandedSelectClause.GroupBy, astHaving)
+		}
 		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
 			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)
 		}
@@ -14036,12 +14092,10 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectSemanticKeys = append(ctx.projectSemanticKeys, semanticKey)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := resultColumnDirectColRef(proj); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
@@ -18382,7 +18436,18 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			// failing the query. Parquet/Iceberg/Mongo have their own typed
 			// readers and are excluded. For FOREIGN_TB they must come BEFORE
 			// __mo_query, which has to stay the last column.
-			if externType == plan.ExternType_EXTERNAL_TB ||
+			var isMCAP bool
+			if externType == plan.ExternType_EXTERNAL_TB {
+				var param tree.ExternParam
+				if json.Unmarshal([]byte(tableDef.Createsql), &param) == nil && param.HasMCAPOptions() {
+					if err := ValidateExternalMCAPOptions(builder.GetContext(), &param); err != nil {
+						return 0, "", err
+					}
+					isMCAP = true
+					externScan.Format = tree.MCAP
+				}
+			}
+			if (externType == plan.ExternType_EXTERNAL_TB && !isMCAP) ||
 				externType == plan.ExternType_KAFKA_TB ||
 				externType == plan.ExternType_DATASTREAM_TB ||
 				externType == plan.ExternType_FOREIGN_TB {
@@ -18645,7 +18710,16 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 			bindingAlias.Alias = tree.Identifier(name)
 		}
-		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
+		// A scan that a GRAPH_TABLE generated is read through its alias only:
+		// every name the planner writes for it is qualified, and a name of a
+		// user's subquery must not find its columns.
+		generated := false
+		if builder.graphScans != nil {
+			if name, ok := tbl.Expr.(*tree.TableName); ok {
+				_, generated = builder.graphScans[name]
+			}
+		}
+		err = builder.addBindingWithColumns(nodeID, bindingAlias, ctx, sqlDatabase, !generated)
 		if err != nil {
 			return
 		}
@@ -18781,6 +18855,12 @@ func (builder *QueryBuilder) genNewMsgTag() (ret int32) {
 }
 
 func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string) error {
+	return builder.addBindingWithColumns(nodeID, alias, ctx, sqlDatabase, true)
+}
+
+// addBindingWithColumns adds the binding of a node; byColumn also makes its
+// columns readable without a qualifier.
+func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string, byColumn bool) error {
 	node := builder.qry.Nodes[nodeID]
 
 	var cols []string
@@ -18901,6 +18981,10 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 
 		binding = NewBinding(tag, nodeID, sqlDatabase, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
+		if alias.Alias != "" && (node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_MATERIAL_SCAN ||
+			node.NodeType == plan.Node_EXTERNAL_SCAN) {
+			builder.scanTableAliasByTag[tag] = binding.table
+		}
 		binding.originCols = originCols
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
@@ -19029,7 +19113,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		ctx.bindingByTable[binding.table] = binding
 	}
 
-	if bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
+	if byColumn && bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
 		for _, col := range binding.cols {
 			if _, ok := ctx.bindingByCol[col]; ok {
 				ctx.bindingByCol[col] = nil

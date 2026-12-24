@@ -161,8 +161,17 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			}
 			runBegin := time.Now()
 			if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
+				if execCtx.runResult != nil {
+					execCtx.runResult.AffectRows = 0
+				}
 				return
 			}
+			if execCtx.runResult == nil {
+				execCtx.runResult = &util.RunResult{}
+			}
+			// The engine result is not authoritative for SELECT ... INTO. Clear
+			// it until the collector has validated and applied the captured row.
+			execCtx.runResult.AffectRows = 0
 			if execCtx.selectInto == nil {
 				return moerr.NewInternalError(execCtx.reqCtx, "SELECT INTO user-variable collector is not initialized")
 			}
@@ -173,6 +182,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if err = execCtx.selectInto.apply(execCtx.reqCtx, ses, execCtx.sqlOfStmt, resultIsBin); err != nil {
 				return
 			}
+			execCtx.runResult.AffectRows = execCtx.selectInto.rowCount
 			appendSelectIntoDeprecatedWarning(ses, st.DeprecatedInto)
 			if time.Since(runBegin) > time.Second {
 				ses.Infof(execCtx.reqCtx, "time of Exec.Run : %s", time.Since(runBegin).String())
@@ -483,9 +493,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			if len(st.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx) {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+				if res.lastInsertId != 0 {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 			}
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true

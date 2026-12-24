@@ -1024,7 +1024,7 @@ func (i *invocation) Step(context.Context) (vm.ContinuationStep, error) {
 		// demands before the reducer has accepted this row.
 		task.maxRows = 1
 	}
-	return vm.ContinuationStep{Child: task}, err
+	return pullStep(task, err)
 }
 func (i *invocation) Accept(child vm.Continuation) error {
 	task, ok := child.(*pullTask)
@@ -1091,6 +1091,17 @@ func (r *region) reserve(size uint64) error {
 	r.charged += size
 	return nil
 }
+
+// pullStep returns a step that runs child, or a step without a child when the
+// pull failed: a nil *pullTask in the Child interface is not nil, and the
+// continuation driver would close it.
+func pullStep(child *pullTask, err error) (vm.ContinuationStep, error) {
+	if child == nil {
+		return vm.ContinuationStep{}, err
+	}
+	return vm.ContinuationStep{Child: child}, err
+}
+
 func (r *region) pull(id int32) (*pullTask, error) {
 	if r.failure != nil {
 		return nil, r.failure
@@ -1412,7 +1423,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			if c.template.node.NodeType == plan.Node_SINK_SCAN || c.template.node.NodeType == plan.Node_RECURSIVE_SCAN {
 				child, err := c.readSource(ctx)
 				if err != nil || child != nil {
-					return vm.ContinuationStep{Child: child}, err
+					return pullStep(child, err)
 				}
 				continue
 			}
@@ -1425,7 +1436,10 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 					}
 				}
 				child, err := c.recursive.task()
-				return vm.ContinuationStep{Child: child}, err
+				if err != nil {
+					return vm.ContinuationStep{}, err
+				}
+				return vm.ContinuationStep{Child: child}, nil
 			}
 			if c.template.kernel != nil {
 				if c.kernel == nil {
@@ -1447,8 +1461,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 				}
 				if need >= 0 {
 					c.pendingInput = need
-					child, err := r.pull(c.template.children[need])
-					return vm.ContinuationStep{Child: child}, err
+					return pullStep(r.pull(c.template.children[need]))
 				}
 				if c.input == nil {
 					c.eof = true
@@ -1463,7 +1476,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 						child.maxRows = int(remaining)
 					}
 				}
-				return vm.ContinuationStep{Child: child}, err
+				return pullStep(child, err)
 			}
 			if c.source == nil {
 				var err error

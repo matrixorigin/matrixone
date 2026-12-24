@@ -1839,6 +1839,8 @@ type numericAstTypeScan struct {
 	hasVar         bool
 	hasUnknown     bool
 	incompatible   bool
+	// enumColumn is set for a column of type ENUM.
+	enumColumn bool
 }
 
 func (s numericAstTypeScan) merge(other numericAstTypeScan) numericAstTypeScan {
@@ -1870,7 +1872,7 @@ func numericAstTypedOperand(typ Type) numericAstTypeScan {
 		return numericAstTypeScan{temporalHints: []Type{makePlan2Type(&hint)}}
 	}
 	if !makeTypeByPlan2Type(typ).IsNumeric() {
-		return numericAstTypeScan{incompatible: true}
+		return numericAstTypeScan{incompatible: true, enumColumn: oid == types.T_enum}
 	}
 	return numericAstTypeScan{strong: []Type{typ}}
 }
@@ -2058,6 +2060,20 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 		right, err := b.numericAstTypesInternalWithHint(expr.Right, depth, resolveColumn, hint)
 		if err != nil {
 			return numericAstTypeScan{}, err
+		}
+		if expr.Op == tree.INTEGER_DIV {
+			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
+			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
+			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
+			// A string value with a whole number is exact as well.
+			leftEnum := left.enumColumn && isColumnAst(expr.Left)
+			rightEnum := right.enumColumn && isColumnAst(expr.Right)
+			if leftEnum {
+				left, right = bigint, b.wholeNumberStringAsDecimal(expr.Right, right)
+			}
+			if rightEnum {
+				left, right = b.wholeNumberStringAsDecimal(expr.Left, left), bigint
+			}
 		}
 		return left.merge(right), nil
 	case *tree.UnaryExpr:
@@ -3633,6 +3649,48 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	return ok && isEnumOrSetPlanType(&typ)
 }
 
+// wholeNumberStringAsDecimal adds the exact type of a string parameter to its
+// scan if the value is a whole number or NULL.
+func (b *baseBinder) wholeNumberStringAsDecimal(expr tree.Expr, scan numericAstTypeScan) numericAstTypeScan {
+	param, ok := unwrapParenExpr(expr).(*tree.ParamExpr)
+	if !ok || !scan.hasStringParam || len(scan.weakDecimals) != 0 {
+		return scan
+	}
+	typ, ok := preparedExactNumericStringType(b.GetContext(), param.Offset-1)
+	if ok && typ.Oid.IsInteger() || preparedStringIsNull(b.GetContext(), param.Offset-1) {
+		number := types.New(types.T_decimal128, 20, 0)
+		scan.weakDecimals = []Type{makePlan2Type(&number)}
+	}
+	return scan
+}
+
+// rejectPreparedEnumDivVariable returns the binding error of DIV for an ENUM and
+// a user variable in a prepared statement. The plan keeps the type that the
+// variable has at PREPARE, so a later value could be rounded before DIV.
+func (b *baseBinder) rejectPreparedEnumDivVariable(name string, args []*Expr) error {
+	if name != "div" || len(args) != 2 || b.builder == nil ||
+		!b.builder.isPrepareStatement && preparedSourceBindings(b.GetContext()) == nil {
+		return nil
+	}
+	for i, arg := range args {
+		if arg == nil || arg.Typ.Id != int32(types.T_enum) && implicitlyCastEnum(arg) == nil {
+			continue
+		}
+		variable := false
+		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil && !e.GetV().System })
+		if variable {
+			argTypes := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
+			return moerr.NewInvalidArg(b.GetContext(), "operator div", argTypes)
+		}
+	}
+	return nil
+}
+
+func isColumnAst(expr tree.Expr) bool {
+	_, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok
+}
+
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {
 	if b.mysqlSpecialTypeAst(expr) {
 		return true
@@ -3804,6 +3862,16 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Prepared parameters use the canonical JSON function name to preserve
+	// their SQL types. Keep the original spelling on the AST for formatting.
+	switch funcName {
+	case "json_member_of":
+		funcName = function.JsonMemberOfFunctionName
+	case "json_group_array":
+		funcName = "json_arrayagg"
+	case "json_group_object":
+		funcName = "json_objectagg"
+	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
 		return nil, err
@@ -3850,6 +3918,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	}
 	if astExpr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(funcName) {
 		return b.bindGenericFunctionExpr(funcName, astExpr.Exprs, depth)
+	}
+	if funcName == function.JsonMemberOfFunctionName && len(astExpr.Exprs) == 2 {
+		// MEMBER OF chooses stored vs display values for ENUM/SET operands
+		// before binding the arguments. Leave invalid arities to the function checker.
+		cmp := tree.NewComparisonExpr(tree.MEMBER_OF, astExpr.Exprs[0], astExpr.Exprs[1])
+		return b.bindComparisonExpr(cmp, depth, isRoot)
 	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
@@ -5319,6 +5393,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
 	if rewriteErr != nil {
 		return nil, rewriteErr
+	}
+	if err := b.rejectPreparedEnumDivVariable(name, args); err != nil {
+		return nil, err
 	}
 	var numericInLeft *Expr
 	if b.ctx != nil {
@@ -11297,6 +11374,10 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if name == "json_objectagg" && idx == 0 && argsType[idx].Oid == types.T_json {
+					// Member names use serialized JSON. An implicit cast would
+					// conflate the JSON string "10" with the number 10.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
 					// Only this value/default boundary needs JSON's serialized document.
 					// An implicit JSON string cast would remove quotes, while a JSON

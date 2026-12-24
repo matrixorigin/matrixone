@@ -715,16 +715,17 @@ func unionSlice(left, right []string) []string {
 	if len(right) < 1 {
 		return left
 	}
+	// Keep first-seen order: it decides the order of the filters derived from a
+	// DNF, and a map's order would make the plan change from run to run.
 	m := make(map[string]bool, len(left)+len(right))
-	for _, s := range left {
-		m[s] = true
-	}
-	for _, s := range right {
-		m[s] = true
-	}
-	ret := make([]string, 0)
-	for s := range m {
-		ret = append(ret, s)
+	ret := make([]string, 0, len(left)+len(right))
+	for _, list := range [][]string{left, right} {
+		for _, s := range list {
+			if !m[s] {
+				m[s] = true
+				ret = append(ret, s)
+			}
+		}
 	}
 	return ret
 }
@@ -2890,6 +2891,9 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 }
 
 func InitInfileParam(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -2905,7 +2909,7 @@ func InitInfileParam(param *tree.ExternParam) error {
 			param.CompressType = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -2922,6 +2926,8 @@ func InitInfileParam(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -2930,6 +2936,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -2950,6 +2959,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 }
 
 func InitS3Param(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
@@ -2982,7 +2994,7 @@ func InitS3Param(param *tree.ExternParam) error {
 			param.S3Param.ExternalId = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -2999,6 +3011,8 @@ func InitS3Param(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3007,6 +3021,9 @@ func InitS3Param(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -3134,6 +3151,9 @@ func GetCSVComment(param *tree.ExternParam) string {
 }
 
 func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	param.ScanType = tree.S3
 	param.S3Param = &tree.S3Parameter{}
@@ -3193,9 +3213,13 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			// InitInfileOrStageParam. Keep the raw option for show/serialization
 			// compatibility, but never let it override the resolved S3 prefix.
 			continue
+		case "compression":
+			if !param.HasMCAPOptions() {
+				return moerr.NewBadConfig(param.Ctx, "the keyword 'compression' is not support")
+			}
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3212,6 +3236,8 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3222,6 +3248,12 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		}
 	}
 
+	if param.Format == tree.MCAP {
+		if !validMCAPCompression(param.CompressType) {
+			return moerr.NewNotSupported(param.Ctx, "outer compression is not supported for MCAP")
+		}
+		param.CompressType = tree.NOCOMPRESS
+	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
 	}
@@ -3239,6 +3271,9 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 }
 
 func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	fpath := GetFilePathFromParam(param)
 	if param.StageFilepath != "" {
@@ -3380,6 +3415,16 @@ func StatFile(param *tree.ExternParam) error {
 		return err
 	}
 	defer CloseETLWithType(param, filePath, fs)
+	if s3, ok := fs.(*fileservice.S3FS); ok && param.ScanType == tree.S3 && param.Format == tree.PARQUET && s3.SupportsObjectIdentity() {
+		id, err := s3.StatFileIdentity(param.Ctx, readPath)
+		if err != nil {
+			return err
+		}
+		param.Ctx = nil
+		param.FileSize = id.Size
+		param.ParquetLoadIdentities = map[string]fileservice.ObjectIdentity{filePath: id}
+		return nil
+	}
 	st, err := fs.StatFile(param.Ctx, readPath)
 	if err != nil {
 		return err
@@ -3391,7 +3436,12 @@ func StatFile(param *tree.ExternParam) error {
 
 // readDirEntries pushes to l the paths of the entries of the directory prefix that match
 // pattern, files if last and directories otherwise, and to l2 the sizes of the files.
-func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List) error {
+func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List, mcapBudget *int) error {
+	if mcapBudget != nil {
+		if err := param.Ctx.Err(); err != nil {
+			return err
+		}
+	}
 	fs, readPath, err := GetForETLWithType(param, prefix)
 	if err != nil {
 		return err
@@ -3407,6 +3457,11 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 		if err != nil {
 			return err
 		}
+		if mcapBudget != nil {
+			if err := param.Ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if entry.IsDir != last {
 			matched, err := path.Match(pattern, entry.Name)
 			if err != nil {
@@ -3415,13 +3470,39 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			l.PushBack(path.Join(prefix, entry.Name))
+			matchedPath := path.Join(prefix, entry.Name)
+			if mcapBudget != nil {
+				if l.Len() >= 65536 || len(matchedPath) > *mcapBudget {
+					return moerr.NewInvalidInput(param.Ctx, "MCAP file list limit")
+				}
+				*mcapBudget -= len(matchedPath)
+			}
+			l.PushBack(matchedPath)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
+				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
+					if id, ok := s3.ListedObjectIdentity(entry); ok {
+						param.ParquetLoadIdentities[matchedPath] = id
+					}
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// ReadLoadDir collects identities only for this expansion. An incomplete
+// listing falls back to the existing per-file HEAD before any data read.
+func ReadLoadDir(param *tree.ExternParam) ([]string, []int64, error) {
+	if param.ScanType != tree.S3 || param.Format != tree.PARQUET {
+		return ReadDir(param)
+	}
+	param.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity)
+	paths, sizes, err := ReadDir(param)
+	if err != nil || len(paths) != len(param.ParquetLoadIdentities) {
+		param.ParquetLoadIdentities = nil
+	}
+	return paths, sizes, err
 }
 
 // ReadDir support "etl:" and "/..." absolute path, NOT support relative path.
@@ -3443,14 +3524,22 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 		l.PushBack(pathDir[0])
 	}
 
+	var mcapBudget *int
+	if param.Format == tree.MCAP {
+		remaining := 16<<20 - len(l.Front().Value.(string))
+		mcapBudget = &remaining
+	}
 	for i := 1; i < len(pathDir); i++ {
 		length := l.Len()
 		for j := 0; j < length; j++ {
 			prefix := l.Front().Value.(string)
-			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2); err != nil {
+			l.Remove(l.Front())
+			if mcapBudget != nil {
+				*mcapBudget += len(prefix)
+			}
+			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2, mcapBudget); err != nil {
 				return nil, nil, err
 			}
-			l.Remove(l.Front())
 		}
 	}
 	length := l.Len()

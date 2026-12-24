@@ -47,6 +47,8 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingLegacyClock,
 		tableDumpBindingPreEnumSetLabelDisplay,
 		tableDumpBindingPreDatetimeFractionalComparison,
+		tableDumpBindingLegacyBinary,
+		tableDumpBindingV42Binary,
 	}
 	var seen tableDumpBindingMode
 	for _, flag := range flags {

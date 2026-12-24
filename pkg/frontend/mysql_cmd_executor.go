@@ -2353,6 +2353,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		likePattern = strings.ToLower(sv.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	rows := make([][]interface{}, 0, len(gSysVarsDefs))
 	for name, def := range gSysVarsDefs {
 		if hasLike {
@@ -2360,7 +2361,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}
@@ -3970,6 +3971,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		likePattern = strings.ToLower(sc.Like.Right.String())
 	}
 
+	escapeEnabled := hasLike && !ses.sqlModeParserFlags().Has(mysql.SQLModeNoBackslashEscapes)
 	// Construct the rows.
 	rows := make([][]interface{}, 0, len(Collations))
 	for _, collation := range Collations {
@@ -3978,7 +3980,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 			if isIlike {
 				s = strings.ToLower(s)
 			}
-			if !WildcardMatch(likePattern, s) {
+			if !wildcardMatch(likePattern, s, escapeEnabled) {
 				continue
 			}
 		}
@@ -4506,6 +4508,9 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 		baseContext = context.Background()
 	}
 	planContext := baseContext
+	if plan2.ForceCopyAddColumnRequested(reqCtx) && !plan2.ForceCopyAddColumnRequested(planContext) {
+		planContext = plan2.ForceCopyAddColumn(planContext)
+	}
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -6106,7 +6111,7 @@ func executeStmtWithTxn(ses FeSession,
 	// statement's catalog snapshot, so discard entries before planning/dispatch.
 	execCtx.proc.GetStageCache().Clear()
 	if !ses.IsDerivedStmt() {
-		err = executeStmtWithWorkspace(ses, statsArr, execCtx)
+		err = executeStmtWithWorkspaceAndInstantAddFallback(ses, statsArr, execCtx)
 	} else {
 
 		txnOp := ses.GetTxnHandler().GetTxn()
@@ -6139,6 +6144,9 @@ func executeStmtWithTxn(ses FeSession,
 		}
 
 		err = dispatchStmt(ses, statsArr, execCtx)
+		if plan2.IsInstantAddCopyFallback(err) {
+			err = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, err)
+		}
 		recordSessionDDL(ses, execCtx, err)
 	}
 	// Compile resolves EXECUTE to its actual statement. Keep the current
@@ -6722,11 +6730,13 @@ func executeStmt(ses *Session,
 				txnCw.completeCompileExecution(c, err)
 			}
 
-			// Capture detached diagnostics before the current generation is released.
-			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
-				_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
-			} else {
-				_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+			if !(execCtx.suppressFallbackRollbackAccounting && plan2.IsInstantAddCopyFallback(err)) {
+				// Capture detached diagnostics before the current generation is released.
+				if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
+					_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
+				} else {
+					_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
+				}
 			}
 			c.Release()
 		}
@@ -7477,6 +7487,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		execCtx.input = currentInput
 
 		err = executeStmtWithResponse(ses, execCtx)
+		if execCtx.cw != nil && execCtx.cw != cws[i] {
+			cws[i] = execCtx.cw
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err

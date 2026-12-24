@@ -501,6 +501,27 @@ func TestRollbackReadOnlyCleansIndeterminateLockOwnership(t *testing.T) {
 	}
 }
 
+func TestBoundedRollbackUnlockErrorOrigin(t *testing.T) {
+	for _, workspaceErr := range []error{nil, errors.New("workspace rollback failed")} {
+		t.Run(fmt.Sprint(workspaceErr), func(t *testing.T) {
+			runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+				tc.AddWorkspace(&trackingWorkspace{rollbackErr: workspaceErr})
+				tc.mu.txn.Mode = txn.TxnMode_Pessimistic
+				tc.lockService = &trackingUnlockLockService{}
+				// A token without a backing service returns Failed with a non-timeout error.
+				tc.reset.boundedUnlock = &lockservice.BoundedUnlockToken{}
+				err := tc.Rollback(ctx)
+				require.Error(t, err)
+				if workspaceErr != nil {
+					require.ErrorIs(t, err, workspaceErr)
+				}
+				require.Equal(t, lockservice.BoundedUnlockFailed, tc.LastBoundedUnlockStatus())
+				require.Equal(t, workspaceErr == nil, tc.RollbackFailedOnlyOnUnlock())
+			})
+		})
+	}
+}
+
 func TestRollbackReadOnly(t *testing.T) {
 	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, ts *testTxnSender) {
 		err := tc.Rollback(ctx)
