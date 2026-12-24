@@ -11875,6 +11875,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table name %q specified more than once", table)
 		}
 
+		if node.NodeType == plan.Node_TABLE_SCAN {
+			node.TableDef = bindRawTextKeys(node.TableDef)
+		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)
 		originCols := make([]string, colLength)
