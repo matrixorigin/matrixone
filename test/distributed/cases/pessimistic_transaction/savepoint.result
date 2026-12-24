@@ -17,4 +17,15 @@ commit;
 select id from sp_insert_test order by id;
 id
 1
+begin;
+insert into sp_insert_test values (3);
+savepoint before_delete;
+delete from sp_insert_test where id=1;
+rollback to savepoint before_delete;
+not supported: savepoint rollback requires in-memory inserts
+commit;
+not supported: commit after failed rollback to savepoint
+select id from sp_insert_test order by id;
+id
+1
 drop table sp_insert_test;
