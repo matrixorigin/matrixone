@@ -134,6 +134,17 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 	if err := c.e.Create(ctx, dbName, c.proc.GetTxnOperator()); err != nil {
 		return err
 	}
+	if batch := SchemaEvolutionDeferredBatchFromContext(ctx); batch != nil && !needSkipDbs[dbName] && datType != catalog.SystemDBTypeSubscription {
+		db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		dbID, err := strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
+		if err != nil {
+			return err
+		}
+		batch.RecordCreatedDatabase(dbID)
+	}
 	if createDatabase.Defaults != nil {
 		if err := plan2.RequireDatabaseDefaults(ctx, c.proc.GetService()); err != nil {
 			return err
@@ -3347,13 +3358,14 @@ func (s *Scope) CreateView(c *Compile) error {
 		}
 	}
 
-	if err = lockMoTable(c, dbName, viewName, lock.LockMode_Exclusive); err != nil {
-		getLogger(s.Proc.GetService()).Info("createView",
-			zap.String("databaseName", c.db),
-			zap.String("viewName", qry.GetTableDef().GetName()),
-			zap.Error(err),
-		)
-		return err
+	lockNames := []string{viewName}
+	if qry.GetTableDef().GetViewSql() != nil && !needSkipDbs[dbName] {
+		lockNames = SchemaEvolutionMemberLockNames(lockNames)
+	}
+	for _, name := range lockNames {
+		if err = lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
+			return err
+		}
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)

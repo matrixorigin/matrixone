@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -69,9 +70,10 @@ type SchemaEvolutionDeferredView struct {
 // TN logtail read barrier + coverage verification executes strictly after all
 // R/D/T locks, preserving Lock Order I2 with zero backward locks.
 type SchemaEvolutionDeferredBatch struct {
-	mu     sync.Mutex
-	tables []SchemaEvolutionTarget
-	views  []SchemaEvolutionDeferredView
+	mu               sync.Mutex
+	tables           []SchemaEvolutionTarget
+	views            []SchemaEvolutionDeferredView
+	createdDatabases map[uint64]struct{}
 }
 
 type schemaEvolutionDeferredBatchKey struct{}
@@ -92,6 +94,53 @@ func SchemaEvolutionDeferredBatchFromContext(ctx context.Context) *SchemaEvoluti
 	}
 	batch, _ := ctx.Value(schemaEvolutionDeferredBatchKey{}).(*SchemaEvolutionDeferredBatch)
 	return batch
+}
+
+// RecordCreatedDatabase records a database created by this transaction under D-X.
+// Its catalog contents cannot be changed by another transaction before commit.
+func (b *SchemaEvolutionDeferredBatch) RecordCreatedDatabase(dbID uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.createdDatabases == nil {
+		b.createdDatabases = make(map[uint64]struct{})
+	}
+	b.createdDatabases[dbID] = struct{}{}
+}
+
+// DatabaseEvolution reports whether the batch can determine the database's
+// evolved-table status without a catalog scan. A newly created database has
+// no pre-existing tables; every evolved clone is recorded in the batch.
+func (b *SchemaEvolutionDeferredBatch) DatabaseEvolution(dbID uint64) (table string, known bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, target := range b.tables {
+		if target.DatabaseID == dbID {
+			return target.Table, true
+		}
+	}
+	_, known = b.createdDatabases[dbID]
+	return "", known
+}
+
+// CreatedDatabase reports whether this transaction owns the new database's
+// complete contents, including its absence of any pre-existing evolved table.
+func (b *SchemaEvolutionDeferredBatch) CreatedDatabase(dbID uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.createdDatabases[dbID]
+	return ok
+}
+
+// SchemaEvolutionMemberLockNames includes the exact catalog key and its
+// folded alias. Sessions with different identifier case modes must serialize
+// when either mode considers the names equal. Acquire the keys in sorted order.
+func SchemaEvolutionMemberLockNames(names []string) []string {
+	keys := make([]string, 0, len(names)*2)
+	for _, name := range names {
+		keys = append(keys, name, tree.NewCStr(name, 2).Compare())
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 func (b *SchemaEvolutionDeferredBatch) AddTable(target SchemaEvolutionTarget) {
@@ -185,6 +234,42 @@ type SchemaEvolutionCatalogReader interface {
 	QueryMoCDCTasks(ctx context.Context, sql string) ([]SchemaEvolutionCDCRow, error)
 }
 
+// The admission mode is retained through transaction close, including a
+// statement rollback. Reject a mode change before attempting the row lock:
+// a second shared request must never scan under a previously held A-X, and
+// a second exclusive request must never upgrade A-S.
+var schemaEvolutionAdmissionModes sync.Map
+
+func checkSchemaEvolutionAdmissionMode(ctx context.Context, op client.TxnOperator, mode lock.LockMode) error {
+	if op == nil || len(op.Txn().ID) == 0 {
+		return nil
+	}
+	id := string(op.Txn().ID)
+	if previous, loaded := schemaEvolutionAdmissionModes.Load(id); loaded && previous != mode {
+		return moerr.NewNotSupported(ctx, "schema evolution admission cannot change lock mode within a transaction")
+	}
+	return nil
+}
+
+func recordSchemaEvolutionAdmissionMode(ctx context.Context, op client.TxnOperator, mode lock.LockMode) error {
+	if op == nil || len(op.Txn().ID) == 0 {
+		return nil
+	}
+	id := string(op.Txn().ID)
+	previous, loaded := schemaEvolutionAdmissionModes.LoadOrStore(id, mode)
+	if loaded {
+		if previous != mode {
+			return moerr.NewNotSupported(ctx, "schema evolution admission cannot change lock mode within a transaction")
+		}
+		return nil
+	}
+	op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(func(context.Context, client.TxnOperator, client.TxnEvent, any) error {
+		schemaEvolutionAdmissionModes.Delete(id)
+		return nil
+	}))
+	return nil
+}
+
 // LockSchemaEvolutionAdmission locks the global schema-evolution admission row
 // (mo_catalog.mo_tables row for mo_catalog.mo_pubs, lock group 0) in mode and
 // advances the RC transaction snapshot to the TN logtail read barrier.
@@ -204,6 +289,12 @@ func LockSchemaEvolutionAdmission(
 	txnOp := proc.GetTxnOperator()
 	if txnOp == nil || !txnOp.Txn().IsPessimistic() || !txnOp.Txn().IsRCIsolation() {
 		return moerr.NewNotSupported(ctx, "schema evolution admission requires a pessimistic read-committed transaction")
+	}
+	if mode != lock.LockMode_Shared && mode != lock.LockMode_Exclusive {
+		return moerr.NewInternalErrorf(ctx, "unsupported schema evolution admission lock mode %v", mode)
+	}
+	if err := checkSchemaEvolutionAdmissionMode(ctx, txnOp, mode); err != nil {
+		return err
 	}
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	db, err := eng.Database(sysCtx, catalog.MO_CATALOG, txnOp)
@@ -236,7 +327,14 @@ func LockSchemaEvolutionAdmission(
 	if err != nil {
 		return err
 	}
+	if err := recordSchemaEvolutionAdmissionMode(ctx, txnOp, mode); err != nil {
+		return err
+	}
 
+	return advanceSchemaEvolutionSnapshot(ctx, eng, txnOp)
+}
+
+func advanceSchemaEvolutionSnapshot(ctx context.Context, eng engine.Engine, txnOp client.TxnOperator) error {
 	barrier, ok := getLogtailReadBarrier(eng)
 	if !ok {
 		return moerr.NewInternalError(ctx, "schema evolution logtail read barrier is unavailable")
@@ -519,12 +617,9 @@ func databaseHasSchemaEvolvedTable(
 	return false, "", nil
 }
 
-// CheckCreateViewSchemaEvolution enforces the same-name view recreation guard
-// for CREATE [OR REPLACE] VIEW:
-//   - Fast path (no A lock): returns nil immediately when dbID neither has an
-//     explicit mo_pubs row listing viewName nor contains any SchemaEvolved table.
-//   - Slow path: acquires A + TN logtail barrier via lockAndBarrier, then
-//     re-verifies under the refreshed snapshot and rejects if BOTH hold.
+// CheckCreateViewSchemaEvolution runs under the view's exclusive member lock.
+// A-S excludes evolved-table writers; the member lock excludes publication
+// writers listing the same name. Read both predicates after the TN barrier.
 func CheckCreateViewSchemaEvolution(
 	ctx context.Context,
 	reader SchemaEvolutionCatalogReader,
@@ -536,69 +631,14 @@ func CheckCreateViewSchemaEvolution(
 	if dbID == 0 {
 		return moerr.NewInternalErrorf(ctx, "create view schema evolution guard requires non-zero database id for %s.%s", dbName, viewName)
 	}
-	listed, _, err := explicitPubListsMember(ctx, reader, dbID, viewName, lowerCaseTableNames)
-	if err != nil {
-		return err
-	}
-	if !listed {
-		evolved, _, err := databaseHasSchemaEvolvedTable(ctx, reader, dbID)
-		if err != nil {
-			return err
-		}
-		if !evolved {
-			return nil
-		}
-	}
-
 	if err := lockAndBarrier(); err != nil {
 		return err
 	}
 	return CheckDeferredViewSchemaEvolutionPostBarrier(
 		ctx, reader,
 		SchemaEvolutionDeferredView{DatabaseID: dbID, Database: dbName, View: viewName},
-		lowerCaseTableNames,
+		lowerCaseTableNames, nil,
 	)
-}
-
-// FilterDeferredViewsNeedingAdmission runs the lightweight fast path on each
-// deferred view so multi-table clones/restores with views and no evolved tables
-// never touch the global admission lock A.
-func FilterDeferredViewsNeedingAdmission(
-	ctx context.Context,
-	reader SchemaEvolutionCatalogReader,
-	views []SchemaEvolutionDeferredView,
-	lowerCaseTableNames int64,
-) ([]SchemaEvolutionDeferredView, error) {
-	if len(views) == 0 {
-		return nil, nil
-	}
-	dbEvolvedCache := make(map[uint64]bool)
-	var needing []SchemaEvolutionDeferredView
-	for _, view := range views {
-		if view.DatabaseID == 0 {
-			return nil, moerr.NewInternalErrorf(ctx, "view schema evolution guard requires non-zero database id for %s.%s", view.Database, view.View)
-		}
-		listed, _, err := explicitPubListsMember(ctx, reader, view.DatabaseID, view.View, lowerCaseTableNames)
-		if err != nil {
-			return nil, err
-		}
-		if listed {
-			needing = append(needing, view)
-			continue
-		}
-		evolved, cached := dbEvolvedCache[view.DatabaseID]
-		if !cached {
-			evolved, _, err = databaseHasSchemaEvolvedTable(ctx, reader, view.DatabaseID)
-			if err != nil {
-				return nil, err
-			}
-			dbEvolvedCache[view.DatabaseID] = evolved
-		}
-		if evolved {
-			needing = append(needing, view)
-		}
-	}
-	return needing, nil
 }
 
 // CheckDeferredViewSchemaEvolutionPostBarrier verifies a created view against
@@ -608,6 +648,7 @@ func CheckDeferredViewSchemaEvolutionPostBarrier(
 	reader SchemaEvolutionCatalogReader,
 	view SchemaEvolutionDeferredView,
 	lowerCaseTableNames int64,
+	batch *SchemaEvolutionDeferredBatch,
 ) error {
 	if view.DatabaseID == 0 {
 		return moerr.NewInternalErrorf(ctx, "view schema evolution guard requires non-zero database id for %s.%s", view.Database, view.View)
@@ -616,9 +657,22 @@ func CheckDeferredViewSchemaEvolutionPostBarrier(
 	if err != nil || !listed {
 		return err
 	}
-	evolved, evolvedTbl, err := databaseHasSchemaEvolvedTable(ctx, reader, view.DatabaseID)
-	if err != nil || !evolved {
-		return err
+	var evolvedTbl string
+	if batch != nil && batch.HasEvolvedTables() {
+		var known bool
+		evolvedTbl, known = batch.DatabaseEvolution(view.DatabaseID)
+		if !known {
+			return moerr.NewInternalErrorf(ctx, "cannot determine evolved-table coverage of existing database %s during mixed restore", view.Database)
+		}
+	} else {
+		var evolved bool
+		evolved, evolvedTbl, err = databaseHasSchemaEvolvedTable(ctx, reader, view.DatabaseID)
+		if err != nil || !evolved {
+			return err
+		}
+	}
+	if evolvedTbl == "" {
+		return nil
 	}
 	return moerr.NewNotSupportedf(
 		ctx,
@@ -915,11 +969,27 @@ func checkCreateViewSchemaEvolution(c *Compile, dbSource engine.Database, dbName
 		})
 		return nil
 	}
+	// T-X on the exact and folded member keys excludes any new explicit
+	// publication of this name. Refresh the catalog after T before deciding
+	// whether admission is necessary; an unlisted view cannot create I1's
+	// forbidden intersection, even if an evolved-table writer commits later.
+	txnOp := c.proc.GetTxnOperator()
+	if txnOp == nil || !txnOp.Txn().IsPessimistic() || !txnOp.Txn().IsRCIsolation() {
+		return moerr.NewNotSupported(ctx, "schema evolution admission requires a pessimistic read-committed transaction")
+	}
+	reader := compileSchemaEvolutionCatalogReader{c: c}
+	if err := advanceSchemaEvolutionSnapshot(ctx, c.e, txnOp); err != nil {
+		return err
+	}
+	listed, _, err := explicitPubListsMember(ctx, reader, dbID, viewName, c.getLower())
+	if err != nil || !listed {
+		return err
+	}
 	return CheckCreateViewSchemaEvolution(
 		ctx,
-		compileSchemaEvolutionCatalogReader{c: c},
+		reader,
 		func() error {
-			return lockSchemaEvolutionAdmission(ctx, c.e, c.proc, lock.LockMode_Exclusive)
+			return lockSchemaEvolutionAdmission(ctx, c.e, c.proc, lock.LockMode_Shared)
 		},
 		dbID, dbName, viewName, c.getLower(),
 	)

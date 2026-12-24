@@ -198,6 +198,7 @@ func TestAlterPublicationEvolutionChecksPreserveRevokeAndCommentOnly(t *testing.
 			)
 		}
 
+		stubs.Stub(&lockQueryPublicationSourceRow, func(context.Context, BackgroundExec, uint32, string, string) error { return nil })
 		stubs.Stub(&lockPublicationDatabase, func(context.Context, BackgroundExec, string, uint64) (string, error) {
 			return "", nil
 		})
@@ -330,16 +331,58 @@ func TestVerifyQueryPublicationRejectsSchemaEvolvedSource(t *testing.T) {
 	require.NoError(t, verifyQueryPublicationForAlter(ctx, ses, pub, meta, def, map[string]uint64{"t": 101}, true))
 }
 
+func TestExplicitPublicationMemberLockOrder(t *testing.T) {
+	for _, account := range []uint32{0, 7} {
+		t.Run(fmt.Sprint(account), func(t *testing.T) {
+			ctx := defines.AttachAccountId(context.Background(), account)
+			sources, err := publicationMemberSources(ctx, "db", "z,V,v,A")
+			require.NoError(t, err)
+			var names []string
+			stub := gostub.Stub(&lockQueryPublicationSourceRow, func(ctx context.Context, _ BackgroundExec, id uint32, db, table string) error {
+				actual, err := defines.GetAccountId(ctx)
+				require.NoError(t, err)
+				require.Equal(t, account, actual)
+				require.Equal(t, account, id)
+				require.Equal(t, "db", db)
+				names = append(names, table)
+				return nil
+			})
+			defer stub.Reset()
+			require.NoError(t, lockPublicationMemberSources(ctx, nil, sources))
+			require.Equal(t, []string{"A", "V", "a", "v", "z"}, names)
+		})
+	}
+}
+
+func TestExclusivePublicationDatabaseEvolutionDoesNotScan(t *testing.T) {
+	ctx, batch := compile.WithSchemaEvolutionDeferredBatch(defines.AttachAccountId(context.Background(), 7))
+	ctx = withSchemaEvolutionExclusiveAdmission(ctx)
+	batch.RecordCreatedDatabase(42)
+	batch.RecordCreatedDatabase(43)
+	batch.AddTable(compile.SchemaEvolutionTarget{AccountID: 7, DatabaseID: 42, Database: "evolved", Table: "t"})
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.beforeExec = func(sql string) { require.NotContains(t, sql, "select relname, extra_info from mo_catalog.mo_tables") }
+	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 42, "evolved", "*", 0), "schema-evolved table evolved.t")
+	require.NoError(t, rejectEvolvedPublicationTables(ctx, bh, 7, 43, "ordinary", "*", 0))
+	require.Error(t, rejectEvolvedPublicationTables(ctx, bh, 7, 44, "unknown", "*", 0))
+	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 0, "*", "*", 0), "schema-evolved table evolved.t")
+	require.NoError(t, rejectEvolvedPublicationTables(ctx, bh, 7, 43, "ordinary", "v", 2))
+	require.ErrorContains(t, rejectEvolvedPublicationTables(ctx, bh, 7, 42, "evolved", "T", 2), "schema-evolved table evolved.t")
+	require.Empty(t, bh.executedSQLs)
+}
+
 func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 7)
 
-	t.Run("empty batch and clean views skip A lock", func(t *testing.T) {
+	t.Run("empty batch skips A and view-only batch uses A-S", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		lockCalls := 0
 		stubs := gostub.New()
 		defer stubs.Reset()
-		stubs.Stub(&lockPublicationSchemaEvolution, func(context.Context, BackgroundExec) error {
+		stubs.Stub(&lockPublicationSchemaEvolution, func(lockCtx context.Context, _ BackgroundExec) error {
+			require.False(t, useExclusiveSchemaEvolutionAdmission(lockCtx))
 			lockCalls++
 			return nil
 		})
@@ -350,7 +393,7 @@ func TestFlushSchemaEvolutionDeferredBatch(t *testing.T) {
 
 		batch.AddView(compile.SchemaEvolutionDeferredView{AccountID: 7, DatabaseID: 42, Database: "appdb", View: "v1"})
 		require.NoError(t, flushSchemaEvolutionDeferredBatch(ctx, bh, batch, 0))
-		require.Zero(t, lockCalls, "non-evolved view restore/clone must not touch A")
+		require.Equal(t, 1, lockCalls, "view-only restore/clone uses A-S")
 	})
 
 	t.Run("evolved table covered by CDC task acquires exclusive A and rejects", func(t *testing.T) {

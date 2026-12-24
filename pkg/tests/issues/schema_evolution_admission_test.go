@@ -1640,7 +1640,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			for _, pub := range []string{
 				"se_pub_all", "se_pub_db", "se_pub_evo", "se_pub_plain", "se_pub_view",
 				"se_pub_qp_evo", "se_pub_qp_plain", "se_pub_revoke", "se_pub_ren",
-				"se_pub_dst", "se_pub_res", "se_pub_vg", "se_pub_race",
+				"se_pub_dst", "se_pub_res", "se_pub_vg", "se_pub_race", "se_pub_slot", "se_pub_ordinary_view",
 			} {
 				execSQLMaybe(t, clean, sqlCN0, "drop publication if exists "+pub)
 			}
@@ -1650,13 +1650,13 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			for _, pitrName := range []string{"se_pitr_cdc", "se_pitr_res_cdc"} {
 				execSQLMaybe(t, clean, sqlCN0, "drop pitr if exists "+pitrName)
 			}
-			for _, snapName := range []string{"se_snap_tbl", "se_snap_db_cdc"} {
+			for _, snapName := range []string{"se_snap_tbl", "se_snap_db_cdc", "se_mixed_snap"} {
 				execSQLMaybe(t, clean, sqlCN0, "drop snapshot if exists "+snapName)
 			}
 			for _, dbName := range []string{
 				"se_tmpl_db", "se_evo_db", "se_revoke_db", "se_ren_db", "se_cdc_db",
 				"se_cdc_sink", "se_pub_dst_db", "se_uncovered_db", "se_res_db",
-				"se_res_cdc_db", "se_vg_db", "se_race_db",
+				"se_res_cdc_db", "se_vg_db", "se_race_db", "se_slot_db", "se_ordinary_view_db",
 			} {
 				execSQLMaybe(t, clean, sqlCN0, "drop database if exists "+dbName)
 			}
@@ -1855,6 +1855,128 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_vg")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 			execSQLRequire(t, ctx, sqlCN1, "create view se_vg_db.v as select 1 as x")
+		})
+
+		t.Run("mixed account restore replays published views in another database", func(t *testing.T) {
+			const tenant = "se_guard_sub3"
+			openTenant := func(cn embed.ServiceOperator) *sql.DB {
+				db, err := sql.Open("mysql", fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", tenant, cn.GetServiceConfig().CN.Frontend.Port))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				return db
+			}
+			tenantCN0 := openTenant(cn0)
+			execSQLRequire(t, ctx, tenantCN0, "create database mixed_evolved")
+			execSQLRequire(t, ctx, tenantCN0, "create database mixed_views")
+			var accountID uint32
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name = 'se_guard_sub3'").Scan(&accountID))
+			require.NoError(t, svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+				defs := buildSchemaEvolvedTableDefs(t, ctx, svc0.GetEngine(), tx.Txn(), "se_tmpl_db", "tmpl", "evo")
+				tenantCtx := defines.AttachAccountId(ctx, accountID)
+				db, err := svc0.GetEngine().Database(tenantCtx, "mixed_evolved", tx.Txn())
+				if err != nil {
+					return err
+				}
+				return db.Create(tenantCtx, "evo", defs)
+			}, executor.Options{}.WithAccountID(catalog.System_Account).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)))
+			execSQLRequire(t, ctx, tenantCN0, "insert into mixed_evolved.evo values (7, 70)")
+			execSQLRequire(t, ctx, tenantCN0, "create view mixed_views.v as select 23 as x")
+			execSQLRequire(t, ctx, tenantCN0, "create publication mixed_pub database mixed_views table v account se_guard_sub1")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_mixed_snap for account se_guard_sub3")
+			execSQLRequire(t, ctx, tenantCN0, "drop publication mixed_pub")
+			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_evolved")
+			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_views")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "restore account se_guard_sub3 {snapshot='se_mixed_snap'}")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			restored := openTenant(cn0)
+			var got int
+			require.NoError(t, restored.QueryRowContext(ctx, "select val from mixed_evolved.evo where id = 7").Scan(&got))
+			require.Equal(t, 70, got)
+			require.NoError(t, restored.QueryRowContext(ctx, "select x from mixed_views.v").Scan(&got))
+			require.Equal(t, 23, got)
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where account_id = ? and pub_name = 'mixed_pub'", accountID).Scan(&got))
+			require.Equal(t, 1, got)
+		})
+
+		t.Run("ordinary published view replacement succeeds", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_ordinary_view_db")
+			execSQLRequire(t, ctx, sqlCN0, "create view se_ordinary_view_db.v as select 1 as x")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_ordinary_view database se_ordinary_view_db table v account se_guard_sub1")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "create or replace view se_ordinary_view_db.v as select 2 as x")
+		})
+
+		t.Run("explicit publication waits for same name view recreation", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_slot_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_slot_db.v (id int primary key)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_slot_db", "evo_t")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			ready, release := make(chan struct{}), make(chan struct{})
+			writerDone := make(chan error, 1)
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			go func() {
+				writerDone <- svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+					for _, sql := range []string{"drop table se_slot_db.v", "create view se_slot_db.v as select 1 as x"} {
+						result, err := tx.Exec(sql, executor.StatementOption{})
+						if err != nil {
+							return err
+						}
+						result.Close()
+					}
+					close(ready)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}, executor.Options{}.WithAccountID(catalog.System_Account).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+			}()
+			select {
+			case <-ready:
+			case err := <-writerDone:
+				t.Fatalf("view writer failed: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			pubDone := make(chan error, 1)
+			go func() {
+				_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_slot database se_slot_db table v account se_guard_sub1")
+				pubDone <- err
+			}()
+			memberKey := encodeMoTablesLockKey(catalog.System_Account, "se_slot_db", "v")
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, memberKey)
+			}, 15*time.Second, 10*time.Millisecond, "publication must wait on T-S for v")
+			close(release)
+			require.NoError(t, <-writerDone)
+			select {
+			case err := <-pubDone:
+				require.Error(t, err)
+				var mysqlErr *mysql.MySQLError
+				if !errors.As(err, &mysqlErr) || (mysqlErr.Number != moerr.ErrTxnNeedRetry && mysqlErr.Number != moerr.ErrTxnNeedRetryWithDefChanged) {
+					require.ErrorContains(t, err, "schema-evolved")
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// A conflicting catalog row write may require a new RC transaction.
+			// Its fresh retry must observe the new relkind and reject the publication.
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_slot database se_slot_db table v account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			var count int
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'se_pub_slot'").Scan(&count))
+			require.Zero(t, count)
 		})
 
 		t.Run("concurrent two-CN race: CREATE PUBLICATION TABLE v waits on A-X and rejects after barrier", func(t *testing.T) {

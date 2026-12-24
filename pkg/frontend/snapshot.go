@@ -994,6 +994,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if err != nil {
 		return stats, err
 	}
+	if err = ensureRestoreObjectTxn(ctx, bh, stmt.Level); err != nil {
+		return stats, err
+	}
 	if stmt.Level == tree.RESTORELEVELTABLE {
 		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
 			return stats, err
@@ -1348,6 +1351,22 @@ func preflightRestoreSnapshotEntry(
 
 func restoreReplacesLineageOwnerCatalogs(level tree.RestoreLevel) bool {
 	return level == tree.RESTORELEVELCLUSTER || level == tree.RESTORELEVELACCOUNT
+}
+
+// Account creation commits independently. Re-enter the restore lifecycle
+// before any object mutations when the background transaction was closed.
+func ensureRestoreObjectTxn(ctx context.Context, bh BackgroundExec, level tree.RestoreLevel) error {
+	back, ok := bh.(*backExec)
+	if !ok || back.backSes.GetTxnHandler().GetTxn() != nil {
+		return nil
+	}
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		return err
+	}
+	if err := lockRestoreLineageOwnerLifecycle(ctx, bh, level); err != nil {
+		return err
+	}
+	return lockViewMetadataLifecycle(ctx, bh)
 }
 
 func lockRestoreLineageOwnerLifecycle(
@@ -3770,6 +3789,27 @@ func restoreToCluster(ctx context.Context,
 		markMongoDBAccountForRetirement(retiredMongoDBAccountIDs, uint32(account.accountId))
 	}
 
+	// Account creation owns and commits its transaction. Finish all account
+	// creation before restoring any objects so deferred admission records never
+	// outlive the database locks that establish their private catalog contents.
+	// restore droped accounts
+
+	for _, account := range dropedAccounts {
+		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] cluster restore start to restore droped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
+
+		// create dropped account
+		err = createDroppedAccount(ctx, ses, bh, snapshotName, account)
+		if err != nil {
+			return err
+		}
+		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] create account %v  success", snapshotName, account.accountName))
+
+	}
+
+	if err = ensureRestoreObjectTxn(ctx, bh, tree.RESTORELEVELCLUSTER); err != nil {
+		return err
+	}
+
 	// get restore accounts exists in snapshot
 	// restore to each account
 	for _, account := range toRestoreAccount {
@@ -3795,18 +3835,8 @@ func restoreToCluster(ctx context.Context,
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] restore account: %v, account id: %d success", snapshotName, account.accountName, account.accountId))
 	}
 
-	// restore droped accounts
-
+	// Restore the newly created accounts in the same object transaction.
 	for _, account := range dropedAccounts {
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] cluster restore start to restore droped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
-
-		// create dropped account
-		err = createDroppedAccount(ctx, ses, bh, snapshotName, account)
-		if err != nil {
-			return err
-		}
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] create account %v  success", snapshotName, account.accountName))
-
 		// restore to account
 		// 1.0 get new create Account id
 		var newAccountId uint32
@@ -3833,10 +3863,30 @@ func restoreToCluster(ctx context.Context,
 	// phase: a subscription can only be created after its publication exists.
 	// Identity-bearing catalogs must run after this phase so their source object
 	// IDs can be rebound to every restored target object, including subscriptions.
+	// The restored subscription databases depend on publication catalog rows,
+	// but their database-name locks must be acquired before publication admission.
+	subDBs := make([]*subDbRestoreRecord, 0, len(subDbToRestore))
+	for _, subDB := range subDbToRestore {
+		subDBs = append(subDBs, subDB)
+	}
+	slices.SortFunc(subDBs, func(a, b *subDbRestoreRecord) int {
+		if a.targetAccount < b.targetAccount {
+			return -1
+		}
+		if a.targetAccount > b.targetAccount {
+			return 1
+		}
+		return strings.Compare(a.dbName, b.dbName)
+	})
+	for _, subDB := range subDBs {
+		if err = lockDatabaseCatalogRow(ctx, ses, bh, subDB.targetAccount, subDB.dbName, lock.LockMode_Exclusive); err != nil {
+			return err
+		}
+	}
 	if err = restorePubsWithSnapshotName(ctx, ses.GetService(), bh, snapshotName, snapshotTs); err != nil {
 		return err
 	}
-	for _, subDb := range subDbToRestore {
+	for _, subDb := range subDBs {
 		if err = restoreToSubDb(ctx, ses.GetService(), bh, snapshotName, subDb); err != nil {
 			return err
 		}
@@ -4159,6 +4209,12 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	isRestoreCluster bool,
 	isNeedToCleanToDatabase bool,
 ) (err error) {
+
+	// Creating a missing account commits its own transaction. Restore objects
+	// and the deferred admission checks in a single new transaction afterwards.
+	if err = ensureRestoreObjectTxn(ctx, bh, tree.RESTORELEVELACCOUNT); err != nil {
+		return err
+	}
 
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
 	fromAccount := account.accountId

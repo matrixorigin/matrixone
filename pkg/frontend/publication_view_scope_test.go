@@ -1079,6 +1079,8 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 
 	bh := &backgroundExecTest{}
 	bh.init()
@@ -1130,6 +1132,8 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 
 	bh := &backgroundExecTest{}
 	bh.init()
@@ -1568,6 +1572,8 @@ func TestCurrentFormatViewDefinitionWithoutDependenciesRoundTrip(t *testing.T) {
 func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 	invalidateStub := gostub.StubFunc(&invalidatePublicationViewMetadata, nil)
 	defer invalidateStub.Reset()
 
@@ -2319,6 +2325,8 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 	invalidateStub := gostub.StubFunc(&invalidatePublicationViewMetadata, nil)
 	defer invalidateStub.Reset()
 

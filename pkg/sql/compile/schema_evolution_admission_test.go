@@ -20,17 +20,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/prashantv/gostub"
@@ -319,7 +323,7 @@ func TestCheckCreateViewSchemaEvolution(t *testing.T) {
 	evolvedExtra := api.MustMarshalTblExtra(&api.SchemaExtra{FeatureFlag: features.SchemaEvolved})
 	plainExtra := api.MustMarshalTblExtra(&api.SchemaExtra{})
 
-	t.Run("fast path skips admission lock when neither pub lists view nor db evolved", func(t *testing.T) {
+	t.Run("unlisted view uses shared admission without ordinary scan", func(t *testing.T) {
 		reader := &fakeSchemaEvolutionCatalogReader{
 			hasScopeKind: true,
 			pubs: []SchemaEvolutionPubRow{{
@@ -336,7 +340,14 @@ func TestCheckCreateViewSchemaEvolution(t *testing.T) {
 			return nil
 		}, 10, "db1", "v1", 0)
 		require.NoError(t, err)
-		require.False(t, locked, "ordinary CREATE VIEW must not touch A")
+		require.True(t, locked)
+		require.Empty(t, reader.ordinaryQueries)
+	})
+
+	t.Run("published ordinary database permits view under shared admission", func(t *testing.T) {
+		reader := &fakeSchemaEvolutionCatalogReader{hasScopeKind: true, pubs: []SchemaEvolutionPubRow{{PubName: "p", TableList: "v1"}}, ordinary: []SchemaEvolutionTableRow{{TableName: "t1", ExtraInfo: plainExtra}}}
+		require.NoError(t, CheckCreateViewSchemaEvolution(ctx, reader, func() error { return nil }, 10, "db1", "v1", 0))
+		require.Len(t, reader.ordinaryQueries, 1)
 	})
 
 	t.Run("slow path triggered by pub listing view catches concurrent evolution after barrier", func(t *testing.T) {
@@ -398,6 +409,55 @@ func TestCheckCreateViewSchemaEvolution(t *testing.T) {
 	})
 }
 
+func TestSchemaEvolutionAdmissionModeIsTransactionScoped(t *testing.T) {
+	for _, mode := range []lock.LockMode{lock.LockMode_Shared, lock.LockMode_Exclusive} {
+		ctrl := gomock.NewController(t)
+		op := mock_frontend.NewMockTxnOperator(ctrl)
+		op.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte(t.Name())}).AnyTimes()
+		var closeCallback client.TxnEventCallback
+		op.EXPECT().AppendEventCallback(client.ClosedEvent, gomock.Any()).Do(func(_ client.EventType, cb client.TxnEventCallback) { closeCallback = cb })
+		other := lock.LockMode_Exclusive
+		if mode == other {
+			other = lock.LockMode_Shared
+		}
+		// Pre-lock check alone must not record a mode if the subsequent lock fails.
+		require.NoError(t, checkSchemaEvolutionAdmissionMode(t.Context(), op, other))
+		require.NoError(t, checkSchemaEvolutionAdmissionMode(t.Context(), op, mode))
+		require.NoError(t, recordSchemaEvolutionAdmissionMode(t.Context(), op, mode))
+		require.NoError(t, checkSchemaEvolutionAdmissionMode(t.Context(), op, mode))
+		require.NoError(t, recordSchemaEvolutionAdmissionMode(t.Context(), op, mode))
+		require.ErrorContains(t, checkSchemaEvolutionAdmissionMode(t.Context(), op, other), "cannot change lock mode")
+		require.ErrorContains(t, recordSchemaEvolutionAdmissionMode(t.Context(), op, other), "cannot change lock mode")
+		require.False(t, closeCallback.StatementScoped)
+		require.NoError(t, closeCallback.Func(t.Context(), op, client.TxnEvent{}, nil))
+	}
+}
+
+func TestDeferredViewSchemaEvolutionExclusiveNeverScansOrdinary(t *testing.T) {
+	ctx, batch := WithSchemaEvolutionDeferredBatch(context.Background())
+	batch.RecordCreatedDatabase(10)
+	batch.RecordCreatedDatabase(20)
+	batch.AddTable(SchemaEvolutionTarget{DatabaseID: 10, Database: "db1", Table: "evolved"})
+	for _, tc := range []struct {
+		dbID    uint64
+		db      string
+		wantErr bool
+	}{
+		{10, "db1", true}, {20, "db2", false}, {30, "existing", true},
+	} {
+		t.Run(tc.db, func(t *testing.T) {
+			reader := &fakeSchemaEvolutionCatalogReader{hasScopeKind: true, pubs: []SchemaEvolutionPubRow{{PubName: "p", TableList: "v"}}, ordinary: []SchemaEvolutionTableRow{{TableName: "unexpected"}}}
+			err := CheckDeferredViewSchemaEvolutionPostBarrier(ctx, reader, SchemaEvolutionDeferredView{DatabaseID: tc.dbID, Database: tc.db, View: "v"}, 0, batch)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Empty(t, reader.ordinaryQueries, "A-X must never query ordinary tables")
+		})
+	}
+}
+
 func TestSchemaEvolutionDeferredBatchAndUpsert(t *testing.T) {
 	ctx, batch := WithSchemaEvolutionDeferredBatch(context.Background())
 	require.Same(t, batch, SchemaEvolutionDeferredBatchFromContext(ctx))
@@ -408,13 +468,10 @@ func TestSchemaEvolutionDeferredBatchAndUpsert(t *testing.T) {
 	require.True(t, batch.HasChecks())
 	require.False(t, batch.HasEvolvedTables())
 
-	reader := &fakeSchemaEvolutionCatalogReader{
-		hasScopeKind: true,
-		ordinary:     []SchemaEvolutionTableRow{{TableName: "t1"}},
-	}
-	needing, err := FilterDeferredViewsNeedingAdmission(ctx, reader, batch.Views(), 0)
-	require.NoError(t, err)
-	require.Empty(t, needing, "non-evolved view restore/clone must not trigger A")
+	batch.RecordCreatedDatabase(10)
+	table, known := batch.DatabaseEvolution(10)
+	require.True(t, known)
+	require.Empty(t, table)
 
 	batch.AddTable(SchemaEvolutionTarget{AccountID: 0, DatabaseID: 10, Database: "db", Table: "t1", PhysicalID: 99})
 	require.True(t, batch.HasEvolvedTables())

@@ -36,14 +36,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -493,13 +491,25 @@ func preparePublicationCreate(
 		return finishPublicationCreate(ctx, bh, ifNotExists, sql, accountId, accountName, pubName,
 			dbId, dbName, tablesStr, comment, sessionLowerCaseTableNames, subAccounts, querySes, query, queryMeta, queryDef, queryReplay != nil)
 	}
+	var explicitSources []queryPublicationRestoreSource
+	if queryDef == nil && dbName != pubsub.TableAll && tablesStr != pubsub.TableAll {
+		explicitSources, err = publicationMemberSources(ctx, dbName, tablesStr)
+		if err != nil {
+			return err
+		}
+	}
 	if batch != nil {
+		batch.sources = append(batch.sources, explicitSources...)
 		batch.add(queryMeta, queryDef, finish)
 		return nil
 	}
 	if err = lockQueryPublicationSources(ctx, bh, queryMeta, queryDef); err != nil {
 		return err
 	}
+	if err = lockPublicationMemberSources(ctx, bh, explicitSources); err != nil {
+		return err
+	}
+
 	return finish()
 }
 
@@ -623,45 +633,11 @@ var lockPublicationSchemaEvolution = func(ctx context.Context, bh BackgroundExec
 	bh.ClearExecResultSet()
 	defer bh.ClearExecResultSet()
 	err := locker.execWithProcessHook(systemCtx, catalog.SchemaEvolutionAdmissionSQL, func(ctx context.Context, proc *process.Process) error {
-		// Cluster restore can already hold a covering mo_tables lock. Reuse
-		// that protection without widening a normal publication's request.
-		eng := proc.GetSessionInfo().StorageEngine
-		db, err := eng.Database(ctx, catalog.MO_CATALOG, proc.GetTxnOperator())
-		if err != nil {
-			return err
-		}
-		rel, err := db.Relation(ctx, catalog.MO_TABLES, nil)
-		if err != nil {
-			return err
-		}
-		keys, err := cloneCatalogLockBatch(proc, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
-		if err != nil {
-			return err
-		}
-		defer keys.Vecs[0].Free(proc.Mp())
+		mode := lock.LockMode_Shared
 		if useExclusiveSchemaEvolutionAdmission(ctx) {
-			if err := lockop.LockRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
-				keys, 0, *keys.Vecs[0].GetType(), lock.LockMode_Exclusive, lock.Sharding_None, catalog.System_Account); err != nil {
-				return err
-			}
-		} else {
-			if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
-				keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
-				return err
-			}
+			mode = lock.LockMode_Exclusive
 		}
-		if barrier, ok := eng.(engine.LogtailReadBarrier); ok {
-			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
-			if err != nil {
-				return err
-			}
-			if ws := proc.GetTxnOperator().GetWorkspace(); ws != nil {
-				if err := ws.AdvanceSnapshot(ctx, frontier); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return compile.LockSchemaEvolutionAdmission(ctx, proc.GetSessionInfo().StorageEngine, proc, mode)
 	})
 	if err != nil {
 		return err
@@ -992,6 +968,19 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	validateEvolution := !pub.IsQuery() && !pub.InvalidScope &&
+		(ap.DbName != "" || len(ap.Table) > 0 ||
+			(ap.AccountsSet != nil && !publicationAccountsReduceOnly(accountNamesStr, newSubAccounts, oldSubAccounts)))
+	if validateEvolution && dbName != pubsub.TableAll && tablesStr != pubsub.TableAll {
+		sources, err := publicationMemberSources(databaseCtx, dbName, tablesStr)
+		if err != nil {
+			return err
+		}
+		if err = lockPublicationMemberSources(databaseCtx, bh, sources); err != nil {
+			return err
+		}
+	}
+
 	// ALTER also writes the source fields when it inherits them from the
 	// previous publication, so it uses the same admission lock as CREATE.
 	if err = lockPublicationSchemaEvolution(databaseCtx, bh); err != nil {
@@ -1011,9 +1000,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		); err != nil {
 			return err
 		}
-	} else if !pub.IsQuery() && !pub.InvalidScope &&
-		(ap.DbName != "" || len(ap.Table) > 0 ||
-			(ap.AccountsSet != nil && !publicationAccountsReduceOnly(accountNamesStr, newSubAccounts, oldSubAccounts))) {
+	} else if validateEvolution {
 		if err = rejectEvolvedPublicationTables(databaseCtx, bh, accountId, dbId, dbName, tablesStr, lowerCaseTableNames); err != nil {
 			return err
 		}

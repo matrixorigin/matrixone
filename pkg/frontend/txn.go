@@ -866,7 +866,7 @@ func requiresPessimisticObjectLifecycleTxn(
 		// do not inherit the persistent catalog protocol.
 		return dropsPersistentTable(ses, st, defaultDatabase)
 	case *tree.CreateView:
-		return st.Replace
+		return true
 	default:
 		return false
 	}

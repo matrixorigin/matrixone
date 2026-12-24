@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -100,6 +101,16 @@ func buildPublicationListedMembersSQL(dbId uint64, members []string, lowerCaseTa
 }
 
 func findEvolvedTableInDatabase(ctx context.Context, bh BackgroundExec, dbId uint64) (bool, string, error) {
+	if useExclusiveSchemaEvolutionAdmission(ctx) {
+		batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx)
+		if batch != nil {
+			table, known := batch.DatabaseEvolution(dbId)
+			if known {
+				return table != "", table, nil
+			}
+		}
+		return false, "", moerr.NewInternalErrorf(ctx, "cannot scan existing database %d under exclusive schema evolution admission", dbId)
+	}
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	query := fmt.Sprintf(
 		"select relname, extra_info from mo_catalog.mo_tables where reldatabase_id = %d and relkind = '%s'",
@@ -136,6 +147,44 @@ func findEvolvedTableInDatabase(ctx context.Context, bh BackgroundExec, dbId uin
 	return false, "", nil
 }
 
+// Account-level replay under A-X can use the private databases created by
+// the restore transaction. The database catalog read also detects an unknown
+// live database, for which the batch cannot prove absence of evolved tables.
+func rejectExclusiveAccountPublication(ctx context.Context, bh BackgroundExec, accountID uint32) error {
+	batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx)
+	if batch == nil {
+		return moerr.NewInternalError(ctx, "exclusive publication replay requires a schema evolution batch")
+	}
+	for _, target := range batch.Tables() {
+		if target.AccountID == accountID {
+			return moerr.NewNotSupportedf(ctx, "publication cannot cover schema-evolved table %s.%s", target.Database, target.Table)
+		}
+	}
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	sql := fmt.Sprintf("select dat_id from mo_catalog.mo_database where account_id = %d and datname not in (%s) and coalesce(dat_type, '') <> '%s'", accountID, quotedSystemDatabasesSQL(), catalog.SystemDBTypeSubscription)
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	if err := bh.Exec(sysCtx, sql); err != nil {
+		return err
+	}
+	results, err := getResultSet(sysCtx, bh)
+	if err != nil {
+		return err
+	}
+	for _, er := range results {
+		for row := uint64(0); row < er.GetRowCount(); row++ {
+			id, err := er.GetUint64(sysCtx, row, 0)
+			if err != nil {
+				return err
+			}
+			if !batch.CreatedDatabase(id) {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+	}
+	return nil
+}
+
 // rejectEvolvedPublicationTables enforces Invariant I1 on the publication
 // consumer side. Callers MUST invoke this strictly AFTER acquiring A-S via
 // lockPublicationSchemaEvolution and advancing past the TN logtail read barrier.
@@ -158,6 +207,9 @@ func rejectEvolvedPublicationTables(
 ) error {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	if dbName == pubsub.TableAll {
+		if useExclusiveSchemaEvolutionAdmission(ctx) {
+			return rejectExclusiveAccountPublication(ctx, bh, pubAccountID)
+		}
 		query := fmt.Sprintf(
 			"select reldatabase, relname, extra_info from mo_catalog.mo_tables "+
 				"where account_id = %d and relkind = '%s' and reldatabase not in (%s)",
@@ -224,6 +276,50 @@ func rejectEvolvedPublicationTables(
 	members := splitPublicationPersistedTableList(tablesStr)
 	if len(members) == 0 {
 		return nil
+	}
+
+	// A private restored database has no unrecorded evolved tables. Under
+	// A-X inspect only the batch targets and the listed view names.
+	if useExclusiveSchemaEvolutionAdmission(ctx) {
+		batch := compile.SchemaEvolutionDeferredBatchFromContext(ctx)
+		if batch != nil && batch.CreatedDatabase(dbId) {
+			var evolvedTable string
+			for _, target := range batch.Tables() {
+				if target.DatabaseID != dbId {
+					continue
+				}
+				evolvedTable = target.Table
+				for _, member := range members {
+					if compile.SchemaEvolutionNameMatches(member, target.Table, lowerCaseTableNames) {
+						return moerr.NewNotSupportedf(ctx, "publication cannot cover schema-evolved table %s.%s", dbName, target.Table)
+					}
+				}
+			}
+			if evolvedTable == "" {
+				return nil
+			}
+			views, err := (bgSchemaEvolutionCatalogReader{bh: bh}).QueryMoTablesViews(ctx, compile.BuildListedViewsPointQuerySQL(dbId, members, lowerCaseTableNames))
+			if err != nil {
+				return err
+			}
+			for _, view := range views {
+				for _, member := range members {
+					if compile.SchemaEvolutionNameMatches(member, view, lowerCaseTableNames) {
+						return moerr.NewNotSupportedf(ctx, "publication cannot cover view %s.%s while database contains schema-evolved table %s.%s", dbName, view, dbName, evolvedTable)
+					}
+				}
+			}
+			return nil
+		}
+		// Mode 2's malformed-byte fallback reads the whole relation catalog.
+		// A-X must never enter that path for a live database.
+		if lowerCaseTableNames == 2 {
+			for _, member := range members {
+				if !utf8.ValidString(member) {
+					return moerr.NewInternalErrorf(ctx, "cannot evaluate non-UTF8 publication member %q under exclusive schema evolution admission", member)
+				}
+			}
+		}
 	}
 
 	memberKeys := make(map[string]struct{}, len(members))
@@ -471,9 +567,8 @@ func (r bgSchemaEvolutionCatalogReader) QueryMoCDCTasks(ctx context.Context, sql
 // flushSchemaEvolutionDeferredBatch verifies all deferred evolved tables and
 // guarded views collected during a multi-table clone or restore transaction.
 //
-// Zero-overhead fast path: when no evolved tables were cloned/restored and no
-// created view triggers the lightweight fast path, this function returns nil
-// without touching the global admission lock A.
+// View-only batches hold A-S. Mixed batches hold A-X and use the database
+// creation and evolved-table records instead of scanning ordinary tables.
 func flushSchemaEvolutionDeferredBatch(
 	ctx context.Context,
 	bh BackgroundExec,
@@ -487,15 +582,18 @@ func flushSchemaEvolutionDeferredBatch(
 	views := batch.Views()
 	reader := bgSchemaEvolutionCatalogReader{bh: bh}
 
+	// In a private new database, a view-only batch cannot contain any
+	// evolved table and concurrent DDL cannot introduce one before commit.
 	if len(tables) == 0 {
-		var err error
-		views, err = compile.FilterDeferredViewsNeedingAdmission(ctx, reader, views, lowerCaseTableNames)
-		if err != nil || len(views) == 0 {
-			return err
+		views = slices.DeleteFunc(views, func(view compile.SchemaEvolutionDeferredView) bool { return batch.CreatedDatabase(view.DatabaseID) })
+		if len(views) == 0 {
+			return nil
 		}
 	}
-
-	if err := lockPublicationSchemaEvolution(withSchemaEvolutionExclusiveAdmission(ctx), bh); err != nil {
+	if len(tables) > 0 {
+		ctx = withSchemaEvolutionExclusiveAdmission(ctx)
+	}
+	if err := lockPublicationSchemaEvolution(ctx, bh); err != nil {
 		return err
 	}
 
@@ -513,7 +611,7 @@ func flushSchemaEvolutionDeferredBatch(
 		}
 	}
 	for _, view := range views {
-		if err := compile.CheckDeferredViewSchemaEvolutionPostBarrier(ctx, reader, view, lowerCaseTableNames); err != nil {
+		if err := compile.CheckDeferredViewSchemaEvolutionPostBarrier(ctx, reader, view, lowerCaseTableNames, batch); err != nil {
 			return err
 		}
 	}
