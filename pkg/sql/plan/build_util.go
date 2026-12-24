@@ -1394,35 +1394,14 @@ func buildDefaultExprWithColumnsForceDomain(
 		lit.Src = DeepCopyExpr(defaultExpr)
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(originExpr, originExpr, false)
-	originString := fmtCtx.String()
-	if !isExpressionDefault && (bareSignedDecimalCharFamilyDefault(typ, semanticExpr) ||
-		bareExactPlainDecimalIntegerDefault(typ, semanticExpr)) {
-		// An authored bare signed plain-decimal into CHAR/VARCHAR or an exact
-		// integer destination must keep its bare origin. Every consumer — the catalog rebind that
-		// re-evaluates defaults on INSERT, the ALTER column round-trip and
-		// the table-dump analysis — reparses the origin string, and a
-		// formatter-inserted pair of parentheses there silently reclassifies
-		// this tree's literal default as an older era's expression default
-		// on every one of those paths (a leading-zero literal would be
-		// folded back to its truncated text '0' instead of the stored
-		// normalized value). Legacy catalogs keep their historical
-		// parenthesized origins; the persisted reading above keeps
-		// accepting both producer forms.
-		if unary, ok := semanticExpr.(*tree.UnaryExpr); ok {
-			if num, okNum := unary.Expr.(*tree.NumVal); okNum && num.String() != "" {
-				// Keep the actual authored unary operator: every persisted
-				// consumer reparses this text, so an unconditional minus
-				// would silently rebind the negative of the stored value
-				// for a unary plus default.
-				sign := "-"
-				if unary.Op == tree.UNARY_PLUS {
-					sign = "+"
-				}
-				originString = sign + num.String()
-			}
-		}
+	// PrintExpr treats the root unary operator as its own right operand,
+	// adding parentheses that would turn a literal into an expression
+	// default on replay. Only the original AST can tell the two apart.
+	originString := signedNumericDefaultOrigin(originExpr)
+	if originString == "" {
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx.PrintExpr(originExpr, originExpr, false)
+		originString = fmtCtx.String()
 	}
 	return &plan.Default{
 		NullAbility:  nullAbility,

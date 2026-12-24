@@ -170,6 +170,33 @@ DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 ➤ default(`ts_col`)[93,19,0]  ¦  default(`ts_nn_col`)[93,19,0]  𝄀
 null  ¦  0000-00-00 00:00:00
+DROP TABLE IF EXISTS t_signed;
+CREATE TABLE t_signed (a INT DEFAULT -1, b INT DEFAULT (-1), c INT DEFAULT +2,
+d DECIMAL(6,2) DEFAULT -1.25, e DOUBLE DEFAULT -1e2);
+INSERT INTO t_signed (a) VALUES (DEFAULT);
+SELECT a, DEFAULT(a), DEFAULT(c), DEFAULT(d), DEFAULT(e) FROM t_signed;
+➤ a[4,32,0]  ¦  default(`a`)[4,32,0]  ¦  default(`c`)[4,32,0]  ¦  default(`d`)[3,6,2]  ¦  default(`e`)[8,53,31]  𝄀
+-1  ¦  -1  ¦  2  ¦  -1.25  ¦  -100.0
+SELECT DEFAULT(b) FROM t_signed;
+DEFAULT function cannot be used with default value expressions
+SELECT DEFAULT(x) FROM (SELECT a AS x FROM t_signed LIMIT 1) dt;
+➤ default(`x`)[4,32,0]  𝄀
+-1
+ALTER TABLE t_signed MODIFY COLUMN c INT DEFAULT (+2), ALGORITHM=INPLACE;
+SELECT DEFAULT(c) FROM t_signed;
+DEFAULT function cannot be used with default value expressions
+ALTER TABLE t_signed ADD g INT AS (DEFAULT(a)) STORED, ALGORITHM=COPY;
+UPDATE t_signed SET a = 42;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+➤ a[4,32,0]  ¦  g[4,32,0]  ¦  default(`a`)[4,32,0]  𝄀
+42  ¦  -1  ¦  -1
+SELECT DEFAULT(b) FROM t_signed;
+DEFAULT function cannot be used with default value expressions
+ALTER TABLE t_signed ALTER COLUMN a SET DEFAULT -3;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+➤ a[4,32,0]  ¦  g[4,32,0]  ¦  default(`a`)[4,32,0]  𝄀
+42  ¦  -3  ¦  -3
+DROP TABLE t_signed;
 CREATE TABLE t_gen_pk (a INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a));
 Field 'a' doesn't have a default value
 CREATE TABLE t_gen_pk_pair (a INT, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a,b));

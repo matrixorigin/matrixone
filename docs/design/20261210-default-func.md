@@ -15,6 +15,7 @@ This document records the design contracts and boundary invariants for **`DEFAUL
 - Hidden columns (e.g. `__mo_rowid`) are rejected with `ER_BAD_FIELD_ERROR`.
 - Generated columns (`col.GeneratedCol != nil`) have no default value and are rejected with `ER_NO_DEFAULT_FOR_FIELD`.
 - General expression defaults (`isDefaultFuncExpressionDefault`, e.g. `DEFAULT (expr)` or `DEFAULT (CURRENT_TIMESTAMP)`) are rejected with error `3773` (`ER_DEFAULT_AS_VAL_GENERATED`).
+- A single sign on a numeric literal is part of the default. For `a INT DEFAULT -1`, `DEFAULT(a)` returns `-1`. Explicit `DEFAULT (-1)` raises 3773. Older writers stored both forms as `(-1)`. On an unaltered table the planner can recover a bare literal from the original CREATE when the column name, sequence number and literal agree. After a rebuild or an in-place schema change that evidence can be stale, so an ambiguous default still raises 3773.
 - Bare `CURRENT_TIMESTAMP` defaults (`isTemporalNowDefault` on `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` columns without a parenthesized expression default) resolve to typed `NULL` when nullable (`!col.Typ.NotNullable && col.Default.NullAbility`) or to the implicit temporal zero default (`temporalZeroDefaultExpr`) when `NOT NULL`.
 - `AUTO_INCREMENT` columns without an explicit `DEFAULT` (`col.Typ.AutoIncr`) resolve to the implicit typed zero value (`autoIncrImplicitDefaultExpr`) rather than failing with `ER_NO_DEFAULT_FOR_FIELD`.
 - Other `NOT NULL` columns without an explicit `DEFAULT` clause are rejected with `ER_NO_DEFAULT_FOR_FIELD`.

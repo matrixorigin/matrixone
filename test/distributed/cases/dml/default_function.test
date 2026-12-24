@@ -112,6 +112,27 @@ SELECT DEFAULT(expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 
+# A sign belongs to a numeric literal. Explicit parentheses declare an expression.
+DROP TABLE IF EXISTS t_signed;
+CREATE TABLE t_signed (a INT DEFAULT -1, b INT DEFAULT (-1), c INT DEFAULT +2,
+    d DECIMAL(6,2) DEFAULT -1.25, e DOUBLE DEFAULT -1e2);
+INSERT INTO t_signed (a) VALUES (DEFAULT);
+SELECT a, DEFAULT(a), DEFAULT(c), DEFAULT(d), DEFAULT(e) FROM t_signed;
+--error 3773
+SELECT DEFAULT(b) FROM t_signed;
+SELECT DEFAULT(x) FROM (SELECT a AS x FROM t_signed LIMIT 1) dt;
+ALTER TABLE t_signed MODIFY COLUMN c INT DEFAULT (+2), ALGORITHM=INPLACE;
+--error 3773
+SELECT DEFAULT(c) FROM t_signed;
+ALTER TABLE t_signed ADD g INT AS (DEFAULT(a)) STORED, ALGORITHM=COPY;
+UPDATE t_signed SET a = 42;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+--error 3773
+SELECT DEFAULT(b) FROM t_signed;
+ALTER TABLE t_signed ALTER COLUMN a SET DEFAULT -3;
+SELECT a, g, DEFAULT(a) FROM t_signed;
+DROP TABLE t_signed;
+
 # PRIMARY KEY makes each part non-nullable before generated expressions bind.
 --error 1364
 CREATE TABLE t_gen_pk (a INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a));

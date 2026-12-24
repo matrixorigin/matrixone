@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -77,6 +78,88 @@ func registerDefaultFuncTestTable(t *testing.T, mock *MockOptimizer, createSQL s
 		delete(mock.ctxt.tables, td.Name)
 		delete(mock.ctxt.objects, td.Name)
 	})
+}
+
+func TestDefaultFunctionSignedLiterals(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, `CREATE TABLE signed_t (
+		a INT DEFAULT -1, b INT DEFAULT (-1), c INT DEFAULT ((-1)),
+		d INT DEFAULT +7, e INT DEFAULT (+7),
+		f DECIMAL(8,2) DEFAULT -1.25, g DOUBLE DEFAULT +1e2,
+		h BIGINT DEFAULT -9223372036854775808, i INT DEFAULT (0 - 1)
+	)`)
+	for _, tc := range []struct{ column, origin string }{
+		{"a", "-1"}, {"d", "+7"}, {"f", "-1.25"}, {"g", "+1e2"}, {"h", "-9223372036854775808"},
+	} {
+		t.Run(tc.column, func(t *testing.T) {
+			col := FindColumn(mock.ctxt.tables["signed_t"].Cols, tc.column)
+			require.Equal(t, tc.origin, col.Default.OriginString)
+			p, err := buildSingleStmt(mock, t, "SELECT DEFAULT("+tc.column+") FROM signed_t")
+			require.NoError(t, err)
+			q := resolveQueryPlan(p).GetQuery()
+			got := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
+			require.Equal(t, col.Default.Expr.Typ.Id, got.Typ.Id)
+			require.NotNil(t, got.GetLit())
+			require.Equal(t, col.Default.Expr.GetLit().Value, got.GetLit().Value)
+		})
+	}
+	for _, column := range []string{"b", "c", "e", "i"} {
+		_, err := buildSingleStmt(mock, t, "SELECT DEFAULT("+column+") FROM signed_t")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrDefaultAsValGenerated), "%s: %v", column, err)
+	}
+}
+
+func TestDefaultFunctionLegacySignedLiterals(t *testing.T) {
+	// Old writers persisted identical defaults for a and b. Only the
+	// original CREATE distinguishes their syntax after constant folding.
+	def := &planpb.Default{Expr: makePlan2Int32ConstExprWithType(-1), OriginString: "(-1)"}
+	catalogTable := &planpb.TableDef{
+		Name: "legacy", TblId: 42, LogicalId: 42, TableType: catalog.SystemOrdinaryRel,
+		Createsql: "CREATE TABLE legacy (id INT, PRIMARY KEY(id), a INT DEFAULT - 1, b INT DEFAULT (-1))",
+		Cols: []*planpb.ColDef{
+			{Name: "id", Seqnum: 0},
+			{Name: "a", Seqnum: 1, Typ: def.Expr.Typ, Default: def},
+			{Name: "b", Seqnum: 2, Typ: def.Expr.Typ, Default: def},
+		},
+	}
+	td := *catalogTable
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), nil, &td))
+	require.Equal(t, "-1", td.Cols[1].Default.OriginString)
+	require.Same(t, catalogTable.Cols[2], td.Cols[2])
+	require.Equal(t, "(-1)", catalogTable.Cols[1].Default.OriginString)
+	got, err := resolveColumnDefaultFuncExpr(t.Context(), td.Cols[1], "a", "tpch", nil)
+	require.NoError(t, err)
+	require.Equal(t, int32(-1), got.GetLit().GetI32Val())
+	_, err = resolveColumnDefaultFuncExpr(t.Context(), td.Cols[2], "b", "tpch", nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDefaultAsValGenerated))
+
+	probe := *catalogTable
+	probe.Createsql = `CREATE TABLE legacy (id INT, "a" INT DEFAULT -1, b INT DEFAULT (-1))`
+	require.NoError(t, MigrateLegacyCatalogTableDef(defines.WithAuthorizationViewBinding(t.Context()), nil, &probe))
+	require.Equal(t, "-1", probe.Cols[1].Default.OriginString)
+	require.Equal(t, "(-1)", probe.Cols[2].Default.OriginString)
+
+	for _, tc := range []struct {
+		name string
+		edit func(*planpb.TableDef)
+	}{
+		{"missing SQL", func(t *planpb.TableDef) { t.Createsql = "" }},
+		{"invalid SQL", func(t *planpb.TableDef) { t.Createsql = "CREATE TABLE (" }},
+		{"CREATE LIKE", func(t *planpb.TableDef) { t.Createsql = "CREATE TABLE legacy LIKE source_t" }},
+		{"copy replaced original", func(t *planpb.TableDef) { t.TblId++ }},
+		{"in-place default change", func(t *planpb.TableDef) { t.Version++ }},
+		{"column replaced", func(t *planpb.TableDef) { t.Cols[1].Seqnum = 3 }},
+		{"mismatched name", func(t *planpb.TableDef) { t.Cols[1].Name = "other" }},
+		{"different literal", func(t *planpb.TableDef) { t.Cols[1].Default.OriginString = "(+1)" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := DeepCopyTableDef(catalogTable, true)
+			tc.edit(current)
+			before := current.Cols[1].Default.OriginString
+			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), nil, current))
+			require.Equal(t, before, current.Cols[1].Default.OriginString)
+		})
+	}
 }
 
 func TestDefaultFunctionBindAndPlan(t *testing.T) {
