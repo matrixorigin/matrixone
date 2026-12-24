@@ -96,8 +96,12 @@ func publishProcedureInsertID(backSes *backSession, execCtx *ExecCtx) {
 		if id, generated := insertStatementLastInsertID(execCtx, stmt); generated {
 			owner.SetLastInsertID(id)
 		}
-	case *tree.Replace, *tree.Load:
+	case *tree.Replace:
 		if id := execCtx.proc.GetStatementLastInsertID(); id != 0 {
+			owner.SetLastInsertID(id)
+		}
+	case *tree.Load:
+		if id := execCtx.proc.GetStatementLastInsertID(); id != 0 && (len(stmt.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx)) {
 			owner.SetLastInsertID(id)
 		}
 	case *tree.MultiInsert:

@@ -336,6 +336,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
     insert *tree.Insert
     insertRowAlias *tree.AliasClause
+    mcapMapping tree.MCAPMapping
+    mcapMappings []tree.MCAPMapping
     multiInsertTarget *tree.MultiInsertTarget
     multiInsertTargets []*tree.MultiInsertTarget
     multiInsertWhen *tree.MultiInsertWhen
@@ -829,6 +831,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> set_stmt set_variable_stmt set_password_stmt set_role_stmt set_default_role_stmt set_transaction_stmt set_connection_id_stmt set_logservice_non_voting_replica_num
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
+%type <mcapMapping> mcap_load_mapping
+%type <mcapMappings> mcap_load_mappings
 %type <statement> load_data_stmt load_table_stmt dump_table_stmt
 %type <statement> analyze_stmt check_table_stmt show_profile_stmt
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt flush_privileges_stmt
@@ -2246,6 +2250,36 @@ load_data_stmt:
 		setLoadParallelOption($$.(*tree.Load).Param, $10)
         $$.(*tree.Load).Param.Strict = $11
     }
+|   LOAD DATA local_opt load_param_opt duplicate_opt mcap_load_mappings parallel_opt strict_opt
+    {
+        $$ = &tree.Load{
+            Local: $3,
+            Param: $4,
+            DuplicateHandling: $5,
+            Table: $6[0].Table,
+            MCAPMappings: $6,
+        }
+        $4.Tail = &tree.TailParameter{}
+        setLoadParallelOption($4, $7)
+        $4.Strict = $8
+    }
+
+mcap_load_mappings:
+    mcap_load_mapping
+    {
+        $$ = []tree.MCAPMapping{$1}
+    }
+|   mcap_load_mappings ',' mcap_load_mapping
+    {
+        $$ = append($1, $3)
+    }
+
+mcap_load_mapping:
+    INTO TABLE table_name FROM STRING column_list_opt
+    {
+        $$ = tree.MCAPMapping{Table: $3, Topic: $5, Columns: $6}
+    }
+
 
 dump_table_stmt:
     DUMP TABLE table_name TO STRING

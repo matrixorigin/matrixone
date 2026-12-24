@@ -484,9 +484,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			if len(st.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx) {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+				if res.lastInsertId != 0 {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 			}
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
