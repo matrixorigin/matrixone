@@ -14,7 +14,7 @@ from sqlalchemy.sql import visitors
 from sqlalchemy import inspect, select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement
+from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement, _anonymous_label
 from sqlalchemy.sql.selectable import CTE, FromClause, SelectBase
 from sqlalchemy.sql.compiler import SQLCompiler
 
@@ -38,6 +38,7 @@ class _StatementBindings:
     def __init__(self):
         self.active = True
         self.values, self.definitions, self.ctes = {}, {}, {}
+        self.cte_columns = {}
 
     def wrap(self, bind):
         if bind.callable is None or hasattr(bind, '_matrixone_original_bind'):
@@ -97,6 +98,7 @@ def statement_compilation(function):
             current.values.clear()
             current.definitions.clear()
             current.ctes.clear()
+            current.cte_columns.clear()
             _compilation.reset(token)
 
     return run
@@ -173,7 +175,6 @@ def selectable_of(source):
 
 def cte_reference(source):
     """Give anonymous CTEs one name across separately compiled query fragments."""
-    from sqlalchemy.sql.elements import _anonymous_label
 
     if not isinstance(source, CTE) or not isinstance(source.name, _anonymous_label):
         return source
@@ -250,6 +251,11 @@ class _ExpressionCompilerMixin:
         self._matrixone_expanded_state = None
         super().__init__(*args, **kwargs)
 
+    def visit_column(self, column, **kwargs):
+        if self._matrixone_bindings is not None:
+            column = self._matrixone_bindings.cte_columns.get(column, column)
+        return super().visit_column(column, **kwargs)
+
     def _process_parameters_for_postcompile(self, *args, **kwargs):
         state = super()._process_parameters_for_postcompile(*args, **kwargs)
         # 1.4's debug render_postcompile mutates bind_names incorrectly
@@ -309,6 +315,7 @@ def compile_expression(
     source=None,
     target=None,
     asfrom=False,
+    cte=None,
     _bindings=None,
 ):
     expression = normalize_expression(expression)
@@ -350,6 +357,15 @@ def compile_expression(
             _matrixone_capture_active=capture is None,
         ),
     )
+    if cte is not None:
+        # The definition owns SQLAlchemy's generated labels. Recompiling
+        # an anonymous proxy alone would restart numbering at anon_1.
+        from sqlalchemy import column
+
+        for proxy in cte.c:
+            if isinstance(proxy.name, _anonymous_label):
+                name = proxy.name.apply_map(compiled.anon_map)
+                _bindings.cte_columns[proxy] = column(name, proxy.type, _selectable=cte)
     # SQLAlchemy owns expression syntax; our shared renderer owns value quoting.
     expanded = compiled._matrixone_expanded_state
     parameters = getattr(expanded, 'parameters', getattr(expanded, 'additional_parameters', None))

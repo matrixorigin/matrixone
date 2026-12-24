@@ -283,22 +283,23 @@ class BaseAccountManager:
 
     def _parse_grant_statement(self, grant_statement: str) -> Grant:
         """Parse grant statement to extract components"""
-        try:
-            # Example: "GRANT SELECT ON TABLE table_name TO user_name"
-            pattern = r"GRANT\s+(\w+)\s+ON\s+(\w+)\s+(\w+)\s+TO\s+(\w+)"
-            match = re.match(pattern, grant_statement, re.IGNORECASE)
-            if match:
-                privilege, object_type, object_name, user = match.groups()
-                return Grant(
-                    grant_statement=grant_statement,
-                    privilege=privilege,
-                    object_type=object_type,
-                    object_name=object_name,
-                    user=user,
-                )
-        except Exception:
-            pass
-        return Grant(grant_statement=grant_statement)
+        raw = Grant(grant_statement=grant_statement)
+        match = re.fullmatch(
+            r"\s*GRANT\s+([\w ]+?)\s+ON\s+(account|database|table|function|procedure)\s+"
+            r"(\S+)\s+TO\s+(.+?)(\s+WITH\s+GRANT\s+OPTION)?\s*;?\s*",
+            grant_statement,
+            re.I,
+        )
+        if not match:
+            return raw
+        privilege, kind, target, principals, option = match.groups()
+        identifier = r"(?:`[^`]+`|'[^']+'|[\w%.-]+)"
+        principal = rf"{identifier}(?:@{identifier})?"
+        if not re.fullmatch(rf"{principal}(?:\s*,\s*{principal})*", principals):
+            return raw
+        return Grant(
+            grant_statement, privilege, kind, target, principals.replace("`", "").replace("'", ""), bool(option)
+        )
 
 
 class AccountManager(BaseAccountManager):
@@ -835,27 +836,6 @@ class AccountManager(BaseAccountManager):
             created_time=row[2] if len(row) > 2 else None,
             comment=row[3] if len(row) > 3 else None,
         )
-
-    def _parse_grant_statement(self, grant_statement: str) -> Grant:
-        """Parse grant statement to extract components"""
-        raw = Grant(grant_statement=grant_statement)
-        match = re.fullmatch(
-            r"\s*GRANT\s+([\w ]+?)\s+ON\s+(account|database|table|function|procedure)\s+"
-            r"(\S+)\s+TO\s+(.+?)(\s+WITH\s+GRANT\s+OPTION)?\s*;?\s*",
-            grant_statement,
-            re.I,
-        )
-        if not match:
-            return raw
-        privilege, kind, target, principals, option = match.groups()
-        identifier = r"(?:`[^`]+`|'[^']+'|[\w%.-]+)"
-        principal = rf"{identifier}(?:@{identifier})?"
-        if not re.fullmatch(rf"{principal}(?:\s*,\s*{principal})*", principals):
-            return raw
-        return Grant(
-            grant_statement, privilege, kind, target, principals.replace("`", "").replace("'", ""), bool(option)
-        )
-
 
 class AsyncAccountManager(BaseAccountManager):
     """

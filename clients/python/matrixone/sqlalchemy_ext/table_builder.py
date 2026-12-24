@@ -134,6 +134,38 @@ def simplified_table(name, columns, primary_key=None, **kwargs):
     return Table(name, metadata, *definitions, **kwargs)
 
 
+def indexed_table(table_name, columns, indexes, **kwargs):
+    """Validate the entire vector index plan against the typed table before DDL."""
+    from ..vector_manager import VectorManager
+    from .._sql_literals import sql_identifier
+
+    table = simplified_table(table_name, columns, **kwargs)
+    table_name = '.'.join(sql_identifier(part, force=True) for part in (table.schema, table.name) if part)
+    statements = []
+    names, targets = set(), set()
+    for definition in indexes or ():
+        name, column, kind = definition["name"], definition["column"], definition["type"]
+        if column not in table.c or name.casefold() in names or (kind, column) in targets:
+            raise ValueError(f"Unknown column or duplicate index: {column}, {name}")
+        if not isinstance(table.c[column].type, (Vectorf32, Vectorf64, VectorType)):
+            raise ValueError(f"Vector index requires a vector column: {column}")
+        names.add(name.casefold())
+        targets.add((kind, column))
+        params = definition.get("params", {})
+        if kind == "hnsw":
+            keys = list(table.primary_key)
+            if len(keys) != 1 or not isinstance(keys[0].type, BigInteger) or getattr(keys[0].type, "unsigned", False):
+                raise ValueError("HNSW requires a single signed BIGINT primary key")
+            setup = [VectorManager._build_enable_hnsw_sql()]
+            sql = VectorManager._build_create_hnsw_sql(table_name, name, column, **params)
+        elif kind == "ivfflat":
+            setup, sql = VectorManager._build_create_ivf_sql(table_name, name, column, **params)
+        else:
+            raise ValueError(f"Unsupported index type: {kind}")
+        statements.extend([*setup, sql])
+    return table, statements
+
+
 class VectorTableBuilder:
     """
     Builder class for creating MatrixOne vector tables with SQLAlchemy.

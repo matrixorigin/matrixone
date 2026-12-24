@@ -2387,28 +2387,13 @@ class Client(BaseMatrixOneClient):
             ], primary_key='id')
         """
 
-        from .vector_manager import VectorManager
+        from .sqlalchemy_ext.table_builder import indexed_table
 
-        statements = []
-        names = set()
-        for definition in indexes or ():
-            name, column, kind = definition["name"], definition["column"], definition["type"]
-            if column not in columns or name in names:
-                raise ValueError(f"Unknown column or duplicate index: {column}, {name}")
-            names.add(name)
-            params = definition.get("params", {})
-            if kind == "hnsw":
-                setup = [VectorManager._build_enable_hnsw_sql()]
-                sql = VectorManager._build_create_hnsw_sql(table_name, name, column, **params)
-            elif kind == "ivfflat":
-                setup, sql = VectorManager._build_create_ivf_sql(table_name, name, column, **params)
-            else:
-                raise ValueError(f"Unsupported index type: {kind}")
-            statements.extend([*setup, sql])
-
-        self.create_table(table_name, columns, **kwargs)
-        for sql in statements:
-            self.execute(sql)
+        table, statements = indexed_table(table_name, columns, indexes, **kwargs)
+        with self.get_sqlalchemy_engine().begin() as connection:
+            table.create(connection)
+            for sql in statements:
+                connection.exec_driver_sql(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Client":
@@ -3081,24 +3066,13 @@ class Session(SQLAlchemySession):
 
             Session: Self for chaining
         """
-        self.create_table(table_name, columns, **kwargs)
+        from sqlalchemy.schema import CreateTable
+        from .sqlalchemy_ext.table_builder import indexed_table
 
-        # Create indexes if specified
-        if indexes:
-            for index_def in indexes:
-                index_name = index_def["name"]
-                column_name = index_def["column"]
-                index_type = index_def["type"]
-                params = index_def.get("params", {})
-
-                # Create the index using transaction wrapper's vector_index with separated APIs
-                if index_type == "ivfflat":
-                    self.vector_index.create_ivf(table_name=table_name, name=index_name, column=column_name, **params)
-                elif index_type == "hnsw":
-                    self.vector_index.create_hnsw(table_name=table_name, name=index_name, column=column_name, **params)
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
+        table, statements = indexed_table(table_name, columns, indexes, **kwargs)
+        self.execute(CreateTable(table))
+        for sql in statements:
+            self.execute(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Session":

@@ -130,37 +130,47 @@ def _projection_fields(sql, modes):
     return fields
 
 
-def entity_columns(target, inspected):
+def entity_columns(target, inspected, fields=None):
     """Include same-table descendant fields without adding another FROM."""
     mapper = inspected.mapper
-    fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
+    if fields is None:
+        fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
     if mapper.polymorphic_on is not None:
+        fields = fields.copy()
         for child in mapper.self_and_descendants:
             if child is mapper or child.local_table is not mapper.local_table:
                 continue
             for prop in child.column_attrs:
-                if prop.key not in fields and isinstance(prop.columns[0], Column):
+                if prop.key not in fields and prop not in fields and isinstance(prop.columns[0], Column):
                     column = inspected.selectable.corresponding_column(prop.columns[0])
                     if column is not None:
-                        fields[prop.key] = column
+                        # Siblings can map the same Python name to different columns.
+                        fields[prop] = column
     return fields
+
+
+def _attribute(mapper, key):
+    if isinstance(key, str) or key is None:
+        return key
+    return key.key if mapper.column_attrs.get(key.key) is key else None
 
 
 def materialize(mapper, keys, row):
     """Populate buffered ORM state without running application constructors."""
     from sqlalchemy.orm.attributes import set_committed_value
 
-    values = {key: value for key, value in zip(keys, row) if key is not None}
     if mapper.polymorphic_on is not None:
         key = mapper.get_property_by_column(mapper.polymorphic_on).key
-        if key in values:
-            subtype = mapper.polymorphic_map.get(values[key])
+        if key in keys:
+            subtype = mapper.polymorphic_map.get(row[keys.index(key)])
             if subtype is None or not subtype.isa(mapper):
                 raise ValueError(f"Invalid polymorphic identity for {mapper.class_.__name__}")
             mapper = subtype
     obj = mapper.class_manager.new_instance()
-    for key, value in values.items():
-        if key in mapper.column_attrs:
+    for key, value in zip(keys, row):
+        if not isinstance(key, str):
+            key = _attribute(mapper, key)
+        if key is not None and key in mapper.column_attrs:
             set_committed_value(obj, key, value)
     return obj
 
@@ -195,6 +205,7 @@ class EntitySlot:
                 state = inspect(existing)
                 missing = state.unloaded
                 for i, key in enumerate(self.keys):
+                    key = _attribute(state.mapper, key)
                     if key in missing and key in state.mapper.column_attrs:
                         set_committed_value(existing, key, row[start + i])
                 return existing

@@ -26,11 +26,15 @@ from matrixone.version import new_version_manager
 def people():
     client = Client()
 
+    class CaseInsensitive(sa.orm.ColumnProperty.Comparator):
+        def __eq__(self, other):
+            return sa.func.lower(self.__clause_element__()) == other.lower()
+
     class Person(client.Base):
         __tablename__ = "people"
         id = sa.Column(sa.Integer, primary_key=True)
         name = sa.Column("display_name", sa.String)
-        nickname = synonym("name")
+        nickname = synonym("name", comparator_factory=CaseInsensitive)
         kind = sa.Column(sa.String)
         __mapper_args__ = {"polymorphic_on": kind, "polymorphic_identity": "person"}
 
@@ -38,13 +42,17 @@ def people():
             raise AssertionError("database loads must bypass constructors")
 
     class Employee(Person):
-        salary = sa.Column(sa.Integer)
+        salary = sa.Column("employee_pay", sa.Integer)
         __mapper_args__ = {"polymorphic_identity": "employee"}
+
+    class Contractor(Person):
+        salary = sa.Column("fee", sa.Integer)
+        __mapper_args__ = {"polymorphic_identity": "contractor"}
 
     engine = sa.create_engine("sqlite://")
     client.Base.metadata.create_all(engine)
     with engine.begin() as conn:
-        conn.exec_driver_sql("INSERT INTO people VALUES (1,'Ann','employee',100),(2,'Ben','person',NULL)")
+        conn.exec_driver_sql("INSERT INTO people VALUES (1,'Ann','employee',100,NULL),(2,'Ben','person',NULL,NULL)")
         client.execute = lambda sql, params=None, **kw: conn.exec_driver_sql(sql, tuple(params or ()))
         yield client, Person, Employee
     engine.dispose()
@@ -55,7 +63,31 @@ def test_mapped_rows_and_filter(people):
     rows = client.query(person).order_by(person.id).all()
     assert type(rows[0]) is employee and rows[0].salary == 100
     assert type(rows[1]) is person and not hasattr(rows[1], "salary")
-    assert client.query(person).filter_by(nickname="Ann").first().id == 1
+    assert client.query(person).filter_by(nickname="ANN").first().id == 1
+
+
+def test_single_table_sibling_properties_and_write_scope(people):
+    client, person, employee = people
+    client.execute("INSERT INTO people VALUES (3,'Cal','contractor',NULL,42)")
+    with pytest.raises(ValueError, match="Unknown mapped"):
+        client.query(person).update(salary=55)
+    with pytest.raises(ValueError, match="Unknown model"):
+        client.query(person).filter_by(salary=100)
+    client.query(employee).update(name="updated").execute()
+    assert [r.id for r in client.query(employee).all()] == [1]
+    rows = client.query(person, person.id).order_by(person.id).all()
+    assert [(r[0].name, getattr(r[0], "salary", None)) for r in rows] == [("updated", 100), ("Ben", None), ("Cal", 42)]
+    assert client.query(person).filter_by(id=3).first().salary == 42
+
+
+@pytest.mark.parametrize("name", ["derived", None])
+def test_cte_expression_identity(people, name):
+    client, person, _ = people
+    # Text is emitted in the definition but does not export a proxy in q.c.
+    q = sa.select(sa.text("42 AS marker"), person.id + 1, person.id + 2).cte(name)
+    second = list(q.c)[1]
+    assert [tuple(r) for r in client.query(q).filter(second > 3).order_by(second).all()] == [(3, 4)]
+    assert client.query(second).order_by(second).first()[0] == 3
 
 
 @pytest.mark.parametrize("name", ["selected", None])
@@ -180,12 +212,34 @@ async def test_async_write_mapping(people):
         assert "display_name" in str(call.args[0])
 
 
-def test_preflight_before_ddl():
+@pytest.mark.parametrize("kind,column", [("invalid", "embedding"), ("hnsw", "id"), ("ivfflat", "id")])
+def test_preflight_before_ddl(kind, column):
     client = Client()
-    client.create_table = Mock()
+    client.get_sqlalchemy_engine = Mock()
     with pytest.raises(ValueError):
-        client.create_table_with_index("docs", {"id": "int"}, [{"name": "idx", "column": "id", "type": "invalid"}])
-    client.create_table.assert_not_called()
+        client.create_table_with_index(
+            "docs",
+            {"id": "int", "embedding": "vecf32(3)"},
+            [
+                {"name": "first_idx", "column": "embedding", "type": "ivfflat"},
+                {"name": "bad_idx", "column": column, "type": kind},
+            ],
+        )
+    client.get_sqlalchemy_engine.assert_not_called()
+
+
+@pytest.mark.parametrize("primary", [None, "int", "bigint unsigned"])
+def test_hnsw_requires_signed_bigint_key(primary):
+    client = Client()
+    client.get_sqlalchemy_engine = Mock()
+    with pytest.raises(ValueError, match="BIGINT"):
+        client.create_table_with_index(
+            "docs",
+            {"id": primary or "int", "v": "vecf32(3)"},
+            [{"name": "idx", "column": "v", "type": "hnsw"}],
+            primary_key="id" if primary else None,
+        )
+    client.get_sqlalchemy_engine.assert_not_called()
 
 
 @pytest.mark.parametrize("value", [True, 1.5, -1])
