@@ -56,6 +56,8 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 	const id = "select account_id from mo_catalog.mo_account where account_name = 'a31433'"
 	// The internal drop during cluster restore leaves sys-owned recovery
 	// records intact, as on an upgrade from a release without the drop guard.
+	const viewPins = "select count(*) from mo_catalog.mo_snapshots where kind='branch' and database_name='mo_catalog' and table_name in ('mo_view_dependencies','mo_view_refresh')"
+	pinsBefore := read(sys, viewPins)
 	exec(sys, "create snapshot before31433 for cluster")
 	exec(sys, create)
 	oldID := read(sys, id)
@@ -67,6 +69,7 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 	exec(sys, "create pitr p31433 for account a31433 range 2 'h'")
 	point := time.Now().Truncate(time.Microsecond)
 	exec(sys, "restore cluster{snapshot='before31433'}")
+	require.Equal(t, pinsBefore, read(sys, viewPins))
 	require.Zero(t, read(sys, "select count(*) from mo_catalog.mo_account where account_name='a31433'"))
 	require.Equal(t, oldID, read(sys, "select obj_id from mo_catalog.mo_snapshots where sname='s31433'"))
 	require.Equal(t, oldID, read(sys, "select obj_id from mo_catalog.mo_pitr where pitr_name='p31433'"))

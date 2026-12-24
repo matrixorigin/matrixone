@@ -107,7 +107,6 @@ Unknown database mo_debug
 create database system_metrics_new clone system_metrics {snapshot = 'sp05'} to account acc03;
 internal error: non-sys account cannot clone data from system database
 drop snapshot if exists sp05;
-drop account acc03;
 drop account if exists acc04;
 create account acc04 admin_name = 'test_account' identified by '111';
 create user userx identified by '111';
@@ -397,3 +396,4 @@ drop database test10;
 drop snapshot sp10;
 drop account acc06;
 drop snapshot sp06;
+drop account acc03;
