@@ -318,6 +318,7 @@ type QueryBuilder struct {
 	hasUntrackedSessionDependency bool
 
 	ctxByNode                        []*BindContext
+	windowValidationScans            []*plan.Node
 	correlatedDerivedSetBoundary     map[int32]struct{}
 	flattenedCorrelatedSets          map[int32]flattenedCorrelatedSet
 	nameByColRef                     map[[2]int32]string

@@ -6739,6 +6739,128 @@ func TestExtractPrivilegeTipsFromPlanSkipsInvalidMultiUpdateCtx(t *testing.T) {
 	})
 }
 
+func TestNamedWindowValidationDependencyRequiresSelectPrivilege(t *testing.T) {
+	const (
+		dbName = "tpch"
+		nation = "nation"
+		region = "region"
+	)
+
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+		"select 1 from nation window unused_w as (order by (select r_name from region limit 1))", 1)
+	require.NoError(t, err)
+	queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true), stmt, false)
+	require.NoError(t, err)
+	require.Len(t, queryPlan.GetQuery().GetCatalogDependencies(), 1)
+	require.Equal(t, region, queryPlan.GetQuery().GetCatalogDependencies()[0].GetObjName())
+
+	ok := authenticatePlanWithTablePrivileges(
+		t, stmt, queryPlan,
+		tablePrivilegeFixture{dbName: dbName, tableName: nation, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+		tablePrivilegeFixture{dbName: dbName, tableName: region, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: false}},
+	)
+	require.False(t, ok)
+
+	okGranted := authenticatePlanWithTablePrivileges(
+		t, stmt, queryPlan,
+		tablePrivilegeFixture{dbName: dbName, tableName: nation, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+		tablePrivilegeFixture{dbName: dbName, tableName: region, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+	)
+	require.True(t, okGranted)
+}
+
+func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
+	const (
+		nation = "nation"
+		region = "region"
+	)
+
+	tests := []struct {
+		name      string
+		sql       string
+		database  string
+		table     string
+		grantScan bool
+	}{
+		{
+			name:     "unused table_changes definition is rejected without select",
+			database: "tpch", table: region,
+			sql: "select 1 from nation window w as (order by (select count(*) from table_changes('tpch', 'region', '', '1-0')))",
+		},
+		{
+			name:     "unused table_changes definition succeeds with select",
+			database: "tpch", table: region, grantScan: true,
+			sql: "select 1 from nation window w as (order by (select count(*) from table_changes('tpch', 'region', '', '1-0')))",
+		},
+		{
+			name:     "used table_changes window control succeeds with select",
+			database: "tpch", table: region, grantScan: true,
+			sql: "select sum(n_nationkey) over w from nation window w as (order by (select count(*) from table_changes('tpch', 'region', '', '1-0')))",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true), stmt, false)
+			require.NoError(t, err)
+
+			ok := authenticatePlanWithTablePrivileges(
+				t, stmt, queryPlan,
+				tablePrivilegeFixture{dbName: "tpch", tableName: nation, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+				tablePrivilegeFixture{dbName: tc.database, tableName: tc.table, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: tc.grantScan}},
+			)
+			require.Equal(t, tc.grantScan, ok)
+		})
+	}
+}
+
+func TestNamedWindowR2NestedValidationDependencyRequiresSelectPrivilege(t *testing.T) {
+	const (
+		dbName = "tpch"
+		nation = "nation"
+		region = "region"
+	)
+
+	tests := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "nested unused table scan",
+			sql:  "select 1 from nation window outer_w as (order by (select 1 from nation window inner_w as (order by (select r_name from region limit 1))))",
+		},
+		{
+			name: "nested unused table_changes scan",
+			sql:  "select 1 from nation window outer_w as (order by (select 1 from nation window inner_w as (order by (select count(*) from table_changes('tpch', 'region', '', '1-0')))))",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true), stmt, false)
+			require.NoError(t, err)
+
+			denied := authenticatePlanWithTablePrivileges(
+				t, stmt, queryPlan,
+				tablePrivilegeFixture{dbName: dbName, tableName: nation, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+				tablePrivilegeFixture{dbName: dbName, tableName: region, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: false}},
+			)
+			require.False(t, denied)
+
+			granted := authenticatePlanWithTablePrivileges(
+				t, stmt, queryPlan,
+				tablePrivilegeFixture{dbName: dbName, tableName: nation, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+				tablePrivilegeFixture{dbName: dbName, tableName: region, allowed: map[PrivilegeType]bool{PrivilegeTypeSelect: true}},
+			)
+			require.True(t, granted)
+		})
+	}
+}
+
 func makeReplacePrivilegePlan(dbName, tableName string, fakePK bool, uniqueIndex bool) *plan2.Plan {
 	pkName := "id"
 	if fakePK {

@@ -3578,6 +3578,14 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	if err := builder.finalizeZeroScalarAuthorizationSources(); err != nil {
 		return nil, err
 	}
+	for _, scan := range builder.windowValidationScans {
+		if scan == nil {
+			continue
+		}
+		scan.NodeId = int32(len(builder.qry.Nodes))
+		builder.qry.Nodes = append(builder.qry.Nodes, scan)
+		builder.ctxByNode = append(builder.ctxByNode, nil)
+	}
 	if builder.publishedViews != nil {
 		if _, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements); err != nil {
 			return nil, err
@@ -5071,8 +5079,15 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
+		if err = validateQueryBlockWindowCount(builder.GetContext(), selectClause, astOrderBy); err != nil {
+			return 0, err
+		}
+		selectClause, astOrderBy, err = expandNamedWindowReferences(builder.GetContext(), selectClause, astOrderBy)
+		if err != nil {
+			return 0, err
+		}
 		if ctx.existenceOnly && selectClause.Where != nil && astLimit == nil && astTimeWindow == nil && astRankOption == nil &&
-			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && effectiveSelectLockInfo == nil {
+			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && len(selectClause.Windows) == 0 && effectiveSelectLockInfo == nil {
 			ctx.witnessJoin = true
 			for _, item := range selectClause.Exprs {
 				if !zeroLimitSourceExprSafe(item.Expr, false, 0) {
@@ -5173,8 +5188,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 								Cube:             false,
 								Rollup:           false,
 							},
-							Having: selectClause.Having,
-							Option: selectClause.Option,
+							Having:               selectClause.Having,
+							Windows:              selectClause.Windows,
+							SkipWindowCountCheck: true,
+							Option:               selectClause.Option,
 						}
 					}
 				}
@@ -6583,9 +6600,11 @@ func rewriteRollupWindowSelect(
 	selectStmts := make([]*tree.SelectClause, groupingCount)
 	for i, list := range selectClause.GroupBy.GroupByExprsList {
 		selectStmts[i] = &tree.SelectClause{
-			Exprs: append(tree.SelectExprs(nil), rewriteState.innerExprs...),
-			From:  selectClause.From,
-			Where: selectClause.Where,
+			Exprs:                append(tree.SelectExprs(nil), rewriteState.innerExprs...),
+			From:                 selectClause.From,
+			Where:                selectClause.Where,
+			Windows:              selectClause.Windows,
+			SkipWindowCountCheck: true,
 			GroupBy: &tree.GroupByClause{
 				GroupByExprsList: selectClause.GroupBy.GroupByExprsList,
 				GroupingSet:      list,
@@ -6609,8 +6628,9 @@ func rewriteRollupWindowSelect(
 	derived := &tree.Select{Select: leftClause}
 	return &tree.Select{
 		Select: &tree.SelectClause{
-			Distinct: selectClause.Distinct,
-			Exprs:    outerExprs,
+			Distinct:             selectClause.Distinct,
+			Exprs:                outerExprs,
+			SkipWindowCountCheck: true,
 			From: &tree.From{
 				Tables: tree.TableExprs{
 					&tree.AliasedTableExpr{
@@ -6776,6 +6796,9 @@ func rollupWindowOutputAlias(selectExpr tree.SelectExpr) *tree.CStr {
 		return tree.NewCStr(colName, 1)
 	}
 	expr := selectExpr.Expr
+	if selectExpr.DisplayExpr != nil {
+		expr = selectExpr.DisplayExpr
+	}
 	for {
 		parenExpr, ok := expr.(*tree.ParenExpr)
 		if !ok {
@@ -7403,6 +7426,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		} else if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
 			return
 		}
+	}
+	if err = validateNamedWindowDefinitions(builder, ctx, clause.Windows); err != nil {
+		return
 	}
 
 	// distinct
@@ -10309,10 +10335,14 @@ func appendSelectList(
 						break
 					}
 				}
-				if heading, ok := nameConstHeading(expr); ok {
+				headingExpr := expr
+				if selectExpr.DisplayExpr != nil {
+					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
+				}
+				if heading, ok := nameConstHeading(headingExpr); ok {
 					ctx.headings = append(ctx.headings, heading)
 				} else {
-					ctx.headings = append(ctx.headings, tree.String(expr, dialect.MYSQL))
+					ctx.headings = append(ctx.headings, tree.String(headingExpr, dialect.MYSQL))
 				}
 			}
 
