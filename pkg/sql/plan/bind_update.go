@@ -256,8 +256,11 @@ func (builder *QueryBuilder) normalizeUpdateAssignment(
 				return nil, err
 			}
 		}
-	} else if radix := boundDecimalRadixAssignmentSource(rhs, col.Typ); radix != nil {
-		rhs = radix
+	} else {
+		rhs, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), rhs, rhs, col.Typ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rhs, err = builder.wrapLegacyTimestampAssignment(col, rhs)
 	if err != nil {

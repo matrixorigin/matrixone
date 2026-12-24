@@ -261,7 +261,7 @@ func isReplayableTextOperand(ctx context.Context, expr *Expr) bool {
 	id, variant := function.DecodeOverloadID(fn.Func.Obj)
 	if id == function.CAST && variant == 1 && expr.Typ.Charset != uint32(types.CharsetBinary) &&
 		(types.T(expr.Typ.Id) == types.T_char || types.T(expr.Typ.Id) == types.T_varchar || types.T(expr.Typ.Id) == types.T_text) &&
-		(types.StaticStringDomain(makeTypeByPlan2Expr(fn.Args[0])) == types.StringDomainBinary || fn.Args[0].GetLit().GetIsBin()) {
+		(types.StaticStringDomain(makeTypeByPlan2Expr(fn.Args[0])) == types.StringDomainBinary || plan.NumericLiteralSource(fn.Args[0]).GetIsBin()) {
 		// Explicit binary-to-text casts can emit an invalid UTF-8 warning.
 		// They must remain inside their original, possibly masked branch.
 		return false
