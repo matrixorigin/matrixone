@@ -2491,6 +2491,15 @@ func (ses *Session) getCNLabels() map[string]string {
 	return ses.requestLabel
 }
 
+func (ses *Session) warningTotal() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.total
+}
+
 func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d interface{}, isLastStmt bool) *Response {
 	// If the stmt has next stmt, should add SERVER_MORE_RESULTS_EXISTS to the server status.
 	var resp *Response
