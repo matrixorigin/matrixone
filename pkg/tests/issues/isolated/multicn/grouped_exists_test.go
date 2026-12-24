@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package correlatedexists
+package multicn
 
 import (
 	"context"
@@ -33,19 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCorrelatedGroupedExists(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(2),
-		embed.WithPreStart(func(s embed.ServiceOperator) {
-			if s.ServiceType() == metadata.ServiceType_CN {
-				s.Adjust(func(cfg *embed.ServiceConfig) {
-					cfg.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", cfg.CN.Frontend.Port)
-				})
-			}
-		}))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+func testCorrelatedGroupedExists(t *testing.T, cluster embed.Cluster) {
 	ingress, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -205,7 +193,11 @@ func TestCorrelatedGroupedExists(t *testing.T) {
 		exec(t, "insert into having_outer values (0)")
 		query(t, "select case when o.k=1 then "+exists+" else false end"+outer+" order by o.k", "0\n1")
 		_, err := testutils.QueryText(ctx, conn, "select o.k"+outer+" where "+exists)
-		require.ErrorContains(t, err, "json text invalid")
+		var serverErr *mysql.MySQLError
+		require.ErrorAs(t, err, &serverErr)
+		require.Equal(t, moerr.ER_INVALID_JSON_TEXT_IN_PARAM, serverErr.Number)
+		require.Equal(t, "22032", string(serverErr.SQLState[:]))
+		require.Equal(t, "Invalid JSON text in argument 1 to function cast_as_json: invalid JSON document.", serverErr.Message)
 	})
 	t.Run("having_demand_like_escape", func(t *testing.T) {
 		exec(t, "create table ot(k int)")
@@ -286,7 +278,18 @@ func TestCorrelatedGroupedExists(t *testing.T) {
 		exec(t, "create table split_outer(k int,t int)")
 		exec(t, "insert into split_outer values (2000000,10)")
 		exec(t, "create table split_inner(k int primary key,t int,g int)")
-		exec(t, "select mo_ctl('dn','inspect','merge switch off -t grouped_exists.split_inner')")
+		setMerge := func(ctx context.Context, mode, want string) {
+			t.Helper()
+			var status string
+			require.NoError(t, conn.QueryRowContext(ctx, "select mo_ctl('dn','inspect',?)", "merge switch "+mode+" -t grouped_exists.split_inner").Scan(&status))
+			require.Contains(t, status, want)
+		}
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			setMerge(cleanup, "on", "merge enabled for table")
+		}()
+		setMerge(ctx, "off", "merge disabled for table")
 		service := ingress.RawService().(cnservice.Service)
 		// Each PK range lives in a separately flushed object and contains
 		// one row with t=10. The other rows make the PK eligible for range

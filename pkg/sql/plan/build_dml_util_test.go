@@ -236,11 +236,11 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	testCases := []struct {
-		name        string
-		literal     string
-		colType     types.Type
-		expected    []byte
-		expectError bool
+		name      string
+		literal   string
+		colType   types.Type
+		expected  []byte
+		needsCast bool
 	}{
 		{
 			name:     "binary pads to declared width",
@@ -249,16 +249,18 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 			expected: []byte{0x41, 0x42, 0x00, 0x00},
 		},
 		{
-			name:        "binary rejects decoded value over declared width",
-			literal:     "0x4142",
-			colType:     types.New(types.T_binary, 1, 0),
-			expectError: true,
+			name:      "binary defers oversized decoded bytes to the assignment cast",
+			literal:   "0x4142",
+			colType:   types.New(types.T_binary, 1, 0),
+			expected:  []byte{0x41, 0x42},
+			needsCast: true,
 		},
 		{
-			name:        "varbinary counts decoded bytes instead of runes",
-			literal:     "0xC3A9",
-			colType:     types.New(types.T_varbinary, 1, 0),
-			expectError: true,
+			name:      "varbinary counts decoded bytes instead of runes",
+			literal:   "0xC3A9",
+			colType:   types.New(types.T_varbinary, 1, 0),
+			expected:  []byte{0xc3, 0xa9},
+			needsCast: true,
 		},
 		{
 			name:     "binary accepts odd digit hex literal",
@@ -272,11 +274,16 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			numVal := tree.NewNumVal(tc.literal, tc.literal, false, tree.P_hexnum)
 			expr, err := MakeInsertValueConstExpr(proc, numVal, &tc.colType, false)
-			if tc.expectError {
-				require.Error(t, err)
-				return
-			}
 			require.NoError(t, err)
+			if tc.needsCast {
+				require.Equal(t, int32(tc.colType.Oid), expr.Typ.Id)
+				require.Equal(t, tc.colType.Width, expr.Typ.Width)
+				fn := expr.GetF()
+				require.NotNil(t, fn)
+				require.Equal(t, int32(types.T_varbinary), fn.Args[0].Typ.Id)
+				require.Equal(t, int32(len(tc.expected)), fn.Args[0].Typ.Width)
+				expr = fn.Args[0]
+			}
 			require.Equal(t, string(tc.expected), expr.GetLit().GetSval())
 		})
 	}
@@ -553,6 +560,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			&plan.ObjectRef{ObjName: "idx_body"},
 			indexTableDef,
 			&plan.IndexDef{
+				Unique:          true,
 				Parts:           []string{"body"},
 				IndexAlgoParams: `{"prefix_lengths":"body:8"}`,
 			},
@@ -560,7 +568,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			posMap,
 			lastNodeID,
 			nil,
-			true,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -607,6 +615,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			&plan.ObjectRef{ObjName: "idx_body_tenant"},
 			indexTableDef,
 			&plan.IndexDef{
+				Unique:          true,
 				Parts:           []string{"body", "tenant"},
 				IndexAlgoParams: `{"prefix_lengths":"body:8"}`,
 			},
@@ -614,7 +623,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			posMap,
 			lastNodeID,
 			nil,
-			true,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -832,4 +841,33 @@ func TestIndexNeedsRewriteForUpdateIvfColumns(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestMultiTargetUpdateLocksPackedFloatClaim(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	// emp has UNIQUE(ename,job). Force the legacy multi-target route.
+	emp := mock.ctxt.tables["emp"]
+	emp.Name2ColIndex = make(map[string]int32, len(emp.Cols))
+	for i, col := range emp.Cols {
+		emp.Name2ColIndex[col.Name] = int32(i)
+	}
+	FindColumn(emp.Cols, "job").Typ = plan.Type{Id: int32(types.T_float64)}
+	stmt, err := runOneStmt(mock, t, "update constraint_test.emp e join constraint_test.dept d on e.deptno=d.deptno set e.job=0, d.dname='test'")
+	require.NoError(t, err)
+	nodes := stmt.GetQuery().Nodes
+	for _, lock := range nodes {
+		if lock.NodeType != plan.Node_LOCK_OP {
+			continue
+		}
+		child := nodes[lock.Children[0]]
+		if child.NodeType != plan.Node_PROJECT || len(child.Children) != 1 || nodes[child.Children[0]].NodeType != plan.Node_PRE_INSERT_UK {
+			continue
+		}
+		slot := lock.LockTargets[0].PrimaryColIdxInBat
+		require.Equal(t, "_constraint_key", child.ProjectList[slot].GetF().GetFunc().GetObjName())
+		require.Equal(t, int32(0), child.ProjectList[slot].GetF().Args[0].GetCol().ColPos)
+		require.NotNil(t, child.ProjectList[0].GetCol(), "keep the storage key untouched")
+		return
+	}
+	t.Fatal("missing lock on the new unique key")
 }

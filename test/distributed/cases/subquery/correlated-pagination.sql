@@ -86,7 +86,9 @@ select (select c.value+@outer_var from outer_only_child c where p.seq>0 order by
 
 -- Prepared bounds retain parameter order and NULL extension across reuse.
 prepare p_outer from 'select p.seq,(select c.value from outer_only_child c where p.seq>? order by c.seq limit ? offset ?) as value from outer_only_parent p order by p.seq';
-set @threshold=0; set @count=0; set @offset=0;
+set @threshold=0;
+set @count=0;
+set @offset=0;
 execute p_outer using @threshold,@count,@offset;
 set @count=1;
 execute p_outer using @threshold,@count,@offset;

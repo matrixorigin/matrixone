@@ -123,11 +123,14 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 	err := doComQuery(ses, execCtx, &UserInput{sql: "prepare __mo_stmt_1 from select 1; select 2"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "prepare multi statements")
-	ses.appendErrorDiagnostic(1235, err.Error())
+	code, state, message := RewriteError(err, ses.GetUserName())
+	require.Equal(t, uint16(moerr.ER_PARSE_ERROR), code)
+	require.Equal(t, "42000", state)
+	ses.appendErrorDiagnostic(code, message)
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, uint16(1235), info.records[0].Code)
+	require.Equal(t, uint16(1064), info.records[0].Code)
 	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
@@ -166,6 +169,103 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	snapshot := ses.diagnosticsSnapshot()
 	snapshot.records[0].Code = 2000
 	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().records[0].Code)
+}
+
+func TestCreateTableNoteWarningCountSessionVariable(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{}}
+	batch := ses.NewWarningDiagnosticBatch()
+	batch.AddNote(1050, func() string { return "Table 't' already exists" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err := ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	require.Zero(t, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	// The SQL variable reports the full total, unlike the saturated wire count.
+	ses.errInfo.total = 65536
+	require.EqualValues(t, 65535, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("WARNING_COUNT")
+	require.NoError(t, err)
+	require.EqualValues(t, 65536, count)
+	_, err = ses.GetGlobalSysVar("warning_count")
+	require.Error(t, err)
+	require.Error(t, ses.SetSessionSysVar(t.Context(), "warning_count", uint64(0)))
+}
+
+func TestWarningCountIncludesErrorDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		warnings uint64
+		errors   int
+		sealed   bool
+		overflow bool
+		retained int
+		want     uint64
+	}{
+		{name: "error_only", limit: 1024, errors: 1, retained: 1, want: 1},
+		{name: "warnings_and_error", limit: 1024, warnings: 2, errors: 1, retained: 3, want: 3},
+		{name: "max_error_count_zero", errors: 1, want: 1},
+		{name: "sealed_error", limit: 1024, warnings: 1, errors: 1, sealed: true, retained: 1, want: 2},
+		{name: "saturated_total", limit: 1024, errors: 2, overflow: true, retained: 2, want: math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{}}
+			ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": tc.limit}}
+			if tc.warnings != 0 {
+				batch := ses.NewWarningDiagnosticBatch()
+				for i := uint64(0); i < tc.warnings; i++ {
+					batch.AddWarning(1265, func() string { return "truncated" })
+				}
+				ses.PublishWarningDiagnosticBatch(batch)
+			}
+			ses.errInfo.sealed = tc.sealed
+			if tc.overflow {
+				ses.errInfo.total = math.MaxUint64 - 1
+			}
+			for i := 0; i < tc.errors; i++ {
+				ses.appendErrorDiagnostic(1050, "table t already exists")
+			}
+			// Only non-error conditions contribute to OK/EOF warning counts.
+			wireCount := tc.warnings
+			if tc.overflow {
+				wireCount = math.MaxUint16
+			}
+			require.EqualValues(t, wireCount, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+			require.Len(t, ses.diagnosticsSnapshot().records, tc.retained)
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err := ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, count)
+			require.Empty(t, ses.diagnosticsSnapshot().records)
+			require.Zero(t, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err = ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+	t.Run("saturated_error_counter", func(t *testing.T) {
+		ses := &Session{errInfo: &errInfo{errorTotal: math.MaxUint64}}
+		ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": int64(0)}}
+		ses.appendErrorDiagnostic(1050, "table t already exists")
+		require.Equal(t, uint64(math.MaxUint64), ses.errInfo.errorTotal)
+		require.Zero(t, ses.statementWarningCount())
+		ses.resetDiagnostics()
+		count, err := ses.GetSessionSysVar("warning_count")
+		require.NoError(t, err)
+		require.Equal(t, uint64(math.MaxUint64), count)
+		require.Zero(t, ses.errInfo.errorTotal)
+	})
 }
 
 func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
@@ -400,6 +500,13 @@ func TestRefreshProcessStmtProfileForPreparedStmtUsesInnerInsert(t *testing.T) {
 	require.Equal(t, "Update", stmtType)
 	require.Equal(t, tree.QueryTypeDML, queryType)
 	require.True(t, ignore)
+
+	refreshProcessStmtProfileForPreparedStmt(proc, &tree.Delete{Ignore: true})
+	stmtType, queryType, ignore = proc.GetStmtProfile().GetStatementRuntimeProfile()
+	require.Equal(t, "Delete", stmtType)
+	require.Equal(t, tree.QueryTypeDML, queryType)
+	require.True(t, ignore)
+	require.True(t, proc.IsDataWrite())
 
 	refreshProcessStmtProfileForPreparedStmt(proc, &tree.Insert{})
 	_, _, ignore = proc.GetStmtProfile().GetStatementRuntimeProfile()
@@ -2512,6 +2619,20 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.True(t, proc.Base.SessionInfo.MatrixOneNativeMode)
 }
 
+func TestRefreshStatementDatabase(t *testing.T) {
+	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	proc := &process.Process{Base: &process.BaseProcess{}}
+
+	for _, db := range []string{"", "db1", "db2", ""} {
+		ses.SetDatabaseName(db)
+		refreshStatementScopedSessionInfo(ses, proc)
+		require.Equal(t, db, proc.GetSessionInfo().GetDatabase())
+	}
+}
+
 func TestRefreshStatementRoleIdentity(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
@@ -3028,7 +3149,7 @@ func Test_statement_type(t *testing.T) {
 		convey.So(IsDropStatement(&tree.DropTable{}), convey.ShouldBeTrue)
 		convey.So(IsAdministrativeStatement(&tree.CreateAccount{}), convey.ShouldBeTrue)
 		convey.So(IsParameterModificationStatement(&tree.SetVar{}), convey.ShouldBeTrue)
-		convey.So(NeedToBeCommittedInActiveTransaction(&tree.SetVar{}), convey.ShouldBeTrue)
+		convey.So(NeedToBeCommittedInActiveTransaction(&tree.SetVar{}), convey.ShouldBeFalse)
 		convey.So(NeedToBeCommittedInActiveTransaction(&tree.LockTableStmt{}), convey.ShouldBeTrue)
 		convey.So(NeedToBeCommittedInActiveTransaction(&tree.UnLockTableStmt{}), convey.ShouldBeFalse)
 		convey.So(NeedToBeCommittedInActiveTransaction(&tree.DropTable{}), convey.ShouldBeFalse)
@@ -6276,7 +6397,7 @@ func TestExecRequestProtocolCommandRowCount(t *testing.T) {
 	setRowCount(ses, ses.GetProc(), 7)
 	resp, err = ExecRequest(ses, ec, &Request{cmd: COM_SET_OPTION, data: []byte{0, 0}})
 	require.NoError(t, err)
-	require.Equal(t, OkResponse, resp.category)
+	require.Equal(t, EoFResponse, resp.category)
 	require.Equal(t, int64(-1), ses.GetLastAffectedRows())
 	require.Equal(t, int64(-1), ses.GetProc().GetAffectedRows())
 
@@ -6302,6 +6423,80 @@ func TestExecRequestProtocolCommandRowCount(t *testing.T) {
 	require.Equal(t, ErrorResponse, resp.category)
 	require.Equal(t, int64(7), ses.GetLastAffectedRows())
 	require.Equal(t, int64(7), ses.GetProc().GetAffectedRows())
+}
+
+func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.txnHandler = &TxnHandler{}
+	ec := newTestExecCtx(context.Background(), ctrl)
+	proto := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	rawConn := proto.tcpConn.RawConn().(*testConn)
+
+	tests := []struct {
+		name       string
+		capability uint32
+		option     uint16
+		size       int
+	}{
+		{
+			name:       "legacy EOF terminator option on",
+			capability: DefaultCapability &^ CLIENT_DEPRECATE_EOF,
+			option:     0,
+			size:       5,
+		},
+		{
+			name:       "legacy EOF terminator option off",
+			capability: DefaultCapability &^ CLIENT_DEPRECATE_EOF,
+			option:     1,
+			size:       5,
+		},
+		{
+			name:       "deprecate EOF OK terminator option on",
+			capability: DefaultCapability,
+			option:     0,
+			size:       7,
+		},
+		{
+			name:       "deprecate EOF OK terminator option off",
+			capability: DefaultCapability,
+			option:     1,
+			size:       7,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initial := tt.capability
+			if tt.option == 0 {
+				initial &^= CLIENT_MULTI_STATEMENTS
+			}
+			proto.SetCapability(initial)
+			proto.SetSequenceID(0)
+			rawConn.data = nil
+
+			resp, err := ExecRequest(ses, ec, &Request{
+				cmd:  COM_SET_OPTION,
+				data: []byte{byte(tt.option), byte(tt.option >> 8)},
+			})
+			require.NoError(t, err)
+			require.Equal(t, EoFResponse, resp.GetCategory())
+			expected := initial &^ CLIENT_MULTI_STATEMENTS
+			if tt.option == 0 {
+				expected |= CLIENT_MULTI_STATEMENTS
+			}
+			require.Equal(t, expected, proto.GetCapability())
+			require.NoError(t, proto.SendResponse(context.Background(), resp))
+
+			packets := splitProtocolPackets(t, rawConn.data)
+			require.Len(t, packets, 1)
+			require.Len(t, packets[0], tt.size)
+			require.Equal(t, byte(defines.EOFHeader), packets[0][0])
+		})
+	}
 }
 
 func TestExecRequestStmtSendLongDataRowCount(t *testing.T) {
@@ -7518,4 +7713,38 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 	require.True(t, parsed.SrcTable.ExplicitSchema)
 	require.True(t, parsed.CreateTable.Table.ExplicitSchema)
 	require.Equal(t, "source_db", ses.GetTxnCompileCtx().GetDatabase())
+}
+
+func TestClientDDLCommitBoundary(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 80)
+	if !requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("default TRUNCATE must commit")
+	}
+	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
+		t.Fatal("default CREATE must stay transactional")
+	}
+	scalarSQL(t, ses, wire, "set session mo_mysql_ddl_compat=1")
+	for _, tc := range []struct {
+		stmt tree.Statement
+		want bool
+	}{
+		{&tree.TruncateTable{}, true},
+		{&tree.CreateTable{}, true},
+		{&tree.CreateTable{Temporary: true}, false},
+		{&tree.CreateTable{IsClusterTable: true}, false},
+		{&tree.CreateTable{Param: &tree.ExternParam{}}, false},
+		{&tree.PrepareStmt{}, false},
+		{&tree.Insert{}, false},
+	} {
+		if requiresClientDDLCommit(ses, tc.stmt) != tc.want {
+			t.Fatalf("unexpected commit boundary for %#v", tc.stmt)
+		}
+	}
+	scalarSQL(t, ses, wire, "set sql_mode='MATRIXONE_NATIVE'")
+	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
+		t.Fatal("native CREATE must stay transactional")
+	}
+	if requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
+	}
 }

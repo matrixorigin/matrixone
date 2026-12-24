@@ -119,16 +119,16 @@ func (m *MockAutoIncrementService) InsertValues(
 	vecs []*vector.Vector,
 	rows int,
 	estimate int64,
-) (uint64, error) {
+) (incrservice.GeneratedIDs, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	cols, ok := m.columns[tableID]
 	if !ok {
-		return 0, nil
+		return incrservice.GeneratedIDs{}, nil
 	}
 
-	var maxValue uint64
+	var generated incrservice.GeneratedIDs
 	for _, col := range cols {
 		if col.ColIndex >= len(vecs) {
 			continue
@@ -147,6 +147,9 @@ func (m *MockAutoIncrementService) InsertValues(
 		// Fill auto-increment values
 		for i := 0; i < rows; i++ {
 			counter += step
+			if generated.First == 0 {
+				generated.First = counter
+			}
 			// Set value based on vector type
 			switch vec.GetType().Oid {
 			case types.T_int8:
@@ -169,12 +172,12 @@ func (m *MockAutoIncrementService) InsertValues(
 		}
 
 		m.counters[tableID][col.ColName] = counter
-		if counter > maxValue {
-			maxValue = counter
+		if counter > generated.Last {
+			generated.Last = counter
 		}
 	}
 
-	return maxValue, nil
+	return generated, nil
 }
 
 // CurrentValue returns current value of an auto-increment column
@@ -189,6 +192,23 @@ func (m *MockAutoIncrementService) CurrentValue(
 	if counters, ok := m.counters[tableID]; ok {
 		if val, ok := counters[col]; ok {
 			return val, nil
+		}
+	}
+	return 0, nil
+}
+
+// CurrentValueByIndex returns the counter for the caller's column ordinal.
+func (m *MockAutoIncrementService) CurrentValueByIndex(
+	ctx context.Context,
+	tableID uint64,
+	colIndex int,
+) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, col := range m.columns[tableID] {
+		if col.ColIndex == colIndex {
+			return m.counters[tableID][col.ColName], nil
 		}
 	}
 	return 0, nil

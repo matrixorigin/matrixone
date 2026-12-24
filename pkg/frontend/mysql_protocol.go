@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"golang.org/x/exp/slices"
@@ -234,7 +235,8 @@ type MysqlProtocolImpl struct {
 	ctx context.Context
 
 	//joint capability shared by the server and the client
-	capability uint32
+	capability           uint32
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -314,6 +316,8 @@ func (mp *MysqlProtocolImpl) SetU32(id PropertyID, v uint32) {
 	switch id {
 	case CONNID:
 		mp.connectionID = v
+	case CAPABILITY:
+		mp.SetCapability(v)
 	default:
 	}
 }
@@ -537,6 +541,12 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	return mp.capability
 }
 
+func (mp *MysqlProtocolImpl) GetCollationID() int {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	return mp.collationID
+}
+
 func (mp *MysqlProtocolImpl) SetCapability(cap uint32) {
 	mp.m.Lock()
 	defer mp.m.Unlock()
@@ -606,7 +616,7 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 	mp.resetStats()
 }
 
-func resolveSessionPacketSize(ctx context.Context, ses *Session) (int, error) {
+func resolveSessionPacketSize(ctx context.Context, ses *Session) (int64, error) {
 	value, err := ses.GetSessionSysVar("max_allowed_packet")
 	if err != nil {
 		return 0, err
@@ -615,18 +625,28 @@ func resolveSessionPacketSize(ctx context.Context, ses *Session) (int, error) {
 	if !ok {
 		return 0, moerr.NewInternalErrorf(ctx, "invalid max_allowed_packet value %T", value)
 	}
-	return int(size), nil
+	return size, nil
 }
 
-func (mp *MysqlProtocolImpl) applySessionPacketSize(size int) {
-	if mp.tcpConn != nil {
-		mp.tcpConn.allowedPacketSize = size
+func (mp *MysqlProtocolImpl) applySessionPacketSize(size int64) {
+	if mp.tcpConn != nil && size > 0 {
+		mp.tcpConn.allowedPacketSize.Store(size)
 	}
 }
 
 // Reset implements the MysqlWriter interface.
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
+	var limit int64
+	if ses != nil {
+		value, _ := ses.GetSessionSysVar("max_allowed_packet")
+		limit, _ = value.(int64)
+	}
+	mp.resetWithPacketLimit(ses, limit)
+}
+
+func (mp *MysqlProtocolImpl) resetWithPacketLimit(ses *Session, limit int64) {
 	mp.ResetStatistics()
+	mp.applySessionPacketSize(limit)
 	mp.SetSession(ses)
 }
 
@@ -1068,7 +1088,7 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 				var val string
 				switch length {
 				case 0:
-					val = "0d 00:00:00"
+					val = "00:00:00"
 				case 8, 12:
 					pos, val, ok = mp.readTime(data, pos, length)
 					if !ok {
@@ -1158,13 +1178,11 @@ func (mp *MysqlProtocolImpl) readTime(data []byte, pos int, length uint8) (int, 
 		return 0, "", false
 	}
 	pos = tmpPos
-	if day > 0 {
-		retStr += fmt.Sprintf("%dd ", day)
-	}
 	if pos+3 > len(data) { //nolint:typecheck
 		return 0, "", false
 	}
-	hour := data[pos]
+	// The wire splits TIME into days and hours. SQL TIME uses total hours.
+	hour := uint64(day)*24 + uint64(data[pos])
 	pos++
 	minute := data[pos]
 	pos++
@@ -1568,16 +1586,16 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, ses *Session)
 
 		ses.Debugf(ctx, "authenticate user 2")
 
-		//TO Check password
-		if CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
-			ses.Debugf(ctx, "check password succeeded")
+		if !CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
+			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+		}
+		ses.Debugf(ctx, "check password succeeded")
+		// AuthenticateUser already installed the account snapshot used for
+		// login policy checks. Only the bootstrap user skips that step.
+		if ses.GetSessionSysVars() == nil {
 			bh := ses.GetBackgroundExec(ctx)
 			defer bh.Close()
-			if err = ses.InitSystemVariables(ctx, bh); err != nil {
-				return err
-			}
-		} else {
-			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+			return ses.InitSystemVariables(ctx, bh)
 		}
 	} else {
 		ses.Debugf(ctx, "skip authenticate user")
@@ -1654,6 +1672,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 
@@ -2100,12 +2119,10 @@ func (mp *MysqlProtocolImpl) makeOKPayload(affectedRows, lastInsertId uint64, st
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
+	// MySQL net_send_ok length-encodes nonempty info in both modes.
+	// Retain the existing empty-packet layout for negotiated capabilities.
+	if message != "" || mp.capability&CLIENT_SESSION_TRACK == 0 {
 		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
 	}
 	return data[:pos]
 }
@@ -2123,12 +2140,9 @@ func (mp *MysqlProtocolImpl) makeOKPayloadWithEof(affectedRows, lastInsertId uin
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
-		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
+	if mp.capability&CLIENT_SESSION_TRACK == 0 {
+		// An EOF-framed OK uses string<EOF> for info. Empty info has no bytes.
+		return append(data[:pos], message...)
 	}
 	return data[:pos]
 }
@@ -2231,7 +2245,7 @@ func (mp *MysqlProtocolImpl) SendEOFPacketIf(warnings, status uint16) error {
 func (mp *MysqlProtocolImpl) sendEOFOrOkPacket(warnings, status uint16) error {
 	//If the CLIENT_DEPRECATE_EOF client capabilities flag is set, OK_Packet; else EOF_Packet.
 	if mp.capability&CLIENT_DEPRECATE_EOF != 0 {
-		return mp.sendOKPacketWithEof(0, 0, status, 0, "")
+		return mp.sendOKPacketWithEof(0, 0, status, warnings, "")
 	} else {
 		return mp.sendEOFPacket(warnings, status)
 	}
@@ -2270,16 +2284,31 @@ func setCharacter(column *MysqlColumn) {
 	}
 }
 
+// Keep valid aliases (up to 256 characters) intact. Generated expression
+// labels can be as long as the query and overflow mysqlnd's metadata buffer.
+// Limit those labels to MySQL's 255-byte display prefix on the wire only.
+func wireColumnLabel(s string) string {
+	if len(s) <= 256 || (len(s) <= 256*utf8.UTFMax && utf8.RuneCountInString(s) <= 256) {
+		return s
+	}
+	end := 255
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 // make the column information with the format of column definition41
 func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, cmd int) []byte {
+	name, orgName := wireColumnLabel(column.Name()), wireColumnLabel(column.OrgName())
 	space := HeaderOffset + 8*9 + //lenenc bytes of 8 fields
 		21 + //fixed-length fields
 		3 + // catalog "def"
 		len(column.Schema()) +
 		len(column.Table()) +
 		len(column.OrgTable()) +
-		len(column.Name()) +
-		len(column.OrgName()) +
+		len(name) +
+		len(orgName) +
 		len(column.DefaultValue()) +
 		100 // for safe
 
@@ -2299,10 +2328,10 @@ func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, 
 	pos = mp.writeStringLenEnc(data, pos, column.OrgTable())
 
 	//lenenc_str     name
-	pos = mp.writeStringLenEnc(data, pos, column.Name())
+	pos = mp.writeStringLenEnc(data, pos, name)
 
 	//lenenc_str     org_name
-	pos = mp.writeStringLenEnc(data, pos, column.OrgName())
+	pos = mp.writeStringLenEnc(data, pos, orgName)
 
 	//lenenc_int     length of fixed-length fields [0c]
 	pos = mp.io.WriteUint8(data, pos, 0x0c)
@@ -3928,7 +3957,7 @@ func (mp *MysqlProtocolImpl) sendResultSet(ctx context.Context, set ResultSet, c
 
 	//If the CLIENT_DEPRECATE_EOF client capabilities flag is set, OK_Packet; else EOF_Packet.
 	if mp.capability&CLIENT_DEPRECATE_EOF != 0 {
-		err := mp.sendOKPacketWithEof(0, 0, extendStatus(status), 0, "")
+		err := mp.sendOKPacketWithEof(0, 0, extendStatus(status), warnings, "")
 		if err != nil {
 			return err
 		}

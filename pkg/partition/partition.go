@@ -283,6 +283,19 @@ func arrayOrderEqual[T types.ArrayElement](left, right []byte) bool {
 // elements, including differently encoded positive and negative zero.
 func PartitionForOrder(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector) []int64 {
 	switch vec.GetType().Oid {
+	case types.T_any:
+		if !vec.IsNullOnlyAny() {
+			return Partition(sels, diffs, partitions, vec)
+		}
+		// All rows are peers for this key. Keep boundaries from earlier keys.
+		partitions = partitions[:0]
+		for i := range sels {
+			if i == 0 || diffs[i] {
+				diffs[i] = true
+				partitions = append(partitions, int64(i))
+			}
+		}
+		return partitions
 	case types.T_float32:
 		return floatOrderPartition(sels, diffs, partitions, vec, types.Float32OrderAscCompare)
 	case types.T_float64:

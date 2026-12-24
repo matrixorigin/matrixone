@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -384,6 +385,69 @@ func (d *releaseTrackingData) Retain() {
 func (d *releaseTrackingData) Release() {
 	d.Data.Release()
 	d.outstanding.Add(-1)
+}
+
+func TestPointCharSharesDecodeWithoutAliasing(t *testing.T) {
+	ctx := context.Background()
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := fileservice.NewS3FS(ctx,
+		fileservice.ObjectStorageArguments{Name: "point-char", Endpoint: "disk", Bucket: t.TempDir()},
+		fileservice.CacheConfig{MemoryCapacity: &capacity}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+	typs := []types.Type{types.T_int32.ToType(), types.New(types.T_char, 120, 0)}
+	input := batch.NewWithSize(2)
+	defer input.Clean(mp)
+	input.Vecs[0], input.Vecs[1] = vector.NewVec(typs[0]), vector.NewVec(typs[1])
+	for i := 0; i < 512; i++ {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(i), false, mp))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(fmt.Sprintf("%0120d", i)), false, mp))
+	}
+	input.SetRowCount(512)
+	id := objectio.NewObjectid()
+	name := objectio.BuildObjectNameWithObjectID(&id)
+	writer, err := objectio.NewObjectWriter(name, fs, 0, []uint16{0, 1}, nil)
+	require.NoError(t, err)
+	_, err = writer.Write(input)
+	require.NoError(t, err)
+	blocks, err := writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	loc := objectio.BuildLocation(name, blocks[0].GetExtent(), 512, 0)
+	fs.FlushCache(ctx)
+	// Hold the first reader open while pressure prevents normal admission.
+	fileservice.SetMemoryCachePressureTargetPercentByOwner(t.Name(), 1, time.Now().Add(time.Minute))
+	defer fileservice.ClearMemoryCachePressureTargetByOwner(t.Name())
+	cols := []uint16{0, 1}
+	policy := fileservice.Policy(fileservice.SkipFullFilePreloads)
+	first, _, err := readColumnsData(ctx, cols, typs, fs, loc, nil, mp, policy, objectio.ShareScopedDecodedColumn)
+	require.NoError(t, err)
+	defer first.Release()
+	require.False(t, first.Entries[0].ShareDecoded)
+	require.True(t, first.Entries[1].ShareDecoded)
+	require.Greater(t, first.Entries[1].CachedDataSize, int64(capacity)/100)
+	// Without the scoped option the same read must decode the payload again.
+	controlCtx, control := perfcounter.WithScanReadStats(ctx)
+	ordinary, _, err := readColumnsData(controlCtx, cols, typs, fs, loc, nil, mp, policy)
+	require.NoError(t, err)
+	ordinary.Release()
+	require.GreaterOrEqual(t, int64(control.Load(perfcounter.DecompressedBytes)), first.Entries[1].CachedDataSize)
+	dst := []*vector.Vector{vector.NewVec(typs[0]), vector.NewVec(typs[1])}
+	defer dst[0].Free(mp)
+	defer dst[1].Free(mp)
+	readCtx, stats := perfcounter.WithScanReadStats(ctx)
+	mask, _, err := LoadColumnsDataInto(readCtx, cols, typs, fs, loc, dst, []int64{37}, nil, mp, policy)
+	require.NoError(t, err)
+	mask.Release()
+	require.Less(t, int64(stats.Load(perfcounter.DecompressedBytes)), first.Entries[1].CachedDataSize)
+	require.Equal(t, int32(37), vector.MustFixedColWithTypeCheck[int32](dst[0])[0])
+	require.Equal(t, fmt.Sprintf("%0120d", 37), string(dst[1].GetBytesAt(0)))
+	dst[1].GetBytesAt(0)[0] = 'X'
+	check := vector.NewVec(typs[1])
+	defer check.Free(mp)
+	require.NoError(t, objectio.CopyCachedVectorRows(check, first.Entries[1].CachedData, []int64{37}, mp))
+	require.Equal(t, fmt.Sprintf("%0120d", 37), string(check.GetBytesAt(0)))
 }
 
 func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {

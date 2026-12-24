@@ -206,6 +206,12 @@ func (opts StatementOption) WithIndexBackfillOpt(database string, opt *plan.Alte
 	return opts
 }
 
+// WithCTASPopulation marks the internal INSERT that populates a CREATE TABLE ... AS SELECT target.
+func (opts StatementOption) WithCTASPopulation() StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{Purpose: InternalInsertCTAS}
+	return opts
+}
+
 func (opts StatementOption) InternalInsertOptions() *InternalInsertOptions {
 	return opts.internalInsertOptions
 }
@@ -521,12 +527,14 @@ func (opts StatementOption) WithDisableDropIncrStatement() StatementOption {
 	return opts
 }
 
-func (opts StatementOption) KeepAutoIncrement() uint64 {
-	return opts.keepAutoIncrement
+func (opts StatementOption) KeepAutoIncrement() (uint64, uint32) {
+	return opts.keepAutoIncrement, opts.keepAutoIncrementEpoch
 }
 
-func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
-	opts.keepAutoIncrement = keep
+// The original catalog row is gone by the time the replacement is created.
+func (opts StatementOption) WithKeepAutoIncrement(tableID uint64, epoch uint32) StatementOption {
+	opts.keepAutoIncrement = tableID
+	opts.keepAutoIncrementEpoch = epoch
 	return opts
 }
 
@@ -667,13 +675,13 @@ func (opts StatementOption) GeneratedDecimalRepairGuard() func(*plan.AlterTable,
 	return opts.generatedDecimalRepairGuard
 }
 
-func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
-	opts.generatedDecimalCheck = check
+func (opts StatementOption) WithCatalogCheck(check *CatalogCheck) StatementOption {
+	opts.catalogCheck = check
 	return opts
 }
 
-func (opts StatementOption) GeneratedDecimalCheck() *GeneratedDecimalCheck {
-	return opts.generatedDecimalCheck
+func (opts StatementOption) CatalogCheck() *CatalogCheck {
+	return opts.catalogCheck
 }
 
 // WithLowerCaseTableNames overrides parsing for physical catalog identifiers.

@@ -1487,8 +1487,8 @@ EXECUTE check_idx;
 
 
 -- =====================================================
--- 测试场景 26: 错误场景 - 尝试更新主键列
--- 测试点：验证不允许更新主键列的限制
+-- 测试场景 26: 更新主键列
+-- 测试点：验证主键更新与原键复用
 -- =====================================================
 DROP TABLE IF EXISTS indup_err_01;
 CREATE TABLE indup_err_01(
@@ -1499,18 +1499,18 @@ CREATE TABLE indup_err_01(
 
 INSERT INTO indup_err_01 VALUES (1, 'first', 100);
 
--- 测试 26.1: 尝试更新单列主键（应该报错）
+-- 测试 26.1: 尝试更新单列主键
 INSERT INTO indup_err_01 VALUES (1, 'updated', 200) 
 ON DUPLICATE KEY UPDATE id = id + 10, name = VALUES(name);
 
--- 测试 26.2: 尝试使用 VALUES() 更新主键（应该报错）
+-- 测试 26.2: 尝试使用 VALUES() 更新主键
 INSERT INTO indup_err_01 VALUES (1, 'updated', 300) 
 ON DUPLICATE KEY UPDATE id = VALUES(id);
 
 
 -- =====================================================
--- 测试场景 27: 错误场景 - 尝试更新唯一键列
--- 测试点：验证不允许更新唯一键列的限制
+-- 测试场景 27: 更新并复用唯一键
+-- 测试点：验证基表与唯一索引中的旧键和新键一致
 -- =====================================================
 DROP TABLE IF EXISTS indup_err_02;
 CREATE TABLE indup_err_02(
@@ -1527,20 +1527,24 @@ PREPARE check_idx FROM @idxsql;
 INSERT INTO indup_err_02 VALUES (1, 'user@example.com', 'user1');
 EXECUTE check_idx;
 
--- 测试 27.1: 尝试更新唯一键列（应该报错）
+-- 测试 27.1: 更新唯一键并检查旧键已移除
 INSERT INTO indup_err_02 VALUES (2, 'user@example.com', 'user2') 
 ON DUPLICATE KEY UPDATE email = 'newemail@example.com', name = VALUES(name);
 EXECUTE check_idx;
+SELECT id, email, name FROM indup_err_02 ORDER BY id;
+SELECT id, email, name FROM indup_err_02 FORCE INDEX (uk_email_27) WHERE email IN ('user@example.com', 'newemail@example.com') ORDER BY id;
 
--- 测试 27.2: 尝试使用 VALUES() 更新唯一键列（应该报错）
+-- 测试 27.2: 复用释放的唯一键并检查两行
 INSERT INTO indup_err_02 VALUES (3, 'user@example.com', 'user3') 
 ON DUPLICATE KEY UPDATE email = VALUES(email);
 EXECUTE check_idx;
+SELECT id, email, name FROM indup_err_02 ORDER BY id;
+SELECT id, email, name FROM indup_err_02 FORCE INDEX (uk_email_27) WHERE email IN ('user@example.com', 'newemail@example.com') ORDER BY id;
 
 
 -- =====================================================
--- 测试场景 28: 错误场景 - 尝试更新复合主键的任一列
--- 测试点：验证复合主键的任何列都不能更新
+-- 测试场景 28: 更新复合主键的任一列
+-- 测试点：验证复合主键的各列可更新
 -- =====================================================
 DROP TABLE IF EXISTS indup_err_03;
 CREATE TABLE indup_err_03(
@@ -1552,22 +1556,22 @@ CREATE TABLE indup_err_03(
 
 INSERT INTO indup_err_03 VALUES (1, 2, 'test');
 
--- 测试 28.1: 尝试更新复合主键的第一列（应该报错）
+-- 测试 28.1: 尝试更新复合主键的第一列
 INSERT INTO indup_err_03 VALUES (1, 2, 'updated') 
 ON DUPLICATE KEY UPDATE col1 = col1 + 1, col3 = VALUES(col3);
 
--- 测试 28.2: 尝试更新复合主键的第二列（应该报错）
+-- 测试 28.2: 尝试更新复合主键的第二列
 INSERT INTO indup_err_03 VALUES (1, 2, 'updated') 
 ON DUPLICATE KEY UPDATE col2 = col2 + 1, col3 = VALUES(col3);
 
--- 测试 28.3: 尝试同时更新复合主键的两列（应该报错）
+-- 测试 28.3: 尝试同时更新复合主键的两列
 INSERT INTO indup_err_03 VALUES (1, 2, 'updated') 
 ON DUPLICATE KEY UPDATE col1 = VALUES(col1), col2 = VALUES(col2);
 
 
 -- =====================================================
--- 测试场景 29: 错误场景 - 尝试更新复合唯一键的任一列
--- 测试点：验证复合唯一键的任何列都不能更新
+-- 测试场景 29: 更新并复用复合唯一键
+-- 测试点：验证各键列更新后基表与唯一索引一致
 -- =====================================================
 DROP TABLE IF EXISTS indup_err_04;
 CREATE TABLE indup_err_04(
@@ -1585,25 +1589,38 @@ PREPARE check_idx FROM @idxsql;
 INSERT INTO indup_err_04 VALUES (1, 'a', 'b', 100);
 EXECUTE check_idx;
 
--- 测试 29.1: 尝试更新复合唯一键的第一列（应该报错）
+-- 测试 29.1: 更新复合唯一键的第一列
 INSERT INTO indup_err_04 VALUES (2, 'a', 'b', 200) 
 ON DUPLICATE KEY UPDATE col1 = 'updated', value = VALUES(value);
 EXECUTE check_idx;
+SELECT id, col1, col2, value FROM indup_err_04 ORDER BY id;
+SELECT id, col1, col2, value FROM indup_err_04 FORCE INDEX (uk_cols_29) WHERE col1 IN ('a', 'updated') AND col2 IN ('b', 'changed') ORDER BY id;
 
--- 测试 29.2: 尝试更新复合唯一键的第二列（应该报错）
+-- 测试 29.2: 复用原复合键
 INSERT INTO indup_err_04 VALUES (3, 'a', 'b', 300) 
 ON DUPLICATE KEY UPDATE col2 = 'updated', value = VALUES(value);
 EXECUTE check_idx;
+SELECT id, col1, col2, value FROM indup_err_04 ORDER BY id;
+SELECT id, col1, col2, value FROM indup_err_04 FORCE INDEX (uk_cols_29) WHERE col1 IN ('a', 'updated') AND col2 IN ('b', 'changed') ORDER BY id;
 
--- 测试 29.3: 尝试同时更新复合唯一键的两列（应该报错）
+-- 测试 29.3: 使用 VALUES() 更新复合唯一键
 INSERT INTO indup_err_04 VALUES (4, 'a', 'b', 400) 
 ON DUPLICATE KEY UPDATE col1 = VALUES(col1), col2 = VALUES(col2);
 EXECUTE check_idx;
+SELECT id, col1, col2, value FROM indup_err_04 ORDER BY id;
+SELECT id, col1, col2, value FROM indup_err_04 FORCE INDEX (uk_cols_29) WHERE col1 IN ('a', 'updated') AND col2 IN ('b', 'changed') ORDER BY id;
+
+-- 测试 29.4: 更新复合键的第二列并保留另一行
+INSERT INTO indup_err_04 VALUES (5, 'a', 'b', 500)
+ON DUPLICATE KEY UPDATE col2 = 'changed', value = VALUES(value);
+EXECUTE check_idx;
+SELECT id, col1, col2, value FROM indup_err_04 ORDER BY id;
+SELECT id, col1, col2, value FROM indup_err_04 FORCE INDEX (uk_cols_29) WHERE col1 IN ('a', 'updated') AND col2 IN ('b', 'changed') ORDER BY id;
 
 
 -- =====================================================
--- 测试场景 30: 错误场景 - 主键+唯一键，尝试更新任一键列
--- 测试点：验证有多个约束时，所有键列都不能更新
+-- 测试场景 30: 主键移动与唯一键更新
+-- 测试点：主键移动后检查唯一索引与基表一致性
 -- =====================================================
 DROP TABLE IF EXISTS indup_err_05;
 CREATE TABLE indup_err_05(
@@ -1621,20 +1638,24 @@ PREPARE check_idx FROM @idxsql;
 INSERT INTO indup_err_05 VALUES (1, 'user@example.com', 'user1', 100);
 EXECUTE check_idx;
 
--- 测试 30.1: 主键冲突时尝试更新主键（应该报错）
+-- 测试 30.1: 主键冲突时尝试更新主键
 INSERT INTO indup_err_05 VALUES (1, 'other@example.com', 'user2', 200) 
 ON DUPLICATE KEY UPDATE id = id + 10;
 EXECUTE check_idx;
 
--- 测试 30.2: 唯一键冲突但主键不冲突时尝试更新唯一键（应该报错）
+-- 测试 30.2: 唯一键冲突但主键不冲突时更新唯一键
 INSERT INTO indup_err_05 VALUES (2, 'user@example.com', 'user3', 300) 
 ON DUPLICATE KEY UPDATE email = 'new@example.com';
 EXECUTE check_idx;
+SELECT id, email, name, value FROM indup_err_05 ORDER BY id;
+SELECT id, email, name, value FROM indup_err_05 FORCE INDEX (uk_email_30) WHERE email IN ('user@example.com', 'new@example.com') ORDER BY id;
 
--- 测试 30.3: 冲突时尝试同时更新主键和唯一键（应该报错）
+-- 测试 30.3: 原主键已释放，插入新行
 INSERT INTO indup_err_05 VALUES (1, 'test@example.com', 'user4', 400) 
 ON DUPLICATE KEY UPDATE id = id + 10, email = VALUES(email);
 EXECUTE check_idx;
+SELECT id, email, name, value FROM indup_err_05 ORDER BY id;
+SELECT id, email, name, value FROM indup_err_05 FORCE INDEX (uk_email_30) WHERE email IN ('user@example.com', 'new@example.com') ORDER BY id;
 
 
 -- =====================================================

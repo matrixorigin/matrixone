@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -1214,6 +1215,43 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 				require.False(t, hasJoinType(query, plan.Node_MARK))
 			}
 		})
+	}
+}
+
+func TestScalarUnionProjectsAfterCorrelation(t *testing.T) {
+	for _, op := range []string{"union all", "union"} {
+		for _, comparison := range []string{"<", "="} {
+			t.Run(op+comparison, func(t *testing.T) {
+				arm := "select cast(r.r_name as signed) from tpch.region r where r.r_regionkey" + comparison + "n.n_regionkey"
+				sql := "select (" + arm + " " + op + " " + arm + " and r.r_regionkey>100) from tpch.nation n where n.n_regionkey=2"
+				logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+				require.NoError(t, err)
+				query := logical.GetQuery()
+				foundSet := false
+				for id := range reachablePlanNodes(query) {
+					node := query.Nodes[id]
+					if !isSetOperation(node.NodeType) {
+						continue
+					}
+					foundSet = true
+					for _, child := range node.Children {
+						// Each arm must depend on the outer input before it
+						// produces values, even for an equality correlation.
+						arm := &plan.Query{Nodes: query.Nodes, Steps: []int32{child}}
+						hasDomain := false
+						for input := range reachablePlanNodes(arm) {
+							scan := query.Nodes[input]
+							if scan.NodeType == plan.Node_TABLE_SCAN && scan.GetTableDef().GetName() == "nation" {
+								hasDomain = true
+								break
+							}
+						}
+						require.True(t, hasDomain, "arm %d evaluates CAST without outer parameters", child)
+					}
+				}
+				require.True(t, foundSet)
+			})
+		}
 	}
 }
 
@@ -2490,6 +2528,44 @@ func TestIndependentDeepNotExists(t *testing.T) {
 			_, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsIntegerStrings(t *testing.T) {
+	const sql = `select count(*) from tpch.nation a
+		where a.n_regionkey = 60003 or (a.n_regionkey = 0 and exists (
+			select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey and %s
+			and not exists (select 1 from tpch.nation c where c.n_name = a.n_name and %s)
+		))`
+	for _, tc := range []struct {
+		name, middle, inner string
+		reject              bool
+	}{
+		{"middle", "b.r_regionkey = '60003'", "c.n_regionkey = 60003", false},
+		{"inner", "b.r_regionkey = 60003", "c.n_regionkey = '60003'", false},
+		{"both", "b.r_regionkey = '60003'", "c.n_regionkey = '60003'", false},
+		{"commuted_limits", "'9223372036854775807' = b.r_regionkey", "'-9223372036854775808' = c.n_regionkey", false},
+		{"out_of_range", "b.r_regionkey = '9223372036854775808'", "c.n_regionkey = 1", true},
+		{"invalid", "b.r_regionkey = 1", "c.n_regionkey = '1x'", true},
+		{"computed", "b.r_regionkey = 1", "c.n_regionkey = concat('6000', '3')", true},
+		{"explicit", "b.r_regionkey = 1", "c.n_regionkey = cast('1' as bigint)", true},
+		{"mixed", "b.r_regionkey = '1'", "c.n_regionkey = '1' and c.n_nationkey = b.n_nationkey", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			// Match BIGINT columns built from DDL, including their display metadata.
+			for table, column := range map[string]string{"nation": "n_regionkey", "nation2": "r_regionkey"} {
+				col := setDeepExistenceTestColumnType(t, ctx, table, column, types.T_int64)
+				col.Typ.Width, col.Typ.Scale = 64, -1
+			}
+			result, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx, fmt.Sprintf(sql, tc.middle, tc.inner), false)
+			if tc.reject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, result.GetQuery())
 		})
 	}
 }

@@ -357,8 +357,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashKey = sourceOp.(*minus.Minus).HashKey
 		op.SetInfo(&info)
 		return op
-	case vm.IntersectAll:
+	case vm.IntersectAll, vm.MinusAll:
 		op := intersectall.NewArgument()
+		op.Except = sourceOp.(*intersectall.IntersectAll).Except
 		op.HashKey = sourceOp.(*intersectall.IntersectAll).HashKey
 		op.SetInfo(&info)
 		return op
@@ -862,13 +863,16 @@ func constructMergeblock(eng engine.Engine, node *plan.Node) *mergeblock.MergeBl
 
 func constructLockOp(node *plan.Node, eng engine.Engine) (*lockop.LockOp, error) {
 	arg := lockop.NewArgumentByEngine(eng)
-	for _, target := range node.LockTargets {
+	for i, target := range node.LockTargets {
 		partitionColPos := int32(-1)
 		if target.HasPartitionCol {
 			partitionColPos = target.PartitionColIdxInBat
 		}
 		typ := plan2.MakeTypeByPlan2Type(target.PrimaryColTyp)
 		arg.AddLockTargetWithMode(target.GetTableId(), target.GetObjRef(), target.GetMode(), target.GetPrimaryColIdxInBat(), typ, partitionColPos, target.GetRefreshTsIdxInBat(), target.GetLockRows(), target.GetLockTableAtTheEnd())
+		if target.ForShare {
+			arg.MarkForShare(i)
+		}
 		if target.RequireExactRows {
 			arg.RequireExactRows(target.TableId)
 		}
@@ -1458,7 +1462,9 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 		if (node.OnDuplicateAction == plan.Node_FAIL || node.OnDuplicateAction == plan.Node_IGNORE) && len(node.DedupJoinCtx.OldColList) > 0 {
 			arg.DelColIdx = node.DedupJoinCtx.OldColList[0].ColPos
 			if len(node.DedupJoinCtx.OldColList) > 1 {
-				arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				if arg.DedupBuildKeepLast {
+					arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				}
 				arg.DedupDeleteKeepColIdxList = dedupDeleteKeepColIdxList(node)
 			}
 		}
@@ -1580,7 +1586,7 @@ func constructFill(node *plan.Node) *fill.Fill {
 	return arg
 }
 
-func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Process) *timewin.TimeWin {
+func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Process, groupConcatMaxLen uint64) *timewin.TimeWin {
 	// The planner addresses this operator's output through the same layout,
 	// so derive both from BuildTimeWindowLayout rather than re-deriving here.
 	layout := plan2.BuildTimeWindowLayout(node)
@@ -1593,7 +1599,7 @@ func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Proce
 		// Every slot the layout hands out must get an aggregate, or the
 		// operator's columns stop matching the positions the planner projects.
 		e := f.F.Args[0]
-		args, cfg := constructAggregateConfig(f.F, proc)
+		args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 		aggregationExpressions = append(
 			aggregationExpressions,
 			aggexec.MakeAggFunctionExpression(functionID, isDistinct, args, cfg))
@@ -1632,7 +1638,7 @@ func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Proce
 		resetTimeWindowTsColRef(endExpr)
 		arg.EndExpr = endExpr
 	}
-	arg.TsType = node.Timestamp.Typ
+	arg.TsType = plan2.TimeWindowBoundaryType(node.Timestamp.Typ)
 	return arg
 }
 
@@ -1656,7 +1662,7 @@ func resetTimeWindowTsColRef(expr *plan.Expr) {
 	}
 }
 
-func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) *window.Window {
+func constructWindow(_ context.Context, node *plan.Node, proc *process.Process, groupConcatMaxLen uint64) *window.Window {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.WinSpecList))
 
 	for i, expr := range node.WinSpecList {
@@ -1665,7 +1671,7 @@ func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) 
 		functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
 		configType := f.F.AggConfigType
-		args, cfg := constructAggregateConfig(f.F, proc)
+		args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 		aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
 			functionID, isDistinct, args, cfg, configType)
 	}
@@ -1695,7 +1701,7 @@ func constructSample(node *plan.Node, outputRowCount bool) *sample.Sample {
 	panic("only support sample by rows / percent now.")
 }
 
-func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *group.Group {
+func constructGroup(node *plan.Node, needEval bool, proc *process.Process, groupConcatMaxLen uint64) *group.Group {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.AggList))
 	for i, expr := range node.AggList {
 		if f, ok := expr.Expr.(*plan.Expr_F); ok {
@@ -1703,7 +1709,7 @@ func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *grou
 			functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
 
 			configType := f.F.AggConfigType
-			args, cfg := constructAggregateConfig(f.F, proc)
+			args, cfg := constructAggregateConfig(f.F, proc, groupConcatMaxLen)
 
 			aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
 				functionID, isDistinct, args, cfg, configType)
@@ -1720,7 +1726,7 @@ func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *grou
 	return arg
 }
 
-func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.Expr, []byte) {
+func constructAggregateConfig(f *plan.Function, proc *process.Process, groupConcatMaxLen uint64) ([]*plan.Expr, []byte) {
 	args := f.Args
 	switch f.Func.ObjName {
 	case plan2.NameGroupConcat:
@@ -1733,15 +1739,16 @@ func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.
 			panic(moerr.NewInternalErrorNoCtxf(
 				"group_concat_max_len has invalid value %v", value))
 		}
+		limit := max(uint64(maxLen), groupConcatMaxLen)
 		if f.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return args, aggexec.EncodeGroupConcatOrderedConfig(f.AggConfig, uint64(maxLen))
+			return args, aggexec.EncodeGroupConcatOrderedConfig(f.AggConfig, limit)
 		}
 		separator := ","
 		if len(args) > 1 {
 			separator = evaluateAggregateConfigString(proc, args[len(args)-1])
 			args = args[:len(args)-1]
 		}
-		return args, aggexec.EncodeGroupConcatConfig(separator, uint64(maxLen))
+		return args, aggexec.EncodeGroupConcatConfig(separator, limit)
 
 	case plan2.NameClusterCenters:
 		if len(args) > 1 {

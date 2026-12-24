@@ -223,6 +223,16 @@ func triggerStatementPlanCompiledFault(ctx context.Context, queryPlan *plan.Plan
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var txnOperator = c.proc.GetTxnOperator()
+	// Ordinary INSERT never discards a generated ID. Avoid tracking its
+	// input vectors and scanning its final batches for conflict outcomes.
+	switch stmt := c.stmt.(type) {
+	case *tree.Insert:
+		c.proc.SetTrackConflictIDs(len(stmt.OnDuplicateUpdate) != 0)
+	case *tree.Replace, *tree.Execute, nil:
+		c.proc.SetTrackConflictIDs(true)
+	default:
+		c.proc.SetTrackConflictIDs(false)
+	}
 	if g := c.publishedView; g != nil {
 		if !g.ready || g.started {
 			return nil, moerr.NewInternalError(c.proc.Ctx, "published view execution is single use")
@@ -278,12 +288,13 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.Release()
 		}
 	}()
+	succeeded := false
 	defer func() {
 		if runC != nil {
 			// runOnce joins its local scopes and their remote senders before it
 			// returns. Do not cancel unrelated SQL in the same transaction just
 			// to publish this attempt's diagnostics.
-			runC.finishWarnings(true)
+			runC.finishRunWarnings(succeeded)
 			runC.restoreWarningBindings()
 		}
 	}()
@@ -417,6 +428,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			if c.resultSink != nil || hadWarnings {
 				panicErr = errors.Join(panicErr, c.cancelAndWaitRunningSQL(&attemptRemoteWait))
 			}
+			if runC != nil {
+				panicErr = runC.proc.GroupConcatAttempt().FinishWrites(execTopContext, panicErr)
+			}
 			panicErr = joinAllocationLifecycleErrors(panicErr, finishAllocationAttempt())
 			err = abortSinkAttempt(panicErr)
 			finishCurrentAttempt(false)
@@ -426,6 +440,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var carriedPreRunWall time.Duration
 	resetStatsInfoPreRun(stats, isInExecutor)
 	for {
+		if runC.proc.IsDataWrite() && hasGroupConcat(runC.pn.GetQuery().GetNodes()) {
+			runC.proc.BeginGroupConcatAttempt()
+		}
 		expressionCount := runC.pn.GetQuery().GetWarningExpressionCount()
 		if expressionCount > 0 || runC.needsWriteWarnings() {
 			batch := runC.ensureWarningBatch()
@@ -484,12 +501,16 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 				err = runC.proc.GetQueryContextError()
 			}
 			if err == nil {
+				err = runC.proc.GroupConcatCutError()
+			}
+			if err == nil {
 				if runC.anal != nil {
 					runC.anal.retryTimes = retryTimes
 				}
 				break
 			}
 		}
+		err = runC.proc.GroupConcatAttempt().FinishWrites(execTopContext, err)
 		var smaller *importDOPRetryError
 		if c.publishedView == nil && errors.As(err, &smaller) {
 			if finishErr := finishAllocationAttempt(); finishErr != nil {
@@ -666,15 +687,29 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseStart = time.Time{}
 		coordinatorPhaseBase = 0
 	}
-	queryResult.AffectRows = runC.getAffectedRows()
-	if runC.odkuResult != nil {
-		queryResult.AffectRows, err = runC.odkuResult.result()
+	// Any subsequent failure (including Adjust, analysis or SealAttempt)
+	// must release staged outputs without publishing them.
+	writes := runC.proc.GroupConcatAttempt()
+	defer func() {
 		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
+		}
+	}()
+	queryResult.AffectRows = runC.getAffectedRows()
+	if runC.updateChanged != nil {
+		queryResult.SetUpdateRows(queryResult.AffectRows, runC.updateChanged.Load(), runC.clientFoundRows)
+	}
+	if runC.odkuResult != nil {
+		var rows util2.ODKURows
+		rows, err = runC.odkuResult.result()
+		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
 			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
 			err = abortSinkAttempt(err)
 			finishCurrentAttempt(false)
 			return nil, err
 		}
+		queryResult.SetODKURows(rows, runC.clientFoundRows)
 	}
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&
@@ -689,6 +724,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	if txnOperator != nil {
 		err = txnOperator.GetWorkspace().Adjust(writeOffset)
 		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
 			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
 			err = abortSinkAttempt(err)
 			finishCurrentAttempt(false)
@@ -701,8 +737,36 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	// outcome. The panic defer above remains the single terminal owner until
 	// this call returns.
 	c.AnalyzeExecPlan(runC, queryResult, stats, isExplainPhyPlan, option)
+	// Validate and close the allocation account before irreversible writer
+	// publication. Staged writers are joined immediately afterward, while their
+	// counters and terminal wait are still merged into the live analyzers before
+	// resourceRecorder.finishAttempt takes its final snapshot.
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		err = writes.FinishWrites(execTopContext, err)
+		err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
 	if terminalErr := finishAllocationAttempt(); terminalErr != nil {
-		err = joinAllocationLifecycleErrors(err, terminalErr)
+		err = writes.FinishWrites(execTopContext, terminalErr)
+		err = joinAllocationLifecycleErrors(terminalErr, err)
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		err = writes.FinishWrites(execTopContext, err)
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
+	if err = writes.FinishWrites(execTopContext, nil); err != nil {
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
+	if err = runC.proc.GetQueryContextError(); err != nil {
 		err = abortSinkAttempt(err)
 		finishCurrentAttempt(false)
 		return nil, err
@@ -732,7 +796,11 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		c.refreshExplainPhyPlanBuffer(runC, queryResult, option)
 	}
 
-	return queryResult, err
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		return nil, err
+	}
+	succeeded = true
+	return queryResult, nil
 }
 
 func releaseRetryCompile(c *Compile) {
@@ -949,7 +1017,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration, sequenceBase
 	// value from the rolled-back attempt win the new attempt's result, and
 	// restore the LAST_INSERT_ID this statement started with until the retry
 	// generates a replacement value.
-	c.proc.SetStatementLastInsertID(0)
+	c.proc.ResetStatementInsertIDs()
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
 	c.proc.Sequence().Restore(sequenceBaseline)
 	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
@@ -1014,6 +1082,7 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
 	runC.resultSink = c.resultSink
 	runC.clientFoundRows = c.clientFoundRows
+	runC.preparedGroupConcatMaxLen = c.preparedGroupConcatMaxLen
 	runC.lowerCaseTableNames = c.lowerCaseTableNames
 	runC.generatedDecimalReconcile = c.generatedDecimalReconcile
 	runC.generatedDecimalRepairGuard = c.generatedDecimalRepairGuard

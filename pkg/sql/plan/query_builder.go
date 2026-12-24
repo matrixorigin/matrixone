@@ -2017,6 +2017,11 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 	case plan.Node_TIME_WINDOW:
 		timeTag := node.BindingTags[0]
+		groupTag := node.BindingTags[1]
+
+		for _, expr := range node.FilterList {
+			increaseRefCnt(expr, 1, colRefCnt)
+		}
 
 		// Decide what survives before touching colRefCnt: a `_wstart`/`_wend`
 		// entry of AggList is a column reference to its own {timeTag, k}, so
@@ -2148,11 +2153,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(globalRef)
 
 				typ := expr.Typ
-				if isBoundary, _ := isTimeWindowBoundary(expr); isBoundary {
-					typ = node.Timestamp.Typ
-					// NULL timestamps do not form a window, so every emitted
-					// boundary is a concrete timestamp.
-					typ.NotNullable = true
+				if isBoundary, name := isTimeWindowBoundary(expr); isBoundary {
+					typ = timeWindowColumnType(TimeWindowBoundaryType(node.Timestamp.Typ), name)
 				} else {
 					typ.NotNullable =
 						exprProvenNotNullableFromInputs(expr, childProjList)
@@ -2174,7 +2176,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// selectable next to the window's aggregates. The operator always
 		// evaluates them to find its boundaries, so only their output is
 		// optional.
-		groupTag := node.BindingTags[1]
 		for p, slot := range layout.PartitionSlot {
 			if partitionSrc[p] < 0 {
 				continue
@@ -2200,6 +2201,33 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 					},
 				},
 			})
+		}
+
+		if len(node.FilterList) > 0 {
+			outputMap := make(map[[2]int32][2]int32, len(newToOld)+len(layout.PartitionSlot))
+			for k, oldIdx := range newToOld {
+				slot := layout.Slot[k]
+				if slot == TimeWindowSlotNone {
+					continue
+				}
+				outputMap[[2]int32{timeTag, oldIdx}] = [2]int32{0, slot}
+			}
+			for p, slot := range layout.PartitionSlot {
+				if partitionSrc[p] < 0 {
+					continue
+				}
+				outputMap[[2]int32{groupTag, partitionSrc[p]}] = [2]int32{0, slot}
+			}
+
+			remapInfo.tip = "FilterList"
+			for idx, expr := range node.FilterList {
+				increaseRefCnt(expr, -1, colRefCnt)
+				remapInfo.srcExprIdx = idx
+				err = builder.remapColRefForExpr(expr, outputMap, &remapInfo)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 
 	case plan.Node_WINDOW:
@@ -2739,7 +2767,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if !keepKeys && colRefCnt[globalRef] == 0 {
+			// A publication projection has just one required expression
+			// (NEXTVAL or its cast). Plain key columns have already proved
+			// uniqueness and need not be copied to the spillable source.
+			if colRefCnt[globalRef] == 0 && (!keepKeys || (node.ExtraOptions == SequencePublication && expr.GetCol() != nil)) {
 				continue
 			}
 
@@ -3142,12 +3173,15 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			})
 		}
 
-	case plan.Node_PRE_INSERT_UK:
-		actions := node.PreInsertUkCtx.GetOdkuActions()
-		if actions == nil {
-			return nil, moerr.NewNotSupported(builder.GetContext(), "ODKU requires the ordered action operator")
+	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
+		exprs := node.ProjectList
+		if node.NodeType == plan.Node_PRE_INSERT_UK {
+			actions := node.PreInsertUkCtx.GetOdkuActions()
+			if actions == nil {
+				return nil, moerr.NewNotSupported(builder.GetContext(), "ODKU requires the ordered action operator")
+			}
+			exprs = append(append([]*plan.Expr{}, node.ProjectList...), odkuSourceExpressions(actions)...)
 		}
-		exprs := append(append([]*plan.Expr{}, node.ProjectList...), odkuSourceExpressions(actions)...)
 		for _, expr := range exprs {
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
@@ -3612,17 +3646,74 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	subCtxList := make([]*BindContext, selectStmtLength)
 	var projectLength int
 	var nodeID int32
+	var storageOrders []groupingSetStorageOrder
+	initialHiddenResultLen := hiddenResultLen
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.existenceOnly = existenceOnly
 		subCtx.numericProjectionTypes = setProjectionTypes
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		savedIsForUpdate := builder.isForUpdate
-		if slt, ok := sltStmt.(*tree.Select); ok {
-			nodeID, err = builder.bindSelect(slt, subCtx, isRoot)
-		} else {
-			nodeID, err = builder.bindSelect(&tree.Select{Select: sltStmt}, subCtx, isRoot)
+		slt, ok := sltStmt.(*tree.Select)
+		if !ok {
+			slt = &tree.Select{Select: sltStmt}
 		}
+		var branchOrders *groupingSetBranchOrders
+		if groupingOrderResolve != nil {
+			branchOrders = &groupingSetBranchOrders{hiddenCount: initialHiddenResultLen}
+			branchOrders.prepare = func(binder *ProjectionBinder, visible int) map[int]bool {
+				if idx == 0 {
+					storageOrders = builder.groupingSetStorageOrders(binder.ctx, astOrderBy, groupingOrderResolve, visible, distinct)
+					if !distinct {
+						for _, order := range storageOrders {
+							if !order.existing && !order.materialized {
+								groupingOrderResolve.hiddenIdx[order.index] = hiddenResultLen
+								hiddenResultLen++
+							}
+						}
+					}
+				}
+				// Reserve the original hidden positions without binding a
+				// duplicate scalar expression or its qualified operands.
+				var skip map[int]bool
+				for _, order := range storageOrders {
+					if order.existing && order.materialized {
+						if skip == nil {
+							skip = make(map[int]bool)
+						}
+						skip[visible+groupingOrderResolve.hiddenIdx[order.index]] = true
+					}
+				}
+				return skip
+			}
+			branchOrders.bind = func(binder *ProjectionBinder, width int) (map[int32]int32, error) {
+				visible := width - initialHiddenResultLen
+				if len(storageOrders) == 0 {
+					return nil, nil
+				}
+				rawGroups := make(map[int32]int32)
+				payloads := make(map[int32]int32)
+				var materializedOrders []groupingSetStorageOrder
+				if distinct {
+					materializedOrders = storageOrders
+				} else {
+					if err := builder.bindGroupingSetStorageOrders(binder, astOrderBy, groupingOrderResolve, storageOrders, visible, rawGroups, payloads); err != nil {
+						return nil, err
+					}
+					for _, order := range storageOrders {
+						if order.materialized {
+							materializedOrders = append(materializedOrders, order)
+						}
+					}
+				}
+				err := builder.bindGroupingSetRawStorage(binder.ctx, materializedOrders, rawGroups, payloads)
+				if idx == 0 {
+					hiddenResultLen += len(binder.ctx.mysqlSpecialRawProjectPositions)
+				}
+				return payloads, err
+			}
+		}
+		nodeID, err = builder.bindSelectWithGroupingOrder(slt, subCtx, isRoot, branchOrders)
 		builder.isForUpdate = savedIsForUpdate
 		if err != nil {
 			return 0, err
@@ -3902,16 +3993,41 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	ctx.groupTag = builder.genNewBindTag()
 	ctx.aggregateTag = builder.genNewBindTag()
 	ctx.projectTag = builder.genNewBindTag()
-	for i, v := range ctx.headings {
-		ctx.aliasMap[v] = &aliasItem{
-			idx: int32(i),
-		}
-		ctx.aliasFrequency[v]++
-		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
-	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
 	if reuseUnionInput {
 		setOutputProjectList = builder.qry.Nodes[reusedOutputID].ProjectList
+	}
+	// Determine the star-expanded visible width before exposing ORDER BY names.
+	// Appended branch sort keys are internal projections, even when their
+	// display headings coincide with a visible column or alias.
+	resultLen := len(setOutputProjectList)
+	if hiddenResultLen > resultLen {
+		return 0, moerr.NewInternalError(builder.GetContext(), "hidden UNION result length exceeds project length")
+	}
+	resultLen -= hiddenResultLen
+	for i, heading := range ctx.headings {
+		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = heading
+		if i >= resultLen {
+			continue
+		}
+		name := heading
+		if groupingOrderResolve != nil {
+			name = sqlcompat.ToLower(heading)
+		}
+		ctx.aliasMap[name] = &aliasItem{idx: int32(i)}
+		ctx.aliasFrequency[name]++
+	}
+	if groupingOrderResolve != nil && !distinct {
+		// The branch distinguishes explicit aliases from display headings and
+		// records their positions after star expansion. Preserve that precedence
+		// and frequency while exposing only references to materialized values.
+		branchCtx := subCtxList[0]
+		for name, alias := range branchCtx.aliasMap {
+			if alias.idx >= 0 && int(alias.idx) < resultLen {
+				ctx.aliasMap[name] = &aliasItem{idx: alias.idx}
+				ctx.aliasFrequency[name] = branchCtx.aliasFrequency[name]
+			}
+		}
 	}
 	for i, expr := range setOutputProjectList {
 		ctx.projects = append(ctx.projects, &plan.Expr{
@@ -3956,6 +4072,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			ctx.setMySQLSpecialOrderType(int32(colIdx), candidate)
 		}
 	}
+	if groupingOrderResolve != nil && distinct {
+		ctx.mysqlSpecialRawProjectPositions = maps.Clone(subCtxList[0].mysqlSpecialRawProjectPositions)
+	}
 	// Set membership owns row equality even when the parent only counts rows.
 	// Carry the logical ENUM ordinal before later projection binding so its
 	// physical equality key does not depend on what the parent selects.
@@ -3976,14 +4095,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	havingBinder := NewHavingBinder(builder, ctx)
 	projectionBinder := NewProjectionBinder(builder, ctx, havingBinder)
 
-	// Track the original number of columns before ORDER BY binding
-	// ORDER BY may add new expressions to ctx.projects, but these should not be in the final output
-	resultLen := len(ctx.projects)
-	if hiddenResultLen > resultLen {
-		return 0, moerr.NewInternalError(builder.GetContext(), "hidden UNION result length exceeds project length")
-	}
-	resultLen -= hiddenResultLen
-
 	// bind orderBy BEFORE creating PROJECT node, so that any new expressions
 	// added to ctx.projects by ORDER BY are included in the PROJECT node
 	var orderBys []*plan.OrderBySpec
@@ -3993,6 +4104,13 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// ORDER BY so ordinary expressions use the same projected-column-only
 		// rules as a non-rewritten SELECT DISTINCT.
 		ctx.isDistinct = distinct
+		var distinctBranchOrderBinder *OrderBinder
+		if groupingOrderResolve != nil && distinct {
+			branchCtx := subCtxList[0]
+			branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
+			distinctBranchOrderBinder = NewOrderBinder(branchProjectionBinder, nil)
+			distinctBranchOrderBinder.visibleProjects = resultLen
+		}
 		orderBinder := NewOrderBinder(projectionBinder, nil)
 		orderBys = make([]*plan.OrderBySpec, 0, len(astOrderBy))
 
@@ -4001,8 +4119,37 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				continue
 			}
 
+			var storageOrder *groupingSetStorageOrder
+			for i := range storageOrders {
+				if storageOrders[i].index == oi {
+					storageOrder = &storageOrders[i]
+					break
+				}
+			}
 			var expr *plan.Expr
 			switch {
+			case storageOrder != nil && storageOrder.rawExpr != nil &&
+				(storageOrder.materialized || groupingOrderResolve.bindDistinct[oi]):
+				// Bind the scalar key to materialized values, including any raw shadows.
+				// GROUPING and direct aggregate operands retain their visible slots;
+				// a volatile visible alias is evaluated only in its branch.
+				branchCtx := subCtxList[0]
+				branchFields := branchCtx.projectByAst
+				branchCtx.projectByAst = branchFields[:min(resultLen, len(branchFields))]
+				binder := newMaterializedOrderBinder(NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx)), !distinct)
+				binder.groupingOrder = true
+				branchExpr, bindErr := binder.BindExpr(storageOrder.rawExpr, 0, true)
+				branchCtx.projectByAst = branchFields
+				if bindErr != nil {
+					if bindErr == errDistinctOrderNotProjected {
+						return 0, moerr.NewSyntaxError(builder.GetContext(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+					}
+					return 0, bindErr
+				}
+				expr, bindErr = remapGroupingSetDistinctOrderExpr(builder.GetContext(), branchExpr, branchCtx, ctx, resultLen, true)
+				if bindErr != nil {
+					return 0, bindErr
+				}
 			case groupingOrderResolve != nil && oi < len(groupingOrderResolve.hiddenIdx) && groupingOrderResolve.hiddenIdx[oi] >= 0:
 				// Reference to a hidden grouping-set sort key. Hidden projections
 				// occupy the star-expanded projection tail [resultLen, projectLen);
@@ -4027,7 +4174,13 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				branchCtx := subCtxList[0]
 				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
 				branchOrderBinder := NewOrderBinder(branchProjectionBinder, nil)
+				// Rebinding must also exclude hidden fields from bare-name
+				// ambiguity checks against the branch's select list.
+				branchFields := branchCtx.projectByAst
+				branchCtx.projectByAst = branchFields[:min(resultLen, len(branchFields))]
+				branchOrderBinder.visibleProjects = resultLen
 				branchExpr, bindErr := branchOrderBinder.BindExpr(groupingOrderResolve.visibleExpr[oi])
+				branchCtx.projectByAst = branchFields
 				if bindErr != nil {
 					return 0, bindErr
 				}
@@ -4056,7 +4209,29 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if qualifyErr != nil {
 					return 0, qualifyErr
 				}
+				// As in OrderBinder, a fresh GROUP_CONCAT sort expression may
+				// reuse an exact visible expression. Match after source qualification
+				// and before binding, which would allocate another aggregate slot.
+				usesGroupConcat, bound := orderGroupConcatUsage(qualifiedOrderExpr, branchCtx.groupConcatByExpr)
+				if usesGroupConcat && !bound {
+					for _, field := range branchCtx.projectByAst {
+						if field.pos >= 0 && int(field.pos) < resultLen && orderExprEqual(qualifiedOrderExpr, field.ast) {
+							expr = GetColExpr(ctx.projects[field.pos].Typ, ctx.projectTag, field.pos)
+							break
+						}
+					}
+					if expr != nil {
+						break
+					}
+				}
 				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
+				if usesGroupConcat {
+					// Only directly projected aggregates can be read from the UNION.
+					// The regular projection binder can reuse those slots when a fresh
+					// sort operand has identical aggregate syntax. The remapper still
+					// enforces visibility of every operand, including GROUPING().
+					branchProjectionBinder.orderAggregates = branchCtx.directGroupConcatOrderSlots(resultLen)
+				}
 				branchExpr, bindErr := branchProjectionBinder.BindExpr(qualifiedOrderExpr, 0, true)
 				if bindErr != nil {
 					return 0, bindErr
@@ -4071,6 +4246,37 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				)
 				if bindErr != nil {
 					return 0, bindErr
+				}
+			case groupingOrderResolve != nil && distinct:
+				// Bind ordinary DISTINCT sort keys with the original source scope.
+				// The UNION headings alone cannot distinguish explicit aliases
+				// from source columns, including source columns omitted from the
+				// select list. OrderBinder enforces the original clause precedence.
+				branchCtx := subCtxList[0]
+				// Bind only those operand occurrences whose typed scalar
+				// contract consumes storage through their raw shadows.
+				sortExpr := order.Expr
+				if storageOrder != nil && storageOrder.rawExpr != nil {
+					sortExpr = storageOrder.rawExpr
+				}
+				expr, err = distinctBranchOrderBinder.BindExpr(sortExpr)
+				if err != nil {
+					return 0, err
+				}
+				// The bound expression reads materialized branch projections.
+				// Keep scalar operations intact and redirect only those references
+				// to the corresponding visible UNION outputs.
+				err = visitPlanExprTree(expr, func(e *plan.Expr) error {
+					if col := e.GetCol(); col != nil {
+						if col.RelPos != branchCtx.projectTag || col.ColPos < 0 || int(col.ColPos) >= resultLen+hiddenResultLen {
+							return moerr.NewInternalError(builder.GetContext(), "DISTINCT grouping order expression escaped visible projection")
+						}
+						*e = *GetColExpr(ctx.projects[col.ColPos].Typ, ctx.projectTag, col.ColPos)
+					}
+					return nil
+				})
+				if err != nil {
+					return 0, err
 				}
 			default:
 				// On the grouping-set path a positional ORDER BY may only address
@@ -4126,7 +4332,10 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// materialized after duplicate elimination below. Non-DISTINCT queries keep
 	// their hidden grouping sort keys in this initial PROJECT.
 	if distinct {
-		ctx.projects = ctx.projects[:resultLen]
+		// Retained storage shadows are payloads with the same equality key
+		// as their visible column. distinctGroupKeys excludes them from the
+		// tuple used for duplicate elimination.
+		ctx.projects = ctx.projects[:resultLen+hiddenResultLen]
 	}
 	projectList := ctx.projects
 	lastNodeID = builder.appendNode(&plan.Node{
@@ -4138,8 +4347,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	// append DISTINCT node (whole-result de-duplication for SELECT DISTINCT over a
 	// grouping-set UNION ALL). Placed after PROJECT and before SORT, mirroring the
-	// ordinary select path; the grouping-set DISTINCT path adds no hidden order
-	// key, so PROJECT emits exactly the resultLen visible columns being de-duped.
+	// ordinary select path. The PROJECT emits the resultLen visible columns
+	// being de-duped, followed by any equality-neutral storage shadows.
 	// Each grouping-set branch materializes grouping NULLs before UNION ALL while
 	// its grouping provenance is still available. This final aggregate therefore
 	// sees ordinary values and performs one global visible-tuple de-duplication.
@@ -4728,7 +4937,18 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 	return nil
 }
 
-func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool) (nodeID int32, err error) {
+func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool) (int32, error) {
+	return builder.bindSelectWithGroupingOrder(stmt, ctx, isRoot, nil)
+}
+
+func (builder *QueryBuilder) bindSelectWithGroupingOrder(
+	stmt *tree.Select, ctx *BindContext, isRoot bool,
+	branchOrders *groupingSetBranchOrders,
+) (nodeID int32, err error) {
+	ctx.queryBlockOwner = ctx
+	if ctx.bindingRecurStmt() && ctx.cteState.recursiveRefQueryBlock == nil {
+		ctx.cteState.recursiveRefQueryBlock = ctx
+	}
 	if scope := builder.showMetadata; scope != nil && stmt == scope.base {
 		first := len(builder.qry.Nodes)
 		defer func() {
@@ -4839,7 +5059,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	selectLockMode := lockpb.LockMode_Exclusive
 	if effectiveSelectLockInfo != nil {
 		switch effectiveSelectLockInfo.LockType {
-		case tree.SelectLockForUpdate, tree.SelectLockForShare:
+		case tree.SelectLockForUpdate, tree.SelectLockForUpdateSkipLocked, tree.SelectLockForShare:
 			builder.isForUpdate = true
 			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare {
 				selectLockMode = lockpb.LockMode_Shared
@@ -5005,6 +5225,17 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		); err != nil {
 			return
 		}
+		if effectiveSelectLockInfo != nil && effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateSkipLocked {
+			if lockNode == nil || len(lockNode.LockTargets) != 1 || astLimit != nil || lockNode.LockTargets[0].HasPartitionCol {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target without LIMIT")
+			}
+			lockNode.ExtraOptions = LockSkipLocked
+			lockNode.LockTargets[0].RequireExactRows = true
+			lockNode.LockTargets[0].LockTableAtTheEnd = false
+		}
+		if boundTimeWindowGroupBy != nil {
+			setTimeWindowBoundaryType(ctx, TimeWindowBoundaryType(boundTimeWindowGroupBy.Typ))
+		}
 		if selectClause.Having != nil {
 			rollupFilter = selectClause.Having.RollupHaving
 		}
@@ -5020,8 +5251,19 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// bind SELECT clause (Projection List)
 	projectionBinder = NewProjectionBinder(builder, ctx, havingBinder)
-	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
+	if resultLen, notCacheable, err = builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, branchOrders); err != nil {
 		return
+	}
+	var groupingPayloads map[int32]int32
+	if branchOrders != nil {
+		groupingPayloads, err = branchOrders.bind(projectionBinder, resultLen)
+		if err != nil {
+			return
+		}
+		for _, project := range ctx.projects[resultLen:] {
+			notCacheable = notCacheable || detectedExprWhetherTimeRelated(project, builder)
+		}
+		resultLen = len(ctx.projects)
 	}
 	// SHOW defines its own columns. Its internal SELECT must not expose catalog origins.
 	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT && builder.showMetadata == nil {
@@ -5045,7 +5287,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
-	// bind TIME WINDOW
+	// bind ORDER BY clause
+	var boundOrderBys []*plan.OrderBySpec
+	if astOrderBy != nil {
+		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
+			return
+		}
+	}
+
+	// ORDER BY can introduce additional aggregates. Bind FILL once, after
+	// all time-window result columns are known.
 	var fillType plan.Node_FillType
 	var fillVals, fillCols []*Expr
 	var interval, sliding, ts, wEnd *Expr
@@ -5058,14 +5309,6 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			boundTimeWindowGroupBy,
 			helpFunc,
 		); err != nil {
-			return
-		}
-	}
-
-	// bind ORDER BY clause
-	var boundOrderBys []*plan.OrderBySpec
-	if astOrderBy != nil {
-		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
 	}
@@ -5094,7 +5337,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		// sample can ignore these check because it supports the sql like 'select a, b, sample(c) from t group by a' whose b is not in group by clause.
 		if (len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0) && len(projectionBinder.boundCols) > 0 {
 			if !builder.mysqlCompatible {
-				return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "column %q must appear in the GROUP BY clause or be used in an aggregate function", projectionBinder.boundCols[0])
+				return 0, moerr.NewUngroupedColumn(builder.GetContext(), projectionBinder.boundCols[0], len(ctx.groups) != 0)
 			}
 
 			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
@@ -5122,13 +5365,18 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	// A predicate on a time-window result must see the final filled rows.
+	var windowHaving []*plan.Expr
+	if astTimeWindow != nil {
+		boundHavingList, windowHaving = splitWindowDependentHavingFilters(boundHavingList, ctx.timeTag)
+	}
 	// append AGG node or SAMPLE node
 	if ctx.sampleFunc.hasSampleFunc {
 		if nodeID, err = builder.appendSampleNode(ctx, nodeID, boundHavingList); err != nil {
 			return
 		}
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
-		if nodeID, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
+		if nodeID, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter, groupingPayloads); err != nil {
 			return
 		}
 	}
@@ -5149,6 +5397,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	if len(windowHaving) > 0 {
+		for i, cond := range windowHaving {
+			if nodeID, windowHaving[i], err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+				return
+			}
+		}
+		nodeID = builder.appendRowBoundFilter(ctx, nodeID, windowHaving, nil)
+	}
 	// append WINDOW node
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
@@ -5187,9 +5443,27 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	var rowFilter *plan.Expr
+	if havingBinder != nil && havingBinder.rowAlias != nil {
+		pos := havingBinder.rowAlias.idx
+		if len(ctx.aggregates) != 0 || len(ctx.windows) != 0 || ctx.sampleFunc.hasSampleFunc {
+			return 0, moerr.NewUngroupedColumn(builder.GetContext(), ctx.headings[pos], false)
+		}
+		// Refer to the projected slot rather than evaluating the alias twice.
+		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
+		if types.T(value.Typ.Id).IsDecimal() {
+			// Preserve small nonzero values without a floating-point conversion.
+			rowFilter, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "!=", []*plan.Expr{value, makePlan2Int64ConstExprWithType(0)})
+		} else {
+			rowFilter, err = makePlan2CastExpr(builder.GetContext(), value, plan.Type{Id: int32(types.T_bool)})
+		}
+		if err != nil {
+			return
+		}
+	}
 	resultSourceTag := ctx.projectTag
 	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
-		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
+		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
 		boundCountExpr, boundOffsetExpr, rankOption,
 	)
 	if deferScalarProjection {
@@ -5236,6 +5510,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			ctx.projects = project.ProjectList
 		}
 
+		if rowFilter != nil {
+			nodeID = builder.appendWhereNode(ctx, nodeID, []*plan.Expr{rowFilter}, notCacheable)
+		}
+
 		// append DISTINCT node
 		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
@@ -5268,7 +5546,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// append result PROJECT node
 	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
-		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot)
+		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot && !ctx.normalizeGroupingSetDistinct)
 	} else {
 		ctx.results = ctx.projects
 	}
@@ -7123,7 +7401,9 @@ func (builder *QueryBuilder) bindSelectClause(
 	// bind HAVING clause
 	havingBinder = NewHavingBinder(builder, ctx)
 	if clause.Having != nil {
-		if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
+		if alias := rowHavingAlias(ctx, clause, selectList, astTimeWindow != nil); alias != nil {
+			havingBinder.rowAlias = alias
+		} else if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
 			return
 		}
 	}
@@ -7139,7 +7419,7 @@ func (builder *QueryBuilder) bindWhere(
 	nodeID int32,
 	allowDeepNotExists bool,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
-	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
+	convertedExpr := normalizeSqlAutoIsNullPredicate(builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr))
 	previous := ctx.deepNotExistsCandidates
 	if allowDeepNotExists {
 		ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
@@ -7147,6 +7427,10 @@ func (builder *QueryBuilder) bindWhere(
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	candidates := ctx.deepNotExistsCandidates
 	ctx.deepNotExistsCandidates = previous
+	if err != nil {
+		return
+	}
+	whereList, notCacheable, err = builder.rewriteSqlAutoIsNull(convertedExpr, whereList, nodeID)
 	if err != nil {
 		return
 	}
@@ -7189,6 +7473,297 @@ func (builder *QueryBuilder) bindWhere(
 
 	newNodeID = nodeID
 	return
+}
+
+// sqlAutoIsNullVariableName is the MySQL session system variable that enables
+// the rewrite implemented by rewriteSqlAutoIsNull.
+const sqlAutoIsNullVariableName = "sql_auto_is_null"
+
+// rewriteSqlAutoIsNull implements the MySQL sql_auto_is_null contract as
+// evidenced by MySQL's own regression suite (mysql-test suite
+// engines/funcs/r/ai_sql_auto_is_null.result and r/odbc.result):
+//
+//   - With sql_auto_is_null = 1, a query whose whole WHERE clause is exactly
+//     `<AUTO_INCREMENT column> IS NULL` is rewritten to
+//     `<AUTO_INCREMENT column> = last_insert_id()`, returning the row
+//     generated by this session's most recent successful INSERT. For a
+//     multi-row INSERT that is the row holding the first generated value,
+//     following LAST_INSERT_ID() semantics.
+//   - Composite predicates (`id IS NULL AND b = 2`), HAVING, the SELECT list
+//     and LEFT-JOIN null-extended references are never rewritten; they keep
+//     plain IS NULL semantics, exactly as MySQL's tests show.
+//   - With sql_auto_is_null = 0 nothing is rewritten.
+//
+// matchedSqlAutoIsNull reports that the WHERE clause matched the whole-clause
+// shape on an AUTO_INCREMENT column regardless of the variable value. Such
+// statements are always plan-cache-rejected: the rewrite decision depends on
+// a session variable, so a cached plan would freeze whichever flag value
+// built the plan first and SET toggling the flag would silently reuse the
+// stale decision. The rewritten comparison keeps last_insert_id() a volatile
+// runtime function, so prepared plans still evaluate the session value
+// fresh on every execution.
+func (builder *QueryBuilder) rewriteSqlAutoIsNull(
+	whereAst tree.Expr,
+	boundFilters []*plan.Expr,
+	fromNodeID int32,
+) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	// Parentheses are surface syntax: MySQL resolves
+	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
+	// rewrites it, so the shape gate unwraps them before matching.
+	for {
+		paren, ok := whereAst.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		whereAst = paren.Expr
+	}
+	if !sqlAutoIsNullWholeClauseExpr(whereAst) || len(boundFilters) != 1 {
+		return boundFilters, false, nil
+	}
+	isNullFn := boundFilters[0].GetF()
+	if isNullFn == nil || isNullFn.Func == nil || isNullFn.Func.ObjName != "isnull" ||
+		len(isNullFn.Args) != 1 || isNullFn.Args[0].GetCol() == nil {
+		return boundFilters, false, nil
+	}
+	colExpr := isNullFn.Args[0]
+	// Typ.AutoIncr marks the table's AUTO_INCREMENT column. The bound type
+	// keeps the declared column nullability, so the null-extended side of an
+	// outer join must be excluded structurally below.
+	if !colExpr.Typ.AutoIncr || !colExpr.Typ.NotNullable {
+		return boundFilters, false, nil
+	}
+	// MySQL gates the sql_auto_is_null rewrite on the IS NULL argument being
+	// a FIELD_ITEM (Item_func_isnull::fix_fields, item_cmpfunc.cc): a column
+	// reference that resolves through a mergeable derived table or view
+	// binding is an Item_view_ref (REF_ITEM) there, never a FIELD_ITEM, so
+	// every outer derived/view reference keeps plain IS NULL semantics
+	// (review 5693247633). Only a raw base-table binding stays eligible.
+	if !builder.sqlAutoIsNullBaseFieldRef(fromNodeID, colExpr.GetCol()) {
+		return boundFilters, false, nil
+	}
+	if builder.colRefOnOuterJoinNullSide(fromNodeID, colExpr.GetCol()) {
+		// References reached through the null-extended side of an outer join
+		// never participate in the rewrite: per MySQL's odbc.result they keep
+		// plain IS NULL semantics and select the null-extended join rows.
+		return boundFilters, false, nil
+	}
+	// The statement matched the MySQL `WHERE <auto_incr> IS NULL` shape.
+	// Unless the session enables the rewrite, plain IS NULL semantics keep
+	// applying, but the statement still must not enter the plan cache.
+	// Optimization can remove the filter and projection under ORDER BY.
+	// Preserve the dependency on the final query step as well.
+	builder.hasUntrackedSessionDependency = true
+	value, resolveErr := builder.compCtx.ResolveVariable(sqlAutoIsNullVariableName, true, false)
+	if resolveErr != nil || !sqlAutoIsNullEnabled(value) {
+		return boundFilters, true, nil
+	}
+	lastInsertID, bindErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "last_insert_id", nil)
+	if bindErr != nil {
+		return nil, false, bindErr
+	}
+	eqExpr, bindErr := BindFuncExprImplByPlanExpr(
+		builder.GetContext(), "=", []*plan.Expr{DeepCopyExpr(colExpr), lastInsertID})
+	if bindErr != nil {
+		return nil, false, bindErr
+	}
+	return []*plan.Expr{eqExpr}, true, nil
+}
+
+// MySQL folds NOT around a null test before applying sql_auto_is_null.
+func normalizeSqlAutoIsNullPredicate(where tree.Expr) tree.Expr {
+	expr := where
+	negated := false
+	for {
+		switch test := expr.(type) {
+		case *tree.ParenExpr:
+			expr = test.Expr
+		case *tree.NotExpr:
+			negated = !negated
+			expr = test.Expr
+		case *tree.IsNotNullExpr:
+			if negated {
+				return tree.NewIsNullExpr(test.Expr)
+			}
+			return where
+		case *tree.IsNullExpr:
+			if !negated {
+				return test
+			}
+			return where
+		default:
+			return where
+		}
+	}
+}
+
+// sqlAutoIsNullWholeClauseExpr reports whether the already paren-unwrapped
+// whole-WHERE expression can carry the sql_auto_is_null rewrite. MySQL
+// resolves the one-argument builtin ISNULL(x) to the same comparison
+// predicate as x IS NULL (Item_func_isnull, item_create.cc, with the
+// compatibility rewrite in item_cmpfunc.cc), so the whole-clause shape is
+// exactly the IS NULL expression or the builtin function call with a single
+// argument. Every other shape - qualified or user-defined functions, zero-
+// or multi-argument calls, composite predicates - stays out. The argument
+// itself keeps being judged by the bound-filter checks below, which retain
+// every existing eligibility guard (raw base-table AUTO_INCREMENT field,
+// outer-join null-side exclusion, session variable).
+func sqlAutoIsNullWholeClauseExpr(whereAst tree.Expr) bool {
+	switch expr := whereAst.(type) {
+	case *tree.IsNullExpr:
+		return true
+	case *tree.FuncExpr:
+		return len(expr.Exprs) == 1 &&
+			expr.FuncName != nil && expr.FuncName.Compare() == "isnull"
+	default:
+		return false
+	}
+}
+
+// sqlAutoIsNullEnabled interprets a resolved sql_auto_is_null value. Boolean
+// system variables surface through more than one Go type depending on the
+// resolving path (session store, compatibility cast, protocol text), so the
+// accepted set stays explicit: any unknown representation disables the
+// rewrite rather than guessing. A nil value comes from contexts that do not
+// carry the variable (for example background sessions); the registered
+// default of sql_auto_is_null is 0.
+func sqlAutoIsNullEnabled(value interface{}) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int:
+		return v != 0
+	case int8:
+		return v != 0
+	case int16:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint:
+		return v != 0
+	case uint8:
+		return v != 0
+	case uint16:
+		return v != 0
+	case uint32:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float32:
+		return v != 0
+	case float64:
+		return v != 0
+	case string:
+		switch strings.ToLower(v) {
+		case "1", "on", "true":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// colOnOuterJoinNullSide reports whether the bound column's tag belongs to a
+// relation that an outer join in the FROM tree rooted at fromNodeID
+// null-extends. RIGHT joins are already rewritten to LEFT before WHERE
+// binding, so the right children of LEFT joins are the
+// ordinary null-extended sides; a FULL OUTER join null-extends both sides.
+func (builder *QueryBuilder) colOnOuterJoinNullSide(fromNodeID int32, tag int32) bool {
+	tags := make(map[int32]struct{})
+	builder.collectOuterJoinNullSideTags(fromNodeID, tags)
+	_, ok := tags[tag]
+	return ok
+}
+
+func (builder *QueryBuilder) collectOuterJoinNullSideTags(nodeID int32, into map[int32]struct{}) {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+		return
+	}
+	node := builder.qry.Nodes[nodeID]
+	switch node.JoinType {
+	case plan.Node_LEFT:
+		if len(node.Children) == 2 {
+			builder.collectSqlAutoIsNullScopeTags(node.Children[1], into)
+		}
+	case plan.Node_OUTER:
+		for _, child := range node.Children {
+			builder.collectSqlAutoIsNullScopeTags(child, into)
+		}
+	}
+	for _, child := range node.Children {
+		builder.collectOuterJoinNullSideTags(child, into)
+	}
+}
+
+// collectSqlAutoIsNullScopeTags adds every binding tag registered under the
+// nodeID subtree; the sql_auto_is_null gate uses it to detect references that
+// reach a relation an outer join null-extends.
+func (builder *QueryBuilder) collectSqlAutoIsNullScopeTags(nodeID int32, into map[int32]struct{}) {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+		return
+	}
+	node := builder.qry.Nodes[nodeID]
+	for _, tag := range node.BindingTags {
+		into[tag] = struct{}{}
+	}
+	for _, child := range node.Children {
+		builder.collectSqlAutoIsNullScopeTags(child, into)
+	}
+}
+
+// colRefOnOuterJoinNullSide reports whether a bound reference reaches a
+// relation an outer join null-extends. Only bare raw bindings can reach this
+// check: sqlAutoIsNullBaseFieldRef already rejected every projected or
+// materialized binding as a REF_ITEM, so a direct tag match decides. A
+// null-extended reference keeps plain IS NULL semantics and selects the
+// join's null-extended rows, exactly the MySQL odbc.result contract.
+func (builder *QueryBuilder) colRefOnOuterJoinNullSide(fromNodeID int32, col *plan.ColRef) bool {
+	if col == nil {
+		return false
+	}
+	nullSideTags := make(map[int32]struct{})
+	builder.collectOuterJoinNullSideTags(fromNodeID, nullSideTags)
+	_, ok := nullSideTags[col.RelPos]
+	return ok
+}
+
+// sqlAutoIsNullRawScanNode mirrors the relation node types addBinding treats
+// as raw bindings; a reference landing on one is a plain column reference,
+// not a materialized block output.
+func sqlAutoIsNullRawScanNode(t plan.Node_NodeType) bool {
+	switch t {
+	case plan.Node_TABLE_SCAN, plan.Node_MATERIAL_SCAN, plan.Node_EXTERNAL_SCAN,
+		plan.Node_FUNCTION_SCAN, plan.Node_VALUE_SCAN, plan.Node_SINK_SCAN,
+		plan.Node_RECURSIVE_SCAN:
+		return true
+	}
+	return false
+}
+
+// sqlAutoIsNullBaseFieldRef reports whether the bound column reference lands
+// on a raw base-table binding: the MySQL FIELD_ITEM case. MySQL's
+// Item_func_isnull::fix_fields enters the sql_auto_is_null rewrite only when
+// args[0]->type() == FIELD_ITEM; a reference to a derived-table or view
+// column resolves to an Item_view_ref (REF_ITEM) even when the derived table
+// is mergeable, so every outer reference to a projected binding keeps plain
+// IS NULL semantics (review 5693247633).
+func (builder *QueryBuilder) sqlAutoIsNullBaseFieldRef(fromNodeID int32, col *plan.ColRef) bool {
+	if col == nil || fromNodeID < 0 || int(fromNodeID) >= len(builder.qry.Nodes) {
+		return false
+	}
+	node := builder.qry.Nodes[fromNodeID]
+	if slices.Contains(node.BindingTags, col.RelPos) {
+		return len(node.ProjectList) == 0 && sqlAutoIsNullRawScanNode(node.NodeType)
+	}
+	for _, child := range node.Children {
+		if builder.sqlAutoIsNullBaseFieldRef(child, col) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAccountConvertibleTable checks if a binding refers to statement_info or metric table.
@@ -7361,6 +7936,45 @@ func (builder *QueryBuilder) bindGroupBy(
 	return
 }
 
+// A bare HAVING alias in a non-aggregate SELECT refers to the projected
+// value. Keep source-column precedence and leave grouping and window
+// validation to the usual HAVING binder.
+func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.SelectExprs, timeWindow bool) *aliasItem {
+	if clause.GroupBy != nil || timeWindow || ctx.bindingRecurStmt() || ctx.queryPublication || ctx.existenceOnly || clause.Having.RollupHaving {
+		return nil
+	}
+	name, ok := unwrapParenExpr(clause.Having.Expr).(*tree.UnresolvedName)
+	if !ok || name.NumParts != 1 || name.Star {
+		return nil
+	}
+	key := name.ColName()
+	if _, source := ctx.bindingByCol[key]; source || ctx.aliasFrequency[key] != 1 {
+		return nil
+	}
+	alias := ctx.aliasMap[key]
+	if alias == nil || alias.astExpr == nil {
+		return nil
+	}
+	for _, item := range selects {
+		eligible := true
+		walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+			switch v := e.(type) {
+			case *tree.Subquery:
+				eligible = false
+			case *tree.FuncExpr:
+				if v.WindowSpec != nil || rollupWindowFuncMustBeMaterialized(v) {
+					eligible = false
+				}
+			}
+			return eligible
+		})
+		if !eligible {
+			return nil
+		}
+	}
+	return alias
+}
+
 func (builder *QueryBuilder) bindHaving(
 	ctx *BindContext,
 	clause *tree.Where,
@@ -7424,7 +8038,26 @@ func (builder *QueryBuilder) bindProjection(
 	selectList tree.SelectExprs,
 	notCacheable bool,
 ) (resultLen int, newNotCacheable bool, err error) {
-	if err = bindProjectionList(ctx, projectionBinder, selectList); err != nil {
+	return builder.bindProjectionWithGroupingOrders(ctx, projectionBinder, selectList, notCacheable, nil)
+}
+
+// groupingSetBranchOrders classifies the sort dependencies once the visible
+// projections are bound, then adds any needed storage payloads after binding
+// the remaining hidden keys.
+type groupingSetBranchOrders struct {
+	hiddenCount int
+	prepare     func(*ProjectionBinder, int) map[int]bool
+	bind        func(*ProjectionBinder, int) (map[int32]int32, error)
+}
+
+func (builder *QueryBuilder) bindProjectionWithGroupingOrders(
+	ctx *BindContext,
+	projectionBinder *ProjectionBinder,
+	selectList tree.SelectExprs,
+	notCacheable bool,
+	branchOrders *groupingSetBranchOrders,
+) (resultLen int, newNotCacheable bool, err error) {
+	if err = bindProjectionList(ctx, projectionBinder, selectList, branchOrders); err != nil {
 		return
 	}
 
@@ -7453,6 +8086,9 @@ func (builder *QueryBuilder) bindProjection(
 		}
 	}
 
+	if branchOrders != nil && branchOrders.hiddenCount == 0 {
+		branchOrders.prepare(projectionBinder, resultLen)
+	}
 	newNotCacheable = notCacheable
 	return
 }
@@ -7498,6 +8134,8 @@ func (builder *QueryBuilder) bindTimeWindow(
 			return
 		}
 	}
+	boundaryType := TimeWindowBoundaryType(ts.Typ)
+	setTimeWindowBoundaryType(ctx, boundaryType)
 
 	// Copy rather than alias the group expression: remapping walks OrderBy and
 	// GroupBy separately, and rewriting one shared pointer twice would resolve
@@ -7520,69 +8158,128 @@ func (builder *QueryBuilder) bindTimeWindow(
 		if tmp, err = projectionBinder.BindExpr(helpFunc.dateAdd, 0, true); err != nil {
 			return
 		}
-		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, ts.Typ); err != nil {
+		if wEnd, err = appendCastBeforeExpr(builder.GetContext(), tmp, boundaryType); err != nil {
 			return
 		}
 	}
 
-	if astTimeWindow.Fill != nil && astTimeWindow.Fill.Mode != tree.FillNone && astTimeWindow.Fill.Mode != tree.FillNull {
-		switch astTimeWindow.Fill.Mode {
-		case tree.FillPrev:
-			fillType = plan.Node_PREV
-		case tree.FillNext:
-			fillType = plan.Node_NEXT
-		case tree.FillValue:
-			fillType = plan.Node_VALUE
-		case tree.FillLinear:
-			fillType = plan.Node_LINEAR
-		}
+	if fillType, fillVals, fillCols, err = builder.bindTimeWindowFill(ctx, projectionBinder, astTimeWindow); err != nil {
+		return
+	}
+	return
+}
 
-		var v, castedExpr *Expr
+func (builder *QueryBuilder) bindTimeWindowFill(
+	ctx *BindContext,
+	projectionBinder *ProjectionBinder,
+	astTimeWindow *tree.TimeWindow,
+) (
+	fillType plan.Node_FillType,
+	fillVals, fillCols []*Expr,
+	err error,
+) {
+	if astTimeWindow == nil || astTimeWindow.Fill == nil ||
+		astTimeWindow.Fill.Mode == tree.FillNone || astTimeWindow.Fill.Mode == tree.FillNull {
+		return
+	}
+
+	switch astTimeWindow.Fill.Mode {
+	case tree.FillPrev:
+		fillType = plan.Node_PREV
+	case tree.FillNext:
+		fillType = plan.Node_NEXT
+	case tree.FillValue:
+		fillType = plan.Node_VALUE
+	case tree.FillLinear:
+		fillType = plan.Node_LINEAR
+	}
+
+	var v, castedExpr *Expr
+	if astTimeWindow.Fill.Val != nil {
+		if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			return
+		}
+	}
+
+	for _, t := range ctx.times {
+		if isTimeWindowFillBoundary(t) {
+			continue
+		}
 		if astTimeWindow.Fill.Val != nil {
-			if v, err = projectionBinder.BindExpr(astTimeWindow.Fill.Val, 0, true); err != nil {
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
 				return
 			}
+			fillVals = append(fillVals, castedExpr)
+		}
+		fillCols = append(fillCols, t)
+	}
+
+	if astTimeWindow.Fill.Mode == tree.FillLinear {
+		if err = builder.validateLinearFillTypes(fillCols); err != nil {
+			return
 		}
 
-		for _, t := range ctx.times {
-			if e, ok := t.Expr.(*plan.Expr_Col); ok {
-				if e.Col.Name == TimeWindowStart || e.Col.Name == TimeWindowEnd {
-					continue
-				}
-			}
-			if astTimeWindow.Fill.Val != nil {
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, t.Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
-			}
-			fillCols = append(fillCols, t)
-		}
-
-		if astTimeWindow.Fill.Mode == tree.FillLinear {
-			for i, timeAst := range ctx.timeAsts {
-				b := &tree.BinaryExpr{
-					Op: tree.DIV,
-					Left: &tree.ParenExpr{
-						Expr: &tree.BinaryExpr{
-							Op:    tree.PLUS,
-							Left:  timeAst,
-							Right: timeAst,
-						},
+		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
+		for i, timeAst := range ctx.timeAsts {
+			b := &tree.BinaryExpr{
+				Op: tree.DIV,
+				Left: &tree.ParenExpr{
+					Expr: &tree.BinaryExpr{
+						Op:    tree.PLUS,
+						Left:  timeAst,
+						Right: timeAst,
 					},
-					Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-				}
-				if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-					return
-				}
-				if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-					return
-				}
-				fillVals = append(fillVals, castedExpr)
+				},
+				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
 			}
+			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
+				return
+			}
+			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
+				return
+			}
+			fillVals = append(fillVals, castedExpr)
 		}
 	}
 	return
+}
+
+func isTimeWindowFillBoundary(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	col := expr.GetCol()
+	return col != nil && (col.Name == TimeWindowStart || col.Name == TimeWindowEnd)
+}
+
+func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
+	for _, fillCol := range fillCols {
+		fillColType := makeTypeByPlan2Type(fillCol.Typ)
+		if !fillColType.IsNumeric() {
+			return moerr.NewNotSupportedf(
+				builder.GetContext(),
+				"FILL(LINEAR) does not support aggregate result type %s",
+				fillColType.String(),
+			)
+		}
+	}
+	return nil
+}
+
+func setTimeWindowBoundaryType(ctx *BindContext, typ plan.Type) {
+	ctx.timeBoundaryType = DeepCopyType(&typ)
+	// A repeated projection may carry only a slot, without the boundary name.
+	for _, list := range [][]*Expr{ctx.times, ctx.projects, ctx.results} {
+		for _, expr := range list {
+			col := expr.GetCol()
+			if col == nil || col.RelPos != ctx.timeTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.times) {
+				continue
+			}
+			if carrier := ctx.times[col.ColPos].GetCol(); carrier != nil && (carrier.Name == TimeWindowStart || carrier.Name == TimeWindowEnd) {
+				expr.Typ = timeWindowColumnType(typ, carrier.Name)
+			}
+		}
+	}
 }
 
 // groupingSetOrderResolution carries, per ORDER BY entry of a grouping-set
@@ -7595,6 +8292,9 @@ type groupingSetOrderResolution struct {
 	// hiddenIdx[i] >= 0: ORDER BY entry i references the k-th appended hidden
 	// grouping sort key, resolved to ColPos = resultLen + k. -1 otherwise.
 	hiddenIdx []int
+	// forceHidden[i] preserves a direct aggregate alias's own hidden key
+	// when alias expansion matches a structurally identical sibling.
+	forceHidden []bool
 	// bindVisible[i] is true when a non-DISTINCT ORDER BY expression exactly
 	// matches a selected expression. It must be rebound against a generated
 	// branch so star expansion and source relation identity resolve to the
@@ -7607,7 +8307,7 @@ type groupingSetOrderResolution struct {
 	// bindDistinct[i] is true when a DISTINCT grouping-related ORDER BY entry
 	// must be resolved after the first generated grouping-set branch is fully
 	// bound. Binding there preserves source relation identity and normal
-	// AliasBeforeColumn semantics; textual pre-binding comparison cannot safely
+	// DISTINCT source-column precedence; textual pre-binding comparison cannot safely
 	// distinguish same-named columns from different self-join inputs.
 	bindDistinct []bool
 }
@@ -7657,9 +8357,15 @@ func remapGroupingSetDistinctOrderExpr(
 	resultLen int,
 	allowWholeProjection bool,
 ) (*plan.Expr, error) {
-	if col := expr.GetCol(); col != nil && col.RelPos == branchCtx.projectTag &&
-		col.ColPos >= 0 && int(col.ColPos) < resultLen {
-		return GetColExpr(unionCtx.projects[col.ColPos].Typ, unionCtx.projectTag, col.ColPos), nil
+	if col := expr.GetCol(); col != nil && col.RelPos == branchCtx.projectTag && col.ColPos >= 0 {
+		if int(col.ColPos) < resultLen {
+			return GetColExpr(unionCtx.projects[col.ColPos].Typ, unionCtx.projectTag, col.ColPos), nil
+		}
+		for _, raw := range branchCtx.mysqlSpecialRawProjectPositions {
+			if col.ColPos == raw && int(raw) < len(unionCtx.projects) {
+				return GetColExpr(unionCtx.projects[raw].Typ, unionCtx.projectTag, raw), nil
+			}
+		}
 	}
 
 	exprKey, err := projectExprKey(expr)
@@ -7743,6 +8449,7 @@ func prepareGroupingSetOrderByProjects(
 	// the visible column count; that check lives in buildUnionWithResultLen.
 	resolve := &groupingSetOrderResolution{
 		hiddenIdx:    make([]int, len(astOrderBy)),
+		forceHidden:  make([]bool, len(astOrderBy)),
 		bindVisible:  make([]bool, len(astOrderBy)),
 		visibleExpr:  make([]tree.Expr, len(astOrderBy)),
 		bindDistinct: make([]bool, len(astOrderBy)),
@@ -7758,6 +8465,23 @@ func prepareGroupingSetOrderByProjects(
 	// DISTINCT OrderBinder. That binder compares bound expressions and therefore
 	// preserves both source relation identity and normal alias precedence.
 
+	// Branch aggregate slots do not exist yet. Index the original alias
+	// calls once so classification follows the same identity rule as OrderBinder.
+	var aliasCalls map[*tree.FuncExpr]int32
+	if !distinct && len(astOrderBy) > 0 {
+		for i, item := range selectList {
+			if item.As == nil || item.As.Empty() {
+				continue
+			}
+			walkOrderGroupConcats(item.Expr, func(fn *tree.FuncExpr) {
+				if aliasCalls == nil {
+					aliasCalls = make(map[*tree.FuncExpr]int32)
+				}
+				aliasCalls[fn] = int32(i)
+			})
+		}
+	}
+
 	for i, order := range astOrderBy {
 		orderCopy := *order
 		orderCopy.Expr = cloneTreeExpr(order.Expr)
@@ -7768,20 +8492,32 @@ func prepareGroupingSetOrderByProjects(
 		}
 
 		if distinct {
-			if containsGroupingFunction(order.Expr) {
-				resolve.bindDistinct[i] = true
-			}
+			resolve.bindDistinct[i] = containsGroupingFunction(order.Expr)
 			continue
 		}
 
+		if name, ok := order.Expr.(*tree.UnresolvedName); ok && !name.Star && name.NumParts == 1 {
+			for _, item := range selectList {
+				if item.As != nil && !item.As.Empty() && item.As.Compare() == name.ColName() {
+					// Let the branch detect ambiguity among explicit aliases and
+					// visible source columns for a bare ORDER BY name.
+					resolve.bindVisible[i] = true
+					resolve.visibleExpr[i] = cloneTreeExpr(order.Expr)
+					break
+				}
+			}
+			if resolve.bindVisible[i] {
+				continue
+			}
+		}
 		if !containsGroupingFunction(order.Expr) {
-			matchedSelectExpr, matchesSelect, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr)
+			matchedSelectExpr, matchesSelect, forceHidden, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr, aliasCalls)
 			if matchErr != nil {
 				return nil, nil, nil, matchErr
 			}
 			if matchesSelect {
 				resolve.bindVisible[i] = true
-				if groupingSetOrderExprEqual(order.Expr, matchedSelectExpr) {
+				if orderExprEqual(order.Expr, matchedSelectExpr) {
 					// The ORDER BY syntax itself names the selected expression.
 					// Rebind the SELECT spelling so identifier-case differences
 					// cannot miss the branch projection's AST key.
@@ -7795,9 +8531,10 @@ func prepareGroupingSetOrderByProjects(
 				}
 				continue
 			}
-			if !groupingSetOrderNeedsHiddenProject(selectList, order.Expr) {
+			if !forceHidden && !groupingSetOrderNeedsHiddenProject(selectList, order.Expr) {
 				continue
 			}
+			resolve.forceHidden[i] = forceHidden
 		}
 
 		hiddenExpr, err := qualifyGroupingOrderExpr(builder, selectList, order.Expr, true)
@@ -7817,38 +8554,94 @@ func groupingSetOrderMatchesSelectExpr(
 	builder *QueryBuilder,
 	selectList tree.SelectExprs,
 	astExpr tree.Expr,
-) (tree.Expr, bool, error) {
+	aliasCalls map[*tree.FuncExpr]int32,
+) (tree.Expr, bool, bool, error) {
 	qualifiedOrder, err := qualifyGroupingOrderExpr(builder, selectList, astExpr, true)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	for _, selectExpr := range selectList {
-		if groupingSetOrderExprEqual(qualifiedOrder, selectExpr.Expr) {
-			return selectExpr.Expr, true, nil
-		}
-	}
-	return nil, false, nil
-}
-
-func groupingSetOrderExprEqual(left, right tree.Expr) bool {
-	normalizeIdentifiers := func(expr tree.Expr) tree.Expr {
-		normalized := cloneTreeExpr(expr)
-		walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
-			name, ok := node.(*tree.UnresolvedName)
-			if !ok {
-				return true
-			}
-			for i := 0; i < name.NumParts; i++ {
-				if name.CStrParts[i] != nil {
-					name.CStrParts[i] = tree.NewCStr(name.CStrParts[i].Compare(), 0)
+	if len(aliasCalls) > 0 {
+		if _, bound := orderGroupConcatUsage(qualifiedOrder, aliasCalls); bound {
+			// A bare alias can bind directly to its visible UNION column.
+			if name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName); ok && name.NumParts == 1 {
+				for _, selectExpr := range selectList {
+					if selectExpr.As == nil || selectExpr.As.Empty() ||
+						!strings.EqualFold(selectExpr.As.Compare(), name.ColName()) {
+						continue
+					}
+					if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
+						return selectExpr.Expr, true, false, nil
+					}
 				}
 			}
-			return true
-		})
-		return unwrapParenExpr(normalized)
+			// Preserve an explicit aggregate alias's branch slot when its
+			// wrapper matches a structurally identical sibling projection.
+			// A computed alias must instead be read from the UNION output to
+			// avoid repeating scalar evaluations (for example RAND()).
+			for _, selectExpr := range selectList {
+				if !orderExprEqual(qualifiedOrder, selectExpr.Expr) {
+					continue
+				}
+				allDirect := true
+				walkOrderGroupConcats(qualifiedOrder, func(fn *tree.FuncExpr) {
+					if pos, ok := aliasCalls[fn]; ok && unwrapParenExpr(selectList[pos].Expr) != fn {
+						allDirect = false
+					}
+				})
+				return nil, false, allDirect, nil
+			}
+			// With no sibling match, bind the wrapper against the materialized
+			// visible columns unless its own expression requires a branch key.
+			return nil, false, false, nil
+		}
 	}
+	for _, selectExpr := range selectList {
+		if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
+			return selectExpr.Expr, true, false, nil
+		}
+	}
+	return nil, false, false, nil
+}
 
-	return reflect.DeepEqual(normalizeIdentifiers(left), normalizeIdentifiers(right))
+// Formatted SQL can lose operator nesting. Compare the complete trees,
+// normalizing identifier spelling only when the direct match fails.
+func orderExprEqual(left, right tree.Expr) bool {
+	left, right = unwrapParenExpr(left), unwrapParenExpr(right)
+	if reflect.TypeOf(left) != reflect.TypeOf(right) {
+		return false
+	}
+	if reflect.DeepEqual(left, right) {
+		return true
+	}
+	return reflect.DeepEqual(normalizeOrderExprIdentifiers(left), normalizeOrderExprIdentifiers(right))
+}
+
+func normalizeOrderExprIdentifiers(expr tree.Expr) tree.Expr {
+	normalized := cloneTreeExpr(expr)
+	normalizeName := func(name *tree.UnresolvedName) {
+		for i := 0; i < name.NumParts; i++ {
+			if name.CStrParts[i] != nil {
+				name.CStrParts[i] = tree.NewCStr(name.CStrParts[i].Compare(), 0)
+			}
+		}
+	}
+	walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
+		switch node := node.(type) {
+		case *tree.FuncExpr:
+			if node.FuncName != nil {
+				node.FuncName = tree.NewCStr(node.FuncName.Compare(), 0)
+			}
+			// Function spelling is part of expression identity, even though
+			// the function reference itself is not a column dependency.
+			if name, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
+				normalizeName(name)
+			}
+		case *tree.UnresolvedName:
+			normalizeName(node)
+		}
+		return true
+	})
+	return normalized
 }
 
 func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tree.Expr) bool {
@@ -7874,6 +8667,15 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 			// subquery while its outer source scope is still available.
 			needsHidden = true
 			return false
+		case *tree.FuncExpr:
+			// Fresh aggregate and window calls need the original branch scope,
+			// even when every column named by their arguments is visible.
+			name := sqlcompat.ToLower(windowFuncAstName(typedExpr))
+			if typedExpr.WindowSpec != nil || name == "grouping" || function.GetFunctionIsAggregateByName(name) ||
+				function.GetFunctionIsWinFunByName(name) {
+				needsHidden = true
+				return false
+			}
 		case *tree.UnresolvedName:
 			if typedExpr.Star {
 				return true
@@ -7890,6 +8692,406 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 		return !needsHidden
 	})
 	return needsHidden
+}
+
+// groupingSetStorageOrder records a scalar key whose selected operands need
+// special-type storage or whose computed alias must be read after projection.
+type groupingSetStorageOrder struct {
+	index        int
+	columns      []int32
+	existing     bool
+	materialized bool
+	rawExpr      tree.Expr
+}
+
+// groupingSetStorageProbe binds selected aggregate and GROUPING calls as
+// synthetic columns, just like the other selected operands. Their arguments
+// belong to the branch's materialized result rather than the sort expression.
+type groupingSetStorageProbe struct {
+	*GeneratedColBinder
+	calls map[*tree.FuncExpr]*tree.UnresolvedName
+}
+
+func (b *groupingSetStorageProbe) BindExpr(expr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
+	if fn, ok := expr.(*tree.FuncExpr); ok {
+		if name, found := b.calls[fn]; found {
+			return b.BindColRef(name, depth, isRoot)
+		}
+	}
+	return b.GeneratedColBinder.BindExpr(expr, depth, isRoot)
+}
+
+// groupingSetStorageOrders uses the regular scalar binder's overload and
+// operand rules against the actual visible schema. The synthetic references
+// are only used to distinguish numeric storage consumers from display
+// consumers. No aggregate, UDF or volatile SELECT expression is rebound
+// during this classification.
+func (builder *QueryBuilder) groupingSetStorageOrders(
+	ctx *BindContext, orders tree.OrderBy, resolve *groupingSetOrderResolution, visible int, distinct bool,
+) []groupingSetStorageOrder {
+	if len(orders) == 0 {
+		return nil
+	}
+	columnTypes := make([]plan.Type, visible)
+	special := make(map[int32]bool)
+	for i := range columnTypes {
+		columnTypes[i] = ctx.projects[i].Typ
+		if typ := ctx.mysqlSpecialOrderTypeForProject(int32(i)); typ != nil {
+			columnTypes[i] = *typ
+			special[int32(i)] = true
+		}
+	}
+	// Hidden branch projections are not bound yet. Only visible fields
+	// can participate in source-identity matching.
+	fields := ctx.projectByAst
+	ctx.projectByAst = fields[:min(visible, len(fields))]
+	defer func() { ctx.projectByAst = fields }()
+	var operandBinder *distinctOrderBinder
+	var result []groupingSetStorageOrder
+	for i, order := range orders {
+		switch unwrapParenExpr(order.Expr).(type) {
+		case *tree.NumVal, *tree.UnresolvedName:
+			continue
+		}
+		if resolve.bindVisible[i] {
+			continue
+		}
+		existing := resolve.hiddenIdx[i] >= 0
+		if len(special) == 0 && (distinct || !existing) {
+			continue
+		}
+		if operandBinder == nil {
+			operandBinder = newMaterializedOrderBinder(NewProjectionBinder(builder, ctx, NewHavingBinder(builder, ctx)), !distinct)
+		}
+		expr := cloneTreeExpr(order.Expr)
+		type operand struct {
+			name     *tree.UnresolvedName
+			original tree.UnresolvedName
+			pos      int32
+		}
+		var operands []operand
+		var probeNames []string
+		var probeTypes []plan.Type
+		calls := make(map[*tree.FuncExpr]*tree.UnresolvedName)
+		var referenced []int32
+		available := true
+		materialized := false
+		walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+			switch node := node.(type) {
+			case *tree.Subquery, *tree.FullTextMatchExpr:
+				available = false
+			case *tree.FuncExpr:
+				name := sqlcompat.ToLower(windowFuncAstName(node))
+				allowProjectedCall := false
+				if node.WindowSpec == nil {
+					if distinct {
+						allowProjectedCall = name == "grouping" || name == NameGroupConcat ||
+							(resolve.bindDistinct[i] && function.GetFunctionIsAggregateByName(name))
+					} else {
+						// Non-DISTINCT materialized orders can reuse directly
+						// projected GROUPING() and deduplicated aggregates,
+						// while keeping fresh GROUP_CONCAT calls independent.
+						allowProjectedCall = name == "grouping" ||
+							(ctx.timeTag == 0 && function.GetFunctionIsAggregateByName(name) && name != NameGroupConcat)
+					}
+				}
+				if allowProjectedCall {
+					pos, err := operandBinder.directGroupingOrderOperandPosition(node)
+					if err != nil || pos < 0 || int(pos) >= visible || (!distinct && special[pos]) {
+						available = false
+						return false
+					}
+					probeName := fmt.Sprintf("column_%d", len(operands))
+					operands = append(operands, operand{pos: pos})
+					probeNames = append(probeNames, probeName)
+					probeTypes = append(probeTypes, columnTypes[pos])
+					calls[node] = tree.NewUnresolvedColName(probeName)
+					return false
+				}
+				if node.WindowSpec != nil || name == "grouping" ||
+					function.GetFunctionIsAggregateByName(name) || function.GetFunctionIsWinFunByName(name) {
+					available = false
+				}
+			case *tree.UnresolvedName:
+				pos, err := operandBinder.projectColPosition(node, false)
+				if err != nil || pos < 0 || int(pos) >= visible {
+					available = false
+					break
+				}
+				if !distinct && node.NumParts == 1 {
+					if alias := ctx.aliasMap[node.ColName()]; alias != nil && alias.idx == pos {
+						if _, direct := unwrapParenExpr(alias.astExpr).(*tree.UnresolvedName); !direct &&
+							(ctx.projects[pos].GetLit() == nil || scalarResultMayChangeWhenRepeated(ctx.projects[pos])) {
+							materialized = true
+						}
+					}
+				}
+				if special[pos] {
+					referenced = append(referenced, pos)
+				}
+				// Give each occurrence its own position. A single selected
+				// column can be consumed as both a label and a numeric value
+				// within the same scalar expression.
+				probeName := fmt.Sprintf("column_%d", len(operands))
+				operands = append(operands, operand{node, *node, pos})
+				probeNames = append(probeNames, probeName)
+				probeTypes = append(probeTypes, columnTypes[pos])
+				*node = *tree.NewUnresolvedColName(probeName)
+			}
+			return available
+		})
+		// A qualified operand may have forced a hidden branch key before
+		// its source binding was known. Once every operand resolves to a
+		// visible slot, keep computed aliases materialized even when none
+		// of the operands requires special-type storage. Preserve keys
+		// explicitly reserved to retain a direct aggregate alias's identity.
+		reuseMaterialized := existing && materialized && !resolve.forceHidden[i]
+		if !available || (len(referenced) == 0 && !reuseMaterialized) {
+			continue
+		}
+		probe := &groupingSetStorageProbe{
+			GeneratedColBinder: NewGeneratedColBinder(builder.GetContext(), probeNames, probeTypes),
+			calls:              calls,
+		}
+		probe.impl = probe
+		bound, err := probe.BindExpr(expr, 0, true)
+		if err != nil {
+			// If the scalar cannot be classified without its query scope,
+			// preserve the originating branch's binding semantics.
+			if !distinct && len(referenced) > 0 {
+				result = append(result, groupingSetStorageOrder{index: i, columns: referenced, existing: existing})
+			}
+			continue
+		}
+		for _, operand := range operands {
+			if operand.name != nil {
+				*operand.name = operand.original
+			}
+		}
+		var columns []int32
+		var visit func(*plan.Expr)
+		visit = func(expr *plan.Expr) {
+			if isEnumOrSetDisplayValueExpr(expr) {
+				return
+			}
+			if fn := expr.GetF(); fn != nil {
+				// A lexical ENUM equality can be optimized to an ordinal
+				// comparison against an ENUM literal. Its SQL operand still
+				// has a display contract.
+				if fn.Func.ObjName == "_enum_param_compare" || slices.ContainsFunc(fn.Args, func(arg *plan.Expr) bool {
+					lit := arg.GetLit()
+					if lit == nil {
+						return false
+					}
+					_, ok := lit.Value.(*plan.Literal_EnumVal)
+					return ok
+				}) {
+					return
+				}
+			}
+			if col := expr.GetCol(); col != nil && col.ColPos >= 0 && int(col.ColPos) < len(operands) {
+				operand := operands[col.ColPos]
+				if operand.name != nil && special[operand.pos] {
+					operand.name.StoredValue = true
+					if !slices.Contains(columns, operand.pos) {
+						columns = append(columns, operand.pos)
+					}
+				}
+			}
+			for _, child := range scalarExprChildren(expr) {
+				visit(child)
+			}
+		}
+		visit(bound)
+		if len(columns) > 0 || reuseMaterialized {
+			result = append(result, groupingSetStorageOrder{index: i, columns: columns, existing: existing, materialized: materialized, rawExpr: expr})
+		}
+	}
+	return result
+}
+
+// retainGroupingSetRawGroup keeps the storage representative alongside a
+// grouped display value. The original grouping flag also controls the
+// representative, so an omitted grouping key remains NULL in both slots.
+func retainGroupingSetRawGroup(
+	ctx *BindContext, groupPos int32, rawGroups, payloads map[int32]int32,
+) (int32, bool) {
+	if rawPos, exists := rawGroups[groupPos]; exists {
+		return rawPos, true
+	}
+	raw := mysqlSpecialDisplayColumn(ctx.groups[groupPos])
+	if raw == nil {
+		return 0, false
+	}
+	rawPos := int32(len(ctx.groups))
+	ctx.groups = append(ctx.groups, DeepCopyExpr(raw))
+	ctx.groupingFlag = append(ctx.groupingFlag, ctx.groupingFlag[groupPos])
+	if ctx.enumOrdinalGroups == nil {
+		ctx.enumOrdinalGroups = make(map[int32]bool)
+	}
+	ctx.enumOrdinalGroups[rawPos] = true
+	rawGroups[groupPos] = rawPos
+	payloads[rawPos] = groupPos
+	return rawPos, true
+}
+
+// Keep the requested ordinal/bitmap as an equality-neutral representative
+// so the derived sort expression can read the original numeric value after
+// materialization (and, for DISTINCT, visible-row deduplication).
+func (builder *QueryBuilder) bindGroupingSetRawStorage(
+	ctx *BindContext, orders []groupingSetStorageOrder, rawGroups, payloads map[int32]int32,
+) error {
+	for _, order := range orders {
+		for _, pos := range order.columns {
+			typ := ctx.mysqlSpecialOrderTypeForProject(pos)
+			if typ == nil {
+				continue
+			}
+			if _, exists := ctx.mysqlSpecialRawProjectPositions[pos]; exists {
+				continue
+			}
+			raw, ok := storedMySQLSpecialTypeExpr(ctx.projects[pos])
+			if !ok {
+				if col := ctx.projects[pos].GetCol(); col != nil && col.RelPos == ctx.groupTag {
+					if rawPos, found := retainGroupingSetRawGroup(ctx, col.ColPos, rawGroups, payloads); found {
+						raw = GetColExpr(ctx.groups[rawPos].Typ, ctx.groupTag, rawPos)
+						ok = true
+					}
+				}
+			}
+			if !ok && mysqlSpecialOrderTypeReversible(typ) {
+				var err error
+				raw, err = makeMySQLSpecialNumericValue(builder.GetContext(), ctx.projects[pos], typ)
+				if err != nil {
+					return err
+				}
+				ok = true
+			}
+			if !ok {
+				return newNonReversibleMySQLSpecialOrderError(builder.GetContext())
+			}
+			// Set-operation coercion must see a numeric payload, independent
+			// of the visible column's ENUM/SET display metadata.
+			if isEnumPlanType(typ) {
+				var err error
+				raw, err = appendCastBeforeExpr(builder.GetContext(), raw, plan.Type{Id: int32(types.T_uint16)})
+				if err != nil {
+					return err
+				}
+			} else {
+				raw = DeepCopyExpr(raw)
+				raw.Typ.Enumvalues = ""
+				raw.Typ.EnumEncoding = 0
+				raw.Typ.EnumCollation = 0
+			}
+			if ctx.mysqlSpecialRawProjectPositions == nil {
+				ctx.mysqlSpecialRawProjectPositions = make(map[int32]int32)
+			}
+			rawPos := int32(len(ctx.projects))
+			ctx.mysqlSpecialRawProjectPositions[pos] = rawPos
+			ctx.setMySQLSpecialOrderType(pos, typ)
+			ctx.projects = append(ctx.projects, raw)
+			ctx.headings = append(ctx.headings, ctx.headings[pos])
+			builder.nameByColRef[[2]int32{ctx.projectTag, rawPos}] = ctx.headings[pos]
+		}
+	}
+	return nil
+}
+
+// bindGroupingSetStorageOrders materializes the remaining numeric sort keys
+// while the branch's group and aggregate bindings are still in scope.
+func (builder *QueryBuilder) bindGroupingSetStorageOrders(
+	binder *ProjectionBinder, orders tree.OrderBy, resolve *groupingSetOrderResolution,
+	storageOrders []groupingSetStorageOrder, visible int, rawGroups, payloads map[int32]int32,
+) error {
+	ctx := binder.ctx
+	if len(storageOrders) == 0 {
+		return nil
+	}
+	originalGroupByAst := ctx.groupByAst
+	defer func() { ctx.groupByAst = originalGroupByAst }()
+	ctx.groupByAst = maps.Clone(ctx.groupByAst)
+	for _, order := range storageOrders {
+		if order.materialized {
+			continue
+		}
+		// Grouping may retain a display value. Keep its original storage
+		// representative for numeric sort operands, including ambiguous SET
+		// labels, without changing the original group's equality key.
+		needsPayload := false
+		for _, pos := range order.columns {
+			col := ctx.projects[pos].GetCol()
+			if col == nil || col.RelPos != ctx.groupTag {
+				continue
+			}
+			if _, ok := retainGroupingSetRawGroup(ctx, col.ColPos, rawGroups, payloads); ok {
+				needsPayload = true
+			}
+		}
+		if order.existing && !needsPayload {
+			continue
+		}
+		for ast, pos := range originalGroupByAst {
+			if rawPos, ok := rawGroups[pos]; ok {
+				ctx.groupByAst[ast] = rawPos
+			}
+		}
+		orderExpr := cloneTreeExpr(orders[order.index].Expr)
+		protectedNames := protectGroupingFunctionArguments(orderExpr)
+		qualified, err := ctx.qualifyColumnNames(orderExpr, AliasBeforeColumn)
+		restoreProtectedGroupingFunctionArguments(protectedNames)
+		if err != nil {
+			return err
+		}
+		var groupArgErr error
+		walkGroupingSetOrderByExpr(qualified, func(expr tree.Expr) bool {
+			fn, ok := expr.(*tree.FuncExpr)
+			if !ok || fn.WindowSpec != nil || !strings.EqualFold(windowFuncAstName(fn), "grouping") {
+				return true
+			}
+			for i := range fn.Exprs {
+				fn.Exprs[i], groupArgErr = ctx.qualifyColumnNames(fn.Exprs[i], NoAlias)
+				if groupArgErr != nil {
+					return false
+				}
+			}
+			return false
+		})
+		if groupArgErr != nil {
+			return groupArgErr
+		}
+		key, err := binder.BindExpr(qualified, 0, true)
+		if err != nil {
+			return err
+		}
+		pos := int32(visible + resolve.hiddenIdx[order.index])
+		if order.existing {
+			oldKey, err := projectExprKey(ctx.projects[pos])
+			if err != nil {
+				return err
+			}
+			if ctx.projectByExpr[oldKey] == pos {
+				delete(ctx.projectByExpr, oldKey)
+			}
+			ctx.projects[pos] = key
+		} else {
+			if int(pos) != len(ctx.projects) {
+				return moerr.NewInternalError(builder.GetContext(), "grouping-set storage order projection is out of sequence")
+			}
+			ctx.projects = append(ctx.projects, key)
+			heading := tree.String(qualified, dialect.MYSQL)
+			ctx.headings = append(ctx.headings, heading)
+			builder.nameByColRef[[2]int32{ctx.projectTag, pos}] = heading
+		}
+		exprKey, err := projectExprKey(key)
+		if err != nil {
+			return err
+		}
+		if _, exists := ctx.projectByExpr[exprKey]; !exists {
+			ctx.projectByExpr[exprKey] = pos
+		}
+	}
+	return nil
 }
 
 // qualifyGroupingOrderExpr clones astExpr and canonicalizes it the same way a
@@ -7918,9 +9120,13 @@ func qualifyGroupingOrderExpr(
 			continue
 		}
 		alias := selectExpr.As.Compare()
+		// Preserve the visible projection's AST node identity (matching
+		// bindSelectClause) so alias references inside hidden grouping-set
+		// sort projections reuse the selected GROUP_CONCAT aggregate slot
+		// without merging distinct aggregate calls.
 		aliasCtx.aliasMap[alias] = &aliasItem{
 			idx:     int32(selectIdx),
-			astExpr: cloneTreeExpr(selectExpr.Expr),
+			astExpr: selectExpr.Expr,
 		}
 	}
 	qualified, err := aliasCtx.qualifyColumnNames(qualified, AliasBeforeColumn)
@@ -8145,8 +9351,18 @@ func walkGroupingSetOrderByExpr(astExpr tree.Expr, visit func(tree.Expr) bool) {
 			}
 			visited[pointer] = struct{}{}
 			if value.CanInterface() {
-				if expr, ok := value.Interface().(tree.Expr); ok && !visit(expr) {
-					return
+				if expr, ok := value.Interface().(tree.Expr); ok {
+					if !visit(expr) {
+						return
+					}
+					if fn, ok := expr.(*tree.FuncExpr); ok {
+						// Func.FunctionReference may itself implement tree.Expr,
+						// but names such as ABS are not column operands.
+						walk(reflect.ValueOf(fn.Exprs))
+						walk(reflect.ValueOf(fn.OrderBy))
+						walk(reflect.ValueOf(fn.WindowSpec))
+						return
+					}
 				}
 			}
 			walk(value.Elem())
@@ -8468,6 +9684,7 @@ func (builder *QueryBuilder) appendAggNode(
 	nodeID int32,
 	boundHavingList []*plan.Expr,
 	rollupFilter bool,
+	groupingPayloads ...map[int32]int32,
 ) (newNodeID int32, err error) {
 	if ctx.bindingRecurStmt() {
 		err = moerr.NewInternalError(builder.GetContext(), "not support aggregate function recursive cte")
@@ -8494,8 +9711,16 @@ func (builder *QueryBuilder) appendAggNode(
 			physical[i] = key
 		}
 	}
+	if len(groupingPayloads) > 0 && len(groupingPayloads[0]) > 0 {
+		if physical == nil {
+			physical = slices.Clone(groups)
+		}
+		for payload, source := range groupingPayloads[0] {
+			physical[payload] = physical[source]
+		}
+	}
 	if physical != nil {
-		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical, groupingFlags)
 		if err != nil {
 			return
 		}
@@ -8987,6 +10212,7 @@ func appendSelectList(
 		return nil, err
 	}
 	for _, selectExpr := range exprs {
+		start := len(selectList)
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
 			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", "", accountId == catalog.System_Account)
@@ -9032,6 +10258,7 @@ func appendSelectList(
 
 		case *tree.UnresolvedName:
 			if expr.Star {
+				// Star names omit the '*' part, so db.table.* occupies slots 1 and 0.
 				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
@@ -9102,6 +10329,22 @@ func appendSelectList(
 				As:   selectExpr.As,
 			})
 		}
+		if ctx.normalizeGroupingSetDistinct {
+			// Qualification of a bare merged USING column and unqualified
+			// star expansion emit COALESCE directly. Record these origins
+			// before preprocessing loses the distinction from a user function.
+			switch unwrapParenExpr(selectExpr.Expr).(type) {
+			case tree.UnqualifiedStar, *tree.UnresolvedName:
+				for i := start; i < len(selectList); i++ {
+					if _, merged := selectList[i].Expr.(*tree.FuncExpr); merged {
+						key := windowExprAstKey(selectList[i].Expr)
+						if _, exists := ctx.projectColByAst[key]; !exists {
+							ctx.projectColByAst[key] = int32(i)
+						}
+					}
+				}
+			}
+		}
 	}
 	return selectList, nil
 }
@@ -9140,7 +10383,9 @@ func validNameConstNameLiteral(name *tree.NumVal) bool {
 func bindProjectionList(
 	ctx *BindContext,
 	projectionBinder *ProjectionBinder,
-	selectList tree.SelectExprs) error {
+	selectList tree.SelectExprs,
+	branchOrders *groupingSetBranchOrders,
+) error {
 	ctx.binder = projectionBinder
 	bindExpr := func(ast tree.Expr, pos int) (*plan.Expr, error) {
 		if ctx.repeatedUpdateAssignments != nil {
@@ -9167,8 +10412,17 @@ func bindProjectionList(
 		ctx.projects = append(ctx.projects, sampleList...)
 	}
 
+	var skipHidden map[int]bool
 	for i := range selectList[sampleRangeRight:] {
 		projectIdx := sampleRangeRight + i
+		if branchOrders != nil && branchOrders.hiddenCount > 0 &&
+			projectIdx == len(selectList)-branchOrders.hiddenCount {
+			skipHidden = branchOrders.prepare(projectionBinder, projectIdx)
+		}
+		if skipHidden[projectIdx] {
+			ctx.projects = append(ctx.projects, makePlan2Int64ConstExprWithType(0))
+			continue
+		}
 		expr, err := bindExpr(selectList[projectIdx].Expr, projectIdx)
 		if err != nil {
 			return err
@@ -9547,9 +10801,17 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		viewCtx.viewChain = []string{viewPrivilegeKey}
 	}
 
-	if viewCtx.viewInBinding(schema, table, viewStmt) {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s reference itself", table)
+	// A view starts a new SQL name scope, so walking BindContext.parent
+	// misses cycles. Track only active expansions on this builder, using
+	// the effective account and snapshot already resolved for privileges.
+	if _, active := builder.activeViews[viewPrivilegeKey]; active {
+		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s references itself", table)
 	}
+	if builder.activeViews == nil {
+		builder.activeViews = make(map[string]struct{})
+	}
+	builder.activeViews[viewPrivilegeKey] = struct{}{}
+	defer delete(builder.activeViews, viewPrivilegeKey)
 	viewCtx.cteName = table
 	viewCtx.cteDatabase = schema
 
@@ -9735,7 +10997,7 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 		}
 		return true
 
-	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS:
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL:
 		if len(node.Children) != 2 || len(node.FilterList) > 0 || len(node.BlockFilterList) > 0 {
 			return false
 		}
@@ -9912,19 +11174,22 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
+				if state, active := ctx.activeRecursiveCTE(cteRef); active {
+					if state.cteBindType == CteBindTypeInitStmt {
+						return 0, moerr.NewParseErrorf(builder.GetContext(),
+							"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
+					}
+					if ctx.queryBlockOwner != state.recursiveRefQueryBlock {
+						return 0, moerr.NewParseErrorf(builder.GetContext(),
+							"In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
+					}
+					return state.recScanNodeId, nil
+				}
 				if ctx.cteInBinding(table) {
 					if ctx.bindingNonRecurCte() {
 						return 0, moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 					}
 				}
-				// Only the CTE currently being expanded is backed by the
-				// recursive scan. Other CTEs visible from the declaration scope
-				// must still be bound as their own producers.
-				if ctx.bindingRecurStmt() && cteRef == ctx.cteState.cte {
-					nodeID = ctx.cteState.recScanNodeId
-					return
-				}
-
 				nodeID, err = builder.bindCte(ctx, stmt, cteRef, table)
 				if err != nil {
 					return 0, err
@@ -10346,9 +11611,19 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else if tableDef.TableType == catalog.SystemSourceRel {
 			return 0, moerr.NewNotSupportedf(builder.GetContext(), "source table %s.%s", schema, table)
 		} else if tableDef.TableType == catalog.SystemViewRel {
-			if yes, dbOfView, nameOfView := builder.compCtx.GetBuildingAlterView(); yes {
-				if dbOfView == schema && nameOfView == table {
-					return 0, moerr.NewInternalErrorf(builder.GetContext(), "there is a recursive reference to the view %s", nameOfView)
+			// CREATE OR REPLACE VIEW and ALTER VIEW change the current catalog
+			// object. A same-named View resolved from an explicit historical
+			// snapshot belongs to a different catalog domain and is a valid source.
+			if !builder.isHistoricalSnapshot(snapshot) {
+				if yes, dbOfView, nameOfView := builder.compCtx.GetBuildingAlterView(); yes {
+					lowerCaseTableNames := ctx.lower
+					databaseMatches := tree.NewCStr(dbOfView, lowerCaseTableNames).Compare() ==
+						tree.NewCStr(schema, lowerCaseTableNames).Compare()
+					viewMatches := tree.NewCStr(nameOfView, lowerCaseTableNames).Compare() ==
+						tree.NewCStr(table, lowerCaseTableNames).Compare()
+					if databaseMatches && viewMatches {
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "there is a recursive reference to the view %s", nameOfView)
+					}
 				}
 			}
 
@@ -10666,6 +11941,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table name %q specified more than once", table)
 		}
 
+		if node.NodeType == plan.Node_TABLE_SCAN {
+			node.TableDef = bindRawTextKeys(node.TableDef)
+		}
 		colLength := len(node.TableDef.Cols)
 		cols = make([]string, colLength)
 		originCols := make([]string, colLength)
@@ -11475,25 +12753,6 @@ func IsSnapshotValid(snapshot *Snapshot) bool {
 	return true
 }
 
-// getPartitionColNameFromExpr tries to extract the first column name from a partition expression
-// like "hash(col)". It recursively searches function arguments until it finds a column reference.
-func getPartitionColNameFromExpr(expr *plan.Expr) string {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				return col.Col.Name
-			case *plan.Expr_F:
-				if name := getPartitionColNameFromExpr(e.F.Args[i]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // collectLockTargets traverses the plan tree rooted at nodeID and collects
 // LockTarget entries for all TABLE_SCAN nodes found. This supports SELECT ... FOR UPDATE
 // with JOIN tables by locking rows from every table involved in the query.
@@ -11527,6 +12786,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 			pkPos, pkTyp := getPkPos(tableDef, false)
 			if pkPos >= 0 {
 				lockTarget := &plan.LockTarget{
+					ForShare:           mode == lockpb.LockMode_Shared,
 					RequireExactRows:   builder.requiresExactLockingReadRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName(), mode),
 					Mode:               mode,
 					TableId:            tableDef.TblId,
@@ -11537,13 +12797,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 					RefreshTsIdxInBat:  -1,
 				}
 
-				if tableDef.Partition != nil && len(tableDef.Partition.PartitionDefs) > 0 {
-					if colName := getPartitionColNameFromExpr(tableDef.Partition.PartitionDefs[0].Def); colName != "" {
-						if pos, ok := tableDef.Name2ColIndex[colName]; ok {
-							lockTarget.HasPartitionCol = true
-							lockTarget.PartitionColIdxInBat = pos
-						}
-					}
+				// Lock refresh can prune only when one projected input is sufficient.
+				if cols := partitionColumns(tableDef); len(cols) == 1 && cols[0] >= 0 && int(cols[0]) < len(tableDef.Cols) {
+					lockTarget.HasPartitionCol = true
+					lockTarget.PartitionColIdxInBat = cols[0]
 				}
 
 				targets = append(targets, lockTarget)
@@ -11556,4 +12813,25 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	return targets
+}
+
+// LockSkipLocked is the row conflict policy on a LOCK_OP plan node.
+const LockSkipLocked = "skip_locked"
+
+// isHistoricalSnapshot reports whether relation resolution will switch from
+// the current transaction to the requested snapshot transaction.
+func (builder *QueryBuilder) isHistoricalSnapshot(snapshot *Snapshot) bool {
+	if !IsSnapshotValid(snapshot) {
+		return false
+	}
+
+	proc := builder.compCtx.GetProcess()
+	if proc == nil {
+		return false
+	}
+	txnOp := proc.GetTxnOperator()
+	if txnOp == nil {
+		return false
+	}
+	return snapshot.TS.Less(txnOp.Txn().SnapshotTS)
 }

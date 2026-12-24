@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -1558,7 +1559,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 						Table:         tbl.tableName,
 						NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
 						Enumvalues:    attr.Attr.EnumVlaues,
-						EnumEncoding:  attr.Attr.Type.GetEnumEncoding(),
+						EnumEncoding:  vector.TypeToProtoType(attr.Attr.Type).EnumEncoding,
 						EnumCollation: attr.Attr.Type.GetEnumCollation(),
 					},
 					Primary:      attr.Attr.Primary,
@@ -1692,6 +1693,9 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
 			tbl.tableDef.EnumUnsupportedDefault = tbl.extraInfo.EnumUnsupportedDefault
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
+			for _, name := range tbl.extraInfo.NotEnforcedChecks {
+				tbl.tableDef.SetCheckEnforced(name, false)
+			}
 		}
 	}
 	return tbl.tableDef
@@ -1742,11 +1746,24 @@ func (tbl *txnTable) CreatedInCurrentTxn(ctx context.Context) (bool, error) {
 	return tbl.isCreatedInTxn(ctx)
 }
 
-func validateAutoIncrEpochAdvance(current uint32, resets uint64) error {
-	if uint64(current)+resets > math.MaxUint32 {
+func validateAutoIncrEpochAdvance(current uint32, advances uint64) error {
+	if uint64(current)+advances > math.MaxUint32 {
 		return moerr.NewInternalErrorNoCtx("AUTO_INCREMENT epoch exhausted")
 	}
 	return nil
+}
+
+func renameColumnAdvancesAutoIncrEpoch(tableDef *plan.TableDef, req *api.AlterTableReq) bool {
+	if tableDef == nil || req.GetRenameCol() == nil {
+		return false
+	}
+	rename := req.GetRenameCol()
+	for _, col := range tableDef.Cols {
+		if col != nil && col.Seqnum == rename.SequenceNum && col.Typ.AutoIncr {
+			return true
+		}
+	}
+	return false
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
@@ -1771,18 +1788,24 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
 	}
-	var autoIncrResetCount uint64
-	for _, req := range reqs {
-		if req.GetKind() == api.AlterKind_UpdateAutoIncrement {
-			autoIncrResetCount++
-		}
-	}
-	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrResetCount); err != nil {
-		return err
-	}
 	// Prepare the complete transaction-owned state before any DDL mutation.
 	oldSource := tbl.source
 	oldPlanner := tbl.tableDef
+	tableDef := tbl.GetTableDef(ctx)
+	var autoIncrEpochAdvances uint64
+	for _, req := range reqs {
+		switch req.GetKind() {
+		case api.AlterKind_UpdateAutoIncrement:
+			autoIncrEpochAdvances++
+		case api.AlterKind_RenameColumn:
+			if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+				autoIncrEpochAdvances++
+			}
+		}
+	}
+	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrEpochAdvances); err != nil {
+		return err
+	}
 	if oldSource.Valid() {
 		defs, err := tbl.internalDefs()
 		if err != nil {
@@ -1802,6 +1825,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
 	oldConstraint := tbl.constraint
+	oldExtra := tbl.extraInfo
 	oldAutoIncrOffset := tbl.extraInfo.AutoIncrOffset
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
 	oldTruncateOriginTableID := tbl.extraInfo.TruncateOriginTableId
@@ -1820,12 +1844,18 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.partition = oldPartInfo
 			case api.AlterKind_UpdateComment:
 				tbl.comment = oldComment
+			case api.AlterKind_UpdateConstraint:
+				tbl.constraint = oldConstraint
+				tbl.extraInfo = oldExtra
 			case api.AlterKind_RenameTable:
 				tbl.tableName = oldTableName
 			case api.AlterKind_ReplaceDef:
 				// Rollback for ReplaceDef is handled by restoring defs
 			case api.AlterKind_RenameColumn:
-				// RenameColumn takes effect in form of ReplaceDef
+				// RenameColumn takes effect in form of ReplaceDef.
+				if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+					tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
+				}
 			case api.AlterKind_UpdateAutoIncrement:
 				tbl.extraInfo.AutoIncrOffset = oldAutoIncrOffset
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
@@ -1864,6 +1894,22 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		case api.AlterKind_UpdateConstraint:
 			// do not modify, leave it to marshaling `c`
 			checkCstr = req.GetUpdateCstr().Constraints
+			if checks := req.GetUpdateCstr().Checks; len(checks) > 0 {
+				// The catalog cache may still reference the old schema.
+				extra := *tbl.extraInfo
+				extra.Checks = make([]*plan.CheckDef, len(checks))
+				for i, check := range checks {
+					if check != nil {
+						extra.Checks[i] = proto.Clone(check).(*plan.CheckDef)
+					}
+				}
+				extra.NotEnforcedChecks = slices.Clone(req.GetUpdateCstr().NotEnforcedChecks)
+				tbl.extraInfo = &extra
+			} else if names := req.GetUpdateCstr().NotEnforcedChecks; len(names) > 0 {
+				extra := *tbl.extraInfo
+				extra.NotEnforcedChecks = slices.Clone(names)
+				tbl.extraInfo = &extra
+			}
 			if c == nil {
 				panic("mismatch cstr AlterTable")
 			}
@@ -1878,6 +1924,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			hasReplaceDef = true
 			re := req.GetRenameCol()
 			renameColMap[re.OldName] = re.NewName
+			if renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+				tbl.extraInfo.AutoIncrEpoch++
+			}
 		case api.AlterKind_UpdateAutoIncrement:
 			tbl.extraInfo.AutoIncrOffset = req.GetUpdateAutoIncrement().GetOffset()
 			tbl.extraInfo.AutoIncrEpoch++
@@ -1970,7 +2019,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// 3. adjust writes for the table
 		txn.Lock()
 		defer txn.Unlock()
-		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, renameColMap)
+		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, renameColMap, oldAutoIncrEpoch, tbl.extraInfo.AutoIncrEpoch)
 	}
 
 	return nil
@@ -2988,6 +3037,9 @@ func (tbl *txnTable) PKPersistedBetween(
 		return true, nil
 	}
 
+	// Zone-map AnyIn and SubVecIn binary-search the probe vector. Sort
+	// before the first pruning decision, including newly added zero signs.
+	keys.InplaceSort()
 	isFakePK := tbl.GetTableDef(ctx).Pkey.PkeyColName == catalog.FakePrimaryKeyColName
 	if err := ForeachCommittedObjects(cObjs, delObjs, p,
 		func(obj objectio.ObjectEntry) (err2 error) {
@@ -3065,7 +3117,6 @@ func (tbl *txnTable) PKPersistedBetween(
 		return true, err
 	}
 
-	keys.InplaceSort()
 	bytes, _ := keys.MarshalBinary()
 	colExpr := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), tbl.tableDef.Pkey.PkeyColName)
 	inExpr := plan2.MakeInExpr(
@@ -3468,6 +3519,21 @@ func (tbl *txnTable) getPartitionStateForPKCheck(
 	}
 }
 
+// Lock claims compare signed zeros equally. Version indexes and persisted
+// Bloom filters compare physical bytes. Expand the owned probe once for both.
+func (tbl *txnTable) closeLockProbes(keys *vector.Vector, mp *mpool.MPool) (bool, error) {
+	switch keys.GetType().Oid {
+	case types.T_float32, types.T_float64:
+		return true, runtimefilter.CloseFloatSignedZero(keys, mp)
+	case types.T_varchar, types.T_varbinary:
+		if !catalog.IsUniqueIndexTable(tbl.tableName) && tbl.tableDef != nil && tbl.tableDef.GetPkey().GetPkeyColName() != catalog.CPrimaryKeyColName {
+			return true, nil
+		}
+		return runtimefilter.ClosePackedSignedZero(keys, math.MaxInt, mp)
+	}
+	return true, nil
+}
+
 func (tbl *txnTable) primaryKeysMayBeChanged(
 	ctx context.Context,
 	from types.TS,
@@ -3534,6 +3600,15 @@ func (tbl *txnTable) primaryKeysMayBeChanged(
 		snap = part.Snapshot()
 	}
 
+	if requireSubscribed {
+		exact, err := tbl.closeLockProbes(keysVector, mp)
+		if err != nil {
+			return false, err
+		}
+		if !exact {
+			return true, nil
+		}
+	}
 	var packer *types.Packer
 	put := tbl.eng.(*Engine).packerPool.Get(&packer)
 	defer put.Put()
@@ -3909,8 +3984,17 @@ func (tbl *txnTable) GetExtraInfo() *api.SchemaExtra {
 }
 
 // dupVectorWithoutNulls returns an owned copy of v with NULL rows removed.
-// If v has no NULLs it returns Dup(v). The caller must Free the result.
+// Expandable constant probes need a flat, writable copy. A single value
+// covers every repetition. The caller must Free the result.
 func dupVectorWithoutNulls(v *vector.Vector, mp *mpool.MPool) (*vector.Vector, error) {
+	if v.IsConst() && !v.IsConstNull() && v.Length() > 0 && (v.GetType().Oid.IsFloat() || v.GetType().IsVarlen()) {
+		out := vector.NewVec(*v.GetType())
+		if err := out.UnionOne(v, 0, mp); err != nil {
+			out.Free(mp)
+			return nil, err
+		}
+		return out, nil
+	}
 	if !v.HasNull() {
 		if v.AllocationAccountSelection() != nil {
 			// PK validation borrows caller-owned data. Its locally sorted copy is a

@@ -284,6 +284,9 @@ type QueryBaseContext struct {
 	queryContext context.Context
 	queryCancel  context.CancelFunc
 
+	// Shared by child pipelines, replaced before each new execution.
+	groupConcat *GroupConcatAttempt
+
 	// TODO: this is a hack here for resolving pipeline loop of recursive cte.
 	// 	we do a special clean-up for the first return pipeline in this pipeline-loop to get rid of deadlock.
 	//
@@ -311,6 +314,7 @@ func (qbCtx *QueryBaseContext) DoSpecialCleanUp(isMergeCTE bool) bool {
 
 // BuildQueryCtx refreshes the query context and cancellation method after the outer context was ready to run the query.
 func (qbCtx *QueryBaseContext) BuildQueryCtx(parent context.Context) context.Context {
+	qbCtx.groupConcat = nil
 	qbCtx.queryContext, qbCtx.queryCancel = context.WithCancel(parent)
 
 	qbCtx.Lock()

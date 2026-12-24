@@ -88,7 +88,7 @@ query_geo_projection  𝄀
 query_set_projection
 select id from query_sales.orders
 where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null;
-invalid input: json text invalid json
+Data truncation: Invalid JSON text in argument 1 to function json_extract: invalid JSON document.
 create publication paid_orders database query_sales query
 (select o.id as order_id, c.region, c.id as matched_customer, o.amount from orders o left join query_sales.customers c
 on o.customer_id = c.id where o.status = 'paid') account query_reader, query_reader_two;
@@ -176,7 +176,7 @@ create database query_sub_geo from sys publication query_geo_projection;
 select data_type, column_type, srs_id from information_schema.columns
 where table_schema = 'query_sub_geo' and table_name = 'query_geo_projection' and column_name = 'location';
 ➤ data_type[12,-1,0]  ¦  column_type[12,-1,0]  ¦  srs_id[-5,64,0]  𝄀
-POINT  ¦  POINT SRID 4326  ¦  4326
+point  ¦  POINT SRID 4326  ¦  4326
 select * from query_sub_copy_keep.query_copy_keep;
 ➤ id[4,32,0]  𝄀
 1
@@ -200,12 +200,12 @@ raw_payload  ¦  VARCHAR(1)  ¦  NO  ¦    ¦  null  ¦    ¦
 select column_name, data_type, column_type, character_maximum_length, is_nullable from information_schema.columns
 where table_schema = 'query_sub_set' order by ordinal_position;
 ➤ column_name[12,-1,0]  ¦  data_type[12,-1,0]  ¦  column_type[12,-1,0]  ¦  character_maximum_length[-5,64,0]  ¦  is_nullable[12,-1,0]  𝄀
-flag  ¦  ENUM  ¦  ENUM('no','yes')  ¦  3  ¦  NO  𝄀
-named_flags  ¦  SET  ¦  SET('no','yes')  ¦  6  ¦  NO  𝄀
-nullable_flag  ¦  ENUM  ¦  ENUM('no','yes')  ¦  3  ¦  YES  𝄀
-nullable_flags  ¦  SET  ¦  SET('no','yes')  ¦  6  ¦  YES  𝄀
-empty_label  ¦  ENUM  ¦  ENUM('')  ¦  0  ¦  NO  𝄀
-raw_payload  ¦  VARCHAR  ¦  VARCHAR(1)  ¦  1  ¦  NO
+flag  ¦  enum  ¦  ENUM('no','yes')  ¦  3  ¦  NO  𝄀
+named_flags  ¦  set  ¦  SET('no','yes')  ¦  6  ¦  NO  𝄀
+nullable_flag  ¦  enum  ¦  ENUM('no','yes')  ¦  3  ¦  YES  𝄀
+nullable_flags  ¦  set  ¦  SET('no','yes')  ¦  6  ¦  YES  𝄀
+empty_label  ¦  enum  ¦  ENUM('')  ¦  0  ¦  NO  𝄀
+raw_payload  ¦  varchar  ¦  VARCHAR(1)  ¦  1  ¦  NO
 select * from query_sub.paid_orders order by order_id;
 ➤ order_id[4,32,0]  ¦  region[12,10,0]  ¦  matched_customer[4,32,0]  ¦  amount[4,32,0]  𝄀
 1  ¦  west  ¦  10  ¦  12  𝄀

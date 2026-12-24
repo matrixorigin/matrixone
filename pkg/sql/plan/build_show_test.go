@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -47,12 +48,29 @@ func TestCoverage_buildShowGrants_ForRole(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
+func TestShowGrantsRejectsUnsupportedUsing(t *testing.T) {
+	for _, sql := range []string{
+		"show grants for current_user() using 'ungranted_role'",
+		"show grants for current_user using r1, r2",
+		"show grants for 'testuser'@'localhost' using 'r1'",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t, sql)
+			require.Nil(t, p)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got %v", err)
+			require.ErrorContains(t, err, "SHOW GRANTS ... USING")
+		})
+	}
+}
+
 func TestCoverage_buildShowGrants_ForUser(t *testing.T) {
 	mock := NewMockOptimizer(false)
 
 	// The mock optimizer doesn't have mo_user_grant table, so this should fail with a known error
 	sqls := []string{
 		"show grants for 'testuser'@'localhost'",
+		"show grants for current_user",
+		"show grants for current_user()",
 	}
 	// This is expected to fail in mock because mo_user_grant doesn't exist
 	for _, sql := range sqls {
@@ -143,12 +161,29 @@ func TestCoverage_buildShowStatus(t *testing.T) {
 }
 
 func TestCoverage_buildShowProcessList(t *testing.T) {
-	mock := NewMockOptimizer(false)
-
-	sqls := []string{
-		"show processlist",
+	ctx := NewMockOptimizer(false).CurrentContext()
+	for _, sql := range []string{"show processlist", "show full processlist"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			names := make([]string, len(cols))
+			for i, col := range cols {
+				names[i] = col.Name
+			}
+			require.Equal(t, []string{"Id", "User", "Host", "db", "Command", "Time", "State", "Info"}, names)
+			require.Equal(t, int32(types.T_int64), cols[0].Typ.Id)
+			require.Equal(t, int32(types.T_int32), cols[5].Typ.Id)
+			width := int32(100)
+			if stmt.(*tree.ShowProcessList).Full {
+				width = types.MaxVarcharLen
+			}
+			require.Equal(t, width, cols[7].Typ.Width)
+		})
 	}
-	runTestShouldPass(mock, t, sqls, false, false)
 }
 
 func TestCoverage_buildShowVariables(t *testing.T) {
@@ -1289,7 +1324,7 @@ func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
 		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
 		require.NoError(t, err)
 		def := built.GetDdl().GetCreateTable().GetTableDef()
-		def.Createsql = canonicalCreateTableSQL(stmt.(*tree.CreateTable))
+		def.Createsql = stmt.(*tree.CreateTable).ReplaySQL()
 		return def
 	}
 	source := build("create table source_t (a varchar(10) collate utf8mb4_spanish_ci, b varchar(10) collate utf8mb4_general_ci)")
@@ -1356,7 +1391,7 @@ func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
 	}
 }
 
-func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
+func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 	for _, tc := range []struct {
 		name, constraint string
 	}{
@@ -1395,35 +1430,58 @@ func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
 				require.Equal(t, "fk two words", symbol)
 			}
 
-			reopen := func(def *TableDef) *TableDef {
+			reopen := func(def *TableDef, withFK bool) *TableDef {
 				t.Helper()
 				saved := persistedReplayCreateSQL(t, def)
-				require.Contains(t, saved, "`"+symbol+"`")
+				require.Equal(t, withFK, strings.Contains(saved, "`"+symbol+"`"), saved)
 				resolved := build(saved)
 				resolved.Createsql, resolved.DbName = saved, "tpch"
-				require.Len(t, resolved.Fkeys, 1)
-				require.Equal(t, symbol, resolved.Fkeys[0].Name)
-				require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
-				mock.ctxt.tables["clone_t"] = resolved
-				mock.ctxt.objects["clone_t"] = &ObjectRef{ObjName: "clone_t", SchemaName: "tpch"}
+				if withFK {
+					require.Len(t, resolved.Fkeys, 1)
+					require.Equal(t, symbol, resolved.Fkeys[0].Name)
+					require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
+				} else {
+					require.Empty(t, resolved.Fkeys)
+				}
+				mock.ctxt.tables[def.Name] = resolved
+				mock.ctxt.objects[def.Name] = &ObjectRef{ObjName: def.Name, SchemaName: "tpch"}
 
-				full, err := runOneStmt(mock, t, "show full columns from clone_t like 'v'")
+				full, err := runOneStmt(mock, t, "show full columns from "+def.Name+" like 'v'")
 				require.NoError(t, err)
 				require.True(t, queryContainsStringLiteral(full.GetQuery(), "utf8mb4_spanish_ci"))
 				ddl, stmt, err := constructShowCreateTableSQL(ctx, resolved, nil)
 				require.NoError(t, err)
 				defer stmt.Free()
-				require.Contains(t, ddl, "CONSTRAINT `"+symbol+"`")
+				require.Equal(t, withFK, strings.Contains(ddl, "CONSTRAINT `"+symbol+"`"), ddl)
+				require.Contains(t, ddl, "`ix space`")
 				require.Contains(t, ddl, "COLLATE `utf8mb4_spanish_ci`")
-				show, err := runOneStmt(mock, t, "show create table clone_t")
+				show, err := runOneStmt(mock, t, "show create table "+def.Name)
 				require.NoError(t, err)
 				require.True(t, queryContainsStringLiteral(show.GetQuery(), ddl))
 				return resolved
 			}
-			clone := reopen(build("create table clone_t like source_t"))
-			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
-			require.NoError(t, err)
-			reopen(build(ddl))
+			like := reopen(build("create table clone_t like source_t"), false)
+			require.Len(t, source.Fkeys, 1, "LIKE must not mutate the source")
+			for _, def := range []*TableDef{source, like} {
+				ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, def)
+				require.NoError(t, err)
+				reopen(build(ddl), def == source)
+			}
 		})
 	}
+}
+
+func TestShowPluginsResultColumns(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show plugins", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	cols := GetResultColumnsFromPlan(p)
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, []string{"Name", "Status", "Type", "Library", "License"}, names)
 }

@@ -217,6 +217,7 @@ func (c *clientConn) handleHandshakeRespBefore(ctx context.Context, deadline tim
 		c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)
 
 		c.clientInfo.capability = c.mysqlProto.GetCapability()
+		c.clientInfo.collationID = c.mysqlProto.GetCollationID()
 		c.clientInfo.hash, err = c.clientInfo.getHash()
 		if err != nil {
 			return err

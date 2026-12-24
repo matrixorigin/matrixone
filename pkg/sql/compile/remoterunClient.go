@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
@@ -110,7 +111,9 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 
 		return nil, err
 	}
+	sender.statementProc = s.Proc
 	sender.warningBatch = s.Proc.GetWarningDiagnosticBatch()
+	sender.groupConcat = s.Proc.GroupConcatAttempt()
 
 	debugMsg := ""
 	_, sub_sql, exist := fault.TriggerFault("inject_send_pipeline")
@@ -437,8 +440,10 @@ type messageSenderOnClient struct {
 	mp *mpool.MPool
 
 	// anal was used to merge remote-run's cost analysis information.
-	anal         *AnalyzeModule
-	warningBatch *process.WarningDiagnosticBatch
+	anal          *AnalyzeModule
+	statementProc *process.Process
+	warningBatch  *process.WarningDiagnosticBatch
+	groupConcat   *process.GroupConcatAttempt
 
 	// message sender and its data receiver.
 	streamSender morpc.Stream
@@ -472,6 +477,7 @@ type messageSenderOnClient struct {
 	gaugeDecOnce sync.Once
 	terminalMu   sync.Mutex
 	terminalSeen bool
+	drainErr     error // written once by close, after receiver cleanup
 }
 
 func newMessageSenderOnClient(
@@ -720,23 +726,9 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 			}
 			batchSequence = sequence
 		}
-		if m.IsEndMessage() {
-			if len(m.GetAnalyse()) == 0 && sender.warningBatch != nil {
-				return nil, false, moerr.NewInvalidStateNoCtx("remote terminal lacks warning diagnostics")
-			}
-			if len(m.GetAnalyse()) > 0 {
-				if err = sender.dealRemoteTerminal(m.GetAnalyse()); err != nil {
-					return nil, false, err
-				}
-			}
-		}
-		if info, get := m.TryToGetMoErr(); get {
-			sender.markTerminal(m, false)
-			return nil, false, info
-		}
-		if m.IsEndMessage() {
-			sender.markTerminal(m, true)
-			return nil, true, nil
+		if m.IsEndMessage() || len(m.GetErr()) > 0 {
+			err := sender.receiveTerminal(m, true)
+			return nil, err == nil, err
 		}
 
 		if dataBuffer == nil {
@@ -860,15 +852,11 @@ func (sender *messageSenderOnClient) waitingTheStopResponse() {
 			message := val.(*pipeline.Message)
 
 			if message.IsEndMessage() || len(message.GetErr()) > 0 {
-				if len(message.GetAnalyse()) > 0 {
-					_ = sender.dealRemoteTerminal(message.GetAnalyse())
+				// The same terminal owns diagnostics on normal and early EOF.
+				// A local stop may suppress cancellation, never a strict cut.
+				if err := sender.receiveTerminal(message, false); sender.groupConcat != nil && !process.IsCancellation(err) {
+					sender.drainErr = err
 				}
-				// StopSending is also a clean teardown when the original server
-				// worker answers with its negotiated terminal response. The later FIN
-				// still waits for the same server cleanup barrier. Unnegotiated or
-				// mismatched terminal responses remain poisoned.
-				sender.markTerminal(message, message.IsEndMessage())
-				// in fact, we should deal the cost analysis information here.
 				return
 			}
 
@@ -941,7 +929,33 @@ func (sender *messageSenderOnClient) dealRemoteAnalysis(p models.PhyPlan) {
 	sender.anal.AppendRemotePhyPlan(p)
 }
 
-func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
+func (sender *messageSenderOnClient) receiveTerminal(m *pipeline.Message, allowPublishInsertID bool) error {
+	remoteErr, _ := m.TryToGetMoErr()
+	var analysisErr error
+	if data := m.GetAnalyse(); len(data) != 0 {
+		publishInsertID := allowPublishInsertID && m.IsEndMessage() && len(m.GetErr()) == 0
+		analysisErr = sender.dealRemoteTerminal(data, publishInsertID)
+	} else if sender.warningBatch != nil {
+		analysisErr = moerr.NewInvalidStateNoCtx("remote terminal lacks warning diagnostics")
+	}
+	sender.markTerminal(m, remoteErr == nil && analysisErr == nil && m.IsEndMessage())
+	if remoteErr != nil {
+		// The previous worker implementation sent a terminal 1260. Defer
+		// that promotion too, so a destination error still wins. Unknown
+		// terminal formats cannot establish successful completion.
+		if sender.groupConcat != nil && moerr.IsMoErrCode(remoteErr, moerr.ErrGroupConcatCut) {
+			var row uint64
+			if _, err := fmt.Sscanf(remoteErr.Error(), "Row %d was cut by GROUP_CONCAT()", &row); err == nil && row > 0 {
+				sender.groupConcat.Report(row, true)
+				return nil
+			}
+		}
+		return remoteErr
+	}
+	return analysisErr
+}
+
+func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInsertID bool) error {
 	sender.terminalMu.Lock()
 	defer sender.terminalMu.Unlock()
 	if sender.terminalSeen {
@@ -963,7 +977,7 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
 		if sender.warningBatch == nil {
 			return moerr.NewInvalidStateNoCtx("unexpected remote warnings")
 		}
-		if !sender.warningBatch.AppendRemoteBatch(envelope.WarningTotal, envelope.WarningRecords, envelope.WarningExpressions) {
+		if !sender.warningBatch.AppendRemoteWarnings(envelope.WarningTotal, envelope.WarningRecords, envelope.WarningExpressions, envelope.WarningGroupConcatCuts) {
 			return moerr.NewInvalidInputNoCtx("invalid remote expression warnings")
 		}
 	}
@@ -981,6 +995,15 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
 			envelope.CompletedAllocationGroups,
 		)
 	}
+	if sender.groupConcat != nil {
+		sender.groupConcat.Report(envelope.GroupConcatCut, envelope.GroupConcatComplete)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.WrittenInsertIDs != nil {
+		sender.statementProc.PublishWrittenInsertIDs(*envelope.WrittenInsertIDs)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.FirstGeneratedInsertID != 0 {
+		sender.statementProc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: envelope.FirstGeneratedInsertID})
+	}
 	sender.terminalSeen = true
 	return nil
 }
@@ -991,6 +1014,14 @@ func (sender *messageSenderOnClient) close() {
 		defer sender.gaugeDecOnce.Do(func() { v2.PipelineMessageSenderGauge.Dec() })
 
 		sender.waitingTheStopResponse()
+		if sender.groupConcat != nil {
+			sender.terminalMu.Lock()
+			seen := sender.terminalSeen
+			sender.terminalMu.Unlock()
+			if !seen {
+				sender.groupConcat.Report(0, false)
+			}
+		}
 		sender.stateMu.Lock()
 		receiveClosed, reuseEligible := sender.receiveClosed, sender.reuseEligible
 		sender.stateMu.Unlock()

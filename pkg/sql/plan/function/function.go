@@ -229,7 +229,9 @@ func getFunctionByName(ctx context.Context, name string, args []types.Type, lega
 		r.cannotRunInParallel = f.Overloads[r.overloadId].cannotParallel
 
 	case failedFunctionParametersWrong:
-		if check.invalidJSONArgumentIndex != 0 {
+		if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+			err = jsonDepthArgumentError(ctx, args[0], false)
+		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
 		} else if f.isFunction() {
 			err = moerr.NewInvalidArg(ctx, fmt.Sprintf("function %s", name), args)
@@ -343,6 +345,9 @@ func GetAggFunctionNameByID(overloadID int64) string {
 func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 	fid, _ := DecodeOverloadID(overloadID & DistinctMask)
 	switch fid {
+	case DATABASE:
+		// DATABASE and its SCHEMA alias can observe an unset default database.
+		return false
 	case DIV, INTEGER_DIV, MOD:
 		// A zero divisor produces NULL even when both operands are NOT NULL.
 		// STRICT describes NULL-input propagation, not a non-NULL output proof.
@@ -506,8 +511,9 @@ func HasExecutionSideEffects(fid int32) bool {
 // EvaluationCountMatters reports calls for which evaluating once per input
 // row instead of once per matching pair can change observable behavior.
 // CannotFold also covers stable conversions and session inputs, so it
-// cannot answer this question.
-func EvaluationCountMatters(overloadID int64) bool {
+// cannot answer this question. Callers without arguments get a conservative
+// answer; callers with arguments must still check the arguments themselves.
+func EvaluationCountMatters(overloadID int64, args ...*plan.Expr) bool {
 	if _, ok := GetFunctionByIdWithoutError(overloadID); !ok {
 		return true
 	}
@@ -518,6 +524,15 @@ func EvaluationCountMatters(overloadID int64) bool {
 	switch fid {
 	case RANDOM, RANDOM_BYTES, UUID, SYSDATE, SLEEP, CURRVAL, LASTVAL:
 		return true
+	case CONVERT:
+		// Both USING overloads can warn per row, but a literal binary target
+		// only copies bytes. Unknown targets must retain the same scope.
+		if len(args) != 2+int(index) {
+			return true
+		}
+		charset := args[1].GetLit()
+		return charset == nil || charset.Isnull || charset.Src != nil ||
+			!strings.EqualFold(charset.GetSval(), "binary")
 	case UNIX_TIMESTAMP:
 		return index == 0 // only the no-argument overload reads the clock
 	case LOAD_FILE, LOAD_TEXT, ONNX_RUN, CHECK_ASYNC_DATALINK_SOURCE,

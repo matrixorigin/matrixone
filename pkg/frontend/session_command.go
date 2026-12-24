@@ -81,9 +81,10 @@ func (rt *Routine) resetClientSession(ctx context.Context, old *Session) error {
 	// Match the transport to the published defaults only after the old
 	// session has been retired successfully.
 	if mp, ok := protocol.(*MysqlProtocolImpl); ok {
-		mp.applySessionPacketSize(packetSize)
+		mp.resetWithPacketLimit(candidate, packetSize)
+	} else {
+		protocol.Reset(candidate)
 	}
-	protocol.Reset(candidate)
 	candidate.SetDatabaseName(db)
 	rt.setSession(candidate)
 	candidate.getRoutineManager().sessionManager.AddSession(candidate)

@@ -58,6 +58,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -2476,6 +2478,101 @@ func splitProtocolPackets(t *testing.T, data []byte) [][]byte {
 		pos = end
 	}
 	return packets
+}
+
+func TestStatementClosePreservesExecutionWarnings(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{total: 1}}
+	ses.SetCmd(COM_STMT_CLOSE)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+
+	// An explicit SQL DEALLOCATE is a new client statement.
+	ses.SetCmd(COM_QUERY)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.Zero(t, ses.statementWarningCount())
+}
+
+func TestSelectResultTerminatorWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, total := range []uint64{0, 0x102, 65536} {
+		ses.errInfo = &errInfo{total: total}
+		requireSelectTerminatorWarnings(t, ses, proc, uint16(min(total, 65535)))
+	}
+}
+
+func TestGroupConcatOrderByWireWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ctx := plan.NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := plan.BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+
+	// Finalize each planned call over one oversized row. A hidden aggregate
+	// for ORDER BY would add a second cut, even at zero retention.
+	budget := process.NewWarningDiagnosticBudget(4096)
+	ses.errInfo = &errInfo{budget: budget}
+	warnings := process.NewWarningDiagnosticBatch(0, true, budget)
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	value := testutil.MakeVarcharVector([]string{"abcde"}, nil, proc.Mp())
+	defer value.Free(proc.Mp())
+	id := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
+	defer id.Free(proc.Mp())
+	for _, node := range p.GetQuery().Nodes {
+		for _, expr := range node.AggList {
+			fn := expr.GetF()
+			agg, err := aggexec.MakeAgg(proc.Mp(), fn.Func.Obj, false, *value.GetType(), *id.GetType())
+			require.NoError(t, err)
+			defer agg.Free()
+			require.NoError(t, agg.SetExtraInformation(aggexec.AggregateConfig{
+				Type: fn.AggConfigType, Data: aggexec.EncodeGroupConcatOrderedConfig(fn.AggConfig, 4),
+			}, 0))
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{value, id}))
+			vecs, err := colexec.FlushAggregate(proc, agg)
+			require.NoError(t, err)
+			for _, vec := range vecs {
+				vec.Free(proc.Mp())
+			}
+		}
+	}
+	ses.PublishWarningDiagnosticBatch(warnings)
+	require.Empty(t, ses.errInfo.records)
+	requireSelectTerminatorWarnings(t, ses, proc, 1)
+}
+
+func requireSelectTerminatorWarnings(t *testing.T, ses *Session, proc *process.Process, expected uint16) {
+	t.Helper()
+	wire := &prepareResponseCaptureConn{}
+	ioSession, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer ioSession.Close()
+	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: &tree.Select{}, proc: proc, isLastStmt: true}
+	resp := NewMysqlResp(proto)
+	for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+		proto.capability = cap
+		offset := 1
+		if cap&CLIENT_DEPRECATE_EOF != 0 {
+			offset = 5
+		}
+		wire.writes = nil
+		require.NoError(t, resp.respStreamResultRow(ses, exec))
+		packets := splitProtocolPackets(t, wire.writes)
+		require.Len(t, packets, 1)
+		require.Equal(t, byte(0xfe), packets[0][0])
+		require.Equal(t, expected, binary.LittleEndian.Uint16(packets[0][offset:]))
+	}
 }
 
 func readPrepareLenEncString(t *testing.T, data []byte, pos *int) string {
@@ -6138,5 +6235,87 @@ func TestDatetimeExactSecondWireRowsKeepDeclaredScale(t *testing.T) {
 			require.NoError(t, proto.tcpConn.Flush())
 			require.Equal(t, tc.want, splitProtocolPackets(t, raw.data))
 		})
+	}
+}
+
+func TestGroupConcatReturningWarningCount(t *testing.T) {
+	for _, cmd := range []CommandType{COM_QUERY, COM_STMT_EXECUTE} {
+		for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+			t.Run(fmt.Sprintf("%d-%d", cmd, cap), func(t *testing.T) {
+				ses := newSes(gomock.NewController(t))
+				defer ses.Close()
+				ses.SetCmd(cmd)
+				ses.txnHandler = &TxnHandler{}
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				ses.errInfo = &errInfo{total: 1, maxCnt: 0}
+				wire := &prepareResponseCaptureConn{}
+				ioSession, err := NewIOSession(wire, getPu(""), "")
+				require.NoError(t, err)
+				defer ioSession.Close()
+				proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+				proto.SetSession(ses)
+				proto.capability = cap
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				spool := &returningSpool{}
+				defer func() { require.NoError(t, spool.Close()) }()
+				require.NoError(t, spool.BeginAttempt(proc.Ctx, 0, proc))
+				require.NoError(t, spool.SealAttempt(0))
+				col := &MysqlColumn{}
+				col.SetName("g")
+				col.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+				state := &returningState{spool: spool, columns: []any{col}, affectedRows: 3}
+				exec := &ExecCtx{reqCtx: proc.Ctx, ses: ses, stmt: &tree.Insert{}, proc: proc, returning: state}
+				resp := NewMysqlResp(proto)
+				require.NoError(t, resp.respDeferredResultRow(ses, exec))
+				pkts := splitProtocolPackets(t, wire.writes)
+				require.NotEmpty(t, pkts)
+				end := pkts[len(pkts)-1]
+				require.Equal(t, byte(0xfe), end[0])
+				offset := 1
+				if cap&CLIENT_DEPRECATE_EOF != 0 {
+					require.EqualValues(t, 3, end[1])
+					offset = 5
+				}
+				require.EqualValues(t, 1, binary.LittleEndian.Uint16(end[offset:]))
+				require.NotZero(t, binary.LittleEndian.Uint16(end[3:])&SERVER_MORE_RESULTS_EXISTS)
+				ses.resetDiagnostics()
+				wire.writes = nil
+				exec.stmt, exec.isLastStmt = &tree.Select{}, true
+				require.NoError(t, resp.respStreamResultRow(ses, exec))
+				end = splitProtocolPackets(t, wire.writes)[0]
+				require.Zero(t, binary.LittleEndian.Uint16(end[offset:]))
+				require.Zero(t, binary.LittleEndian.Uint16(end[3:])&SERVER_MORE_RESULTS_EXISTS)
+			})
+		}
+	}
+}
+
+func TestWireColumnLabel(t *testing.T) {
+	proto := &MysqlProtocolImpl{io: NewIOPackage(true)}
+	alias := strings.Repeat("猫", 256)
+	prefix := strings.Repeat("a", 254)
+	for _, tc := range []struct{ label, want string }{
+		{alias, alias},
+		{prefix + "猫" + strings.Repeat("b", 300), prefix},
+		{strings.Repeat("1,", 1500), strings.Repeat("1,", 127) + "1"},
+	} {
+		col := &MysqlColumn{}
+		col.SetName(tc.label)
+		col.SetOrgName(tc.label)
+		for _, cmd := range []int{int(COM_QUERY), int(COM_STMT_PREPARE)} {
+			data := proto.makeColumnDefinition41Payload(col, cmd)[HeaderOffset:]
+			pos := 0
+			for i := 0; i < 6; i++ {
+				got, next, ok := proto.readStringLenEnc(data, pos)
+				if !ok || (i >= 4 && got != tc.want) {
+					t.Fatalf("field %d: got %q, want %q", i, got, tc.want)
+				}
+				pos = next
+			}
+			if col.Name() != tc.label || col.OrgName() != tc.label {
+				t.Fatal("modified column metadata")
+			}
+		}
 	}
 }

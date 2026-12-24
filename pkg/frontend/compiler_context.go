@@ -171,6 +171,32 @@ func (tcc *TxnCompilerContext) GetBuildingAlterView() (bool, string, string) {
 	return tcc.buildAlterView, tcc.dbOfView, tcc.nameOfView
 }
 
+// MySQLDDLCompat is session-local and is never inherited by background SQL.
+func (tcc *TxnCompilerContext) MySQLDDLCompat() bool {
+	if tcc.execCtx == nil {
+		return false
+	}
+	ses, ok := tcc.GetSession().(*Session)
+	return ok && ses.mysqlDDLCompat()
+}
+
+// ClientUpdateCounts opts in only for foreground MySQL requests. Background
+// executors use the matched count for internal state transitions.
+func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
+	if tcc.execCtx == nil || tcc.execCtx.reqCtx == nil || defines.IsInternalExecutor(tcc.execCtx.reqCtx) {
+		return false
+	}
+	ses, ok := tcc.GetSession().(*Session)
+	if !ok || ses == nil || ses.GetIsInternal() {
+		return false
+	}
+	switch tcc.execCtx.stmt.(type) {
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		return false
+	}
+	return true
+}
+
 func (tcc *TxnCompilerContext) GetSession() FeSession {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()
@@ -410,6 +436,13 @@ func (tcc *TxnCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *pla
 		return "", err
 	}
 	return database.GetCreateSql(tempCtx), nil
+}
+
+func (tcc *TxnCompilerContext) LoadFileRoot() string {
+	if pu := getPuIfPresent(tcc.GetSession().GetService()); pu != nil && pu.SV != nil {
+		return pu.SV.SecureFilePriv
+	}
+	return ""
 }
 
 func (tcc *TxnCompilerContext) GetConfig(varName string, dbName string, tblName string) (string, error) {
@@ -1491,4 +1524,11 @@ func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *p
 		return 0, 0
 	}
 	return observer.BoundEqualityRows(tcc.GetContext(), th.GetTxn(), tcc.GetProcess(), table, column, filter)
+}
+
+func (tcc *TxnCompilerContext) SessionShowFields() uint64 {
+	if ses, ok := tcc.GetSession().(*Session); ok {
+		return ses.showFields.Load()
+	}
+	return 0
 }

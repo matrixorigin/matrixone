@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -143,6 +144,11 @@ func NewCompile(
 	c.sql = sql
 	c.proc.SetMessageBoard(c.MessageBoard)
 	c.stmt = stmt
+	// Non-frontend callers can supply a bare process. Establish the same
+	// policy as prepared and internal execution before binding pipelines.
+	if name, query, _ := proc.GetStmtProfile().GetStatementRuntimeProfile(); name == "" && query == "" {
+		BindStatementRuntimeProfile(proc, stmt)
+	}
 	c.addr = addr
 	c.isInternal = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
@@ -246,6 +252,9 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.fill = fill
 	c.sql = sql
 	c.affectRows.Store(0)
+	if c.updateChanged != nil {
+		c.updateChanged.Store(0)
+	}
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -253,7 +262,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	if c.lockMeta != nil {
 		c.lockMeta.reset(c.proc)
 	}
-	if err := refreshGroupConcatMaxLen(c.scopes, proc); err != nil {
+	if err := refreshGroupConcatMaxLen(c.scopes, proc, c.isPrepare, c.preparedGroupConcatMaxLen); err != nil {
 		return err
 	}
 	rejectZeroTemporal, err := util.RejectZeroTemporalWritePolicy(proc)
@@ -336,6 +345,7 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.affectRows.Store(0)
+	c.updateChanged = nil
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -366,6 +376,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -376,6 +387,7 @@ func (c *Compile) clear() {
 	c.remoteFragmentCounts = nil
 	c.remoteExecutionID = uuid.Nil
 	c.isPrepare = false
+	c.preparedGroupConcatMaxLen = 0
 	c.importMemoryPrepared = false
 	c.hasMergeOp = false
 	c.needBlock = false
@@ -388,6 +400,7 @@ func (c *Compile) clear() {
 	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
+	c.keepAutoIncrementEpoch = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
@@ -635,6 +648,11 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 // SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
+}
+
+// SetPreparedGroupConcatMaxLen carries the statement high-water mark into a new physical compile.
+func (c *Compile) SetPreparedGroupConcatMaxLen(maxLen uint64) {
+	c.preparedGroupConcatMaxLen = maxLen
 }
 
 func (c *Compile) SetIsPrepare(isPrepare bool) {
@@ -1096,14 +1114,7 @@ func (c *Compile) lockTable() error {
 	slices.Sort(tableIDs)
 	for _, tableID := range tableIDs {
 		tbl := c.lockTables[tableID]
-		typ := plan2.MakeTypeByPlan2Type(tbl.PrimaryColTyp)
-		if err := lockop.LockTableWithMode(
-			c.e,
-			c.proc,
-			tbl.TableId,
-			typ,
-			tbl.Mode,
-			false); err != nil {
+		if err := lockop.LockTableForTarget(c.e, c.proc, tbl); err != nil {
 			return err
 		}
 	}
@@ -1414,6 +1425,11 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.NodeType == plan.Node_PROJECT && node.ExtraOptions == plan2.SequencePublication {
+			source := materialized.NewSource(1)
+			source.RequireCompletionOf([]*materialized.Source{source})
+			ss = c.materializeInput(ss, source)
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1534,7 +1550,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
-	case plan.Node_MINUS, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 		left, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
@@ -1690,6 +1706,22 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			return nil, err
 		}
 		ss = c.compileProjection(node, ss)
+		if node.UpdateCountCtx != nil && !c.isInternal {
+			// One coordinator-local owner sees each accepted target row once.
+			// Publish only on EOF and discard the counter on a failed attempt.
+			if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
+				ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+			}
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
+			}
+			// Multi-target UPDATE attaches one counter per distinct target table.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
+			count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+			ss[0].setRootOperator(count)
+			c.anal.isFirst = false
+		}
 		return ss, nil
 	case plan.Node_VECTOR_QUERY_TOP:
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
@@ -4560,7 +4592,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	left = append(left, right...)
 	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(gn, true, c.proc)
+	op := constructGroup(gn, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	if len(gn.GroupBy) != len(node.ProjectList) {
@@ -4645,8 +4677,9 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 		arg := intersect.NewArgument()
 		arg.HashKey = hashKey
 		op = arg
-	case plan.Node_INTERSECT_ALL:
+	case plan.Node_INTERSECT_ALL, plan.Node_MINUS_ALL:
 		arg := intersectall.NewArgument()
+		arg.Except = nodeType == plan.Node_MINUS_ALL
 		arg.HashKey = hashKey
 		op = arg
 	default:
@@ -5464,7 +5497,7 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	// Keep the window on one coordinator pipeline. An already serial local
 	// input needs neither a connector nor another merge receiver.
 	ss = c.singleCoordinatorInput(ss)
-	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	arg := constructWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5475,7 +5508,7 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructTimeWindow(c.proc.Ctx, node, c.proc)
+	arg := constructTimeWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5483,16 +5516,22 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) singleLocalMerge(ss []*Scope) bool {
+	return len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
+		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
+}
+
 func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// TimeWin already produces one ordered stream on the coordinator.
+	// Keep Fill on that stream instead of copying each batch through another merge.
+	if !c.singleLocalMerge(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	arg := constructFill(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
@@ -5629,14 +5668,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(node, true, c.proc)
+		op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5669,7 +5708,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5688,7 +5727,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(node, false, c.proc)
+			op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5719,7 +5758,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(node, true, c.proc)
+	op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5770,7 +5809,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(node, true, c.proc)
+	groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5782,7 +5821,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(node, true, c.proc)
+			op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5837,7 +5876,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(node, true, c.proc)
+		groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}
@@ -5881,6 +5920,20 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	return ss, nil
 }
 
+// Cacheable plans can run under different SQL modes. Keep non-transactional
+// writers on the coordinator whenever their input can cut, even if the
+// initial execution is permissive. Source pipelines may still run remotely.
+func hasGroupConcat(nodes []*plan.Node) bool {
+	// DecodeOverloadID retains the DISTINCT flag in the upper bit.
+	matches := func(id int32) bool { return id&int32(function.DistinctMask>>32) == function.GROUP_CONCAT }
+	for _, n := range nodes {
+		if exprsHaveFunction(n.GetAggList(), matches) || exprsHaveFunction(n.GetWinSpecList(), matches) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
 	if ok, err := isIcebergAppendInsert(c.proc.Ctx, node); err != nil {
@@ -5920,7 +5973,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 		if err != nil {
 			return nil, err
 		}
-		if localFileStage {
+		if localFileStage || hasGroupConcat(nodes) {
 			// Only merge scopes on remote CNs onto the current CN.
 			// Same-CN parallel writers share the same filesystem and
 			// use unique filename directives (%U / %<n>N), so they are safe
@@ -6233,9 +6286,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	if err != nil {
 		return nil, err
 	}
-	localInput := len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
-		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
-	if len(keys) > 0 || !localInput {
+	if len(keys) > 0 || !c.singleLocalMerge(ss) {
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		ss = []*Scope{c.newMergeScope(ss)}
 	}
@@ -6330,6 +6381,10 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 }
 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	skipLocked := node.ExtraOptions == plan2.LockSkipLocked
+	if skipLocked && !c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED requires pessimistic transactions")
+	}
 	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
 	if publisherSnapshotCheck {
 		if len(node.LockTargets) != 1 {
@@ -6375,7 +6430,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// The publisher snapshot check uses a statement-context marker. Keep
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
-		(publisherSnapshotCheck && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
+		((publisherSnapshotCheck || skipLocked) && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6385,6 +6440,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	if err != nil {
 		return nil, err
 	}
+	lockOpArg.SkipLocked = skipLocked
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)
 	c.anal.isFirst = false
@@ -8129,4 +8185,29 @@ func (c *Compile) isCCPRTaskTransaction() bool {
 		}
 	}
 	return false
+}
+
+// materializeInput merges producers into one local, spillable source. The
+// caller defines which producers must finish before its reader may start.
+func (c *Compile) materializeInput(ss []*Scope, source *materialized.Source) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	// CTE step IDs are below this range. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	dispatch := constructDispatchLocal(true, true, false, false, nil)
+	dispatch.MaterializedSource = source
+	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(dispatch)
+	consumer := c.newEmptyMergeScope()
+	consumer.Proc = c.proc.NewNoContextChildProc(0)
+	consumer.PreScopes = []*Scope{producer}
+	reader := merge.NewArgument().WithSinkScan(true)
+	reader.MaterializedSource = source
+	reader.MaterializedReaderID = 0
+	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	consumer.setRootOperator(reader)
+	return []*Scope{consumer}
 }

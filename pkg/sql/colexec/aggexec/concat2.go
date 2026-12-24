@@ -54,6 +54,33 @@ type groupConcatExec struct {
 	h0SpillData      *os.File
 	orderedSpillRuns [][]groupConcatSpillRun
 	maxLen           uint64
+	warnings         *GroupConcatWarnings
+}
+
+// GroupConcatWarnings belongs to one finalization. Count includes cuts beyond
+// the session's retention limit. Only contributing rows advance the ordinal.
+type GroupConcatWarnings struct {
+	Count uint64
+	Rows  []uint64
+	row   uint64
+	limit int
+}
+
+// FlushWithGroupConcatWarnings transfers diagnostics only on success. Neither
+// the retained rows nor the ordinal survive a failed flush or executor reuse.
+func FlushWithGroupConcatWarnings(ctx context.Context, agg AggFuncExec, limit int) ([]*vector.Vector, GroupConcatWarnings, error) {
+	exec, ok := agg.(*groupConcatExec)
+	if !ok {
+		vecs, err := FlushWithContext(ctx, agg)
+		return vecs, GroupConcatWarnings{}, err
+	}
+	exec.warnings = &GroupConcatWarnings{limit: limit}
+	defer func() { exec.warnings = nil }()
+	vecs, err := exec.FlushWithContext(ctx)
+	if err != nil {
+		return nil, GroupConcatWarnings{}, err
+	}
+	return vecs, *exec.warnings, nil
 }
 
 var (
@@ -93,6 +120,18 @@ func EncodeGroupConcatOrderedConfig(config []byte, maxLen uint64) []byte {
 	binary.LittleEndian.PutUint64(runtimeConfig[len(groupConcatOrderedConfigMagic):], maxLen)
 	copy(runtimeConfig[groupConcatOrderedConfigHeaderSize:], config)
 	return runtimeConfig
+}
+
+// PreparedGroupConcatLimit returns the limit already captured in the
+// compiled aggregate. Legacy separator-only configurations have no floor.
+func PreparedGroupConcatLimit(config []byte) uint64 {
+	if len(config) >= groupConcatOrderedConfigHeaderSize && bytes.HasPrefix(config, groupConcatOrderedConfigMagic) {
+		return binary.LittleEndian.Uint64(config[len(groupConcatOrderedConfigMagic):])
+	}
+	if len(config) >= groupConcatConfigHeaderSize && bytes.HasPrefix(config, groupConcatConfigMagic) {
+		return binary.LittleEndian.Uint64(config[len(groupConcatConfigMagic):])
+	}
+	return 0
 }
 
 func RefreshGroupConcatConfigMaxLen(config []byte, maxLen uint64) []byte {
@@ -682,23 +721,15 @@ func (exec *groupConcatExec) flushSpilledGroup(
 				}
 				seen[key] = struct{}{}
 			}
-			if !first {
-				var truncated bool
-				buf, truncated = appendGroupConcatBytes(
-					buf, exec.separator, exec.maxLen, exec.retType.Oid == types.T_blob,
-				)
-				if truncated {
-					break
-				}
-			}
-			first = false
 			var truncated bool
-			if buf, truncated, err = exec.appendConcatPayload(buf, entry.concatPayload); err != nil {
+			buf, truncated, err = exec.appendConcatRow(buf, entry.concatPayload, first)
+			if err != nil {
 				return nil, err
 			}
 			if truncated {
 				break
 			}
+			first = false
 		}
 		return buf, nil
 	}
@@ -774,23 +805,15 @@ func (exec *groupConcatExec) flushSpilledGroup(
 			}
 			seen[key] = struct{}{}
 		}
-		if !first {
-			var truncated bool
-			buf, truncated = appendGroupConcatBytes(
-				buf, exec.separator, exec.maxLen, exec.retType.Oid == types.T_blob,
-			)
-			if truncated {
-				break
-			}
-		}
-		first = false
 		var truncated bool
-		if buf, truncated, err = exec.appendConcatPayload(buf, entry.concatPayload); err != nil {
+		buf, truncated, err = exec.appendConcatRow(buf, entry.concatPayload, first)
+		if err != nil {
 			return nil, err
 		}
 		if truncated {
 			break
 		}
+		first = false
 		heads[run], err = readGroupConcatRunEntry(exec.h0SpillData, &runs[run])
 		if err != nil {
 			return nil, err
@@ -1273,24 +1296,15 @@ func (exec *groupConcatExec) flushOrderedEntries(
 			}
 			seen[key] = struct{}{}
 		}
-		if !first {
-			var truncated bool
-			buf, truncated = appendGroupConcatBytes(
-				buf, exec.separator, exec.maxLen, exec.retType.Oid == types.T_blob,
-			)
-			if truncated {
-				break
-			}
-		}
-		first = false
 		var truncated bool
-		buf, truncated, err = exec.appendConcatPayload(buf, entry.concatPayload)
+		buf, truncated, err = exec.appendConcatRow(buf, entry.concatPayload, first)
 		if err != nil {
 			return nil, err
 		}
 		if truncated {
 			break
 		}
+		first = false
 	}
 	return buf, nil
 }
@@ -1398,32 +1412,40 @@ func (exec *groupConcatExec) flushGroupInInputOrder(st aggState, group uint16) (
 			return nil
 		}
 		payload := aggPayloadFromKey(&exec.aggInfo, key)
-		if !first {
-			buf, truncated = appendGroupConcatBytes(
-				buf, exec.separator, exec.maxLen, exec.retType.Oid == types.T_blob,
-			)
-			if truncated {
-				return nil
-			}
-		}
+		var err error
+		buf, truncated, err = exec.appendConcatRow(buf, payload, first)
 		first = false
-		var (
-			err              error
-			payloadTruncated bool
-		)
-		buf, payloadTruncated, err = exec.appendConcatPayload(buf, payload)
-		if err != nil {
-			return err
-		}
-		if payloadTruncated {
-			truncated = true
-			return nil
-		}
-		return nil
+		return err
 	}); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// Append the separator and payload as one contribution. The first cut ends
+// the group, even when the separator or a multi-byte character was cut.
+func (exec *groupConcatExec) appendConcatRow(buf, payload []byte, first bool) ([]byte, bool, error) {
+	var truncated bool
+	if !first {
+		buf, truncated = appendGroupConcatBytes(buf, exec.separator, exec.maxLen, exec.retType.Oid == types.T_blob)
+	}
+	if !truncated {
+		var err error
+		buf, truncated, err = exec.appendConcatPayload(buf, payload)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if w := exec.warnings; w != nil {
+		w.row++
+		if truncated {
+			w.Count++
+			if len(w.Rows) < w.limit {
+				w.Rows = append(w.Rows, w.row)
+			}
+		}
+	}
+	return buf, truncated, nil
 }
 
 func (exec *groupConcatExec) appendConcatPayload(

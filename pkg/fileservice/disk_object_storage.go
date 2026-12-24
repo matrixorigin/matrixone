@@ -324,7 +324,6 @@ func (d *diskObjectStorage) Write(ctx context.Context, key string, r io.Reader, 
 	if err := tempFile.Sync(); err != nil {
 		return err
 	}
-	fadviseDontNeed(tempFile, 0, 0)
 	tempClosed = true
 	if err := tempFile.Close(); err != nil {
 		return err
@@ -338,10 +337,12 @@ func (d *diskObjectStorage) Write(ctx context.Context, key string, r io.Reader, 
 		}
 	}
 
-	if err := os.Rename(tempFile.Name(), path); err != nil {
+	staged := stagedFile(tempPath)
+	if err := os.Rename(tempPath, path); err != nil {
 		return err
 	}
 	tempRenamed = true
+	fadviseDontNeedPublished(path, staged, 0, 0)
 
 	return nil
 }

@@ -161,7 +161,7 @@ primary key(a)
 );
 show indexes from t;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    a
+t    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 create account acc_idx ADMIN_NAME 'root' IDENTIFIED BY '123456';
 create database db1;
 use db1;
@@ -174,7 +174,7 @@ primary key(a)
 );
 show indexes from t;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
-t    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    a
+t    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 drop database db1;
 drop account acc_idx;
 use information_schema;
@@ -182,8 +182,10 @@ show tables;
 Tables_in_information_schema
 character_sets
 check_constraints
+collation_character_set_applicability
 collations
 column_privileges
+column_statistics
 columns
 engines
 events
@@ -257,8 +259,8 @@ Field    Type    Null    Key    Default    Extra    Comment
 table_catalog    VARCHAR(3)    NO        null        
 table_schema    VARCHAR(5000)    YES        null        
 table_name    VARCHAR(5000)    YES        null        
-view_definition    TEXT(0)    YES        null        
-check_option    VARCHAR(4)    NO        null        
+view_definition    VARCHAR(65535)    YES        null
+check_option    VARCHAR(8)    YES        null
 is_updatable    VARCHAR(3)    NO        null        
 definer    VARCHAR(65535)    YES        null        
 security_type    VARCHAR(7)    NO        null        

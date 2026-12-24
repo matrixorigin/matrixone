@@ -4,6 +4,28 @@ savepoint a;
 release savepoint a;
 savepoint b;
 rollback to savepoint b;
-internal error: savepoint has not been implemented yet. please rollback the transaction.
 release savepoint b;
 commit;
+create table sp_insert_test(id int primary key);
+begin;
+insert into sp_insert_test values (1);
+savepoint before_second;
+insert into sp_insert_test values (2);
+rollback to savepoint before_second;
+release savepoint before_second;
+commit;
+select id from sp_insert_test order by id;
+id
+1
+begin;
+insert into sp_insert_test values (3);
+savepoint before_delete;
+delete from sp_insert_test where id=1;
+rollback to savepoint before_delete;
+not supported: savepoint rollback requires in-memory inserts
+commit;
+not supported: commit after failed rollback to savepoint
+select id from sp_insert_test order by id;
+id
+1
+drop table sp_insert_test;

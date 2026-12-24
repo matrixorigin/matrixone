@@ -49,6 +49,8 @@ const remoteTerminalResourceVersion = 3
 type remoteTerminalEnvelope struct {
 	models.PhyPlan
 	TerminalResourceVersion   uint32                           `json:"terminal_resource_version,omitempty"`
+	WrittenInsertIDs          *process.WrittenInsertIDs        `json:"written_insert_ids,omitempty"`
+	FirstGeneratedInsertID    uint64                           `json:"first_generated_insert_id,omitempty"`
 	Delta                     resource.Delta                   `json:"resource_delta"`
 	Memory                    resource.MemoryTotals            `json:"memory"`
 	Allocation                resource.AllocationAccountTotals `json:"allocation_account"`
@@ -56,6 +58,9 @@ type remoteTerminalEnvelope struct {
 	MissingMemoryDomainCount  uint64                           `json:"missing_memory_domain_count,omitempty"`
 	PendingAllocationGroups   []remoteAllocationGroupPending   `json:"pending_allocation_groups,omitempty"`
 	CompletedAllocationGroups []string                         `json:"completed_allocation_groups,omitempty"`
+	WarningGroupConcatCuts    uint64                           `json:"warning_group_concat_cuts,omitempty"`
+	GroupConcatCut            uint64                           `json:"group_concat_cut,omitempty"`
+	GroupConcatComplete       bool                             `json:"group_concat_complete,omitempty"`
 	WarningTotal              uint64                           `json:"warning_total,omitempty"`
 	WarningRecords            []process.WarningDiagnostic      `json:"warning_records,omitempty"`
 	WarningExpressions        []uint64                         `json:"warning_expressions,omitempty"`

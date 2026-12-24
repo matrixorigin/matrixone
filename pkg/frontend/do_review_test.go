@@ -259,6 +259,22 @@ func TestPreparedSetReadsStagedParameterValue(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 25 and @b = 28"), "1")
 }
 
+func TestStagedSetPacketLimit(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 44)
+			conn := ses.GetResponser().(*MysqlResp).mysqlRrWr.(*MysqlProtocolImpl).tcpConn
+			scalarSQL(t, ses, wire, "set session max_allowed_packet = 8192")
+			require.Error(t, runStagedSet(t, ses, wire, protocol, "set session max_allowed_packet = 4096, time_zone = '+20:00'"))
+			require.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.max_allowed_packet"), "8192")
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, "set session max_allowed_packet = 4096, time_zone = '+02:00'"))
+			require.Equal(t, int64(4096), conn.allowedPacketSize.Load())
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.max_allowed_packet"), "4096")
+		})
+	}
+}
+
 func TestStagedSetTimeZone(t *testing.T) {
 	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
 		t.Run(protocol, func(t *testing.T) {
@@ -599,8 +615,33 @@ func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
 	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
+func TestCharResultCharset(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 51)
+	for _, tc := range []struct {
+		expr, value, charset string
+		collation            uint16
+	}{
+		{"char(255)", "\xff", "binary", 63},
+		{"char(65 using BINARY)", "A", "binary", 63},
+		{"char(255 using BINARY)", "\xff", "binary", 63},
+		{"convert('A' using BINARY)", "A", "binary", 63},
+		{"char(65 using utf8mb4)", "A", "utf8mb4", 33},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			packets := scalarSQL(t, ses, wire, "select "+tc.expr)
+			requireScalarText(t, packets, tc.value)
+			def := parsePrepareColumnDefinition(t, packets[1])
+			require.Equal(t, tc.collation, def.charset)
+			requireScalarText(t, scalarSQL(t, ses, wire, "select charset("+tc.expr+")"), tc.charset)
+		})
+	}
+}
+
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	source, wire := newScalarSQLTestSession(t, 47)
+	scalarSQL(t, source, wire, "set @set_date = cast('2026-12-17' as date)")
+	scalarSQL(t, source, wire, "select cast('2026-12-17' as date), char(255) into @d, @raw")
+	scalarSQL(t, source, wire, "select cast('2026' as year), cast('[1]' as json), cast('12:34:56.123' as time(3)) into @y, @j, @tm")
 	scalarSQL(t, source, wire, "do @x := 7, @source_id := connection_id(), @bin := x'ff00', @n := cast(null as decimal(10,2))")
 	source.SetTenantInfo(getDefaultAccount())
 	sourceRoutine := &Routine{mc: newMigrateController()}
@@ -628,7 +669,18 @@ func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @x"), "7")
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @source_id <> connection_id()"), "1")
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select hex(@bin)"), "FF00")
-	for _, name := range []string{"x", "source_id", "bin", "n"} {
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @d"), "2026-12-17")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select hex(@raw)"), "FF")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @y"), "2026")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @j"), "[1]")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @tm"), "12:34:56.123")
+	date, err := dst.GetUserDefinedVar("d")
+	require.NoError(t, err)
+	control, err := dst.GetUserDefinedVar("set_date")
+	require.NoError(t, err)
+	require.Equal(t, control.Value, date.Value)
+	require.Equal(t, control.Type, date.Type)
+	for _, name := range []string{"x", "source_id", "bin", "n", "d", "raw"} {
 		want, err := source.GetUserDefinedVar(name)
 		require.NoError(t, err)
 		got, err := dst.GetUserDefinedVar(name)
@@ -772,6 +824,7 @@ func TestMigrationPinsMultiStatementDefault(t *testing.T) {
 	} {
 		t.Run(packet, func(t *testing.T) {
 			src, wire := newScalarSQLTestSession(t, 59)
+			src.GetResponser().SetU32(CAPABILITY, CLIENT_PROTOCOL_41|CLIENT_MULTI_STATEMENTS)
 			src.gSysVars.Set("lock_wait_timeout", int64(33))
 			rt := &Routine{mc: newMigrateController()}
 			rt.setSession(src)
@@ -897,6 +950,54 @@ func TestFoundRowsProxyMigration(t *testing.T) {
 			requireScalarText(t, scalarSQL(t, source, wire, "execute p"), tc.want)
 		})
 	}
+}
+
+func TestShowFieldsProxyMigration(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	const name = "Com_show_fields"
+	check := func(ses *Session, wire *testConn, want string) {
+		t.Helper()
+		packets := scalarSQL(t, ses, wire, "show session status like 'Com_show_fields'")
+		require.Len(t, packets, 6, "a two-column status result contains one text row")
+		row := append([]byte{byte(len(name))}, name...)
+		row = append(row, byte(len(want)))
+		row = append(row, want...)
+		require.Equal(t, row, packets[4])
+	}
+
+	source, sourceWire := newScalarSQLTestSession(t, 64)
+	// The old protocol can migrate zero but refuses a counter it cannot carry.
+	payload, err := exportMigrationSnapshot(source, false)
+	require.NoError(t, err)
+	require.Empty(t, payload)
+	// Seed the source status independently of the table-catalog path.
+	source.showFields.Store(2)
+	_, err = exportMigrationSnapshot(source, false)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	check(source, sourceWire, "2")
+	source.SetTenantInfo(getDefaultAccount())
+	source.ruleCache = &roleRuleCache{}
+
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	exported := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+	req := &query.MigrateConnToRequest{ConnID: 65, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	data, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded query.MigrateConnToRequest
+	require.NoError(t, decoded.Unmarshal(data))
+
+	destination, destinationWire := newScalarSQLTestSession(t, 65)
+	check(destination, destinationWire, "0")
+	destination.SetTenantInfo(getDefaultAccount())
+	destination.ruleCache = &roleRuleCache{}
+	require.NoError(t, Migrate(t.Context(), destination, &decoded))
+	destination.SetTenantInfo(nil)
+	check(destination, destinationWire, "2")
+
+	fresh, freshWire := newScalarSQLTestSession(t, 66)
+	check(fresh, freshWire, "0")
 }
 
 func TestFoundRowsBinaryPreparedMetadata(t *testing.T) {

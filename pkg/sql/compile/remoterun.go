@@ -511,6 +511,11 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		ParallelId:  opBase.ParallelID,
 		MaxParallel: opBase.MaxParallel,
 	}
+	// Preserve the partition operator code and analysis identity while
+	// sharing the MultiUpdate payload, including every projected key slot.
+	if partitioned, ok := op.(*multi_update.PartitionMultiUpdate); ok {
+		op = partitioned.GetMultiUpdate()
+	}
 	switch t := op.(type) {
 	case *insert.Insert:
 		in.Insert = &pipeline.Insert{
@@ -1038,9 +1043,12 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 	case vm.LockOp:
 		t := opr.GetLockOp()
 		lockArg := lockop.NewArgumentByEngine(eng)
-		for _, target := range t.Targets {
+		for i, target := range t.Targets {
 			typ := plan2.MakeTypeByPlan2Type(target.PrimaryColTyp)
 			lockArg.AddLockTargetWithMode(target.GetTableId(), target.GetObjRef(), target.GetMode(), target.GetPrimaryColIdxInBat(), typ, target.PartitionColIdxInBat, target.GetRefreshTsIdxInBat(), target.GetLockRows(), target.GetLockTableAtTheEnd())
+			if target.ForShare {
+				lockArg.MarkForShare(i)
+			}
 			if target.RequireExactRows {
 				lockArg.RequireExactRows(target.TableId)
 			}
@@ -1211,7 +1219,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := top.NewArgument().WithLimit(opr.Limit).WithFs(opr.OrderBy)
 		arg.TopValueTag = opr.TopValueTag
 		op = arg
-	case vm.Intersect, vm.IntersectAll, vm.Minus:
+	case vm.Intersect, vm.IntersectAll, vm.Minus, vm.MinusAll:
 		setOp := opr.GetSetOp()
 		if setOp == nil {
 			return nil, moerr.NewInternalErrorNoCtx("missing set-operation instruction")
@@ -1221,8 +1229,9 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg := intersect.NewArgument()
 			arg.HashKey = setOp.HashKey
 			op = arg
-		case vm.IntersectAll:
+		case vm.IntersectAll, vm.MinusAll:
 			arg := intersectall.NewArgument()
+			arg.Except = vm.OpType(opr.Op) == vm.MinusAll
 			arg.HashKey = setOp.HashKey
 			op = arg
 		case vm.Minus:
@@ -1418,7 +1427,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.TableFunction.IndexReaderParam = opr.TableFunction.IndexReaderParam
 		arg.TableFunction.RuntimeFilterSpecs = opr.TableFunction.RuntimeFilterProbeList
 		op = arg
-	case vm.MultiUpdate:
+	case vm.MultiUpdate, vm.PartitionMultiUpdate:
 		arg := multi_update.NewArgument()
 		t := opr.GetMultiUpdate()
 		arg.SetAffectedRows(t.AffectedRows)
@@ -1458,6 +1467,13 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		}
 
 		op = arg
+		if vm.OpType(opr.Op) == vm.PartitionMultiUpdate {
+			if len(arg.MultiUpdateCtx) == 0 || arg.MultiUpdateCtx[0].TableDef == nil {
+				arg.Release()
+				return nil, moerr.NewInternalErrorNoCtx("missing partition update target")
+			}
+			op = multi_update.NewPartitionMultiUpdate(arg, arg.MultiUpdateCtx[0].TableDef.TblId)
+		}
 
 	case vm.PostDml:
 		t := opr.GetPostDml()

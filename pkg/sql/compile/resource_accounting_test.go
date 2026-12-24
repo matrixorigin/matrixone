@@ -312,8 +312,8 @@ func TestRemoteTerminalEnvelope(t *testing.T) {
 	}
 	data, err := json.Marshal(envelope)
 	require.NoError(t, err)
-	require.NoError(t, sender.dealRemoteTerminal(data))
-	require.NoError(t, sender.dealRemoteTerminal(data))
+	require.NoError(t, sender.dealRemoteTerminal(data, true))
+	require.NoError(t, sender.dealRemoteTerminal(data, true))
 
 	summary := anal.remoteResourceSummary()
 	require.Equal(t, uint64(1), summary.DirectReportCount)
@@ -347,7 +347,7 @@ func TestRemoteTerminalEnvelopeDecodesLegacyPlan(t *testing.T) {
 
 	anal := &AnalyzeModule{}
 	sender := &messageSenderOnClient{anal: anal}
-	require.NoError(t, sender.dealRemoteTerminal(data))
+	require.NoError(t, sender.dealRemoteTerminal(data, true))
 	require.Len(t, anal.remotePhyPlans, 1)
 	require.Equal(t, "Merge", anal.remotePhyPlans[0].LocalScope[0].Magic)
 	require.Zero(t, anal.remoteResourceSummary().DirectReportCount)
@@ -357,7 +357,7 @@ func TestRemoteTerminalEnvelopeDecodesLegacyPlan(t *testing.T) {
 	empty, err := json.Marshal(models.PhyPlan{Version: "1.0"})
 	require.NoError(t, err)
 	emptySender := &messageSenderOnClient{anal: &AnalyzeModule{}}
-	require.NoError(t, emptySender.dealRemoteTerminal(empty))
+	require.NoError(t, emptySender.dealRemoteTerminal(empty, true))
 	require.Empty(t, emptySender.anal.remotePhyPlans)
 }
 

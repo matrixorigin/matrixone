@@ -14,8 +14,12 @@
 package v4_0_6
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -34,6 +38,28 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	constraintView("check_constraints", sysview.InformationSchemaCheckConstraintsDDL),
 	constraintView("table_constraints", sysview.InformationSchemaTableConstraintsDDL),
 	constraintView("referential_constraints", sysview.InformationSchemaReferentialConstraintsDDL),
+	populateInformationSchemaCollations(),
+	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
+	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
+	upgradeColumnsDataTypeView(),
+	constraintView("views", sysview.InformationSchemaViewsDDL),
+	constraintView("partitions", sysview.InformationSchemaPartitionsDDL),
+}
+
+// Refresh COLUMNS for tenants that already completed the previous v4.0.6 offset.
+func upgradeColumnsDataTypeView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaColumnsDataTypeDDL()
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLUMNS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
+			return exists && definition == ddl, err
+		},
+	}
 }
 
 func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {
@@ -61,7 +87,7 @@ func upgradeColumnsDeclaredMetadataView() versions.UpgradeEntry {
 		UpgSql:    ddl,
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
-			return exists && definition == ddl, err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDataTypeDDL()), err
 		},
 	}
 }
@@ -107,7 +133,7 @@ func upgradeColumnCharsetView() versions.UpgradeEntry {
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			// The catalog stores the lowercase name of the system view.
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
-			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL()), err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL() || definition == sysview.InformationSchemaColumnsDataTypeDDL()), err
 		},
 	}
 }
@@ -139,7 +165,7 @@ func populateInformationSchemaCharacterSets() versions.UpgradeEntry {
 					"AND EXISTS (SELECT 1 FROM information_schema.CHARACTER_SETS "+
 					"WHERE CHARACTER_SET_NAME = 'utf8' AND DEFAULT_COLLATE_NAME = 'utf8_bin' AND MAXLEN = 4) "+
 					"AND EXISTS (SELECT 1 FROM information_schema.CHARACTER_SETS "+
-					"WHERE CHARACTER_SET_NAME = 'utf8mb4' AND DEFAULT_COLLATE_NAME = 'utf8mb4_bin' AND MAXLEN = 4) "+
+					"WHERE CHARACTER_SET_NAME = 'utf8mb4' AND DEFAULT_COLLATE_NAME = 'utf8mb4_0900_ai_ci' AND MAXLEN = 4) "+
 					"LIMIT 1")
 		},
 	}
@@ -157,6 +183,63 @@ func newMongoDBCatalogTable(name, ddl string) versions.UpgradeEntry {
 	}
 }
 
+func populateInformationSchemaCollations() versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLLATIONS",
+		UpgType:   versions.MODIFY_METADATA,
+		UpgSql:    sysview.InformationSchemaCollationsData,
+		PreSql:    "DELETE FROM information_schema.COLLATIONS",
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDataExist(txn, accountID, informationSchemaCollationsCheckSQL())
+		},
+	}
+}
+
+func informationSchemaCollationsCheckSQL() string {
+	if len(sysview.SupportedCollationDefinitions) == 0 {
+		return "SELECT 1 WHERE FALSE"
+	}
+
+	conditions := make([]string, 0, len(sysview.SupportedCollationDefinitions))
+	for _, collation := range sysview.SupportedCollationDefinitions {
+		conditions = append(conditions, fmt.Sprintf(
+			"COLLATION_NAME = '%s' AND CHARACTER_SET_NAME = '%s' AND ID = %d AND IS_DEFAULT = '%s' AND IS_COMPILED = '%s' AND SORTLEN = %d AND PAD_ATTRIBUTE = '%s'",
+			collation.Name,
+			collation.Charset,
+			collation.ID,
+			collation.IsDefault,
+			collation.IsCompiled,
+			collation.SortLen,
+			collation.PadAttribute,
+		))
+	}
+
+	checks := make([]string, 0, len(conditions))
+	checks = append(checks, conditions[0])
+	for _, condition := range conditions[1:] {
+		checks = append(checks, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM information_schema.COLLATIONS WHERE %s)", condition,
+		))
+	}
+	return fmt.Sprintf("SELECT 1 FROM information_schema.COLLATIONS WHERE (SELECT COUNT(*) FROM information_schema.COLLATIONS) = %d AND %s LIMIT 1", len(sysview.SupportedCollationDefinitions), strings.Join(checks, " AND "))
+}
+
+func informationSchemaView(name, ddl string) versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: name,
+		UpgType:   versions.CREATE_VIEW,
+		UpgSql:    ddl,
+		PreSql:    fmt.Sprintf("DROP VIEW IF EXISTS %s.%s;", sysview.InformationDBConst, name),
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID,
+				sysview.InformationDBConst, strings.ToLower(name))
+			return exists && definition == ddl, err
+		},
+	}
+}
+
 func constraintView(name, ddl string) versions.UpgradeEntry {
 	return versions.UpgradeEntry{
 		Schema:    sysview.InformationDBConst,
@@ -169,4 +252,44 @@ func constraintView(name, ddl string) versions.UpgradeEntry {
 			return exists && definition == ddl, err
 		},
 	}
+}
+
+// IncompleteTenantSchemas finds accounts created by an older CN after
+// the cluster upgrade finished. create_version does not record the offset.
+// The three views are absent from 4.2.9. Use one catalog query for healthy
+// tenants and replay only idempotent information_schema entries for gaps.
+func IncompleteTenantSchemas(txn executor.TxnExecutor, after int32) ([]int32, bool, error) {
+	const batchSize = 16
+	res, err := txn.Exec(fmt.Sprintf(`select a.account_id from mo_catalog.mo_account a
+ left join mo_catalog.mo_tables t on t.account_id = a.account_id
+ and t.reldatabase = 'information_schema' and t.relkind = 'v'
+ and lower(t.relname) in ('check_constraints','collation_character_set_applicability','column_statistics')
+ where a.account_id > %d
+ group by a.account_id having count(distinct lower(t.relname)) < 3
+ order by a.account_id limit %d`, after, batchSize), executor.StatementOption{})
+	if err != nil {
+		return nil, false, err
+	}
+	var ids []int32
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			ids = append(ids, vector.GetFixedAtWithTypeCheck[int32](cols[0], i))
+		}
+		return true
+	})
+	res.Close()
+	return ids, len(ids) == batchSize, nil
+}
+
+// RepairTenantInformationSchema excludes unrelated migrations such as rebuilding
+// generated user columns. Existing upgrade checks own each view and data set.
+func RepairTenantInformationSchema(txn executor.TxnExecutor, id uint32) error {
+	for _, entry := range tenantUpgEntries {
+		if entry.Schema == sysview.InformationDBConst {
+			if err := entry.Upgrade(txn, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -180,6 +180,7 @@ type selectEffects uint8
 
 const (
 	hasLockingRead selectEffects = 1 << iota
+	hasForUpdate
 	hasExecutionEffectCall
 )
 
@@ -201,6 +202,7 @@ type Lexer struct {
 	lower                 int64
 	lastToken             int
 	previousToken         int
+	alterCheckName        tree.Identifier
 	topLevelSemicolonEnds []int
 	sqlMode               SQLModeFlags
 	parseFirst            bool
@@ -210,6 +212,7 @@ type Lexer struct {
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
+	pendingSkipLocked     bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -246,6 +249,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
+	l.alterCheckName = ""
 	l.topLevelSemicolonEnds = nil
 	l.sqlMode = sqlMode
 	l.parseFirst = false
@@ -255,6 +259,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
+	l.pendingSkipLocked = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -274,6 +279,36 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// Otherwise the parser shifts an implicit alias (SELECT x member FROM t)
+	// as the start of the MEMBER [OF] (...) predicate.
+	if typ == MEMBER {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next != OF && next != '(' {
+			typ = ID
+		}
+	}
+
+	// LOCKED remains a valid identifier outside this contextual suffix.
+	if typ == UPDATE && l.lastToken == FOR {
+		snapshot := *l.scanner
+		if skip, _ := l.scanner.Scan(); skip == CONFLICT_SKIP {
+			if token, word := l.scanner.Scan(); token == ID && strings.EqualFold(word, "locked") && l.scanner.Pos >= len(word) && strings.EqualFold(l.scanner.buf[l.scanner.Pos-len(word):l.scanner.Pos], "locked") {
+				l.pendingSkipLocked = true
+				lval.pos = l.scanner.Pos
+			}
+		}
+		if !l.pendingSkipLocked {
+			*l.scanner = snapshot
+		}
+	}
+	// Disambiguate a user-variable target from INTO OUTFILE without
+	// consuming the variable or changing the grammar of nested SELECTs.
+	if typ == INTO {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next == AT_ID {
+			typ = INTO_USER_VARIABLE
+		}
+	}
 	if typ == FOR {
 		snapshot := *l.scanner
 		nextTyp, nextStr := l.scanner.Scan()
@@ -312,6 +347,10 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ = ID
 	}
 
+	// Both ALTER CHECK and ALTER CONSTRAINT accept an identifier before ENFORCED or NOT ENFORCED.
+	if l.previousToken == ALTER && (l.lastToken == CHECK || l.lastToken == CONSTRAINT) {
+		l.alterCheckName = tree.Identifier(str)
+	}
 	l.previousToken = l.lastToken
 	l.lastToken = typ
 	lval.str = str
@@ -334,6 +373,16 @@ func bareCheckName(name string) string {
 		return name
 	}
 	return ""
+}
+
+func (l *Lexer) finishAlterOption(option tree.AlterTableOption) tree.AlterTableOption {
+	if check, ok := option.(*tree.AlterOptionAlterCheck); ok {
+		if check.Name == "" {
+			check.Name = l.alterCheckName
+		}
+		l.alterCheckName = ""
+	}
+	return option
 }
 
 func (l *Lexer) alterAccountConfigPhraseAhead() bool {
@@ -381,7 +430,15 @@ func (l *Lexer) Error(err string) {
 
 // Called by the locking-clause reductions, including those inside subqueries.
 func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
-	l.recordSelectEffects(hasLockingRead)
+	effects := hasLockingRead
+	if lockType == tree.SelectLockForUpdate {
+		effects |= hasForUpdate
+	}
+	l.recordSelectEffects(effects)
+	if l.pendingSkipLocked && lockType == tree.SelectLockForUpdate {
+		l.pendingSkipLocked = false
+		return tree.SelectLockForUpdateSkipLocked
+	}
 	return lockType
 }
 
@@ -456,9 +513,11 @@ func (l *Lexer) acceptCalcFoundRows(stmt tree.Statement) {
 		return
 	}
 	query := stmt
+	// COM_STMT_PREPARE can wrap an EXPLAIN ANALYZE statement.
+	if prepared, ok := query.(*tree.PrepareStmt); ok {
+		query = prepared.Stmt
+	}
 	switch wrapped := query.(type) {
-	case *tree.PrepareStmt:
-		query = wrapped.Stmt
 	case *tree.ExplainStmt:
 		query = wrapped.Statement
 	case *tree.ExplainAnalyze:
@@ -493,13 +552,18 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
 		if prepared, ok := query.(*tree.PrepareStmt); ok {
 			query = prepared.Stmt
 		}
-		if sel, ok := query.(*tree.Select); ok {
-			var effects selectEffects
-			for _, effect := range l.effects {
-				effects |= effect.effects
-			}
-			sel.HasLockingRead = effects&hasLockingRead != 0
-			sel.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		var effects selectEffects
+		for _, effect := range l.effects {
+			effects |= effect.effects
+		}
+		switch st := query.(type) {
+		case *tree.Select:
+			st.HasLockingRead = effects&hasLockingRead != 0
+			st.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		case *tree.SetVar:
+			st.HasForUpdate = effects&hasForUpdate != 0
+		case *tree.Do:
+			st.HasForUpdate = effects&hasForUpdate != 0
 		}
 	}
 	l.effects = nil

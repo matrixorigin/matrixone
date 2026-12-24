@@ -2276,6 +2276,49 @@ func TestLockOpMergedTargetsUseDefaultVersionRangeChecker(t *testing.T) {
 	require.False(t, changed)
 }
 
+type sharedRequestRecorder struct {
+	lockservice.LockService
+	options []lock.LockOptions
+	sizes   []int
+}
+
+func (r *sharedRequestRecorder) Lock(ctx context.Context, tableID uint64, rows [][]byte, txnID []byte, options lock.LockOptions) (lock.Result, error) {
+	r.options = append(r.options, options)
+	r.sizes = append(r.sizes, len(rows))
+	return r.LockService.Lock(ctx, tableID, rows, txnID, options)
+}
+
+func TestForShareBypassLocalProxy(t *testing.T) {
+	runLockOpTest(t, func(proc *process.Process) {
+		recorder := &sharedRequestRecorder{LockService: proc.GetLockService()}
+		proc.Base.LockService = recorder
+		defer func() { require.NoError(t, proc.GetTxnOperator().Rollback(proc.Ctx)) }()
+		bat := batch.NewWithSize(1)
+		defer bat.Clean(proc.Mp())
+		bat.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2}, nil, proc.Mp())
+		bat.SetRowCount(2)
+		src := NewArgument()
+		defer src.Release()
+		for _, id := range []uint64{21, 22} {
+			src.AddLockTargetWithMode(id, nil, lock.LockMode_Shared, 0, types.T_int32.ToType(), -1, -1, nil, false)
+		}
+		// The first target is a locking read, the second an FK parent check.
+		src.MarkForShare(0)
+		arg := NewArgumentByEngine(nil)
+		defer arg.Release()
+		defer arg.Free(proc, false, nil)
+		arg.CopyTargetsFrom(src)
+		resetChildren(arg, bat)
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+		_, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.Equal(t, []int{2, 2}, recorder.sizes)
+		require.True(t, recorder.options[0].BypassLocalProxy)
+		require.False(t, recorder.options[1].BypassLocalProxy)
+	})
+}
+
 func TestLockOpSharedTargetsUseIndependentRows(t *testing.T) {
 	runLockOpTest(t, func(proc *process.Process) {
 		pkType := types.T_int32.ToType()
@@ -2412,4 +2455,27 @@ func TestForwardBindBusyPreservesCallerCancellation(t *testing.T) {
 		})
 	_, err := lockWithRetry(ctx, lockSvc, 1, nil, txnID, opts, txnOp, nil, nil, LockOptions{}, types.Type{})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSkipLockedRetainsAvailableRows(t *testing.T) {
+	const tableID = uint64(10)
+	runLockNonBlockingOpTest(t, []uint64{tableID}, [][]int32{{1, 2}}, func(proc *process.Process, arg *LockOp) {
+		arg.SkipLocked = true
+		arg.targets[0].requireExactRows = true
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+		arg.ctr.parker.Reset()
+		arg.ctr.parker.EncodeInt32(1)
+		key := arg.ctr.parker.Bytes()
+		owner := []byte("other-owner")
+		_, err := proc.GetLockService().Lock(proc.Ctx, tableID, [][]byte{key}, owner, lock.LockOptions{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, proc.GetLockService().Unlock(proc.Ctx, owner, timestamp.Timestamp{})) }()
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, 1, result.Batch.RowCount())
+		require.Equal(t, 1, result.Batch.GetVector(1).Length())
+		require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
+	}, client.WithEnableRefreshExpression())
 }

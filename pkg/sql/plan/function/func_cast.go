@@ -1071,7 +1071,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	}
 	strictStringWidth := mode.strictStringWidth()
 	if toType.Oid == types.T_json {
-		return castToJSON(from, result, proc, length, selectList)
+		return castToJSON(from, result, proc, length, selectList, mode == castModeExplicit)
 	}
 	reportDataTooLong := allowTrailingSpaceTrim &&
 		(proc == nil || executor.InternalInsertFromContext(proc.Ctx) == nil)
@@ -1267,7 +1267,8 @@ func scalarNullToOthers(ctx context.Context,
 		return appendNulls[uint64](result, length, selectList)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_json,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink, types.T_geometry:
+		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+		types.T_datalink, types.T_geometry, types.T_geometry32:
 		return appendNulls[types.Varlena](result, length, selectList)
 	case types.T_float32:
 		return appendNulls[float32](result, length, selectList)
@@ -4097,6 +4098,22 @@ func packedDatetimeDecimal64(v types.Datetime, toType types.Type) (types.Decimal
 }
 
 func packedDatetimeDecimal128(v types.Datetime, toType types.Type) (types.Decimal128, error) {
+	if v >= types.ZeroDatetime && toType.Width > 0 && toType.Width <= 38 && toType.Scale >= 0 && toType.Scale <= 38 {
+		// The packed calendar value has at most 15 digits (Year returns uint16)
+		// and the fractional part has six, so this coefficient fits Decimal128.
+		// Unlike Decimal64's parser, Parse128 does not round these input digits.
+		// Scaling this exact coefficient therefore preserves its rounding.
+		coefficient, _ := (types.Decimal128{B0_63: uint64(packedDatetimeInt64(v))}).Mul128(
+			types.Decimal128{B0_63: types.MicroSecsPerSec})
+		coefficient, _ = coefficient.Add64(types.Decimal64(v.MicroSec()))
+		result, err := coefficient.Scale(toType.Scale - 6)
+		limit, _ := (types.Decimal128{B0_63: 1}).Scale(toType.Width)
+		if err == nil && result.Less(limit) {
+			return result, nil
+		}
+	}
+	// Preserve the parser's exact error, including the original value and
+	// width/scale handling, for overflow or unsupported internal inputs.
 	return types.ParseDecimal128(packedDatetimeDecimalString(v), toType.Width, toType.Scale)
 }
 
@@ -7115,7 +7132,7 @@ func ConvertJsonBytes(inBytes []byte) ([]byte, error) {
 // castToJSON preserves the source type while producing MatrixOne's encoded
 // ByteJson representation. In particular, text is a JSON document, while the
 // binary family is an opaque JSON BLOB.
-func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, explicit bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	if selectList != nil && selectList.IgnoreAllRow() {
 		rs.SetNullResult(uint64(length))
@@ -7161,6 +7178,10 @@ func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *
 			identity = true
 		case types.T_char, types.T_varchar, types.T_text:
 			value, err = types.ParseSliceToByteJson(from.GetBytesAt(row))
+			// Column assignments use the normal overload and retain the parser error.
+			if err != nil && explicit {
+				return moerr.NewInvalidJSONTextInParam(ctx, 1, "cast_as_json")
+			}
 		case types.T_binary, types.T_varbinary, types.T_blob:
 			value = newTypedByteJson(bytejson.TpCodeOpaque, string(from.GetBytesAt(row)))
 		case types.T_bool:
@@ -7542,7 +7563,19 @@ func strToStr(
 			}
 			// check the length.
 			s := convertByteSliceToString(v)
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
+			if allowTrailingSpaceTrim && (toType.Oid == types.T_binary || toType.Oid == types.T_varbinary) {
+				if len(v) > destLen {
+					if strictStringWidth {
+						return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf("Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
+					}
+					if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+						warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, func() string {
+							return "Data truncated for binary assignment"
+						})
+					}
+					v = v[:destLen]
+				}
+			} else if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -7607,7 +7640,7 @@ func strToBit(
 	for i := 0; i < length; i++ {
 		v, null := from.GetStrValue(uint64(i))
 		if null {
-			if err := to.AppendBytes(nil, true); err != nil {
+			if err := to.Append(0, true); err != nil {
 				return err
 			}
 		} else {
@@ -8592,7 +8625,7 @@ func formatCastError(ctx context.Context, vec *vector.Vector, typ types.Type, ex
 }
 
 // formatDataTruncationError preserves the legacy internal-error contract for
-// generic casts and reports 1406 only for CHAR/VARCHAR DML assignment casts.
+// generic casts and reports 1406 only for character and binary DML assignment casts.
 func formatDataTruncationError(
 	ctx context.Context,
 	vec *vector.Vector,
@@ -8601,7 +8634,7 @@ func formatDataTruncationError(
 	assignment ...bool,
 ) error {
 	if len(assignment) == 0 || !assignment[0] ||
-		(typ.Oid != types.T_char && typ.Oid != types.T_varchar) {
+		(typ.Oid != types.T_char && typ.Oid != types.T_varchar && typ.Oid != types.T_binary && typ.Oid != types.T_varbinary) {
 		return formatCastError(ctx, vec, typ, extraInfo)
 	}
 	var errStr string
@@ -9063,7 +9096,7 @@ func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.Functi
 func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[types.Varlena],
 	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
 	kind := source.GetSourceVector().GetPrepareParamKind()
-	if kind > vector.PrepareParamTemporal {
+	if kind > vector.PrepareParamTemporal && !kind.IsTemporal() {
 		return moerr.NewInternalErrorNoCtxf("unsupported prepared YEAR input kind %d", kind)
 	}
 	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())

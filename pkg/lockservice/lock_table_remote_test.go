@@ -484,6 +484,7 @@ func TestRemoteNewBindRefreshHonorsContext(t *testing.T) {
 }
 
 func TestLockRemote(t *testing.T) {
+	var proxyShared atomic.Bool
 	runRemoteLockTableTests(
 		t,
 		pb.LockTable{ServiceID: "s1"},
@@ -496,6 +497,7 @@ func TestLockRemote(t *testing.T) {
 					req *pb.Request,
 					resp *pb.Response,
 					cs morpc.ClientSession) {
+					proxyShared.Store(req.Lock.ProxyShared)
 					writeResponse(getLogger(""), cancel, resp, nil, cs)
 				},
 			)
@@ -507,9 +509,10 @@ func TestLockRemote(t *testing.T) {
 			defer cancel()
 			txn.Lock()
 			defer txn.Unlock()
-			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
+			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{proxyShared: true}, func(r pb.Result, err error) {
 				assert.NoError(t, err)
 			})
+			require.True(t, proxyShared.Load(), "forwarded remote locks must preserve proxy cohort evidence")
 			reuse.Free(txn, nil)
 		},
 		func(lt pb.LockTable) {},
@@ -877,7 +880,20 @@ func TestIssue20747(t *testing.T) {
 	)
 }
 
+// remoteLockDeadlineContext exposes the injected deadline through Err, which
+// is what the RPC future reads when Done closes.
+type remoteLockDeadlineContext struct{ context.Context }
+
+func (c remoteLockDeadlineContext) Err() error {
+	return context.Cause(c.Context)
+}
+
 func TestLockRemoteWithContextTimeoutTracksLockForUnlock(t *testing.T) {
+	// Bound a missing RPC separately from the deadline triggered by the handler.
+	guard, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	ctx, expire := context.WithCancelCause(guard)
+	defer expire(nil)
 	unlockCalled := make(chan struct{})
 	runRemoteLockTableTests(
 		t,
@@ -891,9 +907,13 @@ func TestLockRemoteWithContextTimeoutTracksLockForUnlock(t *testing.T) {
 					req *pb.Request,
 					resp *pb.Response,
 					cs morpc.ClientSession) {
-					// Simulate a slow or dropped response. The server just waits for
-					// the client context to expire.
-					<-ctx.Done()
+					// Only a dispatched lock can require remote cleanup. Drop the
+					// reply and expire the caller after the request reaches the owner.
+					defer releaseResponse(resp)
+					if cancel != nil {
+						defer cancel()
+					}
+					expire(context.DeadlineExceeded)
 				},
 			)
 			s.RegisterMethodHandler(
@@ -913,8 +933,6 @@ func TestLockRemoteWithContextTimeoutTracksLockForUnlock(t *testing.T) {
 			txnID := []byte("txn-timeout")
 			txn := newActiveTxn(txnID, string(txnID), newFixedSlicePool(32), "")
 			closed := false
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
 			txn.Lock()
 			defer func() {
 				txn.Unlock()
@@ -923,9 +941,10 @@ func TestLockRemoteWithContextTimeoutTracksLockForUnlock(t *testing.T) {
 				}
 			}()
 
-			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
+			l.lock(remoteLockDeadlineContext{ctx}, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			})
+			require.NoError(t, guard.Err(), "lock RPC did not reach the handler in time")
 			holder := txn.getHoldLocksLocked(l.bind.Group)
 			require.Contains(t, holder.tableKeys, l.bind.Table)
 			require.Contains(t, holder.tableBinds, l.bind.Table)

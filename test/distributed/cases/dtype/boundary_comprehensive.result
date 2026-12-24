@@ -468,7 +468,7 @@ name VARCHAR(50) NOT NULL
 INSERT INTO t_not_null (name) VALUES ('');
 INSERT INTO t_not_null (name) VALUES ('test');
 INSERT INTO t_not_null (name) VALUES (NULL);
-constraint violation: Column 'name' cannot be null
+Column 'name' cannot be null
 SELECT * FROM t_not_null ORDER BY id;
 ➤ id[4,32,0]  ¦  name[12,-1,0]  𝄀
 1  ¦    𝄀

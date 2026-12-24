@@ -254,7 +254,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if types.T(typ.Id).IsMySQLString() {
 			expr = userVariableTextRead(expr)
 		}
-		if useExplicitCastOverload(exprImpl.Type) {
+		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
 			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
@@ -384,7 +384,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	return
 }
 
-func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
+func useExplicitCastOverload(ctx context.Context, typ tree.ResolvableTypeReference) bool {
 	t, ok := typ.(*tree.T)
 	if !ok {
 		return false
@@ -393,6 +393,9 @@ func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
 	switch defines.MysqlType(internal.Oid) {
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return true
+	case defines.MYSQL_TYPE_JSON:
+		legacy, _ := ctx.Value(legacyJSONCastBindingKey{}).(bool)
+		return !legacy
 	case defines.MYSQL_TYPE_LONGLONG:
 		family := strings.ToLower(internal.FamilyString)
 		return family == "signed" || family == "integer" ||
@@ -548,8 +551,12 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 
 	if b.ctx.timeTag > 0 && (col == TimeWindowStart || col == TimeWindowEnd) {
 		colPos := int32(len(b.ctx.times))
+		typ := plan.Type{Id: int32(types.T_timestamp)}
+		if b.ctx.timeBoundaryType != nil {
+			typ = timeWindowColumnType(*b.ctx.timeBoundaryType, col)
+		}
 		expr = &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_timestamp)},
+			Typ: typ,
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: b.ctx.timeTag,
@@ -581,7 +588,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		} else if item := b.ctx.aliasMap[col]; item != nil && int(item.idx) < len(b.ctx.projects) {
 			return b.bindSelectAlias(col, item.idx, depth)
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column %s does not exist", name)
 		}
 	} else {
 		binding := b.resolveTableBinding(b.ctx, db, table)
@@ -594,10 +601,10 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				typ = DeepCopyType(binding.types[colPos])
 				relPos = binding.tag
 			} else {
-				err = moerr.NewInvalidInputf(localErrCtx, "column '%s' does not exist", name)
+				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: missing FROM-clause entry for table '%v'", table)
 		}
 	}
 
@@ -859,6 +866,13 @@ func (b *baseBinder) bindCaseExpr(astExpr *tree.CaseExpr, depth int32, isRoot bo
 func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot bool) (*Expr, error) {
 	bind := func() (*Expr, error) {
 		if astExpr.Not {
+			// Tuples and numeric ENUM/SET comparisons need pair-specific
+			// binding. Scalar text ranges must resolve collation as a whole.
+			if _, tuple := unwrapParenExpr(astExpr.Left).(*tree.Tuple); !tuple &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.From) &&
+				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.To) {
+				return b.bindScalarNotBetween(astExpr, depth)
+			}
 			// rewrite 'col not between 1, 20' to 'col < 1 or col > 20'
 			newLeftExpr := tree.NewComparisonExpr(tree.LESS_THAN, astExpr.Left, astExpr.From)
 			newRightExpr := tree.NewComparisonExpr(tree.GREAT_THAN, astExpr.Left, astExpr.To)
@@ -895,6 +909,52 @@ func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot 
 		return b.bindWithRawMySQLSpecialTypes(bind)
 	}
 	return bind()
+}
+
+func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr, error) {
+	// Bind once: a function such as LOWER can inherit explicit coercibility.
+	// Probing and rebinding would register parameters and subqueries twice.
+	operands := []tree.Expr{r.Left, r.From, r.To}
+	args := make([]*Expr, len(operands))
+	for i, operand := range operands {
+		arg, err := b.impl.BindExpr(operand, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = arg
+	}
+	if hasExplicitRangeCollation(args) {
+		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
+	}
+	if b.builder != nil && b.builder.expressionHasVaryingScalarSubquery(args[0]) {
+		return nil, moerr.NewNYI(b.GetContext(), "repeated correlated scalar operand may vary")
+	}
+	// Preserve the ordinary OR plan and independently coerce its two sides.
+	// Split comparisons need distinct subquery IDs. Selective CASE arms
+	// cannot reuse a scalar result even when both bounds are constants.
+	first := args[0]
+	if hasSubquery(first) {
+		second, err := b.impl.BindExpr(r.Left, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		args[0] = second
+	} else {
+		first = DeepCopyExpr(first)
+	}
+	left, err := b.bindFuncWithArgs("<", operands[:2], depth, false, false, []*Expr{first, args[1]})
+	if err != nil {
+		return nil, err
+	}
+	right, err := b.bindFuncWithArgs(">", []tree.Expr{r.Left, r.To}, depth, false, false, []*Expr{args[0], args[2]})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(b.GetContext(), "or", []*Expr{left, right})
 }
 
 func (b *baseBinder) bindUnaryExpr(astExpr *tree.UnaryExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -949,9 +1009,38 @@ func isBitwiseBinaryOp(op tree.BinaryOp) bool {
 	}
 }
 
+// Emulated prepared statements send quoted parameters as SQL literals.
+// Only consume complete decimal strings here. Prefix conversions need warning
+// handling and nonliteral VARCHAR operands retain their existing overload.
+func quotedDecimalOperand(expr tree.Expr) (*Expr, bool) {
+	n, ok := expr.(*tree.NumVal)
+	if !ok || n.ValType != tree.P_char {
+		return nil, false
+	}
+	value := strings.TrimSpace(n.String())
+	for _, c := range value {
+		if (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' {
+			return nil, false
+		}
+	}
+	f, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return nil, false
+	}
+	return makePlan2Float64ConstExprWithType(f), true
+}
+
 func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
+		if left, ok := quotedDecimalOperand(astExpr.Left); ok {
+			if right, ok := quotedDecimalOperand(astExpr.Right); ok && b.builder != nil && b.builder.queryPublication == nil {
+				proc := b.builder.compCtx.GetProcess()
+				if proc != nil && proc.Base != nil && !proc.GetSessionInfo().MatrixOneNativeMode {
+					return b.bindFunction("+", []*Expr{left, right})
+				}
+			}
+		}
 		return b.bindFuncExprImplByAstExpr("+", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.MINUS:
 		return b.bindFuncExprImplByAstExpr("-", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
@@ -2415,6 +2504,8 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		op = "reg_match"
 	case tree.NOT_REG_MATCH:
 		op = "not_reg_match"
+	case tree.MEMBER_OF:
+		op = "member of"
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "'%v'", astExpr)
 	}
@@ -2728,6 +2819,26 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
+	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
+	// would turn it into text before overload selection.
+	if strings.EqualFold(funcName, "format") {
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		case *ReplaceValueBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		}
+	}
+	// Both CONVERT USING and CHAR USING can raise conversion warnings.
+	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
+	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
+		b.builder.qry.WarningExpressionCount++
+	}
 	if strings.EqualFold(funcName, defines.IvfExactPkInName) {
 		return b.bindIvfExactPkIn(astExpr.Exprs, depth)
 	}
@@ -2773,6 +2884,11 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	astArgs []tree.Expr,
 	depth int32,
 ) (*plan.Expr, error) {
+	// Only SELECT needs an expression-driven batch. For a write, even
+	// inside a scalar subquery, the executing statement controls collection.
+	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
+		b.builder.qry.WarningExpressionCount++
+	}
 	if b.builder == nil || !b.builder.isPrepareStatement || !isPreparedNumericAggregate(name, len(astArgs)) {
 		return b.bindFuncExprImplByAstExpr(name, astArgs, depth)
 	}
@@ -2785,6 +2901,21 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	if len(args) == 2 && (name == "=" || name == "<>" || name == "like") && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) && (b.unicodeCIColumn(args[0]) || b.unicodeCIColumn(args[1])) {
+		if name == "like" {
+			name = "_unicode_ci_like"
+		} else {
+			left, err := unicodeWeight(b.GetContext(), args[0])
+			if err != nil {
+				return nil, err
+			}
+			right, err := unicodeWeight(b.GetContext(), args[1])
+			if err != nil {
+				return nil, err
+			}
+			args = []*Expr{left, right}
+		}
+	}
 	var expression *plan.Expr
 	var domain queryPublicationIntegerDomain
 	var err error
@@ -2853,6 +2984,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	astArgs []tree.Expr,
 	depth int32,
 	repeatedLeft, repeatedRight bool,
+) (*plan.Expr, error) {
+	return b.bindFuncWithArgs(name, astArgs, depth, repeatedLeft, repeatedRight, nil)
+}
+
+func (b *baseBinder) bindFuncWithArgs(
+	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
 	zeroScalarRewriteGeneration := uint64(0)
 	zeroScalarRetentionGeneration := uint64(0)
@@ -2953,7 +3090,6 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	// bind ast function's args
-	var args []*Expr
 	if name == "bit_cast" {
 		bitCastExpr := astArgs[0].(*tree.BitCastExpr)
 		binExpr, err := b.impl.BindExpr(bitCastExpr.Expr, depth, false)
@@ -3002,7 +3138,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 
 		// 4. return [serialExpr, idxExpr, typeExpr]. Used in list_builtIn.go
 		args = []*Expr{serialExpr, idxExpr, typeExpr}
-	} else {
+	} else if args == nil {
 		args = make([]*Expr, len(astArgs))
 		var functionContext numericFunctionContext
 		hasFunctionContext := false
@@ -3098,9 +3234,32 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
-	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	if name == "between" {
+		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
+	} else {
+		args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if name == "like" && len(args) >= 2 && args[0].Typ.EnumEncoding == unicodeCILiteralCollation {
+		// Keep the Unicode predicate out of byte-prefix rewrites. The released
+		// two-argument _unicode_ci_like overload retains its original behavior.
+		name = "_unicode_ci_like"
+		if len(args) == 2 {
+			args = []*Expr{args[0], args[1], makePlan2StringConstExprWithType("\\")}
+		}
+	}
+	// Resolving the subject after ENUM conversion keeps plain literals out
+	// of the display cast, which would discard their connection collation.
+	switch name {
+	case "like", "reg_match", "not_reg_match":
+		if len(args) >= 2 && enumPlainTextLiteral(args[0]) && enumPlainTextLiteral(args[1]) &&
+			args[0].Typ.EnumEncoding == 0 && args[1].Typ.EnumEncoding == 0 &&
+			b.connectionStringCollation() == types.CharsetUTF8 {
+			args[0] = DeepCopyExpr(args[0])
+			args[0].Typ.EnumEncoding = uint32(types.CharsetUTF8)
+		}
 	}
 	if err = b.bindOrdinaryVariableStringComparison(name, args); err != nil {
 		return nil, err
@@ -3725,6 +3884,12 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 		if validationOnly {
 			break
 		}
+		// Collation keys support per-row and NULL bounds. Keep the subject
+		// single-evaluation even when a bound is not a sortable constant.
+		switch retExpr.GetF().Args[0].GetF().GetFunc().GetObjName() {
+		case "_unicode_ci_key", "_enum_general_ci_key", "_collation_utf8_bin_key":
+			return retExpr, nil
+		}
 		if proc == nil {
 			goto between_fallback
 		}
@@ -4209,11 +4374,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		if len(args) != 2 {
 			return nil, moerr.NewInvalidArg(ctx, "truncate function need two args", len(args))
 		}
-		args[0], err = appendCastBeforeExpr(ctx, args[0], plan.Type{
-			Id: int32(types.T_datetime),
-		})
-		if err != nil {
-			return nil, err
+		if types.T(args[0].Typ.Id) != types.T_timestamp {
+			target := types.T_datetime.ToTypeWithScale(args[0].Typ.Scale)
+			args[0], err = appendCastBeforeExpr(ctx, args[0], plan.Type{Id: int32(target.Oid), Scale: target.Scale})
+			if err != nil {
+				return nil, err
+			}
 		}
 		args, err = resetDateFunction(ctx, args[0], args[1])
 		if err != nil {
@@ -4652,6 +4818,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if name == "format" && ctx.Value(legacyFormatBindingKey{}) != nil && (len(argsType) == 2 || len(argsType) == 3) {
+		// ALTER may rebind an unchanged schema expression against new
+		// column types. Keep the evaluator that produced its stored keys.
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)-2))
 	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {
@@ -4774,6 +4944,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						return true
 					}
 
+					if colOid == types.T_float32 && otherOid.IsDecimal() {
+						return exactFloat32DecimalBound(colType, otherExpr)
+					}
 					// For float types, check if conversion is safe
 					if (colOid == types.T_float32 || colOid == types.T_float64) &&
 						(otherOid == types.T_float32 || otherOid == types.T_float64 || otherOid.IsDecimal() || otherOid.IsInteger()) {
@@ -4940,6 +5113,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 
 	case "timediff":
+		// Literal strings have known precision. Leave dynamic strings at the
+		// overload's full precision so later rows cannot lose fractional digits.
+		if len(args) == 2 && args[0].GetLit() != nil && args[1].GetLit() != nil {
+			left, lok := args[0].GetLit().Value.(*plan.Literal_Sval)
+			right, rok := args[1].GetLit().Value.(*plan.Literal_Sval)
+			if lok && rok {
+				returnType.Scale = max(timeDiffLiteralScale(left.Sval), timeDiffLiteralScale(right.Sval))
+			}
+		}
 		if len(argsType) == len(argsCastType) {
 			for i := range argsType {
 				if int(argsType[i].Oid) == int(types.T_time) && int(argsCastType[i].Oid) == int(types.T_datetime) {
@@ -5013,8 +5195,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	case "lead", "lag":
 		// For lead/lag window functions, cast the default value (3rd arg)
 		// to match the value type (1st arg).
-		if len(args) >= 3 && !argsType[2].Eq(argsType[0]) {
-			argsCastType = []types.Type{argsType[0], argsType[1], argsType[0]}
+		if len(args) >= 3 && !argsType[2].Eq(returnType) {
+			if len(argsCastType) == 0 {
+				argsCastType = append([]types.Type(nil), argsType...)
+			}
+			argsCastType[2] = returnType
 		}
 	}
 
@@ -5052,6 +5237,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					args[idx] = userVariableTextRead(args[idx])
 					if argsType[idx].IsNumeric() {
 						(stringCollation{rank: 5}).apply(&typ)
+					} else if idx == 0 && (name == "reg_match" || name == "not_reg_match") {
+						// The regexp matcher reads the subject's collation. A
+						// CHAR/TEXT to VARCHAR cast must carry that metadata.
+						if collation, ok := expressionStringCollation(args[idx]); ok {
+							collation.apply(&typ)
+						}
 					}
 				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
@@ -5721,6 +5912,13 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		return returnHexNumExpr(string(bytes), true)
 	case tree.P_char:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
+		if name := astExpr.ExplicitCollation; name != "" {
+			id := uint32(types.TextCollationForName(name))
+			if strings.EqualFold(name, "utf8mb4_unicode_ci") {
+				id = unicodeCILiteralCollation
+			}
+			(stringCollation{identity: id, rank: 0}).apply(&expr.Typ)
+		}
 		return expr, nil
 	case tree.P_star:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
@@ -5734,6 +5932,46 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 }
 
 func (b *baseBinder) GetContext() context.Context { return b.sysCtx }
+
+// The normal comparison promotes FLOAT to DOUBLE. Keep the column bare
+// only if casting the decimal bound to FLOAT preserves that same value.
+func exactFloat32DecimalBound(column types.Type, bound *Expr) bool {
+	if column.Width > 0 && column.Scale >= 0 {
+		// FLOAT(M,D) assignment also rounds to D places and checks M.
+		return false
+	}
+	target := makeTypeByPlan2Expr(bound)
+	// An explicit CAST(9.0 AS DECIMAL) wraps the literal's own cast.
+	// Look through it only when it cannot round or overflow.
+	if fn := bound.GetF(); fn != nil && fn.Func.GetObjName() == "cast" &&
+		len(fn.Args) == 2 && types.T(fn.Args[0].Typ.Id).IsDecimal() {
+		if !losslessIndexDecimalBound(fn.Args[0], target) {
+			return false
+		}
+		bound = fn.Args[0]
+	}
+	value, ok := decimalLiteralCoefficient(bound)
+	if !ok {
+		return false
+	}
+	// Match the execution casts: DECIMAL64/128 parse the formatted
+	// value, whereas DECIMAL256 converts the scaled coefficient directly.
+	var d float64
+	if target.Oid == types.T_decimal256 {
+		scaled, err := value.Scale(target.Scale - bound.Typ.Scale)
+		if err != nil {
+			return false
+		}
+		d = types.Decimal256ToFloat64(scaled, target.Scale)
+	} else {
+		var err error
+		d, err = strconv.ParseFloat(value.Format(bound.Typ.Scale), 64)
+		if err != nil {
+			return false
+		}
+	}
+	return float64(float32(d)) == d
+}
 
 // --- util functions ----
 
@@ -6328,7 +6566,8 @@ func resetDateFunctionArgs(ctx context.Context, dateExpr *Expr, intervalExpr *Ex
 	if firstExpr.GetLit() != nil {
 		lit = firstExpr.GetLit()
 		innerExpr = firstExpr
-	} else if funcExpr, ok := firstExpr.Expr.(*plan.Expr_F); ok && funcExpr.F != nil {
+	} else if funcExpr, ok := firstExpr.Expr.(*plan.Expr_F); ok && funcExpr.F != nil &&
+		funcExpr.F.Func != nil && funcExpr.F.Func.GetObjName() == "cast" {
 		// Check if it's a cast function with a literal argument
 		if len(funcExpr.F.Args) > 0 && funcExpr.F.Args[0].GetLit() != nil {
 			lit = funcExpr.F.Args[0].GetLit()
@@ -6805,4 +7044,19 @@ func (b *baseBinder) defaultNumericOuterType() *plan.Type {
 		return &typ
 	}
 	return nil
+}
+
+func timeDiffLiteralScale(value string) int32 {
+	dot := strings.LastIndexByte(value, '.')
+	if dot < 0 {
+		return 0
+	}
+	var scale int32
+	for _, c := range value[dot+1:] {
+		if c < '0' || c > '9' || scale == 6 {
+			break
+		}
+		scale++
+	}
+	return scale
 }

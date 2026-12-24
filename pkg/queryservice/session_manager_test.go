@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lni/goutils/leaktest"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/stretchr/testify/assert"
 )
@@ -37,7 +38,7 @@ func (s *mockSession) GetTenantName() string {
 	return s.tenant
 }
 
-func (s *mockSession) StatusSession() *status.Session {
+func (s *mockSession) StatusSession(query.ProcessListFormat) *status.Session {
 	return &status.Session{
 		SessionID: s.id,
 		Account:   s.tenant,

@@ -448,7 +448,7 @@ Insert into auto_increment07 values();
 Insert into auto_increment07 values();
 Data truncation: data out of range: data type smallint unsigned, value 65536
 Insert into auto_increment07 values();
-Data truncation: data out of range: data type smallint unsigned, value 65537
+Data truncation: data out of range: data type smallint unsigned, value 65536
 select last_insert_id();
 last_insert_id()
 65535
@@ -476,9 +476,9 @@ Create table auto_increment09(col1 tinyint auto_increment primary key) auto_incr
 Insert into auto_increment09 values();
 Data truncation: data out of range: data type tinyint, value 254
 Insert into auto_increment09 values();
-Data truncation: data out of range: data type tinyint, value 255
+Data truncation: data out of range: data type tinyint, value 254
 Insert into auto_increment09 values();
-Data truncation: data out of range: data type tinyint, value 256
+Data truncation: data out of range: data type tinyint, value 254
 select last_insert_id();
 last_insert_id()
 9223372036854775808
@@ -672,3 +672,51 @@ col1
 100
 drop table auto_increment17;
 set auto_increment_offset = 1;
+drop table if exists alter_ai;
+create table alter_ai (id int auto_increment primary key);
+alter table alter_ai auto_increment = 500;
+insert into alter_ai values (null);
+alter table alter_ai auto_increment = 100;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+id
+500
+501
+alter table alter_ai auto_increment = 700, algorithm = copy;
+insert into alter_ai values (null);
+select id from alter_ai order by id;
+id
+500
+501
+700
+alter table alter_ai rename column id to k, auto_increment = 800;
+insert into alter_ai values (null);
+select k from alter_ai order by k;
+k
+500
+501
+700
+800
+drop table alter_ai;
+drop table if exists alter_ai_delete;
+create table alter_ai_delete (id int auto_increment primary key);
+insert into alter_ai_delete values (null);
+begin;
+alter table alter_ai_delete auto_increment = 500;
+delete from alter_ai_delete;
+commit;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+500
+delete from alter_ai_delete;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+501
+truncate table alter_ai_delete;
+insert into alter_ai_delete values (null);
+select id from alter_ai_delete;
+id
+1
+drop table alter_ai_delete;

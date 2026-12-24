@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
@@ -139,6 +140,7 @@ const (
 
 type Session struct {
 	feSessionImpl
+	showFields atomic.Uint64
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -146,6 +148,12 @@ type Session struct {
 
 	//cmd from the client
 	cmd CommandType
+
+	// Protected by mu. SHOW reports the current command or idle interval, while
+	// the legacy session snapshot keeps its post-query grace period.
+	processListSince  time.Time
+	processListActive bool
+	processListInfo   string
 
 	// the process of the session
 	proc *process.Process
@@ -173,6 +181,10 @@ type Session struct {
 	// transaction-local catalog writes that are not visible in CatalogCache.
 	ddlVersion      atomic.Uint64
 	hasLockedTables atomic.Bool
+
+	// The compatibility default of @@transaction_isolation does not imply
+	// an override of the cluster's transaction policy.
+	isolationExplicit atomic.Bool
 
 	prepareStmts map[string]*PrepareStmt
 	lastStmtId   uint32
@@ -318,7 +330,10 @@ type Session struct {
 	// create version
 	createVersion string
 
+	// Both CHANGE USER and Proxy authenticate a replacement session before
+	// publishing it. Only a cached checkout needs a committed account read.
 	deferAuthRestrictedApply bool
+	proxyReauth              bool
 	authStatusRecorded       bool
 	authRestricted           bool
 	authRestrictedEpoch      uint64
@@ -329,35 +344,60 @@ func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
 }
 
 func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) error {
-	sv, err := GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh)
+	snapshot := &SystemVariables{}
+	sv, err := GSysVarsMgr.load(ses.GetTenantInfo().TenantID, ses, ctx, bh, snapshot)
 	if err != nil {
 		return err
 	}
-	sessionVars := sv.Clone()
-	// Derive runtime state from the same snapshot that is exposed by @@session.
-	initialAutocommit := sessionVars.Get("autocommit")
-	if initialAutocommit == nil {
-		initialAutocommit = gSysVarsDefs["autocommit"].Default
-	}
-	autocommit, err := valueIsBoolTrue(initialAutocommit)
+	return ses.initializeLoginVariables(ctx, sv, snapshot)
+}
+
+// A cached CN may not have observed SET GLOBAL committed on another CN.
+// Order the independent catalog read after committed writes before sending OK.
+func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
+	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
 	if err != nil {
 		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: ts})
+	defer bh.Close()
+	return ses.InitSystemVariables(ctx, bh)
+}
+
+// Use one account snapshot for both the SQL variables and transaction mode.
+func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *SystemVariables) error {
+	value := snapshot.Get("autocommit")
+	if value == nil {
+		value = gSysVarsDefs["autocommit"].Default
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	zone := snapshot.Get("time_zone")
+	if zone == nil {
+		zone = gSysVarsDefs["time_zone"].Default
+	}
+	if err := updateTimeZone(ctx, ses, snapshot, "time_zone", zone); err != nil {
+		// Older releases persisted arbitrary strings. Keep the account
+		// accessible without overwriting the administrator's catalog value.
+		snapshot.Set("time_zone", "SYSTEM")
+		ses.SetTimeZone(time.Local)
 	}
 	ses.mu.Lock()
-	ses.gSysVars = sv
-	ses.sesSysVars = sessionVars
+	ses.gSysVars, ses.sesSysVars = sv, snapshot
+	ses.isolationExplicit.Store(false)
+	handler := ses.txnHandler
+	ses.mu.Unlock()
+	if handler != nil {
+		handler.initAutocommit(on)
+	}
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
-
-	// Initialize rewriteEnabled cache.
-	if v := sessionVars.Get("enable_remap_hint"); v != nil {
-		if on, convErr := valueIsBoolTrue(v); convErr == nil {
+	if v := snapshot.Get("enable_remap_hint"); v != nil {
+		if on, err := valueIsBoolTrue(v); err == nil {
 			ses.rewriteEnabled.Store(on)
 		}
-	}
-	txnHandler := ses.txnHandler
-	ses.mu.Unlock()
-	if txnHandler != nil {
-		txnHandler.initAutocommit(autocommit)
 	}
 	return nil
 }
@@ -804,12 +844,14 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records []process.WarningDiagnostic
-	maxCnt  int
-	budget  *process.WarningDiagnosticBudget
-	charge  uint64
-	total   uint64
-	sealed  bool
+	records       []process.WarningDiagnostic
+	maxCnt        int
+	budget        *process.WarningDiagnosticBudget
+	charge        uint64
+	total         uint64 // Warnings and notes reported in OK/EOF packets.
+	errorTotal    uint64 // Errors also contribute to @@warning_count.
+	previousTotal uint64
+	sealed        bool
 }
 
 func (e *errInfo) reset() {
@@ -823,7 +865,11 @@ func (e *errInfo) reset() {
 		e.records = e.records[:0]
 	}
 	e.charge = 0
+	// The next statement can read @@warning_count after its own
+	// diagnostics area has been cleared.
+	e.previousTotal = e.total + min(e.errorTotal, ^uint64(0)-e.total)
 	e.total = 0
+	e.errorTotal = 0
 	e.sealed = false
 	e.budget = nil
 }
@@ -1337,7 +1383,53 @@ func (ses *Session) GetShowStmtType() ShowStatementType {
 	return ses.showStmtType
 }
 
+// Defer assignment until the entire result has been checked. A second
+// row, even from another batch, must leave the original variables intact.
+type selectIntoResult struct {
+	mu    sync.Mutex
+	row   []any
+	types []types.Type
+}
+
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if execCtx != nil {
+		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
+			vars := st.IntoVariables()
+			result := &selectIntoResult{}
+			execCtx.intoResult = result
+			return func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil || bat.RowCount() == 0 {
+					return nil
+				}
+				result.mu.Lock()
+				defer result.mu.Unlock()
+				if len(bat.Vecs) != len(vars) {
+					return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+				}
+				if result.row != nil || bat.RowCount() > 1 {
+					return moerr.NewSelectIntoRows(execCtx.reqCtx)
+				}
+				result.row = make([]any, len(vars))
+				if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false); err != nil {
+					return err
+				}
+				result.types = make([]types.Type, len(vars))
+				for i, vec := range bat.Vecs {
+					// A SELECT row can contain engine values that cannot travel
+					// in the migration snapshot's interface field. Store their
+					// text like SET, keeping NULL and binary values untouched.
+					switch v := result.row[i].(type) {
+					case types.Date, types.MoYear, bytejson.ByteJson, types.Rowid, types.TS:
+						result.row[i] = fmt.Sprint(v)
+					case types.Blockid:
+						result.row[i] = v.String()
+					}
+					result.types[i] = userVariableResultType(result.row[i], vec, nil)
+				}
+				return nil
+			}
+		}
+	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
@@ -1348,6 +1440,12 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 func (ses *Session) resetDiagnostics() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
+	// Native drivers close the statement after fetching its result. The
+	// protocol-only close has no result of its own, even though it runs as
+	// a DEALLOCATE internally. Keep the execution's diagnostics available.
+	if ses.cmd == COM_STMT_CLOSE {
+		return
+	}
 	if ses.errInfo != nil {
 		ses.errInfo.reset()
 	}
@@ -1360,6 +1458,10 @@ func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
 	info := ses.errInfo
 	if info == nil {
 		return
+	}
+	// Count the error even when the diagnostic record cannot be retained.
+	if info.errorTotal != ^uint64(0) {
+		info.errorTotal++
 	}
 	info.maxCnt = limit
 	if info.sealed || len(info.records) >= limit {
@@ -1465,6 +1567,17 @@ func (ses *Session) capProcedureWarningCount() {
 	if ses.errInfo != nil && ses.errInfo.total > uint64(ses.errInfo.maxCnt) {
 		ses.errInfo.total = uint64(ses.errInfo.maxCnt)
 	}
+}
+
+// statementWarningCount includes conditions beyond max_error_count without
+// copying the retained messages into each result terminator.
+func (ses *Session) statementWarningCount() uint16 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.warningCount()
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {
@@ -2085,7 +2198,14 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	// TO Check password
-	if err = ses.InitSystemVariables(tenantCtx, bh); err != nil {
+	if ses.proxyReauth {
+		// Read account defaults once, before checking login policy and applying
+		// interactive timeouts. The subsequent SET CONNECTION ID only assigns the ID.
+		err = ses.refreshProxyLogin(tenantCtx)
+	} else {
+		err = ses.InitSystemVariables(tenantCtx, bh)
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -2387,6 +2507,15 @@ func (ses *Session) getCNLabels() map[string]string {
 	return ses.requestLabel
 }
 
+func (ses *Session) warningTotal() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.total
+}
+
 func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d interface{}, isLastStmt bool) *Response {
 	// If the stmt has next stmt, should add SERVER_MORE_RESULTS_EXISTS to the server status.
 	var resp *Response
@@ -2408,7 +2537,10 @@ func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d
 }
 
 // StatusSession implements the queryservice.Session interface.
-func (ses *Session) StatusSession() *status.Session {
+func (ses *Session) StatusSession(format query.ProcessListFormat) *status.Session {
+	if format != query.ProcessListFormat_LegacyProcessList {
+		return ses.mysqlProcessListSession(format)
+	}
 	var (
 		accountName string
 		userName    string
@@ -2469,6 +2601,73 @@ func (ses *Session) StatusSession() *status.Session {
 		Role:          roleName,
 		FromProxy:     ses.fromProxy,
 		ProxyHost:     ses.proxyAddr,
+	}
+}
+
+func (ses *Session) beginProcessListCommand(cmd CommandType) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.cmd = cmd
+	ses.processListSince = time.Now()
+	ses.processListActive = true
+}
+
+func (ses *Session) finishProcessListCommand() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.processListSince = time.Now()
+	ses.processListActive = false
+	ses.processListInfo = ""
+}
+
+func (ses *Session) setProcessListInfo(info string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.processListActive {
+		ses.processListInfo = info
+	}
+}
+
+func (ses *Session) mysqlProcessListSession(format query.ProcessListFormat) *status.Session {
+	ses.mu.Lock()
+	if !ses.fromRealUser {
+		ses.mu.Unlock()
+		// Internal executors can carry synthetic protocol IDs.
+		return &status.Session{}
+	}
+	since, command, info := ses.processListSince, ses.cmd, ses.processListInfo
+	start, host := ses.startedAt, ses.clientAddr
+	if !ses.processListActive {
+		command = COM_SLEEP
+	}
+	ses.mu.Unlock()
+
+	if since.IsZero() {
+		since = start
+	}
+	if format == query.ProcessListFormat_MySQLProcessList {
+		// A range index counts characters without splitting a UTF-8 sequence.
+		left := 100
+		for i := range info {
+			if left == 0 {
+				info = info[:i]
+				break
+			}
+			left--
+		}
+	}
+	account, user, _ := getUserProfile(ses.GetTenantInfo())
+	return &status.Session{
+		ConnID:       ses.GetConnectionID(),
+		Account:      account,
+		User:         user,
+		DB:           ses.GetDatabaseName(),
+		SessionStart: start,
+		Command:      command.processListName(),
+		Info:         info,
+		// For SHOW this timestamp starts the current command or the idle interval.
+		QueryStart: since,
+		ClientHost: host,
 	}
 }
 
@@ -2784,8 +2983,9 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
-	// PREPARE and SET replay must not replace the source session's result.
+	// PREPARE and SET replay must not replace the source session's status.
 	setFoundRows(ses, ses.GetProc(), snapshot.FoundRows)
+	ses.showFields.Store(snapshot.ShowFields)
 	// A refused transfer discards the destination session. Publish its
 	// CN-wide changes only once all replay and snapshot checks have passed.
 	for name, value := range pending {

@@ -183,7 +183,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
-	var text string
+	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
 		statement = cw.GetAst()
@@ -192,26 +192,19 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 		ses.ast = statement
 		binExec, prepareName := cw.BinaryExecute()
 		execSql := makeExecuteSql(ctx, ses, statement, binExec, prepareName)
+		text = envStmt
 		if len(execSql) != 0 {
-			bb := strings.Builder{}
-			bb.WriteString(envStmt)
-			bb.WriteString(" // ")
-			bb.WriteString(execSql)
-			text = commonutil.Abbreviate(bb.String(), int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
-		} else {
-			// ignore envStmt == ""
-			// case: exec `set @t = 2;` will trigger an internal query with the same session.
-			// If you need real sql, can try:
-			//	+ fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-			//	+ cw.GetAst().Format(fmtCtx)
-			//  + envStmt = fmtCtx.String()
-			text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
+			text += " // " + execSql
+		}
+		// Same-session derived SQL is implementation work of the client command.
+		if !ses.IsDerivedStmt() {
+			ses.setProcessListInfo(text)
 		}
 	} else {
 		u, _ := util.FastUuid()
 		stmID = uuid.UUID(u)
-		text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	}
+	text = commonutil.Abbreviate(text, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	ses.SetStmtId(stmID)
 	stmtTyp := getStatementType(statement).GetStatementType()
 	queryTyp := getStatementType(statement).GetQueryType()
@@ -356,37 +349,11 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 }
 
 func isIgnoreStatement(statement tree.Statement) bool {
-	switch stmt := statement.(type) {
-	case *tree.Insert:
-		return len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil
-	case *tree.Update:
-		return stmt.Ignore
-	case *tree.Load:
-		return isLoadDataIgnore(stmt)
-	default:
-		return false
-	}
-}
-
-func isLoadDataIgnore(stmt *tree.Load) bool {
-	if stmt == nil {
-		return false
-	}
-	_, ok := stmt.DuplicateHandling.(*tree.DuplicateKeyIgnore)
-	return ok
+	return compile.StatementIgnoresErrors(statement)
 }
 
 func refreshProcessStmtProfileForPreparedStmt(proc *process.Process, statement tree.Statement) {
-	if proc == nil || statement == nil {
-		return
-	}
-
-	stmtProfile := proc.GetStmtProfile()
-	stmtProfile.SetStatementRuntimeProfile(
-		getStatementType(statement).GetStatementType(),
-		getStatementType(statement).GetQueryType(),
-		isIgnoreStatement(statement),
-	)
+	compile.BindStatementRuntimeProfile(proc, statement)
 }
 
 var RecordParseErrorStatement = func(ctx context.Context, ses *Session, proc *process.Process, envBegin time.Time,
@@ -1110,6 +1077,19 @@ func doSetVar(
 			return err
 		}
 	}
+	// Bind locking subqueries before any earlier expression can have effects.
+	// Bare SET names and DEFAULT are values, not SELECT expressions.
+	if sv.HasForUpdate && len(assignments) > 1 && readOnlyTxn(ses) {
+		for _, assign := range assignments {
+			switch assign.Value.(type) {
+			case *tree.UnresolvedName, *tree.DefaultVal, *tree.NumVal:
+				continue
+			}
+			if _, err := evalScalarExpression(assign.Value, ses, execCtx, preparedExpression, scalarCheckReadOnly, nil); err != nil {
+				return err
+			}
+		}
+	}
 	type setValue struct {
 		value              any
 		session            sessionSysVarValue
@@ -1435,13 +1415,22 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	if !prepared && stmt.HasParameterMarkers {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
+	if stmt.HasForUpdate && len(stmt.Exprs) > 1 && readOnlyTxn(ses) {
+		for _, item := range stmt.Exprs {
+			if _, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, scalarCheckReadOnly, nil); err != nil {
+				return err
+			}
+		}
+	}
 	for _, item := range stmt.Exprs {
 		var valueType types.Type
 		var resultType *types.Type
+		mode := scalarDiscard
 		if item.Target != nil {
+			mode = scalarValue
 			resultType = &valueType
 		}
-		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, mode, resultType)
 		if err != nil {
 			return err
 		}
@@ -1521,6 +1510,34 @@ func isDiagnosticsStatement(stmt tree.Statement) bool {
 	default:
 		return false
 	}
+}
+
+func (ses *Session) mysqlDDLCompat() bool {
+	if ses == nil || ses.GetIsInternal() || ses.sqlModeHasMatrixOneNative() {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("mo_mysql_ddl_compat")
+	if err != nil {
+		return false
+	}
+	enabled, err := valueIsBoolTrue(value)
+	return err == nil && enabled
+}
+
+// Temporary tables do not end the current transaction. Keep transactional
+// CREATE TABLE for native mode and MO-specific table kinds.
+func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
+	switch t := stmt.(type) {
+	case *tree.TruncateTable:
+		// Preserve MySQL's default boundary, but let native clients roll
+		// back a reload and any preceding writes in the same transaction.
+		return !ses.sqlModeHasMatrixOneNative()
+	case *tree.CreateTable:
+		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
+			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&
+			t.SubscriptionOption == nil && ses.mysqlDDLCompat()
+	}
+	return false
 }
 
 func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput) bool {
@@ -2530,6 +2547,7 @@ func createPrepareStmtInSession(
 	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
+	groupConcatMaxLen := sessionGroupConcatMaxLen(owner)
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
 	if err != nil {
@@ -2557,7 +2575,7 @@ func createPrepareStmtInSession(
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile
-		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &sqlMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil, nil)
+		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &sqlMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, groupConcatMaxLen, nil, nil)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 				return nil, err
@@ -2575,6 +2593,7 @@ func createPrepareStmtInSession(
 		Name:                  preparePlan.GetDcl().GetPrepare().GetName(),
 		Sql:                   originSQL,
 		compile:               comp,
+		groupConcatMaxLen:     groupConcatMaxLen,
 		PreparePlan:           preparePlan,
 		PrepareStmt:           saveStmt,
 		rebindPublishedView:   protected != nil,
@@ -3137,6 +3156,14 @@ func handleShowRecoveryWindow(ses FeSession, execCtx *ExecCtx, srw *tree.ShowRec
 		return err
 	}
 	return err
+}
+
+// A prepared SHOW COLLATION has a compiled catalog query. Stream its rows
+// using the prepared column types instead of sending a text-protocol result.
+type preparedShowCollation struct{ *tree.ShowCollation }
+
+func (*preparedShowCollation) StmtKind() tree.StmtKind {
+	return tree.MakeStmtKind(tree.OUTPUT_RESULT_ROW, tree.RESP_STREAM_RESULT_ROW, tree.EXEC_IN_ENGINE)
 }
 
 // handleShowCollation lists the info of collation
@@ -4121,6 +4148,7 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	// session's TenantInfo, so refresh the trusted names at the same boundary
 	// as the other statement-scoped fields before planning or execution.
 	if ses != nil {
+		proc.Base.SessionInfo.Database = ses.GetDatabaseName()
 		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 		if tenant := ses.GetTenantInfo(); tenant != nil {
 			// Read both names under one lock. Besides avoiding two lock
@@ -4886,6 +4914,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	execCtx.txnOpt.Close()
 	th := ses.GetTxnHandler()
 	txnStmt := execCtx.stmt
 	if client, ok := ses.(*Session); ok {
@@ -4939,7 +4968,6 @@ func executeStmtWithWorkspace(ses FeSession,
 	//1. start txn
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
-	execCtx.txnOpt.Close()
 	switch execCtx.stmt.(type) {
 	case *tree.SetConnectionID, *tree.SetTransaction:
 		// This session control statement has no workspace to start or finish.
@@ -4955,10 +4983,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
 		return nil
-	case *tree.SavePoint, *tree.ReleaseSavePoint:
-		return nil
-	case *tree.RollbackToSavePoint:
-		return moerr.NewInternalError(execCtx.reqCtx, "savepoint has not been implemented yet. please rollback the transaction.")
+	case *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
+		// Control statements have no new workspace entry to finish or undo.
+		finishTxn = false
+		return th.handleSavepoint(execCtx)
 	}
 
 	//in session migration, the txn forced to be autocommit.
@@ -5095,6 +5123,7 @@ func executeStmtWithIncrStmt(ses FeSession,
 	if err != nil || hasRecovered {
 		return err
 	}
+	execCtx.txnOpt.statementRollbackReady = true
 	if _, userSession := ses.(*Session); userSession && txnOp.Txn().Isolation == pbtxn.TxnIsolation_RC {
 		execCtx.authorizationMu.Lock()
 		// IncrStatementID has established this execution's RC visibility. An
@@ -5343,10 +5372,6 @@ func executeStmt(ses *Session,
 	case *tree.ShowTableStatus:
 		ses.SetShowStmtType(ShowTableStatus)
 		ses.SetData(nil)
-	case *tree.Load:
-		if st.Local {
-			execCtx.proc.Base.LoadLocalReader, execCtx.loadLocalWriter = io.Pipe()
-		}
 	case *tree.ShowGrants:
 		if len(st.Username) == 0 {
 			st.Username = execCtx.userName
@@ -5393,6 +5418,9 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if sc, ok := execCtx.stmt.(*tree.ShowCollation); ok && ret != nil {
+		execCtx.stmt = &preparedShowCollation{sc}
+	}
 	if execCtx.input.isBinaryProtExecute {
 		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
 			return err
@@ -5482,6 +5510,18 @@ func beginStatementAuthorization(ses *Session, execCtx *ExecCtx) {
 	execCtx.ses = ses
 	execCtx.resetAuthorization()
 	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+}
+
+// Apply the negotiated option to top-level text commands before running the
+// first statement. Procedure bodies and internal SQL have their own scope.
+func checkMultiStatementQuery(ses *Session, execCtx *ExecCtx, input *UserInput) error {
+	if !isTopLevelClientStatement(ses, execCtx, input) || ses.GetIsInternal() ||
+		ses.GetResponser().GetU32(CAPABILITY)&CLIENT_MULTI_STATEMENTS != 0 {
+		return nil
+	}
+	resetDiagnosticsForStatement(ses, execCtx, input, nil)
+	ses.sentRows.Store(0)
+	return moerr.NewParseError(execCtx.reqCtx, "multiple statements are disabled for this connection")
 }
 
 func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error) {
@@ -5643,6 +5683,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if stageErr != nil {
 			err = stageErr
 		} else if staged {
+			if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+				return err
+			}
 			stagedSQLMode = true
 			stagedRemaining = remaining
 			executionInput = newSQLStatementInput(input, first)
@@ -5695,21 +5738,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		return recordParseError(input, err)
 	}
 
-	singleStatement := len(cws) == 1 && !stagedSQLMode
-	if ses.GetCmd() == COM_STMT_PREPARE && !singleStatement {
-		if len(cws) > 0 {
-			resetDiagnosticsForStatement(ses, execCtx, input, cws[0].GetAst())
-		}
-		return moerr.NewNotSupported(execCtx.reqCtx, "prepare multi statements")
-	}
-
-	defer func() {
-		ses.SetMysqlResultSet(nil)
-		ses.rs = nil
-		ses.p = nil
-	}()
-
-	canCache := !stagedSQLMode && input.canUsePlanCache()
 	defer func() {
 		execCtx.stmt = nil
 		execCtx.cw = nil
@@ -5719,6 +5747,26 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			cw.Free()
 		}
 	}()
+	if len(cws) > 1 && ses.GetCmd() == COM_QUERY {
+		if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+			return err
+		}
+	}
+	singleStatement := len(cws) == 1 && !stagedSQLMode
+	if ses.GetCmd() == COM_STMT_PREPARE && !singleStatement {
+		if len(cws) > 0 {
+			resetDiagnosticsForStatement(ses, execCtx, input, cws[0].GetAst())
+		}
+		return moerr.NewParseError(execCtx.reqCtx, "prepare multi statements")
+	}
+
+	defer func() {
+		ses.SetMysqlResultSet(nil)
+		ses.rs = nil
+		ses.p = nil
+	}()
+
+	canCache := !stagedSQLMode && input.canUsePlanCache()
 	var sqlRecord []string
 	if !stagedSQLMode && !input.isBinaryProtExecute {
 		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))
@@ -5774,10 +5822,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		// Frontend-only statements and prepared SHOW bypass Compile.
 		proc.BeginFoundRowsStatement(false)
 		// The process is reused for every statement in a multi-statement
-		// COM_QUERY.  The generated-key field belongs to this statement's OK
-		// packet, so clear it before executing each statement while leaving the
-		// session-visible LAST_INSERT_ID state in LastInsertID untouched.
-		proc.SetStatementLastInsertID(0)
+		// COM_QUERY. Clear the generated IDs for this statement. Keep the
+		// session's LAST_INSERT_ID until another statement generates a value.
+		proc.ResetStatementInsertIDs()
 		if i > 0 && !stagedSQLMode {
 			beginStatementAuthorization(ses, execCtx)
 		}
@@ -5795,7 +5842,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		statsInfo.ParseStage.ParseStartTime = beginInstant
 		statsInfo.ParseStage.ParseDuration = time.Duration(ParseDuration.Nanoseconds() / int64(len(cws)))
 
-		// A client TRUNCATE commits even if planning later fails. PREPARE
+		// Implicit-commit DDL commits prior work even if planning later fails. PREPARE
 		// itself must leave the transaction alone.
 		effective := stmt
 		if execute, ok := stmt.(*tree.Execute); ok {
@@ -5803,8 +5850,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				effective = prepared.PrepareStmt
 			}
 		}
-		_, truncate := effective.(*tree.TruncateTable)
-		execCtx.implicitCommit = truncate && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
+		execCtx.implicitCommit = requiresClientDDLCommit(ses, effective) && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
 		th := ses.GetTxnHandler()
 		explicit := execCtx.implicitCommit && th != nil && th.InMultiStmtTransactionMode()
 		// A multi-statement request reuses the process and context.
@@ -6101,7 +6147,8 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
-	ses.SetCmd(req.GetCmd())
+	ses.beginProcessListCommand(req.GetCmd())
+	defer ses.finishProcessListCommand()
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()
@@ -6345,7 +6392,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if err != nil {
 			return NewGeneralErrorResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
-		return NewGeneralOkResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus()), nil
+		return NewResponse(EoFResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_SET_OPTION), nil), nil
 
 	default:
 		markRowCountFailed(ses, ses.GetProc())
@@ -6488,6 +6535,7 @@ func convertEngineTypeToMysqlType(ctx context.Context, engineType types.T, col *
 		col.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
 	case types.T_year:
 		col.SetColumnType(defines.MYSQL_TYPE_YEAR)
+		col.SetFlag(col.Flag() | uint16(defines.UNSIGNED_FLAG|defines.ZEROFILL_FLAG))
 	case types.T_decimal64:
 		col.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
 	case types.T_decimal128:
@@ -6958,21 +7006,17 @@ func handleSetOption(ses *Session, execCtx *ExecCtx, data []byte) (err error) {
 	if len(data) < 2 {
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data length")
 	}
-	cap := ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)
+	protocol := ses.GetResponser().MysqlRrWr()
+	capability := protocol.GetU32(CAPABILITY)
 	switch binary.LittleEndian.Uint16(data[:2]) {
 	case 0:
-		// MO do not support CLIENT_MULTI_STATEMENTS in prepare, so do nothing here(Like MySQL)
-		// cap |= CLIENT_MULTI_STATEMENTS
-		// GetSession().GetMysqlProtocol().SetCapability(cap)
-
+		capability |= CLIENT_MULTI_STATEMENTS
 	case 1:
-		cap &^= CLIENT_MULTI_STATEMENTS
-		ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, cap)
-
+		capability &^= CLIENT_MULTI_STATEMENTS
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data")
 	}
-
+	protocol.SetU32(CAPABILITY, capability)
 	return nil
 }
 

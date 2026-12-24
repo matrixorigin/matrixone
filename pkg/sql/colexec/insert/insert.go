@@ -106,6 +106,52 @@ func flushConcurrencyForGOMAXPROCS(gomaxprocs int) int {
 
 const opName = "insert"
 
+// externalWriterLifetime keeps an operator-owned file service attached to the
+// query while still observing a failed pipeline. At clean EOF ownership moves
+// to the coordinator and the pipeline cancellation hook is disarmed before
+// the child pipeline is allowed to tear down.
+type externalWriterLifetime struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	stop   func() bool
+
+	mu          sync.Mutex
+	transferred bool
+}
+
+func newExternalWriterLifetime(proc *process.Process) *externalWriterLifetime {
+	ctx, cancel := context.WithCancelCause(proc.QueryContext())
+	lifetime := &externalWriterLifetime{ctx: ctx, cancel: cancel}
+	lifetime.stop = context.AfterFunc(proc.Ctx, func() {
+		lifetime.mu.Lock()
+		defer lifetime.mu.Unlock()
+		if !lifetime.transferred {
+			cancel(context.Cause(proc.Ctx))
+		}
+	})
+	return lifetime
+}
+
+func (l *externalWriterLifetime) transfer() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.transferred = true
+	l.mu.Unlock()
+	if l.stop != nil {
+		l.stop()
+	}
+}
+
+func (l *externalWriterLifetime) finish() {
+	if l == nil {
+		return
+	}
+	l.transfer()
+	l.cancel(nil)
+}
+
 func (insert *Insert) String(buf *bytes.Buffer) {
 	buf.WriteString(opName)
 	buf.WriteString(": insert")
@@ -145,6 +191,7 @@ func (insert *Insert) Prepare(proc *process.Process) error {
 			cfg.TimeZone = proc.GetSessionInfo().TimeZone
 		}
 		insert.ctr.extWriter = externalwrite.NewExternalWriter(proc, cfg)
+		insert.ctr.extLifetime = newExternalWriterLifetime(proc)
 		// ColDefs aligned with Attrs, for the NOT NULL check (the minimal
 		// external-insert plan runs no PreInsert, which normally enforces it).
 		byName := make(map[string]*plan.ColDef, len(insert.InsertCtx.TableDef.Cols))
@@ -259,7 +306,7 @@ func (insert *Insert) checkExternalNotNull(proc *process.Process, bat *batch.Bat
 		}
 		vec := bat.Vecs[j]
 		if vec.IsConstNull() || nulls.Any(vec.GetNulls()) {
-			return moerr.NewConstraintViolationf(proc.Ctx, "Column '%s' cannot be null", insert.InsertCtx.Attrs[j])
+			return moerr.NewBadNullError(proc.Ctx, insert.InsertCtx.Attrs[j])
 		}
 	}
 	return nil
@@ -267,7 +314,7 @@ func (insert *Insert) checkExternalNotNull(proc *process.Process, bat *batch.Bat
 
 // insert_external writes a batch into a writable external table's backing file.
 // One operator instance owns one ExternalWriter and therefore one output file.
-// The file is finalized when the input stream ends (nil batch).
+// At EOF strict GROUP_CONCAT writes transfer ownership to the coordinator.
 func (insert *Insert) insert_external(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	input, err := vm.ChildrenCall(insert.GetChildren(0), proc, analyzer)
 	if err != nil {
@@ -277,11 +324,54 @@ func (insert *Insert) insert_external(proc *process.Process, analyzer process.An
 	if input.Batch == nil {
 		// End of input: flush and finalize the file.
 		if insert.ctr.extWriter != nil {
+			if attempt := proc.GroupConcatWrites(); attempt != nil {
+				// Reset can recycle the operator before other pipelines finish.
+				writer, counters, lifetime := insert.ctr.extWriter, insert.ctr.extCounter, insert.ctr.extLifetime
+				// The writer is quiescent at this point. Disarm the pipeline
+				// cancellation hook before handing it to the coordinator, whose
+				// query context remains live through the publication barrier.
+				if lifetime != nil {
+					lifetime.transfer()
+				}
+				ctx := insert.externalWriterContext(proc.Ctx)
+				attempt.StageWrite(func(context.Context) error {
+					defer func() {
+						if lifetime != nil {
+							lifetime.finish()
+						}
+					}()
+					var err error
+					process.MeasureTerminalFilesystemWait(analyzer, func() {
+						_, err = writer.Close(ctx)
+					})
+					if err == nil && counters != nil {
+						process.HarvestExternalCounterSet(analyzer, counters)
+					}
+					return err
+				}, func(context.Context, error) error {
+					defer func() {
+						if lifetime != nil {
+							lifetime.finish()
+						}
+					}()
+					process.MeasureTerminalFilesystemWait(analyzer, func() { writer.Abort(ctx) })
+					if counters != nil {
+						process.HarvestExternalCounterSet(analyzer, counters)
+					}
+					return nil
+				})
+				insert.ctr.extWriter, insert.ctr.extCounter, insert.ctr.extLifetime = nil, nil, nil
+				return input, nil
+			}
 			ctx := insert.externalWriterContext(proc.Ctx)
 			_, cerr := process.MeasureFilesystemWait(analyzer, func() (uint64, error) {
 				return insert.ctr.extWriter.Close(ctx)
 			})
 			insert.harvestExternalWriter(analyzer)
+			if insert.ctr.extLifetime != nil {
+				insert.ctr.extLifetime.finish()
+				insert.ctr.extLifetime = nil
+			}
 			if cerr != nil {
 				return input, cerr
 			}
@@ -298,6 +388,8 @@ func (insert *Insert) insert_external(proc *process.Process, analyzer process.An
 	if err = insert.checkExternalNotNull(proc, input.Batch); err != nil {
 		return input, err
 	}
+	// The asynchronous file service write lives until Close or Abort,
+	// which can follow local pipeline cancellation at EOF.
 	ctx := insert.externalWriterContext(proc.Ctx)
 	if err = insert.ctr.extWriter.WriteBatch(ctx, input.Batch, analyzer); err != nil {
 		return input, err
@@ -312,6 +404,9 @@ func (insert *Insert) insert_external(proc *process.Process, analyzer process.An
 }
 
 func (insert *Insert) externalWriterContext(ctx context.Context) context.Context {
+	if insert.ctr.extLifetime != nil {
+		ctx = insert.ctr.extLifetime.ctx
+	}
 	if insert.ctr.extCounter == nil {
 		return ctx
 	}
@@ -327,11 +422,18 @@ func (insert *Insert) harvestExternalWriter(analyzer process.Analyzer) {
 }
 
 func (insert *Insert) abortExternalWriter(proc *process.Process) {
+	if insert.ctr.extLifetime != nil {
+		insert.ctr.extLifetime.transfer()
+	}
 	ctx := insert.externalWriterContext(proc.Ctx)
 	process.MeasureTerminalFilesystemWait(insert.OpAnalyzer, func() {
 		insert.ctr.extWriter.Abort(ctx)
 	})
+	if insert.ctr.extLifetime != nil {
+		insert.ctr.extLifetime.finish()
+	}
 	insert.ctr.extWriter = nil
+	insert.ctr.extLifetime = nil
 	insert.harvestExternalWriter(insert.OpAnalyzer)
 }
 

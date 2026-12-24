@@ -100,6 +100,31 @@ func TestNew_MyErrorCode(t *testing.T) {
 	)
 }
 
+func TestPartitionManagementMySQLErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err     *Error
+		code    uint16
+		message string
+	}{
+		{NewErrOnlyOnRangeListPartition(t.Context(), "DROP"), 1512, "DROP PARTITION can only be used on RANGE/LIST partitions"},
+		{NewErrAddPartitionNoNewPartition(t.Context()), 1514, "At least one partition must be added"},
+		{NewErrCoalesceOnlyOnHashPartition(t.Context()), 1509, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
+		{NewErrCoalescePartitionNoPartition(t.Context()), 1515, "At least one partition must be coalesced"},
+		{NewErrDropLastPartition(t.Context()), 1508, "Cannot remove all partitions, use DROP TABLE instead"},
+	} {
+		require.Equal(t, tc.code, tc.err.MySQLCode())
+		require.Equal(t, "HY000", tc.err.SqlState())
+		require.Equal(t, tc.message, tc.err.Error())
+	}
+}
+
+func TestCheckRecursiveLevelUsesMySQLCTELimitCode(t *testing.T) {
+	err := NewCheckRecursiveLevel(context.Background())
+	require.Equal(t, ErrCheckRecursiveLevel, err.ErrorCode())
+	require.Equal(t, ER_CTE_MAX_RECURSION_DEPTH, err.MySQLCode())
+	require.Equal(t, MySQLDefaultSqlState, err.SqlState())
+}
+
 func TestFKRowIsReferencedMySQLError(t *testing.T) {
 	err := NewErrFKRowIsReferenced(context.Background())
 	require.Equal(t, ErrFKRowIsReferenced, err.ErrorCode())
@@ -222,6 +247,14 @@ func TestResourceExhaustedWithDetailsEncoding(t *testing.T) {
 	decoded := new(Error)
 	require.NoError(t, decoded.UnmarshalBinary(data))
 	require.Equal(t, err, decoded)
+}
+
+func TestBadFieldErrorWithFormattedMessage(t *testing.T) {
+	err := NewBadFieldErrorf(context.Background(), "invalid input: column %s does not exist", "metric")
+	require.Equal(t, ErrBadFieldError, err.ErrorCode())
+	require.Equal(t, ER_BAD_FIELD_ERROR, err.MySQLCode())
+	require.Equal(t, "42S22", err.SqlState())
+	require.Equal(t, "invalid input: column metric does not exist", err.Error())
 }
 
 func TestMPoolCapacityEncoding(t *testing.T) {

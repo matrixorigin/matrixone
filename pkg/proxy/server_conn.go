@@ -752,13 +752,15 @@ func serverConnCacheClosed(sc ServerConn) bool {
 	return false
 }
 
+const cacheProtocolMask = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
+	frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF
+
 func cacheProtocolShape(capability uint32) uint32 {
 	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
 		// Protocol 4.1 carries status and warnings regardless of CLIENT_TRANSACTIONS.
 		capability &^= frontend.CLIENT_TRANSACTIONS
 	}
-	return capability & (frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
-		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF)
+	return capability & cacheProtocolMask
 }
 
 func (s *serverConn) cacheProfile() cacheProfile {
@@ -938,6 +940,8 @@ func nextServerConnID() uint32 {
 // CNServer represents the backend CN server, including salt, tenant, uuid and address.
 // When there is a new client connection, a new CNServer will be created.
 type CNServer struct {
+	reservation *connManager
+	loadUser    string
 	// connID is the backend CN server's connection ID, which is global unique
 	// and is tracked in connManager.
 	connID uint32

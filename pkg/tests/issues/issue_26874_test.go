@@ -24,6 +24,7 @@ import (
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
@@ -100,7 +101,7 @@ func TestIssue26874BinaryPreparedStringAssignmentRecoversAfterNull(t *testing.T)
 		require.NoError(t, err)
 		defer requiredStmt.Close()
 		_, err = requiredStmt.ExecContext(ctx, nil)
-		requireIssue26874MySQLError(t, err, 3819)
+		requireIssue26874MySQLError(t, err, moerr.ER_BAD_NULL_ERROR)
 		_, err = requiredStmt.ExecContext(ctx, "okay")
 		require.NoError(t, err)
 		var required string

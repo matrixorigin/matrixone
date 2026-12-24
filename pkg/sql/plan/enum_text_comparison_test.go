@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
@@ -96,4 +97,71 @@ func TestEnumLiteralSubqueryComparisonUsesStoredOrdinal(t *testing.T) {
 	p, err := runOneStmt(mock, t, "select '' in (select e from enum_order_t)")
 	require.NoError(t, err)
 	require.Empty(t, groupedNumericFunctions(p, "_enum_general_ci_key"))
+}
+
+func TestRegexpSubjectCastPreservesCollation(t *testing.T) {
+	for _, name := range []string{"reg_match", "not_reg_match"} {
+		for _, oid := range []types.T{types.T_char, types.T_text} {
+			for _, identity := range []uint32{types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin} {
+				t.Run(name+"/"+oid.String(), func(t *testing.T) {
+					col := &Expr{Typ: Type{Id: int32(oid), Width: 5}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
+					(stringCollation{identity: identity, rank: 2}).apply(&col.Typ)
+					pattern := makePlan2StringConstExprWithType("^alice$")
+					bound, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*Expr{col, pattern})
+					require.NoError(t, err)
+					subject := bound.GetF().Args[0]
+					require.Equal(t, "cast", subject.GetF().Func.ObjName)
+					require.Equal(t, int32(types.T_varchar), subject.Typ.Id)
+					require.Equal(t, identity, subject.Typ.EnumEncoding)
+					require.Equal(t, identity, subject.GetF().Args[1].Typ.EnumEncoding)
+				})
+			}
+		}
+	}
+}
+
+func TestExplicitCollationConflicts(t *testing.T) {
+	for _, sql := range []string{
+		"select 'b' between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
+		"select 'b' not between 'a' collate utf8mb4_bin and 'c' collate utf8mb4_unicode_ci",
+		"select 'b' not between lower('A' collate utf8mb4_bin) and upper('c' collate utf8mb4_unicode_ci)",
+		"select 'straße' collate utf8mb4_unicode_ci = 'STRASSE' collate utf8mb4_general_ci",
+		"select 'STRASSE' collate utf8mb4_general_ci = 'straße' collate utf8mb4_unicode_ci",
+		"select 'a' collate utf8mb4_bin like 'A' collate utf8mb4_unicode_ci",
+		"select regexp_like('a' collate utf8mb4_general_ci, 'A' collate utf8mb4_bin, 'i')",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			require.ErrorContains(t, err, "Illegal mix of collations")
+			var mix *moerr.Error
+			require.ErrorAs(t, err, &mix)
+			require.Equal(t, moerr.ER_CANT_AGGREGATE_2COLLATIONS, mix.MySQLCode())
+		})
+	}
+}
+
+func TestCollatedRangeEvaluatesSubjectOnce(t *testing.T) {
+	for _, op := range []string{"between", "not between"} {
+		for _, bound := range []string{"'0' collate utf8mb4_unicode_ci", "lower('0' collate utf8mb4_unicode_ci)"} {
+			sql := "select cast(rand() as char) " + op + " " + bound + " and v from enum_order_t"
+			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
+			require.NoError(t, err, sql)
+			require.Len(t, groupedNumericFunctions(p, "rand"), 1, sql)
+		}
+	}
+}
+
+func TestUnicodeCILiteralComparisonKeys(t *testing.T) {
+	for _, op := range []string{"=", "<>", "<=>"} {
+		left := makePlan2StringConstExprWithType("straße")
+		right := makePlan2StringConstExprWithType("STRASSE")
+		(stringCollation{identity: unicodeCILiteralCollation, rank: 0}).apply(&right.Typ)
+		args, err := rewriteEnumTextComparison(t.Context(), op, []*Expr{left, right}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, args, 2)
+		for _, arg := range args {
+			require.NotNil(t, arg.GetF())
+			require.Equal(t, "_unicode_ci_key", arg.GetF().Func.ObjName)
+		}
+	}
 }

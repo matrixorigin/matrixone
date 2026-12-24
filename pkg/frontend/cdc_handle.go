@@ -205,13 +205,7 @@ func doUpdateCDCTask(
 	ses *Session,
 ) (err error) {
 	service := ses.GetService()
-	if isCDCRestart(targetTaskStatus) {
-		eventCDCRestartRequest.InfoLazy(func() []zap.Field {
-			return cdcRestartFields(taskName, append([]zap.Field{
-				zap.String("target-status", targetTaskStatus.String()),
-			}, append(cdcRestartAccountFields(accountId), logutil.StringFingerprintFields("service", service)...)...)...)
-		})
-	} else {
+	if !isCDCRestart(targetTaskStatus) {
 		logutil.Info("cdc.do_update_task.start",
 			zap.String("target-status", targetTaskStatus.String()),
 			zap.Uint64("account-id", accountId),
@@ -239,6 +233,13 @@ func doUpdateCDCTask(
 	}
 	affectedCount, err := cdc.ControlTasks(ctx, ts, targetTaskStatus, accountId, taskName, ifExists)
 	if err == nil && affectedCount > 0 {
+		if isCDCRestart(targetTaskStatus) {
+			eventCDCRestartRequest.InfoLazy(func() []zap.Field {
+				return cdcRestartFields(taskName, append([]zap.Field{
+					zap.String("target-status", targetTaskStatus.String()),
+				}, append(cdcRestartAccountFields(accountId), logutil.StringFingerprintFields("service", service)...)...)...)
+			})
+		}
 		// The task service can commit on another CN. Order the caller's
 		// next snapshot after that commit, outside the retry loop.
 		frontier, barrierErr := engine.CommittedReadFrontier(ctx, service, pu.StorageEngine)

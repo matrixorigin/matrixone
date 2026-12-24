@@ -32,6 +32,29 @@ import (
 
 const maxVectorIndexTopPushdownLimit = uint64(^uint(0) >> 1)
 
+// Search rewrites may evaluate a scalar filter on rows that would otherwise
+// be discarded by MATCH or the L2 bound. Keep casts, volatile expressions
+// and other potentially failing computations in their original position.
+func safeSearchFilter(expr *plan.Expr) bool {
+	if expr.GetCol() != nil {
+		return !types.T(expr.Typ.Id).IsArrayRelate()
+	}
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src == nil
+	}
+	fn := expr.GetF()
+	name := fn.GetFunc().GetObjName()
+	if !paginationBooleanOperator(name) && name != "locate" {
+		return false
+	}
+	for _, arg := range fn.Args {
+		if !safeSearchFilter(arg) {
+			return false
+		}
+	}
+	return true
+}
+
 // A filter on a generated value must see the original result, not a second
 // evaluation. Independent predicates can cross a disposable generator. For
 // stateful expressions even filtering a different column can change which
@@ -50,11 +73,21 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 		return filters, nil
 	}
 	var allowed map[[2]int32]bool
+	var hasMatch bool
 	for i, expr := range exprs {
 		if expr != nil && exprCanRemoveProject(expr) {
 			continue
 		}
-		if !discardableGenerator(expr.GetF()) || len(node.BindingTags) == 0 {
+		// MATCH has to stay in its projection until the index rewrite
+		// supplies its score. It does not make independent columns stateful.
+		fn := expr.GetF()
+		if node.NodeType == plan.Node_PROJECT && fn.GetFunc().GetObjName() == "fulltext_match" &&
+			len(fn.Args) >= 3 && fn.Args[0].GetLit() != nil && fn.Args[0].GetLit().Src == nil {
+			hasMatch = true
+		} else if !discardableGenerator(fn) {
+			return nil, filters
+		}
+		if len(node.BindingTags) == 0 {
 			return nil, filters
 		}
 		if allowed == nil {
@@ -67,6 +100,19 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 	}
 	if allowed == nil {
 		return filters, nil
+	}
+	if hasMatch {
+		// Do not change which rows evaluate a sibling computation.
+		for _, expr := range exprs {
+			if expr.GetCol() == nil && expr.GetF().GetFunc().GetObjName() != "fulltext_match" {
+				return nil, filters
+			}
+		}
+		for _, filter := range filters {
+			if !safeSearchFilter(filter) {
+				return nil, filters
+			}
+		}
 	}
 	for _, filter := range filters {
 		if exprColRefsSubsetOf(filter, allowed) && exprCanRemoveProject(filter) {
@@ -105,7 +151,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	}
 
 	switch node.NodeType {
-	case plan.Node_PRE_INSERT_UK:
+	case plan.Node_PRE_INSERT_UK, plan.Node_UPDATE_UNIQUE:
 		// Ordered actions consume every input row before producing the final
 		// image. A predicate on that image cannot filter attempted actions.
 		childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)

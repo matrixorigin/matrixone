@@ -155,13 +155,12 @@ drop table real_portable_delete_stage;
 
 select f32, f64, tag, note from real_portable_dst order by tag;
 
--- MatrixOne primary keys preserve FLOAT/DOUBLE bits. Scalar equality cannot
--- distinguish NaN payloads or signed zero, so exercise each representation
--- through the public MERGE path and use serial() as an independent bit oracle.
+-- New keys reject opposite zeros. Keep -0 beside the smallest positive
+-- value and two NaN payloads. Check stored bits independently via serial().
 create table bit_float_base(k float primary key, note varchar(24));
 insert into bit_float_base values(bit_cast(unhex('0000c07f') as float), 'nan0');
 insert into bit_float_base values(bit_cast(unhex('0100c07f') as float), 'nan1');
-insert into bit_float_base values(0.0, 'poszero');
+insert into bit_float_base values(bit_cast(unhex('01000000') as float), 'positive_min');
 insert into bit_float_base values(bit_cast(unhex('00000080') as float), 'negzero');
 data branch create table bit_float_src from bit_float_base;
 data branch create table bit_float_dst from bit_float_base;
@@ -175,7 +174,7 @@ select note, hex(serial(k)) from bit_float_dst order by note;
 create table bit_double_base(k double primary key, note varchar(24));
 insert into bit_double_base values(bit_cast(unhex('000000000000f87f') as double), 'nan0');
 insert into bit_double_base values(bit_cast(unhex('010000000000f87f') as double), 'nan1');
-insert into bit_double_base values(0.0, 'poszero');
+insert into bit_double_base values(bit_cast(unhex('0100000000000000') as double), 'positive_min');
 insert into bit_double_base values(bit_cast(unhex('0000000000000080') as double), 'negzero');
 data branch create table bit_double_src from bit_double_base;
 data branch create table bit_double_dst from bit_double_base;
@@ -188,7 +187,7 @@ select note, hex(serial(k)) from bit_double_dst order by note;
 
 -- PICK applies accepted same-key changes through the same exact-key upsert
 -- path as MERGE. The destination must retain the unpicked NaN payload and
--- positive-zero rows rather than deleting/reinserting equivalent scalar keys.
+-- smallest positive values.
 data branch create table bit_float_pick_dst from bit_float_base;
 data branch pick bit_float_src into bit_float_pick_dst
 keys(select k from bit_float_src where note in ('nan1_updated', 'negzero_updated'))
@@ -218,7 +217,7 @@ insert into bit_composite_base values
     (3.0, bit_cast(unhex('000000000000f87f') as double), 2, 'keep_f64_nan0');
 insert into bit_composite_base values
     (3.0, bit_cast(unhex('010000000000f87f') as double), 2, 'update_f64_nan1');
-insert into bit_composite_base values(0.0, 0.0, 3, 'keep_poszero');
+insert into bit_composite_base values(0.0, 0.0, 4, 'keep_poszero');
 insert into bit_composite_base values(
     bit_cast(unhex('00000080') as float),
     bit_cast(unhex('0000000000000080') as double), 3, 'update_negzero');
@@ -265,7 +264,7 @@ select note, hex(serial(k)) from bit_portable_dst order by note;
 -- storage. MERGE, PICK, and portable SQL must materialize that peer class and
 -- then restore each accepted row with an independent INSERT ... VALUES.
 create table bit_missing_zero_base(k double primary key, note varchar(32));
-insert into bit_missing_zero_base values(0.0, 'poszero');
+insert into bit_missing_zero_base values(bit_cast(unhex('0100000000000000') as double), 'positive_min');
 insert into bit_missing_zero_base values(
     bit_cast(unhex('0000000000000080') as double), 'negzero');
 create table bit_missing_nan_base(k double primary key, note varchar(32));
@@ -395,10 +394,10 @@ data branch merge missing_composite_src into missing_composite_dst when conflict
 select note, hex(serial(f32)), tag from missing_composite_dst order by tag;
 
 -- Crossed changes on bit-distinct keys are independent, not conflicts. The
--- conflict join must not pair +0 with -0 or different NaN payloads under any
+-- conflict join must not pair adjacent keys or different NaN payloads under any
 -- policy.
 create table cross_zero_base(k float primary key, note varchar(32));
-insert into cross_zero_base values(0.0, 'poszero');
+insert into cross_zero_base values(bit_cast(unhex('01000000') as float), 'positive_min');
 insert into cross_zero_base values(bit_cast(unhex('00000080') as float), 'negzero');
 data branch create table cross_zero_src from cross_zero_base;
 data branch create table cross_zero_fail_dst from cross_zero_base;
@@ -407,11 +406,11 @@ data branch create table cross_zero_accept_dst from cross_zero_base;
 update cross_zero_src set note = 'negzero_cross_updated'
 where serial(k) = serial(bit_cast(unhex('00000080') as float));
 delete from cross_zero_fail_dst
-where serial(k) = serial(cast(0.0 as float));
+where serial(k) = serial(bit_cast(unhex('01000000') as float));
 delete from cross_zero_skip_dst
-where serial(k) = serial(cast(0.0 as float));
+where serial(k) = serial(bit_cast(unhex('01000000') as float));
 delete from cross_zero_accept_dst
-where serial(k) = serial(cast(0.0 as float));
+where serial(k) = serial(bit_cast(unhex('01000000') as float));
 data branch merge cross_zero_src into cross_zero_fail_dst when conflict fail;
 select note, hex(serial(k)) from cross_zero_fail_dst order by note;
 data branch merge cross_zero_src into cross_zero_skip_dst when conflict skip;
@@ -447,7 +446,7 @@ create table cross_composite_base(
     note varchar(32),
     primary key(k, tag)
 );
-insert into cross_composite_base values(0.0, 7, 'poszero');
+insert into cross_composite_base values(0.0, 8, 'poszero');
 insert into cross_composite_base values(
     bit_cast(unhex('0000000000000080') as double), 7, 'negzero');
 data branch create table cross_composite_src from cross_composite_base;

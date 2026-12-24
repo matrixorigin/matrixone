@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -407,19 +406,22 @@ retryInsertValues:
 	tableID := preInsert.ctr.tblId
 	needReCheck := checkIfNeedReGenAutoIncrCol(bat, preInsert)
 
-	// Capture the oldest active range's allocation timestamp before InsertValues.
-	// InsertValues may consume that range and advance the cache to a newer one,
-	// but conflict detection must still cover every value generated for this batch.
-	lastAllocateTSMap := make(map[string]timestamp.Timestamp)
-	for col := range needReCheck {
-		ts, err := proc.GetIncrService().GetLastAllocateTS(proc.Ctx, tableID, preInsert.TableDef.AutoIncrEpoch, currentTxn, col)
-		if err != nil {
-			return err
+	// InsertValues clears nulls in place. Preserve the generated positions
+	// only for mixed input on conflict-aware statements.
+	var candidates *vector.Vector
+	var positions *nulls.Nulls
+	if !preInsert.IsOldUpdate && !preInsert.IsNewUpdate {
+		for i, col := range preInsert.TableDef.Cols {
+			if col.Typ.AutoIncr && !col.Hidden && i < len(preInsert.Attrs) {
+				candidates = bat.Vecs[int(preInsert.ColOffset)+i]
+				if n := candidates.GetNulls().Count(); proc.TracksConflictIDs() && n > 0 && n < bat.RowCount() {
+					positions = candidates.GetNulls().Clone()
+				}
+				break
+			}
 		}
-		lastAllocateTSMap[col] = ts
 	}
-
-	lastInsertValue, err := proc.GetIncrService().InsertValues(
+	generated, err := proc.GetIncrService().InsertValues(
 		proc.Ctx,
 		tableID,
 		preInsert.TableDef.AutoIncrEpoch,
@@ -469,9 +471,9 @@ retryInsertValues:
 			return err
 		}
 
-		// Use the captured lastAllocateAt timestamps (before InsertValues)
-		for col, idx := range needReCheck {
-			fromTs := types.TimestampToTS(lastAllocateTSMap[col])
+		// Probe from the oldest reservation actually consumed by this batch.
+		for _, idx := range needReCheck {
+			fromTs := types.TimestampToTS(generated.AllocationTimestamps[idx])
 			toTs := types.TimestampToTS(proc.Base.TxnOperator.SnapshotTS())
 			keyIndex := preInsert.ColOffset + int32(idx)
 			mayChanged, err := rel.PrimaryKeysMayBeUpserted(proc.Ctx, fromTs, toTs, bat, keyIndex)
@@ -498,16 +500,9 @@ retryInsertValues:
 		}
 	}
 
-	// A zero return means this table generated no user-visible auto-increment
-	// value: nothing was generated, or only the hidden fake primary key of a
-	// PK-less table (the hidden fulltext/vector index tables among them) was
-	// (#29903). It publishes nothing, so it neither clobbers the base table's
-	// value nor reports a value the statement did not generate. A generated
-	// value becomes this statement's OK-packet insert id and the
-	// session-visible LAST_INSERT_ID. Parallel scopes of one statement share
-	// the process state; the largest generated value is published to both.
-	if lastInsertValue != 0 {
-		proc.SetStatementLastInsertIDIfLater(lastInsertValue)
+	if candidates != nil && (proc.TracksConflictIDs() || generated.First == 0) {
+		proc.RecordInsertCandidates(candidates, positions, generated)
 	}
+	proc.PublishStatementGeneratedIDs(generated)
 	return nil
 }

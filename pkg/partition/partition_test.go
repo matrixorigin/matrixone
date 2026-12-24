@@ -316,3 +316,17 @@ func checkArrayOrderPeers[T types.ArrayElement](t *testing.T, oid types.T, negat
 	vec.GetNulls().Reset()
 	require.Equal(t, []int64{0, 3}, PartitionForOrder(sels[:4], make([]bool, 4), nil, vec), oid)
 }
+
+func TestOrderNullOnlyAnyKeepsEarlierBoundaries(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	v := vector.NewVec(types.T_any.ToType())
+	defer v.Free(mp)
+	v.SetLength(4)
+	v.SetAllNulls(4)
+	diffs := []bool{false, false, true, false}
+	got := PartitionForOrder([]int64{3, 1, 0, 2}, diffs, []int64{99}, v)
+	require.Equal(t, []int64{0, 2}, got)
+	require.Equal(t, []bool{true, false, true, false}, diffs)
+	require.Empty(t, PartitionForOrder(nil, nil, got, v))
+}

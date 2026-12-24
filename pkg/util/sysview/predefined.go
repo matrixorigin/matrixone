@@ -160,6 +160,30 @@ const (
 	columnUTF8MB4CollationCases    = "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL"
 )
 
+// historicalColumnsDataTypeSQL is the DATA_TYPE expression shipped in v4.2.9.
+const historicalColumnsDataTypeSQL = "(case when length(mc.attr_enum) > 0 then " +
+	"  (case when mo_show_visible_bin(mc.atttyp,2) = 'GEOMETRY' then " +
+	"    upper(case when upper(split_part(mc.attr_enum, ';', 1)) like 'SRID=%' then 'GEOMETRY' else split_part(mc.attr_enum, ';', 1) end) " +
+	"  else upper(split_part(mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum), '(', 1)) end) " +
+	" else mo_show_visible_bin(mc.atttyp,2) end)"
+
+// InformationSchemaColumnDataTypeSQL reports the connector-visible base type
+// for both ordinary and query publication columns. The enum/set formatter
+// also consults the encoded type, distinguishing a SET with a single empty
+// member from uint64 even when its stored member string is empty.
+func InformationSchemaColumnDataTypeSQL(encodedType, members string) string {
+	normal := "mo_show_visible_bin(" + encodedType + ",2)"
+	declared := "coalesce(mo_show_visible_bin_enum(" + encodedType + "," + members + ")," + normal + ")"
+	return "case when " + normal + " = 'BOOL' then 'tinyint' else lower(split_part(split_part(" + declared + ", '(', 1), ' ', 1)) end"
+}
+
+// InformationSchemaColumnsDataTypeDDL is the offset 13 COLUMNS definition.
+// Preserve the earlier migration definitions when refreshing DATA_TYPE.
+func InformationSchemaColumnsDataTypeDDL() string {
+	return strings.Replace(InformationSchemaColumnsDeclaredMetadataDDL(),
+		historicalColumnsDataTypeSQL, InformationSchemaColumnDataTypeSQL("mc.atttyp", "mc.attr_enum"), 1)
+}
+
 // InformationSchemaColumnsUTF8MB4DDL projects the explicit selector while keeping
 // the original view definition available to released catalog migrations.
 func InformationSchemaColumnsUTF8MB4DDL() string {
@@ -188,6 +212,7 @@ func ColumnCollationSQL(encodedType string, includeLegacy bool) string {
 // InformationSchemaColumnsDDL and InformationSchemaColumnsUTF8MB4DDL frozen (#31489).
 func InformationSchemaColumnsDeclaredMetadataDDL() string {
 	return strings.NewReplacer(
+		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,",
 		"internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,",
 		"internal_char_size(mc.atttyp) AS CHARACTER_OCTET_LENGTH,",
@@ -310,7 +335,7 @@ var (
 	InformationSchemaCharacterSetsData = "INSERT INTO information_schema.CHARACTER_SETS VALUES " +
 		"('binary','binary','Binary pseudo charset',1)," +
 		"('utf8','utf8_bin','UTF-8 Unicode',4)," +
-		"('utf8mb4','utf8mb4_bin','UTF-8 Unicode',4)"
+		"('utf8mb4','utf8mb4_0900_ai_ci','UTF-8 Unicode',4)"
 
 	InformationSchemaTriggersDDL = "CREATE TABLE information_schema.TRIGGERS (" +
 		"TRIGGER_CATALOG varchar(64)," +
@@ -404,9 +429,9 @@ var (
 		"when `pt`.`partition_expression_str` like 'values in%' then " +
 		"  `pt`.`partition_expression_str` " +
 		"else `pt`.`partition_expression_str` end) AS `PARTITION_DESCRIPTION`," +
-		"mo_table_rows(`tbl`.`reldatabase`, `pt`.`partition_table_name`) AS `TABLE_ROWS`," +
+		"mo_table_rows(`tbl`.`reldatabase`, coalesce(`pt`.`partition_table_name`, `tbl`.`relname`)) AS `TABLE_ROWS`," +
 		"0 AS `AVG_ROW_LENGTH`," +
-		"mo_table_size(`tbl`.`reldatabase`, `pt`.`partition_table_name`) AS `DATA_LENGTH`," +
+		"mo_table_size(`tbl`.`reldatabase`, coalesce(`pt`.`partition_table_name`, `tbl`.`relname`)) AS `DATA_LENGTH`," +
 		"0 AS `MAX_DATA_LENGTH`," +
 		"0 AS `INDEX_LENGTH`," +
 		"0 AS `DATA_FREE`," +
@@ -418,16 +443,32 @@ var (
 		"'default' AS `NODEGROUP`," +
 		"NULL AS `TABLESPACE_NAME` " +
 		"FROM `mo_catalog`.`mo_tables` `tbl` " +
-		"JOIN `mo_catalog`.`mo_partition_metadata` `meta` ON `meta`.`table_id` = `tbl`.`rel_id` " +
-		"JOIN `mo_catalog`.`mo_partition_tables` `pt` ON `pt`.`primary_table_id` = `tbl`.`rel_id` " +
-		"WHERE `tbl`.`account_id` = current_account_id()"
+		"LEFT JOIN `mo_catalog`.`mo_partition_metadata` `meta` ON `meta`.`table_id` = `tbl`.`rel_id` " +
+		"LEFT JOIN `mo_catalog`.`mo_partition_tables` `pt` ON `pt`.`primary_table_id` = `tbl`.`rel_id` " +
+		"WHERE `tbl`.`account_id` = current_account_id()" +
+		" and tbl.relkind in ('r','v') and left(tbl.relname, " + fmt.Sprint(len(catalog.IndexTableNamePrefix)) + ") <> '" + catalog.IndexTableNamePrefix + "' " +
+		"and tbl.relname != '" + catalog.MO_ACCOUNT_LOCK + "' and " + catalog.NonTemporaryTableSQLPredicate("tbl") +
+		" and (tbl.partitioned = 0 or pt.primary_table_id is not null)"
+
+	// AS and WITH may abut parentheses. Capture those delimiters so replacing
+	// the header and trailing CHECK OPTION does not discard part of the SELECT.
+	// A closing string or identifier quote is a token boundary even without whitespace.
+	// Capture it like ')' so removing the suffix keeps the SELECT intact.
+	viewQuotedIdentifier = "(?:`(?:[^`]|``)*`|\"(?:[^\"]|\"\")*\")"
+	viewCheckBoundary    = "(?:[[:space:]]+|([)''`\"]))"
+	viewCheckSuffix      = "[[:space:]]+check[[:space:]]+option[[:space:]]*;?[[:space:]]*$"
+	viewCheckPattern     = viewCheckBoundary + "with(?:[[:space:]]+(?:local|cascaded))?" + viewCheckSuffix
+	viewHeaderPattern    = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:" + viewQuotedIdentifier + "|[^`\"])*?(?:[[:space:]]|[)]|" + viewQuotedIdentifier + ")as(?:[[:space:]]+|([(]))"
+
+	viewSQLExpr = "_mo_view_sql(tbl.rel_createsql, coalesce(tbl.viewdef, ''))"
 
 	InformationSchemaViewsDDL = "CREATE VIEW information_schema.VIEWS AS " +
 		"SELECT 'def' AS `TABLE_CATALOG`," +
 		"tbl.reldatabase AS `TABLE_SCHEMA`," +
 		"tbl.relname AS `TABLE_NAME`," +
-		"tbl.rel_createsql AS `VIEW_DEFINITION`," +
-		"'NONE' AS `CHECK_OPTION`," +
+		"regexp_replace(nullif(" + viewSQLExpr + ", ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '$1$2') AS `VIEW_DEFINITION`," +
+		"case when regexp_like(" + viewSQLExpr + ", '(?i)" + viewCheckBoundary + "with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
+		"when regexp_like(" + viewSQLExpr + ", '(?i)" + viewCheckPattern + "') then 'CASCADED' else 'NONE' end AS `CHECK_OPTION`," +
 		"'YES' AS `IS_UPDATABLE`," +
 		"usr.user_name + '@' + usr.user_host AS `DEFINER`," +
 		"'DEFINER' AS `SECURITY_TYPE`," +
@@ -614,6 +655,21 @@ GROUP BY db_name, table_name, constraint_name, refer_db_name, refer_table_name, 
 		"PAD_ATTRIBUTE enum('PAD SPACE','NO PAD') NOT NULL" +
 		")"
 
+	InformationSchemaCollationsData = informationSchemaCollationsDataSQL()
+
+	// MySQL exposes the collation-to-character-set mapping as a separate
+	// information_schema object.  Keep it derived from COLLATIONS so the two
+	// metadata surfaces cannot disagree when collation rows are populated.
+	InformationSchemaCollationCharacterSetApplicabilityDDL = "CREATE VIEW information_schema.COLLATION_CHARACTER_SET_APPLICABILITY AS " +
+		"SELECT COLLATION_NAME, CHARACTER_SET_NAME " +
+		"FROM information_schema.COLLATIONS"
+
+	// MatrixOne does not collect MySQL ANALYZE TABLE histograms. Exporters
+	// enumerate this view to decide which histogram definitions to emit.
+	InformationSchemaColumnStatisticsDDL = "CREATE VIEW information_schema.COLUMN_STATISTICS AS " +
+		"SELECT CAST(NULL AS CHAR(64)) AS SCHEMA_NAME, CAST(NULL AS CHAR(64)) AS TABLE_NAME, " +
+		"CAST(NULL AS CHAR(64)) AS COLUMN_NAME, CAST(NULL AS JSON) AS HISTOGRAM WHERE FALSE"
+
 	InformationSchemaTableConstraintsDDL = fmt.Sprintf("CREATE VIEW information_schema.TABLE_CONSTRAINTS AS SELECT "+
 		"'def' AS CONSTRAINT_CATALOG, "+
 		"tbl.reldatabase AS CONSTRAINT_SCHEMA, "+
@@ -700,3 +756,19 @@ GROUP BY db_name, table_name, constraint_name, refer_db_name, refer_table_name, 
 		"EXTRA  varchar(256)" +
 		")"
 )
+
+func informationSchemaCollationsDataSQL() string {
+	values := make([]string, 0, len(SupportedCollationDefinitions))
+	for _, collation := range SupportedCollationDefinitions {
+		values = append(values, fmt.Sprintf("('%s', '%s', %d, '%s', '%s', %d, '%s')",
+			collation.Name,
+			collation.Charset,
+			collation.ID,
+			collation.IsDefault,
+			collation.IsCompiled,
+			collation.SortLen,
+			collation.PadAttribute,
+		))
+	}
+	return "INSERT INTO information_schema.COLLATIONS VALUES " + strings.Join(values, ",")
+}

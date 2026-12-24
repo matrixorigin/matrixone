@@ -40,6 +40,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -1207,7 +1208,7 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if *statementErr == nil && cleanup.c.proc.Ctx != nil {
 		*statementErr = cleanup.c.proc.Ctx.Err()
 	}
-	if *statementErr == nil || len(cleanup.tableIDs) == 0 {
+	if len(cleanup.tableIDs) == 0 {
 		return
 	}
 
@@ -1218,12 +1219,16 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 		ctx = context.WithoutCancel(ctx)
 	}
 	svc := incrservice.GetAutoIncrementService(cleanup.c.proc.GetService())
+	statementFailed := *statementErr != nil
 	var cleanupErr error
 	for _, tableID := range cleanup.tableIDs {
-		cleanupErr = errors.Join(
-			cleanupErr,
-			svc.DiscardOffsetReset(ctx, tableID, cleanup.c.proc.GetTxnOperator()),
-		)
+		var err error
+		if statementFailed {
+			err = svc.DiscardOffsetReset(ctx, tableID, cleanup.c.proc.GetTxnOperator())
+		} else {
+			err = incrservice.CommitOffsetReset(ctx, svc, tableID, cleanup.c.proc.GetTxnOperator())
+		}
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	if cleanupErr == nil {
 		return
@@ -1231,7 +1236,7 @@ func (cleanup *alterCopyAutoIncrementCleanup) finish(statementErr *error) {
 	if _, ok := (*statementErr).(*moerr.Error); ok {
 		cleanup.c.proc.Error(
 			ctx,
-			"alter.table.copy.discard.auto.increment.reset",
+			"alter.table.discard.auto.increment.reset",
 			zap.Error(cleanupErr),
 		)
 		return
@@ -1513,10 +1518,10 @@ func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.Alt
 		if _, nulls, ok := firstAlterCopyResultRow(nullCheckRes, len(pkCols)); ok {
 			for i, isNull := range nulls {
 				if isNull {
-					return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[i]))
+					return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[i])
 				}
 			}
-			return nil, moerr.NewConstraintViolation(c.proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", pkCols[0]))
+			return nil, moerr.NewBadNullError(c.proc.Ctx, pkCols[0])
 		}
 	}
 
@@ -1703,7 +1708,7 @@ func (c *Compile) checkGeneratedDecimalValues(
 		"COUNT(CASE WHEN FALSE THEN 1 END) FROM " + sqlquote.QualifiedIdent(db, table)
 	lower := int64(0)
 	options := executor.StatementOption{}.WithLowerCaseTableNames(&lower).
-		WithGeneratedDecimalCheck(&executor.GeneratedDecimalCheck{Columns: def.Cols, Predicates: predicates})
+		WithCatalogCheck(&executor.CatalogCheck{Columns: def.Cols, Predicates: predicates})
 	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, options)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "evaluate generated decimal assignments",
@@ -1723,6 +1728,16 @@ func (c *Compile) checkGeneratedDecimalValues(
 		return true
 	})
 	return diff, nil
+}
+
+func alterCopyTargetTableName(qry *plan.AlterTable) string {
+	name := qry.GetTableDef().GetName()
+	for _, action := range qry.GetActions() {
+		if rename := action.GetAlterName(); rename != nil && rename.GetNewName() != "" {
+			name = rename.GetNewName()
+		}
+	}
+	return name
 }
 
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
@@ -2087,8 +2102,19 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
+	// CHECK enforcement COPY publishes the source allocator's durable high-water
+	// mark. Its AUTO_INCREMENT option is a minimum for that replacement. An
+	// explicit reset on other COPY paths can abandon the prior reservation.
+	if !checkEnforcementChanged(qry.TableDef, qry.CopyTableDef) {
+		for _, action := range qry.Actions {
+			if action.GetAlterAutoIncrement() != nil {
+				sourceAutoCols = nil
+				break
+			}
+		}
+	}
 	if err = c.reconcileAlterCopyAutoIncrement(
-		dbName, qry.TableDef.TblId, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
+		dbName, qry.TableDef, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
 	); err != nil {
 		return err
 	}
@@ -2220,6 +2246,50 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			if err = c.runSql(sql); err != nil {
 				return err
 			}
+		}
+	}
+
+	// A COPY replacement first takes the source name so the drop and lineage
+	// transfer remain atomic. Apply RENAME TO only after that publication. The
+	// rename is transaction-owned, so a collision or any later failure restores
+	// the original source relation during rollback.
+	finalTableName := alterCopyTargetTableName(qry)
+	if finalTableName != tblName {
+		databaseID := newRel.GetDBID(c.proc.Ctx)
+		req := api.NewRenameTableReq(databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName)
+		if err = newRel.AlterTable(c.proc.Ctx, nil, []*api.AlterTableReq{req}); err != nil {
+			return err
+		}
+		if !plan2.IsFkBannedDatabase(qry.Database) {
+			for _, sql := range plan2.GetSqlForRenameTable(qry.Database, tblName, finalTableName) {
+				if err = c.runSql(sql); err != nil {
+					return err
+				}
+			}
+		}
+		if err = iscp.RenameSrcTable(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName); err != nil {
+			return err
+		}
+		if err = idxcron.RenameSrcTable(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName); err != nil {
+			return err
+		}
+	}
+
+	// RenameAsReplacement updates only the logical replacement relation. COPY
+	// also creates partition relations under the temporary UUID name, so move
+	// their physical names and catalog metadata in this same transaction. This
+	// runs for ordinary partitioned COPY as well as COPY with RENAME TO.
+	if ps := c.proc.GetPartitionService(); ps.Enabled() && features.IsPartitioned(qry.TableDef.FeatureFlag) {
+		if err = ps.Rename(
+			c.proc.Ctx,
+			newRel.GetTableID(c.proc.Ctx),
+			qry.CopyTableDef.Name,
+			finalTableName,
+			c.proc.GetTxnOperator(),
+		); err != nil {
+			return err
 		}
 	}
 
@@ -2402,13 +2472,27 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	return nil
 }
 
+// checkEnforcementChanged identifies a CHECK-enforcement replacement whose
+// allocator high-water mark must remain durable across the COPY boundary.
+func checkEnforcementChanged(source, replacement *plan.TableDef) bool {
+	if source == nil || replacement == nil {
+		return false
+	}
+	for _, check := range source.Checks {
+		if check != nil && source.CheckEnforced(check.Name) != replacement.CheckEnforced(check.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // reconcileAlterCopyAutoIncrement publishes allocator state for the temporary
 // table only after copied rows are visible in the ALTER transaction. Retained
 // source columns are matched by stable planner column ID, never by position or
 // a reused name.
 func (c *Compile) reconcileAlterCopyAutoIncrement(
 	dbName string,
-	srcTableID uint64,
+	source *plan.TableDef,
 	sourceNames map[int32]string,
 	copyDef *plan.TableDef,
 	newRel engine.Relation,
@@ -2428,11 +2512,13 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		)
 	}
 
+	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	sourceOffsets := make(map[string]uint64)
+	preserveDurable := checkEnforcementChanged(source, copyDef)
 	if len(sourceNames) > 0 {
 		sql := fmt.Sprintf(
 			"select col_index, offset from mo_catalog.mo_increment_columns where table_id = %d",
-			srcTableID,
+			source.TblId,
 		)
 		result, err := c.runSqlWithResultAndOptions(
 			sql,
@@ -2450,7 +2536,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 				offsets := vector.MustFixedColWithTypeCheck[uint64](cols[1])
 				for i := 0; i < rows; i++ {
 					if name, ok := sourceNames[colIndexes[i]]; ok {
-						sourceOffsets[name] = offsets[i]
+						offset := offsets[i]
+						if !preserveDurable {
+							offset = incrservice.AlterCopyOffset(svc, source.TblId, source.AutoIncrEpoch, colIndexes[i], offset, c.proc.GetTxnOperator())
+						}
+						sourceOffsets[name] = offset
 					}
 				}
 				return true
@@ -2459,40 +2549,18 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	}
 
 	tableID := newRel.GetTableID(c.proc.Ctx)
-	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
+	updates := make([]incrservice.AutoColumnOffset, 0, len(autoCols))
+	batchOffsets := incrservice.SupportsBatch(svc)
 	for _, col := range autoCols {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return err
 		}
-		colIdent := quoteAlterCopyIdentifier(col.ColName)
-		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
-			colIdent,
-			quoteAlterCopyTableName(dbName, copyDef.Name),
-		)
-		result, err := c.runSqlWithResultAndOptions(
-			maxSQL,
-			NoAccountId,
-			executor.StatementOption{}.WithDisableLog(),
-		)
+		name := sqlcompat.ToLower(col.ColName)
+		effectiveOffset, err := c.getAlterAutoIncrementOffset(dbName, copyDef.Name, col.ColName,
+			max(copyDef.AutoIncrOffset, sourceOffsets[name]))
 		if err != nil {
-			result.Close()
 			return err
 		}
-		var copiedMax uint64
-		func() {
-			defer result.Close()
-			result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-				if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-					copiedMax = executor.GetFixedRows[uint64](cols[0])[0]
-				}
-				return false
-			})
-		}()
-
-		name := sqlcompat.ToLower(col.ColName)
-		effectiveOffset := max(copyDef.AutoIncrOffset, copiedMax, sourceOffsets[name])
 		if err := incrservice.ValidateAutoColumnOffset(
 			c.proc.Ctx,
 			types.T(copyDef.Cols[col.ColIndex].Typ.Id),
@@ -2500,18 +2568,41 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		); err != nil {
 			return err
 		}
-		if err := svc.SetOffset(
-			c.proc.Ctx,
-			tableID,
-			col.ColName,
-			effectiveOffset,
-			c.proc.GetTxnOperator(),
-		); err != nil {
+		update := incrservice.AutoColumnOffset{ColName: col.ColName, Offset: effectiveOffset}
+		if batchOffsets {
+			updates = append(updates, update)
+		} else {
+			if err := incrservice.SetOffsets(c.proc.Ctx, svc, tableID, []incrservice.AutoColumnOffset{update}, c.proc.GetTxnOperator()); err != nil {
+				return err
+			}
+			cleanup.track(tableID)
+		}
+	}
+	if batchOffsets {
+		if err := incrservice.SetOffsets(c.proc.Ctx, svc, tableID, updates, c.proc.GetTxnOperator()); err != nil {
 			return err
 		}
 		cleanup.track(tableID)
 	}
 	return nil
+}
+
+func stripPartitionAlterInplaceRenames(
+	options []tree.AlterTableOption,
+) (remaining []tree.AlterTableOption, hasExecutable bool) {
+	remaining = make([]tree.AlterTableOption, 0, len(options))
+	for _, opt := range options {
+		switch opt.(type) {
+		case *tree.AlterOptionTableName:
+			continue
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+			remaining = append(remaining, opt)
+		default:
+			remaining = append(remaining, opt)
+			hasExecutable = true
+		}
+	}
+	return remaining, hasExecutable
 }
 
 func (s *Scope) AlterTable(c *Compile) (err error) {
@@ -2520,6 +2611,8 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	}
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	defer cleanup.finish(&err)
 
 	qry := s.Plan.GetDdl().GetAlterTable()
 
@@ -2535,72 +2628,96 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		return s.doAlterTable(c)
+		return s.doAlterTable(c, cleanup)
 	}
 
 	if qry.AlterPartition == nil {
 		switch qry.AlgorithmType {
 		case plan.AlterTable_COPY:
-			return s.doAlterTable(c)
+			return s.doAlterTable(c, cleanup)
 		default:
 			// alter primary table
-			if err := s.doAlterTable(c); err != nil {
+			if err := s.doAlterTable(c, cleanup); err != nil {
 				return err
+			}
+
+			var renameActions []*plan.AlterTableName
+			for _, ac := range qry.Actions {
+				if ac == nil {
+					continue
+				}
+				if value, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok && value.AlterName != nil {
+					renameActions = append(renameActions, value.AlterName)
+				}
+			}
+			applyPartitionRenames := func() error {
+				for _, rn := range renameActions {
+					if err := ps.Rename(
+						c.proc.Ctx,
+						qry.TableDef.TblId,
+						rn.OldName,
+						rn.NewName,
+						c.proc.GetTxnOperator(),
+					); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
 
 			// alter all partition tables
 			if qry.RawSQL == "" {
-				for _, ac := range qry.Actions {
-					if _, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok {
-						value := ac.Action.(*plan.AlterTable_Action_AlterName)
-						return ps.Rename(
-							c.proc.Ctx,
-							qry.TableDef.TblId,
-							value.AlterName.OldName,
-							value.AlterName.NewName,
-							c.proc.GetTxnOperator(),
-						)
-					}
+				if len(renameActions) > 0 {
+					return applyPartitionRenames()
 				}
 
 				panic("missing RawSQL for alter partition tables")
 			}
 
-			metadata, err := ps.GetPartitionMetadata(
-				c.proc.Ctx,
-				qry.TableDef.TblId,
-				c.proc.Base.TxnOperator,
-			)
-			if err != nil {
-				return err
-			}
-
-			st, _ := parsers.ParseOne(
+			st, err := parsers.ParseOne(
 				c.proc.Ctx,
 				dialect.MYSQL,
 				qry.RawSQL,
 				c.getLower(),
 			)
-			stmt := st.(*tree.AlterTable)
+			if err != nil {
+				return err
+			}
+			stmt, ok := st.(*tree.AlterTable)
+			if !ok {
+				return moerr.NewInternalError(c.proc.Ctx, "invalid alter table statement for partition replay")
+			}
 			table := stmt.Table
 			stmt.PartitionOption = nil
-			for _, p := range metadata.Partitions {
-				stmt.Table = tree.NewTableName(
-					tree.Identifier(p.PartitionTableName),
-					table.ObjectNamePrefix,
-					table.AtTsExpr,
+			remainingOpts, hasExecutable := stripPartitionAlterInplaceRenames(stmt.Options)
+			if hasExecutable {
+				stmt.Options = remainingOpts
+				metadata, err := ps.GetPartitionMetadata(
+					c.proc.Ctx,
+					qry.TableDef.TblId,
+					c.proc.Base.TxnOperator,
 				)
-				sql := tree.StringWithOpts(
-					stmt,
-					dialect.MYSQL,
-					tree.WithQuoteIdentifier(),
-					tree.WithSingleQuoteString(),
-				)
-				if err := c.runSql(sql); err != nil {
+				if err != nil {
 					return err
 				}
+				for _, p := range metadata.Partitions {
+					stmt.Table = tree.NewTableName(
+						tree.Identifier(p.PartitionTableName),
+						table.ObjectNamePrefix,
+						table.AtTsExpr,
+					)
+					sql := tree.StringWithOpts(
+						stmt,
+						dialect.MYSQL,
+						tree.WithQuoteIdentifier(),
+						tree.WithSingleQuoteString(),
+					)
+					if err := c.runSql(sql); err != nil {
+						return err
+					}
+				}
 			}
-			return nil
+			return applyPartitionRenames()
 		}
 	}
 	// Partition metadata changes bypass doAlterTable. TRUNCATE only replaces
@@ -2667,25 +2784,55 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
-		stmt, _ := parsers.ParseOne(
+		txn := c.proc.GetTxnOperator()
+		if !c.disableLock && txn.Txn().IsPessimistic() {
+			if err := c.lockPartitionRedefinition(qry); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					// A concurrent redefine can change both the source ID and
+					// the partition count used to build RawSQL.
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
 		return ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
 			newOptions,
-			c.proc.GetTxnOperator(),
+			txn,
 		)
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }
 
-func (s *Scope) doAlterTable(c *Compile) error {
+func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
+	// Match ALTER COPY's database, catalog table, then source table order.
+	if err := lockMoDatabase(c, qry.Database, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, qry.Database, qry.TableDef.Name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	_, _, source, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+	if err != nil {
+		return err
+	}
+	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
+}
+
+func (s *Scope) doAlterTable(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 
 	var err error
@@ -2694,7 +2841,7 @@ func (s *Scope) doAlterTable(c *Compile) error {
 		// so its catalog statements are executed inside AlterTableCopy.
 		return s.AlterTableCopy(c)
 	} else {
-		err = s.AlterTableInplace(c)
+		err = s.alterTableInplace(c, cleanup)
 	}
 	if err != nil {
 		return err

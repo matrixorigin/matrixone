@@ -122,3 +122,115 @@ abc reg_match a
 select 'abc' rlike '^a';
 abc reg_match ^a
 1
+CREATE TABLE regexp_subject_collation (c CHAR(5) COLLATE utf8mb4_general_ci, t TEXT COLLATE utf8mb4_unicode_ci, b CHAR(5) COLLATE utf8mb4_bin);
+INSERT INTO regexp_subject_collation VALUES ('Alice', 'Alice', 'Alice');
+SELECT c REGEXP '^alice$' AS char_ci, t REGEXP '^alice$' AS text_ci, b REGEXP '^alice$' AS char_bin, c NOT REGEXP '^alice$' AS not_char_ci FROM regexp_subject_collation;
+char_ci    text_ci    char_bin    not_char_ci
+1    1    0    0
+DROP TABLE regexp_subject_collation;
+SELECT 'AAB' COLLATE utf8mb4_unicode_ci REGEXP 'a(?=b)' AS op_ci, REGEXP_LIKE('AAB' COLLATE utf8mb4_unicode_ci, 'a(?=b)') AS fn_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'n') AS flag_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'c') AS flag_cs;
+op_ci    fn_ci    flag_ci    flag_cs
+1    1    1    0
+SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
+paren_ci    one_character    two_characters
+1    1    0
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci AS partial_weight, 'ß' COLLATE utf8mb4_unicode_ci LIKE 'ss' AS two_literals, 'ß' LIKE '_' COLLATE utf8mb4_unicode_ci AS one_char, 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci AS folded;
+partial_weight    two_literals    one_char    folded
+0    0    1    1
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_general_ci AS general_ci, 'É_' COLLATE utf8mb4_unicode_ci LIKE 'e!_' ESCAPE '!' AS escaped_char;
+general_ci    escaped_char
+1    1
+SELECT 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_bin AS pattern_ci, 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_general_ci AS full_weight;
+pattern_ci    full_weight
+1    0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_general_ci AS v;
+Illegal mix of collations (utf8mb4_unicode_ci,EXPLICIT) and (utf8mb4_general_ci,EXPLICIT) for operation '='
+SELECT 'STRASSE' COLLATE utf8mb4_general_ci = 'straße' COLLATE utf8mb4_unicode_ci AS v;
+Illegal mix of collations (utf8mb4_general_ci,EXPLICIT) and (utf8mb4_unicode_ci,EXPLICIT) for operation '='
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' AS v;
+v
+1
+SELECT 'straße' = 'STRASE' COLLATE utf8mb4_unicode_ci AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASE' AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <> 'STRASSE' AS v;
+v
+0
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <=> 'STRASSE' AS v;
+v
+1
+SELECT 'STRASSE ' = (('straße')) COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'straße' COLLATE utf8mb4_unicode_ci IN ('STRASSE','xyz') AS v;
+v
+1
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'aab' REGEXP 'a(?=b)' AS v;
+v
+1
+SELECT 'aab' REGEXP 'a(?!c)' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<=a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<!c)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?>a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(a)\\1' AS v;
+v
+1
+SELECT 'aac' REGEXP 'a(?=b)' AS v;
+v
+0
+SELECT 'ac' REGEXP 'a(?!c)' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<=a)b' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<!c)b' AS v;
+v
+0
+SELECT 'ac' REGEXP '(?>a)b' AS v;
+v
+0
+SELECT 'ab' REGEXP '(a)\\1' AS v;
+v
+0

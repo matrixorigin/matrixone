@@ -51,15 +51,22 @@ func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
 type legacyStrToDateBindingKey struct{}
 type legacyPeriodBindingKey struct{}
 type legacyEpochBindingKey struct{}
+type legacyFormatBindingKey struct{}
+type legacyJSONCastBindingKey struct{}
 
-// Restore the saved calendar, period and epoch rules when rebinding schema SQL.
+// Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
-	var legacyStrToDate, legacyPeriod, legacyEpoch bool
+	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat bool
+	var legacyJSONCast, explicitJSONCast bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
 		obj := call.GetFunc().GetObj()
 		id, slot := function.DecodeOverloadID(obj)
+		if id == function.CAST && node.Typ.Id == int32(types.T_json) {
+			legacyJSONCast = legacyJSONCast || slot == 0
+			explicitJSONCast = explicitJSONCast || slot == 1
+		}
 		if id == function.FROM_UNIXTIME {
 			switch slot {
 			case 0, 4:
@@ -78,8 +85,19 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 		}
 		legacyStrToDate = legacyStrToDate || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
 		legacyPeriod = legacyPeriod || function.IsLegacyPeriodOverload(obj)
+		legacyFormat = legacyFormat || (id == function.FORMAT && (slot == 0 || slot == 1))
 		return nil
 	})
+	// Released JSON CAST syntax used overload 0. A fresh expression may
+	// contain both an implicit JSON assignment cast (0) and an explicit
+	// CAST (1). The saved explicit overload identifies the newer binding
+	// mode for the expression.
+	if legacyJSONCast || explicitJSONCast {
+		ctx = context.WithValue(ctx, legacyJSONCastBindingKey{}, legacyJSONCast && !explicitJSONCast)
+	}
+	if legacyFormat {
+		ctx = context.WithValue(ctx, legacyFormatBindingKey{}, true)
+	}
 	if legacyEpoch {
 		ctx = context.WithValue(ctx, legacyEpochBindingKey{}, true)
 	}

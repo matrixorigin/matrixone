@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 const (
@@ -105,6 +107,7 @@ type WarningDiagnosticBatch struct {
 	maxCount        int
 	notes           bool
 	total           uint64
+	groupConcatCuts uint64
 	charge          uint64
 	records         []WarningDiagnostic
 	sealed          bool
@@ -158,6 +161,9 @@ func (b *WarningDiagnosticBatch) add(level string, code uint16, message func() s
 	if b.closed || (level == "Note" && !b.notes) {
 		return
 	}
+	if code == moerr.ER_CUT_VALUE_GROUP_CONCAT && b.groupConcatCuts != ^uint64(0) {
+		b.groupConcatCuts++
+	}
 	b.addLocked(level, 0, code, message)
 }
 
@@ -199,6 +205,12 @@ func (b *WarningDiagnosticBatch) AppendBatch(total uint64, records []WarningDiag
 // are sent independently of retained details so max_error_count can be zero.
 // The caller receives false for inconsistent fragment metadata.
 func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []WarningDiagnostic, expressions []uint64) bool {
+	return b.AppendRemoteWarnings(total, records, expressions, 0)
+}
+
+// AppendRemoteWarnings carries the exact number of execution-only cuts
+// even when retention or the RPC frame budget drops their messages.
+func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []WarningDiagnostic, expressions []uint64, cuts uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -216,10 +228,14 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 			duplicates += uint64(bits.OnesCount64(word & b.expressions[i]))
 		}
 	}
-	if seen > total {
+	if seen > total || cuts > total-seen {
 		return false
 	}
+	var retainedCuts uint64
 	for _, record := range records {
+		if record.Code == moerr.ER_CUT_VALUE_GROUP_CONCAT {
+			retainedCuts++
+		}
 		if id := record.ExpressionID; id != 0 {
 			word := int((id - 1) / 64)
 			if word >= len(expressions) || expressions[word]&(1<<((id-1)%64)) == 0 {
@@ -227,7 +243,13 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 			}
 		}
 	}
+	// A legacy terminal can carry retained cuts without a subtotal.
+	if retainedCuts > total-seen {
+		return false
+	}
+	cuts = max(cuts, retainedCuts)
 	total -= duplicates
+	b.groupConcatCuts += min(cuts, ^uint64(0)-b.groupConcatCuts)
 	if ^uint64(0)-b.total < total {
 		b.total = ^uint64(0)
 	} else {
@@ -289,16 +311,20 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 	if child == nil || child == b {
 		return
 	}
-	total, records, source, charge, sealed := child.Take()
+	total, records, _, source, charge, sealed, cuts := child.TakeRemoteWithCuts()
+	for i := range records {
+		records[i].ExpressionID = 0
+	}
 	if source != b.budget {
 		if charge != 0 {
 			source.Release(charge)
 		}
-		b.AppendBatch(total, records)
+		b.AppendRemoteWarnings(total, records, nil, cuts)
 		return
 	}
 	b.mu.Lock()
 	if !b.closed {
+		b.groupConcatCuts += min(cuts, ^uint64(0)-b.groupConcatCuts)
 		if ^uint64(0)-b.total < total {
 			b.total = ^uint64(0)
 		} else {
@@ -337,14 +363,23 @@ func (b *WarningDiagnosticBatch) Take() (uint64, []WarningDiagnostic, *WarningDi
 }
 
 func (b *WarningDiagnosticBatch) TakeRemote() (uint64, []WarningDiagnostic, []uint64, *WarningDiagnosticBudget, uint64, bool) {
+	total, records, expressions, budget, charge, sealed, _ := b.TakeRemoteWithCuts()
+	return total, records, expressions, budget, charge, sealed
+}
+
+// TakeRemoteWithCuts transfers the execution-only subtotal atomically with
+// the records and charges. A second take must transfer nothing.
+func (b *WarningDiagnosticBatch) TakeRemoteWithCuts() (uint64, []WarningDiagnostic, []uint64, *WarningDiagnosticBudget, uint64, bool, uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	cuts := b.groupConcatCuts
+	b.groupConcatCuts = 0
 	total, records, budget, charge, sealed := b.total, b.records, b.budget, b.charge, b.sealed
 	expressions := b.expressions
 	b.expressions = nil
 	b.total, b.records, b.charge = 0, nil, 0
 	b.closed = true
-	return total, records, expressions, budget, charge, sealed
+	return total, records, expressions, budget, charge, sealed, cuts
 }
 
 // CloseForWrites prevents late producers from joining a finished attempt;
@@ -353,6 +388,32 @@ func (b *WarningDiagnosticBatch) CloseForWrites() {
 	b.mu.Lock()
 	b.closed = true
 	b.mu.Unlock()
+}
+
+// SealFailure preserves the branch's terminal DDL notes and conversion
+// warnings. A GROUP_CONCAT condition is visible only on successful Run.
+func (b *WarningDiagnosticBatch) SealFailure() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	if b.groupConcatCuts == 0 {
+		return b.total > 0
+	}
+	retained := b.records[:0]
+	for _, record := range b.records {
+		if record.Code == moerr.ER_CUT_VALUE_GROUP_CONCAT {
+			charge := WarningDiagnosticRecordBytes(record.Message)
+			b.budget.Release(charge)
+			b.charge -= charge
+		} else {
+			retained = append(retained, record)
+		}
+	}
+	clear(b.records[len(retained):])
+	b.records = retained
+	b.total -= min(b.groupConcatCuts, b.total)
+	b.groupConcatCuts = 0
+	return b.total > 0
 }
 
 func (b *WarningDiagnosticBatch) Discard() {

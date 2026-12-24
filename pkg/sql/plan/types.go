@@ -289,6 +289,7 @@ type QueryBuilder struct {
 	viewDependencySnapshot         *Snapshot
 	resolveRestoreViewSubscription func(string) (*SubscriptionMeta, error)
 	viewBindingMode
+	activeViews                      map[string]struct{}
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
@@ -301,6 +302,8 @@ type QueryBuilder struct {
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
+	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
+	singleRowODKUProbes map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
@@ -370,6 +373,10 @@ type QueryBuilder struct {
 	isSkipResolveTableDef bool
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+
+	// Only a SELECT can request expression warnings independently of the
+	// write policy. Legacy DML also starts with a Query_SELECT plan.
+	collectSelectWarnings bool
 
 	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
 
@@ -495,9 +502,10 @@ type cteOccurrence struct {
 }
 
 type CteBindState struct {
-	cte           *CTERef
-	cteBindType   int
-	recScanNodeId int32
+	cte                    *CTERef
+	cteBindType            int
+	recScanNodeId          int32
+	recursiveRefQueryBlock *BindContext
 }
 
 func (state CteBindState) masked(name string) bool {
@@ -526,6 +534,8 @@ type aliasItem struct {
 }
 
 type BindContext struct {
+	// Structural scopes inherit their SELECT. Subqueries start a new one.
+	queryBlockOwner  *BindContext
 	queryPublication bool
 	binder           Binder
 	publishedView    *publishedViewScope
@@ -580,14 +590,15 @@ type BindContext struct {
 	boundCtes map[string]*CTERef
 	headings  []string
 
-	groupTag     int32
-	aggregateTag int32
-	projectTag   int32
-	resultTag    int32
-	sinkTag      int32
-	windowTag    int32
-	timeTag      int32
-	sampleTag    int32
+	groupTag         int32
+	aggregateTag     int32
+	projectTag       int32
+	resultTag        int32
+	sinkTag          int32
+	windowTag        int32
+	timeTag          int32
+	timeBoundaryType *plan.Type
+	sampleTag        int32
 
 	groups     []*plan.Expr
 	aggregates []*plan.Expr
@@ -603,12 +614,16 @@ type BindContext struct {
 	mysqlSpecialRawProjectPositions map[int32]int32
 
 	groupByAst      map[string]int32
+	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
 	sampleByAst     map[string]int32
 	windowByAst     map[string]int32
 	projectByExpr   map[string]int32
 	timeByAst       map[string]int32
+
+	// Track independent GROUP_CONCAT invocations, including references through aliases.
+	groupConcatByExpr map[*tree.FuncExpr]int32
 
 	projectColByAst map[string]int32
 
@@ -665,8 +680,6 @@ type BindContext struct {
 	snapshot *Snapshot
 	// all view keys(dbName#viewName)
 	views []string
-	//view in binding or already bound
-	boundViews map[[2]string]*tree.CreateView
 	// viewChain tracks view lineage for the current bind context.
 	viewChain []string
 	// directView tracks the outermost view referenced by the user.
@@ -788,12 +801,14 @@ type GroupBinder struct {
 
 type HavingBinder struct {
 	baseBinder
+	rowAlias     *aliasItem
 	insideAgg    bool
 	rollupHaving bool
 }
 
 type ProjectionBinder struct {
 	baseBinder
+	orderAggregates   map[*tree.FuncExpr]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
 }

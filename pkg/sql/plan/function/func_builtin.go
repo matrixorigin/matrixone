@@ -1701,9 +1701,11 @@ func builtInPurgeLog(parameters []*vector.Vector, result vector.FunctionResultWr
 func builtInDatabase(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
+	// MySQL: DATABASE() / SCHEMA() return NULL when there is no default database.
+	db := proc.GetSessionInfo().GetDatabase()
+	isNull := len(db) == 0
 	for i := uint64(0); i < uint64(length); i++ {
-		db := proc.GetSessionInfo().GetDatabase()
-		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(db), false); err != nil {
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(db), isNull); err != nil {
 			return err
 		}
 	}
@@ -4122,8 +4124,8 @@ func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.
 	return nil
 }
 
-func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(2)
+func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	result.UseOptFunctionParamFrame(len(parameters))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
@@ -4159,13 +4161,23 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 			continue
 		}
 
-		if isUTF8Charset(charset) && !utf8.Valid(value) {
-			if err := rs.AppendMustNullForBytesResult(); err != nil {
-				return err
+		if name, prefix := charUTF8Prefix(value, charset); prefix < len(value) {
+			if proc != nil {
+				if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+					invalid := value[prefix:min(len(value), prefix+3)]
+					warnings.AddWarning(moerr.ER_INVALID_CHARACTER_STRING, func() string {
+						return fmt.Sprintf("Invalid %s character string: '%X'", name, invalid)
+					})
+				}
 			}
-			continue
+			if isStrictSqlMode(proc) {
+				if err := rs.AppendMustNullForBytesResult(); err != nil {
+					return err
+				}
+				continue
+			}
+			value = value[:prefix]
 		}
-
 		if err := rs.AppendMustBytesValue(value); err != nil {
 			return err
 		}
@@ -4173,8 +4185,28 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 	return nil
 }
 
-func isUTF8Charset(charset []byte) bool {
-	return strings.EqualFold(string(charset), "utf8") || strings.EqualFold(string(charset), "utf8mb4")
+// charUTF8Prefix returns the number of bytes before the first character not
+// representable in the requested UTF-8 charset.
+func charUTF8Prefix(value, charset []byte) (name string, prefix int) {
+	switch {
+	case strings.EqualFold(string(charset), "utf8mb4"):
+		name = "utf8mb4"
+		if utf8.Valid(value) {
+			return name, len(value)
+		}
+	case strings.EqualFold(string(charset), "utf8"), strings.EqualFold(string(charset), "utf8mb3"):
+		name = "utf8mb3"
+	default:
+		return "", len(value)
+	}
+	for prefix < len(value) {
+		r, size := utf8.DecodeRune(value[prefix:])
+		if (r == utf8.RuneError && size == 1) || (name == "utf8mb3" && size == 4) {
+			break
+		}
+		prefix += size
+	}
+	return name, prefix
 }
 
 func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

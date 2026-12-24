@@ -15,8 +15,7 @@
 package function
 
 import (
-	"fmt"
-
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -27,6 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar}[:arity],
+		retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+		newOp:      func() executeLogicOfOverload { return fn },
+	}
+}
 
 func jsonConstructorSupportsType(oid types.T) bool {
 	switch oid {
@@ -160,6 +168,11 @@ func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 }
 
 var supportedStringBuiltIns = []FuncNew{
+	{functionId: MO_VIEW_SQL, class: plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return viewSQL }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varchar.ToType() }, newOp: func() executeLogicOfOverload { return viewSQL }},
+		}},
 	// function `ascii`
 	{
 		functionId: ASCII,
@@ -449,6 +462,18 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar, types.T_varchar},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInConvertUsingCharset
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_bool},
 				volatile:        true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
@@ -786,26 +811,16 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    formatCheck,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith2Args
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith3Args
-				},
-			},
+			// 0/1 must reproduce the values in released generated columns and
+			// indexes. The remaining pairs are selected by formatCheck.
+			formatOverload(0, 2, formatLegacy),
+			formatOverload(1, 3, formatLegacy),
+			formatOverload(2, 2, formatExact),
+			formatOverload(3, 3, formatExact),
+			formatOverload(4, 2, formatFloat32),
+			formatOverload(5, 3, formatFloat32),
+			formatOverload(6, 2, FormatWith2Args),
+			formatOverload(7, 3, FormatWith3Args),
 		},
 	},
 
@@ -856,7 +871,7 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `ilike`
+	// function `ilike`: slot 0 retains the released two-argument fast paths.
 	{
 		functionId: ILIKE,
 		class:      plan.Function_STRICT,
@@ -864,7 +879,7 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
 				if inputs[0].Oid.IsMySQLString() && inputs[1].Oid.IsMySQLString() {
-					return newCheckResultWithSuccess(0)
+					return newCheckResultWithSuccess(2)
 				}
 			} else if len(inputs) == 3 {
 				if inputs[0].Oid.IsMySQLString() && inputs[1].Oid.IsMySQLString() && inputs[2].Oid.IsMySQLString() {
@@ -881,11 +896,20 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().iLikeFn
+					return newOpBuiltInRegexp().legacyILikeFn
 				},
 			},
 			{
 				overloadId: 1,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInRegexp().iLikeFn
+				},
+			},
+			{
+				overloadId: 2,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
@@ -1530,6 +1554,26 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return jsonOverlaps
+				},
+			},
+		},
+	},
+	// Internal implementation of the MySQL MEMBER [OF] JSON operator.
+	{
+		functionId: INTERNAL_JSON_MEMBER_OF,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonMemberOfCheckFn,
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return jsonMemberOf
 				},
 			},
 		},
@@ -11889,10 +11933,30 @@ var supportedControlBuiltIns = []FuncNew{
 				volatile:        true,
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					typ := types.T_datetime.ToTypeWithScale(parameters[0].Scale)
+					if typ.Scale > 0 {
+						typ.Width = typ.Scale
+					}
+					return typ
 				},
 				newOp: func() executeLogicOfOverload {
 					return Truncate
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_timestamp, types.T_int64, types.T_int64},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					typ := types.T_timestamp.ToTypeWithScale(parameters[0].Scale)
+					if typ.Scale > 0 {
+						typ.Width = typ.Scale
+					}
+					return typ
+				},
+				newOp: func() executeLogicOfOverload {
+					return TruncateTimestamp
 				},
 			},
 		},
@@ -13162,6 +13226,17 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	{
+		functionId: CONSTRAINT_KEY,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_float32}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return floatConstraintKey[float32] }},
+			{overloadId: 1, args: []types.T{types.T_float64}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return floatConstraintKey[float64] }},
+			{overloadId: 2, args: []types.T{types.T_varchar}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
+			{overloadId: 3, args: []types.T{types.T_varbinary}, retType: constraintKeyType, newOp: func() executeLogicOfOverload { return tupleConstraintKey }},
+		},
+	},
+	{
 		functionId: IVF_F32_L2_SCORE,
 		class:      plan.Function_INTERNAL | plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
@@ -13778,6 +13853,22 @@ var supportedOthersBuiltIns = []FuncNew{
 	},
 
 	{
+		functionId: UNICODE_CI_KEY,
+		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCIKey }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICompare }},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return collatedBetween(compareUnicodeCI) }},
+		},
+	},
+	{
+		functionId: UNICODE_CI_LIKE,
+		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
+		},
+	},
+	{
 		functionId: ENUM_GENERAL_CI_KEY,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
@@ -13799,6 +13890,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareGeneralCI) },
 		}},
 	},
 	{
@@ -13836,6 +13932,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return collationUTF8BinCompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareUTF8Bin) },
 		}},
 	},
 
@@ -14857,7 +14958,7 @@ var supportedOthersBuiltIns = []FuncNew{
 										}
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14870,7 +14971,7 @@ var supportedOthersBuiltIns = []FuncNew{
 									if !null2 {
 										return moerr.NewDuplicateEntry(proc.Ctx, string(value), string(col))
 									}
-									return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("column '%s' cannot be null", string(col)))
+									return moerr.NewBadNullError(proc.Ctx, string(col))
 								}
 								res.AppendMustValue(true)
 							}
@@ -14904,6 +15005,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "bad_null" {
+									return moerr.NewBadNullError(proc.Ctx, errMsg)
+								}
 								if errType == "fk_no_referenced_row" {
 									return moerr.NewErrFKNoReferencedRow2(proc.Ctx)
 								}

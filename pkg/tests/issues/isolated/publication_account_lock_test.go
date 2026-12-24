@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -73,9 +74,14 @@ func startAccountLockClusterWithCNConfig(
 
 func openAccountLockSQL(t *testing.T, cluster embed.Cluster, index int) (*sql.DB, string) {
 	t.Helper()
+	return openAccountLockSQLAs(t, cluster, index, "dump")
+}
+
+func openAccountLockSQLAs(t *testing.T, cluster embed.Cluster, index int, user string) (*sql.DB, string) {
+	t.Helper()
 	cn, err := cluster.GetCNService(index)
 	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	return db, cn.ServiceID()
@@ -513,4 +519,130 @@ func TestSnapshotSharedReadPreservesExactKeysAcrossLockBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 	require.NoError(t, probe("shared_read_z"))
+}
+
+// A peer already holds a shared table-name lock. Another peer transaction
+// must queue at the owner behind COPY ALTER, even with local proxying enabled.
+func TestCopyAlterQueuesRemoteMetadataReaders(t *testing.T) {
+	cluster := startAccountLockCluster(t, 1, lockservice.Config{}, lockservice.Config{EnableRemoteLocalProxy: true})
+	owner, ownerCN := openAccountLockSQL(t, cluster, 0)
+	var requests sync.WaitGroup
+	defer requests.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, sql := range []string{"create database mdl", "create table mdl.t(id int primary key, v int)", "insert into mdl.t values (1,0),(2,0)"} {
+		_, err := owner.ExecContext(ctx, sql)
+		require.NoError(t, err)
+	}
+	ls := lockservice.GetLockServiceByServiceID(ownerCN)
+	bind, err := ls.GetLockTableBind(0, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	require.Equal(t, ls.GetServiceID(), bind.ServiceID)
+	require.NoError(t, cluster.StartNewCNService(1))
+	peer, peerCN := openAccountLockSQL(t, cluster, 1)
+	require.True(t, lockservice.GetLockServiceByServiceID(peerCN).GetConfig().EnableRemoteLocalProxy)
+	waitAccountLockCommit(t, cluster, 0, 1)
+	tx, err := peer.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "update mdl.t set v=v+1 where id=1")
+	require.NoError(t, err)
+
+	waiters := func() int {
+		count := 0
+		ls.IterLocks(func(table uint64, _ [][]byte, l lockservice.Lock) bool {
+			if table == catalog.MO_TABLES_ID && l.GetLockMode() == lock.LockMode_Shared {
+				n := 0
+				l.IterWaiters(func(lock.WaitTxn) bool { n++; return true })
+				count = max(count, n)
+			}
+			return true
+		})
+		return count
+	}
+	start := func(db *sql.DB, sql string) <-chan error {
+		done := make(chan error, 1)
+		requests.Go(func() {
+			_, err := db.ExecContext(ctx, sql)
+			done <- err
+		})
+		return done
+	}
+	ddl := start(owner, "alter table mdl.t add column extra int default 7, algorithm=copy")
+	require.Eventually(t, func() bool { return waiters() == 1 }, 15*time.Second, 10*time.Millisecond)
+	later := start(peer, "update mdl.t set v=v+1 where id=2")
+	// A completed update before the first holder releases is a failure.
+	require.Eventually(t, func() bool { return waiters() == 2 || len(later) != 0 }, 15*time.Second, 10*time.Millisecond)
+	require.Equal(t, 2, waiters())
+	require.NoError(t, tx.Commit())
+	require.NoError(t, <-ddl)
+	require.NoError(t, <-later)
+	waitAccountLockCommit(t, cluster, 1, 0)
+	var sum, defaults int
+	require.NoError(t, owner.QueryRowContext(ctx, "select sum(v),sum(extra) from mdl.t").Scan(&sum, &defaults))
+	require.Equal(t, 2, sum)
+	require.Equal(t, 14, defaults)
+}
+
+// DROP DATABASE takes a publisher account lock under SI. Its metadata
+// prelocks must not be validated as if they were the account row itself.
+func TestSnapshotDropDatabaseWithExactMetadataPrelocks(t *testing.T) {
+	cluster := startAccountLockClusterWithCNConfig(t, 1, func(cfg *cnservice.Config) {
+		cfg.Txn.Isolation = txn.TxnIsolation_SI.String()
+	}, lockservice.Config{})
+	db, _ := openAccountLockSQL(t, cluster, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, query := range []string{"create database si_mdl", "create table si_mdl.t(id int primary key)", "drop database si_mdl"} {
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+}
+
+// DATA BRANCH locks the source and publishes the clone's lineage in one
+// transaction. The peer must use the owner route from its first table lock.
+func TestDataBranchRemoteMetadataLocks(t *testing.T) {
+	cluster := startAccountLockCluster(t, 1, lockservice.Config{}, lockservice.Config{EnableRemoteLocalProxy: true})
+	sys, ownerCN := openAccountLockSQL(t, cluster, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	// Use a tenant. On sys the quota lookup already pins the same lock
+	// group to the owner, masking a proxy route chosen for the source.
+	_, err := sys.ExecContext(ctx, "create account lock_tenant admin_name 'admin' identified by '111'")
+	require.NoError(t, err)
+	var group uint32
+	require.NoError(t, sys.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='lock_tenant'").Scan(&group))
+	require.NotZero(t, group)
+	owner, _ := openAccountLockSQLAs(t, cluster, 0, "lock_tenant#admin")
+	for _, stmt := range []string{"create database branch_mdl", "create table branch_mdl.src(id int primary key)", "insert into branch_mdl.src values (42)"} {
+		_, err := owner.ExecContext(ctx, stmt)
+		require.NoError(t, err)
+	}
+	ls := lockservice.GetLockServiceByServiceID(ownerCN)
+	bind, err := ls.GetLockTableBind(group, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	require.Equal(t, ls.GetServiceID(), bind.ServiceID)
+	require.NoError(t, cluster.StartNewCNService(1))
+	peer, peerCN := openAccountLockSQLAs(t, cluster, 1, "lock_tenant#admin")
+	require.True(t, lockservice.GetLockServiceByServiceID(peerCN).GetConfig().EnableRemoteLocalProxy)
+	waitAccountLockCommit(t, cluster, 0, 1)
+	_, err = peer.ExecContext(ctx, "data branch create table branch_mdl.child from branch_mdl.src")
+	require.NoError(t, err)
+
+	waitAccountLockCommit(t, cluster, 1, 0)
+	var id, count int
+	require.NoError(t, owner.QueryRowContext(ctx, "select id from branch_mdl.child").Scan(&id))
+	require.Equal(t, 42, id)
+	require.NoError(t, sys.QueryRowContext(ctx, `select count(*) from mo_catalog.mo_branch_metadata m
+		join mo_catalog.mo_tables s on s.rel_id = m.p_table_id
+		join mo_catalog.mo_tables c on c.rel_id = m.table_id
+		where s.account_id = c.account_id and s.account_id = ?
+		and s.reldatabase='branch_mdl' and s.relname='src' and c.reldatabase='branch_mdl' and c.relname='child'`, group).Scan(&count))
+	require.Equal(t, 1, count)
+	_, err = peer.ExecContext(ctx, "data branch delete table branch_mdl.child")
+	require.NoError(t, err)
+	require.NoError(t, peer.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='branch_mdl' and relname='child'").Scan(&count))
+	require.Zero(t, count)
+	require.NoError(t, peer.QueryRowContext(ctx, "select id from branch_mdl.src").Scan(&id))
+	require.Equal(t, 42, id)
 }

@@ -131,7 +131,6 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		sqlUdfArgs:     make(map[string]*plan.Expr),
 		parent:         parent,
 		boundCtes:      make(map[string]*CTERef),
-		boundViews:     make(map[[2]string]*tree.CreateView),
 	}
 
 	if bc.queryPublication {
@@ -143,6 +142,7 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 	}
 
 	if parent != nil {
+		bc.queryBlockOwner = parent.queryBlockOwner
 		bc.publishedView = parent.publishedView
 		bc.viewSubscription = parent.viewSubscription
 		bc.defaultDatabase = parent.defaultDatabase
@@ -257,17 +257,15 @@ func (bc *BindContext) cteInBinding(name string) bool {
 	return false
 }
 
-func (bc *BindContext) viewInBinding(schema, name string, view *tree.CreateView) bool {
-	cur := bc
-	pair := [2]string{schema, name}
-	for cur != nil {
-		if _, ok := cur.boundViews[pair]; ok {
-			return true
+// Match the resolved declaration, not its spelling. A nested WITH can
+// shadow the outer name or temporarily replace the current binding state.
+func (bc *BindContext) activeRecursiveCTE(cte *CTERef) (CteBindState, bool) {
+	for cur := bc; cur != nil; cur = cur.parent {
+		if cur.cteState.cte == cte && cur.bindingRecurCte() {
+			return cur.cteState, true
 		}
-		cur = cur.parent
 	}
-	bc.boundViews[pair] = view
-	return false
+	return CteBindState{}, false
 }
 
 func (bc *BindContext) recordViews(views []string) {
@@ -374,7 +372,7 @@ func (bc *BindContext) replaceBinding(oldBinding, newBinding *Binding) {
 func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, right *BindContext) (*plan.Expr, error) {
 	leftBinding, ok := left.bindingByCol[col]
 	if !ok {
-		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left table", col)
+		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left table", col)
 	}
 	if leftBinding == nil {
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in left table", col)
@@ -382,7 +380,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 
 	rightBinding, ok := right.bindingByCol[col]
 	if !ok {
-		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in right table", col)
+		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in right table", col)
 	}
 	if rightBinding == nil {
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in right table", col)
@@ -506,7 +504,12 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 			},
 		}, nil
 	}
-	return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left or right table", col)
+	return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left or right table", col)
+}
+
+func matchesBindingDatabase(db, actual string, lower int64) bool {
+	return db == "" || db == actual || db == tree.NewCStr(actual, lower).Compare() ||
+		(slices.Contains(mysql.CaseInsensitiveDbs, actual) && strings.EqualFold(db, actual))
 }
 
 // Resolve only this scope. A different explicit database is a miss so a
@@ -516,9 +519,7 @@ func (bc *BindContext) resolveTableBinding(db, table string) *Binding {
 	if db == "" {
 		return binding
 	}
-	if binding != nil && binding.db != "" &&
-		(db == binding.db || db == tree.NewCStr(binding.db, bc.lower).Compare() ||
-			(slices.Contains(mysql.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db))) {
+	if binding != nil && binding.db != "" && matchesBindingDatabase(db, binding.db, bc.lower) {
 		return binding
 	}
 	if bc.remapOption != nil {

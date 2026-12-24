@@ -50,6 +50,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
@@ -566,13 +567,15 @@ func TestConstructLockOpPreservesSharedTableMode(t *testing.T) {
 		t.Run(fmt.Sprintf("table=%t", lockTable), func(t *testing.T) {
 			node := &plan.Node{LockTargets: []*plan.LockTarget{{
 				TableId: 42, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
-				Mode: lockpb.LockMode_Shared, LockTable: lockTable,
+				Mode: lockpb.LockMode_Shared, LockTable: lockTable, ForShare: true,
 			}}}
 
 			op, err := constructLockOp(node, nil)
 			require.NoError(t, err)
+			defer op.Release()
 			targets := op.CopyToPipelineTarget()
 			require.Len(t, targets, 1)
+			assert.True(t, targets[0].ForShare)
 			assert.Equal(t, lockTable, targets[0].LockTable)
 			assert.Equal(t, lockpb.LockMode_Shared, targets[0].Mode)
 		})
@@ -1907,4 +1910,165 @@ func TestScalarReaderLimitRequiresStorageQualification(t *testing.T) {
 	require.Same(t, param, source.readerIndexParam())
 	source.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{}}
 	require.Nil(t, source.readerIndexParam())
+}
+
+type groupConcatWorkspace struct {
+	Ws
+	adjustErr error
+}
+
+func (w *groupConcatWorkspace) Adjust(uint64) error { return w.adjustErr }
+
+type groupConcatResultSink struct {
+	generationCheckingResultSink
+	fail    string
+	cancel  context.CancelFunc
+	proc    *process.Process
+	batches []*process.WarningDiagnosticBatch
+}
+
+func (s *groupConcatResultSink) Write(generation uint64, bat *batch.Batch, counters *perfcounter.CounterSet) error {
+	if bat == nil {
+		return nil
+	}
+	if err := s.generationCheckingResultSink.Write(generation, bat, counters); err != nil {
+		return err
+	}
+	s.batches = append(s.batches, s.proc.GetWarningDiagnosticBatch())
+	switch s.fail {
+	case "destination":
+		s.proc.GroupConcatAttempt().Report(7, true)
+		return moerr.NewAssignmentValueTruncated(s.proc.Ctx, "destination failed")
+	case "write":
+		return moerr.NewInternalErrorNoCtx("write failed")
+	case "cancel":
+		s.cancel()
+	case "retry":
+		if generation == 0 {
+			return moerr.NewTxnNeedRetryNoCtx()
+		}
+	}
+	return nil
+}
+
+func (s *groupConcatResultSink) SealAttempt(generation uint64) error {
+	if s.fail == "seal" {
+		return moerr.NewInternalErrorNoCtx("seal failed")
+	}
+	return s.generationCheckingResultSink.SealAttempt(generation)
+}
+
+func TestGroupConcatRunWarningLifecycle(t *testing.T) {
+	const sql = "select group_concat(v) from (select 'abcde' as v) src"
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().Buf = buffer.New()
+	defer proc.GetSessionInfo().Buf.Free()
+	defer proc.Free()
+	mode := ""
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		switch name {
+		case "group_concat_max_len":
+			return int64(4), nil
+		case "sql_mode":
+			return mode, nil
+		}
+		return nil, nil
+	})
+	compilerCtx := plan2.NewEmptyCompilerContext()
+	compilerCtx.SetContext(ctx)
+	stmts, err := mysql.Parse(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+	require.NoError(t, err)
+	require.True(t, hasGroupConcat(query.Nodes))
+	workspace := &groupConcatWorkspace{}
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(gomock.NewController(t), txn.TxnIsolation_RC, workspace)
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, &tree.Insert{}, false, nil, time.Now())
+	defer c.Release()
+	fill := func(*batch.Batch, *perfcounter.CounterSet) error {
+		return errors.New("expected result sink")
+	}
+	require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, fill))
+	for i, outcome := range []string{"write", "adjust", "seal", "cancel", "destination", "retry", "success"} {
+		t.Run(outcome, func(t *testing.T) {
+			top, cancel := context.WithCancel(ctx)
+			defer cancel()
+			proc.ReplaceTopCtx(top)
+			proc.Ctx = top
+			mode = ""
+			if outcome == "destination" {
+				mode = "STRICT_ALL_TABLES"
+			}
+			workspace.adjustErr = nil
+			if outcome == "adjust" {
+				workspace.adjustErr = moerr.NewInternalErrorNoCtx("adjust failed")
+			}
+			budget := process.NewWarningDiagnosticBudget(4096)
+			parent := process.NewWarningDiagnosticBatch(8, true, budget)
+			defer parent.Discard()
+			proc.SetWarningDiagnosticBatch(parent)
+			sink := &groupConcatResultSink{fail: outcome, proc: proc, cancel: cancel}
+			c.SetResultSink(sink)
+			if i > 0 {
+				require.NoError(t, c.Reset(proc, time.Now(), fill, sql))
+			}
+			_, err := c.Run(0)
+			require.Same(t, parent, proc.GetWarningDiagnosticBatch())
+			require.NotEmpty(t, sink.batches, "failure must occur after flush")
+			for _, b := range sink.batches {
+				require.NotSame(t, parent, b)
+				require.NotNil(t, b)
+				b.AddWarning(1260, func() string { t.Fatal("late callback"); return "" })
+			}
+			total, records, owner, charge, _ := parent.Take()
+			owner.Release(charge)
+			require.Zero(t, budget.Used())
+			if outcome == "retry" || outcome == "success" {
+				require.NoError(t, err)
+				if outcome == "retry" {
+					require.Len(t, sink.batches, 2)
+					require.NotSame(t, sink.batches[0], sink.batches[1])
+				}
+				require.EqualValues(t, 1, total)
+				require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1260, Message: "Row 1 was cut by GROUP_CONCAT()"}}, records)
+			} else {
+				require.Error(t, err)
+				if outcome != "cancel" {
+					require.ErrorContains(t, err, outcome+" failed")
+				}
+				require.Zero(t, total)
+				require.Empty(t, records)
+			}
+		})
+	}
+}
+
+func TestGroupConcatRemoteShuffleFinalizer(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	c.addr = "cn-1:6001"
+	c.cnList = engine.Nodes{
+		{Id: "cn-1", Addr: c.addr, Mcpu: 1},
+		{Id: "cn-2", Addr: "cn-2:6001", Mcpu: 1},
+	}
+	c.proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(4), nil })
+	agg, nodes := newShuffleGroupTestNodes(1)
+	agg.AggList = []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat, Obj: aggexec.AggIdOfGroupConcat},
+		Args: []*plan.Expr{plan2.GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 0)},
+	}}}}
+	input := newShuffleGroupInputScope(t, 1)
+	input.NodeInfo = c.cnList[0]
+	require.True(t, hasGroupConcat([]*plan.Node{agg}))
+	output := c.compileShuffleGroup(agg, []*Scope{input}, nodes)
+	require.Len(t, output, 2)
+	for i, s := range output {
+		require.Equal(t, c.cnList[i].Addr, s.NodeInfo.Addr)
+		op := s.RootOp.(*group.Group)
+		require.True(t, op.NeedEval, "remote scope must finalize, not just merge partials")
+		require.Equal(t, aggexec.AggIdOfGroupConcat, op.Aggs[0].GetAggID())
+	}
 }

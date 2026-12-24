@@ -771,6 +771,7 @@ const (
 	JSON_MERGE_PATCH             = 547
 	JSON_MERGE_PRESERVE          = 548
 	JSON_OVERLAPS                = 549
+	INTERNAL_JSON_MEMBER_OF      = 578
 	JSON_DEPTH                   = 584
 
 	// vec{bf16,f16,int8}_from_base64: decode a base64 payload of the narrow type's
@@ -859,11 +860,19 @@ const (
 	COLLATION_UTF8_BIN_COMPARE = 658
 
 	MO_LOGTAIL_APPLIED_TIME = 659
-	FUNCTION_END_NUMBER     = 660
+	UNICODE_CI_KEY          = 660
+	UNICODE_CI_LIKE         = 661
+	MO_VIEW_SQL             = 662
+	// Generated only for DML comparison keys. Never persisted in table expressions.
+	CONSTRAINT_KEY      = 664
+	FUNCTION_END_NUMBER = 665
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
+	"_unicode_ci_key":              UNICODE_CI_KEY,
+	"_mo_view_sql":                 MO_VIEW_SQL,
+	"_unicode_ci_like":             UNICODE_CI_LIKE,
 	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,
 	"_enum_general_ci_compare":     ENUM_GENERAL_CI_COMPARE,
 	"_enum_param_compare":          ENUM_PARAM_COMPARE,
@@ -1170,6 +1179,7 @@ var functionIdRegister = map[string]int32{
 	"json_merge_patch":               JSON_MERGE_PATCH,
 	"json_merge_preserve":            JSON_MERGE_PRESERVE,
 	"json_overlaps":                  JSON_OVERLAPS,
+	"member of":                      INTERNAL_JSON_MEMBER_OF,
 	"json_depth":                     JSON_DEPTH,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,

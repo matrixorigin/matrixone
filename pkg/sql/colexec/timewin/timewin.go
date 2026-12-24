@@ -17,6 +17,7 @@ package timewin
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -88,7 +89,7 @@ func (timeWin *TimeWin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 
-		if timeWin.WStart {
+		if timeWin.WStart && !timeWin.timestampWindow() {
 			s, err := newTsExpr(timeWin.TsType, proc.Ctx)
 			if err != nil {
 				return err
@@ -99,7 +100,7 @@ func (timeWin *TimeWin) Prepare(proc *process.Process) (err error) {
 			}
 		}
 
-		if timeWin.WEnd {
+		if timeWin.WEnd && !timeWin.timestampWindow() {
 			e := timeWin.EndExpr
 			if e == nil {
 				e, err = newTsExpr(timeWin.TsType, proc.Ctx)
@@ -115,6 +116,12 @@ func (timeWin *TimeWin) Prepare(proc *process.Process) (err error) {
 	}
 
 	ctr.tsOid = types.T(timeWin.TsType.Id)
+	ctr.fixedStep = ctr.tsOid != types.T_timestamp
+	if !ctr.fixedStep {
+		_, fixed := function.FixedTimestampWindowOffset(proc.GetSessionInfo().TimeZone)
+		// Keep the checked timestamp path for intervals beyond the time domain.
+		ctr.fixedStep = fixed && timeWin.Interval <= types.Datetime(types.TimestampMaxValue)
+	}
 	ctr.resetParam(timeWin)
 
 	// Must match plan.BuildTimeWindowLayout: aggregates, then the boundaries,
@@ -166,8 +173,10 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, nil
 			}
 
-			if err = ctr.evalVector(result.Batch, proc); err != nil {
+			if ok, err := ctr.evalVector(result.Batch, proc); err != nil {
 				return result, err
+			} else if !ok {
+				continue
 			}
 
 			if err = ctr.calResForInterval(timeWin, proc); err != nil {
@@ -186,26 +195,17 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, nil
 			}
 
-			if err = ctr.evalVector(result.Batch, proc); err != nil {
+			if ok, err := ctr.evalVector(result.Batch, proc); err != nil {
 				return result, err
+			} else if !ok {
+				continue
 			}
 
-			if ctr.curVecIdx == 0 && ctr.curRowIdx == 0 {
-				ctr.status = firstWindow
-			} else {
-				ctr.status = nextWindow
-			}
+			ctr.status = firstWindow
 
 		case firstWindow:
 
-			if err = ctr.firstWindow(timeWin); err != nil {
-				return result, err
-			}
-			ctr.status = fill
-
-		case nextWindow:
-
-			if err = ctr.nextWindow(timeWin); err != nil {
+			if err = ctr.firstWindow(timeWin, proc); err != nil {
 				return result, err
 			}
 			ctr.status = fill
@@ -218,34 +218,29 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				break
 			}
 
-			if ctr.last {
-				ctr.wStart = append(ctr.wStart, ctr.left)
-				ctr.wEnd = append(ctr.wEnd, ctr.right)
-				ctr.status = flush
-				break
-			}
-
 			if ctr.end {
 				if ctr.zeroWindow {
 					ctr.last = true
 					if !ctr.withoutFill {
-						ctr.wStart = append(ctr.wStart, types.ZeroDatetime)
-						ctr.wEnd = append(ctr.wEnd, types.ZeroDatetime)
+						ctr.wStart = append(ctr.wStart, ctr.zeroWindowValue())
+						ctr.wEnd = append(ctr.wEnd, ctr.zeroWindowValue())
 					}
 					ctr.status = flush
 					break
 				}
+				// Equality still requires another window, even at a batch boundary.
 				if ctr.preVecIdx == ctr.i-1 &&
-					ctr.preRowIdx == ctr.tsVec[ctr.preVecIdx].Length()-1 {
+					ctr.preRowIdx == ctr.tsVec[ctr.preVecIdx].Length()-1 &&
+					ctr.lastVal < ctr.nextLeft {
 					ctr.last = true
-					if ctr.lastVal < ctr.nextLeft {
-						ctr.wStart = append(ctr.wStart, ctr.left)
-						ctr.wEnd = append(ctr.wEnd, ctr.right)
-						ctr.status = flush
-						break
-					}
+					ctr.wStart = append(ctr.wStart, ctr.left)
+					ctr.wEnd = append(ctr.wEnd, ctr.right)
+					ctr.status = flush
+					break
 				}
-				ctr.status = nextWindow
+				if err = ctr.advanceWindows(timeWin, proc, 1); err != nil {
+					return result, err
+				}
 				break
 			}
 
@@ -258,8 +253,12 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				break
 			}
 
-			if err = ctr.evalVector(result.Batch, proc); err != nil {
+			var ok bool
+			if ok, err = ctr.evalVector(result.Batch, proc); err != nil {
 				return result, err
+			}
+			if !ok {
+				break
 			}
 
 			ctr.curVecIdx++
@@ -269,7 +268,7 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 
 		case fill:
 
-			if err = ctr.fillRows(); err != nil {
+			if err = ctr.fillRows(timeWin, proc); err != nil {
 				return result, err
 			}
 
@@ -300,7 +299,6 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				ctr.partIdx = -1
 				ctr.group = -1
 				ctr.withoutFill = true
-				ctr.partEnd = false
 				ctr.partitionBreak = false
 				ctr.partitionWindows = 0
 				ctr.status = firstWindow
@@ -317,9 +315,8 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				// normal terminal cleanup path.
 				ctr.freeAgg()
 				ctr.aggs = replacements
-				ctr.status = nextWindow
 				ctr.group = 0
-				ctr.withoutFill = true
+				ctr.status = fill
 			}
 
 			result.Batch = ctr.bat
@@ -414,71 +411,139 @@ func newTsExpr(typ plan.Type, ctx context.Context) (*plan.Expr, error) {
 	}, nil
 }
 
-func (ctr *container) nextWindow(t *TimeWin) error {
+func (ctr *container) windowValue(vecIdx, rowIdx int) types.Datetime {
+	// Decode the physical key before using the common microsecond carrier.
+	// A TIMESTAMP key must keep its instant even during a local clock fold.
+	vec := ctr.tsVec[vecIdx]
+	switch vec.GetType().Oid {
+	case types.T_timestamp:
+		return types.Datetime(vector.MustFixedColWithTypeCheck[types.Timestamp](vec)[rowIdx])
+	case types.T_date:
+		return vector.MustFixedColWithTypeCheck[types.Date](vec)[rowIdx].ToDatetime()
+	case types.T_datetime:
+		return vector.MustFixedColWithTypeCheck[types.Datetime](vec)[rowIdx]
+	default:
+		// Keep the existing fail-fast behavior for an invalid time-window key
+		// type, while making the supported physical representations explicit.
+		panic(moerr.NewInternalErrorNoCtxf("time window key has non-temporal type %s", vec.GetType().Oid.String()))
+	}
+}
+
+func (ctr *container) zeroWindowValue() types.Datetime {
+	if ctr.tsOid == types.T_timestamp {
+		return types.Datetime(types.ZeroTimestamp)
+	}
+	return types.ZeroDatetime
+}
+
+func (ctr *container) windowStart(value, interval types.Datetime, proc *process.Process) types.Datetime {
+	if ctr.tsOid == types.T_timestamp {
+		return types.Datetime(function.NormalizeTimestampWindowStart(
+			types.Timestamp(value), int64(interval), proc.GetSessionInfo().TimeZone))
+	}
+	return value - value%interval
+}
+
+// setWindow derives both edges from the partition's original slide grid.
+// A clock jump may move a missing start to an instant off that grid. Its
+// nominal label still determines the end and the pre-aggregate boundaries.
+func (ctr *container) setWindow(left types.Datetime, t *TimeWin, proc *process.Process) {
+	ctr.left = left
+	if ctr.fixedStep {
+		ctr.right = left + t.Interval
+		ctr.nextLeft = left + t.Sliding
+		return
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	start := types.Timestamp(left)
+	ctr.nextLeft = types.Datetime(function.NextTimestampWindow(start, int64(t.Sliding), int64(ctr.slidePhase), 0, loc))
+	if t.Sliding == t.Interval {
+		ctr.right = ctr.nextLeft
+	} else {
+		ctr.right = types.Datetime(function.TimestampWindowEnd(start, types.Timestamp(ctr.nextLeft), int64(t.Interval), int64(t.Sliding), int64(ctr.slidePhase), loc))
+	}
+}
+
+func (ctr *container) skipEmptyWindows(val types.Datetime, t *TimeWin, proc *process.Process) {
+	if ctr.fixedStep {
+		ctr.setWindow(ctr.left+((val-ctr.right)/t.Sliding+1)*t.Sliding, t, proc)
+		return
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	cutoff := types.Timestamp(val).ToDatetime(loc) - t.Interval
+	left := function.NextTimestampWindow(types.Timestamp(ctr.left), int64(t.Sliding), int64(ctr.slidePhase), int64(cutoff), loc)
+	ctr.setWindow(types.Datetime(left), t, proc)
+}
+
+// advanceWindows closes the current window and opens the next group. Only
+// proven empty windows on a fixed grid can be advanced more than one at a time.
+func (ctr *container) advanceWindows(t *TimeWin, proc *process.Process, count int) error {
 	emit := !ctr.withoutFill || t.GapFill
 	if emit {
+		if count > 1 {
+			ctr.wStart = slices.Grow(ctr.wStart, count)
+			ctr.wEnd = slices.Grow(ctr.wEnd, count)
+		}
 		ctr.wStart = append(ctr.wStart, ctr.left)
 		ctr.wEnd = append(ctr.wEnd, ctr.right)
+		for i := 1; i < count; i++ {
+			ctr.wStart = append(ctr.wStart, ctr.nextLeft)
+			ctr.wEnd = append(ctr.wEnd, ctr.nextLeft+t.Interval)
+			ctr.nextLeft += t.Sliding
+		}
 	}
 
-	ctr.left = ctr.nextLeft
-	ctr.right = ctr.nextRight
-
-	ctr.nextLeft = ctr.left + t.Sliding
-	ctr.nextRight = ctr.nextLeft + t.Interval
-
+	ctr.setWindow(ctr.nextLeft, t, proc)
 	ctr.curVecIdx = ctr.preVecIdx
 	ctr.curRowIdx = ctr.preRowIdx
+	ctr.withoutFill = true
+	ctr.status = fill
 
 	if emit {
+		if err := ctr.accountGapFillWindows(t, int64(count)); err != nil {
+			return err
+		}
+		// The completed window belongs to this batch. At capacity the
+		// replacement executors provide group zero for the next window.
+		if len(ctr.wStart) >= maxTimeWindowRows {
+			ctr.status = flush
+			count--
+		}
+		if count == 0 {
+			return nil
+		}
 		for _, ag := range ctr.aggs {
-			if err := ag.GroupGrow(1); err != nil {
+			if err := ag.GroupGrow(count); err != nil {
 				return err
 			}
 		}
-		ctr.group++
-		ctr.partitionWindows++
-		if err := ctr.accountGapFillWindow(t); err != nil {
-			return err
-		}
+		ctr.group += count
 	}
-	// See firstWindow: the new window is empty until a row lands in it.
-	ctr.withoutFill = true
 	return nil
 }
 
-func (ctr *container) firstWindow(t *TimeWin) error {
+func (ctr *container) firstWindow(t *TimeWin, proc *process.Process) error {
 	if ctr.partIdx < 0 {
 		ctr.partitionCount++
 		if t.GapFill && ctr.partitionCount > maxGapFillPartitions {
 			return moerr.NewInvalidInputNoCtx("GAPFILL partition limit exceeded")
 		}
-		ctr.partitionWindows = 1
-	} else {
-		ctr.partitionWindows++
 	}
-	if err := ctr.accountGapFillWindow(t); err != nil {
+	if err := ctr.accountGapFillWindows(t, 1); err != nil {
 		return err
 	}
-	val := vector.MustFixedColWithTypeCheck[types.Datetime](ctr.tsVec[ctr.curVecIdx])[ctr.curRowIdx]
-	if val == types.ZeroDatetime {
-		// A zero temporal has no chronological position, but it is a storable
-		// non-NULL key. Keep it in its own sentinel window instead of letting
-		// -1 % interval turn it into the valid epoch (0).
-		ctr.left = types.ZeroDatetime
-		ctr.right = types.ZeroDatetime
-		ctr.nextLeft = types.ZeroDatetime
-		ctr.nextRight = types.ZeroDatetime
-		ctr.zeroWindow = true
+	val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
+	ctr.zeroWindow = val == ctr.zeroWindowValue()
+	if ctr.zeroWindow {
+		ctr.left, ctr.right, ctr.nextLeft = val, val, val
 	} else {
-		ctr.left = val - val%t.Interval
-		ctr.right = ctr.left + t.Interval
-
-		ctr.nextLeft = ctr.left + t.Sliding
-		ctr.nextRight = ctr.nextLeft + t.Interval
-		ctr.zeroWindow = false
+		left := ctr.windowStart(val, t.Interval, proc)
+		if !ctr.fixedStep {
+			civil := types.Timestamp(left).ToDatetime(proc.GetSessionInfo().TimeZone)
+			ctr.slidePhase = (civil - civil%t.Interval) % t.Sliding
+		}
+		ctr.setWindow(left, t, proc)
 	}
-
 	// This row opens the partition every window until the next boundary
 	// belongs to; fillRows compares against it to spot the change.
 	ctr.partIdx = ctr.curVecIdx
@@ -498,18 +563,19 @@ func (ctr *container) firstWindow(t *TimeWin) error {
 	return nil
 }
 
-func (ctr *container) fillRows() error {
+func (ctr *container) fillRows(t *TimeWin, proc *process.Process) error {
 	cnt := ctr.tsVec[ctr.curVecIdx].Length()
-	vals := vector.MustFixedColNoTypeCheck[types.Datetime](ctr.tsVec[ctr.curVecIdx])
+	zeroValue := ctr.zeroWindowValue()
 
 	outRange := false
 	partBreak := false
 	for ; ctr.curRowIdx < cnt; ctr.curRowIdx++ {
+		val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
 		if ctr.zeroWindow {
 			if len(ctr.partExe) > 0 && !ctr.samePartition(ctr.curVecIdx, ctr.curRowIdx, ctr.partIdx, ctr.partRow) {
 				if !ctr.withoutFill {
-					ctr.wStart = append(ctr.wStart, types.ZeroDatetime)
-					ctr.wEnd = append(ctr.wEnd, types.ZeroDatetime)
+					ctr.wStart = append(ctr.wStart, zeroValue)
+					ctr.wEnd = append(ctr.wEnd, zeroValue)
 				}
 				ctr.breakVecIdx = ctr.curVecIdx
 				ctr.breakRowIdx = ctr.curRowIdx
@@ -518,22 +584,22 @@ func (ctr *container) fillRows() error {
 				ctr.status = flush
 				return nil
 			}
-			if vals[ctr.curRowIdx] == types.ZeroDatetime {
+			if val == zeroValue {
 				for j, agg := range ctr.aggs {
 					if err := agg.Fill(ctr.group, ctr.curRowIdx, ctr.aggVec[ctr.curVecIdx][j]); err != nil {
 						return err
 					}
 				}
 				ctr.withoutFill = false
-				ctr.partLastVal = vals[ctr.curRowIdx]
+				ctr.partLastVal = val
 				ctr.partLastVecIdx = ctr.curVecIdx
 				ctr.partLastRowIdx = ctr.curRowIdx
 				continue
 			}
 
 			if !ctr.withoutFill {
-				ctr.wStart = append(ctr.wStart, types.ZeroDatetime)
-				ctr.wEnd = append(ctr.wEnd, types.ZeroDatetime)
+				ctr.wStart = append(ctr.wStart, zeroValue)
+				ctr.wEnd = append(ctr.wEnd, zeroValue)
 			}
 			ctr.zeroWindow = false
 			ctr.status = firstWindow
@@ -546,29 +612,28 @@ func (ctr *container) fillRows() error {
 		// where to resume and fall through to the same slide-to-exhaustion
 		// logic that end-of-stream uses.
 		if len(ctr.partExe) > 0 && !ctr.samePartition(ctr.curVecIdx, ctr.curRowIdx, ctr.partIdx, ctr.partRow) {
-			ctr.partEnd = true
 			ctr.breakVecIdx = ctr.curVecIdx
 			ctr.breakRowIdx = ctr.curRowIdx
 			partBreak = true
 			break
 		}
-		ctr.partLastVal = vals[ctr.curRowIdx]
+		ctr.partLastVal = val
 		ctr.partLastVecIdx = ctr.curVecIdx
 		ctr.partLastRowIdx = ctr.curRowIdx
 
-		if vals[ctr.curRowIdx] <= ctr.nextLeft {
+		if val <= ctr.nextLeft {
 			ctr.preVecIdx = ctr.curVecIdx
 			ctr.preRowIdx = ctr.curRowIdx
 		}
 
-		if vals[ctr.curRowIdx] >= ctr.left && vals[ctr.curRowIdx] < ctr.right {
+		if val >= ctr.left && val < ctr.right {
 			for j, agg := range ctr.aggs {
 				if err := agg.Fill(ctr.group, ctr.curRowIdx, ctr.aggVec[ctr.curVecIdx][j]); err != nil {
 					return err
 				}
 			}
 			ctr.withoutFill = false
-		} else if vals[ctr.curRowIdx] >= ctr.right {
+		} else if val >= ctr.right {
 			outRange = true
 			break
 		}
@@ -586,18 +651,30 @@ func (ctr *container) fillRows() error {
 			ctr.wEnd = append(ctr.wEnd, ctr.right)
 			ctr.status = flush
 		} else {
-			ctr.status = nextWindow
+			return ctr.advanceWindows(t, proc, 1)
 		}
 	case outRange:
-		if ctr.group > maxTimeWindowRows {
-			ctr.wStart = append(ctr.wStart, ctr.left)
-			ctr.wEnd = append(ctr.wEnd, ctr.right)
-			ctr.status = flush
-		} else {
-			ctr.status = nextWindow
+		if !ctr.withoutFill || t.Sliding <= 0 {
+			return ctr.advanceWindows(t, proc, 1)
 		}
+		val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
+		if !t.GapFill {
+			ctr.skipEmptyWindows(val, t, proc)
+			ctr.curVecIdx = ctr.preVecIdx
+			ctr.curRowIdx = ctr.preRowIdx
+			ctr.status = fill
+			return nil
+		}
+		// Only windows ending at or before val are known empty. Stop at the
+		// batch boundary so downstream LIMIT can stop pulling.
+		count := 1
+		if ctr.fixedStep {
+			empty := (val-ctr.right)/t.Sliding + 1
+			count = int(min(empty, types.Datetime(maxTimeWindowRows-len(ctr.wStart))))
+		}
+		return ctr.advanceWindows(t, proc, count)
 	default:
-		ctr.lastVal = vals[cnt-1]
+		ctr.lastVal = ctr.windowValue(ctr.curVecIdx, cnt-1)
 		ctr.status = nextBatch
 	}
 	return nil
@@ -611,18 +688,112 @@ const (
 	maxGapFillRowsTotal        = 10_000_000
 )
 
-func (ctr *container) accountGapFillWindow(timeWin *TimeWin) error {
+func (ctr *container) accountGapFillWindows(timeWin *TimeWin, count int64) error {
 	if !timeWin.GapFill {
 		return nil
 	}
-	if ctr.partitionWindows > maxGapFillRowsPerPartition {
-		return moerr.NewInvalidInputNoCtx("GAPFILL generated row limit exceeded for a partition")
-	}
-	ctr.gapFillWindows++
-	if ctr.gapFillWindows > maxGapFillRowsTotal {
+	// Report the first limit a one-window-at-a-time scan would hit.
+	partLeft := maxGapFillRowsPerPartition - ctr.partitionWindows
+	totalLeft := maxGapFillRowsTotal - ctr.gapFillWindows
+	if count > min(partLeft, totalLeft) {
+		if partLeft <= totalLeft {
+			return moerr.NewInvalidInputNoCtx("GAPFILL generated row limit exceeded for a partition")
+		}
 		return moerr.NewInvalidInputNoCtx("GAPFILL generated total row limit exceeded")
 	}
+	ctr.partitionWindows += count
+	ctr.gapFillWindows += count
 	return nil
+}
+
+func appendTimestampBoundaryVector(
+	values []types.Datetime,
+	typ plan.Type,
+	proc *process.Process,
+) (vec *vector.Vector, err error) {
+	tsType := types.New(types.T_timestamp, typ.Width, typ.Scale)
+	vec = vector.NewOffHeapVecWithType(tsType)
+	defer func() {
+		if err != nil {
+			vec.Free(proc.Mp())
+			vec = nil
+		}
+	}()
+	for _, value := range values {
+		tsValue := types.Timestamp(value)
+		if !timestampIntervalBoundaryInDomain(tsValue) {
+			err = vector.AppendFixed(vec, types.Timestamp(0), true, proc.Mp())
+		} else {
+			err = vector.AppendFixed(vec, tsValue, false, proc.Mp())
+		}
+		if err != nil {
+			return vec, err
+		}
+	}
+	return vec, nil
+}
+
+func appendTimestampIntervalBoundaryVector(
+	starts *vector.Vector,
+	interval types.Datetime,
+	end bool,
+	typ plan.Type,
+	proc *process.Process,
+) (vec *vector.Vector, err error) {
+	tsType := types.New(types.T_timestamp, typ.Width, typ.Scale)
+	vec = vector.NewOffHeapVecWithType(tsType)
+	defer func() {
+		if err != nil {
+			vec.Free(proc.Mp())
+			vec = nil
+		}
+	}()
+	// Timestamp windows may receive DATETIME keys from mo_win_truncate.  The
+	// values are already raw timestamp instants in that representation, so
+	// normalize the physical vector before applying interval arithmetic.
+	var values []types.Timestamp
+	switch starts.GetType().Oid {
+	case types.T_timestamp:
+		values = vector.MustFixedColWithTypeCheck[types.Timestamp](starts)
+	case types.T_datetime:
+		datetimeValues := vector.MustFixedColWithTypeCheck[types.Datetime](starts)
+		values = make([]types.Timestamp, len(datetimeValues))
+		for i, value := range datetimeValues {
+			values[i] = types.Timestamp(value)
+		}
+	case types.T_date:
+		dateValues := vector.MustFixedColWithTypeCheck[types.Date](starts)
+		values = make([]types.Timestamp, len(dateValues))
+		for i, value := range dateValues {
+			values[i] = types.Timestamp(value.ToDatetime())
+		}
+	default:
+		return nil, moerr.NewInternalErrorNoCtxf(
+			"timestamp window key has non-temporal type %s", starts.GetType().Oid.String())
+	}
+	if err = vec.PreExtend(len(values), proc.Mp()); err != nil {
+		return vec, err
+	}
+	loc := proc.GetSessionInfo().TimeZone
+	_, fixed := function.FixedTimestampWindowOffset(loc)
+	for i, value := range values {
+		null := starts.IsNull(uint64(i))
+		if !null && end && value != types.ZeroTimestamp {
+			if fixed {
+				value += types.Timestamp(interval)
+			} else {
+				value = function.AdvanceTimestampWindowBoundary(value, int64(interval), loc)
+			}
+		}
+		if err = vector.AppendFixed(vec, value, null || !timestampIntervalBoundaryInDomain(value), proc.Mp()); err != nil {
+			return vec, err
+		}
+	}
+	return vec, nil
+}
+
+func timestampIntervalBoundaryInDomain(value types.Timestamp) bool {
+	return value == types.ZeroTimestamp || (value >= types.TimestampMinValue && value <= types.TimestampMaxValue)
 }
 
 func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
@@ -630,7 +801,7 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 	ctr.bat = batch.NewWithSize(ctr.colCnt)
 	i := 0
 	for _, agg := range ctr.aggs {
-		vecs, err := agg.Flush()
+		vecs, err := colexec.FlushAggregate(proc, agg)
 		if err != nil {
 			return err
 		}
@@ -658,41 +829,69 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 	}
 	bat := batch.NewWithSize(1)
 	if ap.WStart {
-		if ctr.startVec != nil {
-			ctr.startVec.CleanOnlyData()
+		if ap.timestampWindow() {
+			ctr.startVec, err = appendTimestampBoundaryVector(ctr.wStart, ap.TsType, proc)
+			if err != nil {
+				return err
+			}
+			ctr.startVecInBatch = true
+			ctr.bat.Vecs[int32(i)] = ctr.startVec
 		} else {
-			ctr.startVec = vector.NewVec(types.T_datetime.ToType())
-		}
-		err = vector.AppendFixedList(ctr.startVec, ctr.wStart, nil, proc.Mp())
-		if err != nil {
-			return err
-		}
+			ctr.startVecInBatch = false
+			if ctr.startVec != nil {
+				ctr.startVec.CleanOnlyData()
+				ctr.startVec.SetTypeScale(ap.TsType.Scale)
+			} else {
+				ctr.startVec = vector.NewVec(types.T_datetime.ToTypeWithScale(ap.TsType.Scale))
+			}
+			err = vector.AppendFixedList(ctr.startVec, ctr.wStart, nil, proc.Mp())
+			if err != nil {
+				return err
+			}
 
-		bat.SetVector(0, ctr.startVec)
-		batch.SetLength(bat, ctr.startVec.Length())
-		ctr.bat.Vecs[int32(i)], err = ctr.startExe.Eval(proc, []*batch.Batch{bat}, nil)
-		if err != nil {
-			return err
+			bat.SetVector(0, ctr.startVec)
+			batch.SetLength(bat, ctr.startVec.Length())
+			ctr.bat.Vecs[int32(i)], err = ctr.startExe.Eval(proc, []*batch.Batch{bat}, nil)
+			if err != nil {
+				return err
+			}
 		}
 		i++
 	}
 
 	if ap.WEnd {
-		if ctr.endVec != nil {
-			ctr.endVec.CleanOnlyData()
+		if ap.timestampWindow() {
+			ctr.endVec, err = appendTimestampBoundaryVector(ctr.wEnd, ap.TsType, proc)
+			if err != nil {
+				return err
+			}
+			ctr.endVecInBatch = true
+			ctr.bat.Vecs[int32(i)] = ctr.endVec
 		} else {
-			ctr.endVec = vector.NewVec(types.T_datetime.ToType())
-		}
-		err = vector.AppendFixedList(ctr.endVec, ctr.wEnd, nil, proc.Mp())
-		if err != nil {
-			return err
-		}
+			ctr.endVecInBatch = false
+			if ctr.endVec != nil {
+				ctr.endVec.CleanOnlyData()
+				ctr.endVec.SetTypeScale(ap.TsType.Scale)
+			} else {
+				ctr.endVec = vector.NewVec(types.T_datetime.ToTypeWithScale(ap.TsType.Scale))
+			}
+			err = vector.AppendFixedList(ctr.endVec, ctr.wEnd, nil, proc.Mp())
+			if err != nil {
+				return err
+			}
 
-		bat.SetVector(0, ctr.endVec)
-		batch.SetLength(bat, ctr.endVec.Length())
-		ctr.bat.Vecs[int32(i)], err = ctr.endExe.Eval(proc, []*batch.Batch{bat}, nil)
-		if err != nil {
-			return err
+			// Match DATE_ADD on the interval path. Ordered DATETIME
+			// ends can overflow only in a suffix of the batch.
+			maxEnd := types.DatetimeFromClock(types.MaxDatetimeYear, 12, 31, 23, 59, 59, 999999)
+			for j := len(ctr.wEnd) - 1; j >= 0 && ctr.wEnd[j] > maxEnd; j-- {
+				ctr.endVec.GetNulls().Add(uint64(j))
+			}
+			bat.SetVector(0, ctr.endVec)
+			batch.SetLength(bat, ctr.endVec.Length())
+			ctr.bat.Vecs[int32(i)], err = ctr.endExe.Eval(proc, []*batch.Batch{bat}, nil)
+			if err != nil {
+				return err
+			}
 		}
 		i++
 	}
@@ -708,6 +907,7 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 }
 
 func (ctr *container) calResForInterval(ap *TimeWin, proc *process.Process) (err error) {
+	ctr.freeTimestampBoundaries(proc.Mp())
 	ctr.bat = batch.NewWithSize(ctr.colCnt)
 	i := 0
 	for _, vecs := range ctr.aggVec[ctr.i-1] {
@@ -720,6 +920,33 @@ func (ctr *container) calResForInterval(ap *TimeWin, proc *process.Process) (err
 		// after the (absent) boundaries.
 		ctr.setPartVecsForInterval(i)
 		batch.SetLength(ctr.bat, ctr.bat.Vecs[0].Length())
+		return nil
+	}
+	if ap.timestampWindow() {
+		if ap.WStart {
+			ctr.startVec, err = appendTimestampIntervalBoundaryVector(ctr.tsVec[ctr.i-1], 0, false, ap.TsType, proc)
+			if err != nil {
+				return err
+			}
+			ctr.startVecInBatch = true
+			ctr.bat.SetVector(int32(i), ctr.startVec)
+			i++
+		}
+
+		if ap.WEnd {
+			ctr.endVec, err = appendTimestampIntervalBoundaryVector(ctr.tsVec[ctr.i-1], ap.Interval, true, ap.TsType, proc)
+			if err != nil {
+				return err
+			}
+			ctr.endVecInBatch = true
+			ctr.bat.SetVector(int32(i), ctr.endVec)
+			i++
+		}
+
+		ctr.setPartVecsForInterval(i)
+		batch.SetLength(ctr.bat, ctr.bat.Vecs[0].Length())
+		ctr.wStart = nil
+		ctr.wEnd = nil
 		return nil
 	}
 	bat := batch.NewWithSize(1)
@@ -767,11 +994,10 @@ func (ctr *container) setPartVecsForInterval(slot int) {
 }
 
 // freeFlushedAggVecs releases the aggregate vectors of the previously flushed
-// result. Each flush replaces ctr.bat, and the Flush() results are the only
-// vectors that batch owns outright -- the boundaries belong to their expression
-// executors and the partition keys to ctr.partOut. Without this, every flush
-// after the first orphans a set of aggregate vectors, which partitioning makes
-// routine rather than rare.
+// result. Each flush replaces ctr.bat. The aggregate vectors are always batch
+// owned; TIMESTAMP boundary vectors are also batch owned because they bypass
+// cast executors. Without this, every flush after the first orphans vectors,
+// which partitioning makes routine rather than rare.
 func (ctr *container) freeFlushedAggVecs(mp *mpool.MPool) {
 	if ctr.bat == nil {
 		return
@@ -782,6 +1008,24 @@ func (ctr *container) freeFlushedAggVecs(mp *mpool.MPool) {
 			ctr.bat.SetVector(int32(i), nil)
 		}
 	}
+	ctr.freeTimestampBoundaries(mp)
+}
+
+// Both execution paths own the TIMESTAMP boundaries. The interval path
+// borrows the other vectors from the input buffers, so it must not clean
+// the entire batch when replacing it.
+func (ctr *container) freeTimestampBoundaries(mp *mpool.MPool) {
+	if ctr.startVecInBatch && ctr.startVec != nil {
+		ctr.startVec.Free(mp)
+		ctr.startVec = nil
+	}
+	ctr.startVecInBatch = false
+
+	if ctr.endVecInBatch && ctr.endVec != nil {
+		ctr.endVec.Free(mp)
+		ctr.endVec = nil
+	}
+	ctr.endVecInBatch = false
 }
 
 // setPartVecsForWindows broadcasts the current partition's key across the rows
@@ -812,18 +1056,42 @@ func (ctr *container) setPartVecsForWindows(slot, length int, proc *process.Proc
 	return nil
 }
 
-func (ctr *container) evalVector(bat *batch.Batch, proc *process.Process) error {
+func (ctr *container) evalVector(bat *batch.Batch, proc *process.Process) (bool, error) {
 	if err := ctr.evalTsVector(bat, proc); err != nil {
-		return err
+		return false, err
+	}
+	if !ctr.filterNullTimeRows(bat) {
+		return false, nil
 	}
 	if err := ctr.evalAggVector(bat, proc); err != nil {
-		return err
+		return false, err
 	}
 	if err := ctr.evalPartVector(bat, proc); err != nil {
-		return err
+		return false, err
 	}
 	ctr.i++
-	return nil
+	return true, nil
+}
+
+func (ctr *container) filterNullTimeRows(bat *batch.Batch) bool {
+	ts := ctr.tsVec[ctr.i]
+	if !ts.HasNull() {
+		return true
+	}
+	if ts.AllNull() {
+		ts.CleanOnlyData()
+		return false
+	}
+
+	sels := make([]int64, 0, ts.Length()-ts.GetNulls().Count())
+	for i := 0; i < ts.Length(); i++ {
+		if !ts.IsNull(uint64(i)) {
+			sels = append(sels, int64(i))
+		}
+	}
+	ts.Shrink(sels, false)
+	bat.Shrink(sels, false)
+	return len(sels) > 0
 }
 
 func (ctr *container) evalPartVector(bat *batch.Batch, proc *process.Process) error {

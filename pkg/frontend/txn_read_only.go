@@ -29,9 +29,24 @@ import (
 
 func setTransactionAccessMode(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
 	mode := tree.ACCESS_MODE_NONE
+	var level string
 	for _, item := range stmt.CharacterList {
-		if !item.IsLevel {
+		if item.IsLevel && stmt.Session {
+			switch item.Isolation {
+			case tree.ISOLATION_LEVEL_REPEATABLE_READ:
+				level = "REPEATABLE-READ"
+			case tree.ISOLATION_LEVEL_READ_COMMITTED:
+				level = "READ-COMMITTED"
+			default:
+				level = ""
+			}
+		} else if !item.IsLevel {
 			mode = item.Access
+		}
+	}
+	if level != "" {
+		if err := setSystemVariable(ses, execCtx, "transaction_isolation", level, false); err != nil {
+			return err
 		}
 	}
 	if mode == tree.ACCESS_MODE_NONE {
@@ -308,6 +323,12 @@ func guardReadOnlyCommand(ctx context.Context, ses FeSession, stmt tree.Statemen
 	case *tree.Reset:
 		return nil
 	case *tree.CallStmt:
+		// The procedure runs in a separate transaction. A caller's rollback
+		// cannot undo its persistent writes. Read-only calls inherit the guard.
+		if client, ok := ses.(*Session); ok && !client.GetIsInternal() &&
+			client.GetTxnHandler().InMultiStmtTransactionMode() && !readOnlyTxn(client) {
+			return moerr.NewNotSupported(ctx, "CALL in a multi-statement transaction")
+		}
 		if !isIcebergBuiltinProcedure(st) {
 			return nil
 		}

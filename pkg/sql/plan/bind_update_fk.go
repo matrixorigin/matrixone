@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"fmt"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -48,6 +47,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 	selectNode *plan.Node,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	ignore bool,
 ) (int32, int32, *plan.Node, error) {
 	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
@@ -71,6 +71,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 			selectNodeTag,
 			oldColName2Idx,
 			newColName2Idx,
+			ignore,
 		)
 		if err != nil {
 			return 0, 0, nil, err
@@ -203,45 +204,62 @@ func (builder *QueryBuilder) updateMayDependOnForeignKeys(
 			continue
 		}
 		alias := dmlCtx.aliases[i]
-		if len(affectedUpdateChildFks(tableDef, alias, newColName2Idx)) > 0 {
-			return true, nil
+		dependent, err := builder.changesForeignKey(bindCtx, tableDef, func(name string) bool {
+			_, ok := newColName2Idx[alias+"."+name]
+			return ok
+		})
+		if err != nil || dependent {
+			return dependent, err
 		}
-		if tableDef == nil || len(tableDef.RefChildTbls) == 0 {
+	}
+	return false, nil
+}
+
+func (builder *QueryBuilder) changesForeignKey(bindCtx *BindContext, table *plan.TableDef, changed func(string) bool) (bool, error) {
+	if len(affectedChildKeys(table, changed)) > 0 {
+		return true, nil
+	}
+	if table == nil || len(table.RefChildTbls) == 0 {
+		return false, nil
+	}
+	return builder.changesReferencedKey(bindCtx, table, changed)
+}
+
+// Resolve references at the statement snapshot. A child referencing the PK
+// does not constrain unrelated secondary unique keys. Unknown parent column
+// IDs are conservatively treated as affected.
+func (builder *QueryBuilder) changesReferencedKey(bindCtx *BindContext, tableDef *plan.TableDef, changed func(string) bool) (bool, error) {
+	parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
+	for _, col := range tableDef.Cols {
+		parentColIDToName[col.ColId] = col.Name
+	}
+	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
+	for _, childTableID := range tableDef.RefChildTbls {
+		if childTableID == 0 {
+			childTableID = tableDef.TblId
+		}
+		if _, ok := visited[childTableID]; ok {
 			continue
 		}
+		visited[childTableID] = struct{}{}
 
-		parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
-		for _, col := range tableDef.Cols {
-			parentColIDToName[col.ColId] = col.Name
+		_, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
+		if err != nil {
+			return false, err
 		}
-		visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
-		for _, childTableID := range tableDef.RefChildTbls {
-			if childTableID == 0 {
-				childTableID = tableDef.TblId
-			}
-			if _, ok := visited[childTableID]; ok {
+		if childTableDef == nil {
+			return false, moerr.NewInternalErrorf(
+				builder.GetContext(), "foreign-key child table %d not found", childTableID)
+		}
+		for _, fk := range childTableDef.Fkeys {
+			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
+				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
+			if !referencesCurrentTable {
 				continue
 			}
-			visited[childTableID] = struct{}{}
-
-			_, childTableDef, err := builder.compCtx.ResolveById(childTableID, bindCtx.snapshot)
-			if err != nil {
-				return false, err
-			}
-			if childTableDef == nil {
-				return false, moerr.NewInternalErrorf(
-					builder.GetContext(), "foreign-key child table %d not found", childTableID)
-			}
-			for _, fk := range childTableDef.Fkeys {
-				referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
-					(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-				if !referencesCurrentTable {
-					continue
-				}
-				for _, parentColID := range fk.ForeignCols {
-					if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
-						return true, nil
-					}
+			for _, parentColID := range fk.ForeignCols {
+				if name, ok := parentColIDToName[parentColID]; !ok || changed(name) {
+					return true, nil
 				}
 			}
 		}
@@ -254,7 +272,14 @@ func affectedUpdateChildFks(
 	alias string,
 	newColName2Idx map[string]int32,
 ) []*plan.ForeignKeyDef {
-	if tableDef == nil {
+	return affectedChildKeys(tableDef, func(name string) bool {
+		_, ok := newColName2Idx[alias+"."+name]
+		return ok
+	})
+}
+
+func affectedChildKeys(tableDef *plan.TableDef, changed func(string) bool) []*plan.ForeignKeyDef {
+	if tableDef == nil || len(tableDef.Fkeys) == 0 {
 		return nil
 	}
 
@@ -266,13 +291,22 @@ func affectedUpdateChildFks(
 	affected := make([]*plan.ForeignKeyDef, 0, len(tableDef.Fkeys))
 	for _, fk := range tableDef.Fkeys {
 		for _, childColID := range fk.Cols {
-			if _, ok := newColName2Idx[alias+"."+colIDToName[childColID]]; ok {
+			if name, ok := colIDToName[childColID]; !ok || changed(name) {
 				affected = append(affected, fk)
 				break
 			}
 		}
 	}
 	return affected
+}
+
+// Neither planner can condition a child mutation on whether the
+// duplicate-key check actually accepted the parent row.
+func checkIgnoreUpdateAction(builder *QueryBuilder, fk *plan.ForeignKeyDef) error {
+	if fk.OnUpdate == plan.ForeignKeyDef_CASCADE || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL {
+		return moerr.NewNotSupported(builder.GetContext(), "UPDATE IGNORE of a referenced key with cascading actions")
+	}
+	return nil
 }
 
 type updateParentForeignKey struct {
@@ -289,6 +323,7 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 	selectNodeTag int32,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	ignore bool,
 ) (int32, int32, error) {
 	if tableDef == nil || len(tableDef.RefChildTbls) == 0 {
 		return lastNodeID, selectNodeTag, nil
@@ -330,6 +365,11 @@ func (builder *QueryBuilder) appendUpdateParentForeignKeyChecks(
 			}
 			for _, parentColID := range fk.ForeignCols {
 				if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
+					if ignore {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return 0, 0, err
+						}
+					}
 					affected = append(affected, updateParentForeignKey{
 						childObjRef:   childObjRef,
 						childTableDef: childTableDef,
@@ -999,10 +1039,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		case plan.ForeignKeyDef_SET_NULL:
 			col := childTableDef.Cols[childPos]
 			if col.Default != nil && !col.Default.NullAbility {
-				return moerr.NewConstraintViolation(
-					builder.GetContext(),
-					fmt.Sprintf("Column '%s' cannot be null", col.Name),
-				)
+				return moerr.NewBadNullError(builder.GetContext(), col.Name)
 			}
 			newChildExprs[childPos] = &plan.Expr{
 				Typ:  col.Typ,
@@ -1428,7 +1465,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 		}, nil
 	}
 
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return nil, err
 	}

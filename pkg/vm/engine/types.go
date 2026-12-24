@@ -213,6 +213,7 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		DefaultCharset:         tableDef.DefaultCharset,
 		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault),
 		Checks:                 tableDef.Checks,
+		NotEnforcedChecks:      tableDef.NotEnforcedChecks(),
 	}
 	propDef.Properties = append(
 		propDef.Properties,
@@ -266,9 +267,7 @@ func PlanColsToExeCols(planCols []*plan.ColDef) []TableDef {
 			alg = compress.Lz4
 		}
 		colTyp := col.GetTyp()
-		attrType := types.New(types.T(colTyp.GetId()), colTyp.GetWidth(), colTyp.GetScale())
-		attrType.SetEnumEncoding(colTyp.GetEnumEncoding())
-		attrType.SetEnumCollation(colTyp.GetEnumCollation())
+		attrType := vector.ProtoTypeToType(colTyp)
 		exeCols[i] = &AttributeDef{
 			Attr: Attribute{
 				Name:          col.GetOriginCaseName(),

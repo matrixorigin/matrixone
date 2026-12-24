@@ -42,11 +42,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -56,10 +58,144 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+type partitionRedefinitionService struct {
+	partitionservice.PartitionService
+	redefine func(context.Context, uint64, *tree.PartitionOption, client.TxnOperator) error
+}
+
+func (s partitionRedefinitionService) Enabled() bool { return true }
+
+func (s partitionRedefinitionService) Redefine(
+	ctx context.Context, tableID uint64, option *tree.PartitionOption, txn client.TxnOperator,
+) error {
+	return s.redefine(ctx, tableID, option, txn)
+}
+
+func TestAlterPartitionRedefinitionLocks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    string
+		lockError error
+		want      []string
+	}{
+		{name: "success", want: []string{"database", "catalog table", "resolve source", "source", "redefine"}},
+		{name: "database retry", failAt: "database", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database"}},
+		{name: "catalog table retry", failAt: "catalog table", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database", "catalog table"}},
+		{name: "source retry", failAt: "source", lockError: moerr.NewTxnNeedRetryNoCtx(), want: []string{"database", "catalog table", "resolve source", "source"}},
+		{name: "other lock error", failAt: "catalog table", lockError: errors.New("catalog lock failed"), want: []string{"database", "catalog table"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			_, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
+			proc.Base.TxnOperator = txnOp
+			eng := mock_frontend.NewMockEngine(ctrl)
+			source := mock_frontend.NewMockRelation(ctrl)
+			const dbName, tableName, tableID = "db", "h", uint64(42)
+			var steps []string
+			takeLock := func(step string) error {
+				steps = append(steps, step)
+				if tc.failAt == step {
+					return tc.lockError
+				}
+				return nil
+			}
+			if tc.failAt != "database" && tc.failAt != "catalog table" {
+				eng.EXPECT().GetRelationById(gomock.Any(), txnOp, tableID).
+					DoAndReturn(func(context.Context, client.TxnOperator, uint64) (string, string, engine.Relation, error) {
+						steps = append(steps, "resolve source")
+						return dbName, tableName, source, nil
+					})
+			}
+			proc.Base.PartitionService = partitionRedefinitionService{
+				redefine: func(_ context.Context, id uint64, option *tree.PartitionOption, op client.TxnOperator) error {
+					steps = append(steps, "redefine")
+					require.Equal(t, tableID, id)
+					require.Equal(t, uint64(4), option.PartBy.Num)
+					require.Same(t, txnOp, op)
+					return nil
+				},
+			}
+			stubs := gostub.New()
+			defer stubs.Reset()
+			stubs.Stub(&lockMoDatabase, func(_ *Compile, db string, mode lock.LockMode) error {
+				require.Equal(t, dbName, db)
+				require.Equal(t, lock.LockMode_Shared, mode)
+				return takeLock("database")
+			})
+			stubs.Stub(&lockMoTable, func(_ *Compile, db, table string, mode lock.LockMode) error {
+				require.Equal(t, dbName, db)
+				require.Equal(t, tableName, table)
+				require.Equal(t, lock.LockMode_Exclusive, mode)
+				return takeLock("catalog table")
+			})
+			stubs.Stub(&lockTable, func(_ context.Context, _ engine.Engine, _ *process.Process, rel engine.Relation, db string, defChanged bool) error {
+				require.Equal(t, dbName, db)
+				require.Same(t, source, rel)
+				require.True(t, defChanged)
+				return takeLock("source")
+			})
+			qry := &plan2.AlterTable{
+				Database:       dbName,
+				TableDef:       &plan2.TableDef{Name: tableName, TblId: tableID, FeatureFlag: features.Partitioned},
+				RawSQL:         "alter table h partition by hash(id) partitions 4",
+				AlterPartition: &plan2.AlterPartitionOption{AlterType: plan2.AlterPartitionType_RedefinePartitionTables},
+			}
+			scope := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				DdlType:    plan2.DataDefinition_ALTER_TABLE,
+				Definition: &plan2.DataDefinition_AlterTable{AlterTable: qry},
+			}}}}
+			err := scope.AlterTable(&Compile{proc: proc, e: eng})
+			require.Equal(t, tc.want, steps)
+			if moerr.IsMoErrCode(tc.lockError, moerr.ErrTxnNeedRetry) {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			} else {
+				require.ErrorIs(t, err, tc.lockError)
+			}
+		})
+	}
+}
+
 func TestShouldEnableAlterCopyPipelineFlush(t *testing.T) {
 	assert.False(t, shouldEnableAlterCopyPipelineFlush(nil))
 	assert.False(t, shouldEnableAlterCopyPipelineFlush(&plan2.AlterCopyOpt{SkipPkDedup: false}))
 	assert.True(t, shouldEnableAlterCopyPipelineFlush(&plan2.AlterCopyOpt{SkipPkDedup: true}))
+}
+
+func TestAlterCopyTargetTableName(t *testing.T) {
+	query := &plan2.AlterTable{
+		TableDef: &plan2.TableDef{Name: "source"},
+		Actions: []*plan2.AlterTable_Action{
+			{Action: &plan2.AlterTable_Action_AlterName{
+				AlterName: &plan2.AlterTableName{OldName: "source", NewName: "first"},
+			}},
+			{Action: &plan2.AlterTable_Action_AlterName{
+				AlterName: &plan2.AlterTableName{OldName: "source", NewName: "final"},
+			}},
+		},
+	}
+	require.Equal(t, "final", alterCopyTargetTableName(query))
+	query.Actions = nil
+	require.Equal(t, "source", alterCopyTargetTableName(query))
+}
+
+func TestStripPartitionAlterInplaceRenames(t *testing.T) {
+	renameOpt := tree.NewAlterOptionTableName(tree.NewUnresolvedObjectName("", "p2"))
+	checkOpt := &tree.AlterOptionAlterCheck{Name: tree.Identifier("c"), Enforce: true}
+	algOpt := &tree.AlterOptionAlgorithm{Type: "INPLACE"}
+	lockOpt := &tree.AlterOptionLock{Type: "DEFAULT"}
+
+	rem, exec := stripPartitionAlterInplaceRenames([]tree.AlterTableOption{renameOpt})
+	require.Empty(t, rem)
+	require.False(t, exec)
+
+	rem, exec = stripPartitionAlterInplaceRenames([]tree.AlterTableOption{algOpt, renameOpt, lockOpt})
+	require.Len(t, rem, 2)
+	require.False(t, exec)
+
+	rem, exec = stripPartitionAlterInplaceRenames([]tree.AlterTableOption{checkOpt, renameOpt, algOpt})
+	require.Equal(t, []tree.AlterTableOption{checkOpt, algOpt}, rem)
+	require.True(t, exec)
 }
 
 func TestShouldUseFixedAlterCopySnapshot(t *testing.T) {
@@ -609,6 +745,160 @@ func (w alterCopyAutoIncrEpochWorkspace) SupportsAutoIncrEpochFence() bool {
 	return w.supported
 }
 
+func TestDeleteAutoIncrementCompileReuse(t *testing.T) {
+	c := allocateNewCompile(newIssue27261Process(t))
+	opt := executor.StatementOption{}.WithKeepAutoIncrement(42, 7)
+	c.keepAutoIncrement, c.keepAutoIncrementEpoch = opt.KeepAutoIncrement()
+	require.Equal(t, uint64(42), c.keepAutoIncrement)
+	require.Equal(t, uint32(7), c.keepAutoIncrementEpoch)
+	pool := &singleCompilePool{}
+	c.releaseToPool(pool)
+	next := allocateNewCompileFromPool(newIssue27261Process(t), pool)
+	defer next.Release()
+	require.Same(t, c, next)
+	require.Zero(t, next.keepAutoIncrement)
+	require.Zero(t, next.keepAutoIncrementEpoch)
+}
+
+func TestAppendAlterAutoIncrementReqsRespectsMax(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `resolved_db`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{140}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	tableDef := &plan.TableDef{
+		TblId: 7,
+		Name:  "dept",
+		Cols: []*plan.ColDef{{
+			Name: "id",
+			Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+		}},
+	}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		incrservice.WithAutoIncrementEpoch(c.proc.Ctx, 1, c.proc.GetTxnOperator()),
+		tableDef.TblId,
+		"id",
+		uint64(140),
+		c.proc.GetTxnOperator(),
+	).Return(nil)
+	autoSvc.EXPECT().DiscardOffsetReset(
+		gomock.Any(),
+		tableDef.TblId,
+		c.proc.GetTxnOperator(),
+	).Return(nil)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	var reqs []*api.AlterTableReq
+	require.NoError(t, c.appendAlterAutoIncrementReqs(
+		"resolved_db", tableDef, tableDef, 6, tableDef.TblId, 99, cleanup, &reqs,
+	))
+	require.Equal(t, []string{maxSQL}, spyExec.executedSQLs)
+	require.Len(t, reqs, 1)
+	require.Equal(t, uint64(6), reqs[0].GetDbId())
+	require.Equal(t, tableDef.TblId, reqs[0].GetTableId())
+	require.Equal(t, uint64(140), reqs[0].GetUpdateAutoIncrement().GetOffset())
+	require.Zero(t, reqs[0].GetUpdateAutoIncrement().GetEpoch(),
+		"disttae must assign the actual next catalog epoch when applying the request")
+	require.Zero(t, resultMP.CurrNB(), "the internal MAX result must be closed")
+
+	statementErr := errors.New("later ALTER step failed")
+	cleanup.finish(&statementErr)
+	require.ErrorContains(t, statementErr, "later ALTER step failed")
+}
+
+func TestAppendAlterAutoIncrementReqsRejectsLegacyTNBeforeQuery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	spyExec := &alterCopyInsertSpyExecutor{}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	legacyTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	legacyTxn.EXPECT().GetWorkspace().Return(alterCopyAutoIncrEpochWorkspace{})
+	c.proc.Base.TxnOperator = legacyTxn
+	tableDef := &plan.TableDef{Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+	}}}
+
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, 7, 99, newAlterCopyAutoIncrementCleanup(c), &reqs,
+	)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
+	require.Empty(t, spyExec.executedSQLs)
+	require.Empty(t, reqs)
+}
+
+func TestAppendAlterAutoIncrementReqsDiscardsResetAfterCancellation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	ctx, cancel := context.WithCancel(c.proc.Ctx)
+	defer cancel()
+	c.proc.Ctx = ctx
+	c.proc.ReplaceTopCtx(ctx)
+	tableDef := &plan.TableDef{TblId: 7, Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+	}}}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		incrservice.WithAutoIncrementEpoch(ctx, 1, c.proc.GetTxnOperator()), tableDef.TblId, "id", uint64(99), c.proc.GetTxnOperator(),
+	).DoAndReturn(func(context.Context, uint64, string, uint64, client.TxnOperator) error {
+		cancel()
+		return nil
+	})
+	autoSvc.EXPECT().DiscardOffsetReset(
+		gomock.Any(), tableDef.TblId, c.proc.GetTxnOperator(),
+	).Return(nil)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, tableDef.TblId, 99, cleanup, &reqs,
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, reqs)
+	cleanup.finish(&err)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, resultMP.CurrNB())
+}
+
+func TestAppendAlterAutoIncrementReqsRejectsNarrowedOverflow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{0}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	tableDef := &plan.TableDef{TblId: 7, Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint8), AutoIncr: true},
+	}}}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+	).Times(0)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, tableDef.TblId, 300,
+		newAlterCopyAutoIncrementCleanup(c), &reqs,
+	)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+	require.Empty(t, reqs)
+	require.Zero(t, resultMP.CurrNB())
+}
+
 func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
@@ -652,7 +942,7 @@ func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testi
 
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-		"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
+		"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
 	))
 	require.Equal(t, []string{sourceOffsetSQL, reusedMaxSQL, renamedMaxSQL}, spyExec.executedSQLs)
 	require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
@@ -678,7 +968,7 @@ func TestReconcileAlterCopyAutoIncrementRejectsLegacyTN(t *testing.T) {
 	}}}
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef,
+		"test", nil, nil, copyDef,
 		mock_frontend.NewMockRelation(ctrl),
 		newAlterCopyAutoIncrementCleanup(c),
 	)
@@ -686,7 +976,7 @@ func TestReconcileAlterCopyAutoIncrementRejectsLegacyTN(t *testing.T) {
 	require.Empty(t, spyExec.executedSQLs)
 }
 
-func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t *testing.T) {
+func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndHandlesNarrowedReservation(t *testing.T) {
 	t.Run("hidden only", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		spyExec := &alterCopyInsertSpyExecutor{}
@@ -705,7 +995,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-			"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		))
 		require.Empty(t, spyExec.executedSQLs)
 	})
@@ -729,14 +1019,46 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		copyRel := mock_frontend.NewMockRelation(ctrl)
 		copyRel.EXPECT().GetTableID(gomock.Any()).Return(copyDef.TblId).AnyTimes()
 		autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
-		autoSvc.EXPECT().SetOffset(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		err := c.reconcileAlterCopyAutoIncrement(
-			"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
 		require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
+	})
+
+	t.Run("empty narrow source retains requested offset", func(t *testing.T) {
+		for _, typ := range []types.T{types.T_int8, types.T_uint8} {
+			t.Run(typ.String(), func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				resultMP := mpool.MustNewZero()
+				sourceOffsetSQL := "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 1"
+				maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+				spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+					sourceOffsetSQL: newTableCloneOffsetResult(t, resultMP, 0, 0),
+					maxSQL:          newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{0}),
+				}}
+				c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+				srcDef := &plan.TableDef{TblId: 1, Cols: []*plan.ColDef{{
+					ColId: 10, Name: "id", Typ: plan.Type{Id: int32(typ), AutoIncr: true},
+				}}}
+				copyDef := &plan.TableDef{TblId: 2, Name: "dept_copy", AutoIncrOffset: 19, Cols: []*plan.ColDef{{
+					ColId: 10, Name: "id", Typ: plan.Type{Id: int32(typ), AutoIncr: true},
+				}}}
+				copyRel := mock_frontend.NewMockRelation(ctrl)
+				copyRel.EXPECT().GetTableID(gomock.Any()).Return(copyDef.TblId).AnyTimes()
+				autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+				autoSvc.EXPECT().SetOffset(c.proc.Ctx, copyDef.TblId, "id", uint64(19), c.proc.GetTxnOperator())
+				setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+				require.NoError(t, c.reconcileAlterCopyAutoIncrement(
+					"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel,
+					newAlterCopyAutoIncrementCleanup(c),
+				))
+				require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
+			})
+		}
 	})
 }
 
@@ -773,7 +1095,7 @@ func TestReconcileAlterCopyAutoIncrementStopsAfterCancellation(t *testing.T) {
 	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+		"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 	)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []string{firstMaxSQL}, spyExec.executedSQLs)
@@ -1478,7 +1800,7 @@ func TestPrecheckAlterCopyPkDedupRejectsNull(t *testing.T) {
 	opt, err := c.precheckAlterCopyPkDedup("test", "dept", alterTable)
 	require.Error(t, err)
 	require.Nil(t, opt)
-	assert.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	assert.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	assert.False(t, alterTable.Options.SkipPkDedup)
 	assert.Equal(t, []string{alterCopyTestPkNullCheckSQL}, spyExec.executedSQLs)
 }
@@ -2964,4 +3286,432 @@ func TestCloneIncomingGeneratedForeignKeysByScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInplaceRenameColumnTrackerReorderedChainedAndUnicode(t *testing.T) {
+	def := &plan2.TableDef{
+		Cols: []*plan2.ColDef{
+			{ColId: 99, Seqnum: 9, Name: "x", Typ: plan2.Type{Id: int32(types.T_int32)}},
+			{ColId: 7, Seqnum: 3, Name: "id", Typ: plan2.Type{Id: int32(types.T_uint64), AutoIncr: true}},
+			{ColId: 8, Seqnum: 5, Name: "v", Typ: plan2.Type{Id: int32(types.T_int32)}},
+		},
+	}
+
+	t.Run("chained rename tracks logical slot across clauses", func(t *testing.T) {
+		tracker := newInplaceRenameColumnTracker(def)
+		idx, auto := tracker.apply("ID", "a")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+
+		idx, auto = tracker.apply("A", "b")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+
+		// Renaming an obsolete name must not match.
+		idx, auto = tracker.apply("id", "c")
+		require.False(t, auto)
+		require.Equal(t, -1, idx)
+	})
+
+	t.Run("non-auto swap before auto rename preserves identity", func(t *testing.T) {
+		tracker := newInplaceRenameColumnTracker(def)
+		idx, auto := tracker.apply("v", "v2")
+		require.False(t, auto)
+		require.Equal(t, 2, idx)
+
+		idx, auto = tracker.apply("id", "v")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+
+		idx, auto = tracker.apply("v", "k")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+	})
+
+	t.Run("unicode dotted I normalization", func(t *testing.T) {
+		uDef := &plan2.TableDef{
+			Cols: []*plan2.ColDef{
+				{ColId: 1, Seqnum: 4, Name: "pad", Typ: plan2.Type{Id: int32(types.T_int32)}},
+				{ColId: 2, Seqnum: 1, Name: "id", Typ: plan2.Type{Id: int32(types.T_uint64), AutoIncr: true}},
+			},
+		}
+		tracker := newInplaceRenameColumnTracker(uDef)
+		idx, auto := tracker.apply("İD", "NewİD")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+
+		idx, auto = tracker.apply("NEWİD", "final_id")
+		require.True(t, auto)
+		require.Equal(t, 1, idx)
+	})
+}
+
+type recordingRenameIncrService struct {
+	incrservice.AutoIncrementService
+	calls []struct {
+		ctx      context.Context
+		tableID  uint64
+		oldName  string
+		newName  string
+		colIndex int
+	}
+	setOffsetCalls []struct {
+		ctx     context.Context
+		tableID uint64
+		colName string
+		offset  uint64
+	}
+}
+
+func (s *recordingRenameIncrService) RenameColumn(
+	ctx context.Context,
+	tableID uint64,
+	oldName, newName string,
+	colIndex int,
+	_ client.TxnOperator,
+) error {
+	s.calls = append(s.calls, struct {
+		ctx      context.Context
+		tableID  uint64
+		oldName  string
+		newName  string
+		colIndex int
+	}{ctx: ctx, tableID: tableID, oldName: oldName, newName: newName, colIndex: colIndex})
+	return nil
+}
+
+func (s *recordingRenameIncrService) SetOffset(
+	ctx context.Context,
+	tableID uint64,
+	colName string,
+	offset uint64,
+	_ client.TxnOperator,
+) error {
+	s.setOffsetCalls = append(s.setOffsetCalls, struct {
+		ctx     context.Context
+		tableID uint64
+		colName string
+		offset  uint64
+	}{ctx: ctx, tableID: tableID, colName: colName, offset: offset})
+	return nil
+}
+
+func (s *recordingRenameIncrService) DiscardOffsetReset(
+	_ context.Context,
+	_ uint64,
+	_ client.TxnOperator,
+) error {
+	return nil
+}
+
+func TestAlterTableInplaceRenameColumnUsesLogicalIndexAndPhysicalSeqnum(t *testing.T) {
+	const sid = "test-alter-inplace-rename-slot"
+	moruntime.RunTest(sid, func(_ moruntime.Runtime) {
+		ctrl := gomock.NewController(t)
+		proc := testutil.NewProcess(t)
+		lockSvc := mock_lock.NewMockLockService(ctrl)
+		lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: sid}).AnyTimes()
+		proc.Base.LockService = lockSvc
+		require.Equal(t, sid, proc.GetService())
+
+		rec := &recordingRenameIncrService{}
+		setTestAutoIncrementService(t, sid, rec)
+
+		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+		txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+		proc.Base.TxnOperator = txnOp
+
+		eng := mock_frontend.NewMockEngine(ctrl)
+		db := mock_frontend.NewMockDatabase(ctrl)
+		rel := mock_frontend.NewMockRelation(ctrl)
+		eng.EXPECT().Database(gomock.Any(), "db1", txnOp).Return(db, nil)
+		db.EXPECT().GetDatabaseId(gomock.Any()).Return("11")
+		db.EXPECT().Relation(gomock.Any(), "t1", nil).Return(rel, nil)
+		rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(42)).AnyTimes()
+		rel.EXPECT().GetDBID(gomock.Any()).Return(uint64(11)).AnyTimes()
+		rel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).AnyTimes()
+
+		origDef := &plan2.TableDef{
+			TblId:  42,
+			DbName: "db1",
+			Name:   "t1",
+			Cols: []*plan2.ColDef{
+				{ColId: 99, Seqnum: 9, Name: "x", OriginName: "x", Typ: plan2.Type{Id: int32(types.T_int32)}},
+				{ColId: 7, Seqnum: 3, Name: "id", OriginName: "id", Primary: true, Typ: plan2.Type{Id: int32(types.T_uint64), AutoIncr: true}},
+			},
+			Pkey: &plan2.PrimaryKeyDef{PkeyColName: "id", Cols: []uint64{7}, Names: []string{"id"}},
+		}
+		copyDef := plan.DeepCopyTableDef(origDef, true)
+		copyDef.Cols[1].Name = "b"
+		copyDef.Cols[1].OriginName = "b"
+		copyDef.Pkey.PkeyColName = "b"
+		copyDef.Pkey.Names = []string{"b"}
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(origDef).AnyTimes()
+
+		var capturedReqs []*api.AlterTableReq
+		rel.EXPECT().AlterTable(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+				capturedReqs = append(capturedReqs, reqs...)
+				return nil
+			},
+		)
+
+		c := &Compile{
+			e:    eng,
+			proc: proc,
+			db:   "db1",
+		}
+		sc := &Scope{
+			Plan: &plan2.Plan{
+				Plan: &plan2.Plan_Ddl{
+					Ddl: &plan2.DataDefinition{
+						DdlType: plan2.DataDefinition_ALTER_TABLE,
+						Definition: &plan2.DataDefinition_AlterTable{
+							AlterTable: &plan2.AlterTable{
+								Database:      "db1",
+								TableDef:      origDef,
+								CopyTableDef:  copyDef,
+								AlgorithmType: plan2.AlterTable_INPLACE,
+								Actions: []*plan2.AlterTable_Action{
+									{
+										Action: &plan2.AlterTable_Action_AlterRenameColumn{
+											AlterRenameColumn: &plan2.AlterRenameColumn{
+												OldName:     "id",
+												NewName:     "a",
+												SequenceNum: 3,
+											},
+										},
+									},
+									{
+										Action: &plan2.AlterTable_Action_AlterRenameColumn{
+											AlterRenameColumn: &plan2.AlterRenameColumn{
+												OldName:     "a",
+												NewName:     "b",
+												SequenceNum: 3,
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		require.NoError(t, sc.AlterTableInplace(c))
+
+		// Allocator must receive logical slot 1 and advancing catalog epochs (1, 2) for BOTH chained renames.
+		wantCtx1 := incrservice.WithAutoIncrementRenameEpoch(proc.Ctx, 0, 1, txnOp)
+		wantCtx2 := incrservice.WithAutoIncrementRenameEpoch(proc.Ctx, 1, 2, txnOp)
+		require.Len(t, rec.calls, 2)
+		require.Equal(t, wantCtx1, rec.calls[0].ctx)
+		require.Equal(t, uint64(42), rec.calls[0].tableID)
+		require.Equal(t, "id", rec.calls[0].oldName)
+		require.Equal(t, "a", rec.calls[0].newName)
+		require.Equal(t, 1, rec.calls[0].colIndex)
+		require.Equal(t, wantCtx2, rec.calls[1].ctx)
+		require.Equal(t, uint64(42), rec.calls[1].tableID)
+		require.Equal(t, "a", rec.calls[1].oldName)
+		require.Equal(t, "b", rec.calls[1].newName)
+		require.Equal(t, 1, rec.calls[1].colIndex)
+
+		// TAE requests must retain physical Seqnum=3.
+		var taeRenames []*api.AlterTableReq_RenameCol
+		for _, req := range capturedReqs {
+			if req.Kind == api.AlterKind_RenameColumn {
+				taeRenames = append(taeRenames, req.Operation.(*api.AlterTableReq_RenameCol))
+			}
+		}
+		require.Len(t, taeRenames, 2)
+		require.Equal(t, "id", taeRenames[0].RenameCol.OldName)
+		require.Equal(t, "a", taeRenames[0].RenameCol.NewName)
+		require.Equal(t, uint32(3), taeRenames[0].RenameCol.SequenceNum)
+		require.Equal(t, "a", taeRenames[1].RenameCol.OldName)
+		require.Equal(t, "b", taeRenames[1].RenameCol.NewName)
+		require.Equal(t, uint32(3), taeRenames[1].RenameCol.SequenceNum)
+	})
+}
+
+func TestAlterTableInplaceRenameColumnPassesAutoIncrementEpoch(t *testing.T) {
+	t.Run("standalone_rename_uses_table_def_epoch", func(t *testing.T) {
+		const sid = "test-alter-inplace-rename-epoch-standalone"
+		moruntime.RunTest(sid, func(_ moruntime.Runtime) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			lockSvc := mock_lock.NewMockLockService(ctrl)
+			lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: sid}).AnyTimes()
+			proc.Base.LockService = lockSvc
+
+			rec := &recordingRenameIncrService{}
+			setTestAutoIncrementService(t, sid, rec)
+
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte("txn-rename-epoch-5")}).AnyTimes()
+			proc.Base.TxnOperator = txnOp
+
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "db1", txnOp).Return(db, nil)
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return("11")
+			db.EXPECT().Relation(gomock.Any(), "t1", nil).Return(rel, nil)
+			rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(42)).AnyTimes()
+			rel.EXPECT().GetDBID(gomock.Any()).Return(uint64(11)).AnyTimes()
+			rel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).AnyTimes()
+
+			origDef := &plan2.TableDef{
+				TblId:         42,
+				DbName:        "db1",
+				Name:          "t1",
+				AutoIncrEpoch: 5,
+				Cols: []*plan2.ColDef{
+					{ColId: 7, Seqnum: 0, Name: "id", OriginName: "id", Primary: true, Typ: plan2.Type{Id: int32(types.T_uint64), AutoIncr: true}},
+				},
+				Pkey: &plan2.PrimaryKeyDef{PkeyColName: "id", Cols: []uint64{7}, Names: []string{"id"}},
+			}
+			copyDef := plan.DeepCopyTableDef(origDef, true)
+			copyDef.Cols[0].Name = "b"
+			copyDef.Cols[0].OriginName = "b"
+			copyDef.Pkey.PkeyColName = "b"
+			copyDef.Pkey.Names = []string{"b"}
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(origDef).AnyTimes()
+			rel.EXPECT().AlterTable(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+
+			c := &Compile{e: eng, proc: proc, db: "db1"}
+			sc := &Scope{
+				Plan: &plan2.Plan{
+					Plan: &plan2.Plan_Ddl{
+						Ddl: &plan2.DataDefinition{
+							DdlType: plan2.DataDefinition_ALTER_TABLE,
+							Definition: &plan2.DataDefinition_AlterTable{
+								AlterTable: &plan2.AlterTable{
+									Database:      "db1",
+									TableDef:      origDef,
+									CopyTableDef:  copyDef,
+									AlgorithmType: plan2.AlterTable_INPLACE,
+									Actions: []*plan2.AlterTable_Action{
+										{Action: &plan2.AlterTable_Action_AlterRenameColumn{
+											AlterRenameColumn: &plan2.AlterRenameColumn{OldName: "id", NewName: "a", SequenceNum: 0},
+										}},
+										{Action: &plan2.AlterTable_Action_AlterRenameColumn{
+											AlterRenameColumn: &plan2.AlterRenameColumn{OldName: "a", NewName: "b", SequenceNum: 0},
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+
+			require.NoError(t, sc.AlterTableInplace(c))
+			require.Len(t, rec.calls, 2)
+			require.Equal(t, incrservice.WithAutoIncrementRenameEpoch(proc.Ctx, 5, 6, txnOp), rec.calls[0].ctx)
+			require.Equal(t, incrservice.WithAutoIncrementRenameEpoch(proc.Ctx, 6, 7, txnOp), rec.calls[1].ctx)
+		})
+	})
+
+	t.Run("rename_after_alter_auto_increment_advances_epoch", func(t *testing.T) {
+		const sid = "test-alter-inplace-rename-epoch-after-reset"
+		moruntime.RunTest(sid, func(rt moruntime.Runtime) {
+			ctrl := gomock.NewController(t)
+			resultMP := mpool.MustNewZero()
+			maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `db1`.`t1`"
+			spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+				maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{10}),
+			}}
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spyExec)
+
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.Buf = buffer.New()
+			proc.Base.SessionInfo.TimeZone = time.Local
+			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+			proc.Ctx = ctx
+			proc.ReplaceTopCtx(ctx)
+			lockSvc := mock_lock.NewMockLockService(ctrl)
+			lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: sid}).AnyTimes()
+			proc.Base.LockService = lockSvc
+
+			rec := &recordingRenameIncrService{}
+			setTestAutoIncrementService(t, sid, rec)
+
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte("txn-reset-then-rename")}).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(alterCopyAutoIncrEpochWorkspace{
+				Workspace: &Ws{},
+				supported: true,
+			}).AnyTimes()
+			proc.Base.TxnOperator = txnOp
+
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "db1", txnOp).Return(db, nil)
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return("11")
+			db.EXPECT().Relation(gomock.Any(), "t1", nil).Return(rel, nil)
+			rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(42)).AnyTimes()
+			rel.EXPECT().GetDBID(gomock.Any()).Return(uint64(11)).AnyTimes()
+			rel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).AnyTimes()
+
+			origDef := &plan2.TableDef{
+				TblId:         42,
+				DbName:        "db1",
+				Name:          "t1",
+				AutoIncrEpoch: 5,
+				Cols: []*plan2.ColDef{
+					{ColId: 7, Seqnum: 0, Name: "id", OriginName: "id", Primary: true, Typ: plan2.Type{Id: int32(types.T_uint64), AutoIncr: true}},
+				},
+				Pkey: &plan2.PrimaryKeyDef{PkeyColName: "id", Cols: []uint64{7}, Names: []string{"id"}},
+			}
+			copyDef := plan.DeepCopyTableDef(origDef, true)
+			copyDef.Cols[0].Name = "a"
+			copyDef.Cols[0].OriginName = "a"
+			copyDef.Pkey.PkeyColName = "a"
+			copyDef.Pkey.Names = []string{"a"}
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(origDef).AnyTimes()
+			rel.EXPECT().AlterTable(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+
+			c := NewCompile("db1", "db1", "alter table t1 auto_increment = 5000, rename column id to a", "", "", eng, proc, nil, false, nil, time.Now())
+			sc := &Scope{
+				Plan: &plan2.Plan{
+					Plan: &plan2.Plan_Ddl{
+						Ddl: &plan2.DataDefinition{
+							DdlType: plan2.DataDefinition_ALTER_TABLE,
+							Definition: &plan2.DataDefinition_AlterTable{
+								AlterTable: &plan2.AlterTable{
+									Database:      "db1",
+									TableDef:      origDef,
+									CopyTableDef:  copyDef,
+									AlgorithmType: plan2.AlterTable_INPLACE,
+									Actions: []*plan2.AlterTable_Action{
+										{Action: &plan2.AlterTable_Action_AlterAutoIncrement{
+											AlterAutoIncrement: &plan2.AlterTableAutoIncrement{NewOffset: 4999},
+										}},
+										{Action: &plan2.AlterTable_Action_AlterRenameColumn{
+											AlterRenameColumn: &plan2.AlterRenameColumn{OldName: "id", NewName: "a", SequenceNum: 0},
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			c.pn = sc.Plan
+
+			require.NoError(t, sc.AlterTableInplace(c))
+			wantResetCtx := incrservice.WithAutoIncrementEpoch(proc.Ctx, 6, txnOp)
+			wantRenameCtx := incrservice.WithAutoIncrementRenameEpoch(proc.Ctx, 6, 7, txnOp)
+			require.Len(t, rec.setOffsetCalls, 1)
+			require.Equal(t, wantResetCtx, rec.setOffsetCalls[0].ctx)
+			require.Equal(t, "a", rec.setOffsetCalls[0].colName)
+			require.Equal(t, uint64(4999), rec.setOffsetCalls[0].offset)
+			require.Len(t, rec.calls, 1)
+			require.Equal(t, wantRenameCtx, rec.calls[0].ctx)
+			require.Equal(t, "id", rec.calls[0].oldName)
+			require.Equal(t, "a", rec.calls[0].newName)
+			require.Zero(t, resultMP.CurrNB())
+		})
+	})
 }

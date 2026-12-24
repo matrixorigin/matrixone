@@ -36,10 +36,9 @@ var (
 )
 
 type tableLockHolder struct {
-	tableKeys  map[uint64]*cowSlice
-	tableBinds map[uint64]pb.LockTable
-	// A transaction must not mix proxy representatives and direct ownership for a table.
-	proxyOwnerOnly map[uint64]bool
+	tableKeys   map[uint64]*cowSlice
+	tableBinds  map[uint64]pb.LockTable
+	proxyRoutes map[uint64]proxyRoute
 	// uncertainLockKeys contains rows recorded only because a remote Lock
 	// response failed. They remain in tableKeys for conservative cleanup, but
 	// do not prove that this transaction holds the row for deadlock detection.
@@ -50,6 +49,7 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
+	proxyShared  bool   // the owner holds one shared row for multiple source transactions
 	attempts     uint32 // remote attempts not known to have been rejected
 	ownerChanged bool   // settle pending requests before deciding whether to fence
 	bind         pb.LockTable
@@ -84,6 +84,10 @@ type activeTxn struct {
 	proxyWaits     []*sharedOps
 	remoteInFlight int
 	remoteIdle     chan struct{}
+	// Passive promotion waits pin the generation without changing its grants.
+	handoffWaiters int
+	handoffStop    chan struct{}
+	remoteDrained  chan struct{}
 	remoteCutoffs  map[*remoteLockTable]int64
 
 	// test-only hook: called before lockAdded; return non-nil to abort
@@ -390,6 +394,46 @@ func (txn *activeTxn) fenceReplacedLockTableLocked(bind pb.LockTable, table lock
 	return false
 }
 
+// markProxyShared is called while txn is locked, before another goroutine can
+// authorize cleanup of the owner-side row.
+func (txn *activeTxn) markProxyShared(bind pb.LockTable) {
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	if intent.proxyShared {
+		return
+	}
+	intent.proxyShared = true
+	h.tableBindIntents[bind.Table] = intent
+}
+
+func (txn *activeTxn) representsReaders() bool {
+	for _, h := range txn.lockHolders {
+		for _, intent := range h.tableBindIntents {
+			if intent.proxyShared {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (txn *activeTxn) proxySharedBinds() []pb.LockTable {
+	var binds []pb.LockTable
+	for _, h := range txn.lockHolders {
+		for table, intent := range h.tableBindIntents {
+			if !intent.proxyShared {
+				continue
+			}
+			if bind, ok := h.tableBinds[table]; ok {
+				binds = append(binds, bind)
+			} else {
+				binds = append(binds, intent.bind)
+			}
+		}
+	}
+	return binds
+}
+
 func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable, table lockTable) bool {
 	h := txn.getHoldLocksLocked(bind.Group)
 	if _, ok := h.tableBindIntents[bind.Table]; ok {
@@ -661,6 +705,11 @@ func (txn *activeTxn) closeWithContextInternal(
 				ants.Submit(fn(table, cs, l))
 			} else {
 				fn(table, cs, l)()
+				if _, busy := firstErr.(proxyReleaseBusy); busy && !release {
+					// Leave the contended table in the ledger and let the service
+					// wait with closure admission held but txn.Lock released.
+					return firstErr
+				}
 			}
 		}
 	}
@@ -746,14 +795,14 @@ func (txn *activeTxn) removeClosedLockTable(
 // The caller holds txn.Lock. A closer that races a sent request keeps this
 // generation registered and waits for the callback to finish recording it.
 func (txn *activeTxn) joinRemoteLocksLocked(ctx context.Context) error {
-	txn.closing.Store(true)
-	if txn.remoteInFlight == 0 {
+	txn.beginClosingLocked()
+	if !txn.hasPendingRemoteWork() {
 		return nil
 	}
-	if txn.remoteIdle == nil {
-		txn.remoteIdle = make(chan struct{})
+	if txn.remoteDrained == nil {
+		txn.remoteDrained = make(chan struct{})
 	}
-	idle := txn.remoteIdle
+	idle := txn.remoteDrained
 	txn.Unlock()
 	var err error
 	select {
@@ -763,6 +812,60 @@ func (txn *activeTxn) joinRemoteLocksLocked(ctx context.Context) error {
 	}
 	txn.Lock()
 	return err
+}
+
+// All of these counters and channels are protected by txn.Lock.
+func (txn *activeTxn) hasPendingRemoteWork() bool {
+	return txn.remoteInFlight != 0 || txn.handoffWaiters != 0
+}
+
+func (txn *activeTxn) beginClosingLocked() {
+	txn.closing.Store(true)
+	txn.stopHandoffWaitsLocked()
+}
+
+func (txn *activeTxn) markDeadlockLocked() {
+	txn.deadlockFound = true
+	txn.stopHandoffWaitsLocked()
+}
+
+func (txn *activeTxn) stopHandoffWaitsLocked() {
+	if txn.handoffStop != nil {
+		close(txn.handoffStop)
+		txn.handoffStop = nil
+	}
+}
+
+func (txn *activeTxn) pinHandoffWaitLocked() <-chan struct{} {
+	if txn.handoffStop == nil {
+		txn.handoffStop = make(chan struct{})
+	}
+	txn.handoffWaiters++
+	return txn.handoffStop
+}
+
+func (txn *activeTxn) finishHandoffWaitLocked() {
+	txn.handoffWaiters--
+	if txn.handoffWaiters == 0 {
+		txn.handoffStop = nil
+	}
+	txn.notifyRemoteDrainedLocked()
+}
+
+// Only grant-producing work participates in this notification. A promotion
+// waiting on it keeps its separate lifetime pin until it reacquires txn.Lock.
+func (txn *activeTxn) remoteIdleLocked() <-chan struct{} {
+	if txn.remoteIdle == nil {
+		txn.remoteIdle = make(chan struct{})
+	}
+	return txn.remoteIdle
+}
+
+func (txn *activeTxn) notifyRemoteDrainedLocked() {
+	if !txn.hasPendingRemoteWork() && txn.remoteDrained != nil {
+		close(txn.remoteDrained)
+		txn.remoteDrained = nil
+	}
 }
 
 func (txn *activeTxn) retainRemoteCleanup(remote *remoteLockTable, cutoff int64) {
@@ -778,6 +881,7 @@ func (txn *activeTxn) finishRemoteLock() {
 		close(txn.remoteIdle)
 		txn.remoteIdle = nil
 	}
+	txn.notifyRemoteDrainedLocked()
 }
 
 func (txn *activeTxn) reset() {
@@ -823,7 +927,7 @@ func (txn *activeTxn) abort(
 		return
 	}
 
-	txn.deadlockFound = true
+	txn.markDeadlockLocked()
 	d.txnAborted(txn.txnID)
 	if len(txn.blockedWaiters) == 0 {
 		return
@@ -867,11 +971,11 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	return true
 }
 
-// remoteInFlight pins the transaction for both RPCs and proxy waiters.
-// Each RPC reports its own outcome, while all waiters on a shared request
-// observe the same rejection. No other table may account for a pending wait.
+// Each RPC reports its own outcome, while all followers of a shared request
+// observe the same rejection. Passive promotion waits cannot prove rejection
+// of a pending grant on this table.
 func (txn *activeTxn) onlyPendingRemoteLocks(intent lockTableIntent) bool {
-	if txn.remoteInFlight == 0 || txn.remoteInFlight != int(intent.attempts)+len(txn.proxyWaits) || intent.remoteTable() == nil {
+	if txn.handoffWaiters != 0 || txn.remoteInFlight == 0 || txn.remoteInFlight != int(intent.attempts)+len(txn.proxyWaits) || intent.remoteTable() == nil {
 		return false
 	}
 	for _, batch := range txn.proxyWaits {
@@ -884,6 +988,7 @@ func (txn *activeTxn) onlyPendingRemoteLocks(intent lockTableIntent) bool {
 
 func (txn *activeTxn) markBindChangedLocked(logger *log.MOLogger) {
 	txn.markFenced()
+	txn.stopHandoffWaitsLocked()
 	if len(txn.blockedWaiters) > 0 {
 		err := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
 		for _, w := range txn.blockedWaiters {

@@ -4347,10 +4347,10 @@ var (
 			output: "alter table t1 charset = WITH",
 		}, {
 			input:  "alter table t1 alter CHECK a ENFORCED",
-			output: "alter table t1 alter CHECK enforce",
+			output: "alter table t1 alter CHECK a enforced",
 		}, {
 			input:  "alter table t1 alter CONSTRAINT a NOT ENFORCED",
-			output: "alter table t1 alter CONSTRAINT not enforce",
+			output: "alter table t1 alter CONSTRAINT a not enforced",
 		}, {
 			input:  "create SQL SECURITY DEFINER VIEW t2 as select * from t1",
 			output: "create view t2 as select * from t1",
@@ -4853,6 +4853,25 @@ var (
 			output: "show profile for query 2 limit 10 offset 5",
 		}}
 )
+
+func TestAlterCheckNames(t *testing.T) {
+	sql := "alter table t alter /* a */ check `First``Check` not enforced, alter constraint StockQty enforced; " +
+		"alter table t alter check `x y` enforced"
+	stmts, err := Parse(t.Context(), sql, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 2)
+	for _, stmt := range stmts {
+		defer stmt.Free()
+	}
+	first := stmts[0].(*tree.AlterTable)
+	require.Len(t, first.Options, 2)
+	require.Equal(t, tree.Identifier("First`Check"), first.Options[0].(*tree.AlterOptionAlterCheck).Name)
+	require.False(t, first.Options[0].(*tree.AlterOptionAlterCheck).Enforce)
+	require.Equal(t, tree.Identifier("StockQty"), first.Options[1].(*tree.AlterOptionAlterCheck).Name)
+	require.True(t, first.Options[1].(*tree.AlterOptionAlterCheck).Enforce)
+	second := stmts[1].(*tree.AlterTable)
+	require.Equal(t, tree.Identifier("x y"), second.Options[0].(*tree.AlterOptionAlterCheck).Name)
+}
 
 func TestValid(t *testing.T) {
 	ctx := context.TODO()
@@ -5638,6 +5657,44 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
 
+func TestShowGrantsCurrentUserUsingRoundTrip(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "show grants for current_user() using 'r1', r2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Equal(t, "show grants for current_user using r1, r2", formatted)
+	reparsed, err := ParseOne(t.Context(), formatted, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	grants := reparsed.(*tree.ShowGrants)
+	require.True(t, grants.CurrentUser)
+	require.Len(t, grants.Roles, 2)
+	require.Equal(t, "r1", grants.Roles[0].UserName)
+	require.Equal(t, "r2", grants.Roles[1].UserName)
+}
+
+func TestShowGrantsForCurrentUser(t *testing.T) {
+	tests := []struct {
+		sql string
+	}{
+		{sql: "show grants for current_user"},
+		{sql: "show grants for current_user()"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), test.sql, 1)
+			require.NoError(t, err)
+
+			grants, ok := stmt.(*tree.ShowGrants)
+			require.True(t, ok)
+			require.True(t, grants.CurrentUser)
+			require.Empty(t, grants.Username)
+			require.Empty(t, grants.Hostname)
+			require.Equal(t, "show grants for current_user", tree.String(stmt, dialect.MYSQL))
+		})
+	}
+}
 func TestSetNamesCollateDefault(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string
@@ -5675,5 +5732,123 @@ func TestDoExpressions(t *testing.T) {
 	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
 		_, err := ParseOne(t.Context(), invalid, 1)
 		require.Error(t, err, invalid)
+	}
+}
+
+func TestForUpdateSkipLocked(t *testing.T) {
+	sql := "select locked from t for update skip locked; select * from t for update"
+	stmts, err := Parse(context.Background(), sql, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 2)
+	defer stmts[0].Free()
+	defer stmts[1].Free()
+	require.Equal(t, tree.SelectLockForUpdateSkipLocked, stmts[0].(*tree.Select).SelectLockInfo.LockType)
+	require.Equal(t, tree.SelectLockForUpdate, stmts[1].(*tree.Select).SelectLockInfo.LockType)
+	for _, suffix := range []string{"skip", "skip other", "skip `locked`", "skip locked extra"} {
+		_, err := ParseOne(context.Background(), "select * from t for update "+suffix, 1)
+		require.Error(t, err, suffix)
+	}
+}
+
+func TestDescribeColumnFilter(t *testing.T) {
+	for sql, pattern := range map[string]string{
+		"describe m id": "id",
+		"desc m 'am%'":  "am%",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		filter := stmt.(*tree.ShowColumns).Like
+		require.NotNil(t, filter)
+		require.Equal(t, tree.ILIKE, filter.Op)
+		require.Equal(t, pattern, filter.Right.(*tree.NumVal).String())
+	}
+}
+
+func TestCharUsingBuildsConvertExpr(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select char(65, 66 using utf8mb4)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	convert, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "convert", convert.FuncName.Origin())
+	require.Len(t, convert.Exprs, 3)
+	char, ok := convert.Exprs[0].(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "char", char.FuncName.Origin())
+	require.Len(t, char.Exprs, 2)
+	require.Equal(t, "utf8mb4", convert.Exprs[1].(*tree.NumVal).String())
+
+	for _, rendered := range []string{
+		tree.String(stmt, dialect.MYSQL),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString()),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true)),
+	} {
+		require.Contains(t, rendered, "char(65, 66 using utf8mb4)")
+		reparsed, err := ParseOne(t.Context(), rendered, 1)
+		require.NoError(t, err, rendered)
+		require.Len(t, firstSelectExpr(t, reparsed).(*tree.FuncExpr).Exprs, 3)
+		reparsed.Free()
+	}
+}
+
+func TestSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select id, total into @i, @t from bills where id = 1 order by id limit 1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	vars := stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 2)
+	require.Equal(t, "i", vars[0].Name)
+	require.Equal(t, "t", vars[1].Name)
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
+	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
+	require.Error(t, err)
+}
+
+func TestLiteralCollateRoundTrip(t *testing.T) {
+	for _, name := range []string{"utf8mb4_unicode_ci", "utf8mb4_bin", "utf8mb4_general_ci"} {
+		stmt, err := ParseOne(t.Context(), "select 'Apple' collate "+name, 1)
+		require.NoError(t, err)
+		require.Equal(t, name, firstSelectExpr(t, stmt).(*tree.NumVal).ExplicitCollation)
+		require.Contains(t, tree.String(stmt, dialect.MYSQL), " collate "+name)
+		stmt.Free()
+	}
+}
+
+func TestParenthesizedLiteralCollateRoundTrip(t *testing.T) {
+	for _, expr := range []string{"('apple')", "(('apple'))"} {
+		t.Run(expr, func(t *testing.T) {
+			const collation = "utf8mb4_unicode_ci"
+			query := "select 'Apple' regexp " + expr + " collate " + collation
+			checkAndFormat := func(query string) string {
+				stmt, err := ParseOne(t.Context(), query, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				comparison := firstSelectExpr(t, stmt).(*tree.ComparisonExpr)
+				pattern := comparison.Right
+				for nesting := strings.Count(expr, "("); nesting > 0; nesting-- {
+					paren, ok := pattern.(*tree.ParenExpr)
+					require.True(t, ok, "unexpected pattern node %T", pattern)
+					pattern = paren.Expr
+				}
+				require.Equal(t, collation, pattern.(*tree.NumVal).ExplicitCollation)
+				return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+			}
+			checkAndFormat(checkAndFormat(query))
+		})
+	}
+}
+
+func TestPreparedDescribeColumns(t *testing.T) {
+	for _, sql := range []string{"desc m", "describe m amount", "desc m 'am%'"} {
+		stmt, err := ParseOne(t.Context(), "prepare st from "+sql, 1)
+		require.NoError(t, err)
+		require.IsType(t, &tree.ShowColumns{}, stmt.(*tree.PrepareStmt).Stmt)
+		stmt.Free()
 	}
 }

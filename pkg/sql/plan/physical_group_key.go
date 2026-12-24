@@ -49,7 +49,9 @@ func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, 
 // CompactPhysicalGroupKeys preserves visible output slots and appends only
 // equality representations that differ at the same ordinal. Set operators keep
 // their complete physical tuple; aggregate retention owns this compaction.
-func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr, []int32, error) {
+// Grouping-set callers supply the original flags so retained slots with
+// independent NULL provenance cannot substitute for one another.
+func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr, groupingFlags ...[]bool) ([]*pbplan.Expr, []int32, error) {
 	if len(physical) == 0 {
 		return visible, nil, nil
 	}
@@ -83,6 +85,12 @@ func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr,
 	if positional {
 		return visible, nil, nil
 	}
+	// Equal expressions from independently omitted grouping-set slots do
+	// not represent equal materialized values. Missing flags denote ordinary
+	// (active) groups, including newly appended physical equality keys.
+	active := func(pos int) bool {
+		return len(groupingFlags) == 0 || pos >= len(groupingFlags[0]) || groupingFlags[0][pos]
+	}
 	groups := slices.Clone(visible)
 	hashKeys := make([]int32, 0, len(physical))
 	for ordinal, key := range physical {
@@ -91,7 +99,7 @@ func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr,
 			pos = ordinal
 		} else {
 			for i, group := range groups {
-				if sameKey(group, key) {
+				if active(i) == active(ordinal) && sameKey(group, key) {
 					pos = i
 					break
 				}

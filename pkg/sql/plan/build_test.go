@@ -2157,6 +2157,12 @@ func TestSelectSharedLockMode(t *testing.T) {
 			require.Len(t, lockTargets, test.lockTargetCount)
 			for _, target := range lockTargets {
 				require.Equal(t, test.mode, target.Mode)
+				require.Equal(t, test.mode == lockpb.LockMode_Shared, target.ForShare)
+				data, err := DeepCopyLockTarget(target).Marshal()
+				require.NoError(t, err)
+				var restored plan.LockTarget
+				require.NoError(t, restored.Unmarshal(data))
+				require.Equal(t, target.ForShare, restored.ForShare)
 			}
 		})
 	}
@@ -3569,6 +3575,42 @@ func TestAssignmentCastRollingUpgradePlanGate(t *testing.T) {
 	require.Contains(t, upgradedPlan, `"obj_name":"cast_assign"`)
 }
 
+func TestBinaryAssignmentRollingUpgradePlanGate(t *testing.T) {
+	proc := testutil.NewProc(nil)
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
+
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		t.Run(oid.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				version int64
+				insert  string
+				ignore  bool
+				cast    string
+			}{
+				{defines.MORPCVersion4, "INSERT", false, "cast"},
+				{defines.MORPCVersion4, "INSERT IGNORE", true, "cast"},
+				{defines.MORPCVersion5, "INSERT", false, "cast_assign"},
+				{defines.MORPCVersion5, "INSERT IGNORE", true, "cast_ignore"},
+			} {
+				rt.SetGlobalVariables(moruntime.MOProtocolVersion, tc.version)
+				mock := NewMockOptimizer(true)
+				mock.ctxt.GetProcessFunc = func() *process.Process { return proc }
+				dept := mock.ctxt.tables["dept"]
+				target := Type{Id: int32(oid), Width: 4}
+				dept.Cols[dept.Name2ColIndex["dname"]].Typ = target
+				require.Equal(t, tc.cast, assignmentCastFunctionName(target, tc.ignore, proc))
+				for _, literal := range []string{"'a'", "0xff"} {
+					stmt, err := mysql.ParseOne(t.Context(), tc.insert+" INTO dept (deptno, dname, loc) VALUES (1, "+literal+", 'NY')", 1)
+					require.NoError(t, err)
+					_, err = mock.Optimize(stmt)
+					require.NoError(t, err, "protocol %d: %s %s", tc.version, tc.insert, literal)
+				}
+			}
+		})
+	}
+}
+
 func addPositiveCheck(t *testing.T, mock *MockOptimizer, tableName, columnName string) {
 	t.Helper()
 	tableDef := mock.ctxt.tables[tableName]
@@ -4420,6 +4462,27 @@ func TestReplaceSelfRefPlanStructure(t *testing.T) {
 	assert.True(t, hasMultiUpdate, "self-ref FK REPLACE should contain MULTI_UPDATE node")
 }
 
+func TestDeleteSelfCascadeChecksReferences(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	fk := mock.ctxt.tables["self_ref_cascade"].Fkeys[0]
+
+	for _, tc := range []struct {
+		sql   string
+		check bool
+	}{
+		{"DELETE FROM self_ref_cascade WHERE id = 2", true},
+		{"DELETE FROM self_ref_cascade ORDER BY id LIMIT 1", true},
+		{"DELETE FROM self_ref_cascade", false},
+	} {
+		logicPlan, err := runOneStmt(mock, t, tc.sql)
+		require.NoError(t, err, tc.sql)
+		query := logicPlan.GetQuery()
+		require.NotNil(t, query)
+		require.Equal(t, tc.check, updateFkPlanContainsTypedAssert(query, foreignKeyRowIsReferencedAssert), tc.sql)
+		require.Equal(t, plan.ForeignKeyDef_CASCADE, fk.OnDelete)
+	}
+}
+
 func TestDeleteSelfReferSetNull(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	tableDef := mock.ctxt.tables["self_ref_cascade"]
@@ -5205,6 +5268,7 @@ func TestChildInsertLocksForeignKeyParentShared(t *testing.T) {
 		for _, target := range node.LockTargets {
 			if target.TableId == parentID && target.Mode == lockpb.LockMode_Shared {
 				found = true
+				require.False(t, target.ForShare)
 				lockNodeID = int32(nodeID)
 				assert.Equal(t, int32(0), target.PrimaryColRelPos)
 				require.Len(t, node.Children, 1)
@@ -6448,7 +6512,7 @@ func TestResultColumns(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")
@@ -6496,7 +6560,7 @@ func TestResultColumns2(t *testing.T) {
 		"show create table nation":  "Table,Create Table",
 		"show databases":            "Database",
 		"show tables":               "Tables_in_tpch",
-		"show columns from nation":  "Field,Type,Null,Key,Default,Extra,Comment",
+		"show columns from nation":  "Field,Type,Null,Key,Default,Extra",
 	}
 	for sql, colsStr := range returnColumnsSQL {
 		cols := strings.Split(colsStr, ",")

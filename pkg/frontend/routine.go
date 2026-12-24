@@ -65,6 +65,8 @@ type Routine struct {
 	closeOnce sync.Once
 
 	inProcessRequest bool
+	// Set under mu only when a proxy reset overtakes request completion.
+	resetWaiter chan struct{}
 	// terminalRetired fences requests on a connection retired by the TCP probe.
 	terminalRetired  atomic.Bool
 	requestStartedAt atomic.Int64
@@ -211,6 +213,10 @@ func (rt *Routine) setInProcessRequest(b bool) bool {
 		rt.requestStartedAt.Store(clientRequestClockValue(time.Now()))
 	} else {
 		rt.requestStartedAt.Store(0)
+		if rt.resetWaiter != nil {
+			close(rt.resetWaiter)
+			rt.resetWaiter = nil
+		}
 	}
 	return true
 }
@@ -738,6 +744,14 @@ func (rt *Routine) migrateConnectionFromWithContext(
 		ses.userLevelLocksMigrated = false
 		return nil
 	}
+	// Migration replays login capabilities. Keep an altered connection on
+	// this CN until its client restores the original negotiation.
+	if h := rt.protocol.Load(); h != nil {
+		if mp, ok := h.value.(*MysqlProtocolImpl); ok && mp.IsEstablished() &&
+			mp.GetCapability()&CLIENT_MULTI_STATEMENTS != mp.loginMultiStatements {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+	}
 	if states := function.UserLevelLocksForMigration(ses.proc); len(states) > 0 {
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}
@@ -795,6 +809,35 @@ func (rt *Routine) resetSession(baseServiceID string, resp *query.ResetSessionRe
 	return rt.resetSessionWithContext(rt.getCancelRoutineCtx(), baseServiceID, resp)
 }
 
+// The proxy can receive the last response before Handler finishes using the
+// session. Lifecycle admission blocks the next request and admits just one
+// reset, so only the current request can signal this waiter.
+func (rt *Routine) sessionForReset(ctx context.Context) (*Session, error) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if !rt.inProcessRequest {
+		return rt.ses, nil
+	}
+	// Only wait within the caller's reset budget. Local callers without a
+	// deadline retain the immediate busy response.
+	if _, bounded := ctx.Deadline(); !bounded {
+		return nil, moerr.GetOkExpectedMigrationPreparedState()
+	}
+	done := make(chan struct{})
+	rt.resetWaiter = done
+	rt.mu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	rt.mu.Lock()
+	rt.resetWaiter = nil
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
+	}
+	return rt.ses, nil
+}
+
 func (rt *Routine) resetSessionWithContext(
 	ctx context.Context,
 	baseServiceID string,
@@ -817,7 +860,7 @@ func (rt *Routine) resetSessionWithContext(
 
 	// Reset rolls back and closes the old session. A silent command may
 	// still be using its transaction even after the proxy has seen QUIT.
-	oldSession, err := rt.idleSessionForLifecycle()
+	oldSession, err := rt.sessionForReset(operationCtx)
 	if err != nil {
 		return err
 	}
@@ -851,6 +894,13 @@ func (rt *Routine) resetSessionWithContext(
 
 	// some cleanups in the routine.
 	rt.killQuery(false, "")
+
+	// A cached backend returns to its original login settings before reuse.
+	if mp, ok := protocol.(*MysqlProtocolImpl); ok {
+		mp.m.Lock()
+		mp.capability = mp.capability&^CLIENT_MULTI_STATEMENTS | mp.loginMultiStatements
+		mp.m.Unlock()
+	}
 
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
@@ -937,6 +987,7 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 	candidate.clientAddr = req.ClientAddress
 	candidate.skipAuthFailureRecord = proxy
 	candidate.deferAuthRestrictedApply = true
+	candidate.proxyReauth = proxy
 	committed := false
 	defer func() {
 		if committed {
@@ -1007,9 +1058,8 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
 		}
 	}
-	protocol.applySessionPacketSize(packetSize)
 	candidate.applyAuthenticatedRestrictedStatus()
-	protocol.Reset(candidate)
+	protocol.resetWithPacketLimit(candidate, packetSize)
 	rt.setSession(candidate)
 	candidate.getRoutineManager().sessionManager.AddSession(candidate)
 	if proxy {

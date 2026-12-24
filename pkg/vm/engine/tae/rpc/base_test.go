@@ -32,7 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
+	"github.com/stretchr/testify/require"
 )
 
 const ModuleName = "TAEHANDLE"
@@ -62,11 +62,6 @@ func (h *mockHandle) runInspectCmd(cmd string) (resp *cmd_util.InspectResp, err 
 		Operation:  cmd,
 	}, resp)
 	return
-}
-
-func (h *mockHandle) HandleClose(ctx context.Context) error {
-	err := h.Handle.HandleClose(ctx)
-	return err
 }
 
 func (h *mockHandle) HandleCommit(ctx context.Context, meta *txn.TxnMeta, response *txn.TxnResponse, req *txn.TxnCommitRequest) (timestamp.Timestamp, error) {
@@ -116,23 +111,45 @@ func (h *mockHandle) handleCmds(
 	return
 }
 
-func initDB(ctx context.Context, t *testing.T, opts *options.Options) *db.DB {
-	dir := testutils.InitTestEnv(ModuleName, t)
-	db, _ := db.Open(ctx, dir, opts)
-	return db
+func mockTAEHandle(ctx context.Context, t *testing.T, opts *options.Options) *mockHandle {
+	t.Helper()
+	ioutil.Start("")
+	dir := t.TempDir()
+	if opts == nil {
+		opts = &options.Options{}
+	}
+	// Only the default file services created by Open belong to this fixture.
+	ownFS, ownLocalFS := opts.Fs == nil, opts.LocalFs == nil
+	tae, err := db.Open(ctx, dir, opts)
+	if ownFS && opts.Fs != nil {
+		fs := opts.Fs
+		t.Cleanup(func() { fs.Close(context.Background()) })
+	}
+	if ownLocalFS && opts.LocalFs != nil {
+		fs := opts.LocalFs
+		t.Cleanup(func() { fs.Close(context.Background()) })
+	}
+	require.NoError(t, err)
+
+	h := &mockHandle{Handle: &Handle{db: tae}}
+	t.Cleanup(func() {
+		// A replay test can replace the writer or fail while reopening it.
+		if h.db != nil {
+			require.NoError(t, h.HandleClose(context.Background()))
+		}
+	})
+	h.m = mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(h.m) })
+	return h
 }
 
-func mockTAEHandle(ctx context.Context, t *testing.T, opts *options.Options) *mockHandle {
-	ioutil.Start("")
-	tae := initDB(ctx, t, opts)
-	mh := &mockHandle{
-		m: mpool.MustNewZero(),
-	}
-
-	mh.Handle = &Handle{
-		db: tae,
-	}
-	return mh
+func TestMockTAEHandleClosesWriter(t *testing.T) {
+	var writer *db.DB
+	t.Run("owner", func(t *testing.T) {
+		writer = mockTAEHandle(t.Context(), t, nil).db
+	})
+	require.NotNil(t, writer)
+	require.Equal(t, db.ErrClosed, writer.Closed.Load())
 }
 
 func mock1PCTxn(db *db.DB) *txn.TxnMeta {

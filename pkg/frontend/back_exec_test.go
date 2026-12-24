@@ -67,6 +67,9 @@ func TestBackSessionProcedureScope(t *testing.T) {
 	back.PublishWarningDiagnosticBatch(batch)
 	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "duplicate"}}, ses.diagnosticsSnapshot().records)
 	ses.resetDiagnostics()
+	count, err := back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
 
 	// Internal background executors do not publish into the user session.
 	budget := process.NewWarningDiagnosticBudget(1024)
@@ -74,8 +77,18 @@ func TestBackSessionProcedureScope(t *testing.T) {
 	orphan.AddNote(1291, func() string { return "internal" })
 	back.procedure = nil
 	back.PublishWarningDiagnosticBatch(orphan)
+	count, err = back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
 	require.Zero(t, budget.Used())
 	require.Empty(t, ses.diagnosticsSnapshot().records)
+}
+
+func TestBackSessionWarningCountWithoutDiagnostics(t *testing.T) {
+	back := &backSession{procedure: &procedureExecutionScope{}}
+	count, err := back.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
 }
 
 type frontendBackSchedulingTestEngine struct {
@@ -410,6 +423,7 @@ func TestCreateCompileFromBackSessionUsesInheritedIvfScheduling(t *testing.T) {
 				physicalPlan,
 				nil,
 				false,
+				0,
 				nil,
 				nil,
 			)

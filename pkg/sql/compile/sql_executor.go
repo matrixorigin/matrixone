@@ -396,7 +396,7 @@ func (exec *txnExecutor) Exec(
 			true)
 	}
 
-	if v := statementOption.InternalInsertOptions(); v != nil {
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose != executor.InternalInsertCTAS {
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.InternalInsertOptionsKey{}, v)
 	}
@@ -429,8 +429,8 @@ func (exec *txnExecutor) Exec(
 	if err := attachInheritedSchema(exec.ctx, stmts, statementOption); err != nil {
 		return executor.Result{}, err
 	}
-	if check := statementOption.GeneratedDecimalCheck(); check != nil {
-		if err := attachGeneratedDecimalCheck(exec.ctx, stmts, check); err != nil {
+	if check := statementOption.CatalogCheck(); check != nil {
+		if err := attachCatalogCheck(exec.ctx, stmts, check); err != nil {
 			return executor.Result{}, err
 		}
 	}
@@ -477,16 +477,21 @@ func (exec *txnExecutor) Exec(
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
+	// CTAS runs a user write on a fresh top process. Keep non-CTAS internal SQL
+	// unclassified and preserve 4.2-dev CTAS division-by-zero behavior while
+	// enforcing strict write policies for CTAS population.
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose == executor.InternalInsertCTAS {
+		if _, ok := stmts[0].(*tree.Insert); ok {
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+		}
+	}
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
 	// workspace snapshot write offset (the statement boundary).
 	proc.SetIncrStatementDisabled(exec.opts.DisableIncrStatement())
 	proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-
-	if exec.opts.ResolveVariableFunc() != nil {
-		proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-	}
 
 	// Propagate the "is this frontend?" signal onto the proc — same
 	// pattern as ResolveVariableFunc above. The Options default is
@@ -591,7 +596,7 @@ func (exec *txnExecutor) Exec(
 		})
 	}
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
-	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.keepAutoIncrement, c.keepAutoIncrementEpoch = statementOption.KeepAutoIncrement()
 	c.replacementTable = statementOption.ReplacementTable()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()
@@ -706,6 +711,18 @@ func (exec *txnExecutor) Exec(
 	}
 
 	result.LastInsertID = proc.GetLastInsertID()
+	switch st := stmts[0].(type) {
+	case *tree.Insert:
+		if st.ReportsFirstGeneratedID() {
+			result.LastInsertID, _ = proc.PlainInsertIDs()
+		} else if st.IsIgnore() {
+			result.LastInsertID, _ = proc.IgnoreInsertIDs(runResult.AffectRows)
+		} else if len(st.OnDuplicateUpdate) != 0 {
+			result.LastInsertID, _ = proc.ConflictInsertIDs(false)
+		}
+	case *tree.Replace:
+		result.LastInsertID, _ = proc.ConflictInsertIDs(true)
+	}
 	result.Batches = batches
 	result.AffectedRows = runResult.AffectRows
 	result.LogicalPlan = pn.GetQuery()
@@ -817,7 +834,10 @@ func (exec *txnExecutor) rollback(err error) error {
 	if exec.opts.ExistsTxn() {
 		return err
 	}
-	return errors.Join(err, exec.opts.Txn().Rollback(exec.ctx))
+	if rbErr := exec.opts.Txn().Rollback(exec.ctx); rbErr != nil {
+		return errors.Join(err, rbErr)
+	}
+	return err
 }
 
 func (exec *txnExecutor) getDatabase() string {
@@ -827,17 +847,34 @@ func (exec *txnExecutor) getDatabase() string {
 	return exec.opts.Database()
 }
 
-// attachGeneratedDecimalCheck replaces only the predicate placeholders in
-// the internal COUNT(CASE WHEN ... THEN 1 END) projection.
-func attachGeneratedDecimalCheck(ctx context.Context, stmts []tree.Statement, check *executor.GeneratedDecimalCheck) error {
+// Attach bound predicates to a violation filter or aggregate checks.
+func attachCatalogCheck(ctx context.Context, stmts []tree.Statement, check *executor.CatalogCheck) error {
+	if check == nil || len(check.Columns) == 0 || len(check.Predicates) == 0 {
+		return moerr.NewInternalError(ctx, "incomplete catalog check")
+	}
+	for _, predicate := range check.Predicates {
+		if predicate == nil {
+			return moerr.NewInternalError(ctx, "missing catalog predicate")
+		}
+	}
 	if len(stmts) != 1 {
-		return moerr.NewInternalError(ctx, "generated column check requires one SELECT")
+		return moerr.NewInternalError(ctx, "catalog check requires one SELECT")
 	}
 	stmt, ok := stmts[0].(*tree.Select)
 	if !ok {
-		return moerr.NewInternalError(ctx, "generated column check requires SELECT")
+		return moerr.NewInternalError(ctx, "catalog check requires SELECT")
 	}
 	selectClause, ok := stmt.Select.(*tree.SelectClause)
+	if ok && selectClause.Where != nil {
+		if len(check.Predicates) != 1 {
+			return moerr.NewInternalError(ctx, "invalid CHECK validation predicate")
+		}
+		// WHERE NOT selects only false. SQL NULL satisfies CHECK.
+		selectClause.Where.Expr = tree.NewNotExpr(&tree.CatalogBoundExpr{
+			Bound: check.Predicates[0], Columns: check.Columns, Label: "catalog_bound_check",
+		})
+		return nil
+	}
 	if !ok || len(selectClause.Exprs) != len(check.Predicates) {
 		return moerr.NewInternalError(ctx, "invalid generated column check projection")
 	}

@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -170,7 +171,14 @@ func callNonBlocking(
 		}
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
-			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
+			if lockOp.SkipLocked {
+				if err := lockAvailableRows(result.Batch, proc, lockOp, analyzer); err != nil {
+					return result, err
+				}
+				if result.Batch.IsEmpty() {
+					continue
+				}
+			} else if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
 				return result, err
 			}
 		}
@@ -182,6 +190,52 @@ func callNonBlocking(
 		// forward batches from the outdated snapshot. An early-stopping parent
 		// such as LIMIT may otherwise never call us again to observe the error.
 	}
+}
+
+// A fast-fail batch cannot identify which keys it acquired. Probe one
+// exact row at a time, preserving row order and propagating all other errors.
+func lockAvailableRows(bat *batch.Batch, proc *process.Process, op *LockOp, analyzer process.Analyzer) error {
+	if len(op.targets) != 1 || !op.targets[0].requireExactRows || op.targets[0].lockTable {
+		return moerr.NewNotSupported(proc.Ctx, "SKIP LOCKED requires exact row locks")
+	}
+	target := op.targets[0]
+	pk := target.primaryColumnIndexInBatch
+	refresh := target.refreshTimestampIndexInBatch
+	// The refresh vector starts empty and performLock appends only for
+	// successful rows. Window only the input key, never that output vector.
+	one := batch.NewWithSize(len(bat.Vecs))
+	one.SetRowCount(1)
+	if refresh >= 0 {
+		one.SetVector(refresh, bat.GetVector(refresh))
+	}
+	keep := make([]int64, 0, bat.RowCount())
+	for i := 0; i < bat.RowCount(); i++ {
+		key, err := bat.GetVector(pk).Window(i, i+1)
+		if err != nil {
+			return err
+		}
+		one.SetVector(pk, key)
+		err = performLock(one, proc, op, analyzer, 0)
+		key.Free(proc.Mp())
+		if moerr.IsMoErrCode(err, moerr.ErrLockConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		keep = append(keep, int64(i))
+	}
+	if len(keep) != bat.RowCount() {
+		seen := make(map[*vector.Vector]bool, len(bat.Vecs))
+		for idx, v := range bat.Vecs {
+			if int32(idx) != refresh && v != nil && !seen[v] {
+				v.Shrink(keep, false)
+				seen[v] = true
+			}
+		}
+		bat.SetRowCount(len(keep))
+	}
+	return nil
 }
 
 func mergeableLockTargets(left, right lockTarget) bool {
@@ -345,7 +399,9 @@ func performLock(
 			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group, observation)
 		}
 		opts := DefaultLockOptions(lockOp.ctr.parker)
+		opts.forShare = target.forShare
 		opts.requireExactRows = target.requireExactRows
+		opts.skipLocked = lockOp.SkipLocked
 		locked, defChanged, refreshTS, err := doLock(
 			proc.Ctx,
 			lockOp.engine,
@@ -437,7 +493,7 @@ func LockTableWithContext(
 	pkType types.Type,
 	changeDef bool) error {
 	return lockTableWithModeAndContext(
-		ctx, eng, proc, tableID, pkType, lock.LockMode_Exclusive, changeDef, true)
+		ctx, eng, proc, tableID, pkType, lock.LockMode_Exclusive, changeDef, true, false)
 }
 
 // LockTableWithMode locks all rows in a table with the specified lock mode.
@@ -448,7 +504,14 @@ func LockTableWithMode(
 	pkType types.Type,
 	mode lock.LockMode,
 	changeDef bool) error {
-	return lockTableWithModeAndContext(proc.Ctx, eng, proc, tableID, pkType, mode, changeDef, true)
+	return lockTableWithModeAndContext(proc.Ctx, eng, proc, tableID, pkType, mode, changeDef, true, false)
+}
+
+// LockTableForTarget preserves the read policy when estimates upgrade row
+// locks to a pre-pipeline table lock.
+func LockTableForTarget(eng engine.Engine, proc *process.Process, target *pbplan.LockTarget) error {
+	return lockTableWithModeAndContext(proc.Ctx, eng, proc, target.TableId,
+		plan.MakeTypeByPlan2Type(target.PrimaryColTyp), target.Mode, false, true, target.ForShare)
 }
 
 func lockTableWithModeAndContext(
@@ -459,7 +522,7 @@ func lockTableWithModeAndContext(
 	pkType types.Type,
 	mode lock.LockMode,
 	changeDef bool,
-	retryOnRefresh bool) error {
+	retryOnRefresh, forShare bool) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
 		return nil
@@ -487,6 +550,7 @@ func lockTableWithModeAndContext(
 		WithLockMode(mode).
 		WithLockTable(true, changeDef).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
+	opts.forShare = forShare
 	_, defChanged, refreshTS, err := doLock(
 		ctx,
 		eng,
@@ -522,7 +586,7 @@ func LockTableForSnapshotRefreshWithContext(
 	ctx context.Context, eng engine.Engine, proc *process.Process,
 	tableID uint64, pkType types.Type, mode lock.LockMode, changeDef bool,
 ) error {
-	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, false)
+	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, false, false)
 }
 
 // LockRows locks rows for the lifetime of the current transaction. When the
@@ -611,6 +675,10 @@ func lockRowsWithContext(
 		WithLockGroup(group).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
 	opts.requireExactRows = exactRows
+	// The SI publisher check belongs to the account row selected by the
+	// lock operator. Direct catalog name prelocks share its context, but
+	// hold encoded database/table names, not the publisher's account ID.
+	opts.catalogNameLock = tableID == catalog.MO_TABLES_ID || tableID == catalog.MO_DATABASE_ID
 	_, defChanged, refreshTS, err := doLock(
 		ctx,
 		eng,
@@ -701,6 +769,12 @@ func doLockExactRowBatches(
 	return locked, defChanged, refreshTS, nil
 }
 
+// BypassLocalProxy keeps every promotable reader visible to the owner.
+// Catalog maintenance also pins the owner route across statements.
+func BypassLocalProxy(txnOp client.TxnOperator, forShare bool) bool {
+	return forShare || txnOp.TxnOptions().CatalogMaintenance()
+}
+
 // doLock locks a set of data so that no other transaction can modify it.
 // The data is described by the primary key. When the returned timestamp.IsEmpty
 // is false, it means there is a conflict with other transactions and the data to
@@ -728,7 +802,7 @@ func doLock(
 	}
 
 	publisher, sourceDDL := defines.QueryPublicationSourcePublisher(ctx)
-	checkPublisher := sourceDDL && !txn.IsRCIsolation() && opts.requireExactRows && opts.mode == lock.LockMode_Shared
+	checkPublisher := sourceDDL && !opts.catalogNameLock && !txn.IsRCIsolation() && opts.requireExactRows && opts.mode == lock.LockMode_Shared
 	if checkPublisher && !isPublisherPointLock(bat, idx, pkType, partitionIdx, opts, publisher) {
 		return false, false, timestamp.Timestamp{}, moerr.NewInternalError(ctx, "invalid query publication publisher lock")
 	}
@@ -820,7 +894,10 @@ func doLock(
 		Sharding:         opts.sharding,
 		Group:            opts.group,
 		SnapShotTs:       txnOp.CreateTS(),
-		BypassLocalProxy: txnOp.TxnOptions().CatalogMaintenance(),
+		BypassLocalProxy: BypassLocalProxy(txnOp, opts.forShare),
+	}
+	if opts.skipLocked {
+		options.Policy = lock.WaitPolicy_FastFail
 	}
 	if opts.requireExactRows {
 		options = options.WithExactRows()
@@ -1544,6 +1621,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 			LockRows:             plan.DeepCopyExpr(target.lockRows),
 			LockTableAtTheEnd:    target.lockTableAtTheEnd,
 			RequireExactRows:     target.requireExactRows,
+			ForShare:             target.forShare,
 			ObjRef:               plan.DeepCopyObjectRef(target.objRef),
 			PartitionColIdxInBat: target.partitionColumnIndexInBatch,
 		}
@@ -1554,6 +1632,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 // CopyTargetsFrom creates a deep copy of targets from another LockOp.
 // This is used by dupOperator to avoid sharing targets slice during parallel execution.
 func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
+	lockOp.SkipLocked = src.SkipLocked
 	if len(src.targets) == 0 {
 		lockOp.targets = nil
 		return
@@ -1575,6 +1654,7 @@ func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 			lockRows:                     plan.DeepCopyExpr(t.lockRows),
 			lockTableAtTheEnd:            t.lockTableAtTheEnd,
 			requireExactRows:             t.requireExactRows,
+			forShare:                     t.forShare,
 		}
 	}
 }
@@ -1599,6 +1679,11 @@ func (lockOp *LockOp) AddLockTarget(
 		refreshTimestampIndexInBatch,
 		lockRows,
 		lockTableAtTheEnd)
+}
+
+// MarkForShare marks one target, without changing FK locks on the same table.
+func (lockOp *LockOp) MarkForShare(index int) {
+	lockOp.targets[index].forShare = true
 }
 
 // RequireExactRows confines locks for this target to individual keys.
@@ -1994,8 +2079,8 @@ func lockTalbeIfLockCountIsZero(
 			if target.requireExactRows {
 				return moerr.NewLockNeedUpgradeNoCtx()
 			}
-			err := LockTableWithMode(
-				lockOp.engine, proc, target.tableID, target.primaryColumnType, target.mode, false)
+			err := lockTableWithModeAndContext(proc.Ctx, lockOp.engine, proc, target.tableID,
+				target.primaryColumnType, target.mode, false, true, target.forShare)
 			if err != nil {
 				return err
 			}

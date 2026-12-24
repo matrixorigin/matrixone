@@ -50,6 +50,9 @@ type FetchLockRowsFunc func(
 
 // LockOptions lock operation options
 type LockOptions struct {
+	forShare                 bool
+	catalogNameLock          bool
+	skipLocked               bool
 	requireExactRows         bool
 	maxCountPerLock          int
 	lockWaitDeadline         int64
@@ -69,6 +72,7 @@ type LockOptions struct {
 
 // LockOp lock op argument.
 type LockOp struct {
+	SkipLocked bool
 	vm.OperatorBase
 
 	logger  *log.MOLogger
@@ -109,6 +113,7 @@ func (lockOp *LockOp) Release() {
 }
 
 type lockTarget struct {
+	forShare                     bool
 	requireExactRows             bool
 	tableID                      uint64
 	objRef                       *plan.ObjectRef

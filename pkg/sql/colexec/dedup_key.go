@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"encoding/hex"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -36,6 +37,21 @@ func ValidateDedupAction(action plan.Node_OnDuplicateAction) error {
 	}
 }
 
+// MayMatchBothZeroSigns checks a normalized constraint key. For packed
+// keys a payload hit only causes an extra physical comparison.
+func MayMatchBothZeroSigns(v *vector.Vector, row int) bool {
+	switch v.GetType().Oid {
+	case types.T_float32:
+		return vector.GetFixedAtNoTypeCheck[float32](v, row) == 0
+	case types.T_float64:
+		return vector.GetFixedAtNoTypeCheck[float64](v, row) == 0
+	case types.T_varchar, types.T_varbinary:
+		return types.MayContainConstraintZero(v.GetBytesAt(row))
+	default:
+		return false
+	}
+}
+
 // FormatDedupKey formats a duplicate key from the expression vector used by a
 // DEDUP join. FLOAT/DOUBLE primary-key identity expressions are serial(...)
 // encodings, so decode those bytes with the original column types instead of
@@ -43,6 +59,11 @@ func ValidateDedupAction(action plan.Node_OnDuplicateAction) error {
 func FormatDedupKey(vec *vector.Vector, row int, colTypes []plan.Type) (string, error) {
 	if len(colTypes) == 1 {
 		originalType := types.T(colTypes[0].Id)
+		// A collation weight is binary and cannot be decoded into the original
+		// spelling. Never put its raw bytes into a text protocol diagnostic.
+		if originalType == types.T_varchar && vec.GetType().Oid == types.T_varbinary {
+			return "0x" + hex.EncodeToString(vec.GetBytesAt(row)), nil
+		}
 		if (originalType == types.T_float32 || originalType == types.T_float64) &&
 			(vec.GetType().Oid == types.T_varchar || vec.GetType().Oid == types.T_varbinary) {
 			items, err := types.StringifyTuple(vec.GetBytesAt(row), colTypes)

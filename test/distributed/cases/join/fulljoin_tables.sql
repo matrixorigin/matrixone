@@ -91,10 +91,14 @@ drop table if exists ref;
 create table ref(a int, label varchar(5));
 insert into ref values (1,'R1'),(3,'R3'),(15,'R15'),(20,'R20'),(99,'R99');
 
-select 'part_hash'  as tag; select * from ph full outer join ref on ph.a = ref.a order by ph.a, ref.a;
-select 'part_range' as tag; select * from pr full outer join ref on pr.a = ref.a order by pr.a, ref.a;
-select 'part_key'   as tag; select * from pk full outer join ref on pk.a = ref.a order by pk.a, ref.a;
-select 'part_list'  as tag; select * from pl full outer join ref on pl.a = ref.a order by pl.a, ref.a;
+select 'part_hash'  as tag;
+select * from ph full outer join ref on ph.a = ref.a order by ph.a, ref.a;
+select 'part_range' as tag;
+select * from pr full outer join ref on pr.a = ref.a order by pr.a, ref.a;
+select 'part_key'   as tag;
+select * from pk full outer join ref on pk.a = ref.a order by pk.a, ref.a;
+select 'part_list'  as tag;
+select * from pl full outer join ref on pl.a = ref.a order by pl.a, ref.a;
 
 -- 2.5 FULL JOIN between two partitioned tables
 select 'part_full_part' as tag;

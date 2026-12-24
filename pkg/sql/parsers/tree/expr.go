@@ -265,6 +265,7 @@ const (
 	ANY
 	SOME
 	ALL
+	MEMBER_OF
 )
 
 func (op ComparisonOp) ToString() string {
@@ -309,6 +310,8 @@ func (op ComparisonOp) ToString() string {
 		return "ilike"
 	case NOT_ILIKE:
 		return "not ilike"
+	case MEMBER_OF:
+		return "member of"
 	default:
 		return "Unknown ComparisonExprOperator"
 	}
@@ -340,6 +343,12 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		}
 	}
 	ctx.WriteString(op)
+	if node.Op == MEMBER_OF {
+		ctx.WriteString(" (")
+		ctx.PrintExpr(node, node.Right, false)
+		ctx.WriteByte(')')
+		return
+	}
 	ctx.WriteByte(' ')
 
 	if node.SubOp != ComparisonOp(0) {
@@ -1002,6 +1011,20 @@ type FuncExpr struct {
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	// Preserve the CHAR USING syntax when stored SQL is rendered and reparsed.
+	// The third argument only identifies the planner's internal overload.
+	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 3 {
+		char, charOK := node.Exprs[0].(*FuncExpr)
+		charset, charsetOK := node.Exprs[1].(*NumVal)
+		if charOK && charsetOK && char.FuncName != nil && strings.EqualFold(char.FuncName.Origin(), "char") {
+			ctx.WriteString("char(")
+			formatFuncExprs(ctx, char)
+			ctx.WriteString(" using ")
+			ctx.WriteString(charset.String())
+			ctx.WriteByte(')')
+			return
+		}
+	}
 	funcName := ""
 	if node.FuncName != nil {
 		funcName = node.FuncName.Origin()
@@ -1073,22 +1096,24 @@ func formatFuncExprs(ctx *FmtCtx, node *FuncExpr) {
 		node.Exprs[1].Format(ctx)
 		return
 	}
+	// The parser stores the USING charset as the second argument, even
+	// when formatting for a context without string quoting.
+	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 2 {
+		node.Exprs[0].Format(ctx)
+		ctx.WriteString(" using ")
+		if charset, ok := node.Exprs[1].(*NumVal); ok {
+			ctx.WriteString(charset.String())
+		} else {
+			node.Exprs[1].Format(ctx)
+		}
+		return
+	}
 	if !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
 		node.Exprs.Format(ctx)
 		return
 	}
 
 	switch strings.ToLower(node.FuncName.Origin()) {
-	case "convert":
-		if len(node.Exprs) == 2 {
-			// CONVERT's charset is stored as a function argument for the
-			// binder, but SQL accepts it after USING, not a comma.
-			node.Exprs[0].Format(ctx)
-			ctx.WriteString(" using ")
-			node.Exprs[1].Format(ctx)
-			return
-		}
-		node.Exprs.Format(ctx)
 	case "timestampdiff", "timestampadd", "extract", "get_format":
 		// This grammar slot is a keyword, even when represented as a NumVal.
 		formatExprWithSingleQuoteDisabled(ctx, node.Exprs[0])

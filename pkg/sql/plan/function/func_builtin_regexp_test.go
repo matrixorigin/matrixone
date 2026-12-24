@@ -20,6 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -38,6 +40,10 @@ func Test_BuiltIn_RegularInstr(t *testing.T) {
 	}{
 		{pat: "at", str: "Cat", pos: 1, ocr: 1, retOption: 0, expected: 2},
 		{pat: "^at", str: "at", pos: 1, ocr: 1, retOption: 0, expected: 1},
+		{pat: "^b", str: "abc", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^b", str: "界b界", pos: 2, ocr: 1, retOption: 1, expected: 3},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 2, retOption: 0, expected: 0},
 		{pat: "Cat", str: "Cat Cat", pos: 2, ocr: 1, retOption: 0, expected: 5},
 		{pat: "Cat", str: "Cat Cat", pos: 3, ocr: 1, retOption: 0, expected: 5},
 		{pat: "C.t", str: "Cat City is SO Cute!", pos: 1, ocr: 1, retOption: 0, expected: 1},
@@ -88,7 +94,7 @@ func Test_BuiltIn_RegularLike(t *testing.T) {
 	}
 
 	for i, c := range cs {
-		match, err := op.regMap.regularLike(c.pat, c.str, c.matchType)
+		match, err := op.regMap.regularLike(c.pat, c.str, c.matchType, false)
 		require.NoError(t, err, i)
 		require.Equal(t, c.expected, match, i)
 	}
@@ -566,4 +572,223 @@ func TestRegexpReplaceStartsAtRequestedCharacter(t *testing.T) {
 	}
 	_, err := op.regMap.regularReplace(".", "猫", "X", 2, 0)
 	require.Error(t, err, "a character position cannot start inside a UTF-8 sequence")
+}
+
+func TestRegexpCharacterPositionsM4A(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	const input = "猫😀a猫"
+	for _, tc := range []struct {
+		opt  int8
+		want int64
+	}{{0, 4}, {1, 5}} {
+		got, err := rs.regularInstr("猫", input, 2, 1, tc.opt)
+		if err != nil || got != tc.want {
+			t.Fatalf("instr %d: got %d, %v", tc.opt, got, err)
+		}
+	}
+	ok, got, err := rs.regularSubstr(".", input, 2, 1)
+	if err != nil || !ok || got != "😀" {
+		t.Fatalf("substr: got %q, %v", got, err)
+	}
+	for _, tc := range []struct {
+		input string
+		end   int64
+	}{{"猫", 2}, {input, 5}} {
+		match, value, err := rs.regularSubstr(".", tc.input, tc.end, 1)
+		require.NoError(t, err)
+		require.False(t, match)
+		require.Empty(t, value)
+		_, _, err = rs.regularSubstr(".", tc.input, tc.end+1, 1)
+		require.Error(t, err, "positions beyond the end boundary must be rejected")
+	}
+}
+
+func TestMixedCaseMatchM4A(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin} {
+		typ := types.T_varchar.ToType()
+		typ.Charset = charset
+		for _, fn := range []fEvalFn{newOpBuiltInRegexp().builtInRegMatch, newOpBuiltInRegexp().likeFn} {
+			tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []string{"AbC"}, nil), NewFunctionTestInput(typ, []string{"abc"}, nil)}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{charset == types.CharsetUTF8}, nil), fn)
+			ok, info := tc.Run()
+			require.True(t, ok, info)
+		}
+	}
+}
+
+func TestExtendedRegexpPredicates(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, pat := range []string{"a(?=b)", "a(?!c)", "(?<=a)b", "(?<!c)b", "(?>a)b", "(a)\\1"} {
+		for _, tc := range []struct {
+			str      string
+			ci, want bool
+		}{{"aab", false, true}, {"AAB", true, true}, {"ccc", false, false}} {
+			got, err := rs.matchPredicate(pat, tc.str, tc.ci)
+			require.NoError(t, err, pat)
+			require.Equal(t, tc.want, got, pat)
+		}
+	}
+	ok, err := rs.regularLike("(?>a|ab)c", "abc", "", false)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, err = rs.matchPredicate("(?=", "test", false)
+	require.Error(t, err)
+	_, err = rs.matchPredicate("[", "test", false)
+	require.Error(t, err)
+}
+
+func TestLikeUnderscoreConsumesCharacterInBinCollation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		pattern string
+		value   string
+	}{
+		{"_", "中"},
+		{"_x", "中x"},
+		{"x_", "x中"},
+		{"%x_", "yx中"},
+		{"_x%", "中xy"},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			for _, charset := range []uint8{types.CharsetUTF8MB4Bin, types.CharsetBinary} {
+				subject := text
+				subject.Charset = charset
+				for _, constant := range []bool{true, false} {
+					pattern := NewFunctionTestInput(text, []string{tc.pattern, tc.pattern, tc.pattern}, nil)
+					if constant {
+						pattern = NewFunctionTestConstInput(text, []string{tc.pattern}, nil)
+					}
+					check := NewFunctionTestCase(proc, []FunctionTestInput{
+						NewFunctionTestInput(subject, []string{tc.value, "", tc.value}, []bool{false, false, true}),
+						pattern,
+					}, NewFunctionTestResult(types.T_bool.ToType(), false,
+						[]bool{charset == types.CharsetUTF8MB4Bin, false, false}, []bool{false, false, true}),
+						newOpBuiltInRegexp().likeFn)
+					ok, info := check.RunAndFree()
+					require.True(t, ok, "charset %d constant %v: %s", charset, constant, info)
+				}
+			}
+		})
+	}
+}
+
+func TestRegexpLikeUsesEffectiveCollationUnlessOverridden(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name    string
+		charset uint8
+		flags   *string
+		want    bool
+	}{
+		{"ci default", types.CharsetUTF8, nil, true},
+		{"cs default", types.CharsetUTF8MB4Bin, nil, false},
+		{"ci newline flag", types.CharsetUTF8, ptrRegexpMatchType("n"), true},
+		{"ci case-sensitive override", types.CharsetUTF8, ptrRegexpMatchType("c"), false},
+		{"cs case-insensitive override", types.CharsetUTF8MB4Bin, ptrRegexpMatchType("i"), true},
+		{"rightmost c", types.CharsetUTF8, ptrRegexpMatchType("ic"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subject := text
+			subject.Charset = tc.charset
+			args := []FunctionTestInput{
+				NewFunctionTestInput(subject, []string{"AAB"}, nil),
+				NewFunctionTestConstInput(text, []string{"a(?=b)"}, nil),
+			}
+			if tc.flags != nil {
+				args = append(args, NewFunctionTestConstInput(text, []string{*tc.flags}, nil))
+			}
+			check := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.want}, nil),
+				newOpBuiltInRegexp().builtInRegexpLike)
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func ptrRegexpMatchType(s string) *string { return &s }
+
+func TestStoredLikeOverloadsKeepReleasedSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	text.Charset = types.CharsetUTF8MB4Bin
+
+	// Generated-column metadata persists the chosen overload ID. Decode a
+	// descriptor with the released slot before exercising it.
+	run := func(t *testing.T, id int64, argsTypes []types.Type, values ...string) []bool {
+		t.Helper()
+		column := &plan.GeneratedCol{
+			IsStored: true,
+			Expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: id},
+			}}},
+		}
+		data, err := types.Encode(column)
+		require.NoError(t, err)
+		var decoded plan.GeneratedCol
+		require.NoError(t, types.Decode(data, &decoded))
+
+		v := vector.NewVec(argsTypes[0])
+		defer v.Free(proc.Mp())
+		for _, value := range values[1:] {
+			require.NoError(t, vector.AppendBytes(v, []byte(value), false, proc.Mp()))
+		}
+		pattern, err := vector.NewConstBytes(argsTypes[1], []byte(values[0]), v.Length(), proc.Mp())
+		require.NoError(t, err)
+		defer pattern.Free(proc.Mp())
+		inputs := []*vector.Vector{v, pattern}
+		if len(argsTypes) == 3 {
+			escape, err := vector.NewConstBytes(argsTypes[2], []byte("!"), v.Length(), proc.Mp())
+			require.NoError(t, err)
+			defer escape.Free(proc.Mp())
+			inputs = append(inputs, escape)
+		}
+		out, err := RunFunctionDirectly(proc, decoded.Expr.GetF().Func.Obj, inputs, v.Length())
+		require.NoError(t, err)
+		defer out.Free(proc.Mp())
+		return append([]bool(nil), vector.MustFixedColNoTypeCheck[bool](out)...)
+	}
+
+	for _, tc := range []struct {
+		pattern, multibyte, ascii string
+	}{
+		{"_", "中", "z"},
+		{"_x", "中x", "zx"},
+		{"x_", "x中", "xz"},
+		{"%x_", "yx中", "yxz"},
+		{"_x%", "中xy", "zxy"},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			for _, operator := range []struct {
+				name         string
+				fid, oldSlot int32
+				newSlot      int32
+			}{
+				{"like", LIKE, 1, 7},
+				{"ilike", ILIKE, 0, 2},
+			} {
+				args := []types.Type{text, text}
+				fresh, err := GetFunctionByName(t.Context(), operator.name, args)
+				require.NoError(t, err)
+				require.Equal(t, encodeOverloadID(operator.fid, operator.newSlot), fresh.GetEncodedOverloadID())
+				require.Equal(t, []bool{false, true}, run(t, encodeOverloadID(operator.fid, operator.oldSlot), args, tc.pattern, tc.multibyte, tc.ascii))
+				require.Equal(t, []bool{true, true}, run(t, fresh.GetEncodedOverloadID(), args, tc.pattern, tc.multibyte, tc.ascii))
+			}
+		})
+	}
+
+	// The released explicit-ESCAPE LIKE path matches text regardless of
+	// vector charset. Newly bound binary LIKE matches bytes instead.
+	binary := text
+	binary.Charset = types.CharsetBinary
+	args := []types.Type{binary, text, text}
+	fresh, err := GetFunctionByName(t.Context(), "like", args)
+	require.NoError(t, err)
+	require.Equal(t, encodeOverloadID(LIKE, 10), fresh.GetEncodedOverloadID())
+	require.Equal(t, []bool{true, true}, run(t, encodeOverloadID(LIKE, 4), args, "_", "中", "z"))
+	require.Equal(t, []bool{false, true}, run(t, fresh.GetEncodedOverloadID(), args, "_", "中", "z"))
 }

@@ -238,6 +238,22 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 	run("boolean", vector.PrepareParamBoolean,
 		[]string{"true", "false"}, bit64, []uint64{1, 0}, false)
 	run("string bytes", vector.PrepareParamNone, []string{"5"}, bit64, []uint64{53}, false)
+
+	for _, width := range []int32{1, 8, 64} {
+		t.Run(fmt.Sprintf("null bit%d", width), func(t *testing.T) {
+			bitType := types.New(types.T_bit, width, 0)
+			tcc := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1"}, []bool{true, false}),
+					NewFunctionTestInput(bitType, []uint64{}, nil),
+				},
+				NewFunctionTestResult(bitType, false, []uint64{0, 1}, []bool{true, false}), NewCast)
+			tcc.parameters[0].SetPrepareParamKind(vector.PrepareParamInteger)
+			succeed, info := tcc.Run()
+			require.True(t, succeed, info)
+		})
+	}
+
 	run("negative string rejected", vector.PrepareParamNone,
 		[]string{"-6109877384019645241"}, bit64, nil, true)
 	run("narrow integer rejected", vector.PrepareParamInteger, []string{"-1"}, bit63, nil, true)
@@ -4435,9 +4451,7 @@ func TestFormatDataTruncationError(t *testing.T) {
 	)
 	require.Contains(t, err3.Error(), "Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column.")
 
-	// Generic casts and non-CHAR/VARCHAR targets preserve the legacy internal
-	// error contract even if the caller accidentally marks the operation as an
-	// assignment.
+	// Generic casts retain the legacy error. Binary assignments use byte widths and 1406.
 	genericErr := formatDataTruncationError(ctx, constVec, toType, "")
 	require.Equal(t, moerr.ErrInternal, genericErr.(*moerr.Error).ErrorCode())
 	binaryErr := formatDataTruncationError(
@@ -4447,7 +4461,11 @@ func TestFormatDataTruncationError(t *testing.T) {
 		"",
 		true,
 	)
-	require.Equal(t, moerr.ErrInternal, binaryErr.(*moerr.Error).ErrorCode())
+	require.Equal(t, moerr.ErrCastWidthExceeded, binaryErr.(*moerr.Error).ErrorCode())
+	require.EqualValues(t, 1406, binaryErr.(*moerr.Error).MySQLCode())
+	require.Equal(t, "22001", binaryErr.(*moerr.Error).SqlState())
+	genericBinary := formatDataTruncationError(ctx, constVec, types.New(types.T_varbinary, 3, 0), "")
+	require.Equal(t, moerr.ErrInternal, genericBinary.(*moerr.Error).ErrorCode())
 }
 
 // TestIsStrictSqlModeSessionInfoFallback covers the branches TestIsStrictSqlMode

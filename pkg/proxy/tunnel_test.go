@@ -1427,6 +1427,13 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		busy, pending := tun.requestStatus()
 		require.False(t, busy)
 		require.True(t, pending)
+		tun.trackServerResponse(makeOKPacket(8))
+		_, pending = tun.requestStatus()
+		require.True(t, pending, "unsolicited packets cannot confirm a silent command")
+		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
+		tun.discardConsumedRequest()
+		_, pending = tun.requestStatus()
+		require.True(t, pending, "a proxy-local reply cannot confirm CN execution")
 		tun.trackClientRequest(makeSimplePacket("select 1"))
 		tun.trackServerResponse(makeOKPacket(8))
 		busy, pending = tun.requestStatus()
@@ -1551,7 +1558,7 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		tun := &tunnel{}
 		statistics := []byte{1, 0, 0, 0, byte(frontend.COM_STATISTICS)}
 		require.True(t, tun.trackClientRequest(statistics))
-		require.True(t, tun.trackServerResponse(makeErrPacket(8)))
+		require.True(t, tun.trackServerResponse(makeErrPacket(8)).preserveTxnStatus)
 		require.False(t, tun.hasInFlightClientRequest())
 	})
 
@@ -1576,8 +1583,8 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		tun := &tunnel{}
 		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
 		require.False(t, tun.trackClientRequest(makeSimplePacket("select 2")))
-		require.False(t, tun.trackServerResponse(makeOKPacket(8)))
-		require.False(t, tun.trackServerResponse(makeOKPacket(8)))
+		require.False(t, tun.trackServerResponse(makeOKPacket(8)).preserveTxnStatus)
+		require.False(t, tun.trackServerResponse(makeOKPacket(8)).preserveTxnStatus)
 		require.True(t, tun.requestBoundary.ambiguous)
 		require.True(t, tun.hasInFlightClientRequest())
 	})

@@ -16,6 +16,7 @@ package tree
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
@@ -194,6 +195,12 @@ func init() {
 		func(a *AlterPartitionRedefinePartitionClause) { a.reset() },
 		reuse.DefaultOptions[AlterPartitionRedefinePartitionClause](), //.
 	) // WithEnableChecker()
+
+	reuse.CreatePool[AlterPartitionCountClause](
+		func() *AlterPartitionCountClause { return &AlterPartitionCountClause{} },
+		func(a *AlterPartitionCountClause) { *a = AlterPartitionCountClause{} },
+		reuse.DefaultOptions[AlterPartitionCountClause](),
+	)
 
 	reuse.CreatePool[AlterPartitionAddPartitionClause](
 		func() *AlterPartitionAddPartitionClause { return &AlterPartitionAddPartitionClause{} },
@@ -788,6 +795,8 @@ func (node *AlterTable) reset() {
 		switch opt := node.PartitionOption.(type) {
 		case *AlterPartitionRedefinePartitionClause:
 			opt.Free()
+		case *AlterPartitionCountClause:
+			opt.Free()
 		case *AlterPartitionAddPartitionClause:
 			opt.Free()
 		case *AlterPartitionDropPartitionClause:
@@ -1089,6 +1098,7 @@ func (node *AlterOptionAlterAutoUpdate) reset() {
 
 type AlterOptionAlterCheck struct {
 	alterOptionImpl
+	Name    Identifier
 	Type    string
 	Enforce bool
 }
@@ -1105,11 +1115,11 @@ func (node *AlterOptionAlterCheck) Free() { reuse.Free[AlterOptionAlterCheck](no
 func (node *AlterOptionAlterCheck) Format(ctx *FmtCtx) {
 	ctx.WriteString("alter ")
 	ctx.WriteString(node.Type + " ")
-	if node.Enforce {
-		ctx.WriteString("enforce")
-	} else {
-		ctx.WriteString("not enforce")
+	ctx.WriteIdentifier(node.Name)
+	if !node.Enforce {
+		ctx.WriteString(" not")
 	}
+	ctx.WriteString(" enforced")
 }
 
 func (node AlterOptionAlterCheck) TypeName() string { return "tree.AlterOptionAlterCheck" }
@@ -1854,6 +1864,38 @@ func (node *AlterPartitionRedefinePartitionClause) reset() {
 		node.PartitionOption.Free()
 	}
 	*node = AlterPartitionRedefinePartitionClause{}
+}
+
+// AlterPartitionCountClause changes the number of HASH or KEY partitions.
+// ADD with an explicit list of definitions uses AlterPartitionAddPartitionClause.
+type AlterPartitionCountClause struct {
+	alterPartitionOptionImpl
+	Typ   AlterPartitionOptionType
+	Count uint64
+}
+
+func NewAlterPartitionCountClause(typ AlterPartitionOptionType, count uint64) *AlterPartitionCountClause {
+	a := reuse.Alloc[AlterPartitionCountClause](nil)
+	a.Typ = typ
+	a.Count = count
+	return a
+}
+
+func (node *AlterPartitionCountClause) Format(ctx *FmtCtx) {
+	if node.Typ == AlterPartitionCoalescePartition {
+		ctx.WriteString(" coalesce partition ")
+	} else {
+		ctx.WriteString(" add partition partitions ")
+	}
+	ctx.WriteString(strconv.FormatUint(node.Count, 10))
+}
+
+func (node AlterPartitionCountClause) TypeName() string {
+	return "tree.AlterPartitionCountClause"
+}
+
+func (node *AlterPartitionCountClause) Free() {
+	reuse.Free(node, nil)
 }
 
 type AlterPartitionAddPartitionClause struct {

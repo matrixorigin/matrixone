@@ -178,6 +178,12 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 type FeTxnOption struct {
 	//byBegin denotes the txn started by the BEGIN stmt
 	byBegin bool
+	// startsTxn means Create started initializing a transaction for this
+	// statement, including partial initialization that needs rollback.
+	startsTxn bool
+	// statementRollbackReady means the workspace established this statement's
+	// checkpoint, allowing a failure to roll back only this statement.
+	statementRollbackReady bool
 	//autoCommit the variable AUTOCOMMIT is enabled
 	autoCommit bool
 	//byCommit denotes the txn committed by the COMMIT
@@ -191,6 +197,8 @@ type FeTxnOption struct {
 
 func (opt *FeTxnOption) Close() {
 	opt.byBegin = false
+	opt.startsTxn = false
+	opt.statementRollbackReady = false
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
@@ -328,8 +336,8 @@ func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inheritedRea
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
-	// check BEGIN stmt
-	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
+	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe()
+	if execCtx.txnOpt.startsTxn {
 		//commit existed txn anyway
 		readOnly, sessionWorkspace := th.startingAccessMode(execCtx, stmt)
 		if inheritedReadOnly != nil {
@@ -502,6 +510,17 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		}
 		if fixed {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+		} else if ses.isolationExplicit.Load() && !ses.GetIsInternal() {
+			level, err := ses.GetSessionSysVar("transaction_isolation")
+			if err != nil {
+				return err
+			}
+			switch level {
+			case "REPEATABLE-READ":
+				opts = append(opts, txnclient.WithRepeatableReads())
+			case "READ-COMMITTED":
+				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+			}
 		}
 	}
 
@@ -542,6 +561,13 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		if back.forcePessimisticRC {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
 		}
+	}
+	// The internal logger's explicit statement export transaction must hold
+	// its fence in pessimistic RC, even on an optimistic CN.
+	if execCtx.txnOpt.byBegin && accountID == 0 && userName == "mo_logger" {
+		opts = append(opts,
+			txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic),
+			txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
 	}
 
 	if backSes, ok := execCtx.ses.(*backSession); ok && !backSes.readSnapshot.IsEmpty() {
@@ -590,6 +616,20 @@ func (th *TxnHandler) GetTxn() TxnOperator {
 	return th.txnOp
 }
 
+func (th *TxnHandler) shouldFinishTxnUnsafe(execCtx *ExecCtx) bool {
+	if execCtx.implicitCommit || th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
+		return true
+	}
+	if !th.inActiveTxnUnsafe() {
+		return false
+	}
+	// A standalone SET owns its temporary transaction. A SET that reuses
+	// a transaction leaves it open unless SetAutocommit commits it on an
+	// OFF-to-ON transition.
+	return NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
+		execCtx.txnOpt.startsTxn && IsParameterModificationStatement(execCtx.stmt)
+}
+
 // Commit commits the txn.
 // option bits decide the actual commit behaviour
 func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
@@ -611,18 +651,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 			}
 		}
 	}
-	/*
-		Commit Rules:
-		1, if it is in single-statement mode:
-			it commits.
-		2, if it is in multi-statement mode:
-			if the statement is the one can be executed in the active transaction,
-				the transaction need to be committed at the end of the statement.
-	*/
-	if th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
-		execCtx.implicitCommit ||
-		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byCommit {
+	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
 		err = th.commitUnsafe(execCtx, nil)
@@ -788,29 +817,21 @@ func (th *TxnHandler) rollback(
 	// this statement's rows non-durable: deferred Kafka progress must be
 	// discarded, never published — the chain replays, it never skips
 	sessionFinalizeKafkaProgress(execCtx, false)
+	// Resolve a prepared SET without holding th.mu, because prepared
+	// statement lookup locks the session.
+	setWithoutCheckpoint := setFailedBeforeCheckpoint(execCtx)
 	var err error
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	// Roll back the whole transaction for a session workspace, in
-	// single-statement mode, for an implicit-commit statement (except a
-	// staged SET that fails before its implicit commit), or when the error
-	// policy requires it.
-	_, stagedSet := execCtx.stmt.(*tree.SetVar)
-	if th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
-		execCtx.implicitCommit ||
-		!stagedSet && th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byRollback {
+	// Without a checkpoint for SET, rolling back the last statement could
+	// undo an earlier successful statement and leave the transaction open.
+	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byRollback || setWithoutCheckpoint {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe1)
-		//Case1.1: autocommit && not_begin
-		//Case1.2: (not_autocommit || begin) && activeTxn && needToBeCommitted
-		//Case1.3: the error that should rollback the whole txn
 		err = th.rollbackUnsafe(execCtx, operationCtx)
 	} else {
-		//Case2: not ( autocommit && !begin ) && not ( activeTxn && needToBeCommitted )
-		//<==>  ( not_autocommit || begin ) && not ( activeTxn && needToBeCommitted )
-		//just rollback statement
+		// Roll back only the failed statement in the existing transaction.
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe2)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe2)
 		//non derived statement
@@ -829,6 +850,22 @@ func (th *TxnHandler) rollback(
 		}
 	}
 	return err
+}
+
+func setFailedBeforeCheckpoint(execCtx *ExecCtx) bool {
+	if execCtx.txnOpt.statementRollbackReady {
+		return false
+	}
+	stmt := execCtx.stmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		// Workspace admission precedes replacing EXECUTE with its prepared AST.
+		prepared, err := execCtx.ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name))
+		if err != nil || prepared == nil {
+			return false
+		}
+		stmt = prepared.PrepareStmt
+	}
+	return IsParameterModificationStatement(stmt)
 }
 
 func (th *TxnHandler) rollbackUnsafe(
@@ -1091,4 +1128,55 @@ func (th *TxnHandler) OptionBitsIsSet(bit uint32) bool {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return bitsIsSet(th.optionBits, bit)
+}
+
+type savepointWorkspace interface {
+	CreateSavepoint(string)
+	ReleaseSavepoint(string) bool
+	RollbackToSavepoint(context.Context, string) (bool, bool, error)
+}
+
+func (th *TxnHandler) handleSavepoint(execCtx *ExecCtx) error {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	var ws savepointWorkspace
+	if th.inActiveTxnUnsafe() {
+		if th.shareTxn {
+			return moerr.NewNotSupported(execCtx.reqCtx, "savepoints in a shared transaction")
+		}
+		ws, _ = th.txnOp.GetWorkspace().(savepointWorkspace)
+		if ws == nil {
+			return moerr.NewNotSupported(execCtx.reqCtx, "savepoints for this workspace")
+		}
+	}
+	var name string
+	switch s := execCtx.stmt.(type) {
+	case *tree.SavePoint:
+		if ws != nil {
+			ws.CreateSavepoint(string(s.Name))
+		}
+		return nil
+	case *tree.ReleaseSavePoint:
+		name = string(s.Name)
+		if ws != nil && ws.ReleaseSavepoint(name) {
+			return nil
+		}
+	case *tree.RollbackToSavePoint:
+		name = string(s.Name)
+		if ws != nil {
+			var found, abort bool
+			err, recovered := ExecuteFuncWithRecover(func() error {
+				var err error
+				found, abort, err = ws.RollbackToSavepoint(th.txnCtx, name)
+				return err
+			})
+			if recovered || abort {
+				return errors.Join(err, th.rollbackUnsafe(execCtx, nil))
+			}
+			if found || err != nil {
+				return err
+			}
+		}
+	}
+	return moerr.NewInvalidInputf(execCtx.reqCtx, "SAVEPOINT %s does not exist", name)
 }

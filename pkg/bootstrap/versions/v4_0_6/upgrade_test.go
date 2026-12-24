@@ -36,7 +36,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 12)
+	require.Len(t, tenantUpgEntries, 18)
 	require.Len(t, clusterUpgEntries, 2)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
@@ -90,11 +90,25 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, subPartStats.UpgType)
 	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, subPartStats.UpgSql)
 
+	require.Equal(t, sysview.InformationSchemaCheckConstraintsDDL, tenantUpgEntries[9].UpgSql)
+	require.Equal(t, sysview.InformationSchemaTableConstraintsDDL, tenantUpgEntries[10].UpgSql)
+	require.Equal(t, sysview.InformationSchemaReferentialConstraintsDDL, tenantUpgEntries[11].UpgSql)
+	require.Equal(t, sysview.InformationSchemaCollationsData, tenantUpgEntries[12].UpgSql)
+	require.Equal(t, sysview.InformationSchemaCollationCharacterSetApplicabilityDDL, tenantUpgEntries[13].UpgSql)
+	require.Equal(t, sysview.InformationSchemaColumnStatisticsDDL, tenantUpgEntries[14].UpgSql)
+	columnsDataType := tenantUpgEntries[15]
+	require.Equal(t, sysview.InformationDBConst, columnsDataType.Schema)
+	require.Equal(t, "COLUMNS", columnsDataType.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, columnsDataType.UpgType)
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), columnsDataType.UpgSql)
+	require.Equal(t, sysview.InformationSchemaViewsDDL, tenantUpgEntries[16].UpgSql)
+	require.Equal(t, sysview.InformationSchemaPartitionsDDL, tenantUpgEntries[17].UpgSql)
+
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(11), meta.VersionOffset)
+	require.Equal(t, uint32(14), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -121,6 +135,65 @@ func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
+}
+
+func TestUpgradeColumnsDeclaredMetadataViewIsIdempotent(t *testing.T) {
+	entry := upgradeColumnsDeclaredMetadataView()
+	definition := sysview.InformationSchemaColumnsUTF8MB4DDL()
+	var ddl []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'columns'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{definition})
+			return res.GetResult(), nil
+		case sql == entry.PreSql:
+			ddl = append(ddl, sql)
+		case sql == entry.UpgSql:
+			ddl = append(ddl, sql)
+			definition = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
+}
+
+func TestUpgradeColumnsDataTypeViewIsIdempotent(t *testing.T) {
+	entry := upgradeColumnsDataTypeView()
+	definition := sysview.InformationSchemaColumnsDDL
+	var ddl []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'columns'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{definition})
+			return res.GetResult(), nil
+		case sql == entry.PreSql:
+			ddl = append(ddl, sql)
+		case sql == entry.UpgSql:
+			ddl = append(ddl, sql)
+			definition = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), definition)
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
@@ -259,57 +332,58 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		"statistics":  sysview.InformationSchemaStatisticsDDL,
 		"processlist": sysview.InformationSchemaProcesslistWithIDDDL,
 	}
-	var executedDDL []string
+	collationsPopulated := false
+	var mutations []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
-		for _, entry := range tenantUpgEntries[9:] {
-			if strings.Contains(sql, "tbl.relname = '"+entry.TableName+"'") {
-				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-				res.NewBatch()
-				executor.AppendStringRows(res, 0, []string{views[entry.TableName]})
-				return res.GetResult(), nil
+		for _, entry := range tenantUpgEntries[4:] {
+			if entry.UpgType == versions.MODIFY_METADATA {
+				continue
 			}
+			name := strings.ToLower(entry.TableName)
 			if sql == entry.UpgSql {
-				executedDDL = append(executedDDL, sql)
-				views[entry.TableName] = sql
+				mutations = append(mutations, sql)
+				views[name] = sql
 				return executor.Result{}, nil
 			}
+			if !strings.Contains(sql, "tbl.relname = '"+name+"'") {
+				continue
+			}
+			ddl, exists := views[name]
+			if !exists {
+				return executor.Result{}, nil
+			}
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{ddl})
+			return res.GetResult(), nil
 		}
 		switch {
-		case strings.Contains(sql, "tbl.relname = 'columns'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["columns"]})
-			return res.GetResult(), nil
-		case strings.Contains(sql, "tbl.relname = 'statistics'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["statistics"]})
-			return res.GetResult(), nil
-		case strings.Contains(sql, "tbl.relname = 'processlist'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["processlist"]})
-			return res.GetResult(), nil
+		case sql == informationSchemaCollationsCheckSQL():
+			if collationsPopulated {
+				res := executor.NewMemResult(nil, nil)
+				res.NewBatchWithRowCount(1)
+				return res.GetResult(), nil
+			}
+		case sql == "DELETE FROM information_schema.COLLATIONS":
+			mutations = append(mutations, sql)
+			collationsPopulated = false
+		case sql == sysview.InformationSchemaCollationsData:
+			mutations = append(mutations, sql)
+			collationsPopulated = true
 		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
-			executedDDL = append(executedDDL, sql)
-		case sql == sysview.InformationSchemaColumnsDeclaredMetadataDDL():
-			executedDDL = append(executedDDL, sql)
-			views["columns"] = sql
-		case sql == sysview.InformationSchemaStatisticsPrefixSubPartDDL:
-			executedDDL = append(executedDDL, sql)
-			views["statistics"] = sql
+			mutations = append(mutations, sql)
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
 		}
 		return executor.Result{}, nil
 	}, nil)
 
-	viewEntries := tenantUpgEntries[4:]
-	// First run refreshes the older views and installs the constraint views.
-	for _, entry := range viewEntries {
+	entries := tenantUpgEntries[4:]
+	// Start with the previous view definitions and empty collation metadata.
+	for _, entry := range entries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
-	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), views["columns"])
+	require.Equal(t, sysview.InformationSchemaColumnsDataTypeDDL(), views["columns"])
 	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, views["statistics"])
 	require.Equal(t, []string{
 		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
@@ -322,14 +396,26 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaTableConstraintsDDL,
 		"DROP VIEW IF EXISTS information_schema.referential_constraints",
 		sysview.InformationSchemaReferentialConstraintsDDL,
-	}, executedDDL)
+		"DELETE FROM information_schema.COLLATIONS",
+		sysview.InformationSchemaCollationsData,
+		"DROP VIEW IF EXISTS information_schema.COLLATION_CHARACTER_SET_APPLICABILITY;",
+		sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
+		"DROP VIEW IF EXISTS information_schema.COLUMN_STATISTICS;",
+		sysview.InformationSchemaColumnStatisticsDDL,
+		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		sysview.InformationSchemaColumnsDataTypeDDL(),
+		"DROP VIEW IF EXISTS information_schema.views",
+		sysview.InformationSchemaViewsDDL,
+		"DROP VIEW IF EXISTS information_schema.partitions",
+		sysview.InformationSchemaPartitionsDDL,
+	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
-	executedDDL = nil
-	for _, entry := range viewEntries {
+	mutations = nil
+	for _, entry := range entries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
-	require.Empty(t, executedDDL)
+	require.Empty(t, mutations)
 }
 
 type generatedDecimalExec struct {
@@ -398,4 +484,61 @@ func TestReconcileGeneratedDecimals(t *testing.T) {
 			require.Equal(t, 2, calls)
 		})
 	}
+}
+
+func TestRepairTenantInformationSchema(t *testing.T) {
+	pool := mpool.MustNewZero()
+	defer func() { require.Zero(t, pool.CurrNB()) }()
+	op, closeTxn := client.NewTestTxnOperator(t.Context())
+	defer closeTxn()
+	var repaired []uint32
+	// Count tenant visits without replaying all the view definitions tested above.
+	stub := gostub.Stub(&tenantUpgEntries, []versions.UpgradeEntry{
+		{Schema: catalog.MO_CATALOG},
+		{Schema: sysview.InformationDBConst, CheckFunc: func(_ executor.TxnExecutor, id uint32) (bool, error) {
+			repaired = append(repaired, id)
+			return true, nil
+		}},
+	})
+	defer stub.Reset()
+	calls := 0
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		calls++
+		switch calls {
+		case 1:
+			require.Contains(t, sql, "a.account_id > -1")
+			res := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, pool)
+			for _, start := range []int32{0, 8} {
+				res.NewBatchWithRowCount(8)
+				ids := make([]int32, 8)
+				for i := range ids {
+					ids[i] = start + int32(i)
+				}
+				require.NoError(t, executor.AppendFixedRows(res, 0, ids))
+			}
+			return res.GetResult(), nil
+		case 2:
+			require.Contains(t, sql, "a.account_id > 15")
+			return executor.Result{}, nil
+		default:
+			return executor.Result{}, moerr.NewInternalErrorNoCtx("discovery failed")
+		}
+	}, op)
+	ids, more, err := IncompleteTenantSchemas(txn, -1)
+	require.NoError(t, err)
+	require.True(t, more)
+	require.Len(t, ids, 16)
+	for _, id := range ids {
+		require.NoError(t, RepairTenantInformationSchema(txn, uint32(id)))
+	}
+	require.Len(t, repaired, 16)
+	for i, id := range repaired {
+		require.EqualValues(t, i, id)
+	}
+	rest, more, err := IncompleteTenantSchemas(txn, ids[len(ids)-1])
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Empty(t, rest)
+	_, _, err = IncompleteTenantSchemas(txn, -1)
+	require.ErrorContains(t, err, "discovery failed")
 }

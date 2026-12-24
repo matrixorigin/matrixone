@@ -13,16 +13,16 @@ ORDER BY CHARACTER_SET_NAME;
 character_set_name    default_collate_name    maxlen
 binary    binary    1
 utf8    utf8_bin    4
-utf8mb4    utf8mb4_bin    4
+utf8mb4    utf8mb4_0900_ai_ci    4
 SHOW COLLATION;
 Collation    Charset    Id    Default    Compiled    Sortlen    Pad_attribute
 binary    binary    63    YES    Yes    1    NO PAD
 utf8_bin    utf8    83    YES    Yes    1    NO PAD
 utf8_general_ci    utf8    33        Yes    1    PAD SPACE
 utf8_unicode_ci    utf8    192        Yes    1    PAD SPACE
-utf8mb4_0900_ai_ci    utf8mb4    255        Yes    0    NO PAD
+utf8mb4_0900_ai_ci    utf8mb4    255    Yes    Yes    0    NO PAD
 utf8mb4_0900_bin    utf8mb4    309        Yes    1    NO PAD
-utf8mb4_bin    utf8mb4    46    YES    Yes    1    NO PAD
+utf8mb4_bin    utf8mb4    46        Yes    1    NO PAD
 utf8mb4_de_pb_0900_ai_ci    utf8mb4    256        Yes    0    NO PAD
 utf8mb4_general_ci    utf8mb4    45        Yes    1    PAD SPACE
 utf8mb4_is_0900_ai_ci    utf8mb4    257        Yes    0    NO PAD
@@ -30,9 +30,9 @@ utf8mb4_lv_0900_ai_ci    utf8mb4    258        Yes    0    NO PAD
 utf8mb4_unicode_ci    utf8mb4    224        Yes    1    PAD SPACE
 SHOW COLLATION LIKE 'utf8mb4%';
 Collation    Charset    Id    Default    Compiled    Sortlen    Pad_attribute
-utf8mb4_0900_ai_ci    utf8mb4    255        Yes    0    NO PAD
+utf8mb4_0900_ai_ci    utf8mb4    255    Yes    Yes    0    NO PAD
 utf8mb4_0900_bin    utf8mb4    309        Yes    1    NO PAD
-utf8mb4_bin    utf8mb4    46    YES    Yes    1    NO PAD
+utf8mb4_bin    utf8mb4    46        Yes    1    NO PAD
 utf8mb4_de_pb_0900_ai_ci    utf8mb4    256        Yes    0    NO PAD
 utf8mb4_general_ci    utf8mb4    45        Yes    1    PAD SPACE
 utf8mb4_is_0900_ai_ci    utf8mb4    257        Yes    0    NO PAD
@@ -40,9 +40,9 @@ utf8mb4_lv_0900_ai_ci    utf8mb4    258        Yes    0    NO PAD
 utf8mb4_unicode_ci    utf8mb4    224        Yes    1    PAD SPACE
 SHOW COLLATION WHERE Charset = 'utf8mb4';
 Collation    Charset    Id    Default    Compiled    Sortlen    Pad_attribute
-utf8mb4_0900_ai_ci    utf8mb4    255        Yes    0    NO PAD
+utf8mb4_0900_ai_ci    utf8mb4    255    Yes    Yes    0    NO PAD
 utf8mb4_0900_bin    utf8mb4    309        Yes    1    NO PAD
-utf8mb4_bin    utf8mb4    46    YES    Yes    1    NO PAD
+utf8mb4_bin    utf8mb4    46        Yes    1    NO PAD
 utf8mb4_de_pb_0900_ai_ci    utf8mb4    256        Yes    0    NO PAD
 utf8mb4_general_ci    utf8mb4    45        Yes    1    PAD SPACE
 utf8mb4_is_0900_ai_ci    utf8mb4    257        Yes    0    NO PAD
@@ -50,11 +50,11 @@ utf8mb4_lv_0900_ai_ci    utf8mb4    258        Yes    0    NO PAD
 utf8mb4_unicode_ci    utf8mb4    224        Yes    1    PAD SPACE
 SHOW COLLATION WHERE Collation = 'utf8mb4_bin';
 Collation    Charset    Id    Default    Compiled    Sortlen    Pad_attribute
-utf8mb4_bin    utf8mb4    46    YES    Yes    1    NO PAD
+utf8mb4_bin    utf8mb4    46        Yes    1    NO PAD
 SHOW COLLATION WHERE Charset = 'utf8mb4' AND Collation LIKE '%bin%';
 Collation    Charset    Id    Default    Compiled    Sortlen    Pad_attribute
 utf8mb4_0900_bin    utf8mb4    309        Yes    1    NO PAD
-utf8mb4_bin    utf8mb4    46    YES    Yes    1    NO PAD
+utf8mb4_bin    utf8mb4    46        Yes    1    NO PAD
 CREATE DATABASE charset_test;
 USE charset_test;
 CREATE TABLE charset_metadata_repro (
@@ -72,9 +72,9 @@ AND c.table_name = 'charset_metadata_repro'
 AND c.column_name IN ('c_char', 'c_varchar', 'c_text')
 ORDER BY c.ordinal_position;
 data_type    character_set_name    character_maximum_length    character_octet_length    maxlen
-CHAR    utf8    8    32    4
-VARCHAR    utf8    128    512    4
-TEXT    utf8    0    0    4
+char    utf8    8    32    4
+varchar    utf8    128    512    4
+text    utf8    0    0    4
 DROP TABLE charset_metadata_repro;
 DROP DATABASE IF EXISTS charset_test_utf8;
 CREATE DATABASE charset_test_utf8 CHARACTER SET utf8;
@@ -144,13 +144,13 @@ SHOW CREATE TABLE t_column_charset;
 Table    Create Table
 t_column_charset    CREATE TABLE `t_column_charset` (\n  `id` int NOT NULL,\n  `name_default` varchar(100) DEFAULT NULL,\n  `name_utf8` varchar(100) DEFAULT NULL,\n  `name_utf8mb4` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_bin` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_general` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 DESC t_column_charset;
-Field    Type    Null    Key    Default    Extra    Comment
-id    INT(32)    NO    PRI    null        
-name_default    VARCHAR(100)    YES        null        
-name_utf8    VARCHAR(100)    YES        null        
-name_utf8mb4    VARCHAR(100)    YES        null        
-name_utf8mb4_bin    VARCHAR(100)    YES        null        
-name_utf8mb4_general    VARCHAR(100)    YES        null        
+Field    Type    Null    Key    Default    Extra
+id    int    NO    PRI    null
+name_default    varchar(100)    YES        null
+name_utf8    varchar(100)    YES        null
+name_utf8mb4    varchar(100)    YES        null
+name_utf8mb4_bin    varchar(100)    YES        null
+name_utf8mb4_general    varchar(100)    YES        null
 CREATE TABLE t_insert_test (
 id INT PRIMARY KEY,
 data VARCHAR(200)
@@ -531,7 +531,7 @@ t_alter  ¦  CREATE TABLE `t_alter` (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW FULL COLUMNS FROM t_alter LIKE 'name';
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
-name  ¦  TEXT(0)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦  Publish Error Message
+name  ¦  text  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦  Publish Error Message
 SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = 'charset_test' AND TABLE_NAME = 't_alter' AND COLUMN_NAME = 'name';
 ➤ CHARACTER_SET_NAME[12,-1,0]  ¦  COLLATION_NAME[12,-1,0]  𝄀
@@ -749,6 +749,29 @@ added  ¦  utf8mb4  ¦  utf8mb4_bin  ¦  Added payload
 SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 ➤ payload_hex[12,-1,0]  𝄀
 F09F9880
+CREATE TABLE t_ci_raw (
+id INT PRIMARY KEY,
+k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+v INT,
+UNIQUE KEY uk(k)
+);
+INSERT INTO t_ci_raw VALUES (1, 'AbC', 9), (2, 'abc', 99);
+SELECT id FROM t_ci_raw WHERE k = 'abc' ORDER BY id;
+➤ id[4,32,0]  𝄀
+2
+ALTER TABLE t_ci_raw ADD COLUMN extra INT;
+SELECT id FROM t_ci_raw WHERE k REGEXP '^ab' ORDER BY id;
+➤ id[4,32,0]  𝄀
+2
+UPDATE t_ci_raw SET v = 100 WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+➤ id[4,32,0]  ¦  k[12,-1,0]  ¦  v[4,32,0]  𝄀
+1  ¦  AbC  ¦  9  𝄀
+2  ¦  abc  ¦  100
+DELETE FROM t_ci_raw WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+➤ id[4,32,0]  ¦  k[12,-1,0]  ¦  v[4,32,0]  𝄀
+1  ¦  AbC  ¦  9
 DROP DATABASE IF EXISTS charset_test;
 DROP DATABASE IF EXISTS charset_test_utf8;
 DROP DATABASE IF EXISTS charset_test_utf8mb4;

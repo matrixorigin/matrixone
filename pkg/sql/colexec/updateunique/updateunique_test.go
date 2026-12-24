@@ -161,7 +161,7 @@ func TestAdmissionChecksOnlyAcceptedRowsBeforePublishing(t *testing.T) {
 			result, err := op.Call(proc)
 			if tc.wantError {
 				require.Nil(t, result.Batch)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError), err)
 				require.Zero(t, account.Snapshot().Used)
 				return
 			}
@@ -273,4 +273,32 @@ func TestAdmissionCancelledBeforeInput(t *testing.T) {
 	require.Nil(t, result.Batch)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, account.Snapshot().Used)
+}
+
+func TestInsertIgnoreReservesOnlySurvivingRowsAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op, _, _ := admissionOperator(t, proc)
+	op.RowID, op.Active = -1, -1
+	op.Keys = []Key{{Proposed: 4}, {Proposed: 8}}
+	first := admissionBatch(t, proc.Mp(), admissionRow{newU: 1, newV: 10})
+	second := admissionBatch(t, proc.Mp(),
+		admissionRow{newU: 2, newV: 10}, // Rejected by the first batch.
+		admissionRow{newU: 2, newV: 20}, // The preceding row did not reserve 2.
+		admissionRow{newU: 2, newV: 30},
+		admissionRow{newU: 3, newV: 30})
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	result, err := op.Call(proc)
+	require.NoError(t, err)
+	require.Same(t, first, result.Batch)
+	result, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []int32{2, 3}, vector.MustFixedColNoTypeCheck[int32](result.Batch.Vecs[4]))
+	require.Equal(t, []int32{20, 30}, vector.MustFixedColNoTypeCheck[int32](result.Batch.Vecs[8]))
+	require.Equal(t, 4, second.RowCount())
+	result, err = op.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
 }

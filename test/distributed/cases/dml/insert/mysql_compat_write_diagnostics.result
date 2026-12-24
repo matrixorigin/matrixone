@@ -1,0 +1,36 @@
+drop database if exists mysql_compat_write_diagnostics;
+create database mysql_compat_write_diagnostics;
+use mysql_compat_write_diagnostics;
+create table t (
+id int primary key,
+v int not null,
+twice int generated always as (v * 2) stored,
+constraint ck_positive check (v > 0)
+);
+create table staged (id int primary key, v int);
+insert into t (id,v) values (1,5);
+insert into staged values (2,7),(3,null);
+insert into t (id,v) select id,v from staged;
+Column 'v' cannot be null
+update t set v=null where id=1;
+Column 'v' cannot be null
+insert into t (id,v) values (1,5) on duplicate key update v=null;
+Column 'v' cannot be null
+insert into t (id,v) values (4,-1);
+constraint violation: Check constraint 'ck_positive' is violated
+insert into t (id,v) values (1,5);
+Duplicate entry '1' for key 'id'
+update t set twice=19 where id=1;
+The value specified for generated column 'twice' in table 't' is not allowed.
+insert into t (id,v,twice) values (4,9,null);
+The value specified for generated column 'twice' in table 't' is not allowed.
+select id,v,twice from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  twice[4,32,0]  𝄀
+1  ¦  5  ¦  10
+insert into t (id,v,twice) values (4,9,default);
+update t set v=7,twice=default where id=1;
+select id,v,twice from t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  twice[4,32,0]  𝄀
+1  ¦  7  ¦  14  𝄀
+4  ¦  9  ¦  18
+drop database mysql_compat_write_diagnostics;

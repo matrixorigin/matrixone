@@ -544,6 +544,36 @@ select case when o.id=0 then (select sum(v) from fallible where k<o.id) else 42 
 42
 select case when o.id=3 then (select sum(v) from fallible where k<o.id) else 42 end as n from scalar_o o where o.id=3;
 invalid input: Decimal128 Add overflow: 99999999999999999999999999999999999999+99999999999999999999999999999999999999
+update fallible set s='1' where k=1;
+select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=2;
+➤ n[-5,64,0]  𝄀
+1
+select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=3;
+invalid argument cast to int, bad value bad
+select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id) as n from scalar_o o where o.id=2;
+Subquery returns more than 1 row
+select (select cast(s as signed) from fallible where k<o.id union select cast(s as signed) from fallible where k<o.id) as n from scalar_o o where o.id=2;
+➤ n[-5,64,0]  𝄀
+1
+select (select cast(s as signed) from fallible where k=o.id union all select cast(s as signed) from fallible where k=o.id and k>100) as n from scalar_o o where o.id=0;
+➤ n[-5,64,0]  𝄀
+null
+select if(o.id=2,(select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100),42) as n from scalar_o o where o.id=3;
+➤ n[-5,64,0]  𝄀
+42
+prepare p from 'select (select cast(s as signed) from fallible where k<o.id union all select cast(s as signed) from fallible where k<o.id and k>100) as n from scalar_o o where o.id=?';
+set @fallible_id=2;
+execute p using @fallible_id;
+➤ n[-5,64,0]  𝄀
+1
+set @fallible_id=3;
+execute p using @fallible_id;
+invalid argument cast to int, bad value bad
+set @fallible_id=2;
+execute p using @fallible_id;
+➤ n[-5,64,0]  𝄀
+1
+deallocate prepare p;
 select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  ¦  e[12,-1,0]  𝄀
 0  ¦  null  ¦  null  𝄀
@@ -594,4 +624,19 @@ select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t 
 1  𝄀
 2  𝄀
 4
+create table expr_outer(id int primary key, a int);
+create table expr_values(k int, v int);
+insert into expr_outer values (10,null),(20,0),(30,0),(40,null),(50,7),(60,7);
+insert into expr_values values (0,1),(7,8),(7,100);
+select id from expr_outer o where o.a+1 in (select b from outer_t where id=o.a union select v from expr_values where k=o.a) order by id;
+➤ id[4,32,0]  𝄀
+20  𝄀
+30  𝄀
+50  𝄀
+60
+delete from expr_outer where a+1 = any (select b from outer_t where id=expr_outer.a union all select v from expr_values where k=expr_outer.a);
+select id from expr_outer order by id;
+➤ id[4,32,0]  𝄀
+10  𝄀
+40
 drop database correlated_union_semantics;

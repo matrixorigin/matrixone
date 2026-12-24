@@ -28,13 +28,16 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Offset 10 adds the branch origin catalog. Offset 11 refreshes constraint metadata.
+	// Offset 11 refreshes constraint metadata. Offset 12 installs the
+	// collation and column statistics metadata for existing accounts.
+	// Offset 13 refreshes COLUMNS DATA_TYPE metadata.
+	// Offset 14 refreshes VIEWS and PARTITIONS for existing accounts.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     11,
+		VersionOffset:     14,
 	}}
 }
 

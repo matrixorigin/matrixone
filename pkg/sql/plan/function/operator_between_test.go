@@ -223,6 +223,21 @@ func TestOpBetweenBool(t *testing.T) {
 	}
 }
 
+func TestBetweenStringRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := types.T_varbinary.ToType()
+	tc := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestConstInput(typ, []string{"b"}, nil),
+		NewFunctionTestInput(typ, []string{"a", "c", "a", "", ""}, []bool{false, false, false, true, true}),
+		NewFunctionTestInput(typ, []string{"c", "d", "a", "a", "c"}, nil),
+	}, NewFunctionTestResult(types.T_bool.ToType(), false,
+		[]bool{true, false, false, false, false}, []bool{false, false, false, false, true}), betweenImpl)
+	defer tc.Free()
+	ok, info := tc.Run()
+	require.True(t, ok, info)
+}
+
 func TestOpBetweenFixedNullBound(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	int64Type := types.T_int64.ToType()

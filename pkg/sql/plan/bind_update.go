@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -91,10 +92,122 @@ func (builder *QueryBuilder) makeUpdatedClusterByExpr(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
 }
 
+func shouldCountClientUpdateChanges(ctx CompilerContext, objRefs []*ObjectRef) bool {
+	client, ok := ctx.(interface{ ClientUpdateCounts() bool })
+	if !ok || !client.ClientUpdateCounts() {
+		return false
+	}
+	// CDC and task leases issue conditional no-op writes over ordinary SQL
+	// connections and use the matched count to check ownership.
+	for _, ref := range objRefs {
+		if ref == nil {
+			continue
+		}
+		if strings.EqualFold(ref.GetSchemaName(), catalog.MO_CATALOG) ||
+			strings.EqualFold(ref.GetSchemaName(), catalog.MOTaskDB) {
+			return false
+		}
+	}
+	return true
+}
+
+func updatePositions(alias string, oldCols, newCols map[string]int32) func(int, string) (int32, int32, bool) {
+	return func(_ int, name string) (int32, int32, bool) {
+		key := alias + "." + name
+		old, existed := oldCols[key]
+		next, assigned := newCols[key]
+		return old, next, assigned && existed
+	}
+}
+
+// Use column order, null-safe equality and already cast values. Re-evaluating
+// SET expressions here would give volatile assignments a second value.
+func (builder *QueryBuilder) updateRowsEqual(table *TableDef, source []*Expr,
+	tag int32, positions func(int, string) (int32, int32, bool)) (*Expr, error) {
+	ctx := builder.GetContext()
+	var same *Expr
+	for i, col := range table.Cols {
+		old, next, assigned := positions(i, col.Name)
+		if !assigned || old == next || col.Hidden {
+			continue
+		}
+		args := []*Expr{GetColExpr(source[old].Typ, tag, old),
+			GetColExpr(source[next].Typ, tag, next)}
+		switch types.T(col.Typ.Id) {
+		case types.T_geometry, types.T_geometry32:
+			// SQL equality does not accept geometry. Compare the stored
+			// bytes without changing the value or losing SQL NULL.
+			for i, arg := range args {
+				raw, err := appendCastBeforeExpr(ctx, arg, makeSimplePlan2Type(types.T_blob))
+				if err != nil {
+					return nil, err
+				}
+				args[i] = raw
+			}
+		case types.T_float32, types.T_float64:
+			// SQL <=> treats -0.0 and +0.0 as equal, whereas MySQL compares
+			// fixed-width float/double records by their stored IEEE bits.
+			for i, arg := range args {
+				encoded, err := BindFuncExprImplByPlanExpr(ctx, "serial_full", []*Expr{arg})
+				if err != nil {
+					return nil, err
+				}
+				args[i] = encoded
+			}
+		case types.T_char:
+			for i, arg := range args {
+				trimmed, err := BindFuncExprImplByPlanExpr(ctx, "rtrim", []*Expr{arg})
+				if err != nil {
+					return nil, err
+				}
+				args[i] = trimmed
+			}
+		}
+		equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", args)
+		if err != nil {
+			return nil, err
+		}
+		if same == nil {
+			same = equal
+		} else {
+			same, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{same, equal})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return same, nil
+}
+
+func (builder *QueryBuilder) updateChangeWeight(table *TableDef, source []*Expr,
+	tag int32, positions func(int, string) (int32, int32, bool)) (*Expr, error) {
+	same, err := builder.updateRowsEqual(table, source, tag, positions)
+	if err != nil || same == nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{same,
+		makePlan2Uint64ConstExprWithType(0), makePlan2Uint64ConstExprWithType(1)})
+}
+
 // Check a new physical key while excluding the row whose old key is deleted.
+// UPDATE finds candidate conflicts by SQL equality but may only exclude
+// physical keys that it actually removes. A pre-upgrade sibling can have
+// the same comparison key and the opposite zero sign.
+func updateOldKeys(t *TableDef, parts []string, projs *[]*Expr, tag, pos int32) []plan.ColRef {
+	raw := plan.ColRef{RelPos: tag, ColPos: pos}
+	e := (*projs)[pos]
+	key := constraintKey(t, parts, e)
+	if key == e {
+		return []plan.ColRef{raw}
+	}
+	cmp := plan.ColRef{RelPos: tag, ColPos: int32(len(*projs))}
+	*projs = append(*projs, DeepCopyExpr(key))
+	return []plan.ColRef{cmp, raw}
+}
+
 func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 	bindCtx *BindContext, tableDef *TableDef, objRef *ObjectRef, input int32,
-	oldKey plan.ColRef, newKey *Expr, action plan.Node_OnDuplicateAction,
+	oldKeys []plan.ColRef, newKey *Expr, action plan.Node_OnDuplicateAction,
 ) (int32, error) {
 	scanTag := builder.genNewBindTag()
 	scan := builder.appendNode(&plan.Node{
@@ -107,7 +220,8 @@ func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 
 	pkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
 	cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-		GetColExpr(tableDef.Cols[pkPos].Typ, scanTag, pkPos), newKey,
+		constraintKey(tableDef, tableDef.Pkey.Names, GetColExpr(tableDef.Cols[pkPos].Typ, scanTag, pkPos)),
+		constraintKey(tableDef, tableDef.Pkey.Names, newKey),
 	})
 	if err != nil {
 		return 0, err
@@ -128,8 +242,30 @@ func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 		OnDuplicateAction: action,
 		DedupColName:      name,
 		DedupColTypes:     keyTypes,
-		DedupJoinCtx:      &plan.DedupJoinCtx{OldColList: []plan.ColRef{oldKey}},
+		DedupJoinCtx:      &plan.DedupJoinCtx{OldColList: oldKeys},
 	}, bindCtx), nil
+}
+
+// With at most one candidate, a rejected row cannot reserve a key needed
+// by a later row. The ordinary dedup joins suffice. Only rely on the bound
+// target scan, never on estimates or a floating key with two legacy owners.
+func (builder *QueryBuilder) singleUpdateCandidate(id int32) bool {
+	var filters []*plan.Expr
+	for {
+		n := builder.qry.Nodes[id]
+		switch n.NodeType {
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT:
+			if len(n.Children) != 1 {
+				return false
+			}
+			filters = append(filters, n.FilterList...)
+			id = n.Children[0]
+		case plan.Node_TABLE_SCAN:
+			return singletonPKScan(n, append(filters, n.FilterList...), true)
+		default:
+			return false
+		}
+	}
 }
 
 func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext) (int32, error) {
@@ -161,9 +297,16 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			return 0, err
 		}
 	}
+	var needsAdmission bool
 	onDuplicateAction := plan.Node_FAIL
 	if stmt.Ignore {
 		onDuplicateAction = plan.Node_IGNORE
+		if !stmt.HasReturning() {
+			needsAdmission, err = builder.needsKeyAdmission(bindCtx, dmlCtx.tableDefs, dmlCtx.updateCol2Expr, 2)
+			if err != nil {
+				return 0, err
+			}
+		}
 	}
 
 	var selectList []tree.SelectExpr
@@ -181,7 +324,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 		tableDef := dmlCtx.tableDefs[i]
 		colOffsets[i] = int32(len(selectList))
-		useColInPartExpr := make(map[string]bool)
 
 		// append  table.* to project list
 		for _, col := range tableDef.Cols {
@@ -228,13 +370,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					delete(dmlCtx.updateCol2Expr[i], colName)
 					continue
 				}
-				return 0, moerr.NewInvalidInputf(builder.compCtx.GetContext(), "the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
-			}
-
-			if !dmlCtx.updatePartCol[i] {
-				if _, ok := useColInPartExpr[colName]; ok {
-					dmlCtx.updatePartCol[i] = true
-				}
+				return 0, moerr.NewGeneratedColumnValue(builder.compCtx.GetContext(), colName, tableDef.Name)
 			}
 
 			for _, colDef := range tableDef.Cols {
@@ -242,7 +378,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {
 							if constExpr.ValType == tree.P_null {
-								return 0, moerr.NewConstraintViolation(builder.compCtx.GetContext(), fmt.Sprintf("Column '%s' cannot be null", colName))
+								return 0, moerr.NewBadNullError(builder.compCtx.GetContext(), colName)
 							}
 						}
 
@@ -297,6 +433,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		return 0, err
 	}
 
+	if needsAdmission && !builder.singleUpdateCandidate(lastNodeID) {
+		return 0, newLegacyUpdatePlannerRouteError(updateRouteReasonKeyAdmission, moerr.NewUnsupportedDML(builder.GetContext(), "UPDATE IGNORE with multiple affected keys"))
+	}
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectNodeTag := selectNode.BindingTags[0]
 
@@ -360,7 +499,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 	}
 
-	if stmt.From != nil && len(stmt.From.Tables) > 0 {
+	if (stmt.From != nil && len(stmt.From.Tables) > 0) || len(dmlCtx.tableDefs) > 1 {
 		lastNodeID, selectNode, selectNodeTag, err = builder.appendUpdateFromDedupNode(
 			bindCtx, lastNodeID, selectNode, selectNodeTag, dmlCtx, oldColName2Idx, newColName2Idx)
 		if err != nil {
@@ -376,12 +515,24 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 		tableDef := dmlCtx.tableDefs[i]
 
-		// Generate from the evaluated assignment slots after UPDATE FROM dedup,
-		// not by copying expressions like NEXTVAL into the generated columns.
+		if !slices.ContainsFunc(tableDef.Cols, func(c *ColDef) bool { return c.GeneratedCol != nil }) {
+			continue
+		}
+		// Only claim indexes whose inputs changed. Use the bound slots so
+		// implicit ON UPDATE assignments participate in the same closure.
+		var assigned []string
 		for _, col := range tableDef.Cols {
-			if col.GeneratedCol == nil {
-				continue
+			if _, ok := newColName2Idx[alias+"."+col.Name]; ok {
+				assigned = append(assigned, col.Name)
 			}
+		}
+		generated, err := affectedGeneratedColumns(tableDef, assigned)
+		if err != nil {
+			return 0, err
+		}
+		// Reuse evaluated assignments after FROM dedup, including NEXTVAL.
+		for _, pos := range generated {
+			col := tableDef.Cols[pos]
 			if generatedProject == nil {
 				generatedProject = getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag)
 			}
@@ -506,6 +657,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		selectNode,
 		oldColName2Idx,
 		newColName2Idx,
+		stmt.Ignore,
 	)
 	if err != nil {
 		return 0, err
@@ -552,6 +704,20 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				pkNeedUpdate[i] = true
 				updatePkOrUk = true
 				break
+			}
+		}
+
+		// Moving a row also moves its partition-local index entries, even
+		// when the indexed values themselves are unchanged.
+		for _, ordinal := range partitionColumns(tableDef) {
+			if ordinal < 0 || int(ordinal) >= len(tableDef.Cols) {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "invalid UPDATE partition column %d", ordinal)
+			}
+			if _, changed := newColName2Idx[alias+"."+tableDef.Cols[ordinal].Name]; changed {
+				dmlCtx.updatePartCol[i] = true
+				if len(tableDef.Indexes) > 0 {
+					updatePkOrUk = true
+				}
 			}
 		}
 
@@ -642,7 +808,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				pkName := tableDef.Pkey.PkeyColName
 				pkTyp := tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ
 				lastNodeID, err = builder.appendUpdatedPrimaryKeyDedup(bindCtx, tableDef, dmlCtx.objRefs[i], lastNodeID,
-					plan.ColRef{RelPos: newProjTag, ColPos: oldColName2Idx[alias+"."+pkName]},
+					updateOldKeys(tableDef, tableDef.Pkey.Names, &newProjNode.ProjectList, newProjTag, oldColName2Idx[alias+"."+pkName]),
 					GetColExpr(pkTyp, newProjTag, newColName2Idx[alias+"."+pkName]), onDuplicateAction)
 				if err != nil {
 					return 0, err
@@ -672,7 +838,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 				idxTableNodeID := builder.appendNode(idxScanNode, bindCtx)
 
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -719,7 +885,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					newProjNode.ProjectList = append(newProjNode.ProjectList, newUkExpr)
 				} else {
 					partName := catalog.ResolveAlias(idxDef.Parts[0])
-					if prefixLengths[partName] > 0 {
+					if prefixLengths[partName] != 0 {
 						oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName] = int32(len(newProjNode.ProjectList))
 						oldPartPos, ok := oldColName2Idx[alias+"."+partName]
 						if !ok {
@@ -770,6 +936,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					},
 				}
 
+				if len(idxDef.Parts) > 1 {
+					leftExpr = constraintKey(tableDef, idxDef.Parts, leftExpr)
+					rightExpr = constraintKey(tableDef, idxDef.Parts, rightExpr)
+				}
 				joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 					leftExpr,
 					rightExpr,
@@ -797,12 +967,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					DedupColName:      dedupColName,
 					DedupColTypes:     dedupColTypes,
 					DedupJoinCtx: &plan.DedupJoinCtx{
-						OldColList: []plan.ColRef{
-							{
-								RelPos: newProjTag,
-								ColPos: oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName],
-							},
-						},
+						OldColList: updateOldKeys(tableDef, idxDef.Parts, &newProjNode.ProjectList, newProjTag, oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName]),
 					},
 				}
 
@@ -823,7 +988,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		alias := dmlCtx.aliases[i]
 
 		for j, idxDef := range tableDef.Indexes {
-			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] {
+			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] && !dmlCtx.updatePartCol[i] {
 				continue
 			}
 
@@ -873,7 +1038,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			} else {
 				args := make([]*plan.Expr, len(idxDef.Parts))
 
-				prefixLengths, err = catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err = indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -912,10 +1077,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-				leftExpr,
-				rightExpr,
-			})
+			// A pre-upgrade index can contain both signs. Delete only the stored key.
+			joinCond, err := bindStoredKeyEquality(builder, leftExpr, rightExpr, rightExpr.Typ)
+			if err != nil {
+				return 0, err
+			}
 
 			joinConditions := []*plan.Expr{joinCond}
 			if indexNeedsOwnerMatch(tableDef, idxDef, prefixLengths) {
@@ -1024,10 +1190,34 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			})
 		}
 
+		// InsertCols describes the new image. Retain the old routing inputs
+		// separately only when a key change can move the row.
+		var oldPartitionCols []plan.ColRef
+		if dmlCtx.updatePartCol[i] {
+			positions := partitionColumns(tableDef)
+			oldPartitionCols = make([]plan.ColRef, 0, len(positions))
+			for _, ordinal := range positions {
+				name := alias + "." + tableDef.Cols[ordinal].Name
+				pos := finalColName2Idx[name]
+				if name == alias+"."+tableDef.Pkey.PkeyColName {
+					pos = oldPkPos
+				} else if _, changed := newColName2Idx[name]; changed {
+					old, ok := oldColName2Idx[name]
+					if !ok {
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "UPDATE cannot locate old partition column %s", name)
+					}
+					pos = int32(len(finalProjList))
+					finalProjList = append(finalProjList, GetColExpr(selectNode.ProjectList[old].Typ, selectNodeTag, old))
+				}
+				oldPartitionCols = append(oldPartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: pos})
+			}
+		}
+
 		updateCtxList = append(updateCtxList, &plan.UpdateCtx{
-			ObjRef:     dmlCtx.objRefs[i],
-			TableDef:   tableDef,
-			InsertCols: insertCols,
+			ObjRef:        dmlCtx.objRefs[i],
+			TableDef:      tableDef,
+			InsertCols:    insertCols,
+			PartitionCols: oldPartitionCols,
 			DeleteCols: []plan.ColRef{
 				{
 					RelPos: finalProjTag,
@@ -1040,12 +1230,18 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			},
 		})
 
+		// SELECT FOR UPDATE and DELETE lock the physical row. Only a new
+		// key claim needs the SQL comparison key.
+		newLockPos := newPkPos
+		if newPkPos != oldPkPos {
+			newLockPos = constraintPos(tableDef, tableDef.Pkey.Names, &finalProjList, newPkPos)
+		}
 		exactCatalogRows := builder.requiresExactCatalogRows(dmlCtx.objRefs[i].GetSchemaName(), dmlCtx.objRefs[i].GetObjName())
 		lockTargets = append(lockTargets, &plan.LockTarget{
 			RequireExactRows:   exactCatalogRows,
 			TableId:            tableDef.TblId,
 			ObjRef:             dmlCtx.objRefs[i],
-			PrimaryColIdxInBat: int32(newPkPos),
+			PrimaryColIdxInBat: newLockPos,
 			PrimaryColRelPos:   finalProjTag,
 			PrimaryColTyp:      finalProjList[newPkPos].Typ,
 		})
@@ -1054,14 +1250,14 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				RequireExactRows:   exactCatalogRows,
 				TableId:            tableDef.TblId,
 				ObjRef:             dmlCtx.objRefs[i],
-				PrimaryColIdxInBat: int32(oldPkPos),
+				PrimaryColIdxInBat: oldPkPos,
 				PrimaryColRelPos:   finalProjTag,
 				PrimaryColTyp:      finalProjList[oldPkPos].Typ,
 			})
 		}
 
 		for j, idxNode := range idxScanNodes[i] {
-			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] {
+			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] && !dmlCtx.updatePartCol[i] {
 				continue
 			}
 
@@ -1102,7 +1298,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			newIdx := oldIdx
 
 			idxDef := tableDef.Indexes[j]
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}
@@ -1205,7 +1401,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					lockTargets = append(lockTargets, &plan.LockTarget{
 						TableId:            idxNode.TableDef.TblId,
 						ObjRef:             idxNode.ObjRef,
-						PrimaryColIdxInBat: int32(newIdx),
+						PrimaryColIdxInBat: constraintPos(tableDef, idxDef.Parts, &finalProjList, int32(newIdx)),
 						PrimaryColRelPos:   finalProjTag,
 						PrimaryColTyp:      finalProjList[newIdx].Typ,
 					})
@@ -1214,6 +1410,30 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		}
 	}
 
+	// Count final stored images before the writer fans out to indexes or S3.
+	// RETURNING owns a matched-row spool whose cardinality must not change.
+	// A comma-join UPDATE may list read-only sources alongside its sole writable
+	// target; multi-target statements were routed to buildTableUpdate earlier.
+	targetIdx := -1
+	for i, assigned := range dmlCtx.updateCol2Expr {
+		if len(assigned) > 0 {
+			targetIdx = i
+			break
+		}
+	}
+	var changeCount *plan.UpdateCountCtx
+	if !stmt.HasReturning() && targetIdx >= 0 &&
+		shouldCountClientUpdateChanges(builder.compCtx, []*ObjectRef{dmlCtx.objRefs[targetIdx]}) {
+		weight, err := builder.updateChangeWeight(dmlCtx.tableDefs[targetIdx], selectNode.ProjectList,
+			selectNodeTag, updatePositions(dmlCtx.aliases[targetIdx], oldColName2Idx, newColName2Idx))
+		if err != nil {
+			return 0, err
+		}
+		if weight != nil {
+			changeCount = &plan.UpdateCountCtx{Column: int32(len(finalProjList))}
+			finalProjList = append(finalProjList, weight)
+		}
+	}
 	finalProjNode.ProjectList = finalProjList
 
 	// Synchronous irregular indexes share the exact final row image with the
@@ -1229,18 +1449,19 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		// index lock before the final row image is fanned out. Preserve the complete
 		// image because the shared sink and RETURNING consume it positionally.
 		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_LOCK_OP,
-			Children:    []int32{lastNodeID},
-			TableDef:    dmlCtx.tableDefs[0],
-			BindingTags: []int32{finalProjTag},
-			LockTargets: lockTargets,
+			NodeType:       plan.Node_LOCK_OP,
+			Children:       []int32{lastNodeID},
+			TableDef:       dmlCtx.tableDefs[i],
+			BindingTags:    []int32{finalProjTag},
+			LockTargets:    lockTargets,
+			UpdateCountCtx: changeCount,
 		}, bindCtx)
 		if builder.preserveLockProjection == nil {
 			builder.preserveLockProjection = make(map[int32]struct{})
 		}
 		builder.preserveLockProjection[lastNodeID] = struct{}{}
 
-		pkPos := updateCtxList[i].DeleteCols[1].ColPos
+		pkPos := updateCtxList[0].DeleteCols[1].ColPos
 		lastNodeID, err = builder.appendOnDupIrregularMaintSource(
 			bindCtx,
 			lastNodeID,
@@ -1252,6 +1473,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		)
 		if err != nil {
 			return 0, err
+		}
+		if changeCount != nil {
+			// The maintenance branches are added after pruning and address
+			// the locked image positionally. Keep the same column layout at
+			// the shared sink, including the trailing change marker.
+			if builder.preserveSinkProjection == nil {
+				builder.preserveSinkProjection = make(map[int32]struct{})
+			}
+			builder.preserveSinkProjection[builder.qry.Steps[builder.irregularMaintSourceStep]] = struct{}{}
 		}
 		hasInlineIrregularMaintenance = true
 		// Multi-target UPDATE is routed to the legacy planner before this point,
@@ -1266,13 +1496,24 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 	}
 
 	if !hasInlineIrregularMaintenance {
+		lockTableDef := dmlCtx.tableDefs[0]
+		if targetIdx >= 0 {
+			lockTableDef = dmlCtx.tableDefs[targetIdx]
+		}
 		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_LOCK_OP,
-			Children:    []int32{lastNodeID},
-			TableDef:    dmlCtx.tableDefs[0],
-			BindingTags: []int32{builder.genNewBindTag()},
-			LockTargets: lockTargets,
+			NodeType:       plan.Node_LOCK_OP,
+			Children:       []int32{lastNodeID},
+			TableDef:       lockTableDef,
+			BindingTags:    []int32{builder.genNewBindTag()},
+			LockTargets:    lockTargets,
+			UpdateCountCtx: changeCount,
 		}, bindCtx)
+		if changeCount != nil {
+			if builder.preserveLockProjection == nil {
+				builder.preserveLockProjection = make(map[int32]struct{})
+			}
+			builder.preserveLockProjection[lastNodeID] = struct{}{}
+		}
 	}
 	reCheckifNeedLockWholeTable(builder)
 

@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	bits2 "math/bits"
 	"strconv"
@@ -1000,6 +1001,12 @@ func resolveServerID(ses *Session) string {
 
 // Get return sys vars of accountId
 func (m *GlobalSysVarsMgr) Get(accountId uint32, ses *Session, ctx context.Context, bh BackgroundExec) (*SystemVariables, error) {
+	return m.load(accountId, ses, ctx, bh, nil)
+}
+
+// A login must keep its own catalog read even when a concurrent local SET
+// GLOBAL prevents publication of that read into the shared account cache.
+func (m *GlobalSysVarsMgr) load(accountId uint32, ses *Session, ctx context.Context, bh BackgroundExec, login *SystemVariables) (*SystemVariables, error) {
 	m.Lock()
 	sysVars, ok := m.accountsGlobalSysVarsMap[accountId]
 	var mutationGeneration uint64
@@ -1016,6 +1023,9 @@ func (m *GlobalSysVarsMgr) Get(accountId uint32, ses *Session, ctx context.Conte
 	CNServiceConfig := getPu(ses.service).SV
 	useTomlConfigOverOtherConfigs(CNServiceConfig, sysVarsMp)
 	sysVarsMp["server_id"] = resolveServerID(ses)
+	if login != nil {
+		login.mp = maps.Clone(sysVarsMp)
+	}
 
 	m.Lock()
 	defer m.Unlock()
@@ -1178,6 +1188,8 @@ func canonicalSystemVariableName(name string) string {
 	switch name {
 	case "innodb_lock_wait_timeout":
 		return "lock_wait_timeout"
+	case "tx_isolation":
+		return "transaction_isolation"
 	case "tx_read_only":
 		return "transaction_read_only"
 	default:
@@ -1587,6 +1599,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType(defines.TaskLeaseSnapshotSysVar),
 		Default:           int8(0),
+	},
+	// Keep schema and commit semantics stable unless a client opts in.
+	"mo_mysql_ddl_compat": {
+		Name:    "mo_mysql_ddl_compat",
+		Scope:   ScopeSession,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
+		Default: int8(0),
 	},
 	//whether TN does primary key uniqueness check against transaction's workspace or not.
 	"mo_pk_check_by_dn": {
@@ -2210,8 +2230,12 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "",
 	},
 	"information_schema_stats_expiry": {
-		Name:              "information_schema_stats_expiry",
-		Scope:             ScopeGlobal,
+		Name: "information_schema_stats_expiry",
+		// MySQL 8.0 declares this variable in both global and session
+		// scopes, and tools like mysqldump issue
+		// `SET SESSION information_schema_stats_expiry=0`.
+		// Rejecting the session-scope assignment breaks mysqldump.
+		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("information_schema_stats_expiry", 0, 86400, false),
@@ -2343,7 +2367,8 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("local_infile"),
-		Default:           int64(0),
+		// Unconfigured 4.2 accounts have historically allowed local imports.
+		Default: int64(1),
 	},
 	"lock_wait_timeout": {
 		Name:              "lock_wait_timeout",
@@ -2546,6 +2571,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_digest_length", 0, 1048576, false),
 		Default:           int64(1024),
+	},
+	"warning_count": {
+		Name:              "warning_count",
+		Scope:             ScopeSession,
+		Dynamic:           false,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableUintType("warning_count", 0, math.MaxUint64),
+		Default:           uint64(0),
 	},
 	"max_error_count": {
 		Name:              "max_error_count",
@@ -3329,7 +3362,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("sql_auto_is_null"),
-		Default:           int64(1),
+		Default:           int64(0),
 	},
 	"sql_big_selects": {
 		Name:              "sql_big_selects",
@@ -4309,14 +4342,30 @@ var gSysVarsDefs = map[string]SystemVariable{
 	},
 }
 
-func resolveTimeZone(ctx context.Context, val any) (string, *time.Location, error) {
-	originalTzStr := val.(string)
-	originalTzStr = strings.TrimSpace(originalTzStr)
-	tzStr := strings.ToLower(originalTzStr)
-	if tzStr == "system" {
-		return "SYSTEM", time.Local, nil
+func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
+	zone, loc, err := resolveTimeZone(ctx, val)
+	if err != nil {
+		return err
 	}
-	if len(tzStr) > 0 && (tzStr[0] == '-' || tzStr[0] == '+') {
+	sv.Set(name, zone)
+	sess.SetTimeZone(loc)
+	return nil
+}
+
+// Resolve without changing the caller. Global assignments must be validated
+// before the catalog write and must not change the issuing session's clock.
+func resolveTimeZone(ctx context.Context, value any) (string, *time.Location, error) {
+	tzStr, ok := value.(string)
+	if !ok || strings.TrimSpace(tzStr) == "" {
+		return "", nil, moerr.NewWrongDatetimeSpec(ctx, fmt.Sprint(value))
+	}
+	tzStr = strings.TrimSpace(tzStr)
+	switch {
+	case strings.EqualFold(tzStr, "system"):
+		return "SYSTEM", time.Local, nil
+	case strings.EqualFold(tzStr, "utc"):
+		return "UTC", time.UTC, nil
+	case tzStr[0] == '-' || tzStr[0] == '+':
 		if len(tzStr) != 5 && len(tzStr) != 6 {
 			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
@@ -4355,22 +4404,20 @@ func resolveTimeZone(ctx context.Context, val any) (string, *time.Location, erro
 		minute += hour * 60
 
 		if tzStr[0] == '-' {
-			if minute >= 14*60 {
-				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
-			}
 			minute = -minute
-		} else if minute > 14*60 {
+		}
+		if minute <= -14*60 || minute > 14*60 {
 			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		return tzStr, time.FixedZone("FixedZone", minute*60), nil
+	default:
+		// IANA names are case-sensitive.
+		loc, err := time.LoadLocation(tzStr)
+		if err != nil {
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
+		}
+		return tzStr, loc, nil
 	}
-
-	if tzStr == "utc" {
-		return "UTC", time.UTC, nil
-	}
-	// IANA timezone names are case-sensitive.
-	loc, err := time.LoadLocation(originalTzStr)
-	return originalTzStr, loc, err
 }
 
 func getSystemTimeZone() string {

@@ -408,7 +408,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 			var leftExpr *plan.Expr
 			var prefixLengths map[string]int
 			if !isSpatialIndexDef(idxDef) {
-				prefixLengths, err = catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err = indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -459,10 +459,11 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				leftExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-				leftExpr,
-				rightExpr,
-			})
+			// A pre-upgrade index can contain both signs. Delete only the stored key.
+			joinCond, err := bindStoredKeyEquality(builder, leftExpr, rightExpr, rightExpr.Typ)
+			if err != nil {
+				return 0, err
+			}
 
 			joinType := plan.Node_INNER
 			if idxDef.Unique || isSpatialIndexDef(idxDef) {
@@ -501,14 +502,21 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	for i, tableDef := range dmlCtx.tableDefs {
 		pkPos := colName2Idx[i][tableDef.Pkey.PkeyColName]
 		rowIDPos := colName2Idx[i][catalog.Row_ID]
-		partitionPos := int32(-1)
-		if tableDef.Partition != nil {
-			colName := getPartitionColName(tableDef.Partition.PartitionDefs[0].Def)
-			partitionPos = colName2Idx[i][colName]
-		}
 		updateCtx := &plan.UpdateCtx{
 			TableDef: CloneTableDefForPlan(tableDef, true),
 			ObjRef:   DeepCopyObjectRef(dmlCtx.objRefs[i]),
+		}
+
+		for _, ordinal := range partitionColumns(tableDef) {
+			if ordinal < 0 || int(ordinal) >= len(tableDef.Cols) {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "invalid DELETE partition column %d", ordinal)
+			}
+			name := tableDef.Cols[ordinal].Name
+			pos, ok := colName2Idx[i][name]
+			if !ok {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "DELETE cannot locate partition column %s", name)
+			}
+			updateCtx.PartitionCols = append(updateCtx.PartitionCols, plan.ColRef{RelPos: selectNodeTag, ColPos: pos})
 		}
 
 		for _, col := range tableDef.Cols {
@@ -521,9 +529,10 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 					PrimaryColRelPos:   selectNodeTag,
 					PrimaryColTyp:      col.Typ,
 				}
-				if tableDef.Partition != nil {
+				// A lock target carries one slot. Compound keys must check all partitions.
+				if len(updateCtx.PartitionCols) == 1 {
 					lockTarget.HasPartitionCol = true
-					lockTarget.PartitionColIdxInBat = partitionPos
+					lockTarget.PartitionColIdxInBat = updateCtx.PartitionCols[0].ColPos
 				}
 				lockTargets = append(lockTargets, lockTarget)
 				break
@@ -539,15 +548,6 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				RelPos: selectNodeTag,
 				ColPos: pkPos,
 			},
-		}
-
-		if tableDef.Partition != nil {
-			updateCtx.PartitionCols = []plan.ColRef{
-				{
-					RelPos: selectNodeTag,
-					ColPos: partitionPos,
-				},
-			}
 		}
 
 		dmlNode.UpdateCtxList = append(dmlNode.UpdateCtxList, updateCtx)
@@ -624,21 +624,4 @@ func (builder *QueryBuilder) updateLocksOnDemand(nodeID int32) {
 	} else {
 		builder.upgradeEstimatedRowLocks(node, maxRows)
 	}
-}
-
-func getPartitionColName(expr *plan.Expr) string {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				return col.Col.Name
-			case *plan.Expr_F:
-				if name := getPartitionColName(e.F.Args[i]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
 }

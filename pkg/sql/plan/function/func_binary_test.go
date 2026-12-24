@@ -34,6 +34,69 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTimestampWindowSparseJump(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	parse := func(s string) types.Timestamp {
+		ts, err := types.ParseTimestamp(zone, s, 6)
+		require.NoError(t, err)
+		return ts
+	}
+	minute := time.Minute.Microseconds()
+	for _, tc := range []struct {
+		start, row, want string
+		width, slide     int64
+	}{
+		{"2026-03-08 00:30:00", "2026-03-08 07:27:00", "2026-03-08 07:00:00", 45, 30},
+		{"2039-01-01 00:00:00", "2050-05-01 00:15:00", "2050-04-30 12:00:00", 1440, 720},
+		{"2026-03-08 00:00:00", "2026-03-08 03:01:00", "2026-03-08 03:00:00", 120, 120},
+	} {
+		cutoff := int64(parse(tc.row).ToDatetime(zone)) - tc.width*minute
+		require.Equal(t, parse(tc.want), NextTimestampWindow(parse(tc.start), tc.slide*minute, 0, cutoff, zone))
+	}
+	require.Equal(t, types.ZeroTimestamp, AdvanceTimestampWindowBoundary(types.ZeroTimestamp, minute, zone))
+	require.Equal(t, types.TimestampMaxValue+1, AdvanceTimestampWindowBoundary(types.TimestampMaxValue, minute, zone))
+}
+
+// Walk real minutes, independently of the engine's local-to-instant conversion.
+// A skipped grid label contributes exactly one boundary at the clock change.
+func TestTimestampWindowMembershipAcrossTransitions(t *testing.T) {
+	for _, tc := range []struct{ zone, utc string }{
+		{"America/New_York", "2026-03-08 07:00"},
+		{"America/New_York", "2026-11-01 06:00"},
+		{"Australia/Lord_Howe", "2026-10-03 15:30"},
+		{"Australia/Lord_Howe", "2026-04-04 15:00"},
+	} {
+		loc, err := time.LoadLocation(tc.zone)
+		require.NoError(t, err)
+		change, err := time.Parse("2006-01-02 15:04", tc.utc)
+		require.NoError(t, err)
+		for _, minutes := range []int64{5, 20, 40, 45, 50, 60, 75, 90, 110, 120, 180} {
+			t.Run(fmt.Sprintf("%s/%s/%d", tc.zone, tc.utc, minutes), func(t *testing.T) {
+				interval := minutes * time.Minute.Microseconds()
+				var previous types.Timestamp
+				var lastMinute int64
+				for i := -360; i <= 360; i++ {
+					instant := change.Add(time.Duration(i) * time.Minute)
+					_, offset := instant.In(loc).Zone()
+					civilMinute := (instant.Unix() + int64(offset) + int64(types.UnixToTimestamp(0))/types.MicroSecsPerSec) / 60
+					value := types.UnixMicroToTimestamp(instant.UnixMicro())
+					if i > -360 && (civilMinute%minutes == 0 || civilMinute/minutes > lastMinute/minutes) {
+						if previous != 0 {
+							require.Equal(t, value, AdvanceTimestampWindowBoundary(previous, interval, loc))
+						}
+						previous = value
+					}
+					lastMinute = civilMinute
+					if previous != 0 {
+						require.Equal(t, previous, NormalizeTimestampWindowStart(value, interval, loc), instant.String())
+					}
+				}
+			})
+		}
+	}
+}
+
 func initAddFaultPointTestCase() []tcTemp {
 	return []tcTemp{
 		{
@@ -14216,4 +14279,208 @@ func TestStoredUnixTimeFormatterAndIntegralDecimal(t *testing.T) {
 		require.EqualValues(t, 6, stored.GetResultVector().GetType().Scale)
 		require.Zero(t, stored.GetResultVector().GetType().Width)
 	}
+}
+func TestMoWinTruncateTimestampPreservesInstantIdentity(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	location, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	proc.GetSessionInfo().TimeZone = location
+	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(6))
+	fallFirst := types.UnixMicroToTimestamp(time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).UnixMicro())
+	fallSecond := types.UnixMicroToTimestamp(time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixMicro())
+	require.NoError(t, vector.AppendFixedList(values, []types.Timestamp{types.ZeroTimestamp, fallFirst, fallSecond}, nil, proc.Mp()))
+	values.SetLength(3)
+	defer values.Free(proc.Mp())
+
+	diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 3, proc.Mp())
+	require.NoError(t, err)
+	defer diff.Free(proc.Mp())
+	unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Hour), 3, proc.Mp())
+	require.NoError(t, err)
+	defer unit.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.NoError(t, TruncateTimestamp([]*vector.Vector{values, diff, unit}, result, proc, 3, nil))
+
+	got := vector.MustFixedColNoTypeCheck[types.Timestamp](result.GetResultVector())
+	require.Equal(t, types.ZeroTimestamp, got[0])
+	require.Equal(t, types.UnixMicroToTimestamp(time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC).UnixMicro()), got[1])
+	require.Equal(t, types.UnixMicroToTimestamp(time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC).UnixMicro()), got[2])
+}
+
+func TestMoWinTruncateTimestampUsesSessionTimezoneForBucketAlignment(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+8", 8*60*60)
+	value := types.UnixMicroToTimestamp(time.Date(2026, 1, 1, 2, 30, 0, 0, time.UTC).UnixMicro())
+	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(6))
+	require.NoError(t, vector.AppendFixedList(values, []types.Timestamp{types.ZeroTimestamp, value}, nil, proc.Mp()))
+	values.SetLength(2)
+	defer values.Free(proc.Mp())
+
+	diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 2, proc.Mp())
+	require.NoError(t, err)
+	defer diff.Free(proc.Mp())
+	unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Day), 2, proc.Mp())
+	require.NoError(t, err)
+	defer unit.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(2))
+	require.NoError(t, TruncateTimestamp([]*vector.Vector{values, diff, unit}, result, proc, 2, nil))
+
+	got := vector.MustFixedColNoTypeCheck[types.Timestamp](result.GetResultVector())
+	require.Equal(t, types.ZeroTimestamp, got[0])
+	require.Equal(t, types.UnixMicroToTimestamp(time.Date(2025, 12, 31, 16, 0, 0, 0, time.UTC).UnixMicro()), got[1])
+}
+
+func TestMoWinTruncateTimestampUsesBoundaryOffsetAcrossDST(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	location, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	proc.GetSessionInfo().TimeZone = location
+	value, err := types.ParseTimestamp(location, "2026-03-20 12:00:00", 6)
+	require.NoError(t, err)
+	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(6))
+	require.NoError(t, vector.AppendFixed(values, value, false, proc.Mp()))
+	defer values.Free(proc.Mp())
+
+	diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(100), 1, proc.Mp())
+	require.NoError(t, err)
+	defer diff.Free(proc.Mp())
+	unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Day), 1, proc.Mp())
+	require.NoError(t, err)
+	defer unit.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.NoError(t, TruncateTimestamp([]*vector.Vector{values, diff, unit}, result, proc, 1, nil))
+
+	want, err := types.ParseTimestamp(location, "2025-12-16 00:00:00", 6)
+	require.NoError(t, err)
+	require.Equal(t, want, vector.MustFixedColNoTypeCheck[types.Timestamp](result.GetResultVector())[0])
+}
+
+func TestMoWinTruncateTimestampCanonicalizesDSTGapIdempotently(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	location, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	proc.GetSessionInfo().TimeZone = location
+
+	truncate := func(value types.Timestamp) types.Timestamp {
+		values := vector.NewVec(types.T_timestamp.ToTypeWithScale(6))
+		require.NoError(t, vector.AppendFixed(values, value, false, proc.Mp()))
+		defer values.Free(proc.Mp())
+		diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(2), 1, proc.Mp())
+		require.NoError(t, err)
+		defer diff.Free(proc.Mp())
+		unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Hour), 1, proc.Mp())
+		require.NoError(t, err)
+		defer unit.Free(proc.Mp())
+		result := vector.NewFunctionResultWrapper(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+		defer result.Free()
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, TruncateTimestamp([]*vector.Vector{values, diff, unit}, result, proc, 1, nil))
+		return vector.MustFixedColNoTypeCheck[types.Timestamp](result.GetResultVector())[0]
+	}
+
+	value, err := types.ParseTimestamp(location, "2026-03-08 03:30:00", 6)
+	require.NoError(t, err)
+	want, err := types.ParseTimestamp(location, "2026-03-08 03:00:00", 6)
+	require.NoError(t, err)
+	got := truncate(value)
+	require.Equal(t, want, got)
+	require.Equal(t, got, truncate(got))
+}
+
+func TestMoWinTruncateTimestampOverloadDoesNotCastToDatetime(t *testing.T) {
+	got, err := GetFunctionByName(
+		context.Background(),
+		"mo_win_truncate",
+		[]types.Type{types.T_timestamp.ToTypeWithScale(6), types.T_int64.ToType(), types.T_int64.ToType()},
+	)
+	require.NoError(t, err)
+	_, shouldCast := got.ShouldDoImplicitTypeCast()
+	require.False(t, shouldCast)
+	_, overloadID := DecodeOverloadID(got.GetEncodedOverloadID())
+	require.Equal(t, int32(1), overloadID)
+	require.Equal(t, types.T_timestamp, got.GetReturnType().Oid)
+	require.Equal(t, int32(6), got.GetReturnType().Scale)
+}
+
+func TestMoWinTruncatePropagatesNull(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	values := vector.NewVec(types.T_datetime.ToType())
+	require.NoError(t, vector.AppendFixedList(
+		values,
+		[]types.Datetime{types.DatetimeEpoch, types.DatetimeEpoch, types.DatetimeEpoch + types.MicroSecsPerSec},
+		[]bool{false, true, false},
+		proc.Mp(),
+	))
+	values.SetLength(3)
+	defer values.Free(proc.Mp())
+
+	diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 3, proc.Mp())
+	require.NoError(t, err)
+	defer diff.Free(proc.Mp())
+	unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Second), 3, proc.Mp())
+	require.NoError(t, err)
+	defer unit.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(types.T_datetime.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.NoError(t, Truncate([]*vector.Vector{values, diff, unit}, result, proc, 3, nil))
+
+	got := result.GetResultVector()
+	require.False(t, got.IsNull(0))
+	require.True(t, got.IsNull(1))
+	require.False(t, got.IsNull(2))
+	require.Equal(t, []types.Datetime{
+		types.DatetimeEpoch,
+		0,
+		types.DatetimeEpoch + types.MicroSecsPerSec,
+	}, vector.MustFixedColNoTypeCheck[types.Datetime](got))
+}
+
+func TestMoWinTruncateTimestampPropagatesNull(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(6))
+	require.NoError(t, vector.AppendFixedList(
+		values,
+		[]types.Timestamp{
+			types.Timestamp(0),
+			types.Timestamp(0),
+			types.Timestamp(types.MicroSecsPerSec),
+		},
+		[]bool{false, true, false},
+		proc.Mp(),
+	))
+	values.SetLength(3)
+	defer values.Free(proc.Mp())
+
+	diff, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 3, proc.Mp())
+	require.NoError(t, err)
+	defer diff.Free(proc.Mp())
+	unit, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.Second), 3, proc.Mp())
+	require.NoError(t, err)
+	defer unit.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(types.T_timestamp.ToTypeWithScale(6), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.NoError(t, TruncateTimestamp([]*vector.Vector{values, diff, unit}, result, proc, 3, nil))
+
+	got := result.GetResultVector()
+	require.False(t, got.IsNull(0))
+	require.True(t, got.IsNull(1))
+	require.False(t, got.IsNull(2))
+	require.Equal(t, []types.Timestamp{
+		types.Timestamp(0),
+		0,
+		types.Timestamp(types.MicroSecsPerSec),
+	}, vector.MustFixedColNoTypeCheck[types.Timestamp](got))
 }

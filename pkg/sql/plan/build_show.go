@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -789,7 +790,17 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	ddlType := plan.DataDefinition_SHOW_COLUMNS
+	// System catalogs have an existing MO-specific introspection contract.
+	mysqlColumns := true
+	switch strings.ToLower(dbName) {
+	case MO_CATALOG_DB_NAME, INFORMATION_SCHEMA, "mysql", "system", "system_metrics", "mo_task", "performance_schema":
+		mysqlColumns = false
+	}
 	columnType := "mo_show_visible_bin(col.atttyp, 3)"
+	if mysqlColumns && !tableDef.IsTemporary {
+		const base = "lower(mo_show_visible_bin(col.atttyp, 2))"
+		columnType = "case when " + base + " in ('tinyint','smallint','mediumint','int','bigint','tinyint unsigned','smallint unsigned','mediumint unsigned','int unsigned','bigint unsigned','blob','text','date') then " + base + " else lower(" + columnType + ") end"
+	}
 	if tableDef.IsTemporary {
 		// Temporary column metadata uses MySQL type names. ENUM labels are
 		// formatted by the separate branch.
@@ -824,11 +835,14 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	if accountId == catalog.System_Account {
 		sql.WriteString("tbl.relkind = 'r' and ")
 	}
-	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`, ")
+	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`")
 	if stmt.Full {
-		sql.WriteString("'select,insert,update,references' `Privileges`, ")
+		sql.WriteString(", 'select,insert,update,references' `Privileges`")
 	}
-	fmt.Fprintf(&sql, "col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
+	if stmt.Full || !mysqlColumns {
+		sql.WriteString(", col.att_comment `Comment`")
+	}
+	fmt.Fprintf(&sql, " FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
 		MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
 	// The catalog binder scopes tenant scans, including shared account-0 rows.
 	if accountId == catalog.System_Account {
@@ -951,9 +965,10 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (p *P
 // and SHOW TABLE STATUS identify a base whose scans need special visibility.
 // User predicates belong to the outer SELECT, never to that base.
 type showMetadataRewrite struct {
-	base   *tree.Select
-	source *tree.AliasedTableExpr
-	sub    *SubscriptionMeta
+	base              *tree.Select
+	source            *tree.AliasedTableExpr
+	sub               *SubscriptionMeta
+	processListFormat query.ProcessListFormat
 }
 
 const showMetadataScanOption = "show-metadata-scan"
@@ -1068,10 +1083,34 @@ func showTableStatusProjection(autoIncr string, publishedViews bool, owners map[
 }
 
 // TODO: Implement show target
+// Native prepares need a plan even though text SHOW COLLATION is handled by the frontend.
+func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
+	const sql = "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, " +
+		"CASE WHEN COLLATION_NAME = 'utf8mb4_0900_ai_ci' AND IS_DEFAULT = 'YES' THEN 'Yes' ELSE IS_DEFAULT END AS `Default`, " +
+		"IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS"
+	const typ = plan.DataDefinition_SHOW_TARGET
+	if stmt.Like != nil {
+		like := *stmt.Like
+		like.Left = tree.NewUnresolvedColName("collation")
+		where := &tree.Where{Type: "where", Expr: &like}
+		if stmt.Where != nil {
+			where.Expr = &tree.AndExpr{Left: &like, Right: stmt.Where.Expr}
+		}
+		return returnByWhereAndBaseSQL(ctx, sql, where, typ)
+	}
+	if stmt.Where != nil {
+		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, typ)
+	}
+	return returnByRewriteSQL(ctx, sql, typ)
+}
+
 func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	sql := ""
 	switch stmt.Type {
+	case tree.ShowPlugins:
+		// Expose the protocol schema without advertising uninstalled MySQL plugins.
+		sql = "select '' as `Name`, '' as `Status`, '' as `Type`, cast(null as varchar(64)) as `Library`, '' as `License` where 0"
 	case tree.ShowCharset:
 		sql = "select '' as `Charset`, '' as `Description`, '' as `Default collation`, '' as `Maxlen` where 0"
 	case tree.ShowTriggers:
@@ -1206,7 +1245,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`comment` as `Index_comment`, " +
 		"`idx`.`algo_params` as `Index_params`, " +
 		"if(`idx`.`is_visible` = 1, 'YES', 'NO') as `Visible`, " +
-		"`idx`.`column_name` as `Expression` " +
+		"cast(NULL as varchar(256)) as `Expression` " +
 		"from `%s`.`mo_indexes` `idx` left join `%s`.`mo_columns` `tcl` " +
 		"on (`idx`.`table_id` = `tcl`.`att_relname_id` and `idx`.`column_name` = `tcl`.`attname`) " +
 		"where `tcl`.`att_database` = %s AND " +
@@ -1253,6 +1292,11 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 
 // TODO: Improve SQL. Currently, Lack of the mata of grants
 func buildShowGrants(stmt *tree.ShowGrants, ctx CompilerContext) (*Plan, error) {
+	// The user-grants rewrite expands every granted role. Reject USING until
+	// we can validate membership and restrict the expansion to the requested roles.
+	if stmt.ShowGrantType == tree.GrantForUser && len(stmt.Roles) > 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW GRANTS ... USING")
+	}
 
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	if stmt.ShowGrantType == tree.GrantForRole {
@@ -1412,14 +1456,34 @@ func buildShowVariables(stmt *tree.ShowVariables, ctx CompilerContext) (*Plan, e
 func buildShowStatus(stmt *tree.ShowStatus, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_STATUS
 	sql := "select '' as `Variable_name`, '' as `Value` where 0"
+	if source, ok := ctx.(interface{ SessionShowFields() uint64 }); ok && !stmt.Global {
+		sql = fmt.Sprintf("select 'Com_show_fields' as `Variable_name`, '%d' as `Value`", source.SessionShowFields())
+		if stmt.Where != nil {
+			return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+		}
+		if stmt.Like != nil {
+			pattern := *stmt.Like
+			pattern.Left = tree.NewUnresolvedColName("Variable_name")
+			pattern.Op = tree.ILIKE
+			return returnByLikeAndSQL(ctx, "select * from ("+sql+") as counters", &pattern, ddlType)
+		}
+	}
 	return returnByRewriteSQL(ctx, sql, ddlType)
 }
 
-func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
-	ddlType := plan.DataDefinition_SHOW_PROCESSLIST
-	// "show processlist" is implemented by table function processlist().
-	sql := "select * from processlist() a"
-	return returnByRewriteSQL(ctx, sql, ddlType)
+func buildShowProcessList(stmt *tree.ShowProcessList, ctx CompilerContext) (*Plan, error) {
+	format := query.ProcessListFormat_MySQLProcessList
+	if stmt.Full {
+		format = query.ProcessListFormat_MySQLFullProcessList
+	}
+	sql := "select id as `Id`, user as `User`, host as `Host`, db, command as `Command`, " +
+		"`time` as `Time`, state as `State`, info as `Info` from processlist() a"
+	rewrite, err := getRewriteSQLStmt(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	defer rewrite.Free()
+	return (&showMetadataRewrite{processListFormat: format}).build(ctx, rewrite.(*tree.Select))
 }
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {

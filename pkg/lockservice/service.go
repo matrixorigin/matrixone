@@ -28,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -58,6 +59,8 @@ type service struct {
 	deadlockDetector      *detector
 	events                *waiterEvents
 	unknownCommitResolver *unknownCommitResolver
+	recovery              recoveryGate
+	rejoin                sourceRejoin
 	clock                 clock.Clock
 	stopper               *stopper.Stopper
 	stopOnce              sync.Once
@@ -160,9 +163,10 @@ func NewLockService(
 	)
 	s.clock = runtime.ServiceRuntime(cfg.ServiceID).Clock()
 
+	s.rejoin.latest.Store(&retirementSample{sent: time.Now()})
 	s.initRemote()
 	s.unknownCommitResolver = newUnknownCommitResolver(s)
-	s.events = newWaiterEvents(eventsWorkers, s.deadlockDetector, s.activeTxnHolder, s.cfg.RemoteLockTimeout.Duration, s.Unlock, s.logger)
+	s.events = newWaiterEvents(eventsWorkers, s.deadlockDetector, s.activeTxnHolder, s.cfg.RemoteLockTimeout.Duration, s.unlockRemoteOrphan, s.logger)
 	s.events.start()
 	for i := 0; i < fetchWhoWaitingListTaskCount; i++ {
 		_ = s.stopper.RunTask(s.handleFetchWhoWaitingMe)
@@ -474,7 +478,25 @@ const (
 	normalCleanup txnCleanupMode = iota
 	resolverCleanup
 	localRollbackCleanup
+	remoteOrphanCleanup
 )
+
+func (s *service) unlockRemoteOrphan(ctx context.Context, id []byte, ts timestamp.Timestamp, _ ...pb.ExtraMutation) error {
+	waitTxn := pb.WaitTxn{TxnID: id}
+	entry := s.activeTxnHolder.peekTxn(id)
+	if entry.txn != nil {
+		waitTxn.CreatedOn = entry.remoteService
+		if holder, ok := s.activeTxnHolder.(*mapBasedTxnHolder); ok {
+			if binds, protected := holder.proxySharedBinds(waitTxn); protected && len(binds) > 0 {
+				for i := range binds {
+					s.tryRetiredSource(waitTxn, binds[i])
+				}
+				return nil
+			}
+		}
+	}
+	return s.unlockTransaction(ctx, id, ts, remoteOrphanCleanup)
+}
 
 func (s *service) unlockTransaction(
 	ctx context.Context, txnID []byte, commitTS timestamp.Timestamp, mode txnCleanupMode, mutations ...pb.ExtraMutation,
@@ -536,12 +558,20 @@ func (s *service) unlockTransactionWithContext(
 		return nil
 	}
 
+	// A handoff can arrive during CannotCommit. A fence for the
+	// representative cannot authorize release for the other readers.
+	if mode == remoteOrphanCleanup {
+		if txn.remoteService == "" || txn.hasPendingRemoteWork() || txn.representsReaders() {
+			return ErrLockTimeout
+		}
+		mode = normalCleanup
+	}
 	if mode == localRollbackCleanup && !s.canCloseRollbackLocallyLocked(txn) {
 		return ErrLockTimeout
 	}
 	defer logUnlockTxn(s.logger, txn)()
-	if mode == resolverCleanup && txn.remoteInFlight != 0 {
-		txn.closing.Store(true)
+	if mode == resolverCleanup && txn.hasPendingRemoteWork() {
+		txn.beginClosingLocked()
 		return ErrLockTimeout
 	}
 	if err := txn.joinRemoteLocksLocked(ctx); err != nil {
@@ -551,10 +581,33 @@ func (s *service) unlockTransactionWithContext(
 		return nil
 	}
 	binds := txn.lockTableBindsLocked()
-	if err := txn.closeWithContextInternal(ctx, txnID, commitTS, func(group uint32, table uint64) (lockTable, error) {
-		return s.getLockTable(ctx, group, table)
-	}, s.logger, false, mode, mutations...); err != nil {
-		return err
+	for {
+		err := txn.closeWithContextInternal(ctx, txnID, commitTS, func(group uint32, table uint64) (lockTable, error) {
+			return s.getLockTable(ctx, group, table)
+		}, s.logger, false, mode, mutations...)
+		busy, waiting := err.(proxyReleaseBusy)
+		if !waiting {
+			if err != nil {
+				return err
+			}
+			break
+		}
+		// The source closure admission remains held and closing forbids new
+		// grants. Let admitted Lock callers reject this generation and release
+		// bindChangeMu before the busy proxy's owner refreshes its binding.
+		txn.Unlock()
+		select {
+		case <-busy.done:
+		case <-ctx.Done():
+		}
+		txn.Lock()
+		if entry.generation != txn.generation || !bytes.Equal(txn.txnID, txnID) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Re-read the remaining ledger, including the original proxy routes.
 	}
 	s.reduceCanMoveGroupTables(binds)
 	s.deadlockDetector.txnClosed(txnID)
@@ -586,6 +639,13 @@ func tryRemoteUnlockMutex(mu *sync.RWMutex) bool {
 // mutations and drain references belong to one table, even when an owner
 // serves several tables for the same transaction.
 func (s *service) unlockRemoteTable(ctx context.Context, bind pb.LockTable, req pb.UnlockRequest) error {
+	return s.releaseRemoteTable(ctx, bind, req, nil)
+}
+
+// Both a remote table unlock and a retirement proof authorize a single
+// binding. Keep the remaining grants and their drain references in the
+// holder until each has its own release.
+func (s *service) releaseRemoteTable(ctx context.Context, bind pb.LockTable, req pb.UnlockRequest, recovery *recoveryTarget) error {
 	serviceCtx, admitted := s.beginTxnClosure()
 	if !admitted {
 		return ErrLockTableBindChanged
@@ -620,6 +680,11 @@ func (s *service) unlockRemoteTable(ctx context.Context, bind pb.LockTable, req 
 	if !bytes.Equal(txn.txnID, req.TxnID) {
 		return nil
 	}
+	// The TN round trip and closure admission can race holder reuse, a
+	// delayed lock or a handoff. Recheck before changing any holder state.
+	if recovery != nil && !recovery.matchesLocked(txn) {
+		return nil
+	}
 	defer func() {
 		if len(txn.lockHolders) == 0 {
 			s.deadlockDetector.txnClosed(req.TxnID)
@@ -628,7 +693,7 @@ func (s *service) unlockRemoteTable(ctx context.Context, bind pb.LockTable, req 
 			reuse.Free(txn, nil)
 		}
 	}()
-	txn.closing.Store(true)
+	txn.beginClosingLocked()
 	h := txn.lockHolders[bind.Group]
 	if h == nil {
 		return nil
@@ -738,7 +803,7 @@ func (s *service) Resume() error {
 		return err
 	}
 	defer releaseResponse(resp)
-
+	s.rejoin.invalidate()
 	return err
 }
 
@@ -1493,6 +1558,9 @@ func (s *service) publishLockTableBindFromAllocator(
 	s.bindChangeMu.Lock()
 	defer s.bindChangeMu.Unlock()
 
+	if s.retiredBind(bind) {
+		return nil, ErrLockTableBindChanged
+	}
 	current := s.tableGroups.get(group, tableID)
 	if current != nil {
 		if current.getBind().Changed(bind) {
@@ -1512,6 +1580,9 @@ func (s *service) handleBindChanged(newBind pb.LockTable) {
 	s.bindChangeMu.Lock()
 	defer s.bindChangeMu.Unlock()
 
+	if s.retiredBind(newBind) {
+		return
+	}
 	current := s.tableGroups.get(newBind.Group, newBind.Table)
 	if current != nil && !current.getBind().Changed(newBind) {
 		return
@@ -1555,6 +1626,9 @@ func (s *service) handleBindChangedFromAllocator(
 	s.bindChangeMu.Lock()
 	defer s.bindChangeMu.Unlock()
 
+	if s.retiredBind(newBind) {
+		return ErrLockTableBindChanged
+	}
 	current := s.tableGroups.get(newBind.Group, newBind.Table)
 	if current != nil {
 		currentBind := current.getBind()
@@ -1789,8 +1863,8 @@ func (s *service) removeLockTablesWithFence(
 		removedBinds = append(removedBinds, fenceBindForAllocatorState(bind, observed))
 		return true
 	}, closeReasonBindChanged)
-	for _, bind := range removedBinds {
-		s.fenceByBindChanged(bind)
+	if len(removedBinds) > 0 && s.activeTxnHolder != nil {
+		s.activeTxnHolder.fenceByBindChanges(removedBinds)
 	}
 	return removed
 }
@@ -1916,16 +1990,19 @@ type activeTxnHolder interface {
 	deleteActiveTxn(txnID []byte) *activeTxn
 	restoreActiveTxn(txn *activeTxn) bool
 	fenceByBindChanged(bind pb.LockTable) int
+	fenceByBindChanges(binds []pb.LockTable) int
 	keepRemoteActiveTxn(remoteService string)
 	keepRemoteLockBindActive(remoteService string, bind pb.LockTable)
 	hasRemoteLockBind(remoteService string, bind pb.LockTable, maxKeepInterval time.Duration) bool
-	canUnlockRemoteTxn(pb.WaitTxn) (bool, timestamp.Timestamp)
 	getTimeoutRemoveTxn(
 		timeoutServices map[string]struct{},
 		timeoutTxns [][]byte,
 		fenceTSByTxn map[string]timestamp.Timestamp,
 		maxKeepInterval time.Duration) [][]byte
+	peekTxn([]byte) activeTxnEntry
 	isValidRemoteTxn(pb.WaitTxn) bool
+	canUnlockRemoteTxn(pb.WaitTxn) (bool, timestamp.Timestamp)
+	remoteOrphanFence(pb.WaitTxn, *pb.LockTable, time.Duration) timestamp.Timestamp
 }
 
 const activeTxnHolderShards = 16
@@ -1960,13 +2037,49 @@ type activeTxnShard struct {
 	retiredTxns map[string]int64
 }
 
+const maxFailedProbeSources = 64
+
+// A hint suppresses liveness RPCs only. The allocator must still authorize
+// each recovery independently. A full cache falls back to probing.
+type failedTxnProbes struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (p *failedTxnProbes) recent(source string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return now.Before(p.until[source])
+}
+
+func (p *failedTxnProbes) record(source string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.until == nil {
+		p.until = make(map[string]time.Time)
+	}
+	if len(p.until) >= maxFailedProbeSources {
+		for id, until := range p.until {
+			if !now.Before(until) {
+				delete(p.until, id)
+			}
+		}
+		if len(p.until) >= maxFailedProbeSources {
+			return
+		}
+	}
+	p.until[source] = now.Add(250 * time.Millisecond)
+}
+
 type mapBasedTxnHolder struct {
-	serviceID string
-	logger    *log.MOLogger
-	fsp       *fixedSlicePool
+	failedProbes failedTxnProbes
+	serviceID    string
+	logger       *log.MOLogger
+	fsp          *fixedSlicePool
 	// beforeFenceTxnLock is a test-only phase hook for holder/transaction lock
 	// interleavings.
 	beforeFenceTxnLock func(*activeTxn)
+	onUnknown          func(pb.WaitTxn, pb.LockTable)
 	// validTxn returns an authoritative liveness result only when err is nil.
 	// Any error means the remote transaction state is unknown; transport
 	// reachability is not evidence that the transaction is inactive.
@@ -2273,15 +2386,7 @@ func (h *mapBasedTxnHolder) publishTxnLocked(shard *activeTxnShard, txn *activeT
 	entry := activeTxnEntry{txn: txn, remoteService: remoteService, generation: txn.generation, bindStamp: stamp}
 	shard.txns[txnKey] = entry
 	if remoteService != "" {
-		h.mu.Lock()
-		if _, ok := h.mu.remoteServices[remoteService]; !ok {
-			h.mu.remoteServices[remoteService] = h.mu.dequeue.PushBack(remote{
-				id:   remoteService,
-				time: time.Now(),
-			})
-
-		}
-		h.mu.Unlock()
+		h.trackRemoteHolder(remoteService)
 	}
 	logTxnCreated(h.logger, txn)
 	return entry
@@ -2414,16 +2519,62 @@ func (h *mapBasedTxnHolder) restoreActiveTxn(txn *activeTxn) bool {
 	entry.cancelPendingFence(cause)
 	h.activeTxnCount.Add(1)
 	shard.txns[txn.txnKey] = activeTxnEntry{txn: txn, remoteService: txn.remoteService, generation: txn.generation, bindStamp: entry.bindStamp}
-	shard.Unlock()
-
 	if txn.remoteService != "" {
-		h.keepRemoteActiveTxn(txn.remoteService)
+		h.trackRemoteHolder(txn.remoteService)
 	}
+	shard.Unlock()
 	return true
+}
+
+type lockTableBindKey struct {
+	group uint32
+	table uint64
 }
 
 func (h *mapBasedTxnHolder) fenceByBindChanged(bind pb.LockTable) int {
 	n := 0
+	h.fenceActiveTxns(func(txn *activeTxn) {
+		if txn.fenceByBindChangedLocked(bind, h.logger) {
+			n++
+		}
+	})
+	return n
+}
+
+// fenceByBindChanges snapshots each shard once, then checks each transaction's
+// held binds against the removed routes. Removing a large route set used to
+// rescan every active transaction once per route (O(routes*txns)); batching
+// keeps the holder scan O(txns) and visits only binds held by each transaction.
+func (h *mapBasedTxnHolder) fenceByBindChanges(binds []pb.LockTable) int {
+	if len(binds) == 0 {
+		return 0
+	}
+	if len(binds) == 1 {
+		// Keep the common single-route path on direct transaction map lookups.
+		return h.fenceByBindChanged(binds[0])
+	}
+	changes := make(map[lockTableBindKey][]pb.LockTable, len(binds))
+	for _, bind := range binds {
+		key := lockTableBindKey{group: bind.Group, table: bind.Table}
+		changes[key] = append(changes[key], bind)
+	}
+
+	n := 0
+	h.fenceActiveTxns(func(txn *activeTxn) {
+		var matching []pb.LockTable
+		txn.iterLockTableBindsLocked(func(group uint32, table uint64, _ pb.LockTable) {
+			matching = append(matching, changes[lockTableBindKey{group: group, table: table}]...)
+		})
+		for _, bind := range matching {
+			if txn.fenceByBindChangedLocked(bind, h.logger) {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+func (h *mapBasedTxnHolder) fenceActiveTxns(fence func(*activeTxn)) {
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
 		shard.RLock()
@@ -2456,16 +2607,27 @@ func (h *mapBasedTxnHolder) fenceByBindChanged(bind pb.LockTable) int {
 					time.Sleep(time.Millisecond)
 					continue
 				}
-				if entry.txn.fenceByBindChangedLocked(bind, h.logger) {
-					n++
-				}
+				fence(entry.txn)
 				entry.txn.Unlock()
 				shard.RUnlock()
 				break
 			}
 		}
 	}
-	return n
+}
+
+// Publish under the shard lock. A timeout scan that already passed this
+// shard must not prune the service after a concurrent admission or restore.
+func (h *mapBasedTxnHolder) trackRemoteHolder(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.mu.remoteServices[id]
+	if e == nil {
+		e = h.mu.dequeue.PushBack(remote{id: id, time: time.Now()})
+		h.mu.remoteServices[id] = e
+	} else if e.Value.prune {
+		e.Value.prune = false
+	}
 }
 
 func (h *mapBasedTxnHolder) keepRemoteActiveTxn(remoteService string) {
@@ -2529,110 +2691,158 @@ func (h *mapBasedTxnHolder) getTimeoutRemoveTxn(
 	})
 	h.mu.Unlock()
 
-	var cannotCommit []pb.OrphanTxn
-	cannotCommitServices := make(map[string]int)
+	// The shards are the ledger of unfinished cleanup. The single timeout
+	// worker may prune an empty source unless a publication races the scan.
+	var candidates []pb.OrphanTxn
+	index := make(map[string]int)
 	for sid := range timeoutServices {
-		// skip maybe valid services
 		if ok, err := h.valid(sid); ok && err == nil {
-			delete(timeoutServices, sid)
-		} else {
-			// any error will be considered the txn cannot commit.
-			delete(timeoutServices, sid)
-			cannotCommit = append(cannotCommit, pb.OrphanTxn{Service: sid})
-			cannotCommitServices[sid] = len(cannotCommit) - 1
+			continue
 		}
+		h.mu.Lock()
+		if e := h.mu.remoteServices[sid]; e != nil && !e.Value.time.After(now) {
+			e.Value.prune = true
+			index[sid] = len(candidates)
+			candidates = append(candidates, pb.OrphanTxn{Service: sid})
+		}
+		h.mu.Unlock()
 	}
-
-	// all txns in the timeout services need to be removed
+	if len(candidates) == 0 {
+		return needRemoved
+	}
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
 		shard.RLock()
-		for txnKey, entry := range shard.txns {
-			if idx, ok := cannotCommitServices[entry.remoteService]; ok {
-				cannotCommit[idx].Txn = append(cannotCommit[idx].Txn, []byte(txnKey))
-				continue
-			}
-
-			if _, ok := timeoutServices[entry.remoteService]; ok {
-				needRemoved = append(needRemoved, []byte(txnKey))
+		for key, entry := range shard.txns {
+			if idx, ok := index[entry.remoteService]; ok {
+				c := &candidates[idx]
+				c.Txn = append(c.Txn, []byte(key))
 			}
 		}
 		shard.RUnlock()
 	}
 
-	if len(cannotCommit) > 0 {
-		// found txn1 cannot commit, but txn1 is still running in other cn.
-		// There are 2 possible timings here:
-		// 1. txn1's commit request arrive TN before cannot commit request
-		// 2. txn1's commit request arrive TN after cannot commit request
-		//
-		// In case1: we cannot make txn1 as timeout txn.
-		// In case2: txn1'commit request will failed, and we can make txn1 as
-		//           timeout txn.
-		if committing, err := h.notify(cannotCommit); err == nil {
-			if !committing.FenceTS.IsEmpty() {
-				committingTxns := committing.CommittingTxn
-				for sid, idx := range cannotCommitServices {
-					if len(committingTxns) == 0 {
-						needRemoved = append(needRemoved, cannotCommit[idx].Txn...)
-						for _, txn := range cannotCommit[idx].Txn {
-							fenceTSByTxn[util.UnsafeBytesToString(txn)] = committing.FenceTS
-						}
-						timeoutServices[sid] = struct{}{}
-					} else {
-						m := make(map[string]struct{}, len(committingTxns))
-						for _, v := range committingTxns {
-							m[util.UnsafeBytesToString(v)] = struct{}{}
-						}
-						for _, v := range cannotCommit[idx].Txn {
-							if _, ok := m[util.UnsafeBytesToString(v)]; !ok {
-								needRemoved = append(needRemoved, v)
-								fenceTSByTxn[util.UnsafeBytesToString(v)] = committing.FenceTS
-							}
-						}
-					}
-				}
+	// A fence, a queued proof or a failed release is not a completion.
+	// Only an empty scan with no concurrent publication or heartbeat can
+	// retire a source. Other holders remain eligible on the next sweep.
+	active := candidates[:0]
+	for _, c := range candidates {
+		if len(c.Txn) != 0 {
+			active = append(active, c)
+			continue
+		}
+		h.mu.Lock()
+		e := h.mu.remoteServices[c.Service]
+		if e != nil && e.Value.prune && !e.Value.time.After(now) {
+			h.mu.dequeue.Remove(e)
+			delete(h.mu.remoteServices, c.Service)
+		}
+		h.mu.Unlock()
+	}
+	if len(active) == 0 {
+		return needRemoved
+	}
+
+	// Commit admission can win the race with CannotCommit. Only the other
+	// transactions may use this fence, and proxy grants still need TN proof.
+	resp, err := h.notify(active)
+	if err != nil || resp.FenceTS.IsEmpty() {
+		return needRemoved
+	}
+	committing := make(map[string]struct{}, len(resp.CommittingTxn))
+	for _, id := range resp.CommittingTxn {
+		committing[string(id)] = struct{}{}
+	}
+	for _, candidate := range active {
+		for _, id := range candidate.Txn {
+			if _, busy := committing[string(id)]; !busy {
+				needRemoved = append(needRemoved, id)
+				fenceTSByTxn[util.UnsafeBytesToString(id)] = resp.FenceTS
 			}
 		}
 	}
-
-	// clear
-	h.mu.Lock()
-	for k := range timeoutServices {
-		if e, ok := h.mu.remoteServices[k]; ok {
-			delete(h.mu.remoteServices, k)
-			h.mu.dequeue.Remove(e)
-		}
-	}
-	h.mu.Unlock()
 	return needRemoved
 }
 
-func (h *mapBasedTxnHolder) isValidRemoteTxn(txn pb.WaitTxn) bool {
-	if txn.CreatedOn == h.serviceID {
-		return true
-	}
+func (h *mapBasedTxnHolder) peekTxn(id []byte) activeTxnEntry {
+	return h.findOrCreateTxn(id, false, "", 0, nil)
+}
 
-	active, err := h.validTxn(txn)
-	if err != nil {
-		// A failed observation cannot establish transaction liveness. In
-		// particular, BackendClosed also represents transient MORPC pool and
-		// creation states; fencing on it can abort a healthy remote transaction.
-		// Keep the holder for this cycle. The waiter checker retries periodically,
-		// while a genuinely dead service is still reclaimed by the independent
-		// remote-bind heartbeat timeout path.
-		logValidTxnFailed(h.logger, txn, err)
-		v2.TxnLockActiveTxnRecoveryCounter.WithLabelValues("indeterminate").Inc()
-		return true
+func (h *mapBasedTxnHolder) isValidRemoteTxn(txn pb.WaitTxn) bool {
+	return h.remoteOrphanFence(txn, nil, 0).IsEmpty()
+}
+
+func (h *mapBasedTxnHolder) proxySharedBinds(txn pb.WaitTxn) ([]pb.LockTable, bool) {
+	entry := h.peekTxn(txn.TxnID)
+	if entry.txn == nil {
+		return nil, false
 	}
-	if active {
-		return true
+	if !entry.txn.TryLock() {
+		return nil, true
 	}
-	// A remote CN active-txn miss does not prove the txn is safe to unlock.
-	// The commit response may be lost after TN has already committed it, so
-	// require the allocator to confirm the txn cannot still be committing.
-	canUnlock, _ := h.canUnlockRemoteTxn(txn)
-	return !canUnlock
+	defer entry.txn.Unlock()
+	if entry.txn.generation != entry.generation || !bytes.Equal(entry.txn.txnID, txn.TxnID) ||
+		entry.txn.remoteService != txn.CreatedOn || !entry.txn.representsReaders() {
+		return nil, false
+	}
+	return entry.txn.proxySharedBinds(), true
+}
+
+// A nonempty return value always authorizes a transaction-wide unlock.
+// When only one binding can be recovered, the recovery worker performs
+// that release itself. Never pass a single-bind fence to Unlock.
+func (h *mapBasedTxnHolder) remoteOrphanFence(txn pb.WaitTxn, bind *pb.LockTable, timeout time.Duration) timestamp.Timestamp {
+	if txn.CreatedOn == h.serviceID {
+		return timestamp.Timestamp{}
+	}
+	if bind == nil || h.hasRemoteLockBind(txn.CreatedOn, *bind, timeout) {
+		if bind != nil && h.onUnknown != nil && h.failedProbes.recent(txn.CreatedOn, time.Now()) {
+			h.onUnknown(txn, *bind)
+			return timestamp.Timestamp{}
+		}
+		active, err := h.validTxn(txn)
+		if err != nil {
+			// A failed probe is not evidence of death. Only the allocator
+			// can establish that this registration was retired.
+			if bind != nil && h.onUnknown != nil {
+				if morpc.IsConnectionError(err) {
+					h.failedProbes.record(txn.CreatedOn, time.Now())
+				}
+				h.onUnknown(txn, *bind)
+			}
+			logValidTxnFailed(h.logger, txn, err)
+			v2.TxnLockActiveTxnRecoveryCounter.WithLabelValues("indeterminate").Inc()
+			return timestamp.Timestamp{}
+		}
+		if active {
+			return timestamp.Timestamp{}
+		}
+	}
+	// A proxy representative cannot prove that its other readers are gone.
+	// Ask the retirement-aware per-bind path to recover the cohort. It can
+	// release it only after TN proves that the source registration is retired
+	// and every admitted commit for the binding has drained.
+	if binds, protected := h.proxySharedBinds(txn); protected {
+		if h.onUnknown != nil {
+			if bind != nil {
+				h.onUnknown(txn, *bind)
+			} else {
+				for i := range binds {
+					h.onUnknown(txn, binds[i])
+				}
+			}
+		}
+		return timestamp.Timestamp{}
+	}
+	// A missing heartbeat or a confirmed transaction miss still needs a
+	// fence. A commit on another bind may preclude a whole-holder release.
+	if ok, ts := h.canUnlockRemoteTxn(txn); ok {
+		return ts
+	}
+	if bind != nil && h.onUnknown != nil {
+		h.onUnknown(txn, *bind)
+	}
+	return timestamp.Timestamp{}
 }
 
 func (h *mapBasedTxnHolder) canUnlockRemoteTxn(txn pb.WaitTxn) (bool, timestamp.Timestamp) {
@@ -2689,8 +2899,9 @@ func (h *mapBasedTxnHolder) incLockTableRef(m map[uint32]map[uint64]uint64, serv
 }
 
 type remote struct {
-	id   string
-	time time.Time
+	prune bool // only the timeout worker may set this, publication cancels it
+	id    string
+	time  time.Time
 }
 
 func getServiceIdentifier(id string, version int64) string {

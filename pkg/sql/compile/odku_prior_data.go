@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsertunique"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -45,8 +44,7 @@ func (c *Compile) bindODKUPriorData(owner *preinsertunique.PreInsertUnique) erro
 	}
 	result := &odkuAttemptResult{}
 	c.odkuResult = result
-	owner.PublishAffectedRows = result.publish
-	owner.CountMatchedNoops = c.clientFoundRows
+	owner.PublishODKURows = result.publish
 	if owner.PreInsertCtx.GetOdkuActions().GetPriorData() == nil {
 		return nil
 	}
@@ -119,8 +117,7 @@ func (c *Compile) closeODKUPriorData() error {
 				if owner, ok := op.(*preinsertunique.PreInsertUnique); ok {
 					owner.PriorDataView = nil
 					owner.LockKeys = nil
-					owner.PublishAffectedRows = nil
-					owner.CountMatchedNoops = false
+					owner.PublishODKURows = nil
 				}
 				return nil
 			})
@@ -153,24 +150,6 @@ func (c *Compile) fenceODKUWriterInput(ss []*Scope) []*Scope {
 		return ss
 	}
 	source := materialized.NewSource(1)
-	if c.materializedSources == nil {
-		c.materializedSources = make(map[int32]*materialized.Source)
-	}
-	key := int32(len(c.pn.GetQuery().Steps) + len(c.odkuWriterSources))
-	c.materializedSources[key] = source
 	c.odkuWriterSources = append(c.odkuWriterSources, source)
-	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
-	dispatch := constructDispatchLocal(true, true, false, false, nil)
-	dispatch.MaterializedSource = source
-	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	producer.setRootOperator(dispatch)
-	consumer := c.newEmptyMergeScope()
-	consumer.Proc = c.proc.NewNoContextChildProc(0)
-	consumer.PreScopes = []*Scope{producer}
-	reader := merge.NewArgument().WithSinkScan(true)
-	reader.MaterializedSource = source
-	reader.MaterializedReaderID = 0
-	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	consumer.setRootOperator(reader)
-	return []*Scope{consumer}
+	return c.materializeInput(ss, source)
 }

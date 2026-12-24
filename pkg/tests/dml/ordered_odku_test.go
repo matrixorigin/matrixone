@@ -15,10 +15,13 @@
 package dml
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,17 +49,28 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+type odkuWireConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (c *odkuWireConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
 // Use the MySQL frontend and real transaction/index writers. Unit tests cover
 // the internal ordering/accounting invariants independently.
 func TestODKUSystematicSQL(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		// Bound each network wait, not the sum of unrelated subtests on
+		// this session. The competing transactions have their own deadlines.
+		const timeouts = "timeout=20s&readTimeout=1m&writeTimeout=1m"
+		ctx := t.Context()
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?"+timeouts, cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-		t.Cleanup(cancel)
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, conn.Close()) })
@@ -111,13 +125,81 @@ func TestODKUSystematicSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, count, q)
 		}
+		// Only fixture creation bypasses admission. All probes and writes
+		// against legacy pairs run with the original session settings.
+		seedLegacyZeros := func(t *testing.T, insert string) {
+			t.Helper()
+			exec(t, "set @saved_odku_hints=@@optimizer_hints")
+			exec(t, "set session optimizer_hints='skipDedup=1'")
+			defer cleanupODKUSQL(t, conn, "set session optimizer_hints=@saved_odku_hints")
+			exec(t, insert)
+		}
+		t.Run("update ignore selects typed floating constants before constraints", func(t *testing.T) {
+			exec(t, "create table checked_key(id int primary key,x double unique,y int unique,check(y>0))")
+			exec(t, "insert into checked_key values(1,10,20)")
+			affected(t, 1, "update ignore checked_key set x=-0.0,y=15 where id=1")
+			affected(t, 0, "update ignore checked_key set x=14,y=-1 where id>0")
+			require.Equal(t, []string{"0|15"}, rows(t, "select cast(x as signed),y from checked_key"))
+
+			exec(t, "create table generated_key(id int primary key,x float,g float as(x*2) stored,y int unique,unique(g))")
+			exec(t, "insert into generated_key(id,x,y) values(1,10,20),(2,11,22)")
+			affected(t, 0, "update ignore generated_key set x=11,y=23 where id=1")
+			affected(t, 1, "update ignore generated_key set x=14,y=15 where id=1")
+			require.Equal(t, []string{"28|15"}, rows(t, "select cast(g as signed),y from generated_key where id=1"))
+		})
+		t.Run("unrelated assignments leave legacy generated unique keys alone", func(t *testing.T) {
+			exec(t, "create table generated_pair(id int primary key,u int unique,v int unique,x double,b int,g int as (b+1) stored,unique(x,g))")
+			seedLegacyZeros(t, "insert into generated_pair(id,u,v,x,b) values(1,10,11,-0.0,1),(2,20,21,0.0,1),(3,50,51,0.0,3)")
+			for _, where := range []string{" where id=1", " where id<2"} {
+				exec(t, "begin")
+				affected(t, 1, "update ignore generated_pair set u=30,v=40"+where)
+				affected(t, 0, "update ignore generated_pair set u=31,b=3"+where)
+				require.Equal(t, []string{"30|40|2"}, rows(t, "select u,v,g from generated_pair where id=1"))
+				affected(t, 1, "update ignore generated_pair set u=31,b=4"+where)
+				require.Equal(t, []string{"31|40|5"}, rows(t, "select u,v,g from generated_pair where id=1"))
+				exec(t, "rollback")
+			}
+		})
+		t.Run("point updates distinguish physical keys from ambiguous zero matches", func(t *testing.T) {
+			exec(t, "create table point_keys(a int,b int,x double unique,y int unique,primary key(a,b))")
+			const query = "explain update ignore point_keys set x=1,y=2 where "
+			require.Contains(t, strings.Join(rows(t, query+"a=1 and 2=b"), "\n"), "Multi Update")
+			require.Contains(t, strings.Join(rows(t, query+"a=1"), "\n"), "Update Unique Admission")
+
+			// After a conflict there is no input batch to lock. A scalar
+			// component of a composite key is not a packed lock key.
+			exec(t, "create table packed_point(k double,g int,u int unique,primary key(k,g))")
+			exec(t, "insert into packed_point values(1,2,10),(3,2,30)")
+			const move = "update ignore packed_point set k=4,u=30 where k=1 and g=2"
+			require.Contains(t, strings.Join(rows(t, "explain "+move), "\n"), "Multi Update")
+			affected(t, 0, move)
+			affected(t, 0, "delete from packed_point where k=5")
+			require.Equal(t, []string{"1|10", "3|30"}, rows(t, "select cast(k as signed),u from packed_point order by u"))
+
+			// Both physical zeros match k=0. The row rejected by v must
+			// not reserve u=4 and block the other row.
+			exec(t, "create table legacy_point(k double primary key,u int unique,v int unique)")
+			seedLegacyZeros(t, "insert into legacy_point values(0.0,1,10),(-0.0,2,20),(9,3,30)")
+			affected(t, 1, "update ignore legacy_point set u=4,v=case v when 10 then 30 else 40 end where k=0")
+			require.Equal(t, []string{"1|10", "3|30", "4|40"}, rows(t, "select u,v from legacy_point order by u"))
+		})
 		t.Run("negotiated found rows preserves ordered action counts", func(t *testing.T) {
 			for _, foundRows := range []bool{false, true} {
 				t.Run(fmt.Sprint(foundRows), func(t *testing.T) {
 					name := fmt.Sprintf("found_rows_%t", foundRows)
 					exec(t, "create table "+name+"(id int primary key, u int unique, v int not null, check(v>=0))")
 					exec(t, "insert into "+name+" values(1,10,2)")
-					dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/odku_systematic?clientFoundRows=%t", cn.GetServiceConfig().CN.Frontend.Port, foundRows)
+					var wire bytes.Buffer
+					network := t.Name()
+					mysqlDriver.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
+						c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						if err != nil {
+							return nil, err
+						}
+						return &odkuWireConn{Conn: c, reader: io.TeeReader(c, &wire)}, nil
+					})
+					defer mysqlDriver.DeregisterDialContext(network)
+					dsn := fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/odku_systematic?clientFoundRows=%t&"+timeouts, network, cn.GetServiceConfig().CN.Frontend.Port, foundRows)
 					dd, err := sql.Open("mysql", dsn)
 					require.NoError(t, err)
 					defer dd.Close()
@@ -128,33 +210,81 @@ func TestODKUSystematicSQL(t *testing.T) {
 					if foundRows {
 						noop = 1
 					}
-					check := func(result sql.Result, err error, want int64) {
+					check := func(result sql.Result, err error, want, records, duplicates int64) {
 						t.Helper()
 						require.NoError(t, err)
 						count, err := result.RowsAffected()
 						require.NoError(t, err)
 						require.Equal(t, want, count)
+						header := wire.Next(4)
+						require.Len(t, header, 4)
+						payload := wire.Next(int(header[0]) | int(header[1])<<8 | int(header[2])<<16)
+						info := fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: 0", records, duplicates)
+						require.Len(t, payload, 8+len(info))
+						require.Zero(t, payload[0], "expected an OK packet")
+						require.Equal(t, byte(want), payload[1])
+						require.Equal(t, append([]byte{byte(len(info))}, info...), payload[7:])
+						require.Empty(t, wire.Bytes())
 						require.Equal(t, []string{fmt.Sprint(want)}, rowsFrom(t, client, "select row_count()"))
 					}
+					wire.Reset()
 					result, err := client.ExecContext(ctx, "insert into "+name+" values(1,10,2),(1,10,3),(1,10,3),(2,20,1) on duplicate key update v=values(v)")
-					check(result, err, 3+2*noop)
+					check(result, err, 3+2*noop, 4, 1+2*noop)
+					wire.Reset()
+					result, err = client.ExecContext(ctx, "insert into "+name+" values(1,10,3),(1,10,4),(1,10,3) on duplicate key update v=values(v)")
+					check(result, err, 4+noop, 3, 2+noop)
 					stmt, err := client.PrepareContext(ctx, "insert into "+name+" values(?,?,?),(?,?,?) on duplicate key update v=v+values(v)")
 					require.NoError(t, err)
 					defer stmt.Close()
+					wire.Reset()
 					result, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, 1)
-					check(result, err, 2+noop)
+					check(result, err, 2+noop, 2, 1+noop)
 					_, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, -10)
 					constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "violated")
+					wire.Reset()
 					result, err = stmt.ExecContext(ctx, 1, 10, 0, 2, 20, 0)
-					check(result, err, 2*noop)
+					check(result, err, 2*noop, 2, 2*noop)
 					require.Equal(t, []string{"1|4", "2|1"}, rowsFrom(t, client, "select id,v from "+name+" force index(u) where u in (10,20) order by id"))
 
 					// This table also exercises the direct no-op optimization.
 					direct := name + "_direct"
 					exec(t, "create table "+direct+"(id int primary key, v int not null)")
 					exec(t, "insert into "+direct+" values(1,7)")
+					wire.Reset()
 					result, err = client.ExecContext(ctx, "insert into "+direct+" values(1,7),(1,7) on duplicate key update v=values(v)")
-					check(result, err, 2*noop)
+					check(result, err, 2*noop, 2, 2*noop)
+
+					// Multi-key IGNORE admits a no-op and a change, but the
+					// conflicting third row is not matched in either mode.
+					claims := name + "_claims"
+					exec(t, "create table "+claims+"(id int primary key,k double unique,v int unique)")
+					exec(t, "insert into "+claims+" values(1,55,40),(2,56,41),(3,57,42)")
+					checkUpdate := func(query string, want int64) {
+						t.Helper()
+						result, err := client.ExecContext(ctx, query)
+						require.NoError(t, err)
+						count, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.Equal(t, want, count, query)
+						require.Equal(t, []string{fmt.Sprint(want)}, rowsFrom(t, client, "select row_count()"))
+					}
+					checkUpdate("update ignore "+claims+" set k=k,v=if(id=1,v,60) order by id", 1+noop)
+
+					// Source multiplicity does not change the number of writable rows.
+					source := name + "_source"
+					exec(t, "create table "+source+"(sid int)")
+					exec(t, "insert into "+source+" values(1)")
+					from := "update ignore " + claims + " set k=55,v=40 from " + source + " where id=sid"
+					checkUpdate(from, noop)
+					exec(t, "insert into "+source+" values(1)")
+					checkUpdate(from, noop)
+					// Duplicate JOIN matches admit one unchanged target, even for a derived source.
+					for _, relation := range []string{source, "(select sid from " + source + ")"} {
+						checkUpdate("update ignore "+claims+" c join "+relation+" s on c.id=s.sid set c.k=55,c.v=40", noop)
+					}
+					checkUpdate("update ignore "+claims+" set k=54,v=39 from "+source+" where id=sid", 1)
+					checkUpdate("update ignore "+claims+" set k=56,v=38 from "+source+" where id=sid", 0)
+					require.Equal(t, []string{"1|39", "2|60", "3|42"}, rowsFrom(t, client, "select id,v from "+claims+" order by id"))
 				})
 			}
 		})
@@ -230,13 +360,17 @@ func TestODKUSystematicSQL(t *testing.T) {
 					if negativeFirst {
 						first, second = second, first
 					}
-					// Binary parameters preserve the two IEEE zero representations.
-					affected(t, 2, "insert into "+name+" values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 1, first, 11, 2, second, 22)
-					require.Equal(t, []string{"1|11", "2|22"}, rows(t, "select id,v from "+name+" order by id"))
+					// One insert and one update keep the first owner's physical key.
+					affected(t, 3, "insert into "+name+" values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 1, first, 11, 2, second, 22)
+					sign := "218000000000000000"
+					if negativeFirst {
+						sign = "217FFFFFFFFFFFFFFF"
+					}
+					require.Equal(t, []string{"1|22|" + sign}, rows(t, "select id,v,hex(serial(k)) from "+name))
 					affected(t, 2, "insert into "+name+" values(?,?,?) on duplicate key update v=values(v)", 3, second, 99)
-					require.Equal(t, []string{"1|11", "2|99"}, rows(t, "select id,v from "+name+" order by id"))
+					require.Equal(t, []string{"1|99"}, rows(t, "select id,v from "+name+" order by id"))
 					if !primary {
-						require.Equal(t, []string{"1|11", "2|99"}, rows(t, "select id,v from "+name+" force index(uk) where k between -1 and 1 order by id"))
+						require.Equal(t, []string{"1|99"}, rows(t, "select id,v from "+name+" force index(uk) where k between -1 and 1 order by id"))
 					}
 				}
 			}
@@ -244,19 +378,28 @@ func TestODKUSystematicSQL(t *testing.T) {
 				exec(t, "create table generated_zero(id int primary key,x double,g double generated always as(x) stored,v int,unique key ug(g))")
 				exec(t, "insert into generated_zero(id,x,v) values(1,0,10)")
 				affected(t, 0, "insert into generated_zero(id,x,v) values(?,?,?) on duplicate key update x=values(x)", 1, math.Copysign(0, -1), 10)
-				// The positive key is free, and the negative key still resolves to id 1.
-				affected(t, 3, "insert into generated_zero(id,x,v) values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 2, float64(0), 20, 3, math.Copysign(0, -1), 30)
-				require.Equal(t, []string{"1|30", "2|20"}, rows(t, "select id,v from generated_zero force index(ug) where g between -1 and 1 order by id"))
+				require.Equal(t, []string{"217FFFFFFFFFFFFFFF"}, rows(t, "select hex(serial(g)) from generated_zero"))
+				// Both signs still resolve to id 1 after a SQL-equal assignment.
+				affected(t, 4, "insert into generated_zero(id,x,v) values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 2, float64(0), 20, 3, math.Copysign(0, -1), 30)
+				require.Equal(t, []string{"1|30"}, rows(t, "select id,v from generated_zero force index(ug) where g between -1 and 1 order by id"))
 			})
 			t.Run("captured unique workspace keeps both zero owners", func(t *testing.T) {
 				exec(t, "create table physical_zero_workspace(id int primary key,a double,g double generated always as(a) stored,v int,unique key ug(g))")
 				exec(t, "begin")
 				t.Cleanup(func() { cleanupODKUSQL(t, conn, "rollback") })
-				// Seed both physical keys in one ordered statement before capturing them
-				// as prior workspace rows in the statement under test.
-				affected(t, 2, "insert into physical_zero_workspace(id,a,v) values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 1, float64(0), 0, 2, math.Copysign(0, -1), 0)
-				require.Equal(t, []string{"1|0", "2|0"}, rows(t, "select id,v from physical_zero_workspace order by id"))
-				affected(t, 4, "insert into physical_zero_workspace(id,a,v) values(?,?,?),(?,?,?) on duplicate key update a=values(a),v=v+values(v)", 9, float64(0), 1, 10, math.Copysign(0, -1), 1)
+				seedLegacyZeros(t, "insert into physical_zero_workspace(id,a,v) values(1,0.0,0),(2,-0.0,0)")
+				// Neither a payload update nor a key-changing action may hide
+				// the second owner from a later input in the same statement.
+				for _, action := range []string{
+					"(9,0.0,1) on duplicate key update v=v+1",
+					"(1,8,1),(9,-0.0,1) on duplicate key update a=a,v=v+1",
+					"(2,8,1) on duplicate key update a=0.0,v=v+1",
+				} {
+					_, err := conn.ExecContext(ctx, "insert into physical_zero_workspace(id,a,v) values"+action)
+					constraintError(t, err, moerr.ER_DUP_ENTRY, "Duplicate entry")
+					require.Equal(t, []string{"1|218000000000000000|0", "2|217FFFFFFFFFFFFFFF|0"}, rows(t, "select id,hex(serial(g)),v from physical_zero_workspace order by id"))
+				}
+				affected(t, 4, "insert into physical_zero_workspace(id,a,v) values(1,8,1),(2,9,1) on duplicate key update v=v+values(v)")
 				require.Equal(t, []string{"1|1", "2|1"}, rows(t, "select id,v from physical_zero_workspace order by id"))
 				exec(t, "rollback")
 				require.Empty(t, rows(t, "select id from physical_zero_workspace"))
@@ -428,16 +571,15 @@ func TestODKUSystematicSQL(t *testing.T) {
 				})
 			}
 			t.Run("fulltext keeps the other physical zero owner", func(t *testing.T) {
-				exec(t, "create table texts_zero(k double primary key,id int,body text,fulltext ft(body))")
+				exec(t, "create table texts_zero(k double primary key,id int unique,body text,fulltext ft(body))")
 				hidden := rows(t, "select index_table_name from mo_catalog.mo_indexes where name='ft' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase='odku_systematic' and relname='texts_zero')")
 				require.Len(t, hidden, 1)
 				words := func() []string {
 					return rows(t, "select word from `"+hidden[0]+"` where word in ('originaltoken','neighbortoken','updatedtoken') order by word")
 				}
-				affected(t, 2, "insert into texts_zero values(?,?,?),(?,?,?) on duplicate key update body=values(body)",
-					float64(0), 1, "originaltoken", math.Copysign(0, -1), 2, "neighbortoken")
+				seedLegacyZeros(t, "insert into texts_zero values(0.0,1,'originaltoken'),(-0.0,2,'neighbortoken')")
 				require.Equal(t, []string{"neighbortoken", "originaltoken"}, words())
-				affected(t, 2, "insert into texts_zero values(?,?,?) on duplicate key update body=values(body)", float64(0), 3, "updatedtoken")
+				affected(t, 2, "insert into texts_zero values(8,1,'updatedtoken') on duplicate key update body=values(body)")
 				require.Equal(t, []string{"1|updatedtoken", "2|neighbortoken"}, rows(t, "select id,body from texts_zero order by id"))
 				require.Equal(t, []string{"neighbortoken", "updatedtoken"}, words())
 			})
@@ -471,12 +613,14 @@ func TestODKUSystematicSQL(t *testing.T) {
 		})
 		t.Run("float primary identities remain distinct through unique conflicts", func(t *testing.T) {
 			exec(t, "create table float_original(id double primary key,u int unique,v int)")
-			exec(t, "insert into float_original values(cast('-0' as double),10,100),(cast('0' as double),20,200)")
+			seedLegacyZeros(t, "insert into float_original values(cast('-0' as double),10,100),(cast('0' as double),20,200)")
 			require.Equal(t, []string{"10|100", "20|200"}, rows(t, "select u,v from float_original order by u"))
 			// Probe both entries separately to verify each stored index payload
 			// and the base row it addresses, before and after the updates.
 			require.Equal(t, []string{"10|100"}, rows(t, "select u,v from float_original force index(u) where u=10"))
 			require.Equal(t, []string{"20|200"}, rows(t, "select u,v from float_original force index(u) where u=20"))
+			_, err := conn.ExecContext(ctx, "insert into float_original values(2,10,1) on duplicate key update id=-id,v=v+1")
+			constraintError(t, err, moerr.ER_DUP_ENTRY, "Duplicate entry")
 			exec(t, "insert into float_original values(2,20,1),(3,10,1) on duplicate key update v=v+values(v)")
 			require.Equal(t, []string{"10|101", "20|201"}, rows(t, "select u,v from float_original order by u"))
 			require.Equal(t, []string{"10|101"}, rows(t, "select u,v from float_original force index(u) where u=10"))
@@ -577,11 +721,13 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into checked values (1,10,1)")
 			for _, value := range []string{"-1", "null"} {
 				_, e := conn.ExecContext(ctx, "insert into checked values (2,10,"+value+"),(3,10,2) on duplicate key update v=values(v)")
+				code := moerr.ER_CHECK_CONSTRAINT_VIOLATED
 				message := "Check constraint 'positive' is violated"
 				if value == "null" {
+					code = moerr.ER_BAD_NULL_ERROR
 					message = "Column 'v' cannot be null"
 				}
-				constraintError(t, e, moerr.ER_CHECK_CONSTRAINT_VIOLATED, message)
+				constraintError(t, e, code, message)
 				require.Equal(t, []string{"1|10|1"}, rows(t, "select * from checked"))
 			}
 			exec(t, "delete from checked")
@@ -628,7 +774,7 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into pk_nn values(3,1),(1,2),(3,null) on duplicate key update v=v+1")
 			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
 			_, late := conn.ExecContext(ctx, "insert into pk_nn values(8,1),(9,null) on duplicate key update v=v+1")
-			constraintError(t, late, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "v")
+			constraintError(t, late, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
 
 			exec(t, "create table declared_nn (id int primary key,u int unique,v int not null)")
@@ -636,9 +782,9 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into declared_nn values(9,10,null) on duplicate key update v=2")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select * from declared_nn force index(u) where u=10"))
 			_, err := conn.ExecContext(ctx, "insert into declared_nn values(9,10,1) on duplicate key update v=null")
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			_, err = conn.ExecContext(ctx, "insert into declared_nn values(2,20,null) on duplicate key update v=2")
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select * from declared_nn"))
 
 			exec(t, "create table explicit_nn (id int primary key,v int,constraint require_v check(v is not null))")
@@ -654,7 +800,7 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into incoming_batches values(1,10,1)")
 			statement := "insert into incoming_batches select result+100,10,if(result=8193,null,2) from generate_series(1,8193) g order by result on duplicate key update v=values(v)"
 			_, err := conn.ExecContext(ctx, statement)
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|10|1"}, rows(t, "select id,u,v from incoming_batches"))
 			require.Equal(t, []string{"1|10|1"}, rows(t, "select id,u,v from incoming_batches force index(u) where u=10"))
 			exec(t, "insert into incoming_batches select result+100,10,2 from generate_series(1,8193) g order by result on duplicate key update v=values(v)")
@@ -837,7 +983,7 @@ func TestODKUSystematicSQL(t *testing.T) {
 				t.Run(fmt.Sprintf("persisted=%t", persisted), func(t *testing.T) {
 					name := fmt.Sprintf("float_prior_%t", persisted)
 					exec(t, "create table "+name+"(id double primary key,u int unique,a int,g int generated always as(a+1) stored,unique key ug(g))")
-					exec(t, "insert into "+name+"(id,u,a) values(cast('-0' as double),10,10),(cast('0' as double),20,20),(cast('NaN' as double),30,30),(cast('+Inf' as double),40,40),(cast('-Inf' as double),50,50)")
+					seedLegacyZeros(t, "insert into "+name+"(id,u,a) values(cast('-0' as double),10,10),(cast('0' as double),20,20),(cast('NaN' as double),30,30),(cast('+Inf' as double),40,40),(cast('-Inf' as double),50,50)")
 					if persisted {
 						exec(t, "select mo_ctl('dn','flush','odku_systematic."+name+".0')")
 					}
@@ -1096,30 +1242,94 @@ func TestODKUSystematicSQL(t *testing.T) {
 				})
 			}
 		})
-		t.Run("explicit key assignments remain unsupported", func(t *testing.T) {
+		t.Run("explicit secondary key assignments rotate keys and preserve statement atomicity", func(t *testing.T) {
 			exec(t, "create table direct_key (id int primary key,u int unique,v int)")
-			exec(t, "insert into direct_key values (1,10,1)")
-			_, e := conn.ExecContext(ctx, "insert into direct_key values (1,10,2) on duplicate key update id=2")
-			require.ErrorContains(t, e, "update primary key on duplicate")
-			_, e = conn.ExecContext(ctx, "insert into direct_key values (1,10,2) on duplicate key update u=20")
-			require.ErrorContains(t, e, "update unique key on duplicate")
-			require.Equal(t, []string{"1|10|1"}, rows(t, "select * from direct_key"))
-			require.Equal(t, []string{"1|10|1"}, rows(t, "select * from direct_key force index(u) where u=10"))
+			exec(t, "insert into direct_key values (1,10,1),(4,40,4)")
+			affected(t, 2, "insert into direct_key values (1,10,2) on duplicate key update id=2")
+			require.Equal(t, []string{"2|10|1"}, rows(t, "select id,u,v from direct_key force index(u) where u=10"))
+			_, err := conn.ExecContext(ctx, "insert into direct_key values (2,10,2) on duplicate key update id=4")
+			require.ErrorContains(t, err, "Duplicate entry")
+			require.Equal(t, []string{"2|10|1", "4|40|4"}, rows(t, "select id,u,v from direct_key order by id"))
+			affected(t, 2, "insert into direct_key values (3,10,2) on duplicate key update id=1")
+
+			upsert := "insert into direct_key values (?,?,?),(?,?,?) on duplicate key update u=values(u),v=values(v)"
+			affected(t, 3, upsert, 1, 20, 2, 2, 10, 3)
+			affected(t, 0, "insert into direct_key values (1,20,2) on duplicate key update u=values(u),v=values(v)")
+			base := "select id,u,v from direct_key order by id"
+			index := "select id,u,v from direct_key force index(u) where u between 10 and 50 order by id"
+			committed := []string{"1|20|2", "2|10|3", "4|40|4"}
+			require.Equal(t, committed, rows(t, base))
+			require.Equal(t, committed, rows(t, index))
+
+			reader, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer reader.Close()
+			_, err = reader.ExecContext(ctx, "use odku_systematic")
+			require.NoError(t, err)
+			exec(t, "begin")
+			defer func() { _, _ = conn.ExecContext(ctx, "rollback") }()
+			exec(t, "insert into direct_key values (5,50,5)")
+			_, err = conn.ExecContext(ctx, upsert, 3, 30, 3, 1, 40, 7)
+			constraintError(t, err, 1062, "Duplicate entry")
+			wantWriter := []string{"1|20|2", "2|10|3", "4|40|4", "5|50|5"}
+			require.Equal(t, wantWriter, rows(t, base))
+			require.Equal(t, wantWriter, rows(t, index))
+			require.Equal(t, committed, rowsFrom(t, reader, index))
+			exec(t, "commit")
+			require.Equal(t, wantWriter, rowsFrom(t, reader, base))
+			require.Equal(t, wantWriter, rowsFrom(t, reader, index))
+
+			exec(t, "create table direct_child_pk(id int primary key,parent_id int,foreign key(parent_id) references direct_key(id))")
+			exec(t, "insert into direct_child_pk values (1,1)")
+			affected(t, 3, upsert, 1, 21, 6, 6, 20, 7)
+			rotated := []string{"1|21|6", "2|10|3", "4|40|4", "5|50|5", "6|20|7"}
+			require.Equal(t, rotated, rowsFrom(t, reader, base))
+			require.Equal(t, rotated, rowsFrom(t, reader, index))
+			require.Equal(t, []string{"1|1"}, rowsFrom(t, reader, "select * from direct_child_pk"))
+
+			for _, action := range []string{"restrict", "cascade"} {
+				t.Run("referenced_"+action, func(t *testing.T) {
+					parent, child := "direct_parent_"+action, "direct_child_"+action
+					exec(t, "create table "+parent+"(id int primary key,u int unique,v int)")
+					exec(t, "create table "+child+"(id int primary key,parent_u int,foreign key(parent_u) references "+parent+"(u) on update "+action+")")
+					exec(t, "insert into "+parent+" values (1,10,100)")
+					exec(t, "insert into "+child+" values (1,10)")
+					_, err := conn.ExecContext(ctx, "insert into "+parent+" values (2,20,200),(1,11,101) on duplicate key update u=values(u),v=values(v)")
+					constraintError(t, err, 20313, "update unique key on duplicate on a referenced table")
+					require.Equal(t, []string{"1|10|100"}, rowsFrom(t, reader, "select id,u,v from "+parent+" order by id"))
+					require.Equal(t, []string{"1|10"}, rowsFrom(t, reader, "select id,parent_u from "+child+" order by id"))
+					affected(t, 2, "insert into "+parent+" values (1,10,101) on duplicate key update v=values(v)")
+					require.Equal(t, []string{"1|10|101"}, rowsFrom(t, reader, "select id,u,v from "+parent+" order by id"))
+				})
+			}
+
+			t.Run("generated parent keys cannot leave orphan rows", func(t *testing.T) {
+				exec(t, "create table generated_parent(id int primary key,v int,g int as(v*10) stored,unique key uk(g),note int)")
+				exec(t, "insert into generated_parent(id,v,note) values(1,1,7)")
+				exec(t, "create table generated_child(g int,foreign key(g) references generated_parent(g) on update cascade)")
+				exec(t, "insert into generated_child values(10)")
+				_, err := conn.ExecContext(ctx, "insert into generated_parent(id,v) values(1,3) on duplicate key update v=values(v)")
+				constraintError(t, err, 20313, "update unique key on duplicate on a referenced table")
+				affected(t, 2, "insert into generated_parent(id,v,note) values(1,1,8) on duplicate key update note=values(note)")
+				require.Equal(t, []string{"1|10|8"}, rowsFrom(t, reader, "select id,g,note from generated_parent force index(uk) where g=10"))
+				require.Equal(t, []string{"10"}, rowsFrom(t, reader, "select g from generated_child"))
+			})
+
 			exec(t, "set @odku_direct_saved_hints=@@session.optimizer_hints")
 			defer func() { _, _ = conn.ExecContext(ctx, "set session optimizer_hints=@odku_direct_saved_hints") }()
 			for i, parts := range []string{"g,u", "u,g"} {
 				name := fmt.Sprintf("direct_generated_part_%d", i)
 				exec(t, "create table "+name+"(id int primary key,a int,u int,g int generated always as(a+1) stored,unique key ug("+parts+"))")
 				exec(t, "insert into "+name+"(id,a,u) values(1,1,7)")
-				for _, hint := range []string{"", "skipDedup=1"} {
+				for j, hint := range []string{"", "skipDedup=1"} {
 					exec(t, "set session optimizer_hints='"+hint+"'")
-					_, e := conn.ExecContext(ctx, "insert into "+name+"(id,a,u) values(1,2,8) on duplicate key update a=values(a),u=values(u)")
-					require.ErrorContains(t, e, "update unique key on duplicate")
-					require.Equal(t, []string{"1|1|7|2"}, rows(t, "select * from "+name))
-					require.Equal(t, []string{"1|1|7|2"}, rows(t, "select * from "+name+" force index(ug) where g=2 and u=7"))
+					a, u, g := 2+j, 8+j, 3+j
+					affected(t, 2, "insert into "+name+"(id,a,u) values(1,?,?) on duplicate key update a=values(a),u=values(u)", a, u)
+					want := []string{fmt.Sprintf("1|%d|%d|%d", a, u, g)}
+					require.Equal(t, want, rows(t, "select * from "+name))
+					require.Equal(t, want, rows(t, fmt.Sprintf("select * from %s force index(ug) where g=%d and u=%d", name, g, u)))
 				}
 			}
-
 		})
 		t.Run("generated key collision rejects untouched row", func(t *testing.T) {
 			cases := []struct {

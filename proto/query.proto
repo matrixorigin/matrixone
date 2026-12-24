@@ -113,6 +113,7 @@ enum CmdMethod {
   MigrateConnToSnapshot = 49;
   // RefreshSessionAuth reauthenticates a cached backend against the current catalog.
   RefreshSessionAuth = 40;
+  SetVectorIndexFreshnessInterval = 41;
 }
 
 // QueryRequest is the common query request. It contains the query
@@ -122,12 +123,20 @@ message QueryRequest {
   string Query = 1;
 }
 
+// ProcessListFormat selects the session snapshot used by the SQL caller.
+enum ProcessListFormat {
+  LegacyProcessList = 0;
+  MySQLProcessList = 1;
+  MySQLFullProcessList = 2;
+}
+
 // ShowProcessListRequest is the "show process list" query request.
 message ShowProcessListRequest {
   // Tenant is the tenant which the processes belong to.
   string Tenant = 1;
   // SysTenet is true if the tenant is a system tenant.
   bool SysTenant = 2;
+  ProcessListFormat Format = 3;
 }
 
 // SyncCommitRequest sync commit timestamp request
@@ -257,6 +266,7 @@ message Request {
   IcebergCacheInvalidateRequest IcebergCacheInvalidateRequest = 40 [ (gogoproto.nullable) = false ];
   MongoDBClientRetireRequest MongoDBClientRetireRequest = 41 [ (gogoproto.nullable) = false ];
   RefreshSessionAuthRequest RefreshSessionAuthRequest = 42;
+  SetVectorIndexFreshnessIntervalRequest SetVectorIndexFreshnessInterval = 43 [ (gogoproto.nullable) = false ];
   CountCachedObjectFilesRequest CountCachedObjectFilesRequest = 49;
 }
 
@@ -327,6 +337,7 @@ message Response {
   IcebergCacheInvalidateResponse IcebergCacheInvalidateResponse = 41 [ (gogoproto.nullable) = false ];
   MongoDBClientRetireResponse MongoDBClientRetireResponse = 42 [ (gogoproto.nullable) = false ];
   RefreshSessionAuthResponse RefreshSessionAuthResponse = 43;
+  SetVectorIndexFreshnessIntervalResponse SetVectorIndexFreshnessInterval = 44 [ (gogoproto.nullable) = false ];
   CountCachedObjectFilesResponse CountCachedObjectFilesResponse = 50;
 }
 
@@ -811,4 +822,14 @@ message RefreshSessionAuthResponse {
   // RequestRejected means the login request hit a deterministic request-level
   // validation failure, such as an unknown or inaccessible database.
   bool RequestRejected = 4;
+}
+
+message SetVectorIndexFreshnessIntervalRequest {
+  // IntervalNs is the cross-CN freshness sweep cadence in nanoseconds; <=0 restores the default.
+  int64 IntervalNs = 1;
+}
+
+message SetVectorIndexFreshnessIntervalResponse {
+  // IntervalNs echoes the applied interval in nanoseconds (0 = default restored).
+  int64 IntervalNs = 1;
 }

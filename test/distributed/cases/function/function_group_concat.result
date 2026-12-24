@@ -13,106 +13,106 @@ INSERT INTO group_concat_01 VALUES (3,7,'d','d');
 INSERT INTO group_concat_01 VALUES (3,8,'d','d');
 INSERT INTO group_concat_01 VALUES (3,9,'D','c');
 SELECT grp,group_concat(c) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,)
+grp    group_concat(c separator ,)
 1    a
 2    b,c
 3    E,C,D,d,d,D
 SELECT grp,group_concat(c) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,)
+grp    group_concat(c separator ,)
 1    a
 2    b,c
 3    E,C,D,d,d,D
 SELECT grp,group_concat(a,c) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(a, c, ,)
+grp    group_concat(a, c separator ,)
 1    1a
 2    2b,3c
 3    4E,5C,6D,7d,8d,9D
 SELECT grp,group_concat("(",a,":",c,")") FROM group_concat_01 GROUP BY grp;
-grp    group_concat((, a, :, c, ), ,)
+grp    group_concat((, a, :, c, ) separator ,)
 1    (1:a)
 2    (2:b),(3:c)
 3    (4:E),(5:C),(6:D),(7:d),(8:d),(9:D)
 SELECT grp,group_concat(NULL) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(null, ,)
+grp    group_concat(null separator ,)
 1    null
 2    null
 3    null
 SELECT grp,group_concat(a,NULL) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(a, null, ,)
+grp    group_concat(a, null separator ,)
 1    null
 2    null
 3    null
 SELECT group_concat(NULL) FROM group_concat_01;
-group_concat(null, ,)
+group_concat(null separator ,)
 null
 SELECT group_concat(a,c,NULL) FROM group_concat_01;
-group_concat(a, c, null, ,)
+group_concat(a, c, null separator ,)
 null
 SELECT group_concat(a,NULL) FROM group_concat_01;
-group_concat(a, null, ,)
+group_concat(a, null separator ,)
 null
 SELECT grp,group_concat(c separator ",") FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,)
+grp    group_concat(c separator ,)
 1    a
 2    b,c
 3    E,C,D,d,d,D
 SELECT grp,group_concat(c separator "---->") FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ---->)
+grp    group_concat(c separator ---->)
 1    a
 2    b---->c
 3    E---->C---->D---->d---->d---->D
 SELECT grp,group_concat(c ORDER BY c) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,order by c)
+grp    group_concat(c order by c separator ,)
 1    a
 2    b,c
 3    C,D,D,E,d,d
 SELECT grp,group_concat(c ORDER BY c DESC) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,order by c desc)
+grp    group_concat(c order by c desc separator ,)
 1    a
 2    c,b
 3    d,d,E,D,D,C
 SELECT grp,group_concat(d ORDER BY a) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(d, ,order by a)
+grp    group_concat(d order by a separator ,)
 1    a
 2    a,b
 3    a,b,b,d,d,c
 SELECT grp,group_concat(d ORDER BY a DESC) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(d, ,order by a desc)
+grp    group_concat(d order by a desc separator ,)
 1    a
 2    b,a
 3    c,d,d,b,b,a
 SELECT grp,group_concat(c ORDER BY 1) FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,order by 1)
+grp    group_concat(c order by 1 separator ,)
 1    a
 2    b,c
 3    C,D,D,E,d,d
 SELECT grp,group_concat(c ORDER BY c separator ",") FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,order by c)
+grp    group_concat(c order by c separator ,)
 1    a
 2    b,c
 3    C,D,D,E,d,d
 SELECT grp,group_concat(c ORDER BY c DESC separator ",") FROM group_concat_01 GROUP BY grp;
-grp    group_concat(c, ,order by c desc)
+grp    group_concat(c order by c desc separator ,)
 1    a
 2    c,b
 3    d,d,E,D,D,C
 SELECT grp,group_concat(c ORDER BY grp DESC) FROM group_concat_01 GROUP BY grp ORDER BY grp;
-grp    group_concat(c, ,order by grp desc)
+grp    group_concat(c order by grp desc separator ,)
 1    a
 2    b,c
 3    E,C,D,d,d,D
 SELECT grp, group_concat(a separator "")+0 FROM group_concat_01 GROUP BY grp;
-grp    group_concat(a, ) + 0
+grp    group_concat(a separator ) + 0
 1    1
 2    23
 3    456789
 SELECT grp, group_concat(a separator "")+0.0 FROM group_concat_01 GROUP BY grp;
-grp    group_concat(a, ) + 0.0
+grp    group_concat(a separator ) + 0.0
 1    1.0
 2    23.0
 3    456789.0
 SELECT grp, ROUND(group_concat(a separator "")) FROM group_concat_01 GROUP BY grp;
-grp    round(group_concat(a, ))
+grp    ROUND(group_concat(a separator ))
 1    1
 2    23
 3    456789
@@ -131,7 +131,7 @@ INSERT INTO group_concat_04 values (1,4);
 INSERT INTO group_concat_04 values (5,4);
 INSERT INTO group_concat_04 values (5,5);
 SELECT REQ_ID, group_concat(URL) AS URL FROM group_concat_03, group_concat_04 WHERE group_concat_04.URL_ID = group_concat_03.URL_ID group by REQ_ID;
-req_id    URL
+REQ_ID    URL
 1    www.host.com
 5    www.host.com,www.google.com,www.help.com
 DROP TABLE IF EXISTS group_concat_05;
@@ -140,17 +140,17 @@ CREATE TABLE group_concat_05(id int);
 CREATE TABLE group_concat_06(id int);
 INSERT INTO group_concat_05 values(0),(1);
 SELECT group_concat(group_concat_05.id) FROM group_concat_05,group_concat_06;
-group_concat(group_concat_05.id, ,)
+group_concat(group_concat_05.id separator ,)
 null
 DROP TABLE IF EXISTS group_concat_07;
 CREATE TABLE group_concat_07(bar varchar(32));
 INSERT INTO group_concat_07 values('tesgroup_concat_08');
 INSERT INTO group_concat_07 values('tesgroup_concat_09');
 SELECT group_concat(bar order by concat(bar,bar)) FROM group_concat_07;
-group_concat(bar, ,order by concat(bar, bar))
+group_concat(bar order by concat(bar, bar) separator ,)
 tesgroup_concat_08,tesgroup_concat_09
 SELECT group_concat(bar order by concat(bar,bar) ASC) FROM group_concat_07;
-group_concat(bar, ,order by concat(bar, bar) asc)
+group_concat(bar order by concat(bar, bar) asc separator ,)
 tesgroup_concat_08,tesgroup_concat_09
 SELECT bar FROM group_concat_07 HAVING group_concat(bar)='';
 SQL syntax error: column "group_concat_07.bar" must appear in the GROUP BY clause or be used in an aggregate function
@@ -191,7 +191,7 @@ INSERT INTO group_concat_10 values ('a',3);
 INSERT INTO group_concat_10 values ('b',4);
 INSERT INTO group_concat_10 values ('c',4);
 SELECT group_concat(distinct s1) FROM group_concat_10;
-group_concat(distinct s1, ,)
+group_concat(distinct s1 separator ,)
 a,b,c
 DROP TABLE IF EXISTS group_concat_11;
 DROP TABLE IF EXISTS group_concat_12;
@@ -206,7 +206,7 @@ INSERT INTO group_concat_12 values (2, 4);
 INSERT INTO group_concat_12 values (3, 3);
 INSERT INTO group_concat_12 values (3, 3);
 SELECT group_concat(c) FROM group_concat_11;
-group_concat(c, ,)
+group_concat(c separator ,)
 2,3,4,5
 SELECT group_concat_12.a,group_concat_12.c FROM group_concat_12,group_concat_11 where group_concat_12.a=group_concat_11.a;
 a    c
@@ -230,7 +230,7 @@ CREATE TABLE group_concat_14 ( a int );
 INSERT INTO group_concat_13 VALUES (1), (2);
 INSERT INTO group_concat_14 VALUES (1), (2);
 SELECT GROUP_CONCAT(group_concat_13.a*group_concat_14.a ORDER BY group_concat_14.a) FROM group_concat_13, group_concat_14 GROUP BY group_concat_13.a;
-group_concat(group_concat_13.a * group_concat_14.a, ,order by group_concat_14.a)
+GROUP_CONCAT(group_concat_13.a * group_concat_14.a order by group_concat_14.a separator ,)
 1,2
 2,4
 DROP TABLE IF EXISTS group_concat_15;
@@ -246,19 +246,19 @@ INSERT INTO group_concat_15 values (2, 'A');
 INSERT INTO group_concat_15 values (2, 'BB');
 INSERT INTO group_concat_15 values (2, 'CCC');
 SELECT group_concat(b) FROM group_concat_15 group by a;
-group_concat(b, ,)
+group_concat(b separator ,)
 bb,ccc,a,bb,ccc
 BB,CCC,A,BB,CCC
 SELECT group_concat(distinct b) FROM group_concat_15 group by a;
-group_concat(distinct b, ,)
+group_concat(distinct b separator ,)
 bb,ccc,a
 BB,CCC,A
 SELECT group_concat(b) FROM group_concat_15 group by a;
-group_concat(b, ,)
+group_concat(b separator ,)
 bb,ccc,a,bb,ccc
 BB,CCC,A,BB,CCC
 SELECT group_concat(distinct b) FROM group_concat_15 group by a;
-group_concat(distinct b, ,)
+group_concat(distinct b separator ,)
 bb,ccc,a
 BB,CCC,A
 DROP TABLE IF EXISTS group_concat_16;
@@ -281,22 +281,22 @@ UNIQUE KEY somename (somename)
 INSERT INTO group_concat_17 SET somename = 'test';
 SELECT COUNT(*), GROUP_CONCAT(DISTINCT group_concat_17.somename SEPARATOR ' |')
 FROM group_concat_16 JOIN group_concat_17 ON group_concat_16.bID = group_concat_17.bID;
-count(*)    group_concat(distinct group_concat_17.somename,  |)
+COUNT(*)    GROUP_CONCAT(distinct group_concat_17.somename separator  |)
 2    test
 INSERT INTO group_concat_17 SET somename = 'tesgroup_concat_17';
 SELECT COUNT(*), GROUP_CONCAT(DISTINCT group_concat_17.somename SEPARATOR ' |')
 FROM group_concat_16 JOIN group_concat_17 ON group_concat_16.bID = group_concat_17.bID;
-count(*)    group_concat(distinct group_concat_17.somename,  |)
+COUNT(*)    GROUP_CONCAT(distinct group_concat_17.somename separator  |)
 2    test
 DELETE FROM group_concat_17 WHERE somename = 'tesgroup_concat_17';
 SELECT COUNT(*), GROUP_CONCAT(DISTINCT group_concat_17.somename SEPARATOR ' |')
 FROM group_concat_16 JOIN group_concat_17 ON group_concat_16.bID = group_concat_17.bID;
-count(*)    group_concat(distinct group_concat_17.somename,  |)
+COUNT(*)    GROUP_CONCAT(distinct group_concat_17.somename separator  |)
 2    test
 drop table if exists g18;
 create table g18 (a int);
 select group_concat(a order by a) from g18;
-group_concat(a, ,order by a)
+group_concat(a order by a separator ,)
 null
 drop table if exists g18;
 DROP TABLE IF EXISTS group_concat_ordered;
@@ -323,19 +323,19 @@ GROUP_CONCAT(val, ':', suffix ORDER BY x),
 GROUP_CONCAT(val ORDER BY y DESC)
 FROM group_concat_ordered
 WHERE grp = 1;
-GROUP_CONCAT(val, :, suffix, ,order by x)    GROUP_CONCAT(val, ,order by y desc)
+GROUP_CONCAT(val, :, suffix order by x separator ,)    GROUP_CONCAT(val order by y desc separator ,)
 c:s1,b:s2,a:s3    b,c,a
 SELECT GROUP_CONCAT(DISTINCT val ORDER BY x)
 FROM group_concat_ordered
 WHERE grp = 2;
-GROUP_CONCAT(distinct val, ,order by x)
+GROUP_CONCAT(distinct val order by x separator ,)
 a,b
 SELECT
 GROUP_CONCAT(val ORDER BY x ASC),
 GROUP_CONCAT(val ORDER BY x DESC)
 FROM group_concat_ordered
 WHERE grp = 3;
-GROUP_CONCAT(val, ,order by x asc)    GROUP_CONCAT(val, ,order by x desc)
+GROUP_CONCAT(val order by x asc separator ,)    GROUP_CONCAT(val order by x desc separator ,)
 null-key,one,two    two,one,null-key
 SELECT
 grp,
@@ -343,13 +343,13 @@ GROUP_CONCAT(val, ':', suffix ORDER BY x % 2 ASC, y DESC SEPARATOR '|')
 FROM group_concat_ordered
 WHERE grp = 1
 GROUP BY grp;
-grp    GROUP_CONCAT(val, :, suffix, |,order by x % 2 asc, y desc)
+grp    GROUP_CONCAT(val, :, suffix order by x % 2 asc, y desc separator |)
 1    b:s2|c:s1|a:s3
 PREPARE group_concat_ordered_stmt FROM
 'SELECT GROUP_CONCAT(val ORDER BY x) FROM group_concat_ordered WHERE grp = ?';
 SET @group_concat_ordered_grp = 1;
 EXECUTE group_concat_ordered_stmt USING @group_concat_ordered_grp;
-GROUP_CONCAT(val, ,order by x)
+GROUP_CONCAT(val order by x separator ,)
 c,b,a
 DEALLOCATE PREPARE group_concat_ordered_stmt;
 DROP TABLE group_concat_ordered;
@@ -359,17 +359,270 @@ insert into group_concat_max_len_01 values (1, 'aa'), (2, 'bb'), (3, 'cc');
 set session group_concat_max_len = 1024;
 prepare group_concat_max_len_stmt from 'select group_concat(s order by s separator "") from group_concat_max_len_01';
 set session group_concat_max_len = 5;
+create temporary table group_concat_force_recompile (id int);
 execute group_concat_max_len_stmt;
-group_concat(s, ,order by s)
-aabbc
+group_concat(s order by s separator )
+aabbcc
+show warnings;
+Level    Code    Message
 set session group_concat_max_len = 1024;
 execute group_concat_max_len_stmt;
-group_concat(s, ,order by s)
+group_concat(s order by s separator )
 aabbcc
+show warnings;
+Level    Code    Message
 deallocate prepare group_concat_max_len_stmt;
+drop temporary table group_concat_force_recompile;
 set session group_concat_max_len = 5;
+prepare group_concat_growing_stmt from 'select group_concat(s order by s separator "") from group_concat_max_len_01';
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbc
+show warnings;
+Level    Code    Message
+Warning    1260    Row 3 was cut by GROUP_CONCAT()
+set session group_concat_max_len = 1024;
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbcc
+set session group_concat_max_len = 5;
+create temporary table group_concat_force_recompile (id int);
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbcc
+deallocate prepare group_concat_growing_stmt;
+drop temporary table group_concat_force_recompile;
 select group_concat(s order by s separator '') from group_concat_max_len_01;
-group_concat(s, ,order by s)
+group_concat(s order by s separator )
 aabbc
 set session group_concat_max_len = 1024;
 drop table group_concat_max_len_01;
+drop table if exists group_concat_flags;
+create table group_concat_flags(k bool,q bool,v varchar(8));
+insert into group_concat_flags values(false,true,'a'),(true,true,'b');
+select group_concat(v) as g,case when (k <=> false) or q then 1 else 0 end as projected from group_concat_flags group by k,q order by case when k <=> (false or q) then 1 else 0 end,k desc limit 1;
+g    projected
+a    1
+drop table group_concat_flags;
+drop table if exists group_concat_warning_01;
+create table group_concat_warning_01 (id int primary key, s varchar(16));
+insert into group_concat_warning_01 values (1, 'éé'), (2, '中中'), (3, 'abcd');
+set session group_concat_max_len = 8;
+select group_concat(s order by id separator '|') as val, hex(group_concat(s order by id separator '|')) as bytes_hex
+from group_concat_warning_01;
+val    bytes_hex
+éé|中    C3A9C3A97CE4B8AD
+show warnings;
+Level    Code    Message
+Warning    1260    Row 2 was cut by GROUP_CONCAT()
+Warning    1260    Row 2 was cut by GROUP_CONCAT()
+set @group_concat_saved_mode = @@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
+drop table if exists group_concat_warning_dst;
+create table group_concat_warning_dst (e enum('A','B'), val varchar(16));
+insert into group_concat_warning_dst select 'C', group_concat(s order by id separator '|') from group_concat_warning_01;
+Data truncated for ENUM value "C"
+select count(*) as rows_written from group_concat_warning_dst;
+rows_written
+0
+set session group_concat_max_len = 4;
+update group_concat_warning_01 set s = 'abcde' where id = 1;
+select group_concat(s order by id) as g from group_concat_warning_01 order by group_concat(s order by id);
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s order by id) as g from group_concat_warning_01 order by g;
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+insert into group_concat_warning_dst select 'A', group_concat(s) from group_concat_warning_01 where id = 1;
+Row 1 was cut by GROUP_CONCAT()
+show warnings;
+Level    Code    Message
+Error    1260    Row 1 was cut by GROUP_CONCAT()
+set session max_error_count = 0;
+set session sql_mode = 'STRICT_ALL_TABLES';
+insert into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+Row 1 was cut by GROUP_CONCAT()
+select count(*) as rows_written from group_concat_warning_dst;
+rows_written
+0
+set session max_error_count = default;
+insert ignore into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+set session sql_mode = '';
+insert into group_concat_warning_dst select 'B', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select e, val from group_concat_warning_dst order by e;
+e    val
+A    abcd
+B    abcd
+drop table group_concat_warning_dst;
+drop table if exists group_concat_policy;
+drop table if exists group_concat_ct;
+create table group_concat_policy (g varchar(20));
+set session sql_mode = 'STRICT_TRANS_TABLES';
+select distinct hex(group_concat(s)) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(s));
+g
+61626364
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select distinct lower(hex(group_concat(s))) as g from group_concat_warning_01 where id = 1 order by lower(hex(group_concat(s)));
+g
+61626364
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(s));
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(group_concat_warning_01.`s`));
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 order by 1;
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 order by hex(g);
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 order by hex(group_concat('abcde'));
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g, group_concat(s) as h from group_concat_warning_01 where id = 1 order by hex(group_concat(s));
+g    h
+abcd    abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select group_concat(s) as g from group_concat_warning_01 where id = 1 group by id order by hex(group_concat(s));
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select distinct hex(group_concat(s)) as g from group_concat_warning_01 where id = 1 group by id order by hex(group_concat(s));
+g
+61626364
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id), g;
+id    g
+1    abcd
+null    abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id) + length(g);
+id    g
+1    abcd
+null    abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+prepare gc_params from 'select group_concat(concat(s, ?)) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(concat(s, ?)))';
+set @gc_suffix = 'x';
+execute gc_params using @gc_suffix, @gc_suffix;
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+deallocate prepare gc_params;
+set @gc_suffix = null;
+insert into group_concat_policy values ('sentinel'), ('abcd');
+set session max_error_count = 0;
+update group_concat_policy set g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+Row 1 was cut by GROUP_CONCAT()
+replace into group_concat_policy select group_concat(s) from group_concat_warning_01 where id = 1;
+Row 1 was cut by GROUP_CONCAT()
+delete from group_concat_policy where g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+Row 1 was cut by GROUP_CONCAT()
+create table group_concat_ct as select group_concat(s) as g from group_concat_warning_01 where id = 1;
+Row 1 was cut by GROUP_CONCAT()
+select count(*) as leaked from information_schema.tables where table_schema = database() and table_name = 'group_concat_ct';
+leaked
+0
+select g from group_concat_policy order by g;
+g
+abcd
+sentinel
+set session max_error_count = default;
+delete ignore from group_concat_policy where g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select g from group_concat_policy;
+g
+sentinel
+update ignore group_concat_policy set g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select g from group_concat_policy;
+g
+abcd
+set session sql_mode = '';
+delete from group_concat_policy where g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+replace into group_concat_policy select group_concat(s) from group_concat_warning_01 where id = 1;
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+update group_concat_policy set g = (select group_concat(s) from group_concat_warning_01 where id = 1);
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+create table group_concat_ct as select group_concat(s) as g from group_concat_warning_01 where id = 1;
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select g from group_concat_ct;
+g
+abcd
+drop table group_concat_ct;
+insert into group_concat_policy select group_concat(s) from group_concat_warning_01 where id = 1 returning g;
+g
+abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+drop table group_concat_policy;
+set session sql_mode = @group_concat_saved_mode;
+set session group_concat_max_len = 1024;
+drop table group_concat_warning_01;
+set @group_concat_ordered_grp = null;
+set @group_concat_saved_mode = null;
+drop table group_concat_01, group_concat_03, group_concat_04, group_concat_05, group_concat_06, group_concat_07, group_concat_08, group_concat_09, group_concat_10, group_concat_11, group_concat_12, group_concat_13, group_concat_14, group_concat_15, group_concat_16, group_concat_17;

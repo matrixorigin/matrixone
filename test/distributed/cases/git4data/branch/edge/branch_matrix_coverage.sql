@@ -228,8 +228,9 @@ data branch create table `branch table` from `base table`;
 select count(*) as quoted_space_rows from `branch table`;
 
 -- Regression for #24924.
-create table `quote'src`(a int primary key, b varchar(20));
-insert into `quote'src` values (1, 'single-quote');
+-- Balance the apostrophe for mo-tester, which counts quotes inside backticks.
+create table `quote'src`(a int primary key, b varchar(20)) /* ' */;
+insert into `quote'src` values (1, 'single-quote') /* ' */;
 data branch create table `quote'dst` from `quote'src`;
 set @quote_sql = 'select count(*) as quoted_apostrophe_rows from `quote''dst`';
 prepare quote_stmt from @quote_sql;

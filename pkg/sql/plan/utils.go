@@ -464,7 +464,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if function.EvaluationCountMatters(e.F.Func.Obj) && !(discarding && discardableGenerator(e.F)) {
+		if function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args
@@ -1082,7 +1082,10 @@ func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tre
 		}
 	case tree.EXCEPT, tree.UT_MINUS:
 		if stmt.All {
-			return moerr.NewNYI(ctx, "EXCEPT/MINUS ALL clause")
+			if stmt.Type == tree.UT_MINUS {
+				return moerr.NewNYI(ctx, "EXCEPT/MINUS ALL clause")
+			}
+			*unionTypes = append(*unionTypes, plan.Node_MINUS_ALL)
 		} else {
 			*unionTypes = append(*unionTypes, plan.Node_MINUS)
 		}
@@ -2564,6 +2567,9 @@ func GetForETLWithType(param *tree.ExternParam, prefix string) (res fileservice.
 	fs := param.FileService
 	if param.ScanType == tree.S3 {
 		fs = nil
+	}
+	if param.LoadFileRoot != "" && !param.Local && param.ScanType != tree.S3 {
+		return fileservice.GetForLoad(param.Ctx, fs, target, param.LoadFileRoot)
 	}
 	return fileservice.GetForETL(param.Ctx, fs, target)
 }

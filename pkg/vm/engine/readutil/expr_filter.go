@@ -826,17 +826,37 @@ func compileFilterExpr(
 
 		switch columnFilterOperator(exprImpl.F) {
 		case "or":
+			if len(exprImpl.F.Args) == 0 {
+				return nil, nil, nil, nil, nil, false, false
+			}
 			highSelectivityHint = true
 			fastOps := make([]FastFilterOp, 0, len(exprImpl.F.Args))
 			loadOps := make([]LoadOp, 0, len(exprImpl.F.Args))
 			objectOps := make([]ObjectFilterOp, 0, len(exprImpl.F.Args))
 			blockOps := make([]BlockFilterOp, 0, len(exprImpl.F.Args))
 			seekOps := make([]SeekFirstBlockOp, 0, len(exprImpl.F.Args))
+			allFastOps := true
+			allObjectOps := true
+			allBlockOps := true
+			allSeekOps := true
 
 			for idx := range exprImpl.F.Args {
 				op1, op2, op3, op4, op5, can, hsh := compileFilterExpr(exprImpl.F.Args[idx], tableDef, fs, zone)
 				if !can {
 					return nil, nil, nil, nil, nil, false, false
+				}
+
+				if op1 == nil {
+					allFastOps = false
+				}
+				if op3 == nil {
+					allObjectOps = false
+				}
+				if op4 == nil {
+					allBlockOps = false
+				}
+				if op5 == nil {
+					allSeekOps = false
 				}
 
 				fastOps = append(fastOps, op1)
@@ -848,16 +868,15 @@ func compileFilterExpr(
 				highSelectivityHint = highSelectivityHint && hsh
 			}
 
-			fastFilterOp = func(stats *objectio.ObjectStats) (bool, error) {
-				for idx := range fastOps {
-					if fastOps[idx] == nil {
-						continue
+			if allFastOps {
+				fastFilterOp = func(stats *objectio.ObjectStats) (bool, error) {
+					for idx := range fastOps {
+						if ok, err := fastOps[idx](stats); ok || err != nil {
+							return ok, err
+						}
 					}
-					if ok, err := fastOps[idx](stats); ok || err != nil {
-						return ok, err
-					}
+					return false, nil
 				}
-				return true, nil
 			}
 
 			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter, cacheOnly bool) (
@@ -876,47 +895,42 @@ func compileFilterExpr(
 				return
 			}
 
-			objectFilterOp = func(meta objectio.ObjectMeta, bf objectio.BloomFilter) (bool, error) {
-				for idx := range objectOps {
-					if objectOps[idx] == nil {
-						continue
+			if allObjectOps {
+				objectFilterOp = func(meta objectio.ObjectMeta, bf objectio.BloomFilter) (bool, error) {
+					for idx := range objectOps {
+						if ok, err := objectOps[idx](meta, bf); ok || err != nil {
+							return ok, err
+						}
 					}
-
-					if ok, err := objectOps[idx](meta, bf); ok || err != nil {
-						return ok, err
-					}
+					return false, nil
 				}
-				return true, nil
 			}
 
-			blockFilterOp = func(blkIdx int, blkMeta objectio.BlockObject, bf objectio.BloomFilter) (bool, bool, error) {
-				can := true
-				ok := false
-				for idx := range blockOps {
-					if blockOps[idx] == nil {
-						continue
+			if allBlockOps {
+				blockFilterOp = func(blkIdx int, blkMeta objectio.BlockObject, bf objectio.BloomFilter) (bool, bool, error) {
+					can := true
+					ok := false
+					for idx := range blockOps {
+						if thisCan, thisOk, err := blockOps[idx](blkIdx, blkMeta, bf); err != nil {
+							return false, false, err
+						} else {
+							ok = ok || thisOk
+							can = can && thisCan
+						}
 					}
-
-					if thisCan, thisOk, err := blockOps[idx](blkIdx, blkMeta, bf); err != nil {
-						return false, false, err
-					} else {
-						ok = ok || thisOk
-						can = can && thisCan
-					}
+					return can, ok, nil
 				}
-				return can, ok, nil
 			}
 
-			seekOp = func(meta objectio.ObjectDataMeta) int {
-				pos := int(meta.BlockCount())
-				for idx := range seekOps {
-					if seekOps[idx] == nil {
-						return 0
+			if allSeekOps {
+				seekOp = func(meta objectio.ObjectDataMeta) int {
+					pos := int(meta.BlockCount())
+					for idx := range seekOps {
+						pp := seekOps[idx](meta)
+						pos = min(pos, pp)
 					}
-					pp := seekOps[idx](meta)
-					pos = min(pos, pp)
+					return pos
 				}
-				return pos
 			}
 
 		case "and":
@@ -927,6 +941,10 @@ func compileFilterExpr(
 			blockOps := make([]BlockFilterOp, 0, len(exprImpl.F.Args))
 			seekOps := make([]SeekFirstBlockOp, 0, len(exprImpl.F.Args))
 			compiled := 0
+			hasFastOp := false
+			hasObjectOp := false
+			hasBlockOp := false
+			hasSeekOp := false
 
 			for idx := range exprImpl.F.Args {
 				op1, op2, op3, op4, op5, can, hsh := compileFilterExpr(exprImpl.F.Args[idx], tableDef, fs, zone)
@@ -934,6 +952,19 @@ func compileFilterExpr(
 					continue
 				}
 				compiled++
+
+				if op1 != nil {
+					hasFastOp = true
+				}
+				if op3 != nil {
+					hasObjectOp = true
+				}
+				if op4 != nil {
+					hasBlockOp = true
+				}
+				if op5 != nil {
+					hasSeekOp = true
+				}
 
 				fastOps = append(fastOps, op1)
 				loadOps = append(loadOps, op2)
@@ -947,16 +978,18 @@ func compileFilterExpr(
 				return nil, nil, nil, nil, nil, false, false
 			}
 
-			fastFilterOp = func(stats *objectio.ObjectStats) (bool, error) {
-				for idx := range fastOps {
-					if fastOps[idx] == nil {
-						continue
+			if hasFastOp {
+				fastFilterOp = func(stats *objectio.ObjectStats) (bool, error) {
+					for idx := range fastOps {
+						if fastOps[idx] == nil {
+							continue
+						}
+						if ok, err := fastOps[idx](stats); !ok || err != nil {
+							return ok, err
+						}
 					}
-					if ok, err := fastOps[idx](stats); !ok || err != nil {
-						return ok, err
-					}
+					return true, nil
 				}
-				return true, nil
 			}
 
 			loadOp = func(ctx context.Context, stats *objectio.ObjectStats, inMeta objectio.ObjectMeta, inBF objectio.BloomFilter, cacheOnly bool) (
@@ -975,48 +1008,54 @@ func compileFilterExpr(
 				return
 			}
 
-			objectFilterOp = func(meta objectio.ObjectMeta, bf objectio.BloomFilter) (bool, error) {
-				for idx := range objectOps {
-					if objectOps[idx] == nil {
-						continue
-					}
-
-					if ok, err := objectOps[idx](meta, bf); !ok || err != nil {
-						return ok, err
-					}
-				}
-				return true, nil
-			}
-
-			blockFilterOp = func(blkIdx int, blkMeta objectio.BlockObject, bf objectio.BloomFilter) (bool, bool, error) {
-				ok := true
-				for idx := range blockOps {
-					if blockOps[idx] == nil {
-						continue
-					}
-
-					if thisCan, thisOk, err := blockOps[idx](blkIdx, blkMeta, bf); err != nil {
-						return false, false, err
-					} else {
-						if thisCan {
-							return true, false, nil
+			if hasObjectOp {
+				objectFilterOp = func(meta objectio.ObjectMeta, bf objectio.BloomFilter) (bool, error) {
+					for idx := range objectOps {
+						if objectOps[idx] == nil {
+							continue
 						}
-						ok = ok && thisOk
+
+						if ok, err := objectOps[idx](meta, bf); !ok || err != nil {
+							return ok, err
+						}
 					}
+					return true, nil
 				}
-				return false, ok, nil
 			}
 
-			seekOp = func(meta objectio.ObjectDataMeta) int {
-				var pos int
-				for idx := range seekOps {
-					if seekOps[idx] == nil {
-						continue
+			if hasBlockOp {
+				blockFilterOp = func(blkIdx int, blkMeta objectio.BlockObject, bf objectio.BloomFilter) (bool, bool, error) {
+					ok := true
+					for idx := range blockOps {
+						if blockOps[idx] == nil {
+							continue
+						}
+
+						if thisCan, thisOk, err := blockOps[idx](blkIdx, blkMeta, bf); err != nil {
+							return false, false, err
+						} else {
+							if thisCan {
+								return true, false, nil
+							}
+							ok = ok && thisOk
+						}
 					}
-					pp := seekOps[idx](meta)
-					pos = max(pos, pp)
+					return false, ok, nil
 				}
-				return pos
+			}
+
+			if hasSeekOp {
+				seekOp = func(meta objectio.ObjectDataMeta) int {
+					var pos int
+					for idx := range seekOps {
+						if seekOps[idx] == nil {
+							continue
+						}
+						pp := seekOps[idx](meta)
+						pos = max(pos, pp)
+					}
+					return pos
+				}
 			}
 
 		case "<=":
@@ -1285,7 +1324,11 @@ func compileFilterExpr(
 					if obj.ZMIsEmpty() {
 						return true, nil
 					}
-					return obj.SortKeyZoneMap().PrefixInRange(vals[0], vals[1], hint), nil
+					zm := obj.SortKeyZoneMap()
+					if !zm.Valid() || !zm.GetType().IsMySQLString() || zm.MaxTruncated() {
+						return true, nil
+					}
+					return zm.PrefixInRange(vals[0], vals[1], hint), nil
 				}
 			}
 			loadOp = loadMetadataOnlyOpFactory(fs)
@@ -1295,12 +1338,22 @@ func compileFilterExpr(
 					return true, nil
 				}
 				dataMeta := meta.MustDataMeta()
-				return dataMeta.MustGetColumn(uint16(seqNum)).ZoneMap().PrefixInRange(vals[0], vals[1], hint), nil
+				zm := dataMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
+				if !zm.Valid() || !zm.GetType().IsMySQLString() || zm.MaxTruncated() {
+					return true, nil
+				}
+				return zm.PrefixInRange(vals[0], vals[1], hint), nil
 			}
 			blockFilterOp = func(
 				_ int, blkMeta objectio.BlockObject, bf objectio.BloomFilter,
 			) (bool, bool, error) {
+				if blkMeta.IsEmpty() {
+					return false, true, nil
+				}
 				zm := blkMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
+				if !zm.Valid() || !zm.GetType().IsMySQLString() || zm.MaxTruncated() {
+					return false, true, nil
+				}
 				if isSorted {
 					cmp := types.PrefixCompare(zm.GetMinBuf(), vals[1])
 					if cmp > 0 || (cmp == 0 && (hint == 2 || hint == 3)) {
@@ -1312,13 +1365,23 @@ func compileFilterExpr(
 			if isSorted {
 				seekOp = func(meta objectio.ObjectDataMeta) int {
 					blockCnt := int(meta.BlockCount())
-					return sort.Search(blockCnt, func(j int) bool {
-						zm := meta.GetBlockMeta(uint32(j)).MustGetColumn(uint16(seqNum)).ZoneMap()
-						if hint == 1 || hint == 3 {
-							return types.PrefixCompare(zm.GetMaxBuf(), vals[0]) > 0
+					// Unknown or truncated summaries can occur before known, nonmatching blocks.
+					// Only skip a continuous prefix of provably lower blocks.
+					for i := range blockCnt {
+						blk := meta.GetBlockMeta(uint32(i))
+						if blk.IsEmpty() {
+							return i
 						}
-						return types.PrefixCompare(zm.GetMaxBuf(), vals[0]) >= 0
-					})
+						zm := blk.MustGetColumn(uint16(seqNum)).ZoneMap()
+						if !zm.Valid() || !zm.GetType().IsMySQLString() || zm.MaxTruncated() {
+							return i
+						}
+						cmp := types.PrefixCompare(zm.GetMaxBuf(), vals[0])
+						if (hint == 1 || hint == 3) && cmp > 0 || (hint != 1 && hint != 3) && cmp >= 0 {
+							return i
+						}
+					}
+					return blockCnt
 				}
 			}
 		case "between":

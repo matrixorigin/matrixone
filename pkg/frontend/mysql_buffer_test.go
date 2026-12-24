@@ -261,7 +261,7 @@ func TestMySQLProtocolRead(t *testing.T) {
 	setSessionAlloc("", NewLeakCheckAllocator())
 	cm, err := NewIOSession(tConn, pu, "")
 	assert.Nil(t, err)
-	cm.allowedPacketSize = int(MaxPayloadSize) * 16
+	cm.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 	convey.Convey("read small packet < 1MB", t, func() {
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
@@ -386,7 +386,7 @@ func TestMySQLProtocolReadInBadNetwork(t *testing.T) {
 	setSessionAlloc("", NewLeakCheckAllocator())
 	cm, err := NewIOSession(tConn, pu, "")
 	assert.Nil(t, err)
-	cm.allowedPacketSize = int(MaxPayloadSize) * 16
+	cm.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 	convey.Convey("Bad Network: read small packet < 1MB", t, func() {
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
@@ -511,7 +511,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 		assert.Nil(t, err)
 		cReader, err := NewIOSession(tConn, pu, "")
 		assert.Nil(t, err)
-		cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+		cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
 		columns := rand.Intn(20) + 1
@@ -559,7 +559,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 1024
@@ -603,7 +603,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -652,7 +652,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -698,7 +698,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 1024
@@ -743,7 +743,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -793,7 +793,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -1409,6 +1409,20 @@ func Test_ConnClose(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+type errCaptureMysqlWriter struct {
+	*testMysqlWriter
+	errCode  uint16
+	errState string
+	errMsg   string
+}
+
+func (w *errCaptureMysqlWriter) WriteERR(code uint16, state, msg string) error {
+	w.errCode = code
+	w.errState = state
+	w.errMsg = msg
+	return nil
+}
+
 func TestConn_CheckAllowedPacketSize(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1416,14 +1430,21 @@ func TestConn_CheckAllowedPacketSize(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	defer ses.Close()
 
+	writer := &errCaptureMysqlWriter{
+		testMysqlWriter: &testMysqlWriter{mod: 1},
+	}
 	ses.respr = &MysqlResp{
-		mysqlRrWr: &testMysqlWriter{mod: 1},
+		mysqlRrWr: writer,
 	}
 
 	conn := &Conn{}
 	conn.SetSession(ses)
 	err := conn.CheckAllowedPacketSize(5)
-	assert.NotNil(t, err)
+	require.Error(t, err)
+	expected := moerr.MysqlErrorMsgRefer[moerr.ER_NET_PACKET_TOO_LARGE]
+	require.Equal(t, expected.ErrorCode, writer.errCode)
+	require.Equal(t, expected.SqlStates[0], writer.errState)
+	require.Equal(t, expected.ErrorMsgOrFormat, writer.errMsg)
 }
 
 func makeHead(dlen int, seq uint8) []byte {
@@ -1793,7 +1814,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 2
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 2)
 
 			//32MB
 			_, _ = tConn.Write(makePacket(payload4, 4))
@@ -1820,7 +1841,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 3
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 3)
 
 			readCnt := 0
 			stub1 := gostub.Stub(&ReadOnePayload,
@@ -1854,7 +1875,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 3
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 3)
 
 			readCnt := 0
 
