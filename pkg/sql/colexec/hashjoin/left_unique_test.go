@@ -506,3 +506,101 @@ func TestHashJoinLeftUniqueNullRowsAndReuse(t *testing.T) {
 		require.Equal(t, types.Varlena{}, col[i], "row %d keeps a stale descriptor", i)
 	}
 }
+
+// String probe columns: NULL rows get empty descriptors also in a reused
+// result batch (a whole-vector copy, a range copy and a constant NULL), and a
+// constant out-of-line string gets its own payload in every row, as the row
+// path appends it.
+func TestHashJoinLeftUniqueProbeStrings(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	mp := proc.Mp()
+	str := types.T_varchar.ToType()
+	long := strings.Repeat("x", 24)
+	arg := &HashJoin{JoinType: plan.Node_LEFT, ResultCols: []colexec.ResultPos{{Rel: 0, Pos: 0}}}
+	ctr := &arg.ctr
+	ctr.resBat = batch.NewWithSize(1)
+	ctr.resBatMP = mp
+	ctr.resBat.Vecs[0] = vector.NewVec(str, mp)
+	var probes []*batch.Batch
+	defer func() {
+		ctr.cleanBatch(proc)
+		for _, b := range probes {
+			b.Clean(mp)
+		}
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	probe := func(vec *vector.Vector) *batch.Batch {
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vec
+		b.SetRowCount(vec.Length())
+		probes = append(probes, b)
+		return b
+	}
+	flat := func(n, at int, value string, null bool) *batch.Batch {
+		values := make([]string, n)
+		for i := range values {
+			values[i] = "a"
+		}
+		values[at] = value
+		var nulls []uint64
+		if null {
+			nulls = []uint64{uint64(at)}
+		}
+		return probe(testutil.MakeVarcharVector(values, nulls, mp))
+	}
+	chunk := func(left *batch.Batch, first, count int) {
+		t.Helper()
+		ctr.resBat.CleanOnlyData()
+		ctr.resBat.Vecs[0].SetClass(vector.FLAT)
+		ctr.resBat.Vecs[0].SetLength(0)
+		ctr.leftBat = left
+		ctr.vs, ctr.zvs = make([]uint64, count), make([]int64, count)
+		ctr.lastIdx, ctr.vsIdx = first, 0
+		require.NoError(t, ctr.appendLeftUniqueChunk(arg, mp, count))
+		require.NoError(t, ctr.finishLeftUniqueBatch(arg, mp))
+		require.Equal(t, count, ctr.resBat.Vecs[0].Length())
+	}
+	requireEmptyNulls := func(name string) {
+		t.Helper()
+		v := ctr.resBat.Vecs[0]
+		col := vector.MustFixedColNoTypeCheck[types.Varlena](v)
+		for i := range col {
+			if v.IsNull(uint64(i)) {
+				require.Equal(t, types.Varlena{}, col[i], "%s: row %d keeps a stale descriptor", name, i)
+			}
+		}
+	}
+
+	// A whole probe vector in one chunk.
+	chunk(flat(10, 0, long, false), 0, 10)
+	chunk(flat(10, 0, "", true), 0, 10)
+	require.True(t, ctr.resBat.Vecs[0].IsNull(0))
+	requireEmptyNulls("whole vector")
+
+	// A range of a longer probe vector.
+	chunk(flat(20, 10, long, false), 10, 10)
+	chunk(flat(20, 10, "", true), 10, 10)
+	require.True(t, ctr.resBat.Vecs[0].IsNull(0))
+	requireEmptyNulls("range")
+
+	// A constant NULL probe column.
+	chunk(flat(10, 0, long, false), 0, 10)
+	chunk(probe(vector.NewConstNull(str, 10, mp)), 0, 10)
+	require.True(t, ctr.resBat.Vecs[0].GetNulls().Count() == 10)
+	requireEmptyNulls("constant NULL")
+
+	// A constant out-of-line string: one payload per row.
+	c := vector.NewVec(str, mp)
+	require.NoError(t, vector.SetConstBytes(c, []byte(long), 10, mp))
+	c.SetClass(vector.CONSTANT)
+	chunk(probe(c), 0, 10)
+	col := vector.MustFixedColNoTypeCheck[types.Varlena](ctr.resBat.Vecs[0])
+	seen := make(map[uint32]bool)
+	for i := range col {
+		require.Equal(t, long, ctr.resBat.Vecs[0].GetStringAt(i))
+		off, _ := col[i].OffsetLen()
+		require.False(t, seen[off], "row %d shares a payload", i)
+		seen[off] = true
+	}
+}

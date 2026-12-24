@@ -17,6 +17,7 @@ package hashjoin
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -33,7 +34,8 @@ import (
 //   - fixed-width probe columns take one range copy per result batch, in
 //     finishLeftUniqueBatch;
 //   - string probe columns take one range copy per Find chunk, as in
-//     appendUniqueMatches.
+//     appendUniqueMatches; a constant one is copied row by row, as the row
+//     path does.
 //
 // A LEFT join that builds on its preserved side runs as a RIGHT join here and
 // has appendUniqueMatches already. Joins with repeated build keys or another
@@ -75,7 +77,25 @@ func (ctr *container) appendLeftUniqueChunk(hashJoin *HashJoin, resMP *mpool.MPo
 			continue // in finishLeftUniqueBatch
 		}
 		dst := ctr.resBat.Vecs[j]
-		if start == 0 && count == src.Length() && !src.IsConst() {
+		if src.IsConst() {
+			// As the row path: a constant string gets its own payload in
+			// every row (one payload shared by all rows costs the encoder a
+			// map of offsets), and a constant NULL gets empty descriptors.
+			if src.IsConstNull() {
+				if err := vector.AppendMultiFixed(dst, 0, true, count, resMP); err != nil {
+					return err
+				}
+				continue
+			}
+			for i := range count {
+				if err := dst.UnionOne(src, int64(start+i), resMP); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		from := dst.Length()
+		if start == 0 && count == src.Length() {
 			// As in appendUniqueMatches: a whole flat varlena copy may keep
 			// unreferenced area bytes, so select the rows instead.
 			rows := &hashJoin.uniqueLeftRows
@@ -85,13 +105,28 @@ func (ctr *container) appendLeftUniqueChunk(hashJoin *HashJoin, resMP *mpool.MPo
 			if err := dst.Union(src, rows[:count], resMP); err != nil {
 				return err
 			}
-			continue
-		}
-		if err := dst.UnionBatch(src, int64(start), count, nil, resMP); err != nil {
+		} else if err := dst.UnionBatch(src, int64(start), count, nil, resMP); err != nil {
 			return err
+		}
+		if src.GetNulls().Any() {
+			clearNullDescriptors(dst, from)
 		}
 	}
 	return nil
+}
+
+// clearNullDescriptors empties the varlena descriptors of the NULL rows of v
+// from row from on, as UnionOne leaves them: a reused result vector can still
+// hold descriptors of earlier rows there, which the encoder would otherwise
+// copy the column to clear.
+func clearNullDescriptors(v *vector.Vector, from int) {
+	nulls := v.GetNulls()
+	col := vector.MustFixedColNoTypeCheck[types.Varlena](v)
+	for i := from; i < len(col); i++ {
+		if nulls.Contains(uint64(i)) {
+			col[i] = types.Varlena{}
+		}
+	}
 }
 
 // leftUniqueGatherRows is the fewest rows that take a batch copy: a probe
