@@ -39,8 +39,17 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 		{col: "with space", want: "default(`with space`)"},
 		{col: "a`b", want: "default(`a``b`)"},
 	} {
-		fmtCtx := tree.NewFmtCtx(dialect.MYSQL)
-		tree.NewDefaultFunc(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
-		require.Equal(t, tc.want, fmtCtx.String(), tc.col)
+		t.Run(tc.col, func(t *testing.T) {
+			fmtCtx := tree.NewFmtCtx(dialect.MYSQL)
+			tree.NewDefaultFunc(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
+			require.Equal(t, tc.want, fmtCtx.String())
+
+			stmt, err := ParseOne(t.Context(), "select "+fmtCtx.String(), 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			require.IsType(t, &tree.DefaultFunc{}, expr)
+			require.Equal(t, tc.col, expr.(*tree.DefaultFunc).Col.ColName())
+		})
 	}
 }
