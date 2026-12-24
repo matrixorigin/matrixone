@@ -230,3 +230,68 @@ class TestVectorManagerSearchWithRank:
         rank_mode_param = sig.parameters['rank_mode']
 
         assert rank_mode_param.default is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "rank_mode,distance_type,expected_mode,expected_function",
+    [
+        (None, "l2", "post", "l2_distance"),
+        (IVFRankMode.PRE, "cosine", "pre", "cosine_distance"),
+        ("PoSt", "l2_sq", "post", "l2_distance_sq"),
+        ("FORCE", "inner_product", "force", "inner_product"),
+        (IVFRankMode.FORCE, "l2", "force", "l2_distance"),
+        ("pre", "inner_product", "pre", "inner_product"),
+    ],
+)
+def test_search_with_rank_executes_requested_mode(
+    asynchronous, rank_mode, distance_type, expected_mode, expected_function
+):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import create_engine
+
+    from matrixone.vector_manager import AsyncVectorManager, VectorManager
+
+    # SQLite supplies actual cursor rows to the SDK result adapter. The
+    # MatrixOne-specific ranking SQL is recorded, not executed against SQLite.
+    engine = create_engine("sqlite://")
+    try:
+        with engine.connect() as connection:
+            result = connection.exec_driver_sql(
+                "SELECT 7 AS item_id, 'books' AS category, 0.25 AS distance "
+                "UNION ALL SELECT 9, 'books', 0.75"
+            )
+            executor = Mock()
+            executor.execute = (AsyncMock if asynchronous else Mock)(return_value=result)
+            manager = (AsyncVectorManager if asynchronous else VectorManager)(executor)
+            response = manager.search_with_rank(
+                "items",
+                "embedding",
+                [1.0, 0.0],
+                limit=2,
+                select_columns=["item_id", "category"],
+                where_clause="category = 'books'",
+                distance_type=distance_type,
+                rank_mode=rank_mode,
+                log_mode="off",
+            )
+            if asynchronous:
+                response = asyncio.run(response)
+                executor.execute.assert_awaited_once()
+            else:
+                executor.execute.assert_called_once()
+            sql = (
+                f"SELECT item_id, category, {expected_function}(embedding, '[1.0,0.0]') as distance FROM items"
+                " WHERE (category = 'books'\n) ORDER BY distance LIMIT 2"
+                f" BY RANK WITH OPTION 'mode={expected_mode}'"
+            )
+            assert executor.execute.call_args.args == (sql,)
+            assert executor.execute.call_args.kwargs == {"log_mode": "off"}
+            assert response == [
+                {"item_id": 7, "category": "books", "distance": 0.25},
+                {"item_id": 9, "category": "books", "distance": 0.75},
+            ]
+    finally:
+        engine.dispose()
