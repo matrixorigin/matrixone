@@ -636,8 +636,9 @@ func scanWithLimit(t *testing.T, sizes []int, width, lastWidth int, limit uint64
 	return rows, collected, err
 }
 
-// Collecting must not make a statement fail that would have had enough memory
-// without it: the smallest limit that is enough is the same.
+// Collecting must not make a scan fail that would have had enough memory without
+// it: the smallest limit that is enough is the same. The operators above need larger
+// buffers for larger batches, which this does not cover.
 func TestScanCollectsWithinTheMemoryLimit(t *testing.T) {
 	for _, c := range []struct {
 		name             string
