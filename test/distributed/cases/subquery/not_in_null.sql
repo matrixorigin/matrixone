@@ -19,6 +19,7 @@ create table a (id int not null);
 create table b (id int not null, k int not null);
 insert into a values (1),(2),(3);
 insert into b values (1,1),(5,5);
+-- @ignore:6,7,8
 analyze table nn_big, nn_small, s_small, s_big;
 
 -- The issue's statements.
@@ -97,6 +98,7 @@ insert into m200k select result from generate_series(1, 200000) g;
 insert into mb200k select result, result from generate_series(1, 200000) g;
 insert into s200k select result, concat('k', result) from generate_series(1, 200000) g;
 insert into sv1m select result, concat('k', result) from generate_series(1, 1000000) g;
+-- @ignore:6,7,8
 analyze table a1m, b1m, c1m, m200k, mb200k, s200k, sv1m;
 select count(*) from a1m left join b1m on a1m.id = b1m.id where b1m.k not in (select id from c1m);
 select count(*) from a1m left join b1m on a1m.id = b1m.id + 500000 where b1m.k not in (select id from c1m);

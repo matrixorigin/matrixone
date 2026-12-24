@@ -1,0 +1,303 @@
+drop database if exists not_in_null;
+create database not_in_null;
+use not_in_null;
+create table nn_big (k int not null);
+create table nn_small (k int not null);
+create table s_small (k int not null);
+create table s_big (k int not null);
+insert into nn_big select result from generate_series(1, 1000000) g;
+insert into nn_small select result from generate_series(500001, 501000) g;
+insert into nn_small select result from generate_series(3000001, 3001000) g;
+insert into s_small select result from generate_series(500501, 501500) g;
+insert into s_big select result from generate_series(1, 1000000) g;
+create view v_lj as select t.k as k from s_small s left join nn_small t on s.k = t.k;
+create table a (id int not null);
+create table b (id int not null, k int not null);
+insert into a values (1),(2),(3);
+insert into b values (1,1),(5,5);
+analyze table nn_big, nn_small, s_small, s_big;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+not_in_null.nn_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299228  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.nn_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  2000  ¦  1  ¦  2000  ¦  1  ¦  56000  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.s_small  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000  ¦  1  ¦  1000  ¦  1  ¦  28000  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.s_big  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299670  ¦  133  ¦  28000000  ¦  OK  ¦  q=3/10
+select count(*) from a where a.id not in (select b.k from a x left join b on x.id = b.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a left join b on a.id = b.id where b.k not in (select id from a);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id not in (select max(k) from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id <> all (select max(k) from b where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where not (a.id in (select max(k) from b where k < 0));
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a where a.id not in (select b.k from a x right join b on x.id = b.id);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a where a.id not in (select max(b.k) from a x left join b on x.id = b.id group by x.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select a.id, a.id not in (select max(k) from b where k < 0) from a order by a.id;
+➤ id[4,32,0]  ¦  a.id not in (select max(k) from b where k < 0)[-6,8,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null
+select count(*) from nn_big o where o.k not in (select t.k from s_small s left join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select t.k from s_big s left join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select t.k from s_small s join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+999500
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+1000
+select count(*) from s_big s left join nn_small t on s.k = t.k where t.k not in (select k from nn_small where k > 2000000);
+➤ count(*)[-5,64,0]  𝄀
+1000
+select count(*) from (select t.k as k from s_small s left join nn_small t on s.k = t.k) d where d.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from v_lj d where d.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from nn_big o where o.k not in (select k from v_lj);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small t right join s_small s on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from nn_small t full join s_small s on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+1301
+select count(*) from nn_big o where o.k not in (select t.k from nn_small t full join s_small s on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select max(k) from nn_big where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select max(k) + 5000000 from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+2000
+select count(*) from nn_small o where o.k not in (select (select k from nn_big where k = -1));
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select max(k) from nn_small where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select k from nn_small);
+➤ count(*)[-5,64,0]  𝄀
+999000
+select count(*) from nn_small o where o.k not in (select k from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+1000
+set session optimizer_hints = 'runtimeFilter=1';
+select count(*) from nn_big o where o.k not in (select t.k from s_small s left join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select t.k from s_big s left join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select t.k from s_small s join nn_small t on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+999500
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from s_small s left join nn_small t on s.k = t.k where t.k not in (select k from nn_big where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+1000
+select count(*) from s_big s left join nn_small t on s.k = t.k where t.k not in (select k from nn_small where k > 2000000);
+➤ count(*)[-5,64,0]  𝄀
+1000
+select count(*) from (select t.k as k from s_small s left join nn_small t on s.k = t.k) d where d.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from v_lj d where d.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from nn_big o where o.k not in (select k from v_lj);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small t right join s_small s on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+301
+select count(*) from nn_small t full join s_small s on s.k = t.k where t.k not in (select k from nn_big where k < 500700);
+➤ count(*)[-5,64,0]  𝄀
+1301
+select count(*) from nn_big o where o.k not in (select t.k from nn_small t full join s_small s on s.k = t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select max(k) from nn_big where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_small o where o.k not in (select max(k) + 5000000 from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+2000
+select count(*) from nn_small o where o.k not in (select (select k from nn_big where k = -1));
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select max(k) from nn_small where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from nn_big o where o.k not in (select k from nn_small);
+➤ count(*)[-5,64,0]  𝄀
+999000
+select count(*) from nn_small o where o.k not in (select k from nn_big);
+➤ count(*)[-5,64,0]  𝄀
+1000
+set session optimizer_hints = '';
+select count(*) from a left join b on a.id = b.id where not exists (select 1 from a i where i.id = b.k);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a where not exists (select 1 from (select b.k from a x left join b on x.id = b.id) l where l.k = a.id);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a where not exists (select 1 from (select max(k) mk from b where k < 0) l where l.mk = a.id);
+➤ count(*)[-5,64,0]  𝄀
+3
+select count(*) from a left join b on a.id = b.id where not ((b.k in (select id from a)) is true);
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from a left join b on a.id = b.id where (b.k in (select id from a)) is not true;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table a1m (id int not null, primary key(id));
+create table b1m (id int not null, k int not null, primary key(id));
+create table c1m (id int not null, primary key(id));
+insert into a1m select result from generate_series(1, 1000000) g;
+insert into b1m select result, result from generate_series(1, 1000000) g;
+insert into c1m select result + 2000000 from generate_series(1, 1000000) g;
+create table m200k (id int not null, primary key(id));
+create table mb200k (id int not null, k int not null, primary key(id));
+create table s200k (id int not null, v varchar(20) not null);
+create table sv1m (id int not null, v varchar(20) not null);
+insert into m200k select result from generate_series(1, 200000) g;
+insert into mb200k select result, result from generate_series(1, 200000) g;
+insert into s200k select result, concat('k', result) from generate_series(1, 200000) g;
+insert into sv1m select result, concat('k', result) from generate_series(1, 1000000) g;
+analyze table a1m, b1m, c1m, m200k, mb200k, s200k, sv1m;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+not_in_null.a1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  300680  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.b1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299458  ¦  127  ¦  56000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.c1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  1000000  ¦  1  ¦  299851  ¦  127  ¦  28000000  ¦  OK  ¦  q=3/10  𝄀
+not_in_null.m200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  1  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  5600000  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.mb200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  11200000  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.s200k  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  200000  ¦  1  ¦  200000  ¦  26  ¦  15200000  ¦  OK  ¦  q=1/1  𝄀
+not_in_null.sv1m  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  1000000  ¦  1  ¦  299747  ¦  133  ¦  76000000  ¦  OK  ¦  q=3/10
+select count(*) from a1m left join b1m on a1m.id = b1m.id where b1m.k not in (select id from c1m);
+➤ count(*)[-5,64,0]  𝄀
+1000000
+select count(*) from a1m left join b1m on a1m.id = b1m.id + 500000 where b1m.k not in (select id from c1m);
+➤ count(*)[-5,64,0]  𝄀
+500000
+select count(*) from a1m left join b1m on a1m.id = b1m.id + 500000 where b1m.k not in (select id from c1m where id < 0);
+➤ count(*)[-5,64,0]  𝄀
+1000000
+select count(*) from a1m where a1m.id not in (select b1m.k from c1m left join b1m on c1m.id = b1m.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a1m where a1m.id not in (select b1m.k from a1m x left join b1m on x.id = b1m.id + 999999);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a1m where a1m.id not in (select b1m.k from a1m x left join b1m on x.id = b1m.id where x.id > 500000);
+➤ count(*)[-5,64,0]  𝄀
+500000
+select count(*) from a1m left join b1m on a1m.id = b1m.id + 500000 where b1m.k not in (select id from a1m where id > 400000);
+➤ count(*)[-5,64,0]  𝄀
+400000
+select count(*) from a1m left join b1m on a1m.id = b1m.id + 999999 where b1m.k not in (select id from c1m);
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select id from a1m where id > 50000);
+➤ count(*)[-5,64,0]  𝄀
+50000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select id from a1m where id < 0);
+➤ count(*)[-5,64,0]  𝄀
+200000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id where mb200k.k not in (select b1m.k from a1m x left join b1m on x.id = b1m.id + 999999);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id where mb200k.k not in (select b1m.k from a1m x left join b1m on x.id = b1m.id where x.id > 150000);
+➤ count(*)[-5,64,0]  𝄀
+150000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select t.id from c1m t join a1m u on t.id = u.id + 2000000);
+➤ count(*)[-5,64,0]  𝄀
+100000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select t.id from a1m t join b1m u on t.id = u.id where t.id > 50000);
+➤ count(*)[-5,64,0]  𝄀
+50000
+select count(*) from s200k s left join sv1m t on s.id = t.id + 100000 where t.v not in (select v from sv1m where id > 50000);
+➤ count(*)[-5,64,0]  𝄀
+50000
+select count(*) from sv1m o where o.v not in (select t.v from s200k s left join sv1m t on s.id = t.id + 199999);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 50000);
+➤ count(*)[-5,64,0]  𝄀
+50000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 2000000);
+➤ count(*)[-5,64,0]  𝄀
+200000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 500000);
+➤ count(*)[-5,64,0]  𝄀
+100000
+select count(*) from m200k where m200k.id > 199990 and m200k.id not in (select t.k from a1m x left join b1m t on x.id = t.id + 1);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from mb200k where mb200k.k not in (select t.k from a1m x left join b1m t on x.id = t.id + 1);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k where m200k.id > 199990 and m200k.id not in (select t.k from a1m x left join b1m t on x.id = t.id + 1 where x.id between 2 and 99);
+➤ count(*)[-5,64,0]  𝄀
+10
+select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10 where x.id <= 20) o where o.k not in (select k from b1m where k > 100);
+➤ count(*)[-5,64,0]  𝄀
+10
+select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10 where x.id <= 20) o where o.k not in (select k from b1m where k < 0);
+➤ count(*)[-5,64,0]  𝄀
+20
+select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10) o where o.k not in (select k from b1m where k > 999990);
+➤ count(*)[-5,64,0]  𝄀
+999990
+set @saved_join_spill_mem = @@join_spill_mem;
+set join_spill_mem = 1048576;
+select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10 where x.id <= 20) o where o.k not in (select k from b1m where k > 100);
+➤ count(*)[-5,64,0]  𝄀
+10
+select count(*) from a1m where a1m.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a1m left join b1m on a1m.id = b1m.id + 500000 where b1m.k not in (select id from c1m);
+➤ count(*)[-5,64,0]  𝄀
+500000
+select count(*) from a1m where a1m.id not in (select b1m.k from c1m left join b1m on c1m.id = b1m.id);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from a1m where a1m.id not in (select b1m.k from a1m x left join b1m on x.id = b1m.id where x.id > 500000);
+➤ count(*)[-5,64,0]  𝄀
+500000
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id where mb200k.k not in (select b1m.k from a1m x left join b1m on x.id = b1m.id + 999999);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k left join mb200k on m200k.id = mb200k.id where mb200k.k not in (select b1m.k from a1m x left join b1m on x.id = b1m.id where x.id > 150000);
+➤ count(*)[-5,64,0]  𝄀
+150000
+set join_spill_mem = @saved_join_spill_mem;
+drop database not_in_null;
