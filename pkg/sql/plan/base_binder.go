@@ -4983,27 +4983,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 	}
 
-	if name == "round" || name == "ceil" || name == "ceiling" || name == "floor" && argsType[0].IsDecimal() {
-		if len(argsType) == 1 {
-			returnType.Scale = 0
-		} else if lit, ok := args[1].Expr.(*plan.Expr_Lit); ok {
-			if litval, ok := lit.Lit.GetValue().(*plan.Literal_I64Val); ok {
-				scale := litval.I64Val
-				if scale > 38 {
-					scale = 38
-				}
-				if scale < 0 {
-					scale = 0
-				}
-				if returnType.Scale > int32(scale) {
-					returnType.Scale = int32(scale)
-					if returnType.Scale < 0 {
-						returnType.Scale = 0
-					}
-				}
-			}
-		}
-	}
+	refineDecimalRoundingReturnType(name, args, argsType, &returnType)
 
 	// Geometry constructors with an explicit constant SRID argument record the
 	// SRID in the result type's Width (geometry cells store bare WKB, so SRID
@@ -5311,6 +5291,72 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		return makePlan2CastExpr(ctx, expr, target)
 	}
 	return expr, nil
+}
+
+// refineDecimalRoundingReturnType derives metadata from the input domain and a
+// constant digits argument. Keep the physical decimal family and its overload
+// so the plan remains executable across a rolling upgrade.
+func refineDecimalRoundingReturnType(name string, args []*plan.Expr, argsType []types.Type, returnType *types.Type) {
+	if len(argsType) == 0 || !argsType[0].IsDecimal() {
+		return
+	}
+	directed := name == "ceil" || name == "ceiling" || name == "floor"
+	if !directed && name != "round" && name != "truncate" {
+		return
+	}
+	input := argsType[0]
+	maxPrecision := min(input.Oid.ToType().Width, 65) // SQL DECIMAL precision limit
+	inputWidth := input.Width
+	if inputWidth <= 0 {
+		// Synthesized decimals, such as unary minus of BIGINT UNSIGNED,
+		// can have unspecified precision. Use the physical family bound
+		// even when rounding leaves the input scale unchanged.
+		inputWidth = maxPrecision
+		returnType.Width = inputWidth
+	}
+	integerDigits := max(inputWidth-input.Scale, 0)
+	digits := int64(0)
+	if len(args) == 2 {
+		literal := args[1].GetLit()
+		if literal != nil && literal.Isnull {
+			return
+		}
+		value, ok := literal.GetValue().(*plan.Literal_I64Val)
+		if literal == nil || !ok {
+			// Runtime constants and literals needing an implicit digits cast
+			// may carry or round at any supported position.
+			if directed {
+				returnType.Width = maxPrecision
+			} else if name == "round" {
+				returnType.Width = min(inputWidth+1, maxPrecision)
+			}
+			return
+		}
+		digits = value.I64Val
+	}
+	if digits >= int64(input.Scale) {
+		return
+	}
+	returnType.Scale = int32(max(digits, 0))
+	if digits < 0 && !directed {
+		// Preserve the conservative negative-D envelope. ROUND can carry
+		// into the next integer digit, while TRUNCATE cannot.
+		if name == "round" {
+			returnType.Width = max(inputWidth, min(integerDigits+1, maxPrecision))
+		}
+		return
+	}
+	precision := integerDigits + returnType.Scale
+	if name != "truncate" {
+		precision++
+	}
+	if directed && digits < 0 {
+		// Directed rounding can reach a quantum beyond the input domain.
+		// Clamp the position before negating it, including INT64_MIN.
+		position := max(digits, -int64(maxPrecision))
+		precision = max(precision, 1-int32(position))
+	}
+	returnType.Width = min(max(precision, 1), maxPrecision)
 }
 
 func bindFormattedUnixTime(ctx context.Context, args []*Expr) (*Expr, error) {

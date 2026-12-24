@@ -14484,3 +14484,77 @@ func TestMoWinTruncateTimestampPropagatesNull(t *testing.T) {
 		types.Timestamp(types.MicroSecsPerSec),
 	}, vector.MustFixedColNoTypeCheck[types.Timestamp](got))
 }
+
+func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	decimalType := types.New(types.T_decimal128, 19, 0)
+	values := make([]types.Decimal128, 0, 6)
+	for _, value := range []string{
+		"9223372036854775807",
+		"9223372036854775808",
+		"-9223372036854775808",
+		"-9223372036854775809",
+		"9999999999999999999",
+		"-9999999999999999999",
+	} {
+		decimal, err := types.ParseDecimal128(value, decimalType.Width, decimalType.Scale)
+		require.NoError(t, err)
+		values = append(values, decimal)
+	}
+	nulls := make([]bool, len(values))
+
+	functions := []struct {
+		name string
+		fn   fEvalFn
+	}{
+		{name: "ceil", fn: CeilDecimal128},
+		{name: "floor", fn: FloorDecimal128},
+	}
+	for _, function := range functions {
+		t.Run(function.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{NewFunctionTestInput(decimalType, values, nulls)},
+				NewFunctionTestResult(decimalType, false, values, nulls),
+				function.fn)
+			succeeded, info := testCase.Run()
+			require.True(t, succeeded, info)
+		})
+	}
+}
+
+func TestDecimalRoundingReducedScaleRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		f64, f128 fEvalFn
+		digits    int64
+		scale     int32
+		want64    []types.Decimal64
+	}{
+		{"round_positive", RoundDecimal64, RoundDecimal128, 1, 1, []types.Decimal64{100}},
+		{"truncate_zero", TruncateDecimal64, TruncateDecimal128, 0, 0, []types.Decimal64{9}},
+		{"ceil_zero", CeilDecimal64, CeilDecimal128, 0, 0, []types.Decimal64{10}},
+		{"floor_positive", FloorDecimal64, FloorDecimal128, 1, 1, []types.Decimal64{99}},
+		{"round_negative", RoundDecimal64, RoundDecimal128, -1, 0, []types.Decimal64{10}},
+		{"truncate_negative", TruncateDecimal64, TruncateDecimal128, -1, 0, []types.Decimal64{0}},
+		{"ceil_negative", CeilDecimal64, CeilDecimal128, -1, 0, []types.Decimal64{10}},
+		{"floor_negative", FloorDecimal64, FloorDecimal128, -1, 0, []types.Decimal64{0}},
+		{"round_excess", RoundDecimal64, RoundDecimal128, 4, 2, []types.Decimal64{999}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			digits := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false})
+			want64 := append(tc.want64, 0)
+			c64 := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.New(types.T_decimal64, 3, 2), []types.Decimal64{999, 0}, []bool{false, true}), digits,
+			}, NewFunctionTestResult(types.New(types.T_decimal64, 3, tc.scale), false, want64, []bool{false, true}), tc.f64)
+			ok, info := c64.Run()
+			require.True(t, ok, info)
+			want128 := []types.Decimal128{{B0_63: uint64(want64[0])}, {}}
+			c128 := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.New(types.T_decimal128, 19, 2), []types.Decimal128{{B0_63: 999}, {}}, []bool{false, true}), digits,
+			}, NewFunctionTestResult(types.New(types.T_decimal128, 19, tc.scale), false, want128, []bool{false, true}), tc.f128)
+			ok, info = c128.Run()
+			require.True(t, ok, info)
+		})
+	}
+}

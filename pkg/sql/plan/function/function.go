@@ -203,6 +203,17 @@ func getFunctionByName(ctx context.Context, name string, args []types.Type, lega
 		}
 	}
 	check := f.checkFn(f.Overloads, args)
+	if check.status == failedFunctionParametersWrong && len(args) == 2 && args[0].IsDecimal() && args[1].Oid == types.T_bool {
+		// Decimal rounding treats boolean digits as integer positions. Use
+		// the existing integer-argument overload and retain the implicit cast.
+		switch r.fid {
+		case CEIL, FLOOR, ROUND, TRUNCATE:
+			targets := []types.Type{args[0], types.T_int64.ToType()}
+			if matched := f.checkFn(f.Overloads, targets); matched.status == succeedMatched {
+				check = newCheckResultWithCast(matched.idx, targets)
+			}
+		}
+	}
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
 	}
