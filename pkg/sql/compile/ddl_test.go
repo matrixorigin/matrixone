@@ -1595,8 +1595,16 @@ func TestScope_CreateTableIfNotExistsAsSelectWhenTableExists(t *testing.T) {
 		time.Now(),
 	)
 
-	assert.NoError(t, s.CreateTable(c))
-	assert.Equal(t, uint64(0), c.getAffectedRows())
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(parent)
+	require.NoError(t, s.CreateTable(c))
+	require.Zero(t, c.getAffectedRows())
+	c.finishWarnings(true)
+	total, records, owner, charge, _ := parent.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1050, Message: "Table 'dept' already exists"}}, records)
 }
 
 func TestScope_Database(t *testing.T) {
