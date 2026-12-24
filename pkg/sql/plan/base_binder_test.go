@@ -1376,6 +1376,8 @@ func TestCharUsingEnablesQueryWarnings(t *testing.T) {
 		{"select hex(char(65,255,66 using utf8mb4))", 1},
 		{"select hex(convert(char(65,255,66) using utf8mb4))", 1},
 		{"select hex(char(65,255,66))", 0},
+		{"select str_to_date('2024-02-31', '%Y-%m-%d')", 1},
+		{"select to_date('2024-02-31', '%Y-%m-%d')", 1},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			p, err := buildSingleStmt(NewMockOptimizer(false), t, tc.sql)

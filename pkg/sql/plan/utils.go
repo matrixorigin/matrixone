@@ -495,6 +495,12 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
+		// Row-scoped diagnostic expressions rely on exact left-to-right 3-valued
+		// short-circuiting and eager non-diagnostic siblings; never factor OR
+		// trees that contain them.
+		if exprImpl.F.Func.ObjName == "or" && rule.ContainsRowScopedDiagnostics(expr) {
+			return expr
+		}
 		for i, arg := range exprImpl.F.Args {
 			exprImpl.F.Args[i] = applyDistributivity(ctx, arg)
 		}
@@ -1227,8 +1233,11 @@ func ExprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 	}
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
+		if exprImpl.F == nil || exprImpl.F.Func == nil {
+			return false
+		}
 		f, exists := function.GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() {
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() {
 			return false
 		}
 		isConst := true
@@ -1262,6 +1271,16 @@ func ExprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 			return false
 		}
 
+		return true
+	case *plan.Expr_List:
+		if exprImpl.List == nil {
+			return false
+		}
+		for _, item := range exprImpl.List.List {
+			if !ExprIsZonemappable(ctx, item) {
+				return false
+			}
+		}
 		return true
 	default:
 		return true
@@ -1570,11 +1589,14 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 		return expr, nil
 	}
 
-	vec, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{bat})
+	vec, free, warned, err := rule.EvaluateConstantExpression(proc, expr, bat)
 	if err != nil {
 		return nil, err
 	}
 	defer free()
+	if warned {
+		return expr, nil
+	}
 
 	if isVec {
 		data, err := vec.MarshalBinary()
@@ -3514,6 +3536,42 @@ func checkGrouping(ctx context.Context, expr *Expr) error {
 	return nil
 }
 
+func canFoldExprTree(expr *Expr) bool {
+	if expr == nil {
+		return true
+	}
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_Col, *plan.Expr_Vec:
+		return false
+	case *plan.Expr_List:
+		if e.List == nil {
+			return true
+		}
+		for _, item := range e.List.List {
+			if !canFoldExprTree(item) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil {
+			return false
+		}
+		f, exists := function.GetFunctionByIdWithoutError(e.F.Func.GetObj())
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() {
+			return false
+		}
+		for _, arg := range e.F.Args {
+			if !canFoldExprTree(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
 // a > current_time() + 1 and b < ? + c and d > ? + 2
 // =>
 // a > foldVal1 and b < foldVal2 + c and d > foldVal3
@@ -3525,7 +3583,7 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 	if fn == nil {
 		switch expr.Expr.(type) {
 		case *plan.Expr_List:
-			return true, nil
+			return canFoldExprTree(expr), nil
 		case *plan.Expr_Col:
 			return false, nil
 		case *plan.Expr_Vec:
@@ -3544,8 +3602,8 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 		panic("ReplaceFoldVal: agg or window function")
 	}
 
-	// Volatile functions must be evaluated for each row, never as a scan bound.
-	if f.CannotFold() {
+	// Volatile or diagnostic-bearing functions must be evaluated for each row, never as a scan bound.
+	if f.CannotFold() || f.HasRowScopedDiagnostics() {
 		return false, nil
 	}
 
