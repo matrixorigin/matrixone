@@ -90,7 +90,7 @@ drop pitr if exists `$%^#`;
 create pitr `$%^#` for table test01  t1 range 1 'y';
 select * from t1;
 show create table t1;
-truncate t1;
+drop table t1;
 -- @ignore:1,2
 show pitr;
 -- @ignore:0,2,3,4,6,7,10
@@ -101,7 +101,6 @@ drop pitr `$%^#`;
 show pitr;
 -- @ignore:0,2,3,4,6,7,10
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';
-drop table t1;
 drop database test01;
 -- @session
 

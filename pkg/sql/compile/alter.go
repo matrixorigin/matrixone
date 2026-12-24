@@ -2408,7 +2408,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	//6. drop original table.
-	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
+	// ISCP jobs are dropped with the original table. PITR follows its replacement.
 	// Internal SQL must quote identifiers: a legal db/table name may
 	// contain an embedded backtick (issue #30550).
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
@@ -2417,6 +2417,9 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 	drop := func() error {
 		opts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+		if !isTemp {
+			opts = opts.WithReplacementTable(originRel.GetTableIdentity())
+		}
 		if scopedCopy {
 			opts = opts.WithSkipDataBranchReclaim()
 		}
@@ -2456,6 +2459,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	if isTemp {
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
+	} else if err = c.rebindTablePitr(accountId, dbName, tblName, oldId, newId); err != nil {
+		return err
 	}
 
 	if !scopedCopy && !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {

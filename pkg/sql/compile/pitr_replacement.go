@@ -1,0 +1,83 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package compile
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+)
+
+// The replacement and its policy move commit together. GC also follows the
+// previous versions of this policy by pitr_id for the entire retention range.
+func (c *Compile) rebindTablePitr(account uint32, db, table string, oldID, newID uint64) error {
+	if needSkipDbs[db] {
+		return nil
+	}
+	return c.runSqlWithSystemTenant(fmt.Sprintf(
+		"update mo_catalog.mo_pitr set obj_id = %d where account_id = %d and level = 'table' "+
+			"and database_name = '%s' and table_name = '%s' and obj_id = %d and pitr_status = 1",
+		newID, account, sqlquote.EscapeString(db), sqlquote.EscapeString(table), oldID))
+}
+
+type pitrRestoreKey struct{}
+type pitrRestoreScope struct {
+	account  uint32
+	database bool
+}
+
+// WithPitrRestore collects only objects actually dropped by this RESTORE.
+// Defer binding until all tables (including FK dependencies) have been rebuilt.
+func WithPitrRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pitrRestoreKey{}, make(map[pitrRestoreScope][]string))
+}
+
+func deferPitrDrop(ctx context.Context, account uint32, database bool, id uint64) bool {
+	pending, ok := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]string)
+	if !ok || id == 0 {
+		return false
+	}
+	scope := pitrRestoreScope{account, database}
+	pending[scope] = append(pending[scope], strconv.FormatUint(id, 10))
+	return true
+}
+
+// RebindRestoredPitrs resolves the final target inside the restore transaction.
+// A table absent at the restore point has no successor. Retire its policy
+// exactly as a terminal DROP would. Never reactivate a previously retired row.
+func RebindRestoredPitrs(ctx context.Context, now int64, batchSize int, exec func(string) error) error {
+	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]string)
+	for scope, ids := range pending {
+		level, catalog, on, id := "table", "mo_tables", "t.reldatabase = p.database_name and t.relname = p.table_name", "t.rel_id"
+		if scope.database {
+			level, catalog, on, id = "database", "mo_database", "t.datname = p.database_name", "t.dat_id"
+		}
+		for chunk := range slices.Chunk(ids, batchSize) {
+			sql := fmt.Sprintf("update mo_catalog.mo_pitr p left join mo_catalog.%s t on t.account_id = p.account_id and %s "+
+				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
+				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) "+
+				"where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
+				catalog, on, id, id, id, now, scope.account, level, strings.Join(chunk, ","))
+			if err := exec(sql); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

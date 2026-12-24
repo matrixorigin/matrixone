@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -439,6 +440,17 @@ func (r *TableMetaReader) GetOrderBy() []*plan.OrderBySpec {
 func (r *TableMetaReader) SetFilterZM(zoneMap objectio.ZoneMap) {
 }
 
+// RESTORE shares immutable data and tombstones without reading them. Refuse
+// a missing source before registering its metadata in the destination.
+func verifyRestoreObject(ctx context.Context, fs fileservice.FileService, stats *objectio.ObjectStats) error {
+	switch ctx.Value(tree.CloneLevelCtxKey{}) {
+	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster:
+		_, err := fs.StatFile(ctx, stats.ObjectName().String())
+		return err
+	}
+	return nil
+}
+
 func (r *TableMetaReader) collect(
 	ctx context.Context,
 	mp *mpool.MPool,
@@ -488,6 +500,11 @@ func (r *TableMetaReader) collect(
 					"table %s contains more than %d objects",
 					r.table.tableName, r.maxObjects,
 				)
+			}
+			if !r.immutableOnly && source == cloneObjectFromCommittedState {
+				if err := verifyRestoreObject(ctx, r.fs, stats); err != nil {
+					return err
+				}
 			}
 			objCnt++
 			r.objectCount++

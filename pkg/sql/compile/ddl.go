@@ -451,8 +451,8 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return err
 	}
 
-	// 4.update mo_pitr table
-	if !needSkipDbs[dbName] {
+	// 4. Retire terminal drops. RESTORE resolves the successor before commit.
+	if !needSkipDbs[dbName] && !deferPitrDrop(c.proc.Ctx, accountId, true, droppedDatabaseID) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf("UPDATE `%s`.`%s` SET `%s` = %d, `%s` = %d WHERE `%s` = %d AND `%s` = '%s' AND `%s` = %d AND `%s` = %s",
 			catalog.MO_CATALOG, catalog.MO_PITR,
@@ -4485,6 +4485,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
+	if !isTemp {
+		dropOpts = dropOpts.WithReplacementTable(rel.GetTableIdentity())
+	}
 	// Same reason as the ALTER ... COPY replica: the recreate goes through regenerated
 	// DDL, which cannot express relkind. It also keeps the table's CHECK constraint
 	// names, so skip the 3822 sibling scan for this internal recreate, and it
@@ -4586,6 +4589,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
 	if !isTemp {
+		if err = c.rebindTablePitr(accountID, db, table, oldID, newID); err != nil {
+			return err
+		}
 		// TRUNCATE recreates the same schema from SHOW CREATE. Its existing
 		// logical columns survive even when the new table compacts sequences.
 		if err := c.reconcileQueryPublicationRebuiltColumns(tableDef, rel.GetTableDef(c.proc.Ctx), retained); err != nil {
@@ -5374,7 +5380,8 @@ func (s *Scope) dropTableSingleResolved(
 		return err
 	}
 
-	if !needSkipDbs[dbName] {
+	replacing := c.replacementTable.LogicalID != 0 && c.replacementTable.LogicalID == droppedObjectID
+	if !needSkipDbs[dbName] && !replacing && !deferPitrDrop(c.proc.Ctx, accountID, false, droppedRelationID) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf(
 			"update `%s`.`%s` set `%s` = %d, `%s` = %d where `%s` = %d and `%s` = '%s' and `%s` = '%s' and `%s` = %d and `%s` = %d",

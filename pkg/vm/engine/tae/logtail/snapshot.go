@@ -220,6 +220,9 @@ type SnapshotInfo struct {
 	database map[uint64][]types.TS
 	tables   map[uint64][]types.TS
 
+	// Earliest policy version still needed when compacting GC metadata.
+	pitrHistoryStart types.TS
+
 	// Database snapshots also protect these dependencies in the account
 	// owning the snapshot table, even for a database with no user tables.
 	databaseCatalog         map[uint32][]types.TS
@@ -455,13 +458,13 @@ func (st *specialTableInfo) processObjects(
 			if err != nil {
 				return err
 			}
-			defer bat.Clean(mp)
-
 			for r := 0; r < bat.Vecs[0].Length(); r++ {
 				if err := processor(bat, r); err != nil {
+					bat.Clean(mp)
 					return err
 				}
 			}
+			bat.Clean(mp)
 		}
 	}
 	return nil
@@ -1160,8 +1163,9 @@ func (sm *SnapshotMeta) Update(
 	trimList(sm.objects, nil)
 	trimList(sm.tombstones, nil)
 
-	// Clean up special table objects and tombstones
-	sm.pitr.trim()
+	// A compaction may remove the last physical copy of a prior PITR
+	// binding. Keep the data object until its policy window has passed.
+	trimList(nil, sm.pitr.tombstones)
 	sm.iscp.trim()
 	return
 }
@@ -1407,6 +1411,29 @@ func AddDate(t time.Time, year, month, day int) time.Time {
 	return targetDate
 }
 
+type pitrBinding struct {
+	database bool
+	start    types.TS
+}
+
+func (b pitrBinding) protect(pitr *PitrInfo, id uint64) {
+	dst := pitr.tables
+	if b.database {
+		dst = pitr.database
+	}
+	if prev := dst[id]; len(prev) == 0 || b.start.LT(&prev[0]) {
+		dst[id] = []types.TS{b.start}
+	}
+}
+
+func (st *specialTableInfo) trimPitrHistory(start types.TS) {
+	for id, obj := range st.objects {
+		if !obj.deleteAt.IsEmpty() && (start.IsEmpty() || !obj.deleteAt.GT(&start)) {
+			delete(st.objects, id)
+		}
+	}
+}
+
 func (sm *SnapshotMeta) GetPITR(
 	ctx context.Context,
 	sid string,
@@ -1414,20 +1441,25 @@ func (sm *SnapshotMeta) GetPITR(
 	fs fileservice.FileService,
 	mp *mpool.MPool,
 ) (*PitrInfo, error) {
-	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit}
+	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, ColPitrId, ColPitrCreateTime}
 
 	sm.RLock()
 	pitrClone := sm.pitr.clone()
 	sm.RUnlock()
 
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
-	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
-	pitrInfo := &PitrInfo{
-		cluster:  make([]types.TS, 1),
-		account:  make(map[uint32][]types.TS),
-		database: make(map[uint64][]types.TS),
-		tables:   make(map[uint64][]types.TS),
+	// Read visible policies first. A deleted policy must not be resurrected by
+	// an old row, even if its name has since been reused.
+	history := specialTableInfo{objects: pitrClone.objects}
+	live := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+	for id, obj := range history.objects {
+		if obj.deleteAt.IsEmpty() {
+			live.objects[id] = obj
+		}
 	}
+	bindings := make(map[types.Uuid]pitrBinding)
+	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
+	pitrInfo := NewPitrInfo()
 
 	processor := func(bat *batch.Batch, r int) error {
 		objIDList := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])
@@ -1475,40 +1507,16 @@ func (sm *SnapshotMeta) GetPITR(
 				return nil
 			}
 			pitrInfo.account[id][0] = pitrTS
-		} else if level == PitrLevelDatabase {
-			id := uint64(account)
-			if len(pitrInfo.database[id]) > 0 {
-				p := pitrInfo.database[id][0]
-				logutil.Warn("GC-PANIC-DUP-PIRT-P2",
-					zap.String("level", "database"),
-					zap.Uint64("id", id),
-					zap.String("old", p.ToString()),
-					zap.String("new", pitrTS.ToString()),
-				)
-				if !p.IsEmpty() && p.LT(&pitrTS) {
-					return nil
-				}
-			} else {
-				pitrInfo.database[id] = make([]types.TS, 1)
+		} else if level == PitrLevelDatabase || level == PitrLevelTable {
+			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[4])[r]
+			created := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[5])[r]
+			bound := types.BuildTS(max(created, pitrTS.Physical()), 0)
+			if pitrInfo.pitrHistoryStart.IsEmpty() || bound.LT(&pitrInfo.pitrHistoryStart) {
+				pitrInfo.pitrHistoryStart = bound
 			}
-			pitrInfo.database[id][0] = pitrTS
-		} else if level == PitrLevelTable {
-			id := uint64(account)
-			if len(pitrInfo.tables[id]) > 0 {
-				p := pitrInfo.tables[id][0]
-				logutil.Warn("GC-PANIC-DUP-PIRT-P3",
-					zap.String("level", "table"),
-					zap.Uint64("id", id),
-					zap.String("old", p.ToString()),
-					zap.String("new", pitrTS.ToString()),
-				)
-				if !p.IsEmpty() && p.LT(&pitrTS) {
-					return nil
-				}
-			} else {
-				pitrInfo.tables[id] = make([]types.TS, 1)
-			}
-			pitrInfo.tables[id][0] = pitrTS
+			binding := pitrBinding{database: level == PitrLevelDatabase, start: bound}
+			bindings[policy] = binding
+			binding.protect(pitrInfo, account)
 		}
 		logutil.Info(
 			"GC-GetPITR",
@@ -1519,9 +1527,25 @@ func (sm *SnapshotMeta) GetPITR(
 		return nil
 	}
 
-	err := pitrClone.processObjects(ctx, fs, idxes, ds, mp, processor)
-	if err != nil {
+	if err := live.processObjects(ctx, fs, idxes, ds, mp, processor); err != nil {
 		return nil, err
+	}
+	if len(bindings) != 0 {
+		history.trimPitrHistory(pitrInfo.pitrHistoryStart)
+		// Include superseded rows in both live and compacted objects. The
+		// normal backup reader still filters aborted writes. Membership and
+		// range always come from the visible UUID, never the historical row.
+		raw := NewSnapshotDataSource(ctx, fs, checkpointTS, nil)
+		err := history.processObjects(ctx, fs, []uint16{ColPitrId, ColPitrObjId}, raw, mp, func(bat *batch.Batch, r int) error {
+			policy := vector.MustFixedColWithTypeCheck[types.Uuid](bat.Vecs[0])[r]
+			if binding, ok := bindings[policy]; ok {
+				binding.protect(pitrInfo, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1])[r])
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return pitrInfo, nil
 }
@@ -1894,6 +1918,7 @@ func (sm *SnapshotMeta) Rebuild(
 				(*objects2)[objectStats.ObjectName().SegmentId()] = &objectInfo{
 					stats:    objectStats,
 					createAt: createTS,
+					deleteAt: vector.MustFixedColWithTypeCheck[types.TS](attrVector(ins, objectInfoSchemaAttr, catalog.EntryNode_DeleteAt))[i],
 				}
 				logutil.Info(
 					"GC-Rebuild-P1",
@@ -2249,6 +2274,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 	catalogPITR := pitr.MinTS()
 	sm.Lock()
 	defer sm.Unlock()
+	sm.pitr.trimPitrHistory(pitr.pitrHistoryStart)
 	if len(sm.tables) == 0 {
 		return nil
 	}

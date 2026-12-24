@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4299,4 +4300,29 @@ func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
 	physical, ok := session.GetTempTable("test", "t")
 	require.True(t, ok)
 	require.Equal(t, "physical_t_replacement", physical)
+}
+
+func TestPitrRestoreOnlyRebindsDroppedObjects(t *testing.T) {
+	ctx := context.Background()
+	require.False(t, deferPitrDrop(ctx, 3, false, 11))
+	ctx = WithPitrRestore(ctx)
+	require.False(t, deferPitrDrop(ctx, 3, false, 0))
+	for _, id := range []uint64{11, 12, 13} {
+		require.True(t, deferPitrDrop(ctx, 3, false, id))
+	}
+	require.True(t, deferPitrDrop(ctx, 4, true, 21))
+	var statements []string
+	require.NoError(t, RebindRestoredPitrs(ctx, 123, 2, func(sql string) error {
+		require.Contains(t, sql, "t.account_id = p.account_id")
+		require.Contains(t, sql, "p.pitr_status = 1")
+		statements = append(statements, sql)
+		return nil
+	}))
+	require.Len(t, statements, 3)
+	combined := strings.Join(statements, "\n")
+	require.Contains(t, combined, "p.account_id = 3 and p.level = 'table' and p.pitr_status = 1 and p.obj_id in (11,12)")
+	require.Contains(t, combined, "p.obj_id in (13)")
+	require.Contains(t, combined, "p.account_id = 4 and p.level = 'database' and p.pitr_status = 1 and p.obj_id in (21)")
+	failed := errors.New("rebind failed")
+	require.ErrorIs(t, RebindRestoredPitrs(ctx, 123, 2, func(string) error { return failed }), failed)
 }

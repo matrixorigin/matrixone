@@ -921,12 +921,20 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
+func rebindRestoredPitrs(ctx context.Context, bh BackgroundExec) error {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	return compile.RebindRestoredPitrs(ctx, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
+		bh.ClearExecResultSet()
+		return bh.Exec(sysCtx, sql)
+	})
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
-	ctx = trackQueryPublicationRestore(ctx)
-	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
-	opts := &BackgroundExecOption{
-		forcePessimisticRC: true,
-		txnUnlockWait:      publicationTxnUnlockWait,
+	ctx = compile.WithPitrRestore(trackQueryPublicationRestore(ctx))
+	opts := &BackgroundExecOption{forcePessimisticRC: true}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		// Publication replay can acquire admission in this restore transaction.
+		opts.txnUnlockWait = publicationTxnUnlockWait
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
@@ -951,6 +959,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	defer func() {
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
+		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, bh)
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()

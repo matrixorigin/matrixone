@@ -965,11 +965,11 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 }
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
-	ctx = trackQueryPublicationRestore(ctx)
-	ctx, evoBatch := compile.WithSchemaEvolutionDeferredBatch(ctx)
-	opts := &BackgroundExecOption{
-		forcePessimisticRC: true,
-		txnUnlockWait:      publicationTxnUnlockWait,
+	ctx = compile.WithPitrRestore(trackQueryPublicationRestore(ctx))
+	opts := &BackgroundExecOption{forcePessimisticRC: true}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		// Publication replay can acquire admission in this restore transaction.
+		opts.txnUnlockWait = publicationTxnUnlockWait
 	}
 	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
@@ -1011,6 +1011,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err == nil {
 			err = flushRestoredBranchOrigins(ctx, bh)
 		}
+		if err == nil {
+			err = rebindRestoredPitrs(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	if err = lockRestoreLineageOwnerLifecycle(ctx, bh, stmt.Level); err != nil {
@@ -1050,6 +1053,19 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	// check the ts is valid or not
 	if err = checkPitrInValidDurtion(ts, pitr, ses.GetTimeZone(), time.Now()); err != nil {
 		return stats, err
+	}
+	// A retired policy still covers its earlier generations. A new object
+	// created under the same name after DROP is outside that lifetime.
+	if pitr.hasStatus && pitr.pitrStatus == 0 && (pitr.level == "database" || pitr.level == "table") {
+		rows, err := historicalLineageQuery(defines.AttachAccountId(ctx, sysAccountID), bh, fmt.Sprintf(
+			"select pitr_id from mo_catalog.mo_pitr {MO_TS = %d} where create_account = %d and pitr_id = '%s' and pitr_status = 1",
+			ts, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId)))
+		if err != nil {
+			return stats, err
+		}
+		if !execResultArrayHasData(rows) {
+			return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+		}
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT && len(accountName) > 0 {

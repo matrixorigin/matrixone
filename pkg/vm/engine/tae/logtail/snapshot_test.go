@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -775,4 +776,75 @@ func TestPitrCompatibility(t *testing.T) {
 		assert.False(t, pitr.IsEmpty())
 		assert.Equal(t, ts, pitr.GetTS(0, 0, 0))
 	})
+}
+
+func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	now := time.Unix(10000, 0)
+	cutoff := types.BuildTS(now.Add(-time.Hour).UnixNano(), 0)
+	retired := types.BuildTS(now.Add(-time.Minute).UnixNano(), 0)
+	meta := NewSnapshotMeta()
+	meta.pitr.tid = 500
+	// Omit names entirely. Only the visible UUID and its current
+	// (shortened) range can grant retention, including after a restart.
+	write := func(policy byte, level string, id uint64, deleted types.TS, aborted bool) {
+		t.Helper()
+		seq := []uint16{ColPitrId, ColPitrCreateTime, ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
+		input := batch.NewWithSize(len(seq))
+		defer input.Clean(mp)
+		for i, typ := range []types.T{types.T_uuid, types.T_int64, types.T_varchar, types.T_uint64, types.T_uint8, types.T_varchar, types.T_TS, types.T_bool} {
+			input.Vecs[i] = vector.NewVec(typ.ToType(), mp)
+		}
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], types.Uuid{policy}, false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(1), false, mp))
+		require.NoError(t, vector.AppendBytes(input.Vecs[2], []byte(level), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[3], id, false, mp))
+		length := uint8(1)
+		if !deleted.IsEmpty() {
+			length = 2
+		}
+		require.NoError(t, vector.AppendFixed(input.Vecs[4], length, false, mp))
+		require.NoError(t, vector.AppendBytes(input.Vecs[5], []byte("h"), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[6], types.BuildTS(2, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(input.Vecs[7], aborted, false, mp))
+		input.SetRowCount(1)
+		writer := ioutil.ConstructWriter(0, seq, -1, false, false, fs)
+		writer.SetAppendable()
+		_, err := writer.WriteBatch(input)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		stats := writer.GetObjectStats(objectio.WithAppendable())
+		meta.pitr.objects[stats.ObjectName().SegmentId()] = &objectInfo{stats: stats, createAt: types.BuildTS(1, 0), deleteAt: deleted}
+	}
+	write(1, PitrLevelTable, 11, retired, false)
+	write(1, PitrLevelTable, 12, retired, false)
+	write(1, PitrLevelTable, 13, types.TS{}, false)
+	write(2, PitrLevelDatabase, 21, retired, false)
+	write(2, PitrLevelDatabase, 22, types.TS{}, false)
+	write(3, PitrLevelTable, 31, retired, false)
+	write(1, PitrLevelTable, 14, retired, true)
+	write(1, PitrLevelTable, 15, cutoff, false)
+	_, err := meta.SaveMeta("pitr-history", fs)
+	require.NoError(t, err)
+	replay := NewSnapshotMeta()
+	replay.pitr.tid = meta.pitr.tid
+	require.NoError(t, replay.ReadMeta(ctx, "pitr-history", fs))
+	for _, sm := range []*SnapshotMeta{meta, replay} {
+		p, err := sm.GetPITR(ctx, "", now, fs, mp)
+		require.NoError(t, err)
+		require.Equal(t, map[uint64][]types.TS{11: {cutoff}, 12: {cutoff}, 13: {cutoff}}, p.tables)
+		require.Equal(t, map[uint64][]types.TS{21: {cutoff}, 22: {cutoff}}, p.database)
+		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), p))
+		require.Len(t, sm.pitr.objects, 7)
+		p, err = sm.GetPITR(ctx, "", now.Add(time.Hour), fs, mp)
+		require.NoError(t, err)
+		require.Len(t, p.tables, 1)
+		require.Len(t, p.database, 1)
+		require.NoError(t, sm.MergeTableInfo(NewSnapshotInfo(), p))
+		require.Len(t, sm.pitr.objects, 2)
+	}
 }

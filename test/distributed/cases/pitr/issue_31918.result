@@ -1,0 +1,133 @@
+drop pitr if exists pq;
+drop pitr if exists pp_ga;
+drop pitr if exists dup31918;
+drop database if exists gd;
+create database gd;
+create table gd.t(id int primary key, pad varchar(100));
+create pitr pq for table gd t range 1 'h';
+truncate table gd.t;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'gd' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+bound
+1
+alter table gd.t add column z int, add index(z);
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'gd' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+bound
+1
+insert into gd.t select result, repeat('x',100), 1 from generate_series(1,20000) g;
+insert into gd.t values (999999,'marker',1);
+select mo_ctl('dn','flush','gd.t') like '%OK%' as succeeded;
+succeeded
+true
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+delete from gd.t;
+select mo_ctl('dn','flush','gd.t') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+restore database gd table t from pitr pq '{{i31918_gd_marker}}';
+select count(*) as n, max(id) as last_id from gd.t;
+n    last_id
+20001    999999
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'gd' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+bound
+1
+create pitr dup31918 for table gd t range 1 'h';
+internal error: database `gd` table `t` already has a pitr
+alter pitr pq range 1 'h';
+drop table gd.t;
+create table gd.t (id int);
+insert into gd.t values (42);
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+restore database gd table t from pitr pq '{{i31918_recreated}}';
+internal error: pitr pq was not active at the requested timestamp
+select id from gd.t;
+id
+42
+create pitr dup31918 for table gd t range 1 'h';
+drop pitr dup31918;
+drop pitr pq;
+drop database gd;
+drop database if exists ga;
+create database ga;
+create pitr pp_ga for database ga range 1 'h';
+create table ga.t(id int primary key, pad varchar(100));
+insert into ga.t select result, repeat('x',100) from generate_series(1,20000) g;
+select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
+succeeded
+true
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+restore database ga from pitr pp_ga '{{i31918_ga_original}}';
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'ga' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.reldatabase_id;
+bound
+1
+truncate table ga.t;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'ga' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.reldatabase_id;
+bound
+1
+alter table ga.t add column z int, add index(z);
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'ga' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.reldatabase_id;
+bound
+1
+insert into ga.t select result, repeat('x',100), 1 from generate_series(1,20000) g;
+insert into ga.t values (999999,'marker',1);
+select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
+succeeded
+true
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+delete from ga.t;
+select mo_ctl('dn','flush','ga.t') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+restore database ga from pitr pp_ga '{{i31918_ga_marker}}';
+select count(*) as n, max(id) as last_id from ga.t;
+n    last_id
+20001    999999
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where p.database_name = 'ga' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.reldatabase_id;
+bound
+1
+create pitr dup31918 for database ga range 1 'h';
+internal error: database `ga` already has a pitr
+select mo_ctl('dn','flush','mo_catalog.mo_pitr') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
+succeeded
+true
+select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
+succeeded
+true
+restore database ga from pitr pp_ga '{{i31918_ga_original}}';
+select count(*) as n, max(id) as last_id from ga.t;
+n    last_id
+20000    20000
+drop pitr pp_ga;
+drop database ga;
