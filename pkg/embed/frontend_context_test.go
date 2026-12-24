@@ -213,6 +213,10 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			row := conn.QueryRowContext(ctx, "select floor(32767/32768), floor(32767/32768)=0, floor(32766/32768), ceil(-32767/32768), floor(cast(32767/32768 as decimal(24,4)))")
 			require.NoError(t, row.Scan(&floor, &same, &control, &ceil, &converted))
 			require.Equal(t, []int{0, 1, 0, 0, 1}, []int{floor, same, control, ceil, converted})
+			var rounded, truncated, wideRound, wideTruncate string
+			row = conn.QueryRowContext(ctx, "select round(16383/32768), truncate(32767/32768,0), round(1/3,6), truncate(1/3,6)")
+			require.NoError(t, row.Scan(&rounded, &truncated, &wideRound, &wideTruncate))
+			require.Equal(t, []string{"0", "0", "0.3333", "0.3333"}, []string{rounded, truncated, wideRound, wideTruncate})
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

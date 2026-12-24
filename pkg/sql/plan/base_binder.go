@@ -3124,7 +3124,7 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 		// These functions perform their own rounding. Rounding a quotient
 		// to its display scale first can move it across an integer boundary.
 		outer := b.division
-		b.division = divisionContext{consume: true}
+		b.division = divisionContext{project: true}
 		defer func() { b.division = outer }()
 	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs":
 		if !b.division.consume && !b.division.project {
@@ -3484,6 +3484,27 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 		display, hasDisplay := b.arithmeticDisplayType(name, args)
 		e, err := b.bindFunction(name, args)
 		if err == nil {
+			// Do not expose the quotient's guard digits when the requested
+			// precision exceeds its declared scale.
+			if (name == "round" || name == "truncate") && len(args) > 0 && types.T(e.Typ.Id).IsDecimal() {
+				if typ, ok := b.division.display[args[0]]; ok {
+					if len(astArgs) == 1 {
+						typ.Scale = 0
+					} else if len(astArgs) == 2 {
+						if digits, negative, literal := integerLiteralMagnitude(astArgs[1]); literal {
+							if negative {
+								typ.Scale = 0
+							} else {
+								typ.Scale = int32(min(uint64(typ.Scale), digits.B0_63))
+							}
+						}
+					}
+					if e.Typ.Scale > typ.Scale {
+						builtinResult = true
+						return appendCastBeforeExpr(b.GetContext(), e, typ)
+					}
+				}
+			}
 			if hasDisplay && types.T(e.Typ.Id).IsDecimal() && e.Typ.Scale != display.Scale {
 				b.division.display[e] = display
 			}
