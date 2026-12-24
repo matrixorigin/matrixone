@@ -117,6 +117,12 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 0, rounded)
 			require.Equal(t, "0.031250", absolute)
 			require.Equal(t, "0.0313", display)
+			var inside, outside, bound int
+			row = conn.QueryRowContext(ctx, "select 1/32 between 0.031250 and 0.031250, 1/32 not between 0.031250 and 0.031250, 0.031250 between 1/32 and 1/16")
+			require.NoError(t, row.Scan(&inside, &outside, &bound))
+			require.Equal(t, 1, inside)
+			require.Equal(t, 0, outside)
+			require.Equal(t, 1, bound)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

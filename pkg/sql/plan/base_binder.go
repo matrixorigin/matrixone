@@ -133,19 +133,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.BinaryExpr:
 		expr, err = b.bindBinaryExpr(exprImpl, depth, isRoot)
 
-	case *tree.ComparisonExpr:
+	case *tree.ComparisonExpr, *tree.RangeCond:
 		// Comparisons consume the intermediate decimal rather than the
 		// rounded text-protocol projection. Keep this local to the operands.
 		previous := b.retainDivisionPrecision
 		b.retainDivisionPrecision = true
 		defer func() { b.retainDivisionPrecision = previous }()
-		expr, err = b.bindComparisonExpr(exprImpl, depth, isRoot)
+		if rng, ok := exprImpl.(*tree.RangeCond); ok {
+			expr, err = b.bindRangeCond(rng, depth, isRoot)
+		} else {
+			expr, err = b.bindComparisonExpr(exprImpl.(*tree.ComparisonExpr), depth, isRoot)
+		}
 
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
-
-	case *tree.RangeCond:
-		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
 	case *tree.UnresolvedName:
 		if udfArg, ok := b.bindSQLUdfArgument(exprImpl); ok {
