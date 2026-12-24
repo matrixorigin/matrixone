@@ -20,26 +20,29 @@ import (
 )
 
 // ExponentialBackoff computes the delay for a one-based attempt. Non-positive initial
-// delays default to 100ms, and multipliers at or below one default to two.
-// A positive maximum caps the delay before jitter is added. When random is nil,
+// delays default to 100ms, and multipliers that are not greater than one default to two.
+// A positive maximum caps the delay before jitter is added. Unrepresentable
+// delays saturate at the largest time.Duration. When random is nil,
 // jitter uses the current time; callers may inject it for deterministic tests.
 func ExponentialBackoff(attempt int, initial time.Duration, multiplier float64, maximum, jitter time.Duration, random func(time.Duration) time.Duration) time.Duration {
-	if attempt < 1 {
-		attempt = 1
+	result := initial
+	if result <= 0 {
+		result = 100 * time.Millisecond
 	}
 
-	base := initial
-	if base <= 0 {
-		base = time.Millisecond * 100
+	if attempt > 1 {
+		if multiplier <= 1 || math.IsNaN(multiplier) {
+			multiplier = 2
+		}
+		delay := float64(result) * math.Pow(multiplier, float64(attempt-1))
+		// Converting an out-of-range float can produce a negative duration,
+		// which retry policies interpret as no wait.
+		if delay >= float64(math.MaxInt64) {
+			result = math.MaxInt64
+		} else {
+			result = time.Duration(delay)
+		}
 	}
-
-	factor := multiplier
-	if factor <= 1 {
-		factor = 2
-	}
-
-	delay := float64(base) * math.Pow(factor, float64(attempt-1))
-	result := time.Duration(delay)
 	if maximum > 0 && result > maximum {
 		result = maximum
 	}
@@ -54,7 +57,11 @@ func ExponentialBackoff(attempt int, initial time.Duration, multiplier float64, 
 				return time.Duration(time.Now().UnixNano() % int64(max))
 			}
 		}
-		result += randFn(jitter)
+		extra := randFn(jitter)
+		if extra > math.MaxInt64-result {
+			return math.MaxInt64
+		}
+		result += extra
 	}
 	return result
 }

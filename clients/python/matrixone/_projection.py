@@ -131,14 +131,14 @@ def _projection_fields(sql, modes):
 
 
 def entity_columns(target, inspected, fields=None):
-    """Include same-table descendant fields without adding another FROM."""
+    """Include only descendant fields provided by the selected inheritance source."""
     mapper = inspected.mapper
     if fields is None:
         fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
     if mapper.polymorphic_on is not None:
         fields = fields.copy()
         for child in mapper.self_and_descendants:
-            if child is mapper or child.local_table is not mapper.local_table:
+            if child is mapper or child.concrete:
                 continue
             for prop in child.column_attrs:
                 if prop.key not in fields and prop not in fields and isinstance(prop.columns[0], Column):
@@ -229,6 +229,18 @@ class _Field(NamedTuple):
     result_key: Optional[str] = None
     entity: Optional[EntitySlot] = None
 
+    def source_expression(self, table, joins):
+        """A raw alias names the destination, never the decoder."""
+        if table is None or not self.reference or hasattr(self.expression, 'type'):
+            return self.expression
+        if (self.qualifier or joins) and not _root_qualifier(self.qualifier, table.name, joins):
+            return None
+        name = _unquote(self.reference)
+        if self.reference.startswith('"') or name.isdigit():
+            return None
+        matches = [col for col in table.columns if col.name.lower() == name.lower()]
+        return matches[0] if len(matches) == 1 else None
+
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
         if self.star:
@@ -260,11 +272,17 @@ class _Field(NamedTuple):
 def _raw_field(sql, expression):
     sql = _SELECT_OPTIONS.sub('', sql.strip())
     match = _COLUMN_REFERENCE.fullmatch(sql)
+    alias = None
+    if not match:
+        suffix = _ALIAS.search(sql)
+        if suffix:
+            alias = _unquote(suffix[1])
+            source = re.sub(r'(?i)\s+AS$', '', sql[:suffix.start()].rstrip())
+            match = _COLUMN_REFERENCE.fullmatch(source)
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
-        return _Field(expression, reference=match['name'], qualifier=qualifier)
-    alias = _ALIAS.search(sql)
-    return _Field(expression, alias=_unquote(alias[1]) if alias else None)
+        return _Field(expression, reference=match['name'], qualifier=qualifier, alias=alias)
+    return _Field(expression, alias=alias)
 
 
 def _fields(column):
@@ -487,7 +505,7 @@ class Projection:
             labels.append(name)
         return labels
 
-    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
+    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=(), slots=None):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
@@ -501,7 +519,8 @@ class Projection:
         folded = {}
         for name in declared:
             folded.setdefault(name.lower(), []).append(name)
-        slots = self.bind(names, [table])
+        if slots is None:
+            slots = self.bind(names, [table])
         if sources is not None and len(sources) != len(names):
             raise ValueError('Column origin metadata does not match projection width')
         attributes = []
