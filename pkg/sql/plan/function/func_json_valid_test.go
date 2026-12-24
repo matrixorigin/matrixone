@@ -1814,6 +1814,118 @@ func TestJsonArrayInsert(t *testing.T) {
 	}
 }
 
+func TestJsonArrayInsertValidationOrder(t *testing.T) {
+	// Empty path strings represent SQL NULL in this table.
+	for _, tc := range []struct {
+		name, doc string
+		nullDoc   bool
+		paths     []string
+		code      uint16
+		want      string
+	}{
+		{"invalid-terminal", "{}", false, []string{"$.a"}, 3165, ""},
+		{"root-terminal", "{}", false, []string{"$"}, 3165, ""},
+		{"terminal-before-null", "{}", false, []string{"$.a", ""}, 3165, ""},
+		{"invalid-doc-before-null", "not-json", false, []string{""}, 3141, ""},
+		{"invalid-doc-before-path", "not-json", false, []string{"$["}, 3141, ""},
+		{"malformed", "[1,2]", false, []string{"$["}, 3143, ""},
+		{"wildcard", "[1,2]", false, []string{"$[*]"}, 3149, ""},
+		{"recursive-wildcard", "[1,2]", false, []string{"$**[0]"}, 3149, ""},
+		{"range", "[1,2]", false, []string{"$[0 to 2]"}, 3149, ""},
+		{"valid-then-terminal-then-null", "[1,2]", false, []string{"$[0]", "$.a", ""}, 3165, ""},
+		{"valid-then-malformed-then-null", "[1,2]", false, []string{"$[0]", "$[", ""}, 3143, ""},
+		{"valid-then-wildcard-then-null", "[1,2]", false, []string{"$[0]", "$**[0]", ""}, 3149, ""},
+		{"valid-then-null", "[1,2]", false, []string{"$[0]", ""}, 0, ""},
+		{"null-before-terminal", "[1,2]", false, []string{"", "$.a"}, 0, ""},
+		{"valid-then-null-then-terminal", "[1,2]", false, []string{"$[0]", "", "$.a"}, 0, ""},
+		{"valid-then-null-then-malformed", "[1,2]", false, []string{"$[0]", "", "$["}, 0, ""},
+		{"null-doc-before-terminal", "", true, []string{"$.a"}, 0, ""},
+		{"null-doc-before-malformed", "", true, []string{"$["}, 0, ""},
+		{"null-doc-before-wildcard", "", true, []string{"$[*]"}, 0, ""},
+		{"sequential", "[1,2]", false, []string{"$[0]", "$[1]"}, 0, "[0, 1, 1, 2]"},
+	} {
+		for _, docType := range []types.Type{types.T_varchar.ToType(), types.T_json.ToType()} {
+			if docType.Oid == types.T_json && tc.doc == "not-json" {
+				continue
+			}
+			t.Run(tc.name+"/"+docType.String(), func(t *testing.T) {
+				doc := tc.doc
+				if docType.Oid == types.T_json && !tc.nullDoc {
+					doc = mustJsonBinaryString(t, doc)
+				}
+				inputs := []FunctionTestInput{NewFunctionTestInput(docType, []string{doc}, []bool{tc.nullDoc})}
+				for i, path := range tc.paths {
+					inputs = append(inputs,
+						NewFunctionTestInput(types.T_varchar.ToType(), []string{path}, []bool{path == ""}),
+						NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(i)}, nil))
+				}
+				proc := testutil.NewProcess(t)
+				fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), tc.code != 0, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
+				defer fc.Free()
+				require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+				err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, nil)
+				if tc.code != 0 {
+					var jsonErr *moerr.Error
+					require.ErrorAs(t, err, &jsonErr)
+					require.Equal(t, tc.code, jsonErr.MySQLCode())
+					state := "42000"
+					if tc.code == 3141 {
+						state = "22032"
+					}
+					require.Equal(t, state, jsonErr.SqlState())
+					return
+				}
+				require.NoError(t, err)
+				result := fc.GetResultVectorDirectly()
+				require.Equal(t, tc.want == "", result.IsNull(0))
+				if tc.want != "" {
+					require.Equal(t, tc.want, jsonVectorRowString(t, result, 0))
+				}
+			})
+		}
+	}
+}
+
+func TestJsonArrayInsertDepthBeforeNullPath(t *testing.T) {
+	depth := bytejson.JSONDocumentMaxNestingDepth + 1
+	proc := testutil.NewProcess(t)
+	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+	}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
+	defer fc.Free()
+	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+	err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, nil)
+	require.True(t, bytejson.IsJSONDocumentDepthError(err), "%v", err)
+}
+
+func TestJsonArrayInsertSelection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", "[1]"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"$[", "$[0]"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 2}, nil),
+	}
+	fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
+	defer fc.Free()
+	for _, selection := range []*FunctionSelectList{
+		{AnyNull: true, AllNull: true},
+		{AnyNull: true, SelectList: []bool{false, true}},
+	} {
+		require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+		require.NoError(t, fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, selection))
+		result := fc.GetResultVectorDirectly()
+		require.Equal(t, 2, result.Length())
+		require.True(t, result.IsNull(0))
+		if selection.AllNull {
+			require.True(t, result.IsNull(1))
+		} else {
+			require.Equal(t, "[2, 1]", jsonVectorRowString(t, result, 1))
+		}
+	}
+}
+
 func TestJsonArrayInsertCheckFn(t *testing.T) {
 	ctx := t.Context()
 	args := []types.Type{types.T_json.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()}

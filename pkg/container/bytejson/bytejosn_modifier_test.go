@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -318,6 +319,64 @@ func TestArrayInsert(t *testing.T) {
 			require.Equal(t, tc.want, mustMarshalByteJson(t, got))
 		})
 	}
+}
+
+func TestArrayInsertPathErrors(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		code uint16
+	}{
+		{"$", 3165},
+		{"$.a", 3165},
+		{"$[0].a", 3165},
+		{"$[*]", 3149},
+		{"$**[0]", 3149},
+		{"$.*", 3149},
+		{"$[0 to 2]", 3149},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			document := mustParseByteJson(t, `[1,2]`)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+			_, err = document.ArrayInsert(&path, func() (ByteJson, error) {
+				t.Fatal("invalid path evaluated its value")
+				return Null, nil
+			})
+			var pathErr *moerr.Error
+			require.ErrorAs(t, err, &pathErr)
+			require.Equal(t, tc.code, pathErr.MySQLCode())
+			require.Equal(t, "42000", pathErr.SqlState())
+			_, err = document.Modify([]*Path{&path}, []ByteJson{Null}, JsonModifyArrayInsert)
+			require.ErrorAs(t, err, &pathErr)
+			require.Equal(t, tc.code, pathErr.MySQLCode())
+		})
+	}
+}
+
+func TestArrayInsertValueEvaluation(t *testing.T) {
+	document := mustParseByteJson(t, `{"a":[],"b":1}`)
+	for _, pathString := range []string{"$.missing[0]", "$.b[0]"} {
+		t.Run(pathString, func(t *testing.T) {
+			path, err := ParseJsonPath(pathString)
+			require.NoError(t, err)
+			got, err := document.ArrayInsert(&path, func() (ByteJson, error) {
+				t.Fatal("missing or non-array parent evaluated its value")
+				return Null, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, document, got)
+		})
+	}
+	path, err := ParseJsonPath("$.a[0]")
+	require.NoError(t, err)
+	valueErr := moerr.NewInvalidInputNoCtx("invalid value")
+	_, err = document.ArrayInsert(&path, func() (ByteJson, error) { return Null, valueErr })
+	require.Same(t, valueErr, err)
+	_, err = document.ArrayInsert(nil, func() (ByteJson, error) {
+		t.Fatal("nil path evaluated its value")
+		return Null, nil
+	})
+	require.Error(t, err)
 }
 
 func TestArrayInsertRejectsTooDeepResult(t *testing.T) {

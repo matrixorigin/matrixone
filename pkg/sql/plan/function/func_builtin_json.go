@@ -979,21 +979,6 @@ func computeStringJsonArrayAppend(json []byte, paths []*bytejson.Path, newVal []
 	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayAppend)
 }
 
-func computeJsonArrayInsert(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	return types.DecodeJson(json).Modify(paths, newVal, bytejson.JsonModifyArrayInsert)
-}
-
-func computeStringJsonArrayInsert(ctx context.Context, json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		if bytejson.IsJSONDocumentDepthError(err) {
-			return bytejson.Null, err
-		}
-		return bytejson.Null, moerr.NewInvalidJSONTextInParam(ctx, 1, "json_array_insert")
-	}
-	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayInsert)
-}
-
 func computeJsonRemove(json []byte, paths []*bytejson.Path) (bytejson.ByteJson, error) {
 	bj := types.DecodeJson(json)
 	return bj.Remove(paths)
@@ -1532,7 +1517,72 @@ func (op *opBuiltInJsonSet) buildJsonArrayAppend(parameters []*vector.Vector, re
 }
 
 func (op *opBuiltInJsonSet) buildJsonArrayInsert(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.buildJsonFunction(parameters, result, proc, length, selectList, bytejson.JsonModifyArrayInsert)
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if selectList.IgnoreAllRow() {
+		for i := 0; i < length; i++ {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	jsonWrapper := vector.GenerateFunctionStrParameter(parameters[0])
+
+rowLoop:
+	for i := uint64(0); i < uint64(length); i++ {
+		if selectList.Contains(i) {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+		jsonBytes, isNull := jsonWrapper.GetStrValue(i)
+		if isNull {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Validate the document before looking at any path. Each pair is then
+		// evaluated against the result of the preceding pair.
+		var document bytejson.ByteJson
+		var err error
+		if parameters[0].GetType().Oid == types.T_json {
+			document = types.DecodeJson(jsonBytes)
+		} else {
+			document, err = types.ParseSliceToByteJsonWithDepthLimit(jsonBytes, bytejson.JSONDocumentMaxNestingDepth)
+			if err != nil {
+				if bytejson.IsJSONDocumentDepthError(err) {
+					return err
+				}
+				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_array_insert")
+			}
+		}
+		for j := 1; j < len(parameters); j += 2 {
+			pathBytes, isNull := vector.GenerateFunctionStrParameter(parameters[j]).GetStrValue(i)
+			if isNull {
+				if err := rs.AppendBytes(nil, true); err != nil {
+					return err
+				}
+				continue rowLoop
+			}
+			path, err := types.ParseStringToPath(string(pathBytes))
+			if err != nil {
+				return moerr.NewInvalidJSONPath(proc.Ctx)
+			}
+			document, err = document.ArrayInsert(&path, func() (bytejson.ByteJson, error) {
+				return op.buildJsonModifyValue(proc, parameters[j+1], int(i), bytejson.JsonModifyArrayInsert)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if err := rs.AppendByteJson(document, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (op *opBuiltInJsonRemove) buildJsonRemove(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -1813,19 +1863,11 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 		} else {
 			fn = computeStringJsonArrayAppend
 		}
-	case bytejson.JsonModifyArrayInsert:
-		if jsonVec.GetType().Oid == types.T_json {
-			fn = computeJsonArrayInsert
-		} else {
-			fn = func(document []byte, paths []*bytejson.Path, values []bytejson.ByteJson) (bytejson.ByteJson, error) {
-				return computeStringJsonArrayInsert(proc.Ctx, document, paths, values)
-			}
-		}
 	default:
 		return moerr.NewInvalidInput(proc.Ctx, "invalid json function type")
 	}
 
-	isArrayModifier := jsonFuncType == bytejson.JsonModifyArrayAppend || jsonFuncType == bytejson.JsonModifyArrayInsert
+	isArrayModifier := jsonFuncType == bytejson.JsonModifyArrayAppend
 
 rowLoop:
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1909,8 +1951,6 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 		return "json_replace"
 	case bytejson.JsonModifyArrayAppend:
 		return "json_array_append"
-	case bytejson.JsonModifyArrayInsert:
-		return "json_array_insert"
 	default:
 		return "json_modify"
 	}

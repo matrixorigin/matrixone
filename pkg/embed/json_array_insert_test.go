@@ -101,7 +101,14 @@ func TestJSONArrayInsert(t *testing.T) {
 			{"no-object-autowrap", `JSON_ARRAY_INSERT('{"a":[]}', '$[last].a[0]', 1)`, `{"a": []}`, false},
 			{"sql-null-value", `JSON_ARRAY_INSERT('[1]', '$[0]', 2, '$[1]', NULL)`, `[2, null, 1]`, false},
 			{"sql-null-doc", `JSON_ARRAY_INSERT(NULL, '$[0]', 1)`, "", true},
-			{"sql-null-path", `JSON_ARRAY_INSERT('[1]', '$[0]', 2, NULL, 3)`, "", true},
+			{"null-doc-invalid-terminal", `JSON_ARRAY_INSERT(NULL, '$.a', 1)`, "", true},
+			{"null-doc-malformed-path", `JSON_ARRAY_INSERT(NULL, '$[', 1)`, "", true},
+			{"null-doc-wildcard", `JSON_ARRAY_INSERT(NULL, '$[*]', 1)`, "", true},
+			{"sql-null-path", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, NULL, 9)`, "", true},
+			{"null-path-before-terminal", `JSON_ARRAY_INSERT('[1,2]', NULL, 9, '$.a', 1)`, "", true},
+			{"valid-pair-null-before-terminal", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, NULL, 9, '$.a', 1)`, "", true},
+			{"null-path-before-malformed", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, NULL, 9, '$[', 1)`, "", true},
+			{"null-path-before-wildcard", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, NULL, 9, '$**[0]', 1)`, "", true},
 			{"json-null-doc", `JSON_ARRAY_INSERT(CAST('null' AS JSON), '$[0]', 1)`, "null", false},
 			{"append-control", `JSON_ARRAY_APPEND('[]', '$', NULL, '$', 3)`, `[null, 3]`, false},
 		} {
@@ -117,9 +124,20 @@ func TestJSONArrayInsert(t *testing.T) {
 			state      string
 		}{
 			{"wildcard", `JSON_ARRAY_INSERT('[]', '$[*]', NULL)`, 3149, "42000"},
+			{"recursive-wildcard", `JSON_ARRAY_INSERT('[]', '$**[0]', 1)`, 3149, "42000"},
+			{"member-wildcard", `JSON_ARRAY_INSERT('{}', '$.*', 1)`, 3149, "42000"},
 			{"range", `JSON_ARRAY_INSERT('[]', '$[0 to 2]', NULL)`, 3149, "42000"},
-			{"malformed-path", `JSON_ARRAY_INSERT('[]', '$[', NULL)`, 3143, "42000"},
-			{"invalid-terminal", `JSON_ARRAY_INSERT('{}', '$.a', NULL)`, 3143, "42000"},
+			{"malformed-path", `JSON_ARRAY_INSERT('[1,2]', '$[', 1)`, 3143, "42000"},
+			{"invalid-terminal", `JSON_ARRAY_INSERT('{}', '$.a', 1)`, 3165, "42000"},
+			{"invalid-root-terminal", `JSON_ARRAY_INSERT('{}', '$', NULL)`, 3165, "42000"},
+			{"invalid-terminal-before-null", `JSON_ARRAY_INSERT('{}', '$.a', 1, NULL, 2)`, 3165, "42000"},
+			{"valid-pair-invalid-terminal-before-null", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, '$.a', 1, NULL, 2)`, 3165, "42000"},
+			{"malformed-before-null", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, '$[', 1, NULL, 2)`, 3143, "42000"},
+			{"wildcard-before-null", `JSON_ARRAY_INSERT('[1,2]', '$[0]', 0, '$**[0]', 1, NULL, 2)`, 3149, "42000"},
+			{"invalid-document-before-null", `JSON_ARRAY_INSERT('not-json', NULL, 1)`, 3141, "22032"},
+			{"invalid-document-before-malformed", `JSON_ARRAY_INSERT('not-json', '$[', 1)`, 3141, "22032"},
+			{"invalid-document-before-terminal", `JSON_ARRAY_INSERT('not-json', '$.a', 1)`, 3141, "22032"},
+			{"invalid-document-before-wildcard", `JSON_ARRAY_INSERT('not-json', '$[*]', 1)`, 3141, "22032"},
 			{"invalid-document", `JSON_ARRAY_INSERT('not-json', '$[0]', NULL)`, 3141, "22032"},
 			{"insufficient-arguments", `JSON_ARRAY_INSERT('[]')`, 1582, "42000"},
 			{"unpaired-argument", `JSON_ARRAY_INSERT('[]', '$[0]', 1, '$[0]')`, 1582, "42000"},
@@ -131,6 +149,9 @@ func TestJSONArrayInsert(t *testing.T) {
 				require.ErrorAs(t, err, &mysqlErr)
 				require.Equal(t, tc.code, mysqlErr.Number, mysqlErr.Message)
 				require.Equal(t, tc.state, string(mysqlErr.SQLState[:]))
+				if tc.code == 3165 {
+					require.Equal(t, "A path expression is not a path to a cell in an array.", mysqlErr.Message)
+				}
 			})
 		}
 

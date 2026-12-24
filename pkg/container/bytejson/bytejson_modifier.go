@@ -107,14 +107,17 @@ func (bm *bytejsonModifier) arrayAppend(path *Path, newBj ByteJson) (ByteJson, e
 	return result, nil
 }
 
-func (bm *bytejsonModifier) arrayInsert(path *Path, newBj ByteJson) (ByteJson, error) {
-	if path.empty() {
-		return Null, moerr.NewInvalidJSONPath(moerr.Context())
+func (bm *bytejsonModifier) arrayInsert(path *Path, value func() (ByteJson, error)) (ByteJson, error) {
+	if path == nil {
+		return Null, moerr.NewInvalidInputNoCtx("path expression is not simple")
+	}
+	if !path.IsSimple() {
+		return Null, moerr.NewInvalidJSONPathWildcard(moerr.Context())
+	}
+	if path.empty() || path.paths[len(path.paths)-1].tp != subPathIdx {
+		return Null, moerr.NewInvalidJSONPathArrayCell(moerr.Context())
 	}
 	parentPath, cell := path.popOneSubPath()
-	if cell.tp != subPathIdx {
-		return Null, moerr.NewInvalidJSONPath(moerr.Context())
-	}
 
 	// An intermediate index must traverse an actual array.
 	parent, exists := bm.bj.querySimpleExistWithWrapping(&parentPath, false, false)
@@ -122,6 +125,10 @@ func (bm *bytejsonModifier) arrayInsert(path *Path, newBj ByteJson) (ByteJson, e
 		return bm.bj, nil
 	}
 
+	newBj, err := value()
+	if err != nil {
+		return Null, err
+	}
 	count := parent.GetElemCnt()
 	index, _, _ := cell.idx.genIndex(count)
 	// Forward overflow appends and reverse underflow inserts at the head.
