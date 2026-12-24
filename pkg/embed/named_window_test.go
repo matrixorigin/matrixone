@@ -633,5 +633,92 @@ func TestNamedWindowClauses(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "use "+dbName)
 			require.NoError(t, err)
 		})
+
+		t.Run("r4_sibling_window_error_preservation", func(t *testing.T) {
+			requireSubMySQLError := func(t *testing.T, query string, wantCode uint16, wantSubstr string) {
+				t.Helper()
+				_, err := conn.ExecContext(ctx, query)
+				require.Error(t, err, "expected error for: %s", query)
+				var myErr *mysql.MySQLError
+				require.True(t, errors.As(err, &myErr), "expected *mysql.MySQLError, got %T: %v", err, err)
+				require.Equal(t, wantCode, myErr.Number, "unexpected MySQL error code for %s: %v", query, err)
+				require.Equal(t, [5]byte{'H', 'Y', '0', '0', '0'}, myErr.SQLState, "unexpected SQLSTATE for %s: %v", query, err)
+				if wantSubstr != "" {
+					require.Contains(t, myErr.Message, wantSubstr)
+				}
+			}
+
+			t.Run("missing_first_sibling", func(t *testing.T) {
+				requireSubMySQLError(
+					t,
+					"select sum(v) over missing + sum(v) over w from events window w as ()",
+					3579,
+					"Window name 'missing' is not defined.",
+				)
+			})
+
+			t.Run("valid_first_sibling", func(t *testing.T) {
+				requireSubMySQLError(
+					t,
+					"select sum(v) over w + sum(v) over missing from events window w as ()",
+					3579,
+					"Window name 'missing' is not defined.",
+				)
+			})
+
+			t.Run("valid_pair_control", func(t *testing.T) {
+				got := queryIntRows(`
+					select id, sum(v) over w + sum(v) over w as doubled
+					from events
+					window w as (partition by grp)
+					order by id`)
+				require.Equal(t, [][]sql.NullInt64{
+					ints(1, 120),
+					ints(2, 120),
+					ints(3, 120),
+					ints(4, 30),
+					ints(5, 30),
+				}, got)
+			})
+
+			t.Run("sibling_error_shapes", func(t *testing.T) {
+				requireSubMySQLError(
+					t,
+					"select id from events window w as () order by sum(v) over missing + sum(v) over w",
+					3579,
+					"Window name 'missing' is not defined.",
+				)
+				requireSubMySQLError(
+					t,
+					"select case when sum(v) over missing > 0 then sum(v) over w else 0 end from events window w as ()",
+					3579,
+					"Window name 'missing' is not defined.",
+				)
+				requireSubMySQLError(
+					t,
+					"select coalesce(sum(v) over missing, sum(v) over w) from events window w as ()",
+					3579,
+					"Window name 'missing' is not defined.",
+				)
+				requireSubMySQLError(
+					t,
+					"select sum(v) over missing_a + sum(v) over missing_b from events window w as ()",
+					3579,
+					"Window name 'missing_a' is not defined.",
+				)
+				requireSubMySQLError(
+					t,
+					"select sum(v) over (w partition by grp) + sum(v) over w from events window w as ()",
+					3581,
+					"cannot define partitioning",
+				)
+				requireSubMySQLError(
+					t,
+					"select sum(v) over missing + sum(v) over w1 from events window w1 as (w2), w2 as (w1)",
+					3580,
+					"circularity",
+				)
+			})
+		})
 	})
 }

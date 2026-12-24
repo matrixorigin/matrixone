@@ -56,6 +56,9 @@ func validateQueryBlockWindowCount(ctx context.Context, clause *tree.SelectClaus
 			return
 		}
 		walkGroupingSetOrderByExpr(expr, func(candidate tree.Expr) bool {
+			if count > maxWindowsPerQueryBlock {
+				return false
+			}
 			if _, subquery := candidate.(*tree.Subquery); subquery {
 				return false
 			}
@@ -506,6 +509,9 @@ func expandNamedWindowReferences(
 
 	var expandErr error
 	expand := func(expr tree.Expr) bool {
+		if expandErr != nil {
+			return false
+		}
 		if _, subquery := expr.(*tree.Subquery); subquery {
 			return false
 		}
@@ -513,8 +519,13 @@ func expandNamedWindowReferences(
 		if !ok || function.WindowSpec == nil || function.WindowSpec.RefName == nil {
 			return true
 		}
-		function.WindowSpec, expandErr = resolveWindowSpecReference(ctx, function.WindowSpec, namedWindows)
-		return expandErr == nil
+		resolved, err := resolveWindowSpecReference(ctx, function.WindowSpec, namedWindows)
+		if err != nil {
+			expandErr = err
+			return false
+		}
+		function.WindowSpec = resolved
+		return true
 	}
 	walk := func(expr tree.Expr) {
 		if expr != nil && expandErr == nil {
