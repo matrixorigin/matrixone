@@ -148,4 +148,70 @@ select id, tag from cs where match(body) against('fox') and tag like 'Act%' orde
 ➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
 1  ¦  Active
 drop table cs;
+set ft2_relevancy_algorithm = 'BM25';
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808  𝄀
+2  ¦  20  ¦  0.022626122  𝄀
+3  ¦  30  ¦  0.01986363  𝄀
+6  ¦  60  ¦  0.01986363
+explain select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 2  𝄀
+        ->  Sort  𝄀
+              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+              ->  Table Function on fulltext2_search  𝄀
+                    Limit: 2
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808
+explain select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 1, Offset: 1  𝄀
+        ->  Sort  𝄀
+              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on fulltext2_covered.docs  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Table Function on fulltext2_search  𝄀
+                          Limit: 2
+select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+4  ¦  tech  ¦  0.031781808
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id desc limit 4;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808  𝄀
+2  ¦  20  ¦  0.022626122  𝄀
+6  ¦  60  ¦  0.01986363
+select id, category, match(body) against('fox') as score from docs where match(body) against('fox') and category = 'food' order by score desc limit 1;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+2  ¦  food  ¦  0.022626122
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) and match(body) against('fox quick' in boolean mode) < 0.1 order by score desc limit 1;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+4  ¦  40  ¦  0.031781808
+select id, match(body) against('fox') as score from docs where match(body) against('fox') order by score desc limit 0;
+➤ id[-5,64,0]  ¦  score[7,5,0]
+prepare ft_page from 'select id, category, match(body) against(''fox quick'' in boolean mode) as score from docs where match(body) against(''fox quick'' in boolean mode) order by score desc limit ?';
+set @k = 1;
+execute ft_page using @k;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+1  ¦  tech  ¦  0.77938443
+set @k = 2;
+execute ft_page using @k;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+1  ¦  tech  ¦  0.77938443  𝄀
+4  ¦  tech  ¦  0.031781808
+deallocate prepare ft_page;
 drop database fulltext2_covered;

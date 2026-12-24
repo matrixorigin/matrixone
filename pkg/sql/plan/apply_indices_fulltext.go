@@ -868,6 +868,66 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	return joinnodeID, ret_filter_node_ids, ret_proj_node_ids, served, nil
 }
 
+// pushFulltext2ScoreLimit handles the explicit SQL sort above the projection.
+// Before rewriting, this was SORT -> PROJECT -> a single indexed table scan.
+// A secondary key can change which ties survive the cutoff.
+// The fulltext rewrite inserts its own relevance sort and, for an uncovered
+// projection, a PK lookup. Only that lookup can stand between us and the TVF.
+// As with implicit LIMIT, a stale index entry removed by the lookup may leave
+// a short page until the fulltext cache refreshes.
+func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
+	if builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(scan.FilterList) != 0 || len(sort.FilterList) != 0 || sort.RankOption != nil ||
+		len(sort.OrderBy) != 1 || sort.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return
+	}
+	project := builder.qry.Nodes[sort.Children[0]]
+	key := sort.OrderBy[0].GetExpr().GetCol()
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.BindingTags) != 1 || key == nil || key.RelPos != project.BindingTags[0] ||
+		key.ColPos < 0 || int(key.ColPos) >= len(project.ProjectList) {
+		return
+	}
+	clearPath := func(n *plan.Node) bool {
+		return n.Limit == nil && n.Offset == nil && n.RankOption == nil && len(n.FilterList) == 0
+	}
+	inner := builder.qry.Nodes[project.Children[0]]
+	if !clearPath(project) || !clearPath(inner) || inner.NodeType != plan.Node_SORT ||
+		len(inner.Children) != 1 || len(inner.OrderBy) != 1 || inner.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return
+	}
+	search := builder.qry.Nodes[inner.Children[0]]
+	if search.NodeType == plan.Node_JOIN {
+		if !clearPath(search) || search.JoinType != plan.Node_INNER || len(search.Children) != 2 ||
+			search.Children[0] != scan.NodeId || !clearPath(scan) {
+			return
+		}
+		search = builder.qry.Nodes[search.Children[1]]
+	}
+	// Argument 4 is a score range. Its SQL recheck needs the full stream.
+	if search.NodeType != plan.Node_FUNCTION_SCAN || search.TableDef.GetTblFunc().GetName() != fulltext2_search_func_name ||
+		!clearPath(search) || len(search.BindingTags) != 1 || len(search.TblFuncExprList) > 4 {
+		return
+	}
+	isScore := func(expr *plan.Expr) bool {
+		col := expr.GetCol()
+		return col != nil && col.RelPos == search.BindingTags[0] && col.ColPos == 1
+	}
+	if !isScore(project.ProjectList[key.ColPos]) || !isScore(inner.OrderBy[0].Expr) {
+		return
+	}
+	bound, ok := buildCandidateLimit(sort.Limit, sort.Offset)
+	if !ok {
+		return
+	}
+	// The TVF clamps K to MaxInt32. A prepared LIMIT may exceed it at
+	// execution, so only bound pages we can prove fit at planning time.
+	if k, literal := getLiteralUint64(bound); !literal || k > math.MaxInt32 {
+		return
+	}
+	search.Limit = bound
+}
+
 func (builder *QueryBuilder) buildFullTextCandidateLimit(
 	scanNode *plan.Node,
 	wrappedMatchFilters []*plan.Expr,

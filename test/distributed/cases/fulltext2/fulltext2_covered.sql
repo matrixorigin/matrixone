@@ -105,4 +105,27 @@ select id, tag from cs where match(body) against('fox') and tag = 'active' order
 select id, tag from cs where match(body) against('fox') and tag like 'Act%' order by match(body) against('fox') desc, id; -- only id 1
 drop table cs;
 
+-- Compare both score pages against the complete ranking, including exact FLOAT scores.
+set ft2_relevancy_algorithm = 'BM25';
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id;
+-- Covered search keeps two candidates. The SQL sort still owns the page.
+explain select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+-- The PK lookup needs LIMIT + OFFSET candidates, with OFFSET applied only once.
+explain select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+-- The fourth score ties. Only the secondary key selects id 6 over id 3.
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id desc limit 4;
+-- Residual and score-range checks must run before truncation.
+select id, category, match(body) against('fox') as score from docs where match(body) against('fox') and category = 'food' order by score desc limit 1;
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) and match(body) against('fox quick' in boolean mode) < 0.1 order by score desc limit 1;
+select id, match(body) against('fox') as score from docs where match(body) against('fox') order by score desc limit 0;
+-- Rebind the same prepared statement with different page sizes.
+prepare ft_page from 'select id, category, match(body) against(''fox quick'' in boolean mode) as score from docs where match(body) against(''fox quick'' in boolean mode) order by score desc limit ?';
+set @k = 1;
+execute ft_page using @k;
+set @k = 2;
+execute ft_page using @k;
+deallocate prepare ft_page;
+
 drop database fulltext2_covered;
