@@ -253,6 +253,17 @@ func (e *failingLockMetaExpression) Eval(p *process.Process, b []*batch.Batch, s
 	return e.ExpressionExecutor.Eval(p, b, s)
 }
 
+func TestLockMetaQuotedNames(t *testing.T) {
+	const account = uint32(7)
+	l, p, e, _, _ := newLockMetaTestOwner(t, account)
+	l.appendMetaTables(&plan.ObjectRef{SchemaName: "sales west", ObjName: "docs"})
+	l.appendMetaTables(&plan.ObjectRef{SchemaName: "sales", ObjName: "west docs"})
+	l.appendMetaTables(&plan.ObjectRef{SchemaName: "sales west", ObjName: "docs"})
+	require.NoError(t, l.doLock(e, p))
+	require.Equal(t, [][]interface{}{{account, "sales", "west docs"}, {account, "sales west", "docs"}}, unpackLockMetaKeys(t, l.lockTableVec))
+	require.Equal(t, [][]interface{}{{account, "sales"}, {account, "sales west"}}, unpackLockMetaKeys(t, l.lockDbVec))
+}
+
 func TestLockMetaKeyReuseAndFailure(t *testing.T) {
 	for _, account := range []uint32{0, 7} {
 		t.Run(fmt.Sprint(account), func(t *testing.T) {

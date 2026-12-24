@@ -959,7 +959,10 @@ func TestMarkInsertTableScansNotLockMetaDoesNotMutateWriteTarget(t *testing.T) {
 	c.appendMetaTables(write.UpdateCtxList[1].ObjRef)
 	c.appendMetaTables(sourceScan.ObjRef)
 	c.appendMetaTables(write.UpdateCtxList[0].ObjRef)
-	require.Equal(t, map[string]struct{}{"db target": {}, "db __mo_index_unique_target": {}}, c.lockMeta.metaTables)
+	require.Equal(t, map[metaTableKey]struct{}{
+		{database: "db", table: "target"}:                   {},
+		{database: "db", table: "__mo_index_unique_target"}: {},
+	}, c.lockMeta.metaTables)
 }
 
 func newFoundRowsTestCompile(t *testing.T) *Compile {

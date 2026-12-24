@@ -16,12 +16,16 @@ package issues
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,21 +39,49 @@ func TestIssue35978StaleFullTextPlan(t *testing.T) {
 		defer ddl.Close()
 		ddl.SetMaxOpenConns(1)
 		database := testutils.GetDatabaseName(t)
+		quotedName := strings.ToLower(database) + " west"
+		quoted := "`" + quotedName + "`"
 		execSQLRequire(t, ctx, ddl, "create database "+database)
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
 			execSQLMaybe(t, cleanup, ddl, "drop database if exists "+database)
 		}()
+		// The MySQL frontend rejects spaces in CREATE/DROP DATABASE. Seed the
+		// catalog through the internal executor and use real client sessions
+		// for all table operations, including the concurrent index creation.
+		cn, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		testutils.ExecSQL(t, "mo_catalog", cn, "create database "+quoted)
+		defer func() {
+			// The internal DROP DATABASE planner does not implement IsPublishing.
+			cleanup, stop := context.WithTimeout(defines.AttachAccountId(context.Background(), 0), 30*time.Second)
+			defer stop()
+			syncAuthenticatedClusterCommit(t, cleanup, cluster)
+			var remaining int
+			require.NoError(t, reader.QueryRowContext(cleanup,
+				"select count(*) from mo_catalog.mo_tables where reldatabase = ?", quotedName).Scan(&remaining))
+			require.Zero(t, remaining, "table drops must be visible before database cleanup")
+			svc := cn.RawService().(cnservice.Service)
+			require.NoError(t, svc.GetSQLExecutor().ExecTxn(cleanup, func(tx executor.TxnExecutor) error {
+				return svc.GetEngine().Delete(cleanup, quotedName, tx.Txn())
+			}, executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied()))
+			syncAuthenticatedClusterCommit(t, cleanup, cluster)
+			require.NoError(t, reader.QueryRowContext(cleanup,
+				"select count(*) from mo_catalog.mo_database where datname = ?", quotedName).Scan(&remaining))
+			require.Zero(t, remaining, "quoted database must be removed")
+		}()
 		execSQLRequire(t, ctx, ddl, "set experimental_fulltext2_index=1")
-		for _, tc := range []struct{ name, clause string }{
-			{"filter", " where match(body) against('needle')"},
-			{"ordering", " order by match(body) against('needle') desc, id"},
+		for _, tc := range []struct{ name, db, clause string }{
+			{"quoted", quoted, " where match(body) against('needle')"},
+			{"filter", database, " where match(body) against('needle')"},
+			{"ordering", database, " order by match(body) against('needle') desc, id"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				table := database + ".docs_" + tc.name
+				table := tc.db + ".docs_" + tc.name
 				execSQLRequire(t, ctx, ddl, "create table "+table+" (id bigint primary key, body text)")
 				execSQLRequire(t, ctx, ddl, "insert into "+table+" values (1,'haystack'), (2,'needle')")
+				defer execSQLRequire(t, ctx, ddl, "drop table "+table)
 				issue289WaitForTable(t, ctx, reader, table, 2)
 				query := "select id from " + table + tc.clause
 				var id int
