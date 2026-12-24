@@ -182,25 +182,28 @@ func sqlEqualityCompatibleScanUniqueKeys(tableDef *pbplan.TableDef) []scanUnique
 		return proofs
 	}
 	for _, index := range tableDef.Indexes {
-		positions, ok := sqlEqualityCompatibleUniqueIndexColumnPositions(tableDef, index)
-		if !ok {
-			continue
-		}
-		notNull := true
-		for _, pos := range positions {
-			col := tableDef.Cols[pos]
-			if col.Default.NullAbility || !col.Typ.NotNullable {
-				notNull = false
-				break
-			}
-		}
-		if notNull {
-			proofs = append(proofs, scanUniqueKeyProof{
-				columnPositions: positions,
-			})
+		positions, ok := sqlEqualityCompatibleNonNullUniqueIndexColumnPositions(tableDef, index)
+		if ok {
+			proofs = append(proofs, scanUniqueKeyProof{columnPositions: positions})
 		}
 	}
 	return proofs
+}
+
+func sqlEqualityCompatibleNonNullUniqueIndexColumnPositions(
+	tableDef *pbplan.TableDef, index *pbplan.IndexDef,
+) ([]int32, bool) {
+	positions, ok := sqlEqualityCompatibleUniqueIndexColumnPositions(tableDef, index)
+	if !ok {
+		return nil, false
+	}
+	for _, pos := range positions {
+		col := tableDef.Cols[pos]
+		if col.Default.NullAbility || !col.Typ.NotNullable {
+			return nil, false
+		}
+	}
+	return positions, true
 }
 
 func primaryKeyColumnTypeSupportsSQLEqualityProof(typ pbplan.Type) bool {

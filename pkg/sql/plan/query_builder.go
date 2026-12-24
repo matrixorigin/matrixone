@@ -4656,6 +4656,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		return query, nil
 	}
 	builder.rewriteGroupedExtremumHaving()
+	if standaloneSelect && len(builder.qry.Steps) == 1 {
+		builder.rewriteGroupedAnyValueHaving(builder.qry.Steps[0])
+	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4681,6 +4684,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
+		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
 		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
@@ -10698,6 +10704,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
+		}
+		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
+			ctx.recordGroupedAnyValueHaving(expandedSelectClause.GroupBy, astHaving)
 		}
 		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
 			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)
