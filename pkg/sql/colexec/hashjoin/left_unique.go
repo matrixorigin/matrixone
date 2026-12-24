@@ -15,6 +15,7 @@
 package hashjoin
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -26,8 +27,8 @@ import (
 // (appendOutputRow) copies such output one value per row and column; this
 // path copies it in batches instead, with the same rows, order and result
 // batch boundaries:
-//   - build columns take one gather per Find chunk (UnionFromSourcesOrNull),
-//     in which a row without a match is a NullSource entry;
+//   - build columns take one UnionRowsFrom per Find chunk, in which a row
+//     without a match reads a one-row NULL vector;
 //   - fixed-width probe columns take one range copy per result batch, in
 //     finishLeftUniqueBatch;
 //   - string probe columns take one range copy per Find chunk, as in
@@ -94,64 +95,92 @@ func (ctr *container) appendLeftUniqueChunk(hashJoin *HashJoin, resMP *mpool.MPo
 
 // leftUniqueGatherRows is the fewest rows that take a batch copy: a probe
 // call with fewer rows left keeps the row path, and a smaller chunk takes the
-// row path's appends for its build values (as in appendBuildPayloadRows),
-// because a gather has a setup cost per column.
+// row path's appends for its build values, because a gather has a setup cost
+// per column.
 const leftUniqueGatherRows = 8
 
 // appendLeftUniqueBuildRows appends the build values of count probe rows:
-// the row of each match, NULL for a row without one.
+// the row of each match, NULL for a row without one. Each build column takes
+// one UnionRowsFrom over the build vectors of the rows, with a one-row NULL
+// vector for a row without a match: its work grows with the rows of the
+// chunk alone, not with the number of build batches.
 func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool.MPool, count int) error {
 	if !hashJoin.NeedBuildBatches() {
 		return nil
 	}
 	batches, rows := &hashJoin.uniqueLeftRows, &hashJoin.uniqueRightRows
+	matched := 0
 	for i := range count {
 		pos := ctr.vsIdx + i
 		if ctr.zvs[pos] != 0 && ctr.vs[pos] != 0 {
 			batches[i], rows[i] = ctr.locateBuildRow(int64(ctr.vs[pos] - 1))
+			matched++
 			continue
 		}
-		batches[i], rows[i] = vector.NullSource, 0
+		batches[i], rows[i] = -1, 0
 	}
-	// A gather reads a column index over every build batch, which the first
-	// request builds per join map. Build values are appended row by row until
-	// those appends reach the number of build batches, so that the index costs
-	// at most what they did; then every chunk of enough rows gathers.
-	gather := count >= leftUniqueGatherRows &&
-		(ctr.leftUniqueGathers || ctr.leftUniqueRowAppends >= len(ctr.rightBats))
-	if gather {
-		ctr.leftUniqueGathers = true
-	} else {
-		ctr.leftUniqueRowAppends += count
-	}
+	var srcs [hashmap.UnitLimit]*vector.Vector
 	for j, rp := range hashJoin.ResultCols {
 		if rp.Rel != 1 {
 			continue
 		}
 		dst := ctr.resBat.Vecs[j]
-		if gather {
-			if sources := ctr.mp.ColumnSources(int(rp.Pos)); sources != nil {
-				if err := dst.UnionFromSourcesOrNull(sources, batches[:count], rows[:count], resMP); err != nil {
+		if count < leftUniqueGatherRows {
+			// The row path's appends.
+			for i := range count {
+				var err error
+				if batches[i] < 0 {
+					err = dst.UnionNull(resMP)
+				} else {
+					err = dst.UnionOne(ctr.rightBats[batches[i]].Vecs[rp.Pos], rows[i], resMP)
+				}
+				if err != nil {
 					return err
 				}
-				continue
 			}
+			continue
 		}
-		// A small chunk, a join map whose index would not pay off yet, or a
-		// constant or DICT build column: the row path's appends.
-		for i := range count {
-			var err error
-			if batches[i] == vector.NullSource {
-				err = dst.UnionNull(resMP)
-			} else {
-				err = dst.UnionOne(ctr.rightBats[batches[i]].Vecs[rp.Pos], rows[i], resMP)
-			}
-			if err != nil {
+		null, err := ctr.leftUniqueNull(hashJoin, j, rp.Pos, resMP)
+		if err != nil {
+			return err
+		}
+		if matched == 0 {
+			if err := dst.UnionMulti(null, 0, count, resMP); err != nil {
 				return err
 			}
+			continue
+		}
+		for i := range count {
+			if batches[i] < 0 {
+				srcs[i], rows[i] = null, 0
+			} else {
+				srcs[i] = ctr.rightBats[batches[i]].Vecs[rp.Pos]
+			}
+		}
+		if err := dst.UnionRowsFrom(srcs[:count], rows[:count], resMP); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// leftUniqueNull returns the one-row NULL vector of result column j, a build
+// column of type RightTypes[pos], made on first use and freed with the
+// result batch.
+func (ctr *container) leftUniqueNull(hashJoin *HashJoin, j int, pos int32, resMP *mpool.MPool) (*vector.Vector, error) {
+	if ctr.leftUniqueNulls == nil {
+		ctr.leftUniqueNulls = make([]*vector.Vector, len(hashJoin.ResultCols))
+	}
+	if null := ctr.leftUniqueNulls[j]; null != nil {
+		return null, nil
+	}
+	null := vector.NewVec(hashJoin.RightTypes[pos], resMP)
+	if err := null.UnionNull(resMP); err != nil {
+		null.Free(resMP)
+		return nil, err
+	}
+	ctr.leftUniqueNulls[j] = null
+	return null, nil
 }
 
 // finishLeftUniqueBatch copies the fixed-width probe columns of the result

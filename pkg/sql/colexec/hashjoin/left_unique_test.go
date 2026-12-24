@@ -314,10 +314,11 @@ func TestHashJoinLeftUniqueOutput(t *testing.T) {
 	}
 }
 
-// Constant build and probe columns: the build gather has no row sources
-// (ColumnSources is nil without a join map, as for a constant or DICT build
-// column) and takes the row path's appends. The output equals
-// appendOutputRow's value by value, for rows with and without a match.
+// Constant build and probe columns, in a chunk of 10 rows with and without
+// matches (UnionRowsFrom with the NULL vector; a constant source goes row by
+// row), a chunk of 8 rows without a match (the NULL vector repeated) and a
+// chunk of 2 rows (the row path's appends). The output equals
+// appendOutputRow's value by value.
 func TestHashJoinLeftUniqueConstantColumns(t *testing.T) {
 	for _, shape := range []string{"fixed", "bytes", "null"} {
 		t.Run(shape, func(t *testing.T) {
@@ -350,10 +351,11 @@ func TestHashJoinLeftUniqueConstantColumns(t *testing.T) {
 				bat.SetRowCount(n)
 				return bat
 			}
-			left, right := makeSource(6), makeSource(5)
+			left, right := makeSource(20), makeSource(5)
 			resultCols := []colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 0, Pos: 1}, {Rel: 1, Pos: 1}, {Rel: 1, Pos: 0}}
 			run := func(batched bool) *batch.Batch {
-				arg := &HashJoin{JoinType: plan.Node_LEFT, ResultCols: resultCols}
+				arg := &HashJoin{JoinType: plan.Node_LEFT, ResultCols: resultCols,
+					RightTypes: []types.Type{*right.Vecs[0].GetType(), *right.Vecs[1].GetType()}}
 				ctr := &arg.ctr
 				ctr.leftBat, ctr.rightBats = left, []*batch.Batch{right}
 				ctr.resBat = batch.NewWithSize(len(resultCols))
@@ -365,18 +367,19 @@ func TestHashJoinLeftUniqueConstantColumns(t *testing.T) {
 					}
 					ctr.resBat.Vecs[i] = vector.NewVec(*src.Vecs[rp.Pos].GetType(), mp)
 				}
-				// Rows 0 and 3 have no match, row 5 has a NULL key.
-				ctr.vs = []uint64{0, 1, 3, 0, 5, 2}
-				ctr.zvs = []int64{1, 1, 1, 1, 1, 0}
+				// Rows 0 and 3 have no match, row 5 has a NULL key, rows 10 to
+				// 17 have no match.
+				ctr.vs = []uint64{0, 1, 3, 0, 5, 2, 4, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 5, 1}
+				ctr.zvs = []int64{1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
 				if batched {
 					require.True(t, leftUniqueJoin(arg))
-					ctr.lastIdx, ctr.vsIdx = 0, 0
-					require.NoError(t, ctr.appendLeftUniqueChunk(arg, mp, 4))
-					ctr.lastIdx, ctr.vsIdx = 4, 4
-					require.NoError(t, ctr.appendLeftUniqueChunk(arg, mp, 2))
+					for _, chunk := range [][2]int{{0, 10}, {10, 8}, {18, 2}} {
+						ctr.lastIdx, ctr.vsIdx = chunk[0], chunk[0]
+						require.NoError(t, ctr.appendLeftUniqueChunk(arg, mp, chunk[1]))
+					}
 					require.NoError(t, ctr.finishLeftUniqueBatch(arg, mp))
 				} else {
-					for i := range 6 {
+					for i := range 20 {
 						row := outputRow{left: left, leftRow: int64(i)}
 						if ctr.zvs[i] != 0 && ctr.vs[i] != 0 {
 							row.right, row.rightRow = right, int64(ctr.vs[i]-1)
@@ -384,13 +387,19 @@ func TestHashJoinLeftUniqueConstantColumns(t *testing.T) {
 						require.NoError(t, ctr.appendOutputRow(arg, proc, row))
 					}
 				}
-				ctr.resBat.SetRowCount(6)
+				ctr.resBat.SetRowCount(20)
 				out := ctr.resBat
 				ctr.resBat, ctr.leftBat, ctr.rightBats = nil, nil, nil
+				for i, null := range ctr.leftUniqueNulls {
+					if null != nil {
+						null.Free(mp)
+						ctr.leftUniqueNulls[i] = nil
+					}
+				}
 				return out
 			}
 			got, want := run(true), run(false)
-			for i := range 6 {
+			for i := range 20 {
 				require.Equal(t, leftUniqueRow(want, i), leftUniqueRow(got, i), "row %d", i)
 			}
 			got.Clean(mp)
@@ -425,53 +434,4 @@ func TestHashJoinLeftUniqueEligibility(t *testing.T) {
 		got := leftUniqueJoin(&HashJoin{JoinType: c.join, IsRightJoin: c.right, ResultCols: c.cols})
 		require.Equal(t, c.want, got, "%s right=%v", c.join, c.right)
 	}
-}
-
-// The first chunks of a join map append build values row by row until those
-// appends reach the number of build batches; only then does the path build
-// the column index and gather, so a short probe of a large build does not pay
-// for the index.
-func TestHashJoinLeftUniqueGathersAfterRowAppends(t *testing.T) {
-	c := leftUniqueCase{join: plan.Node_LEFT, probeRows: []int{10, 300}, buildRows: []int{8192, 8192, 100}, matchRate: 0.5}
-	rng := rand.New(rand.NewSource(3))
-	tc := newTestCase(t, []types.Type{types.T_int64.ToType()},
-		[]colexec.ResultPos{colexec.NewResultPos(0, 0), colexec.NewResultPos(1, 1), colexec.NewResultPos(1, 2)},
-		[][]*plan.Expr{{newExpr(0, types.T_int64.ToType())}, {newExpr(0, types.T_int64.ToType())}})
-	tc.arg.JoinType, tc.arg.NonEqCond = c.join, nil
-	tc.arg.LeftTypes, tc.arg.RightTypes = leftUniqueProbeTypes, leftUniqueBuildTypes
-	tc.arg.HashOnPK, tc.barg.HashOnPK = true, true
-	probe, build, _ := leftUniqueBatches(t, rng, c, tc.proc)
-	freeTestChildren(tc.arg)
-	tc.arg.Children = nil
-	tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs(probe))
-	freeTestChildren(tc.barg)
-	tc.barg.Children = nil
-	tc.barg.AppendChild(colexec.NewMockOperator().WithBatchs(build))
-	defer func() {
-		tc.arg.Reset(tc.proc, false, nil)
-		tc.barg.Reset(tc.proc, false, nil)
-		tc.arg.Free(tc.proc, false, nil)
-		freeTestChildren(tc.arg)
-		tc.barg.Free(tc.proc, false, nil)
-		freeTestChildren(tc.barg)
-		tc.proc.Free()
-		tc.cancel()
-		require.Zero(t, tc.proc.Mp().CurrNB())
-	}()
-	require.NoError(t, tc.arg.Prepare(tc.proc))
-	require.NoError(t, tc.barg.Prepare(tc.proc))
-	_, err := vm.Exec(tc.barg, tc.proc)
-	require.NoError(t, err)
-
-	r, err := vm.Exec(tc.arg, tc.proc)
-	require.NoError(t, err)
-	require.Len(t, tc.arg.ctr.rightBats, 3)
-	require.Equal(t, 10, r.Batch.RowCount())
-	require.False(t, tc.arg.ctr.leftUniqueGathers)
-	require.Equal(t, 10, tc.arg.ctr.leftUniqueRowAppends)
-
-	r, err = vm.Exec(tc.arg, tc.proc)
-	require.NoError(t, err)
-	require.Equal(t, 300, r.Batch.RowCount())
-	require.True(t, tc.arg.ctr.leftUniqueGathers)
 }

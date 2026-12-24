@@ -190,10 +190,9 @@ type container struct {
 	// The probe rows of the current result batch in left_unique.go's path:
 	// leftUniqueRows rows from leftUniqueFirst on.
 	leftUniqueFirst, leftUniqueRows int
-	// Build values the path appended row by row for the current join map,
-	// and whether it gathers them now (see appendLeftUniqueBuildRows).
-	leftUniqueRowAppends int
-	leftUniqueGathers    bool
+	// One-row NULL vectors per result column, the source of the rows
+	// without a match in left_unique.go's gathers; freed with the result batch.
+	leftUniqueNulls []*vector.Vector
 
 	mp *message.JoinMap
 
@@ -593,6 +592,12 @@ func (ctr *container) cleanNonEqCondExecutor() {
 
 func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.rightBats = nil
+	for i, null := range ctr.leftUniqueNulls {
+		if null != nil {
+			null.Free(ctr.resBatMP)
+			ctr.leftUniqueNulls[i] = nil
+		}
+	}
 	if ctr.resBat != nil {
 		ctr.resBat.Clean(ctr.resBatMP)
 		ctr.resBat = nil
