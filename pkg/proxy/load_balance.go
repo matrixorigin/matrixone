@@ -190,9 +190,9 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-// Rank sources with a potential improving move by load, then UUID. Group
-// their candidate sessions in one pass and select the first feasible pair.
-func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, now time.Time, active bool) (string, string) {
+// Group eligible sessions in one pass. Confirm a previous pair if it still
+// improves the balance, otherwise rank feasible pairs by load, then UUID.
+func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests uint64, now time.Time, active bool, prev poolHistory) (string, string) {
 	counts := p.total
 	if active {
 		counts = p.active
@@ -221,6 +221,12 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 		}
 		groups[s.hash] = struct{}{}
 	}
+	// A changing rank cannot invalidate an otherwise feasible observation.
+	if groups := groupsBySource[prev.hot]; prev.cold != "" && len(groups) != 0 {
+		if target := r.loadDestination(p, limits, counts, prev.hot, groups, active, prev.cold); target != "" {
+			return prev.hot, target
+		}
+	}
 	sort.Slice(sources, func(i, j int) bool {
 		a, b := sources[i], sources[j]
 		if counts[a] != counts[b] {
@@ -229,20 +235,20 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 		return a < b
 	})
 	for _, source := range sources {
-		if target := r.loadDestination(p, limits, counts, source, groupsBySource[source], active); target != "" {
+		if target := r.loadDestination(p, limits, counts, source, groupsBySource[source], active, ""); target != "" {
 			return source, target
 		}
 	}
 	return "", ""
 }
 
-// Rank destinations that can receive at least one selected source session.
-// The idle path also preserves per-label count balance.
-func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool) string {
+// Rank destinations that can receive at least one selected source session, or
+// check just the specified destination when confirming a previous move.
+func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool, onlyTarget string) string {
 	health := r.health.Load()
 	var target string
 	for id, n := range counts {
-		if counts[source]-n < 2 || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
+		if (onlyTarget != "" && id != onlyTarget) || counts[source]-n < 2 || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
 			continue
 		}
 		for h := range groups {
@@ -277,7 +283,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot, cold := r.loadPair(p, limits, minRequests, now, true)
+	hot, cold := r.loadPair(p, limits, minRequests, now, true, prev)
 	if cold != "" {
 		if prev.hot != hot || prev.cold != cold {
 			return poolHistory{hot: hot, cold: cold}
@@ -293,7 +299,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot, cold = r.loadPair(p, limits, minRequests, now, false)
+	hot, cold = r.loadPair(p, limits, minRequests, now, false, poolHistory{})
 	if cold == "" {
 		return poolHistory{}
 	}

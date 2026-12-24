@@ -439,6 +439,108 @@ func TestLoadAwareBusySource(t *testing.T) {
 	}, []loadAwareTestGroup{{"a", "g", 3, 0}, {"b", "g", 2, 0}})
 }
 
+func TestLoadAwareActiveConfirmation(t *testing.T) {
+	type observation struct {
+		aInTxn, destinationDown, transientSkew bool
+		observed, scheduled                    string
+	}
+	for _, tc := range []struct {
+		name         string
+		observations []observation
+	}{
+		{
+			name: "continuously eligible source confirms when heavier source recovers",
+			observations: []observation{
+				{aInTxn: true, observed: "b"},
+				{scheduled: "b"},
+			},
+		},
+		{
+			name: "ineligible previous source replaced before confirmation",
+			observations: []observation{
+				{observed: "a"},
+				{aInTxn: true, observed: "b"},
+				{scheduled: "b"},
+			},
+		},
+		{
+			name: "destination becomes unavailable before confirmation",
+			observations: []observation{
+				{aInTxn: true, observed: "b"},
+				{destinationDown: true},
+			},
+		},
+		{
+			name: "transient skew must be observed again",
+			observations: []observation{
+				{aInTxn: true, observed: "b"},
+				{transientSkew: true},
+				{aInTxn: true, observed: "b"},
+				{scheduled: "b"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newConnManager()
+			q := make(chan transferRequest, 8)
+			r := &rebalancer{connManager: m, interval: 10 * time.Second, tolerance: .3}
+			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+			withLoadBalancing(nil)(r)
+			rt := newRouter(nil, r, m, true, withCNHealthCheckFailThreshold(1),
+				withCNHealthCheckCooldown(time.Minute, time.Minute)).(*router)
+			ids := []string{"a", "b", "c"}
+			id := poolKey(ids)
+			tunnels := []*tunnel{
+				addLoadAwareTestSession(t, r, "a", "g", 0),
+				addLoadAwareTestSession(t, r, "a", "g", 0),
+				addLoadAwareTestSession(t, r, "a", "g", 0),
+				addLoadAwareTestSession(t, r, "b", "g", 0),
+				addLoadAwareTestSession(t, r, "b", "g", 0),
+			}
+			var history poolHistory
+			for i, obs := range tc.observations {
+				if obs.destinationDown {
+					rt.health.fail("c")
+				}
+				for j, tu := range tunnels {
+					tu.mu.scp.mu.inTxn = j < 3 && obs.aInTxn
+					requests := uint64(20)
+					if obs.transientSkew && j != 0 && j != 3 {
+						requests = 1
+					}
+					tu.completed.Store(requests)
+				}
+				p := newPoolLoad(ids)
+				for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+					p.add(s, 10)
+				}
+				history = r.balancePool(id, p, history, 10)
+				var scheduled []string
+				for _, tu := range tunnels {
+					if plan := tu.activeMove.Load(); plan != nil {
+						scheduled = append(scheduled, plan.source)
+						require.Equal(t, "c", plan.target, "observation %d", i+1)
+						require.True(t, tu.validMove(plan))
+					}
+				}
+				require.Empty(t, q, "observation %d", i+1)
+				if obs.scheduled != "" {
+					require.Equal(t, []string{obs.scheduled}, scheduled, "observation %d", i+1)
+					require.False(t, history.cooldown.IsZero())
+					require.Equal(t, history, r.balancePool(id, p, history, 10))
+					continue
+				}
+				require.Empty(t, scheduled, "observation %d", i+1)
+				wantHistory := poolHistory{}
+				if obs.observed != "" {
+					wantHistory = poolHistory{hot: obs.observed, cold: "c"}
+				}
+				require.Equal(t, wantHistory, history, "observation %d", i+1)
+			}
+		})
+	}
+}
+
 func testLoadAwareSources(t *testing.T, active bool, source, unavailable string, configure func(*tunnel, loadAwareTestGroup), groups []loadAwareTestGroup) {
 	m := newConnManager()
 	q := make(chan transferRequest, 8)
