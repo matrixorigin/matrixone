@@ -27,6 +27,16 @@ select count(*) from a where a.id <> all (select k from b);
 select count(*) from a left join b on a.id = b.id where b.k > all (select id from a where id < 0);
 select count(*) from a left join b on a.id = b.id where b.k >= all (select id from a where id = 1);
 select count(*) from a left join b on a.id = b.id where b.k <> all (select id from a where id = 3);
+-- The list comes from a set operation: a branch can yield NULL.
+select count(*) from a where a.id > all (select k from b union all select max(k) from b where k < 0);
+select count(*) from a where a.id > all (select k from b union select max(k) from b where k < 0);
+select count(*) from a where a.id > all (select k from b union all select b.k from a x left join b on x.id = b.id);
+select count(*) from a where a.id > all (select max(k) from b where k < 0 except select k from b);
+select count(*) from a where a.id > all (select k from b where k = 1 union all select max(k) from b where k < 2);
+select count(*) from a where a.id > all (select k from b union all (select k from b where k > 1 union all select max(k) from b where k < 0));
+-- The outer side is a set operation that yields 2 and NULL.
+select x.v from (select id v from a where id = 2 union all select max(id) from a where id < 0) x where x.v > all (select k from b where k = 1) order by x.v;
+select x.v from (select id v from a where id = 2 union all select max(id) from a where id < 0) x where x.v > all (select k from b where k < 0) order by x.v;
 -- Forms that stay MARK joins.
 select count(*) from a where (a.id not in (select max(k) from b where k < 0)) is not true;
 select count(*) from a where a.id not in (select max(k) from b where k < 0) or a.id = 1;

@@ -6274,7 +6274,43 @@ func (builder *QueryBuilder) outputSlotEffectivelyNotNullableBeforeRemap(
 			node.Children[0],
 		)
 	}
+	if isSetOperationNode(node) {
+		return builder.setOperationOutputEffectivelyNotNullableBeforeRemap(node, colPos)
+	}
 	return node.ProjectList[colPos].Typ.NotNullable
+}
+
+func isSetOperationNode(node *plan.Node) bool {
+	switch node.NodeType {
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+		plan.Node_MINUS, plan.Node_MINUS_ALL:
+		return true
+	}
+	return false
+}
+
+// setOperationOutputEffectivelyNotNullableBeforeRemap proves output slot
+// colPos of a set operation from its inputs: the declared type only joins
+// the branches' declared types, and a branch can still yield NULL from MAX()
+// of an empty set or from an outer join. UNION takes rows from every branch;
+// INTERSECT and EXCEPT emit rows of their left input.
+func (builder *QueryBuilder) setOperationOutputEffectivelyNotNullableBeforeRemap(
+	node *plan.Node,
+	colPos int,
+) bool {
+	if colPos < 0 || colPos >= len(node.ProjectList) || len(node.Children) == 0 {
+		return false
+	}
+	children := node.Children
+	if node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL {
+		children = children[:1]
+	}
+	for _, childID := range children {
+		if !builder.outputSlotEffectivelyNotNullableBeforeRemap(childID, colPos) {
+			return false
+		}
+	}
+	return true
 }
 
 // deriveRecursiveCTENullability computes the greatest safe NOT NULL contract
