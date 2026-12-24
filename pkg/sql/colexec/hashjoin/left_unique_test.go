@@ -435,3 +435,74 @@ func TestHashJoinLeftUniqueEligibility(t *testing.T) {
 		require.Equal(t, c.want, got, "%s right=%v", c.join, c.right)
 	}
 }
+
+// A chunk without any match appends NULLs with empty string descriptors, also
+// into a result batch reused after a chunk that copied an out-of-line string,
+// and a chunk whose rows all match makes no NULL vector.
+func TestHashJoinLeftUniqueNullRowsAndReuse(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	mp := proc.Mp()
+	str := types.T_varchar.ToType()
+	keys := make([]int32, 20)
+	for i := range keys {
+		keys[i] = int32(i)
+	}
+	left := batch.NewWithSize(1)
+	left.Vecs[0] = testutil.MakeInt32Vector(keys, nil, mp)
+	left.SetRowCount(20)
+	right := batch.NewWithSize(1)
+	right.Vecs[0] = testutil.MakeVarcharVector([]string{strings.Repeat("x", 24), strings.Repeat("y", 30)}, nil, mp)
+	right.SetRowCount(2)
+	arg := &HashJoin{JoinType: plan.Node_LEFT, RightTypes: []types.Type{str},
+		ResultCols: []colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 1, Pos: 0}}}
+	ctr := &arg.ctr
+	ctr.leftBat, ctr.rightBats = left, []*batch.Batch{right}
+	ctr.resBat = batch.NewWithSize(2)
+	ctr.resBatMP = mp
+	ctr.resBat.Vecs[0], ctr.resBat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp), vector.NewVec(str, mp)
+	defer func() {
+		ctr.cleanBatch(proc)
+		left.Clean(mp)
+		right.Clean(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	chunk := func(first int, vs []uint64) {
+		t.Helper()
+		ctr.vs, ctr.zvs = vs, make([]int64, len(vs))
+		for i := range ctr.zvs {
+			ctr.zvs[i] = 1
+		}
+		ctr.lastIdx, ctr.vsIdx = first, 0
+		require.NoError(t, ctr.appendLeftUniqueChunk(arg, mp, len(vs)))
+		require.NoError(t, ctr.finishLeftUniqueBatch(arg, mp))
+	}
+	reuse := func() {
+		ctr.resBat.CleanOnlyData()
+		for _, v := range ctr.resBat.Vecs {
+			v.SetClass(vector.FLAT)
+			v.SetLength(0)
+		}
+	}
+
+	// Every row matches: values copied, no NULL vector made.
+	chunk(0, []uint64{1, 2, 1, 2, 1, 2, 1, 2, 1, 2})
+	require.Equal(t, 10, ctr.resBat.Vecs[1].Length())
+	require.False(t, ctr.resBat.Vecs[1].GetNulls().Any())
+	for _, null := range ctr.leftUniqueNulls {
+		require.Nil(t, null)
+	}
+
+	// One out-of-line match, then a reused batch whose chunk has no match.
+	reuse()
+	chunk(0, []uint64{1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	require.Equal(t, strings.Repeat("x", 24), ctr.resBat.Vecs[1].GetStringAt(0))
+	reuse()
+	chunk(10, []uint64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	col := vector.MustFixedColNoTypeCheck[types.Varlena](ctr.resBat.Vecs[1])
+	require.Len(t, col, 10)
+	for i := range col {
+		require.True(t, ctr.resBat.Vecs[1].IsNull(uint64(i)))
+		require.Equal(t, types.Varlena{}, col[i], "row %d keeps a stale descriptor", i)
+	}
+}

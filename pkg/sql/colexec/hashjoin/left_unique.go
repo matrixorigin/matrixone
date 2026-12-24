@@ -28,7 +28,8 @@ import (
 // path copies it in batches instead, with the same rows, order and result
 // batch boundaries:
 //   - build columns take one UnionRowsFrom per Find chunk, in which a row
-//     without a match reads a one-row NULL vector;
+//     without a match reads a one-row NULL vector (a chunk without any match
+//     appends NULLs directly);
 //   - fixed-width probe columns take one range copy per result batch, in
 //     finishLeftUniqueBatch;
 //   - string probe columns take one range copy per Find chunk, as in
@@ -140,15 +141,22 @@ func (ctr *container) appendLeftUniqueBuildRows(hashJoin *HashJoin, resMP *mpool
 			}
 			continue
 		}
-		null, err := ctr.leftUniqueNull(hashJoin, j, rp.Pos, resMP)
-		if err != nil {
-			return err
-		}
 		if matched == 0 {
-			if err := dst.UnionMulti(null, 0, count, resMP); err != nil {
+			// NULLs as UnionNull appends them: a reused string column gets
+			// empty descriptors, not the old ones.
+			if err := vector.AppendMultiFixed(dst, 0, true, count, resMP); err != nil {
 				return err
 			}
 			continue
+		}
+		// The NULL vector is made only for a chunk that needs it, so a chunk
+		// whose rows all match charges nothing more than the row path.
+		var null *vector.Vector
+		if matched < count {
+			var err error
+			if null, err = ctr.leftUniqueNull(hashJoin, j, rp.Pos, resMP); err != nil {
+				return err
+			}
 		}
 		for i := range count {
 			if batches[i] < 0 {
