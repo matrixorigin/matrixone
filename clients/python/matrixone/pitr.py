@@ -27,6 +27,15 @@ from .version import requires_version
 from ._utils import rows_from_result
 
 
+def _owned_pitr_row(rows, name):
+    # Tenant SHOW PITR appends CREATOR_ACCOUNT. Legacy and sys results
+    # already contain only policies owned by the caller.
+    for row in rows:
+        if len(row) == 9 or row[9] != 'sys':
+            return row
+    raise PitrError(f"PITR '{name}' not found")
+
+
 class Pitr:
     """PITR (Point-in-Time Recovery) object"""
 
@@ -69,6 +78,16 @@ class Pitr:
 
     def __repr__(self):
         return f"<Pitr(name='{self.name}', level='{self.level}', " f"range={self.range_value}{self.range_unit})>"
+
+
+def _validate_range(range_value: int, range_unit: str) -> None:
+    """Validate PITR range parameters"""
+    if type(range_value) is not int or not (1 <= range_value <= 100):
+        raise PitrError("Range value must be between 1 and 100")
+
+    valid_units = ["h", "d", "mo", "y"]
+    if range_unit not in valid_units:
+        raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
 
 
 class PitrManager:
@@ -170,7 +189,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_cluster_pitr("cluster_pitr1", 1, "d")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -225,7 +244,7 @@ class PitrManager:
                 >>> pitr = client.pitr.create_account_pitr("account_pitr1", "acc1", 1, "d")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             if account_name:
                 sql = (
@@ -275,7 +294,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_database_pitr("db_pitr1", "db1", 1, "y")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -327,7 +346,7 @@ class PitrManager:
         >>> pitr = client.pitr.create_table_pitr("tab_pitr1", "db1", "t1", 1, "y")
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -350,7 +369,7 @@ class PitrManager:
 
     def get(self, name: str) -> Pitr:
         """
-        Get PITR by name
+        Get a PITR owned by the current account by name.
 
         Args::
 
@@ -368,12 +387,7 @@ class PitrManager:
             sql = f"SHOW PITR WHERE pitr_name = LOWER({sql_literal(_snapshot_lookup_name(name))})"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise PitrError(f"PITR '{name}' not found")
-
-            row = rows[0]
-            return self._row_to_pitr(row)
+            return self._row_to_pitr(_owned_pitr_row(rows_from_result(result), name))
 
         except Exception as e:
             raise PitrError(f"Failed to get PITR '{name}': {e}") from e
@@ -447,7 +461,7 @@ class PitrManager:
             PitrError: If PITR alteration fails
         """
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"ALTER PITR {self._client._escape_identifier(name)} " f"RANGE {range_value} '{range_unit}'"
 
@@ -487,14 +501,7 @@ class PitrManager:
         except Exception as e:
             raise PitrError(f"Failed to delete PITR '{name}': {e}") from e
 
-    def _validate_range(self, range_value: int, range_unit: str) -> None:
-        """Validate PITR range parameters"""
-        if not (1 <= range_value <= 100):
-            raise PitrError("Range value must be between 1 and 100")
 
-        valid_units = ["h", "d", "mo", "y"]
-        if range_unit not in valid_units:
-            raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
 
     def _row_to_pitr(self, row: tuple) -> Pitr:
         """Convert database row to Pitr object"""
@@ -537,14 +544,7 @@ class AsyncPitrManager:
         """Get the executor for SQL execution (session or client)"""
         return self.executor if self.executor else self._client
 
-    def _validate_range(self, range_value: int, range_unit: str) -> None:
-        """Validate PITR range parameters"""
-        if not (1 <= range_value <= 100):
-            raise PitrError("Range value must be between 1 and 100")
 
-        valid_units = ["h", "d", "mo", "y"]
-        if range_unit not in valid_units:
-            raise PitrError(f"Range unit must be one of: {', '.join(valid_units)}")
 
     def _row_to_pitr(self, row: tuple) -> Pitr:
         """Convert database row to Pitr object"""
@@ -569,7 +569,7 @@ class AsyncPitrManager:
     async def create_cluster_pitr(self, name: str, range_value: int = 1, range_unit: str = "d") -> Pitr:
         """Create cluster-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"CREATE PITR {self._client._escape_identifier(name)} FOR CLUSTER RANGE {range_value} '{range_unit}'"
 
@@ -594,7 +594,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create account-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             if account_name:
                 sql = (
@@ -622,7 +622,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create database-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -652,7 +652,7 @@ class AsyncPitrManager:
     ) -> Pitr:
         """Create table-level PITR asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = (
                 f"CREATE PITR {self._client._escape_identifier(name)} "
@@ -674,17 +674,12 @@ class AsyncPitrManager:
             raise PitrError("PITR write acknowledged but metadata readback failed for %r" % name) from error
 
     async def get(self, name: str) -> Pitr:
-        """Get PITR by name asynchronously"""
+        """Get a PITR owned by the current account by name asynchronously."""
         try:
             sql = f"SHOW PITR WHERE pitr_name = LOWER({sql_literal(_snapshot_lookup_name(name))})"
             result = await self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise PitrError(f"PITR '{name}' not found")
-
-            row = rows[0]
-            return self._row_to_pitr(row)
+            return self._row_to_pitr(_owned_pitr_row(rows_from_result(result), name))
 
         except Exception as e:
             raise PitrError(f"Failed to get PITR '{name}': {e}")
@@ -729,7 +724,7 @@ class AsyncPitrManager:
     async def alter(self, name: str, range_value: int, range_unit: str) -> Pitr:
         """Alter PITR configuration asynchronously"""
         try:
-            self._validate_range(range_value, range_unit)
+            _validate_range(range_value, range_unit)
 
             sql = f"ALTER PITR {self._client._escape_identifier(name)} RANGE {range_value} '{range_unit}'"
 

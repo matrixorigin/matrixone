@@ -285,6 +285,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		op.NullAware = t.NullAware
 		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
 			mailbox := dupCtx.loopJoinMailboxes[t]
 			if mailbox == nil {
@@ -690,6 +691,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ReadPolicy = t.ReadPolicy
 		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.DictOutput = t.DictOutput
+		op.GroupHaving = t.GroupHaving
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -1632,6 +1634,33 @@ func constructTop(node *plan.Node, topN *plan.Expr) *top.Top {
 	return arg
 }
 
+// For a matched INNER row, both sides of a direct same-type integer
+// equality have the same representation. Project it from the probe batch
+// so the build need not retain or gather a key-only payload. Never apply
+// this to matched strings (collation, padding) or an unmatched row.
+func projectMatchedIntegerKeys(arg *hashjoin.HashJoin) {
+	if !arg.IsInner() || !arg.HashOnPK || arg.NonEqCond != nil || arg.OwnsConstantFilterDiagnostics || arg.JoinDiagnostic != nil || arg.IsRightJoin || len(arg.EqConds) != 2 {
+		return
+	}
+	for i, l := range arg.EqConds[0] {
+		r := arg.EqConds[1][i]
+		lc, rc := l.GetCol(), r.GetCol()
+		if lc == nil || rc == nil || lc.RelPos != 0 || rc.RelPos != 1 || l.Typ.Id != r.Typ.Id || !types.T(l.Typ.Id).IsInteger() || lc.ColPos < 0 || rc.ColPos < 0 ||
+			int(lc.ColPos) >= len(arg.LeftTypes) || int(rc.ColPos) >= len(arg.RightTypes) {
+			continue
+		}
+		left, right := arg.LeftTypes[lc.ColPos], arg.RightTypes[rc.ColPos]
+		if left.Oid != types.T(l.Typ.Id) || !left.Eq(right) {
+			continue
+		}
+		for j, col := range arg.ResultCols {
+			if col.Rel == 1 && col.Pos == rc.ColPos {
+				arg.ResultCols[j] = colexec.NewResultPos(0, lc.ColPos)
+			}
+		}
+	}
+}
+
 func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Type, proc *process.Process) *hashjoin.HashJoin {
 	result := make([]colexec.ResultPos, len(node.ProjectList))
 	for i, expr := range node.ProjectList {
@@ -1657,6 +1686,7 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
+	projectMatchedIntegerKeys(arg)
 	// ASOF groups rows by equality keys only.  A table primary key may also
 	// contain the temporal column, so it does not prove that an equality-key
 	// group contains a single row.
@@ -3223,6 +3253,7 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.OwnsConstantFilterDiagnostics = containsStatementInvariantDiagnosticInList(proc, node.OnList)
 	arg.JoinType = node.JoinType
+	arg.NullAware = isNullAwareAnti(node)
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
@@ -3232,6 +3263,12 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 		panic("wrong joinmap tag!")
 	}
 	return arg
+}
+
+// isNullAwareAnti reports an ANTI join that counts an UNKNOWN condition as a
+// match. Only LoopJoin implements it, so such a join never takes a hash path.
+func isNullAwareAnti(node *plan.Node) bool {
+	return node.JoinType == plan.Node_ANTI && (node.NullAwareOuter || node.NullAwareList)
 }
 
 func constructJoinBuildOperator(

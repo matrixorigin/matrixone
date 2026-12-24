@@ -40,12 +40,10 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         if self._source_selectable is not None:
             from sqlalchemy import table as sqlalchemy_table
             from sqlalchemy.sql.elements import _anonymous_label, quoted_name
-            from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
+            from sqlalchemy.sql.selectable import TableClause
             from ._query_compilation import compile_from
 
-            physical = self._source_selectable
-            while isinstance(physical, AliasedReturnsRows):
-                physical = physical.element
+            physical = self._physical_source()
             if not isinstance(physical, TableClause):
                 raise ValueError('Explicit database requires a physical table source')
             if physical.schema and physical.schema != self.database:
@@ -74,15 +72,33 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
             return '.'.join(sql_identifier(part) for part in parts)
         return sql_identifier(self.database) + '.' + sql_identifier(parts[0])
 
-    async def _execute(self, sql, params=None):
-        """Execute SQL using either transaction wrapper or client asynchronously"""
-        if self.transaction_wrapper:
-            return await self.transaction_wrapper.execute(sql, params)
-        else:
+    async def _execute(self, sql, params=None, *, target=None):
+        from ._connection_options import query_deadline
+
+        session = self.transaction_wrapper
+        if session is None:
             return await self.client.execute(sql, params)
+        if not self._needs_flush(target):
+            return await session.execute(sql, params, **self._buffered_options())
+
+        async def execute_flushed():
+            await session.flush()
+            result = await session.execute(sql, params, **self._buffered_options())
+            if target is not None:
+                self._invalidate_target(target)
+            return result
+
+        if self.client is None:
+            return await execute_flushed()
+        async with query_deadline(self.client.query_timeout):
+            return await execute_flushed()
 
     async def all(self) -> List:
         sql, params = self._build_sql()
+        statement = self._session_statement(sql, params)
+        if statement is not None:
+            result = await self.transaction_wrapper.execute(statement)
+            return result.all() if self._projection.has_entities else result.scalars().all()
         return self._materialize(await self._execute(sql, params))
 
     async def first(self) -> Optional:
@@ -92,6 +108,9 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
 
     async def scalar(self):
         """Return the first projected value by position, preserving its type."""
+        if self._projection.has_entities:
+            row = await self.first()
+            return None if row is None else row[0]
         query = _first_query(self)
         sql, params = query._build_sql()
         result = await query._execute(sql, params)
@@ -114,7 +133,7 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
     async def execute(self) -> Any:
         """Execute the query based on its type"""
         sql, params = self._build_current_sql()
-        return await self._execute(sql, params)
+        return await self._execute_current(sql, params)
 
     async def explain(self, verbose=False):
         """Explain the current statement, including UPDATE/DELETE when supported."""
@@ -125,4 +144,4 @@ class AsyncMatrixOneQuery(BaseMatrixOneQuery):
         """Execute EXPLAIN ANALYZE; mutations can modify data."""
         sql, params = self._build_current_sql()
         prefix = 'EXPLAIN ANALYZE VERBOSE ' if verbose else 'EXPLAIN ANALYZE '
-        return await self._execute(prefix + sql, params)
+        return await self._execute_current(prefix + sql, params)

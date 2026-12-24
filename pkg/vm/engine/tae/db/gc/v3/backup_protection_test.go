@@ -388,3 +388,33 @@ func TestBackupProtectionNoProtectionActive(t *testing.T) {
 	require.True(t, cleaner.checkBackupProtection(ckp2))
 	require.True(t, cleaner.checkBackupProtection(ckp3))
 }
+
+func TestBackupProtectionMutationBarrier(t *testing.T) {
+	c := createTestCheckpointCleaner(t)
+	c.syncProtection = NewSyncProtectionManager()
+	c.options.gcEnabled.Store(true)
+	ts := types.BuildTS(100, 0)
+	c.StartMutationTask("gc-process")
+	err := c.SetBackupProtection(ts)
+	c.StopMutationTask()
+	require.ErrorContains(t, err, "retry backup")
+	_, _, active := c.GetBackupProtection()
+	require.False(t, active)
+
+	require.NoError(t, c.SetBackupProtection(ts))
+	require.NoError(t, c.Process(t.Context(), nil))
+	got, active := c.getBackupProtectionSnapshot()
+	require.True(t, active)
+	require.Equal(t, ts, got)
+
+	c.StartMutationTask("gc-process")
+	err = c.SetBackupProtection(types.BuildTS(200, 0))
+	c.StopMutationTask()
+	require.ErrorContains(t, err, "retry backup")
+	got, _, active = c.GetBackupProtection()
+	require.True(t, active)
+	require.Equal(t, ts, got)
+	c.RemoveBackupProtection()
+	_, _, active = c.GetBackupProtection()
+	require.False(t, active)
+}

@@ -174,6 +174,32 @@ func castTaggedEnumIndexValueToIndex(args []*vector.Vector, result vector.Functi
 	}, nil)
 }
 
+// enumIgnoreFill is coalesce for two values of the same ENUM type: the stored
+// value, or the fill value where it is NULL. Both are stored ENUM values
+// already, so it applies no assignment rules and no checks (the empty error
+// value 0 passes outside IGNORE too).
+func enumIgnoreFill(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[0])
+	fills := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[1])
+	out := vector.MustFunctionResult[types.Enum](result)
+	for i := uint64(0); i < uint64(rows); i++ {
+		value, null := values.GetValue(i)
+		if null {
+			value, null = fills.GetValue(i)
+		}
+		if err := out.Append(value, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnumIgnoreFillOverloadID identifies enumIgnoreFill for plan
+// expressions; the function has no SQL name.
+func EnumIgnoreFillOverloadID() int64 {
+	return encodeOverloadID(MO_ENUM_IGNORE_FILL, 0)
+}
+
 // Assignment and display share vector I/O. Each supplies its label matching
 // and its behavior for a missing label. The lookup is borrowed for this range.
 type enumTextOutput struct {

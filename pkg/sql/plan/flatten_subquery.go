@@ -316,7 +316,7 @@ func conditionallyEvaluatesScalarArgument(fn *plan.ObjectRef) bool {
 		return false
 	}
 	switch fn.ObjName {
-	case "case", "if", "ifnull", "coalesce", "nullif", "and", "or":
+	case "case", "if", "iff", "ifnull", "coalesce", "nullif", "and", "or":
 		return true
 	default:
 		return false
@@ -1262,6 +1262,10 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if err != nil {
 			return 0, nil, err
 		}
+		if subquery.Typ == plan.SubqueryRef_IN && consumer == existentialFilterTrue &&
+			subquery.RowSize == 1 && len(preds) == 0 && subID == subquery.NodeId {
+			builder.recordInSubquerySort(nodeID, subID, subquery.Child)
+		}
 		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
 		return nodeID, markExpr, nil
 
@@ -1981,7 +1985,7 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 	}
 	args := fn.Args
 	switch fn.Func.ObjName {
-	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus":
+	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus", "unary_tilde":
 		numericConsumer = true
 	case "cast":
 		args = args[:min(len(args), 1)] // the second argument only carries the target type

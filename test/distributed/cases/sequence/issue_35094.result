@@ -1,0 +1,18 @@
+DROP DATABASE IF EXISTS issue_35094_db;
+CREATE DATABASE issue_35094_db;
+USE issue_35094_db;
+CREATE SEQUENCE s AS BIGINT START WITH 1 NO CYCLE;
+CREATE TABLE t (id BIGINT PRIMARY KEY DEFAULT nextval('s'), v INT);
+INSERT INTO t(v) VALUES (10), (20);
+SHOW TABLES;
+➤ Tables_in_issue_35094_db[12,-1,0]  𝄀
+s  𝄀
+t
+SHOW FULL TABLES;
+➤ Tables_in_issue_35094_db[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+s  ¦  BASE TABLE  𝄀
+t  ¦  BASE TABLE
+SHOW CREATE TABLE s;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+s  ¦  CREATE SEQUENCE s AS BIGINT START WITH 1 NO CYCLE;
+DROP DATABASE issue_35094_db;

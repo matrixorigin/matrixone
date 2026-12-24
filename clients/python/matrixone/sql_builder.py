@@ -157,7 +157,7 @@ class MatrixOneSQLBuilder:
 
         from .base_client import insert_row_values
 
-        values_row = insert_row_values(kwargs, self._insert_columns)
+        values_row = insert_row_values(kwargs, self._insert_columns, allow_missing=True)
 
         self._insert_values.append(values_row)
         return self
@@ -206,9 +206,15 @@ class MatrixOneSQLBuilder:
         if self._query_type != "UPDATE":
             raise ValueError("set() can only be used with UPDATE operations")
 
+        from sqlalchemy.sql.elements import ClauseElement
+        from ._query_compilation import compile_expression
+
         for key, value in kwargs.items():
-            self._update_set_columns.append(f"{key} = ?")
-            self._update_set_values.append(value)
+            if isinstance(value, ClauseElement):
+                self._update_set_columns.append(f"{key} = {compile_expression(value)}")
+            else:
+                self._update_set_columns.append(f"{key} = ?")
+                self._update_set_values.append(value)
         return self
 
     # DELETE methods

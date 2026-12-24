@@ -128,4 +128,86 @@ explain with unbounded as (select id, match(body) against('+北京 -上海' in b
 -- @separator:table
 with unbounded as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 
+set fulltext2_threads_search = 4;
+create table parallel_docs (id bigint primary key, body text not null, category varchar(20) not null, status int not null);
+insert into parallel_docs values
+(1, 'alpha alpha beta beta 机器学习 机器学习 深度学习 深度学习', 'tech', 1),
+(2, 'alpha beta 机器学习 深度学习', 'tech', 1),
+(3, 'alpha beta 机器学习 深度学习 extra words', 'tech', 1),
+(4, 'alpha beta 机器学习 深度学习 longer text with more extra words', 'tech', 1),
+(5, 'alpha beta gamma 机器学习 深度学习 extra', 'tech', 1),
+(6, 'alpha beta 机器学习 深度学习', 'ops', 1),
+(7, 'alpha beta 机器学习 深度学习', 'tech', 0),
+(8, 'alpha gamma 学习机器 学习深度', 'tech', 1),
+(9, 'beta gamma independent', 'tech', 1);
+create fulltext2 index parallel_ft on parallel_docs(body) include(category, status) max_index_capacity 2;
+set @ft2_storage = (select distinct index_table_name from mo_catalog.mo_indexes where name = 'parallel_ft' and algo_table_type = 'ftv2_index' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'parallel_docs'));
+set @ft2_segment_sql = concat('select count(distinct index_id) as base_segments from `', @ft2_storage, '` where tag = 0');
+prepare ft2_segments from @ft2_segment_sql;
+execute ft2_segments;
+deallocate prepare ft2_segments;
+
+-- @separator:table
+select id, category, status, match(body) against('+alpha +beta' in boolean mode) as score
+from parallel_docs where match(body) against('+alpha +beta' in boolean mode) and category = 'tech' and status = 1 order by id;
+-- @separator:table
+select id, category, status, match(body) against('+alpha +beta -gamma' in boolean mode) as score
+from parallel_docs where match(body) against('+alpha +beta -gamma' in boolean mode) and category = 'tech' and status = 1 order by id;
+-- @separator:table
+select id, category, status, match(body) against('+机器学习 +深度学习' in boolean mode) as score
+from parallel_docs where match(body) against('+机器学习 +深度学习' in boolean mode) and category = 'tech' and status = 1 order by id;
+
+-- @separator:table
+-- @regex("Candidate Limit: 2",true)
+explain select id, match(body) against('+alpha +beta -gamma' in boolean mode) as score
+from parallel_docs where match(body) against('+alpha +beta -gamma' in boolean mode) and category = 'tech' and status = 1
+order by score desc limit 2;
+with a as (
+    select id, match(body) against('+alpha' in boolean mode) as score
+    from parallel_docs where match(body) against('+alpha' in boolean mode) and category = 'tech' and status = 1
+), b as (
+    select id, match(body) against('+beta' in boolean mode) as score
+    from parallel_docs where match(body) against('+beta' in boolean mode)
+),
+x as (select id from parallel_docs where match(body) against('+gamma' in boolean mode)),
+exhaustive as (
+    select a.id, cast(a.score + b.score as float) as score from a join b on a.id = b.id left join x on x.id = a.id where x.id is null
+), expected as (
+    select id, score from exhaustive order by score desc limit 2
+), ranked as (
+    select id, match(body) against('+alpha +beta -gamma' in boolean mode) as score
+    from parallel_docs where match(body) against('+alpha +beta -gamma' in boolean mode) and category = 'tech' and status = 1
+    order by score desc limit 2
+)
+select ranked.id, expected.id as expected_id, ranked.score = expected.score as same_score,
+       (select count(*) from exhaustive) as qualifying
+from ranked left join expected on expected.id = ranked.id order by ranked.id;
+
+-- @separator:table
+-- @regex("Candidate Limit: 2",true)
+explain select id, match(body) against('+机器学习 +深度学习' in boolean mode) as score
+from parallel_docs where match(body) against('+机器学习 +深度学习' in boolean mode) and category = 'tech' and status = 1
+order by score desc limit 2;
+with a as (
+    select id, match(body) against('+机器学习' in boolean mode) as score
+    from parallel_docs where match(body) against('+机器学习' in boolean mode) and category = 'tech' and status = 1
+), b as (
+    select id, match(body) against('+深度学习' in boolean mode) as score
+    from parallel_docs where match(body) against('+深度学习' in boolean mode)
+),
+exhaustive as (
+    select a.id, cast(a.score + b.score as float) as score from a join b on a.id = b.id
+), expected as (
+    select id, score from exhaustive order by score desc limit 2
+), ranked as (
+    select id, match(body) against('+机器学习 +深度学习' in boolean mode) as score
+    from parallel_docs where match(body) against('+机器学习 +深度学习' in boolean mode) and category = 'tech' and status = 1
+    order by score desc limit 2
+)
+select ranked.id, expected.id as expected_id, ranked.score = expected.score as same_score,
+       (select count(*) from exhaustive) as qualifying
+from ranked left join expected on expected.id = ranked.id order by ranked.id;
+
+set fulltext2_threads_search = 0;
+
 drop database fulltext2_phrase_must;

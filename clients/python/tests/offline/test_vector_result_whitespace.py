@@ -28,6 +28,12 @@ from matrixone.sqlalchemy_ext.vector_type import VectorType, Vectorf32, Vectorf6
         (' \t[]\n', []),
         (None, None),
         ('invalid', 'invalid'),
+        ('[1,2', '[1,2'),
+        ('1,2]', '1,2]'),
+        ('[[1,2]]', '[[1,2]]'),
+        ('', ''),
+        (' \t', ' \t'),
+        ('1,2', [1.0, 2.0]),
     ],
 )
 def test_vector_results_with_whitespace(type_class, value, expected):

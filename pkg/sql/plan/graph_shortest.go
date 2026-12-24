@@ -102,13 +102,63 @@ const graphSearchName = "any shortest "
 // clauses: a later CTE of a WITH is not in scope in an earlier one, and there
 // also hides a CTE of its name that the earlier one declares.
 func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) string {
+	p.collectNames()
+	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
+	name := base
+	for i := 1; p.relations[strings.ToLower(name)]; i++ {
+		name = base + " " + strconv.Itoa(i)
+	}
+	p.relations[strings.ToLower(name)] = true
+	return name
+}
+
+// startAlias names the scan of the start vertex in the searches, which a
+// moved start condition reads, and the scans of the first edge and the vertex
+// it reaches next to it. A table its subquery reads or declares under such a
+// name would hide the scan, and a column qualified by that name would read it,
+// so the names avoid every table name, alias and qualifier in the GRAPH_TABLE.
+func (p *graphPatternPlanner) startAlias() string {
+	if p.start == "" {
+		p.start = p.freeAlias("start vertex")
+		p.startEdge = p.freeAlias("start edge")
+		p.startArrival = p.freeAlias("start arrival")
+	}
+	return p.start
+}
+
+// freeAlias returns base, or base and a number, as a name that no table name,
+// alias or qualifier in the GRAPH_TABLE has.
+func (p *graphPatternPlanner) freeAlias(base string) string {
+	p.collectNames()
+	name := base
+	for i := 1; p.relations[strings.ToLower(name)] || p.aliases[strings.ToLower(name)]; i++ {
+		name = base + " " + strconv.Itoa(i)
+	}
+	return name
+}
+
+// collectNames collects, once, the names that generated names must avoid.
+func (p *graphPatternPlanner) collectNames() {
 	if p.relations == nil {
 		p.relations = make(map[string]bool)
+		p.aliases = make(map[string]bool)
 		visited := make(map[treeClonePointer]reflect.Value)
 		cloneTreeValue(reflect.ValueOf(p.pattern), visited)
 		for key, node := range visited {
-			if key.typ == reflect.TypeFor[*tree.TableName]() {
+			switch key.typ {
+			case reflect.TypeFor[*tree.TableName]():
 				p.relations[strings.ToLower(string(node.Interface().(*tree.TableName).ObjectName))] = true
+			case reflect.TypeFor[*tree.AliasedTableExpr]():
+				p.aliases[strings.ToLower(string(node.Interface().(*tree.AliasedTableExpr).As.Alias))] = true
+			case reflect.TypeFor[*tree.CTE]():
+				if name := node.Interface().(*tree.CTE).Name; name != nil {
+					p.aliases[strings.ToLower(string(name.Alias))] = true
+				}
+			case reflect.TypeFor[*tree.UnresolvedName]():
+				// A qualifier of no table must stay an error.
+				if table := node.Interface().(*tree.UnresolvedName).TblName(); table != "" {
+					p.aliases[strings.ToLower(table)] = true
+				}
 			}
 		}
 		block := func(ref *CTERef) {
@@ -128,13 +178,6 @@ func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) str
 			block(region.cte)
 		}
 	}
-	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
-	name := base
-	for i := 1; p.relations[strings.ToLower(name)]; i++ {
-		name = base + " " + strconv.Itoa(i)
-	}
-	p.relations[strings.ToLower(name)] = true
-	return name
 }
 
 const (
@@ -168,11 +211,14 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
-	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
+	budget := p.builder.graphBudget
+	if err := budget.charge(ctx, &budget.nodes, s.nodes(), "plan node"); err != nil {
 		return nil, err
 	}
-	// Subqueries of the start filter must not declare a table of this name.
-	const startAlias = "start vertex"
+	if err := budget.charge(ctx, &budget.searchColumns, s.stepColumns(), "search column"); err != nil {
+		return nil, err
+	}
+	startAlias := p.startAlias()
 	filter, err := p.startFilter(ctx, path, start, startAlias)
 	if err != nil {
 		return nil, err
@@ -519,25 +565,29 @@ func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, star
 		most:   int(hop.Quantifier.Max),
 	}
 	budget := p.builder.graphBudget
+	// leaving holds the steps of the hop by the table they leave, in edge order,
+	// so that each is inspected once, however many tables are reached.
+	leaving := make(map[*GraphElementTable][]graphSearchStep)
+	for _, edge := range p.positions[p.offsets[path]+1].edges {
+		for _, reverse := range [...]bool{false, true} {
+			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
+				continue
+			}
+			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
+				return nil, err
+			}
+			step := graphSearchStep{edge: edge, reverse: reverse}
+			from, _ := step.endpoints()
+			leaving[from.vertex] = append(leaving[from.vertex], step)
+		}
+	}
 	for i := 0; i < len(s.tables); i++ {
-		for _, edge := range p.positions[p.offsets[path]+1].edges {
-			for _, reverse := range [...]bool{false, true} {
-				if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
-					continue
-				}
-				if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
-					return nil, err
-				}
-				step := graphSearchStep{edge: edge, reverse: reverse}
-				from, to := step.endpoints()
-				if from.vertex != s.tables[i] {
-					continue
-				}
-				s.steps = append(s.steps, step)
-				if _, seen := s.number[to.vertex]; !seen {
-					s.number[to.vertex] = len(s.tables)
-					s.tables = append(s.tables, to.vertex)
-				}
+		for _, step := range leaving[s.tables[i]] {
+			s.steps = append(s.steps, step)
+			_, to := step.endpoints()
+			if _, seen := s.number[to.vertex]; !seen {
+				s.number[to.vertex] = len(s.tables)
+				s.tables = append(s.tables, to.vertex)
 			}
 		}
 	}
@@ -576,6 +626,20 @@ func (s *graphSearch) nodes() int {
 		}
 	}
 	return nodes
+}
+
+// stepColumns is the number of key columns in the select lists of all steps:
+// each has those of the start and of every table of the search. It grows with
+// the product of steps and tables, which nodes does not count. A step counts
+// as MaxKeyParts columns for each table at most, however wide the keys are, so
+// that the budget allows every search that graphCandidateBudget allows when
+// every table inspects every edge.
+func (s *graphSearch) stepColumns() int {
+	columns := len(s.start.key)
+	for _, table := range s.tables {
+		columns += len(table.key)
+	}
+	return len(s.steps) * min(columns, MaxKeyParts*len(s.tables))
 }
 
 // keepsKeys reports whether the key of every vertex the step arrives at keeps
@@ -675,7 +739,12 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	// edge leads to. An edge without a target is not taken. An edge that is the row
 	// of the vertex itself, such as a message with the message it replies to, needs
 	// no scan of its own.
-	follow := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
+	// The scans of the anchor, where a moved start condition is bound, take
+	// the names startAlias chose; the recursive members bind no user subquery.
+	follow := func(tables tree.TableExpr, step graphSearchStep, alias, edgeAlias, arrivalAlias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
 		same, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, from.vertex, step.edge, from)
@@ -722,7 +791,8 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 
 	var body tree.SelectStatement
 	if first := s.first(); first != nil {
-		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias)
+		p.startAlias()
+		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias, p.startEdge, p.startArrival)
 		if err != nil {
 			return nil, err
 		}
@@ -749,7 +819,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
 		}
 		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
-		tables, where, end, err := follow(tables, step, vertexAlias)
+		tables, where, end, err := follow(tables, step, vertexAlias, edgeAlias, arrivalAlias)
 		if err != nil {
 			return nil, err
 		}

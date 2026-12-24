@@ -58,6 +58,9 @@ type RemoteDataSource struct {
 	// columnPrefetchCursor is the block the column prefetches reach.
 	columnPrefetchCursor int
 	prefetch             ScanPrefetch
+	// singleBlockScan is true when the full scan reliably has only one persisted
+	// block, so whole-column object prefetch is skipped while exact reads remain.
+	singleBlockScan bool
 
 	orderBy  []*plan.OrderBySpec
 	readSpec *objectio.ColumnReadSpec
@@ -142,12 +145,29 @@ func (rs *RemoteDataSource) Next(
 	rs.batchPrefetch(ctx, seqNums)
 	cur := rs.blockAt(rs.cursor)
 	// An ordered scan reads blocks of objects in zone-map order and may read one block of
-	// an object; it asks for no object's columns, ahead of it or when it enters the object.
-	if rs.orderedBlocks == nil && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+	// an object; a confirmed single-block point scan likewise reads only one block.
+	// Neither asks for an object's whole column ranges, ahead of it or when entering it.
+	if rs.columnPrefetchAllowed(ctx) {
 		rs.prefetch.Reach(ctx, rs.fs, &cur, seqNums)
 	}
 	rs.cursor++
 	return &cur, engine.Persisted, nil
+}
+
+func (rs *RemoteDataSource) SetSingleBlockScan(single bool) {
+	rs.singleBlockScan = single
+}
+
+func (rs *RemoteDataSource) PrefetchInitializedForTest() bool {
+	return rs.prefetch.InitializedForTest()
+}
+
+func (rs *RemoteDataSource) columnPrefetchAllowed(ctx context.Context) bool {
+	return rs.orderedBlocks == nil && !rs.singleBlockScan && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch)
+}
+
+func (rs *RemoteDataSource) BoundedColumnPrefetch(ctx context.Context) bool {
+	return rs.singleBlockScan && len(rs.orderBy) == 0 && rs.orderedBlocks == nil && !IsPartialScanScope(ctx)
 }
 
 func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
@@ -158,8 +178,7 @@ func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
 }
 
 func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16) {
-	policy := fileservice.GetFileServicePolicy(ctx)
-	if policy.Any(fileservice.ColumnPrefetch) && rs.orderedBlocks == nil {
+	if rs.columnPrefetchAllowed(ctx) {
 		rs.prefetchColumns(ctx, seqNums)
 	}
 	// TODO: remove proc and don't GetService
@@ -184,6 +203,7 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 		bids[idx-begin] = blk.BlockID
 	}
 
+	policy := fileservice.GetFileServicePolicy(ctx)
 	if !ioutil.PrefetchSkipped(ctx, rs.fs, policy, blks[0]) {
 		var err error
 		if skip, needMeta := SparseDataPrefetch(ctx, blks[0]); needMeta {
