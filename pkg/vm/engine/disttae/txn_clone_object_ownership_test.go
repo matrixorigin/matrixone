@@ -80,8 +80,8 @@ func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
 		metadata := colexec.AllocCNS3ResultBat(false)
 		defer metadata.Clean(mp)
 		require.NoError(t, colexec.ExpandObjectStatsToBatch(mp, false, metadata, false, stats))
-		require.NoError(t, txn.WriteFile(INSERT, table.accountId, table.db.databaseId, table.tableId,
-			table.db.databaseName, table.tableName, name, metadata, txn.tnStores[0]))
+		require.NoError(t, txn.writeFileWithAutoIncrEpoch(INSERT, table.accountId, table.db.databaseId, table.tableId,
+			table.db.databaseName, table.tableName, name, metadata, txn.tnStores[0], 0))
 	}
 
 	stats := mockStatsList(t, 2)
@@ -93,21 +93,29 @@ func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
 	original := objects[objectID]
 
 	record(stats[1]) // A file first written in the rolled-back statement must still be collected.
-	transfer := func(name string) {
+	transfer := func(name string, from, to uint32) {
 		t.Helper()
 		txn.Lock()
-		err := txn.transferWorkspaceWritesForAlterLocked(table.tableId, name, nil)
+		err := txn.transferWorkspaceWritesForAlterLocked(table.tableId, name, nil, from, to)
 		txn.Unlock()
 		require.NoError(t, err)
 	}
-	transfer("intermediate")
-	transfer("renamed")
+	transfer("intermediate", 0, 1)
+	require.Equal(t, uint32(1), objects[objectID].autoIncrEpoch)
+	transfer("second_column_name", 1, 2)
+	transfer("renamed", 2, 2) // A plain table-name rename preserves the epoch.
+	require.Equal(t, uint32(2), objects[objectID].autoIncrEpoch)
+	require.True(t, objects[objectID].autoIncrEpochKnown)
+	require.Equal(t, uint32(2), txn.writes[len(txn.writes)-2].autoIncrEpoch)
+	require.True(t, txn.writes[len(txn.writes)-2].autoIncrEpochKnown)
 	require.Equal(t, "renamed", objects[objectID].tbName)
 	require.Same(t, txn.writes[len(txn.writes)-2].bat, objects[objectID].objBat)
 
 	require.NoError(t, txn.RollbackLastStatement(ctx))
 	require.Len(t, txn.writes, 1)
 	require.Same(t, original.objBat, txn.writes[0].bat)
+	require.Equal(t, uint32(0), txn.writes[0].autoIncrEpoch)
+	require.True(t, txn.writes[0].autoIncrEpochKnown)
 	require.Equal(t, original, objects[objectID])
 	require.Empty(t, txn.batchSelectList)
 	require.NoError(t, gcPool.ReleaseTimeout(5*time.Second))

@@ -862,13 +862,16 @@ func constructMergeblock(eng engine.Engine, node *plan.Node) *mergeblock.MergeBl
 
 func constructLockOp(node *plan.Node, eng engine.Engine) (*lockop.LockOp, error) {
 	arg := lockop.NewArgumentByEngine(eng)
-	for _, target := range node.LockTargets {
+	for i, target := range node.LockTargets {
 		partitionColPos := int32(-1)
 		if target.HasPartitionCol {
 			partitionColPos = target.PartitionColIdxInBat
 		}
 		typ := plan2.MakeTypeByPlan2Type(target.PrimaryColTyp)
 		arg.AddLockTargetWithMode(target.GetTableId(), target.GetObjRef(), target.GetMode(), target.GetPrimaryColIdxInBat(), typ, partitionColPos, target.GetRefreshTsIdxInBat(), target.GetLockRows(), target.GetLockTableAtTheEnd())
+		if target.ForShare {
+			arg.MarkForShare(i)
+		}
 		if target.RequireExactRows {
 			arg.RequireExactRows(target.TableId)
 		}

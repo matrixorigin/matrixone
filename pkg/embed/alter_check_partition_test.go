@@ -984,6 +984,12 @@ func (s *pausedCurrentValueService) CurrentValueByIndex(ctx context.Context, tab
 	return s.AutoIncrementService.CurrentValueByIndex(ctx, tableID, index)
 }
 
+// The wrapper intercepts only metadata lookups. Forward rename lifecycle
+// calls so the catalog epoch and allocator generation advance together.
+func (s *pausedCurrentValueService) RenameColumn(ctx context.Context, tableID uint64, oldName, newName string, colIndex int, txn client.TxnOperator) error {
+	return incrservice.RenameColumn(ctx, s.AutoIncrementService, tableID, oldName, newName, colIndex, txn)
+}
+
 func TestAlterCheckCurrentValueRenameSnapshot(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -1140,5 +1146,116 @@ func TestAlterCheckSQLRollbackTypedErrors(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 		require.Equal(t, 4, counted.transactions)
 		require.True(t, moerr.IsMoErrCode(store.UpdateMinValue(ctx, tableID, "id", 5, nil), moerr.ErrTxnNeedRetryWithDefChanged))
+	})
+}
+
+func TestAutoIncrementAlterSnapshotVisibility(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		ddlCN, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		writerCN, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		ddl := alterCheckConnection(t, ctx, ddlCN)
+		writer := alterCheckConnection(t, ctx, writerCN)
+		const db = "auto_increment_visibility"
+		alterCheckExec(t, ctx, ddl, "DROP DATABASE IF EXISTS "+db)
+		alterCheckExec(t, ctx, ddl, "CREATE DATABASE "+db)
+		defer func() { _, _ = ddl.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+
+		for _, tc := range []struct {
+			name, clauses, insert string
+		}{
+			{"explicit", "AUTO_INCREMENT=1000", "1000"},
+			{"implicit", "AUTO_INCREMENT=1000, ALGORITHM=INPLACE", "NULL"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table := db + "." + tc.name
+				waitAlterCheckCommit(t, ctx, ddlCN, writerCN)
+				// CREATE on the writer gives it a pre-reserved range beginning
+				// at 1000. Neither writer may update the allocator row, since
+				// a write conflict during reset would refresh the stale snapshot.
+				alterCheckExec(t, ctx, writer, "CREATE TABLE "+table+" (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=1000")
+				waitAlterCheckCommit(t, ctx, writerCN, ddlCN)
+				var tableID, writerOffset uint64
+				require.NoError(t, ddl.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname=?", db, tc.name).Scan(&tableID))
+				require.NoError(t, writer.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=0", tableID).Scan(&writerOffset))
+				require.Greater(t, writerOffset, uint64(1000))
+				hook := moruntime.MustGetTestingContext(ddlCN.ServiceID())
+				paused, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				workCtx, stop := context.WithCancel(ctx)
+				var first atomic.Bool
+				var tookNoWait atomic.Bool
+				var resumed sync.Once
+				resume := func() { resumed.Do(func() { close(release) }) }
+				before, adjust := hook.GetBeforeLockFunc(), hook.GetAdjustLockResultFunc()
+				var alterErr error
+				go func() {
+					defer close(done)
+					svc := ddlCN.RawService().(cnservice.Service)
+					alterErr = svc.GetSQLExecutor().ExecTxn(workCtx, func(tx executor.TxnExecutor) error {
+						txnID := bytes.Clone(tx.Txn().Txn().ID)
+						defer hook.SetBeforeLockFunc(before)
+						defer hook.SetAdjustLockResultFunc(adjust)
+						hook.SetBeforeLockFunc(func(idTxn []byte, id uint64) {
+							// DML also takes a shared catalog row lock. Pause before
+							// ALTER acquires its exclusive metadata lock so the writer
+							// can commit before either exclusive lock is requested.
+							if bytes.Equal(idTxn, txnID) && id == catalog.MO_TABLES_ID && first.CompareAndSwap(false, true) {
+								close(paused)
+								select {
+								case <-release:
+								case <-workCtx.Done():
+								}
+							}
+						})
+						hook.SetAdjustLockResultFunc(func(idTxn []byte, id uint64, result *lock.Result) {
+							if bytes.Equal(idTxn, txnID) && id == tableID {
+								tookNoWait.Store(!result.HasConflict)
+							}
+						})
+
+						res, err := tx.Exec("ALTER TABLE "+table+" "+tc.clauses, executor.StatementOption{})
+						if err == nil {
+							res.Close()
+						}
+						return err
+					}, executor.Options{}.WithAccountID(catalog.System_Account).WithMinCommittedTS(svc.GetTxnClient().GetLatestCommitTS()))
+				}()
+				defer func() {
+					stop()
+					resume()
+					<-done
+				}()
+				select {
+				case <-paused:
+				case <-done:
+					t.Fatalf("ALTER exited before catalog lock: %v", alterErr)
+				case <-workCtx.Done():
+					t.Fatal(workCtx.Err())
+				}
+				writerCtx, cancelWriter := context.WithTimeout(ctx, 30*time.Second)
+				defer cancelWriter()
+				alterCheckExec(t, writerCtx, writer, "INSERT INTO "+table+" VALUES ("+tc.insert+")")
+				var writerMax uint64
+				require.NoError(t, writer.QueryRowContext(writerCtx, "SELECT MAX(id) FROM "+table).Scan(&writerMax))
+				require.Equal(t, uint64(1000), writerMax)
+				var afterWriter uint64
+				require.NoError(t, writer.QueryRowContext(writerCtx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=0", tableID).Scan(&afterWriter))
+				require.Equal(t, writerOffset, afterWriter, "writer must consume its reserved range without modifying the allocator row")
+				resume()
+				<-done
+				require.True(t, tookNoWait.Load(), "source table lock must take the no-wait path")
+				require.NoError(t, alterErr)
+				var offset uint64
+				require.NoError(t, ddl.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_index=0", tableID).Scan(&offset))
+				require.Equal(t, uint64(1000), offset)
+				alterCheckExec(t, ctx, ddl, "INSERT INTO "+table+" VALUES (NULL)")
+				var maxID uint64
+				require.NoError(t, ddl.QueryRowContext(ctx, "SELECT MAX(id) FROM "+table).Scan(&maxID))
+				require.Equal(t, uint64(1001), maxID)
+			})
+		}
 	})
 }

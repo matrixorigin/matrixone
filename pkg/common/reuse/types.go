@@ -64,7 +64,7 @@ func init() {
 	if ok {
 		switch strings.ToLower(enable) {
 		case "true":
-			enableChecker.Store(true)
+			checkerScopes.Store(1)
 		}
 	}
 
@@ -72,7 +72,7 @@ func init() {
 	if ok {
 		switch strings.ToLower(enable) {
 		case "true":
-			enableChecker.Store(true)
+			checkerScopes.Store(1)
 			enableVerbose.Store(true)
 		}
 	}

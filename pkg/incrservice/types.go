@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -104,6 +105,81 @@ type AutoIncrementService interface {
 	// GetLastAllocateTS gets the oldest allocation timestamp that can still
 	// issue a value from the transaction-private or committed column cache.
 	GetLastAllocateTS(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, colName string) (timestamp.Timestamp, error)
+}
+
+// AutoColumnOffset is one transaction-owned reset. SetOffsets applies all
+// offsets under one DDL transaction and publishes one replacement cache.
+type AutoColumnOffset struct {
+	ColName string
+	Offset  uint64
+}
+
+func SupportsBatch(svc AutoIncrementService) bool {
+	_, ok := svc.(interface {
+		SetOffsets(context.Context, uint64, []AutoColumnOffset, client.TxnOperator) error
+	})
+	return ok
+}
+
+// SetOffsets uses the batch owner when available and retains compatibility
+// with older service implementations and generated test doubles.
+func SetOffsets(
+	ctx context.Context,
+	svc AutoIncrementService,
+	tableID uint64,
+	offsets []AutoColumnOffset,
+	txn client.TxnOperator,
+) error {
+	if batch, ok := svc.(interface {
+		SetOffsets(context.Context, uint64, []AutoColumnOffset, client.TxnOperator) error
+	}); ok {
+		return batch.SetOffsets(ctx, tableID, offsets, txn)
+	}
+	for _, offset := range offsets {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if err := svc.SetOffset(ctx, tableID, offset.ColName, offset.Offset, txn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RenameColumn reconciles the allocator identity for a rename when the
+// concrete service supports it. The optional shape keeps planner test doubles
+// source compatible while the production service performs the transactionally
+// keyed update.
+func RenameColumn(
+	ctx context.Context,
+	svc AutoIncrementService,
+	tableID uint64,
+	oldName, newName string,
+	colIndex int,
+	txn client.TxnOperator,
+) error {
+	if renamer, ok := svc.(interface {
+		RenameColumn(context.Context, uint64, string, string, int, client.TxnOperator) error
+	}); ok {
+		return renamer.RenameColumn(ctx, tableID, oldName, newName, colIndex, txn)
+	}
+	return nil
+}
+
+// CommitOffsetReset ends statement-level restore history when the concrete
+// service supports generations. Older implementations remain source compatible.
+func CommitOffsetReset(
+	ctx context.Context,
+	svc AutoIncrementService,
+	tableID uint64,
+	txn client.TxnOperator,
+) error {
+	if committer, ok := svc.(interface {
+		CommitOffsetReset(context.Context, uint64, client.TxnOperator) error
+	}); ok {
+		return committer.CommitOffsetReset(ctx, tableID, txn)
+	}
+	return nil
 }
 
 // incrTableCache a cache containing auto-incremented columns of a table, an incrCache may
@@ -194,6 +270,10 @@ type IncrValueStore interface {
 	Close()
 }
 
+type autoColumnRenamer interface {
+	RenameColumn(context.Context, uint64, string, string, int, client.TxnOperator) error
+}
+
 // AutoColumn model
 type AutoColumn struct {
 	TableID  uint64
@@ -204,6 +284,9 @@ type AutoColumn struct {
 	catalogName string
 	Offset      uint64
 	Step        uint64
+	// epoch identifies the catalog generation that owns the range.
+	// The SQL store validates it against mo_tables.extra_info.
+	epoch uint32
 	// isInternal is authoritative hidden fake-PK ownership from the table
 	// definition, not inferred from a name supplied by a SQL-visible column.
 	// A column named __mo_fake_pk_col that is user-visible is NOT internal.
@@ -285,7 +368,7 @@ func getAutoColumnsFromDef(def *plan.TableDef, include func(*plan.ColDef) bool) 
 	for i, col := range def.Cols {
 		if col.Typ.AutoIncr && include(col) {
 			cols = append(cols, AutoColumn{
-				ColName:    col.Name,
+				ColName:    sqlcompat.ToLower(col.Name),
 				TableID:    def.TblId,
 				Step:       1,
 				Offset:     def.AutoIncrOffset,

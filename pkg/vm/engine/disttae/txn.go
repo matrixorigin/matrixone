@@ -150,7 +150,20 @@ func (txn *Transaction) appendWorkspaceEntryLocked(entry Entry) {
 	txn.writes = append(txn.writes, entry)
 }
 
-func (txn *Transaction) transferWorkspaceWritesForAlterLocked(tableId uint64, tableName string, renameColMap map[string]string) error {
+// A CREATE followed by ALTER in the same transaction is folded into one
+// CREATE request at the TN. Its transferred writes must depend on the final
+// schema epoch, since the intermediate generations are never sent to the TN.
+func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
+	tableId uint64,
+	tableName string,
+	renameColMap map[string]string,
+	previousEpoch, successorEpoch uint32,
+) error {
+	if previousEpoch != successorEpoch {
+		if err := txn.requireAutoIncrEpochFenceCommit(successorEpoch, true); err != nil {
+			return err
+		}
+	}
 	for i, n := 0, len(txn.writes); i < n; i++ {
 		if cur := txn.writes[i]; cur.tableId == tableId && cur.bat != nil && cur.bat.RowCount() > 0 {
 			if sels, exist := txn.batchSelectList[cur.bat]; exist && len(sels) == cur.bat.RowCount() {
@@ -158,6 +171,11 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(tableId uint64, ta
 			}
 			transferred := cur
 			transferred.tableName = tableName // in case renaming
+			// Only the creator's proven predecessor dependency can transfer.
+			// Preserve unknown and mismatched epochs for the normal TN check.
+			if transferred.autoIncrEpochKnown && transferred.autoIncrEpoch == previousEpoch {
+				transferred.autoIncrEpoch = successorEpoch
+			}
 			var err error
 			transferred.bat, err = cur.bat.Dup(txn.proc.Mp())
 			transferred.accountedSize = 0
@@ -205,6 +223,8 @@ func (txn *Transaction) transferWorkspaceObjectSummariesLocked(from, to Entry) {
 		previous = append(previous, previousSummary{id: id, summary: summary})
 		summary.tbName = to.tableName
 		summary.objBat = to.bat
+		summary.autoIncrEpoch = to.autoIncrEpoch
+		summary.autoIncrEpochKnown = to.autoIncrEpochKnown
 		objects[id] = summary
 	}
 	if len(previous) != 0 {
@@ -3245,6 +3265,7 @@ func (txn *Transaction) Rollback(ctx context.Context) error {
 }
 
 func (txn *Transaction) delTransaction() {
+	defer txn.takeStatementRollback()
 	txn.Lock()
 	defer txn.Unlock()
 	if txn.removed {

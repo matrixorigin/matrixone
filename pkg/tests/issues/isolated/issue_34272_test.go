@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package wordpress
+package isolated
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -28,18 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWordPressOptionsDDLAndIndexes34272(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithDataPath(t.TempDir()))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-
+func testWordPressOptionsDDLAndIndexes34272(t *testing.T, cn embed.ServiceOperator) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -47,7 +38,7 @@ func TestWordPressOptionsDDLAndIndexes34272(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
-	schema := strings.ToLower(testutils.GetDatabaseName(t))
+	const schema = "wp_options_34272"
 	_, err = conn.ExecContext(ctx, "create database "+schema)
 	require.NoError(t, err)
 	t.Cleanup(func() {
