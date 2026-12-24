@@ -173,3 +173,22 @@ id    z
 23    1
 drop pitr old31918;
 drop database old31918_db;
+drop pitr if exists p_part31918;
+drop database if exists part31918;
+create database part31918;
+use part31918;
+create table t(id int primary key) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (100));
+insert into t values (7);
+create pitr p_part31918 for table part31918 t range 1 'h';
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where t.reldatabase = 'part31918' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+bound
+1
+alter table t partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where t.reldatabase = 'part31918' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+bound
+1
+select id from t;
+id
+7
+drop pitr p_part31918;
+drop database part31918;

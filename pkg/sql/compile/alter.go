@@ -3241,12 +3241,25 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		)
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
-		return ps.Redefine(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			newOptions,
-			c.proc.GetTxnOperator(),
-		)
+		// Redefine drops the partitioned parent and renames a staged
+		// table into its place. Resolve that successor in the same txn.
+		ctx, txn := c.proc.Ctx, c.proc.GetTxnOperator()
+		accountID, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return err
+		}
+		if err := ps.Redefine(ctx, qry.TableDef.TblId, newOptions, txn); err != nil {
+			return err
+		}
+		db, err := c.e.Database(ctx, qry.Database, txn)
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(ctx, qry.TableDef.Name, nil)
+		if err != nil {
+			return err
+		}
+		return c.rebindTablePitr(accountID, qry.Database, qry.TableDef.Name, qry.TableDef.TblId, rel.GetTableID(ctx))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }

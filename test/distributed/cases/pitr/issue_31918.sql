@@ -113,3 +113,18 @@ restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
 select id, z from old31918_db.t;
 drop pitr old31918;
 drop database old31918_db;
+
+-- Repartitioning also replaces the physical parent.
+drop pitr if exists p_part31918;
+drop database if exists part31918;
+create database part31918;
+use part31918;
+create table t(id int primary key) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (100));
+insert into t values (7);
+create pitr p_part31918 for table part31918 t range 1 'h';
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where t.reldatabase = 'part31918' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+alter table t partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.database_name = t.reldatabase where t.reldatabase = 'part31918' and t.relname = 't' and p.pitr_status = 1 and p.obj_id = t.rel_id;
+select id from t;
+drop pitr p_part31918;
+drop database part31918;
