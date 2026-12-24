@@ -409,6 +409,10 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
+	// this statement, each reference of a view or CTE again. NOT IN gets its
+	// NULL-correct join only when it is the only one (markNullAwareAnti).
+	quantifiedSubqueries int
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget

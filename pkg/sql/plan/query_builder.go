@@ -4927,6 +4927,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 
 		builder.generateRuntimeFilters(rootID)
+		builder.clearOuterFactUnderListFilter(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
 		// Write sources can also be planned with Query_SELECT before write

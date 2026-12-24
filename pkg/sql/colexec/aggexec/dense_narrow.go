@@ -93,6 +93,54 @@ func TakesRowCounts(agg AggFuncExec) bool {
 	return ok
 }
 
+// CountFewGroupRows is CountGroupRows for a state of at most FewCountGroups
+// groups: it counts in registers, and falls back to CountGroupRows when an id
+// is 8 or more.
+func CountFewGroupRows(counts *[RowCountSlots]int64, groups []uint64) bool {
+	return countGroupRowsPacked(counts, groups) || CountGroupRows(counts, groups)
+}
+
+// FewCountGroups is the most groups CountFewGroupRows counts in registers:
+// ids 0 (no group) to 7 fit the eight 8-bit fields of a uint64. A caller
+// with more groups calls CountGroupRows.
+const FewCountGroups = 7
+
+// packedCountPart is the most rows counted between two unpacks: a part of 504
+// rows adds at most 252 to a field (126 four-row steps), a shorter part at
+// most 253 (125 steps and 3 rows after them); a field holds 255.
+const packedCountPart = 504
+
+// countGroupRowsPacked counts in registers instead of in memory: with few
+// groups consecutive rows hit the same counter, and counters in memory make
+// each increment wait for the store before it. Rows i and i+2 add to register
+// a, rows i+1 and i+3 to register b, one 8-bit field per group id. It returns
+// false when an id is 8 or more; counts is then not to be used.
+func countGroupRowsPacked(counts *[RowCountSlots]int64, groups []uint64) bool {
+	*counts = [RowCountSlots]int64{}
+	var seen uint64
+	for len(groups) > 0 {
+		part := groups[:min(len(groups), packedCountPart)]
+		groups = groups[len(part):]
+		var a, b uint64
+		i := 0
+		for ; i+4 <= len(part); i += 4 {
+			g := part[i : i+4 : i+4]
+			g0, g1, g2, g3 := g[0], g[1], g[2], g[3]
+			seen |= g0 | g1 | g2 | g3
+			a += 1<<((g0&7)*8) + 1<<((g2&7)*8)
+			b += 1<<((g1&7)*8) + 1<<((g3&7)*8)
+		}
+		for ; i < len(part); i++ {
+			seen |= part[i]
+			a += 1 << ((part[i] & 7) * 8)
+		}
+		for g := 0; g <= FewCountGroups; g++ {
+			counts[g] += int64(a>>(8*g)&0xff) + int64(b>>(8*g)&0xff)
+		}
+	}
+	return seen <= FewCountGroups
+}
+
 // CountGroupRows sets counts[g] to the number of i with groups[i] == g. It
 // returns false, and counts is not to be used, when a group id is not below
 // RowCountSlots.
