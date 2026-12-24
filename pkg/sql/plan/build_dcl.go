@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -48,7 +49,7 @@ func CheckPrepareStatement(ctx context.Context, stmt tree.Statement) error {
 		return moerr.NewUnsupportedPS(ctx)
 	case *tree.CreateExtension, *tree.LoadExtension:
 		return newUnsupportedExtensionError(ctx)
-	case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ExplainStmt,
+	case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowCollation, *tree.ExplainStmt,
 		*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount,
 		*tree.CreatePitr, *tree.DropPitr, *tree.CreateCDC, *tree.DropCDC, *tree.CloneTable,
 		*tree.AnalyzeStmt, *tree.ShowPublications, *tree.ShowPublicationCoverage,
@@ -120,6 +121,14 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement, planningInput *Pla
 		}, nil, nil
 	case *tree.SetVar:
 		return buildSetVariablesWithQuery(stmt, ctx, true)
+	case *tree.Do:
+		// DO and SET retain their scalar expressions for frontend execution.
+		// Bind DO's expressions here to derive parameter and schema metadata.
+		assignments := make([]*tree.VarAssignmentExpr, len(stmt.Exprs))
+		for i, item := range stmt.Exprs {
+			assignments[i] = &tree.VarAssignmentExpr{Value: item.Expr}
+		}
+		return buildSetVariablesWithQuery(tree.NewSetVar(assignments), ctx, true)
 	case *tree.CloneTable:
 		if stmt.ToAccountOpt != nil && !stmt.IsRestore {
 			p, err := buildPrepareCloneTableWithAccount(stmt, ctx)
@@ -814,6 +823,16 @@ func buildExecute(stmt *tree.Execute, ctx CompilerContext) (*Plan, error) {
 
 	args := make([]*Expr, len(stmt.Variables))
 	for idx, variable := range stmt.Variables {
+		// In procedure EXECUTE USING, a same-named local supplies the
+		// value and type. The parameter builder resolves both at execution.
+		name := strings.ToLower(variable.Name)
+		if !variable.System && storedProcedureVariableScope(ctx.GetContext(), name) >= 0 {
+			local := *variable
+			local.Name = StoredProcedureVariablePrefix + name
+			typ, _ := binder.resolveUserVariableType(&local)
+			args[idx] = &Expr{Typ: typ, Expr: &plan.Expr_V{V: &plan.VarRef{Name: local.Name}}}
+			continue
+		}
 		arg, err := binder.baseBindExpr(variable, 0, true)
 		if err != nil {
 			return nil, err
