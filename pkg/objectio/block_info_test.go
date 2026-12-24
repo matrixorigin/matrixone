@@ -311,3 +311,24 @@ func TestPreAllocBlockInfoSlice(t *testing.T) {
 	b = PreAllocBlockInfoSlice(1000000000)
 	require.Equal(t, cap(b), 2000000*BlockInfoSize)
 }
+
+// The scan sets ObjectFlag_KeyRuns on its own copies next to the stored flags
+// and the level, so it must not change any of them.
+func TestKeyRunsFlagIsSeparate(t *testing.T) {
+	require.Zero(t, ObjectFlag_KeyRuns&(ObjectFlag_Appendable|ObjectFlag_Sorted|ObjectFlag_CNCreated|ObjectFlag_CNDeleted))
+	for level := range int8(8) {
+		var stats ObjectStats
+		WithSorted()(&stats)
+		stats.SetLevel(level)
+		var blk BlockInfo
+		blk.SetFlagByObjStats(&stats)
+		require.False(t, blk.HasKeyRuns())
+
+		stats[ObjectStatsLen-1] |= ObjectFlag_KeyRuns
+		blk.SetFlagByObjStats(&stats)
+		require.True(t, blk.HasKeyRuns())
+		require.True(t, blk.IsSorted())
+		require.False(t, blk.IsAppendable())
+		require.Equal(t, level, stats.GetLevel())
+	}
+}

@@ -261,10 +261,65 @@ select issue_32869_constant_expr((select o.a from inner_rows i where i.d > o.a l
        issue_32869_constant_mixed((select o.a from inner_rows i where i.d > o.a limit 0), 13) as mixed_value
 from outer_rows o where o.a = 11;
 create function issue_32869_hex(x int) returns varchar(1) language sql as 'X''31''';
-prepare issue_32869_set_hex from 'set @hex_answer = issue_32869_hex((select d from inner_rows)), @scalar_answer = (select X''31'')';
+-- The omitted argument guard must preserve literal numeric provenance, even
+-- though it evaluates the scalar subquery. An ordinary CASE is computed.
+select bin(issue_32869_hex(4)) as direct_bin, bin(issue_32869_hex((select d from inner_rows where d = 4))) as guarded_bin, bin(case when true then X'31' end) as case_bin;
+select conv(issue_32869_hex((select d from inner_rows where d = 4)), 10, 16) as guarded_conv, issue_32869_hex((select d from inner_rows where d = 4)) + 0 as guarded_number;
+-- @regex("Subquery returns more than 1 row", true)
+select bin(issue_32869_hex((select d from inner_rows)));
+-- A demanded call must evaluate even an omitted scalar argument (#34196).
+prepare issue_32869_set_hex_error from 'set @hex_answer = issue_32869_hex((select d from inner_rows)), @scalar_answer = (select X''31'')';
+-- @regex("Subquery returns more than 1 row", true)
+execute issue_32869_set_hex_error;
+deallocate prepare issue_32869_set_hex_error;
+-- Preserve the leaf binary-literal versus computed scalar distinction.
+prepare issue_32869_set_hex from 'set @hex_answer = issue_32869_hex(4), @scalar_answer = (select X''31''), @computed_hex = issue_32869_hex((select d from inner_rows where d = 4))';
 execute issue_32869_set_hex;
-select @hex_answer + 0 as hex_value, @scalar_answer + 0 as scalar_value;
+-- @metacmp(true)
+select @hex_answer + 0 as hex_value, @scalar_answer + 0 as scalar_value, @computed_hex + 0 as computed_value, hex(@computed_hex) as computed_bytes;
 deallocate prepare issue_32869_set_hex;
+-- Runtime binary flags must survive the argument guard, including prepared
+-- values and the frontend's assignment metadata. Text and regular CASE are
+-- computed string values, even when they contain the same bytes.
+create function issue_32869_keep_string(x int, y varchar(1)) returns varchar(1) language sql as '$2';
+select cast(issue_32869_keep_string(4, @hex_answer) as double) as direct_number,
+       cast(issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) as double) as guarded_number,
+       cast(issue_32869_keep_string((select d from inner_rows where d = 4), @scalar_answer) as double) as text_number,
+       cast(case when true then @hex_answer end as double) as case_number;
+select if(true, cast(issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) as double), 0) as selected_number,
+       if(false, cast(issue_32869_keep_string((select d from inner_rows), @hex_answer) as double), 0) as skipped_number;
+prepare issue_32869_keep_param from 'select cast(issue_32869_keep_string(4, ?) as double) as direct_param, cast(issue_32869_keep_string((select d from inner_rows where d = 4), ?) as double) as guarded_param';
+execute issue_32869_keep_param using @hex_answer, @hex_answer;
+execute issue_32869_keep_param using @scalar_answer, @scalar_answer;
+execute issue_32869_keep_param using @hex_answer, @hex_answer;
+deallocate prepare issue_32869_keep_param;
+prepare issue_32869_set_variable from 'set @guarded_variable = issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer), @guarded_text = issue_32869_keep_string((select d from inner_rows where d = 4), @scalar_answer)';
+execute issue_32869_set_variable;
+select @guarded_variable + 0 as variable_value, @guarded_text + 0 as text_value;
+deallocate prepare issue_32869_set_variable;
+select issue_32869_keep_string((select d from inner_rows where d = 4), @hex_answer) into @into_variable;
+select @into_variable + 0 as into_value;
+-- A HEX seconds value retains integral TIME precision across the guard.
+select cast(maketime(1, 1, issue_32869_hex(4)) as varchar) as direct_time,
+       cast(maketime(1, 1, issue_32869_hex((select d from inner_rows where d = 4))) as varchar) as guarded_time;
+-- DECIMAL assignment must use the magnitude before applying the destination scale.
+create table issue_32869_decimal_results(id int primary key, v decimal(8,2));
+insert into issue_32869_decimal_results select 1, issue_32869_hex(4);
+insert into issue_32869_decimal_results select 2, issue_32869_hex((select d from inner_rows where d = 4));
+select * from issue_32869_decimal_results order by id;
+-- @regex("Subquery returns more than 1 row", true)
+insert into issue_32869_decimal_results select 3, issue_32869_hex((select d from inner_rows));
+update issue_32869_decimal_results set v = 0;
+update issue_32869_decimal_results set v = issue_32869_hex((select d from inner_rows where d = 4)) where id = 1;
+insert into issue_32869_decimal_results values (2, 0) on duplicate key update v = issue_32869_hex((select d from inner_rows where d = 4));
+-- @regex("Subquery returns more than 1 row", true)
+update issue_32869_decimal_results set v = issue_32869_hex((select d from inner_rows)) where id = 1;
+create sequence issue_32869_decimal_seq start with 1;
+insert into issue_32869_decimal_results select 3, issue_32869_hex(nextval('issue_32869_decimal_seq'));
+select * from issue_32869_decimal_results order by id;
+select nextval('issue_32869_decimal_seq') as after_assignment;
+drop sequence issue_32869_decimal_seq;
+drop table issue_32869_decimal_results;
 prepare issue_32869_set_lazy from 'set @answer = case when exists(select 1 from outer_rows) then 7 else (select (select o.a from inner_rows i where i.d > o.a limit 0) from outer_rows o) end';
 execute issue_32869_set_lazy;
 select @answer;
