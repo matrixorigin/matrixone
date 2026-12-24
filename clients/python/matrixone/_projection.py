@@ -229,6 +229,18 @@ class _Field(NamedTuple):
     result_key: Optional[str] = None
     entity: Optional[EntitySlot] = None
 
+    def source_expression(self, table, joins):
+        """A raw alias names the destination, never the decoder."""
+        if table is None or not self.reference or hasattr(self.expression, 'type'):
+            return self.expression
+        if (self.qualifier or joins) and not _root_qualifier(self.qualifier, table.name, joins):
+            return None
+        name = _unquote(self.reference)
+        if self.reference.startswith('"') or name.isdigit():
+            return None
+        matches = [col for col in table.columns if col.name.lower() == name.lower()]
+        return matches[0] if len(matches) == 1 else None
+
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
         if self.star:
@@ -260,11 +272,17 @@ class _Field(NamedTuple):
 def _raw_field(sql, expression):
     sql = _SELECT_OPTIONS.sub('', sql.strip())
     match = _COLUMN_REFERENCE.fullmatch(sql)
+    alias = None
+    if not match:
+        suffix = _ALIAS.search(sql)
+        if suffix:
+            alias = _unquote(suffix[1])
+            source = re.sub(r'(?i)\s+AS$', '', sql[:suffix.start()].rstrip())
+            match = _COLUMN_REFERENCE.fullmatch(source)
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
-        return _Field(expression, reference=match['name'], qualifier=qualifier)
-    alias = _ALIAS.search(sql)
-    return _Field(expression, alias=_unquote(alias[1]) if alias else None)
+        return _Field(expression, reference=match['name'], qualifier=qualifier, alias=alias)
+    return _Field(expression, alias=alias)
 
 
 def _fields(column):

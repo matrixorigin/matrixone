@@ -161,6 +161,14 @@ def test_legacy_mapped_processors_run_once(people):
     assert Query(Item, client).select(Item.name).filter_by(id=2).first().name == "read:tag:updated"
     assert Query(Item, client).select(Item.name).filter_by(id=2).scalar() == "read:tag:updated"
 
+    Query(Item, client).filter_by(id=1).update(name=sa.func.upper(Item.name)).execute()
+    assert client.execute("SELECT stored_name FROM items WHERE id=1").scalar() == "TAG:A"
+    assert Query(Item, client).select("id AS name").filter_by(id=1).one().name == 1
+
+    alias = Query(Item, client).select("stored_name AS name").filter_by(id=2)
+    assert alias.one().name == alias.scalar() == "read:tag:updated"
+    assert Query(Item, client).select("upper(stored_name) AS name").filter_by(id=2).one().name == "TAG:UPDATED"
+
     # A typed executor already applied the result processor.
     typed = client.execute(sa.select(Item.__table__).where(Item.id == 2))
     client.execute = Mock(return_value=typed)
@@ -187,6 +195,7 @@ def test_legacy_enum_and_json(people):
     Query(Record, client).insert(id=1, status=Status.ACTIVE, payload={"n": 3}, amount=2.75).execute()
     row = Query(Record, client).filter_by(status=Status.ACTIVE).one()
     assert row.status is Status.ACTIVE and row.payload == {"n": 3}
+    assert Query(Record, client).select("id AS payload").one().payload == 1
     assert isinstance(row.amount, Decimal) and row.amount == Decimal("2.75")
 
 
@@ -448,11 +457,21 @@ async def test_joined_base_loads_subtype_state(asynchronous):
         salary = sa.Column(sa.Integer)
         __mapper_args__ = {"polymorphic_identity": "employee"}
 
+    class Contractor(Person):
+        __tablename__ = "contractors"
+        id = sa.Column(sa.ForeignKey(Person.id), primary_key=True)
+        salary = sa.Column(sa.Integer)
+        __mapper_args__ = {"polymorphic_identity": "contractor"}
+
     engine = sa.create_engine("sqlite://")
     try:
         base.metadata.create_all(engine)
         with engine.begin() as conn:
-            conn.execute(Person.__table__.insert(), [{"id": 1, "kind": "employee"}, {"id": 2, "kind": "person"}])
+            conn.execute(
+                Person.__table__.insert(),
+                [{"id": 1, "kind": "employee"}, {"id": 2, "kind": "person"}, {"id": 3, "kind": "contractor"}],
+            )
+            conn.execute(Contractor.__table__.insert(), {"id": 3, "salary": 300})
             conn.execute(Employee.__table__.insert(), {"id": 1, "salary": 100})
 
             def execute(sql, params=None, **kwargs):
@@ -461,8 +480,13 @@ async def test_joined_base_loads_subtype_state(asynchronous):
             client.execute = AsyncMock(side_effect=execute) if asynchronous else execute
             result = client.query(Person).order_by(Person.id).all()
             rows = await result if asynchronous else result
-            assert [type(row) for row in rows] == [Employee, Person]
-            assert rows[0].salary == 100
+            assert [type(row) for row in rows] == [Employee, Person, Contractor]
+            assert (rows[0].salary, rows[2].salary) == (100, 300)
+
+            for target in (Person, sa.orm.aliased(Person, name="ap")):
+                result = client.query(target).filter("id = ?", 1).first()
+                employee = await result if asynchronous else result
+                assert type(employee) is Employee and employee.salary == 100
 
             mixed = client.query(Person, Person.kind).alias("p").order_by(Person.id)
             result = mixed.all()

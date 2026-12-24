@@ -169,7 +169,7 @@ def _project_columns(columns, query):
             target = query._read_entity if col is query.model_class else col
             entity = EntitySlot(target, _entity_info(target) if target is not col else inspected)
             if target is not col:
-                entity.name = col.__name__
+                entity.name = inspected.name if inspected.is_aliased_class else col.__name__
             entities[len(projected)] = entity
             projected.extend(_project(column) for column in entity.columns.values())
         else:
@@ -624,8 +624,8 @@ class Query:
         mapper = self.model_class.__mapper__
         expressions = []
         for slot, key in zip(slots, attributes):
-            expression = slot.expression
-            if key is not None and not hasattr(expression, 'type'):
+            expression = slot.source_expression(table, self._join_names) if slot.alias else slot.expression
+            if key is not None and slot.alias is None and not hasattr(expression, 'type'):
                 prop = mapper.column_attrs[key] if isinstance(key, str) else key
                 expression = prop.columns[0]
             expressions.append(expression)
@@ -756,7 +756,8 @@ class Query:
             rows = rows_from_result(result)
             if not rows:
                 return None
-            expression = self._projection.fields[0].expression
+            table = getattr(self.model_class, '__table__', None)
+            expression = self._projection.fields[0].source_expression(table, self._join_names)
             dialect = _result_dialect(self.client, result)
             return _process_rows(result, rows, [expression], dialect)[0][0]
 
@@ -830,10 +831,15 @@ class Query:
             for key in kwargs:
                 if key not in columns:
                     raise ValueError(f'Unknown model field: {key}')
-            kwargs = {
-                sql_identifier(columns[key], force=True): self._bind_value(key, value)
-                for key, value in kwargs.items()
-            }
+            from sqlalchemy.sql.elements import ClauseElement
+
+            assignments = {}
+            for key, value in kwargs.items():
+                value = normalize_expression(value)
+                if not isinstance(value, ClauseElement):
+                    value = self._bind_value(key, value)
+                assignments[sql_identifier(columns[key], force=True)] = value
+            kwargs = assignments
         self._query_type = "UPDATE"
         self._update_values.update(kwargs)
         return self
@@ -1047,18 +1053,44 @@ class BaseMatrixOneQuery:
     @cached_property
     def _read_entity(self):
         """Let SQLAlchemy own joined inheritance conditions for buffered entity reads."""
+        from sqlalchemy import select
         from sqlalchemy.orm import with_polymorphic
+        from sqlalchemy.sql.selectable import Alias, Join
 
         inspected = _entity_info(self.model_class)
         mapper = inspected.mapper
-        if inspected.is_aliased_class or mapper.polymorphic_on is None:
+        if mapper.polymorphic_on is None:
+            return self.model_class
+        source = inspected.selectable
+        if inspected.is_aliased_class and not (isinstance(source, Alias) and source.element is mapper.local_table):
             return self.model_class
         children = [
             child.class_
             for child in mapper.self_and_descendants
             if not child.concrete and child.local_table is not mapper.local_table
         ]
-        return with_polymorphic(self.model_class, children) if children else self.model_class
+        if not children:
+            return self.model_class
+        # Keep inheritance joins private to the entity. Child PKs must not
+        # make formerly unambiguous names in outer SQL fragments ambiguous.
+        joined = with_polymorphic(mapper.class_, children)
+        if isinstance(source, Join):
+            # An intermediate subclass already exposes multiple table qualifiers.
+            return joined
+        # SQLAlchemy anonymous duplicate labels are local to a single
+        # compilation. Our SELECT and FROM fragments compile independently.
+        columns = list(mapper.local_table.c)
+        names = {column.name.lower() for column in columns}
+        for key, column in entity_columns(joined, _entity_info(joined)).items():
+            if isinstance(key, str) or column.table is mapper.local_table:
+                continue
+            name = column.name
+            while name.lower() in names:
+                name = "_" + name
+            names.add(name.lower())
+            columns.append(column.label(name))
+        derived = select(*columns).select_from(selectable_of(joined)).subquery(source.name)
+        return with_polymorphic(mapper.class_, children, selectable=derived)
 
     @cached_property
     def _read_columns(self):
@@ -1073,7 +1105,7 @@ class BaseMatrixOneQuery:
         ):
             return self._table_target()
         source = selectable_of(self._read_entity)
-        return compile_from(adapt_expression(source, self._source_selectable, self._root_selectable))
+        return compile_from(source.alias(self._table_alias) if self._table_alias else source)
 
     def _table_target(self):
         table = self._qualified_table_name()
@@ -1099,6 +1131,9 @@ class BaseMatrixOneQuery:
 
         if not (predicate and hasattr(expression, 'compile_for_query')):
             expression = normalize_expression(expression)
+        if projection and self._table_alias and self._is_sqlalchemy_model and self._read_entity is not self.model_class:
+            source = selectable_of(self._read_entity)
+            expression = adapt_expression(expression, source, source.alias(self._table_alias))
         contextual_root = self._root_selectable
         if isinstance(self.model_class, str):
             nodes = list(visitors.iterate(expression)) if isinstance(expression, ClauseElement) else []
