@@ -507,27 +507,47 @@ func copyCachedVector(
 	}
 	defer source.Free(nil)
 
+	// A legacy CTAS column can still be ANY in the catalog after TN
+	// recovered its NULL-only WAL vector as TEXT. Copy just the validity
+	// bits. ANY has no physical value width and must never take TEXT data.
+	legacyNulls := toVec.IsNullOnlyAny() && source.GetType().Oid == types.T_text &&
+		(source.IsConstNull() || (!source.IsConst() && source.Length() > 0 &&
+			source.GetNulls().GetBitmap().CountRange(0, uint64(source.Length())) == source.Length()))
 	// Width, scale, and other logical metadata may legitimately differ across
 	// schema versions while the physical Vector representation remains the same.
 	// The OID is the compatibility boundary used by the existing Union paths.
-	if toVec.GetType().Oid != source.GetType().Oid {
+	if toVec.GetType().Oid != source.GetType().Oid && !legacyNulls {
 		return moerr.NewInvalidInputNoCtxf(
 			"object column type %s does not match destination type %s",
 			source.GetType().String(),
 			toVec.GetType().String(),
 		)
 	}
+	if !allRows {
+		for _, sel := range sels {
+			if sel < 0 || sel >= int64(source.Length()) {
+				return moerr.NewInvalidInputNoCtxf(
+					"object column row %d out of range [0, %d)",
+					sel,
+					source.Length(),
+				)
+			}
+		}
+	}
+	if legacyNulls {
+		count := len(sels)
+		if allRows {
+			count = source.Length()
+		}
+		end := toVec.Length() + count
+		if !toVec.IsConstNull() {
+			toVec.GetNulls().AddRange(uint64(toVec.Length()), uint64(end))
+		}
+		toVec.SetLength(end)
+		return nil
+	}
 	if allRows {
 		return toVec.UnionBatch(&source, 0, source.Length(), nil, mp)
-	}
-	for _, sel := range sels {
-		if sel < 0 || sel >= int64(source.Length()) {
-			return moerr.NewInvalidInputNoCtxf(
-				"object column row %d out of range [0, %d)",
-				sel,
-				source.Length(),
-			)
-		}
 	}
 	return toVec.Union(&source, sels, mp)
 }

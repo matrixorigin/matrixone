@@ -820,3 +820,53 @@ func TestTopValueSkipsNullVarlenaHeapRoot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "z", string(result.Batch.Vecs[0].GetBytesAt(0)))
 }
+
+func TestTopLegacyNullPayload(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		limit   int64
+		invalid bool
+	}{
+		{"replace", 2, false}, {"spill", int64(topSpillThreshold + 1), false}, {"reject later non-null", 2, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := []types.Type{types.T_int64.ToType(), types.T_any.ToType()}
+			tc := newTestCase(t, mpool.MustNewZero(), ts, tt.limit, []*plan.OrderBySpec{{Expr: newExpression(0), Flag: plan.OrderBySpec_DESC}})
+			require.NoError(t, tc.arg.Prepare(tc.proc))
+			makeInput := func(ids ...int64) *batch.Batch {
+				b := batch.NewWithSize(2)
+				b.Vecs[0] = vector.NewVec(ts[0])
+				require.NoError(t, vector.AppendFixedList(b.Vecs[0], ids, nil, tc.proc.Mp()))
+				b.Vecs[1] = vector.NewVec(ts[1])
+				b.Vecs[1].SetLength(len(ids))
+				b.Vecs[1].SetAllNulls(len(ids))
+				b.SetRowCount(len(ids))
+				return b
+			}
+			first, last := makeInput(1, 2), makeInput(3)
+			if tt.invalid {
+				last.Vecs[1].GetNulls().Del(0)
+			}
+			resetChildren(tc.arg, []*batch.Batch{first, last, batch.EmptyBatch})
+			t.Cleanup(func() {
+				tc.arg.Free(tc.proc, false, nil)
+				tc.arg.GetChildren(0).Free(tc.proc, false, nil)
+				tc.proc.Free()
+				require.Zero(t, tc.proc.Mp().CurrNB())
+			})
+			result, err := vm.Exec(tc.arg, tc.proc)
+			if tt.invalid {
+				require.ErrorContains(t, err, "non-NULL ANY")
+				return
+			}
+			require.NoError(t, err)
+			want := []int64{3, 2}
+			if tt.limit > 2 {
+				want = append(want, 1)
+			}
+			require.Equal(t, want, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+			require.Equal(t, len(want), result.Batch.Vecs[1].Length())
+			require.True(t, result.Batch.Vecs[1].IsNullOnlyAny())
+		})
+	}
+}
