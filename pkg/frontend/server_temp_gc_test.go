@@ -32,6 +32,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -44,10 +45,10 @@ type fakeSession struct {
 	tenant string
 }
 
-func (s *fakeSession) GetUUIDString() string                       { return s.id }
-func (s *fakeSession) GetTenantName() string                       { return s.tenant }
-func (s *fakeSession) StatusSession() *status.Session              { return nil }
-func (s *fakeSession) SetSessionRoutineStatus(status string) error { return nil }
+func (s *fakeSession) GetUUIDString() string                                 { return s.id }
+func (s *fakeSession) GetTenantName() string                                 { return s.tenant }
+func (s *fakeSession) StatusSession(query.ProcessListFormat) *status.Session { return nil }
+func (s *fakeSession) SetSessionRoutineStatus(status string) error           { return nil }
 
 // stubExecutor implements executor.SQLExecutor
 type stubExecutor struct {

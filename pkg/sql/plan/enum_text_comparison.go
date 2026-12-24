@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -175,6 +176,10 @@ func enumComparisonIdentity(args []*Expr, bindCtx *BindContext) (uint32, bool) {
 	return selected.identity, found
 }
 
+// MySQL collation 224 requires UCA expansions. Keep it distinct from the
+// general-CI matcher until the comparison has selected its collation.
+const unicodeCILiteralCollation uint32 = 224
+
 func stringComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
 	return stringComparisonCollationWithConnection(args, bindCtx, 0)
 }
@@ -220,7 +225,7 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 		if !ok {
 			return
 		}
-		if candidate.identity == types.EnumCollationGeneralCI || candidate.identity == types.EnumCollationUTF8Bin {
+		if candidate.identity == types.EnumCollationGeneralCI || candidate.identity == types.EnumCollationUTF8Bin || candidate.identity == unicodeCILiteralCollation {
 			found = true
 		}
 		if !selectedSet {
@@ -338,7 +343,7 @@ func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollatio
 // converted as text. The cast validates its bytes and preserves NULL/selection
 // semantics; simply clearing a binary flag would accept malformed UTF-8.
 func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected stringCollation) ([]*Expr, error) {
-	if selected.identity != types.EnumCollationGeneralCI && selected.identity != types.EnumCollationUTF8Bin {
+	if selected.identity != types.EnumCollationGeneralCI && selected.identity != types.EnumCollationUTF8Bin && selected.identity != unicodeCILiteralCollation {
 		return args, nil
 	}
 	var convert func(*Expr) (*Expr, error)
@@ -567,7 +572,91 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 	return nil, false, nil
 }
 
+func explicitCollationName(id uint32) string {
+	if id == unicodeCILiteralCollation {
+		return "utf8mb4_unicode_ci"
+	}
+	return types.EnumCollationName(id)
+}
+
+// An explicit derivation cannot lose a tie to another explicit collation.
+// Check before rewriting either operand into an ordinal or a weight string.
+func checkExplicitCollations(ctx context.Context, name string, args []*Expr) error {
+	var first uint32
+	var visit func(*Expr) error
+	visit = func(arg *Expr) error {
+		if list := arg.GetList(); list != nil {
+			for _, item := range list.List {
+				if err := visit(item); err != nil {
+					return err
+				}
+			}
+		} else if arg != nil && arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0 {
+			if first != 0 && first != arg.Typ.EnumEncoding {
+				return moerr.NewIllegalMixOfCollations(ctx, explicitCollationName(first), "EXPLICIT",
+					explicitCollationName(arg.Typ.EnumEncoding), "EXPLICIT", name)
+			}
+			first = arg.Typ.EnumEncoding
+		}
+		return nil
+	}
+	for _, arg := range args {
+		if err := visit(arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasExplicitRangeCollation(args []*Expr) bool {
+	explicit := false
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return false
+		}
+		explicit = explicit || (arg.Typ.CollationCoercibilitySet && arg.Typ.CollationCoercibility == 0)
+	}
+	return explicit
+}
+
+func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
+	const name = "between"
+	if len(args) != 3 || !hasExplicitRangeCollation(args) {
+		return "between", args, nil
+	}
+	if err := checkExplicitCollations(ctx, name, args); err != nil {
+		return "", nil, err
+	}
+	selected, found := enumComparisonCollation(args, bindCtx)
+	if found {
+		// Equality keys discard trailing spaces, so they cannot order a
+		// longer value whose next character sorts below a space.
+		switch selected.identity {
+		case types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin, unicodeCILiteralCollation:
+			operands, err := coerceWeakerBinaryStrings(ctx, args, selected)
+			if selected.identity == types.EnumCollationGeneralCI {
+				return "_enum_general_ci_compare", operands, err
+			}
+			if selected.identity == unicodeCILiteralCollation {
+				return "_unicode_ci_key", operands, err
+			}
+			return "_collation_utf8_bin_compare", operands, err
+		}
+	}
+	operands, err := rewriteCollatedOperands(ctx, name, args, bindCtx)
+	return name, operands, err
+}
+
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like", "reg_match", "not_reg_match", "regexp_like":
+		// ESCAPE and REGEXP_LIKE flags are not comparison operands.
+		if len(args) >= 2 {
+			if err := checkExplicitCollations(ctx, name, args[:2]); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if result, ok, err := rewriteEnumValueComparison(ctx, name, args, bindCtx, builder, false, true); ok || err != nil {
 		return result, err
 	}
@@ -615,8 +704,43 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 		}
 	}
+	if (name == "reg_match" || name == "not_reg_match" || name == "regexp_like") &&
+		(len(args) == 2 || (name == "regexp_like" && len(args) == 3)) &&
+		enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+		// Match flags are not a collation input. Keep historical defaults when
+		// neither string explicitly selects a collation.
+		operands := args[:2]
+		explicit := func(e *Expr) bool {
+			return e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0
+		}
+		if explicit(operands[0]) || explicit(operands[1]) {
+			selected, found := enumComparisonCollation(operands, bindCtx)
+			if found && selected.identity != types.EnumCollationLegacy {
+				converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
+				if err != nil {
+					return nil, err
+				}
+				// REGEXP needs case sensitivity only; LIKE also needs the UCA identity.
+				if selected.identity == unicodeCILiteralCollation {
+					selected.identity = types.EnumCollationGeneralCI
+				}
+				converted, err = enumLikeWithCharset(ctx, converted, selected.identity)
+				if err != nil {
+					return nil, err
+				}
+				return append(converted, args[2:]...), nil
+			}
+		}
+		return args, nil
+	}
 	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
-		selected, found := enumComparisonCollation(args, bindCtx)
+		// COLLATE on the escape character must not choose the comparison
+		// collation. Keep the existing byte semantics of ESCAPE BINARY.
+		operands := args
+		if len(args) == 3 && args[2].Typ.CollationCoercibilitySet && args[2].Typ.CollationCoercibility == 0 {
+			operands = args[:2]
+		}
+		selected, found := enumComparisonCollation(operands, bindCtx)
 		if found && selected.identity != types.EnumCollationLegacy {
 			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)
 			if err != nil {
@@ -637,6 +761,10 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	if !enumTextOperand(args[0]) || !enumTextOperand(args[1]) {
 		return args, nil
 	}
+	return rewriteCollatedOperands(ctx, name, args, bindCtx)
+}
+
+func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
 	selected, found := enumComparisonCollation(args, bindCtx)
 	if !found || selected.identity == types.EnumCollationLegacy {
 		return args, nil
@@ -647,17 +775,20 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 		return nil, err
 	}
 	identity := selected.identity
-	if identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
+	if identity != unicodeCILiteralCollation && identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
 		if result, ok, err := enumLiteralEquality(args, identity); ok || err != nil {
 			return result, err
 		}
 	}
-	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin {
+	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin && identity != unicodeCILiteralCollation {
 		return args, nil
 	}
 	keyName, compareName := "_enum_general_ci_key", "_enum_general_ci_compare"
 	if identity == types.EnumCollationUTF8Bin {
 		keyName, compareName = "_collation_utf8_bin_key", "_collation_utf8_bin_compare"
+	}
+	if identity == unicodeCILiteralCollation {
+		keyName, compareName = "_unicode_ci_key", "_unicode_ci_key"
 	}
 	if name == "<" || name == "<=" || name == ">" || name == ">=" {
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, args)

@@ -253,6 +253,47 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	return buildAlterTableCopy(stmt, cctx, &source, schemaName, recompute)
 }
 
+func isNewStoredColumnIndex(options []tree.AlterTableOption, idx *tree.Index) bool {
+	if len(options) != 2 {
+		return false
+	}
+	add, ok := options[0].(*tree.AlterAddCol)
+	if !ok || len(idx.KeyParts) != 1 || (idx.KeyType != tree.INDEX_TYPE_INVALID && idx.KeyType != tree.INDEX_TYPE_BTREE) {
+		return false
+	}
+	part := idx.KeyParts[0]
+	if part == nil || part.Expr != nil || part.ColName == nil || part.ColName.ColName() != add.Column.Name.ColName() {
+		return false
+	}
+	generated := extractGeneratedAttr(add.Column)
+	return generated != nil && generated.Stored
+}
+
+// Build the index in the target schema before generating COPY's CREATE TABLE.
+// It has no source index to clone and is populated by the normal backfill.
+func addStoredColumnIndex(ctx CompilerContext, target *TableDef, idx *tree.Index) error {
+	if err := checkCreateIndexTableType(ctx.GetContext(), target); err != nil {
+		return err
+	}
+	names := make(map[string]bool)
+	for _, existing := range target.Indexes {
+		names[sqlcompat.ToLower(existing.IndexName)] = true
+	}
+	if strings.EqualFold(idx.Name, PrimaryKeyName) {
+		return moerr.NewErrWrongNameForIndex(ctx.GetContext(), idx.Name)
+	}
+	if err := checkDuplicateConstraint(names, idx.Name, false, ctx.GetContext()); err != nil {
+		return err
+	}
+	spec := *idx
+	setEmptyIndexName(names, &spec)
+	cols := make(map[string]*ColDef, len(target.Cols))
+	for _, col := range target.Cols {
+		cols[col.Name] = col
+	}
+	return buildSecondaryIndexDef(&plan.CreateTable{TableDef: target}, []*tree.Index{&spec}, cols, target.Indexes, getTablePriKeyName(target.Pkey), ctx)
+}
+
 // validateAlterTableCopyOptions keeps COPY-only execution from reaching the
 // replacement builder with an option it cannot apply. Options that mutate
 // hidden index or foreign-key relations remain INPLACE-only until COPY has a
@@ -292,7 +333,14 @@ func validateAlterTableCopyOptions(
 			}
 			currentName = newName
 		case *tree.AlterOptionAdd:
-			_, supported = option.Def.(*tree.PrimaryKeyIndex)
+			switch def := option.Def.(type) {
+			case *tree.PrimaryKeyIndex:
+			case *tree.Index:
+				// Only a new stored column and its own index can be built together.
+				supported = isNewStoredColumnIndex(stmt.Options, def)
+			default:
+				supported = false
+			}
 		case *tree.AlterOptionDrop:
 			supported = option.Typ == tree.AlterTableDropColumn ||
 				option.Typ == tree.AlterTableDropPrimaryKey
@@ -379,6 +427,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			switch optionAdd := option.Def.(type) {
 			case *tree.PrimaryKeyIndex:
 				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+			case *tree.Index:
+				// The option pair was validated before COPY. Verify the bound column too.
+				col := FindColumn(copyTableDef.Cols, optionAdd.KeyParts[0].ColName.ColName())
+				if col == nil || col.GeneratedCol == nil || !col.GeneratedCol.IsStored {
+					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
+				}
+				err = addStoredColumnIndex(cctx, copyTableDef, optionAdd)
 			default:
 				// column adding is handled in *tree.AlterAddCol
 				// various indexes\fks adding are handled in inplace mode.

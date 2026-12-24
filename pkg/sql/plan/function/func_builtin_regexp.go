@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/dlclark/regexp2"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -88,22 +91,39 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 			op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, true), selectList)
 	}
 
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, false)
+}
+
+// Persisted LIKE plans use the released behavior regardless of the vector
+// charset. Only fresh overloads infer binary or case-insensitive matching.
+func (op *opBuiltInRegexp) legacyLikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if len(parameters) == 3 {
+		return op.likeFnWithEscape(parameters, result, proc, length, selectList, false, false, false)
+	}
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, true)
+}
+
+func (op *opBuiltInRegexp) likeFnDefault(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, caseInsensitive, legacyByteEdges bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
-	// optimize rule for some special case.
 	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, func(i []byte) []byte {
-			return i
-		})
-		if canOptimize {
+		fold := func(value []byte) []byte { return value }
+		if caseInsensitive {
+			fold = sqlcompat.ToLowerBytes
+			if legacyByteEdges {
+				fold = bytes.ToLower
+			}
+		}
+		optimized, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, fold, legacyByteEdges)
+		if optimized {
 			return err
 		}
 	}
 
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, false), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, caseInsensitive, false), selectList)
 }
 
 // Constant literal and prefix patterns are common for ENUM filters. Compare
@@ -147,20 +167,11 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 		return op.likeFnWithEscape(parameters, result, proc, length, selectList, true, false, false)
 	}
 
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	p2 := vector.GenerateFunctionStrParameter(parameters[1])
-	rs := vector.MustFunctionResult[bool](result)
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, false)
+}
 
-	// optimize rule for some special case.
-	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, sqlcompat.ToLowerBytes)
-		if canOptimize {
-			return err
-		}
-	}
-
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, true, false), selectList)
+func (op *opBuiltInRegexp) legacyILikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, true)
 }
 
 func (op *opBuiltInRegexp) likeFnWithEscape(
@@ -173,14 +184,26 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	generalCI bool,
 	binary bool,
 ) error {
-	if !parameters[2].IsConst() {
-		return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	escape, escapeEnabled, err := likeEscape(parameters[2], proc, binary)
+	if err != nil {
+		return err
 	}
+	if binary {
+		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
+	}
+	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+}
 
+func likeEscape(arg *vector.Vector, proc *process.Process, binary bool) (rune, bool, error) {
+	if !arg.IsConst() {
+		return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+	}
 	var escapeBytes []byte
-	escapeIsNull := parameters[2].IsConstNull()
+	escapeIsNull := arg.IsConstNull()
 	if !escapeIsNull {
-		escapeParam := vector.GenerateFunctionStrParameter(parameters[2])
+		escapeParam := vector.GenerateFunctionStrParameter(arg)
 		var isNull bool
 		escapeBytes, isNull = escapeParam.GetStrValue(0)
 		escapeIsNull = isNull
@@ -190,10 +213,10 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	var escape rune
 	if !escapeIsNull {
 		if (binary && len(escapeBytes) > 1) || (!binary && (!utf8.Valid(escapeBytes) || utf8.RuneCount(escapeBytes) > 1)) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 		if len(escapeBytes) == 0 && sessionNoBackslashEscapes(proc) {
-			return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
+			return 0, false, moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 		}
 
 		escapeEnabled = len(escapeBytes) != 0
@@ -205,12 +228,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 			}
 		}
 	}
-	if binary {
-		return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-			op.regMap.byteLikeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled), selectList)
-	}
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, caseInsensitive, generalCI), selectList)
+	return escape, escapeEnabled, nil
 }
 
 // Go regexp operates on runes. Represent each byte as one rune to retain its
@@ -264,7 +282,21 @@ func likeBatchCanceled(ctx context.Context, row uint64) bool {
 }
 
 func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool], length int,
-	specialFnForV func([]byte) []byte) (bool, error) {
+	specialFnForV func([]byte) []byte, legacyByteEdges bool) (bool, error) {
+	firstWidth := func(value []byte) int { _, width := utf8.DecodeRune(value); return width }
+	lastWidth := func(value []byte) int { _, width := utf8.DecodeLastRune(value); return width }
+	if legacyByteEdges {
+		// v4.2.9's fast paths count '_' as one byte. Its non-fast
+		// regexp fallback continues to match characters.
+		byteWidth := func(value []byte) int {
+			if len(value) == 0 {
+				return 0
+			}
+			return 1
+		}
+		firstWidth, lastWidth = byteWidth, byteWidth
+	}
+
 	pat, null := p2.GetStrValue(0)
 	if null {
 		nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
@@ -300,8 +332,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.2: single char matches _
-	// XXX in UTF8 world, should we do single RUNE matches _?
+	// opt rule #2.2: a single wildcard consumes one text or legacy byte edge.
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -309,7 +340,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			}
 			v1, null1 := p1.GetStrValue(i)
 			v1 = specialFnForV(v1)
-			if err := rs.Append(len(v1) == 1, null1); err != nil {
+			width := firstWidth(v1)
+			if err := rs.Append(width != 0 && width == len(v1), null1); err != nil {
 				return true, err
 			}
 		}
@@ -362,7 +394,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(literal)+1 && bytes.Equal(literal, v1[1:]), null1); err != nil {
+					width := firstWidth(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(literal, v1[width:]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -392,7 +425,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(prefix)+1 && bytes.Equal(prefix, v1[:len(prefix)]), null1); err != nil {
+					width := lastWidth(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(prefix, v1[:len(v1)-width]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -437,7 +471,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasSuffix(v1[:len(v1)-1], suffix), null1); err != nil {
+					width := lastWidth(v1)
+					if err := rs.Append(width != 0 && bytes.HasSuffix(v1[:len(v1)-width], suffix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -452,7 +487,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasPrefix(v1[1:], prefix), null1); err != nil {
+					width := firstWidth(v1)
+					if err := rs.Append(width != 0 && bytes.HasPrefix(v1[width:], prefix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -547,22 +583,22 @@ func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParamet
 func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return reg.MatchString(v1), nil
+		return matched, nil
 	}, selectList)
 }
 
 func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return !reg.MatchString(v1), nil
+		return !matched, nil
 	}, selectList)
 }
 
@@ -731,13 +767,14 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 }
 
 func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	_, defaultCI := patternCharset(parameters[:2])
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
 	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-			match, err := op.regMap.regularLike(v2, v1, "c")
+			match, err := op.regMap.regularLike(v2, v1, "", defaultCI)
 			return match, err
 		}, selectList)
 	} else if len(parameters) == 3 {
@@ -756,7 +793,7 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 					return err
 				}
 			} else {
-				match, err := op.regMap.regularLike(string(pat), string(expr), string(mt))
+				match, err := op.regMap.regularLike(string(pat), string(expr), string(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -855,7 +892,8 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 }
 
 type regexpSet struct {
-	mp map[string]*regexp.Regexp
+	extended map[string]*regexp2.Regexp
+	mp       map[string]*regexp.Regexp
 }
 
 func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
@@ -879,14 +917,52 @@ func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
 	return reg, nil
 }
 
-func (rs *regexpSet) getRegularMatcherForMatch(pat string, ci bool) (*regexp.Regexp, error) {
+// Keep the linear matcher for ordinary patterns. Only retry unsupported
+// predicate constructs, and bound the backtracking engine's execution time.
+func (rs *regexpSet) matchPredicate(pat, str string, ci bool) (bool, error) {
 	if pat == "" {
-		return nil, moerr.NewRegexpIllegalArgumentNoCtx()
+		return false, moerr.NewRegexpIllegalArgumentNoCtx()
 	}
 	if ci {
 		pat = "(?i)" + pat
 	}
-	return rs.getRegularMatcher(pat)
+	if re := rs.extended[pat]; re != nil {
+		return re.MatchString(str)
+	}
+	reg, err := rs.getRegularMatcher(pat)
+	if err == nil {
+		return reg.MatchString(str), nil
+	}
+	if !extendedPredicateSyntax(pat) {
+		return false, err
+	}
+	re, compileErr := regexp2.Compile(pat, regexp2.RE2)
+	if compileErr != nil {
+		return false, err
+	}
+	re.MatchTimeout = 100 * time.Millisecond
+	if rs.extended == nil || len(rs.extended) >= mapSizeForRegexp {
+		rs.extended = make(map[string]*regexp2.Regexp)
+	}
+	rs.extended[pat] = re
+	return re.MatchString(str)
+}
+
+func extendedPredicateSyntax(pat string) bool {
+	for i := 0; i < len(pat); i++ {
+		if pat[i] == '\\' {
+			i++
+			if i < len(pat) && pat[i] >= '1' && pat[i] <= '9' {
+				return true
+			}
+			continue
+		}
+		if pat[i] == '(' && (strings.HasPrefix(pat[i:], "(?=") || strings.HasPrefix(pat[i:], "(?!") ||
+			strings.HasPrefix(pat[i:], "(?<=") || strings.HasPrefix(pat[i:], "(?<!") || strings.HasPrefix(pat[i:], "(?>")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (rs *regexpSet) regularMatchForLikeOp(pat []byte, str []byte) (match bool, err error) {
@@ -1183,23 +1259,18 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 	return int64(utf8.RuneCountInString(str[:start+matches[occurrence-1][retOption]])) + 1, nil
 }
 
-func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool, error) {
-	mt, err := getPureMatchType(matchType)
+func (rs *regexpSet) regularLike(pat string, str string, matchType string, defaultCI bool) (bool, error) {
+	mt, err := getPureMatchType(matchType, defaultCI)
 	if err != nil {
 		return false, err
 	}
 	if pat == "" {
 		return false, moerr.NewRegexpIllegalArgumentNoCtx()
 	}
-	rule := fmt.Sprintf("(?%s)%s", mt, pat)
-
-	reg, err := rs.getRegularMatcher(rule)
-	if err != nil {
-		return false, err
+	if mt != "" {
+		pat = "(?" + mt + ")" + pat
 	}
-
-	match := reg.MatchString(str)
-	return match, nil
+	return rs.matchPredicate(pat, str, false)
 }
 
 // Support four arguments:
@@ -1207,9 +1278,12 @@ func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool
 // c: case sensitive.
 // m: multiple line mode.
 // n: '.' can match line terminator.
-func getPureMatchType(input string) (string, error) {
+func getPureMatchType(input string, defaultCI bool) (string, error) {
 	retstring := ""
 	caseType := ""
+	if defaultCI {
+		caseType = "i"
+	}
 	foundn := false
 	foundm := false
 
