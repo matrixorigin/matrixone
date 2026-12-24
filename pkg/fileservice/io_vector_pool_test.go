@@ -73,9 +73,6 @@ func TestIOVectorStaleCopyWhileNextReaderUsesSlice(t *testing.T) {
 		stale, box := v, v.entryBox
 		v.Release()
 		v.RecycleEntries()
-		// Take the slice out of the pool, so that only the next reader below has it.
-		for ioEntryPool.Get() != nil {
-		}
 
 		released := 0
 		var next IOVector
@@ -94,8 +91,8 @@ func TestIOVectorStaleCopyWhileNextReaderUsesSlice(t *testing.T) {
 		require.Len(t, next.Entries, 1)
 		require.Equal(t, int64(7), next.Entries[0].Offset)
 		require.True(t, next.ownsEntries())
+		// The slice did not come out of the pool, so it does not go back either.
 		next.Release()
-		next.RecycleEntries()
 		require.Equal(t, 1, released)
 	}
 }

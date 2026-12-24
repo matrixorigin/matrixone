@@ -37,12 +37,8 @@ func (i *IOEntry) hasStreamDestination() bool {
 	return i.WriterForRead != nil || i.ReadCloserForRead != nil
 }
 
-// An exact peer lookup already carries the writer's representation.
-func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
-	return i.cacheKeyClean(cleanObjectPath(path), index, cacheOnly)
-}
-
-// cacheKeyClean is cacheKey for a path that cleanObjectPath has cleaned.
+// cacheKeyClean returns the cache key of an entry, for a path that cleanObjectPath
+// has cleaned. An exact peer lookup already carries the writer's representation.
 func (i *IOVector) cacheKeyClean(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
 	e := &i.Entries[index]
 	// A value-cache hit completes only the converted output of a file read.
