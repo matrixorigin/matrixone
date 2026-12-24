@@ -747,6 +747,32 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 	}
 }
 
+func TestJSONMemberOfAliasOperandTypes(t *testing.T) {
+	for _, query := range []string{"select %s from enum_order_t", "select id from enum_order_t where %s"} {
+		for _, lhs := range []string{"1", "id", "'1'"} {
+			for _, rhs := range []string{"e", "s"} {
+				alias := fmt.Sprintf("json_member_of(%s, %s)", lhs, rhs)
+				operator := fmt.Sprintf("%s member of (%s)", lhs, rhs)
+				t.Run(fmt.Sprintf(query, alias), func(t *testing.T) {
+					bind := func(expr string) *Expr {
+						t.Helper()
+						pl, err := runOneExprStmt(newMySQLSpecialOrderMock(t), t, fmt.Sprintf(query, expr))
+						require.NoError(t, err)
+						call := findPlanFunctionExpr(pl, planfunction.JsonMemberOfFunctionName)
+						require.NotNil(t, call)
+						return call.GetF().Args[1]
+					}
+					require.Equal(t, bind(operator).Typ, bind(alias).Typ)
+				})
+			}
+		}
+	}
+	for _, args := range []string{"", "1", "1, '[1]', 2"} {
+		_, err := runOneExprStmt(newMySQLSpecialOrderMock(t), t, "select json_member_of("+args+")")
+		require.Error(t, err, args)
+	}
+}
+
 func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 	tests := []struct {
 		name         string
