@@ -864,7 +864,9 @@ const (
 	UNICODE_CI_KEY          = 660
 	UNICODE_CI_LIKE         = 661
 	MO_VIEW_SQL             = 662
-	FUNCTION_END_NUMBER     = 663
+	// Generated only for DML comparison keys. Never persisted in table expressions.
+	CONSTRAINT_KEY      = 664
+	FUNCTION_END_NUMBER = 665
 )
 
 // functionIdRegister is what function we have registered already.

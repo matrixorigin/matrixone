@@ -97,11 +97,11 @@ func (b *uniqueKeyBatches) visit(fn func([]*vector.Vector) error) error {
 	return nil
 }
 
-func (hb *HashmapBuilder) newUniqueKeyBatch(mp *mpool.MPool) (out uniqueKeyBatch, err error) {
+func (hb *HashmapBuilder) newUniqueKeyBatch(mp *mpool.MPool, keys []*vector.Vector) (out uniqueKeyBatch, err error) {
 	if hb.uniqueKeyAllocation == nil || hb.mapAllocationAccount == nil {
 		return out, mpool.ErrAllocationAccountInvalid
 	}
-	width := len(hb.curVecs)
+	width := len(keys)
 	// A PK build knows its complete cardinality. Reserve one bounded data
 	// chunk once, rather than repeatedly growing it for each hash unit. For
 	// non-PK keys the actual uniqueness selection still controls allocation.
@@ -118,7 +118,7 @@ func (hb *HashmapBuilder) newUniqueKeyBatch(mp *mpool.MPool) (out uniqueKeyBatch
 	}
 	out.vecs = make([]*vector.Vector, width)
 	out.checkpoints = make([]vector.AppendCheckpoint, width)
-	for i, src := range hb.curVecs {
+	for i, src := range keys {
 		if !hb.collectUniqueKeySlot(i) {
 			continue
 		}
@@ -246,7 +246,7 @@ func keyAppendCount(dst []*vector.Vector, src []*vector.Vector, start, count int
 // restores the old tail and frees every newly created chunk. Grown old-tail
 // capacity stays with its vector until ordinary cleanup, as RollbackAppend
 // requires; it is never detached from its allocation account.
-func (hb *HashmapBuilder) appendUniqueKeys(proc *process.Process, start, count int, sels []int64) (err error) {
+func (hb *HashmapBuilder) appendUniqueKeys(proc *process.Process, keys []*vector.Vector, start, count int, sels []int64) (err error) {
 	if limit := hb.optionalRuntimeFilterMaxKeyBytes; limit > 0 {
 		// Check the row limit before appending: HashOnPK can append an entire
 		// unit before the ordinary cardinality check runs.
@@ -257,7 +257,7 @@ func (hb *HashmapBuilder) appendUniqueKeys(proc *process.Process, start, count i
 		// produce values wider than the table declaration. This is before any
 		// optional-key copy or serialization; ErrOptionalKeySize abandons only
 		// the optional filter and leaves the hash join authoritative.
-		for slot, src := range hb.curVecs {
+		for slot, src := range keys {
 			if src == nil || !hb.collectUniqueKeySlot(slot) || !src.GetType().IsVarlen() || src.IsConstNull() {
 				continue
 			}
@@ -287,14 +287,14 @@ func (hb *HashmapBuilder) appendUniqueKeys(proc *process.Process, start, count i
 	if hb.membershipKeyChunks {
 		maxBytes = min(maxBytes, keycodec.MembershipKeyChunkBytes)
 	}
-	return hb.appendUniqueKeysWithin(proc, start, count, sels, maxBytes)
+	return hb.appendUniqueKeysWithin(proc, keys, start, count, sels, maxBytes)
 }
 
-func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, start, count int, sels []int64, maxBytes int64) (err error) {
-	if count < 0 || len(hb.curVecs) == 0 && count != 0 {
+func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, keys []*vector.Vector, start, count int, sels []int64, maxBytes int64) (err error) {
+	if count < 0 || len(keys) == 0 && count != 0 {
 		return process.ErrHashBuildBudgetInvalid
 	}
-	if len(hb.curVecs) == 0 {
+	if len(keys) == 0 {
 		return nil
 	}
 	b := &hb.uniqueKeys
@@ -357,7 +357,7 @@ func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, start, c
 		}
 		if len(tail.vecs) == 0 {
 			var next uniqueKeyBatch
-			next, err = hb.newUniqueKeyBatch(proc.Mp())
+			next, err = hb.newUniqueKeyBatch(proc.Mp(), keys)
 			if err != nil {
 				return err
 			}
@@ -368,13 +368,13 @@ func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, start, c
 			continue
 		}
 		var n int
-		n, err = keyAppendCount(tail.vecs, hb.curVecs, start, remaining, sels, maxBytes)
+		n, err = keyAppendCount(tail.vecs, keys, start, remaining, sels, maxBytes)
 		if err != nil {
 			return err
 		}
 		if n == 0 {
 			var next uniqueKeyBatch
-			next, err = hb.newUniqueKeyBatch(proc.Mp())
+			next, err = hb.newUniqueKeyBatch(proc.Mp(), keys)
 			if err != nil {
 				return err
 			}
@@ -392,9 +392,9 @@ func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, start, c
 				continue
 			}
 			if sels == nil {
-				err = v.UnionBatch(hb.curVecs[i], int64(start), n, nil, proc.Mp())
+				err = v.UnionBatch(keys[i], int64(start), n, nil, proc.Mp())
 			} else {
-				err = v.Union(hb.curVecs[i], sels[:n], proc.Mp())
+				err = v.Union(keys[i], sels[:n], proc.Mp())
 			}
 			if err != nil {
 				return err

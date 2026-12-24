@@ -16,17 +16,17 @@ package util
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 func TestBuildIndexTableName(t *testing.T) {
@@ -55,140 +55,59 @@ func TestBuildIndexTableName(t *testing.T) {
 	}
 }
 
-func TestBuildUniqueKeyBatch(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tests := []struct {
-		vecs  []*vector.Vector
-		attrs []string
-		parts []string
-		proc  *process.Process
+func TestBuildIndexBatch(t *testing.T) {
+	for _, tc := range []struct {
+		typ    types.T
+		values any
 	}{
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a", "b", "c"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a", "b", "c"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a"},
-			proc:  proc,
-		},
-	}
-	for _, test := range tests {
-		packers := PackerList{}
-		if len(test.parts) >= 2 {
-			vec, _ := function.RunFunctionDirectly(proc, function.SerialFunctionEncodeID, test.vecs, test.vecs[0].Length())
-			b, _, err := BuildUniqueKeyBatch(test.vecs, test.attrs, test.parts, "", test.proc, &packers)
-			require.NoError(t, err)
-			require.Equal(t, vec.UnsafeGetRawData(), b.Vecs[0].UnsafeGetRawData())
-		} else {
-			b, _, err := BuildUniqueKeyBatch(test.vecs, test.attrs, test.parts, "", test.proc, &packers)
-			require.NoError(t, err)
-			require.Equal(t, test.vecs[0].UnsafeGetRawData(), b.Vecs[0].UnsafeGetRawData())
-		}
-		for _, p := range packers.ps {
-			p.Close()
-		}
-	}
-}
-
-func TestCompactUniqueKeyBatch(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tests := []struct {
-		vecs  []*vector.Vector
-		attrs []string
-		parts []string
-		proc  *process.Process
-	}{
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a", "b", "c"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-				testutil.NewVector(3, types.T_int64.ToType(), proc.Mp(), false, []int64{1, 2, 3}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"b"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"a", "b", "c"},
-			proc:  proc,
-		},
-		{
-			vecs: []*vector.Vector{
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-				testutil.NewVector(3, types.T_array_float32.ToType(), proc.Mp(), false, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}}),
-			},
-			attrs: []string{"a", "b", "c"},
-			parts: []string{"b"},
-			proc:  proc,
-		},
-	}
-	for _, test := range tests {
-		nulls.Add(test.vecs[1].GetNulls(), 1)
-		//if JudgeIsCompositeIndexColumn(test.f) {
-		packers := PackerList{}
-		if len(test.parts) >= 2 {
-			//b, _ := BuildUniqueKeyBatch(test.vecs, test.attrs, test.f.Parts, "", test.proc)
-			b, _, err := BuildUniqueKeyBatch(test.vecs, test.attrs, test.parts, "", test.proc, &packers)
-			require.NoError(t, err)
-			require.Equal(t, 2, b.Vecs[0].Length())
-		} else {
-			//b, _ := BuildUniqueKeyBatch(test.vecs, test.attrs, test.f.Parts, "", test.proc)
-			b, _, err := BuildUniqueKeyBatch(test.vecs, test.attrs, test.parts, "", test.proc, &packers)
-			require.NoError(t, err)
-			require.Equal(t, 2, b.Vecs[0].Length())
-		}
-		for _, p := range packers.ps {
-			p.Close()
-		}
+		{types.T_int64, []int64{10, 11, 12}},
+		{types.T_uint32, []uint32{1, 2, 3}},
+		{types.T_float64, []float64{math.Copysign(0, -1), 1, 13}},
+		{types.T_date, []types.Date{100, 200, 300}},
+		{types.T_array_float32, [][]float32{{1, 2, 3, 4, 5}, {2, 3, 4, 5, 6}, {3, 4, 5, 6, 7}}},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			mp := proc.Mp()
+			in := batch.NewWithSize(2)
+			defer in.Clean(mp)
+			in.Vecs[0] = testutil.NewVector(3, types.T_int64.ToType(), mp, false, []int64{10, 20, 30})
+			in.Vecs[1] = testutil.NewVector(3, tc.typ.ToType(), mp, false, tc.values)
+			in.SetRowCount(3)
+			var packers PackerList
+			defer packers.Free()
+			for _, parts := range [][]int32{{1}, {1, 0}} {
+				out := batch.NewWithSize(2)
+				defer out.Clean(mp)
+				keyType := tc.typ.ToType()
+				if len(parts) > 1 {
+					keyType = types.T_varchar.ToType()
+				}
+				out.Vecs[0] = vector.NewVec(keyType)
+				out.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+				want := in.Vecs[1]
+				if len(parts) > 1 {
+					var err error
+					want, err = function.RunFunctionDirectly(proc, function.SerialFunctionEncodeID, []*vector.Vector{in.Vecs[1], in.Vecs[0]}, 3)
+					require.NoError(t, err)
+					defer want.Free(mp)
+				}
+				for _, keep := range [][]int{{0, 1, 2}, {0, 2}} {
+					out.CleanOnlyData()
+					if len(keep) == 2 {
+						in.Vecs[1].SetNull(1)
+					}
+					require.NoError(t, BuildIndexBatch(in, out, parts, 0, &packers, true, proc))
+					require.Equal(t, len(keep), out.RowCount())
+					for i, row := range keep {
+						require.Equal(t, want.GetRawBytesAt(row), out.Vecs[0].GetRawBytesAt(i))
+						require.Equal(t, in.Vecs[0].GetRawBytesAt(row), out.Vecs[1].GetRawBytesAt(i))
+					}
+				}
+				in.Vecs[1].GetNulls().Clear()
+			}
+		})
 	}
 }
 
@@ -240,69 +159,45 @@ func TestSerialWithCompactedDecimal256(t *testing.T) {
 	}
 }
 
-func TestCompactSingleIndexColDecimal256(t *testing.T) {
-	values := []types.Decimal256{
-		(types.Decimal256{B0_63: 1}).Minus(), {B128_191: 1}, {}, {B192_255: 1},
+func TestIndexOwnerSelection(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	in := batch.NewWithSize(2)
+	defer in.Clean(mp)
+	keys := []types.Decimal256{(types.Decimal256{B0_63: 1}).Minus(), {B128_191: 1}, {}, {B192_255: 1}}
+	owners := []types.Decimal256{{B128_191: 1}, {B128_191: 2}, {B128_191: 3}, {B128_191: 4}}
+	in.Vecs[0] = vector.NewVec(types.New(types.T_decimal256, 65, 2))
+	in.Vecs[1] = vector.NewVec(types.New(types.T_decimal256, 65, 0))
+	require.NoError(t, vector.AppendFixedList(in.Vecs[0], keys, nil, mp))
+	require.NoError(t, vector.AppendFixedList(in.Vecs[1], owners, nil, mp))
+	in.SetRowCount(len(keys))
+	out := batch.NewWithSize(2)
+	defer out.Clean(mp)
+	for i, v := range in.Vecs {
+		out.Vecs[i] = vector.NewVec(*v.GetType())
 	}
-	for _, nullable := range []bool{false, true} {
-		name := "without_null"
-		if nullable {
-			name = "mixed_null"
+	check := func(wantKeys, wantOwners []types.Decimal256) {
+		t.Helper()
+		out.CleanOnlyData()
+		require.NoError(t, BuildIndexBatch(in, out, []int32{0}, 1, nil, true, proc))
+		require.Equal(t, len(wantKeys), out.RowCount())
+		for i, want := range [][]types.Decimal256{wantKeys, wantOwners} {
+			v := out.Vecs[i]
+			require.Equal(t, *in.Vecs[i].GetType(), *v.GetType())
+			require.False(t, v.HasNull())
+			require.Equal(t, len(want), v.Length())
+			if len(want) > 0 {
+				require.Equal(t, want, vector.MustFixedColNoTypeCheck[types.Decimal256](v))
+			}
 		}
-		t.Run(name, func(t *testing.T) {
-			proc := testutil.NewProcess(t)
-			defer proc.Free()
-			input := vector.NewVec(types.New(types.T_decimal256, 65, 2))
-			defer input.Free(proc.Mp())
-			require.NoError(t, vector.AppendFixedList(input, values, nil, proc.Mp()))
-			want := values
-			if nullable {
-				input.GetNulls().Add(0, 2)
-				want = []types.Decimal256{values[1], values[3]}
-			}
-			out := vector.NewVec(*input.GetType())
-			defer out.Free(proc.Mp())
-			removed, err := compactSingleIndexCol(input, out, proc)
-			require.NoError(t, err)
-			require.Equal(t, len(want), out.Length())
-			require.Equal(t, want, vector.MustFixedColNoTypeCheck[types.Decimal256](out))
-			require.Equal(t, *input.GetType(), *out.GetType())
-			require.False(t, out.HasNull())
-			for i := range values {
-				require.Equal(t, nullable && (i == 0 || i == 2), removed.Contains(uint64(i)))
-			}
-		})
 	}
-}
-
-func TestCompactPrimaryColDecimal256(t *testing.T) {
-	values := []types.Decimal256{{B128_191: 1}, {B128_191: 2}, {B128_191: 3}, {B128_191: 4}, {B128_191: 5}}
-	for _, compact := range []bool{false, true} {
-		name := "empty_bitmap"
-		if compact {
-			name = "index_null_bitmap"
-		}
-		t.Run(name, func(t *testing.T) {
-			proc := testutil.NewProcess(t)
-			defer proc.Free()
-			input := vector.NewVec(types.New(types.T_decimal256, 65, 0))
-			defer input.Free(proc.Mp())
-			require.NoError(t, vector.AppendFixedList(input, values, nil, proc.Mp()))
-			removed := new(nulls.Nulls)
-			want := values
-			if compact {
-				removed.Add(2, 4)
-				want = []types.Decimal256{values[0], values[1], values[3]}
-			}
-			out := vector.NewVec(*input.GetType())
-			defer out.Free(proc.Mp())
-			require.NoError(t, compactPrimaryCol(input, out, removed, proc))
-			require.Equal(t, len(want), out.Length())
-			require.Equal(t, want, vector.MustFixedColNoTypeCheck[types.Decimal256](out), "primary keys must retain the source positions selected by the unique index bitmap")
-			require.Equal(t, *input.GetType(), *out.GetType())
-			require.False(t, out.HasNull())
-		})
-	}
+	check(keys, owners)
+	in.Vecs[0].GetNulls().Add(0, 2)
+	check([]types.Decimal256{keys[1], keys[3]}, []types.Decimal256{owners[1], owners[3]})
+	in.Vecs[0].Free(mp)
+	in.Vecs[0] = vector.NewConstNull(types.New(types.T_decimal256, 65, 2), len(keys), mp)
+	check(nil, nil)
 }
 
 func TestIsIndexTableName(t *testing.T) {

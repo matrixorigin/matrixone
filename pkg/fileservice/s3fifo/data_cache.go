@@ -87,6 +87,11 @@ func (d *DataCache) Capacity() int64 { return d.c.Capacity() }
 // Reserve charges n bytes to Used, within limit, for data to be set later: see Cache.Reserve.
 func (d *DataCache) Reserve(n, limit int64) bool { return d.c.Reserve(n, limit) }
 
+// EvictAndReserve charges n bytes within both limit and the cache capacity.
+func (d *DataCache) EvictAndReserve(ctx context.Context, n, limit int64) bool {
+	return d.c.EvictAndReserve(ctx, n, limit)
+}
+
 // Unreserve gives back n reserved bytes that no data claimed.
 func (d *DataCache) Unreserve(n int64) { d.c.Unreserve(n) }
 
@@ -162,8 +167,4 @@ func (d *DataCache) Evict(ctx context.Context, done chan int64) {
 
 func (d *DataCache) EvictToTargetWithWait(ctx context.Context, target int64) int64 {
 	return d.c.EvictTo(ctx, min(target, d.c.Capacity()))
-}
-
-func (d *DataCache) EvictToIfReachable(ctx context.Context, target int64) int64 {
-	return d.c.EvictToIfReachable(ctx, min(target, d.c.Capacity()))
 }

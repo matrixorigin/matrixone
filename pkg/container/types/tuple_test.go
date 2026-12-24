@@ -1307,3 +1307,41 @@ func TestEncodeEnumKeepsStablePackedFormat(t *testing.T) {
 	require.Equal(t, T_enum, typ)
 	require.Equal(t, Enum(2), el)
 }
+
+func TestConstraintTupleSignedZero(t *testing.T) {
+	pack := func(f float32, d float64) []byte {
+		p := NewPacker()
+		defer p.Close()
+		p.EncodeStringType([]byte{0, float32Code, 0x7f, 0xff, 0xff, 0xff, 'x'})
+		p.EncodeFloat32(f)
+		p.EncodeFloat64(math.Float64frombits(0x7ff8000000000001))
+		p.EncodeFloat64(d)
+		p.EncodeInt64(42)
+		return bytes.Clone(p.Bytes())
+	}
+	minus := math.Copysign(0, -1)
+	upper := pack(0, 0)
+	lower := pack(float32(minus), minus)
+	for _, f := range []float32{0, float32(minus)} {
+		for _, d := range []float64{0, minus} {
+			raw := pack(f, d)
+			before := bytes.Clone(raw)
+			key, err := ConstraintTupleKey(raw)
+			require.NoError(t, err)
+			require.Equal(t, upper, key)
+			bound, err := ConstraintTupleLower(key)
+			require.NoError(t, err)
+			require.Equal(t, lower, bound)
+			require.Equal(t, before, raw)
+		}
+	}
+	other := pack(math.SmallestNonzeroFloat32, math.SmallestNonzeroFloat64)
+	key, err := ConstraintTupleKey(other)
+	require.NoError(t, err)
+	require.Equal(t, other, key)
+	bound, err := ConstraintTupleLower(other)
+	require.NoError(t, err)
+	require.Nil(t, bound)
+	_, err = ConstraintTupleKey(lower[:len(lower)-1])
+	require.Error(t, err)
+}

@@ -106,20 +106,13 @@ func TestIsRecordExisted(t *testing.T) {
 	ctx := context.TODO()
 	// Updated indices: account_id at index 4, request_at at index 13, status at index 16
 	record := []string{"12345", "", "", "sys", "0", "", "", "", "", "", "", "", "", "2021-10-10 10:00:00", "", "", "active"}
-	table := &table.Table{Table: "statement_info"}
 
 	// Set up your mock expectations
 	mock.ExpectQuery(regexp.QuoteMeta(
 		"SELECT EXISTS(SELECT 1 FROM `system`.statement_info WHERE statement_id = ? AND status = ? AND request_at = ? AND account_id = ?)",
 	)).WithArgs(record[0], record[16], record[13], uint32(0)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 
-	// Define a function that returns the mocked DB connection
-	getDBConn := func(forceNewConn bool, randomCN bool) (*sql.DB, error) {
-		return db, nil
-	}
-
-	// Call your function with the mock
-	exists, err := IsRecordExisted(ctx, record, table, getDBConn)
+	exists, err := isStatementRecordExisted(ctx, db, record)
 	if err != nil {
 		t.Errorf("error was not expected while checking record existence: %s", err)
 	}
