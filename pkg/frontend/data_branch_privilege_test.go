@@ -128,10 +128,10 @@ func TestValidateDataBranchDeleteDatabaseTargetUsesDatabaseIdentity(t *testing.T
 		{name: "unmarked empty database", wantErr: "not an active branch database", wantSQLCount: 2},
 		{name: "subscription database", databaseType: catalog.SystemDBTypeSubscription, wantErr: "not an active branch database", wantSQLCount: 1},
 		{name: "unknown database type", databaseType: "unknown", wantErr: "not an active branch database", wantSQLCount: 1},
-		{name: "marked database with ordinary table", databaseType: catalog.SystemDBTypeDataBranch, tables: [][]interface{}{{int64(tableID), "local_t"}}, wantErr: "not an active branch table", wantSQLCount: 3},
-		{name: "legacy database with ordinary table", tables: [][]interface{}{{int64(tableID), "local_t"}}, wantErr: "not an active branch table", wantSQLCount: 3},
-		{name: "marked database with branch table", databaseType: catalog.SystemDBTypeDataBranch, tables: [][]interface{}{{int64(tableID), "branch_t"}}, activeIDs: [][]interface{}{{int64(tableID)}}, wantIDs: []uint64{tableID}, wantSQLCount: 3},
-		{name: "legacy database with branch table", tables: [][]interface{}{{int64(tableID), "branch_t"}}, activeIDs: [][]interface{}{{int64(tableID)}}, wantIDs: []uint64{tableID}, wantSQLCount: 3},
+		{name: "marked database with ordinary table", databaseType: catalog.SystemDBTypeDataBranch, tables: [][]interface{}{{tableID, "local_t"}}, wantErr: "not an active branch table", wantSQLCount: 3},
+		{name: "legacy database with ordinary table", tables: [][]interface{}{{tableID, "local_t"}}, wantErr: "not an active branch table", wantSQLCount: 3},
+		{name: "marked database with branch table", databaseType: catalog.SystemDBTypeDataBranch, tables: [][]interface{}{{tableID, "branch_t"}}, activeIDs: [][]interface{}{{tableID}}, wantIDs: []uint64{tableID}, wantSQLCount: 3},
+		{name: "legacy database with branch table", tables: [][]interface{}{{tableID, "branch_t"}}, activeIDs: [][]interface{}{{tableID}}, wantIDs: []uint64{tableID}, wantSQLCount: 3},
 	}
 
 	for _, test := range tests {
