@@ -289,6 +289,6 @@ drop pitr if exists p20;
 create pitr for account sys range 1 'y';
 -- @session
 
-drop account acc01;
 drop pitr pitr01;
+drop account acc01;
 show pitr;

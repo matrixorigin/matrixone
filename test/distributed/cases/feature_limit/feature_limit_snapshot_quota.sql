@@ -5,7 +5,6 @@
 -- 3) limits are configured by sys through mo_feature_registry_upsert/mo_feature_limit_upsert
 
 drop snapshot if exists fl_snap_sys_first;
-drop snapshot if exists fl_snap_sys_old;
 drop snapshot if exists fl_snap_sys_disabled;
 drop snapshot if exists fl_snap_sys_second;
 drop account if exists fl_snap_acc;
@@ -104,21 +103,5 @@ select count(*) from mo_catalog.mo_snapshots where sname = 'fl_snap_sys_second';
 drop snapshot fl_snap_tenant_first;
 
 -- @session
--- Retained sys snapshots belong to the old physical account incarnation.
-create snapshot fl_snap_sys_old for account fl_snap_acc;
-set @fl_snap_old_id = @fl_snap_id;
-drop account fl_snap_acc;
-create account fl_snap_acc admin_name = 'admin' identified by '111';
-set @fl_snap_id = (select account_id from mo_catalog.mo_account where account_name = 'fl_snap_acc');
-select @fl_snap_id != @fl_snap_old_id;
--- @ignore:0
-select mo_feature_limit_upsert(@fl_snap_id, 'snapshot', 'account', 1);
-
--- @session:id=2&user=fl_snap_acc:admin&password=111
-create snapshot fl_snap_new_account for account;
-select count(*) from mo_catalog.mo_snapshots where sname = 'fl_snap_new_account';
-drop snapshot fl_snap_new_account;
-
--- @session
-drop snapshot fl_snap_sys_old;
+-- TestIssue31433RestoreAccountIdentity checks quota after name reuse in an isolated cluster.
 drop account fl_snap_acc;
