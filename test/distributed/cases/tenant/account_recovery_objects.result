@@ -15,15 +15,15 @@ s31433    2026-12-24 00:00:00    account    acc31433            sys
 show pitr where pitr_name = 'p31433';
 PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
 p31433    2026-12-24 00:00:00    2026-12-24 00:00:00    account    acc31433    *    *    2    h    sys
+drop pitr p31433;
+drop account if exists acc31433;
+internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
 drop snapshot s31433;
+drop pitr if exists p31433;
+create pitr p31433 for account acc31433 range 2 'h';
 drop account if exists acc31433;
 internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
 drop pitr p31433;
-drop snapshot if exists s31433;
-create snapshot s31433 for account acc31433;
-drop account if exists acc31433;
-internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
-drop snapshot s31433;
 drop account acc31433;
 select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'acc31433';
 remaining_accounts

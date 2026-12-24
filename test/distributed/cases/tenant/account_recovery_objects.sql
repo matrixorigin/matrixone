@@ -13,13 +13,13 @@ show snapshots where snapshot_name = 's31433';
 -- @ignore:1,2
 show pitr where pitr_name = 'p31433';
 -- @session
+drop pitr p31433;
+drop account if exists acc31433;
 drop snapshot s31433;
+drop pitr if exists p31433;
+create pitr p31433 for account acc31433 range 2 'h';
 drop account if exists acc31433;
 drop pitr p31433;
-drop snapshot if exists s31433;
-create snapshot s31433 for account acc31433;
-drop account if exists acc31433;
-drop snapshot s31433;
 drop account acc31433;
 select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'acc31433';
 

@@ -1069,15 +1069,13 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
-		if pitr.level == tree.PITRLEVELACCOUNT.String() {
-			// A name lookup after reuse can resolve the new account even at the
-			// requested timestamp. The policy must still describe the source.
-			if pitr.objId != accountRecord.accountId {
-				return stats, moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", fromAccount)
-			}
-			if err = checkRestoreAccountIdentity(ctx, fromAccount, accountName, pitr.objId, targetAccount, targetExists); err != nil {
-				return stats, err
-			}
+		// A name lookup after reuse can resolve the new account even at the
+		// requested timestamp. The policy must still describe the source.
+		if pitr.level == tree.PITRLEVELACCOUNT.String() && pitr.objId != accountRecord.accountId {
+			return stats, moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", fromAccount)
+		}
+		if err = checkRestoreAccountIdentity(ctx, fromAccount, accountName, accountRecord.accountId, targetAccount, targetExists); err != nil {
+			return stats, err
 		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), targetAccount, targetExists, ts); err != nil {
 			return stats, err

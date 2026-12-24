@@ -1272,7 +1272,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 // A missing target can be recreated by restore. Only an explicit clone to
 // a different account may write to an existing, different identity.
 func checkRestoreAccountIdentity(ctx context.Context, source, target string, objectID uint64, targetID uint32, exists bool) error {
-	if exists && strings.EqualFold(source, target) && objectID != uint64(targetID) {
+	if exists && source == target && objectID != uint64(targetID) {
 		return moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", target)
 	}
 	return nil
@@ -1291,7 +1291,8 @@ func preflightRestoreSnapshotEntry(
 		// the first account mutation.
 		return nil
 	case tree.RESTORELEVELACCOUNT:
-		sourceAccount := uint32(snapshot.objId)
+		// A cluster snapshot has no account obj_id. Resolve its source at the snapshot timestamp.
+		sourceID := snapshot.objId
 		if snapshot.level == tree.RESTORELEVELCLUSTER.String() {
 			account, err := getAccountRecordByTs(
 				ctx, ses, bh, snapshot.snapshotName, snapshot.ts, string(stmt.AccountName),
@@ -1299,8 +1300,9 @@ func preflightRestoreSnapshotEntry(
 			if err != nil {
 				return err
 			}
-			sourceAccount = uint32(account.accountId)
+			sourceID = account.accountId
 		}
+		sourceAccount := uint32(sourceID)
 		targetName := string(stmt.ToAccountName)
 		if targetName == "" {
 			targetName = string(stmt.AccountName)
@@ -1309,10 +1311,8 @@ func preflightRestoreSnapshotEntry(
 		if err != nil {
 			return err
 		}
-		if snapshot.level == tree.SNAPSHOTLEVELACCOUNT.String() {
-			if err = checkRestoreAccountIdentity(ctx, snapshot.accountName, targetName, snapshot.objId, targetAccount, targetExists); err != nil {
-				return err
-			}
+		if err = checkRestoreAccountIdentity(ctx, string(stmt.AccountName), targetName, sourceID, targetAccount, targetExists); err != nil {
+			return err
 		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, string(stmt.AccountName), targetName, sourceAccount, targetAccount, targetExists, snapshot.ts); err != nil {
 			return err
