@@ -314,14 +314,29 @@ func (f cloneMutationFixture) run(t *testing.T, rollback bool) {
 		mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		mutate(target, fmt.Sprintf("insert into %%s values(%d,%d)", 3000+i, -3000-i), func(m map[int]int) { m[3000+i] = -3000 - i })
 	}
-	// Both seeds vary the ordering, target object and PK/index values.
+	// In the short two-table matrix, run each mutation kind on both the
+	// original clone and its child. Keep the seeded first round and mirror
+	// its targets in the second. Dedicated failure and multi-table cases
+	// and the full suite retain the original 24-step random walk.
 	rng := rand.New(rand.NewSource(seed))
-	for step := 0; step < 24; step++ {
+	const kinds = 4 // delete, insert, value update, primary key update
+	steps := 24
+	paired := testing.Short() && scenario.rollbackThenCommit && len(tables) == 2
+	var firstTargets [kinds]int
+	if paired {
+		steps = 2 * kinds
+	}
+	for step := 0; step < steps; step++ {
 		target := rng.Intn(len(tables))
+		if step < kinds {
+			firstTargets[step] = target
+		} else if paired {
+			target = 1 - firstTargets[step-kinds]
+		}
 		rows := cloneModelRows(models[target])
 		id := rows[rng.Intn(len(rows))][0]
 		value := rng.Intn(2001) - 1000
-		switch step % 4 {
+		switch step % kinds {
 		case 0:
 			mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		case 1:
