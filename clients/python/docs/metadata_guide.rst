@@ -404,7 +404,7 @@ Metadata operations can also be performed within transactions:
 
 .. code-block:: python
 
-    with client.transaction() as tx:
+    with client.session() as tx:
         # Get table brief stats within transaction
         stats = tx.metadata.get_table_brief_stats("mo_catalog", "mo_columns")
         
@@ -419,7 +419,7 @@ Async Transaction Operations
 
 .. code-block:: python
 
-    async with client.transaction() as tx:
+    async with client.session() as tx:
         # Get table brief stats within async transaction
         stats = await tx.metadata.get_table_brief_stats("mo_catalog", "mo_columns")
         

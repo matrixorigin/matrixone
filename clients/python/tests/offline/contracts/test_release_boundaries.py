@@ -653,8 +653,9 @@ async def test_clone_readback_cancellation_remains_cancellation():
         return SimpleNamespace(rows=[])
 
     manager = AsyncCloneManager(client, executor=SimpleNamespace(execute=execute))
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as cancelled:
         await manager.clone_table('target', 'source')
+    assert cancelled.value.statement_acknowledged is True
     assert calls == ['CREATE TABLE target CLONE source', 'SHOW CREATE TABLE target']
 
 
@@ -926,8 +927,10 @@ async def test_clone_one_deadline_drains_cancelled_verification(monkeypatch):
 
     monkeypatch.setattr(module.asyncio, 'wait_for', controlled_budget)
     manager = AsyncCloneManager(client, executor=SimpleNamespace(execute=execute))
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(CloneError, match="acknowledged") as raised:
         await manager.clone_table('target', 'source', if_not_exists=True)
+    assert raised.value.statement_acknowledged is True
+    assert isinstance(raised.value.__cause__, asyncio.TimeoutError)
     assert budgets == [10] and released.is_set() and len(calls) == 3
 
 
