@@ -35,7 +35,7 @@ SELECT JSON_LENGTH('{"a":1}', '$.x') AS result;
 ➤ result[-5,64,0]  𝄀
 null
 SELECT JSON_LENGTH('not-json');
-invalid input: json text not-json
+Data truncation: Invalid JSON text in argument 1 to function json_length: invalid JSON document.
 SELECT JSON_LENGTH('{"a":{"x":1,"y":2}}', '$.a.*') AS result;
 ➤ result[-5,64,0]  𝄀
 2
