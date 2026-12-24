@@ -107,7 +107,12 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			if _, ok := b.ctx.groupByAst[astStr]; ok {
 				return nil, nil
 			}
-			b.ctx.groupByAst[astStr] = int32(len(b.ctx.groups))
+			pos := int32(len(b.ctx.groups))
+			b.ctx.groupByAst[astStr] = pos
+			if b.ctx.groupAstByPos == nil {
+				b.ctx.groupAstByPos = make(map[int32]tree.Expr)
+			}
+			b.ctx.groupAstByPos[pos] = astExpr
 		}
 		if hasParam {
 			key := parameterizedGroupByKey(astStr, expr)
