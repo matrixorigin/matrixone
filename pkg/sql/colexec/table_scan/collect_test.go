@@ -486,6 +486,99 @@ func TestScanHoldsNoMoreThanItsShare(t *testing.T) {
 	}
 }
 
+// A filter leaves the strings of the dropped rows in the batch, but only those of its
+// rows are copied. What sizeWith says must hold for both, as a buffer that has to
+// become larger can end up smaller: it grows in other steps from twice its size on.
+func TestScanSizeCountsOnlyStringsOfItsRows(t *testing.T) {
+	const limit = 265 << 20
+	type part struct {
+		batches, rows, dropped, width int
+		nulls                         bool
+	}
+	// Strings of width, width/2 and 8 bytes; short ones are stored in the row itself.
+	run := func(t *testing.T, parts []part) (sizes []uint64) {
+		proc := testutil.NewProcess(t)
+		scan := newCollectScan(proc, nil, 0)
+		closeAccount := bindAccount(t, proc, scan, limit)
+		mp := scan.OutputAllocation
+		c := &collectState{threads: 1, allowed: true}
+		var most uint64
+		for _, p := range parts {
+			buf := batch.NewWithSize(3)
+			for i, width := range []int{p.width, p.width / 2, 8} {
+				buf.Vecs[i] = vector.NewVec(types.New(types.T_varchar, 1024, 0), proc.Mp())
+				for row := range p.rows + p.dropped {
+					require.NoError(t, vector.AppendBytes(buf.Vecs[i], make([]byte, width), p.nulls && row%9 == 8, proc.Mp()))
+				}
+			}
+			buf.SetRowCount(p.rows + p.dropped)
+			if p.dropped > 0 {
+				sels := make([]int64, p.rows)
+				for i := range sels {
+					sels[i] = int64(i)
+				}
+				for _, vec := range buf.Vecs {
+					require.NoError(t, vec.ShrinkByRows(sels, proc.Mp()))
+				}
+				buf.SetRowCount(p.rows)
+			}
+			for range p.batches {
+				held := 0
+				if c.pending != nil {
+					held = c.pending.RowCount()
+				}
+				if held+p.rows > collectRows {
+					break
+				}
+				require.True(t, c.fits(buf, held))
+				size, ok := c.sizeWith(buf)
+				require.True(t, ok)
+				ok, err := c.add(buf, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				most = max(most, size)
+				sizes = append(sizes, size)
+				require.LessOrEqual(t, mp.ViewAccount().Snapshot().Peak, most)
+			}
+			buf.Clean(proc.Mp())
+		}
+		c.free()
+		scan.Release()
+		closeAccount()
+		proc.Free()
+		return sizes
+	}
+
+	check := func(parts []part) {
+		filtered := run(t, parts)
+		compact := slices.Clone(parts)
+		for i := range compact {
+			compact[i].dropped = 0
+		}
+		require.Equal(t, run(t, compact), filtered)
+	}
+
+	// With the string of the dropped row the estimate was below the share of this
+	// limit, and the memory taken was above it.
+	check([]part{
+		{batches: 116, rows: 64, width: 8},
+		{batches: 1, rows: 64, width: 1024},
+		{batches: 1, rows: 64, dropped: 1, width: 1024},
+	})
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 50 {
+		parts := make([]part, 1+rng.IntN(12))
+		for i := range parts {
+			parts[i] = part{
+				batches: 1 + rng.IntN(20), rows: 1 + rng.IntN(collectSmallRows),
+				dropped: rng.IntN(200), width: rng.IntN(1024), nulls: rng.IntN(2) == 0,
+			}
+		}
+		check(parts)
+	}
+}
+
 // scanWithLimit runs a scan whose last batch has strings of lastWidth bytes on
 // an account with this limit.
 func scanWithLimit(t *testing.T, sizes []int, width, lastWidth int, limit uint64, collect bool) (rows int, collected int64, err error) {

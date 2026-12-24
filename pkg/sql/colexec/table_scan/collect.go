@@ -245,11 +245,24 @@ func (c *collectState) sizeWith(more *batch.Batch) (size uint64, ok bool) {
 		}
 		size += collectRows / 8 // its null bitmap
 		vec := more.Vecs[i]
-		if !grown(data, dataCap, vec.Length()*vec.GetType().TypeSize()) || !grown(area, areaCap, len(vec.GetArea())) {
+		if !grown(data, dataCap, vec.Length()*vec.GetType().TypeSize()) || !grown(area, areaCap, payload(vec)) {
 			return 0, false
 		}
 	}
 	return size + uint64(copied), true
+}
+
+// payload returns the bytes that add copies into the area of its own column: the
+// strings of the rows of vec that are not stored in the row itself. The area of vec
+// can hold more, as a filter leaves the strings of the rows it drops.
+func payload(vec *vector.Vector) int {
+	size := 0
+	if vec.GetType().IsVarlen() && len(vec.GetArea()) > 0 {
+		for row := range vec.Length() {
+			size += int(vector.VarlenaPayloadSize(vec, row))
+		}
+	}
+	return size
 }
 
 // add copies the rows of buf into pending. It reports false, with pending as it
