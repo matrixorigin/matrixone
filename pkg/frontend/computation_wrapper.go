@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -887,9 +888,10 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 	}
 
 	if cwft.preparedStmt != nil {
-		invalidatedCompile := cwft.preparedStmt.invalidateCachedCompile()
-		if invalidatedCompile != nil && runningCompile != invalidatedCompile {
-			invalidatedCompile.Release()
+		for _, invalidatedCompile := range cwft.preparedStmt.invalidateCachedCompile() {
+			if runningCompile != invalidatedCompile {
+				invalidatedCompile.Release()
+			}
 		}
 	}
 	if cwft.cachedPlanSQL != "" {
@@ -1773,11 +1775,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if needRebuild {
 		prepareStmt.clearRuntimeSpecializationCache()
 	}
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
+	if needRebuild && prepareStmt.compiles.releaseAll() {
 		prepareStmt.compileNeedsRebuild = true
 	}
 
@@ -1791,7 +1789,7 @@ func initExecuteStmtParamWithResolverInSession(
 				if err != nil {
 					return nil, nil, nil, "", false, err
 				}
-				prepareStmt.compile = comp
+				prepareStmt.compiles.first = comp
 			}
 			prepareStmt.compileNeedsRebuild = false
 		}
@@ -2045,27 +2043,37 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.preparedSchedulingSQLMode = prepareStmt.schedulingSQLMode
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
-	retComp := prepareStmt.compile
+	// The cached compile for this execution's sql_select_limit setting; a
+	// statement whose NOT IN join depends on it caches one per setting.
+	retComp, buildOther := prepareStmt.compiles.get(sessionSelectLimitFinite(executionSes))
 	if cachedRuntimeCompile != nil {
-		retComp = cachedRuntimeCompile
+		retComp, buildOther = cachedRuntimeCompile, false
 	} else if runtimePlanApplied || prepareStmt.hasPaginationParams {
 		// The cached compile was built from the prepare-time parameter types and
 		// cannot execute a plan whose overloads, result metadata, or pagination
 		// values must be rebound for this execution. An AP runtime cache hit
 		// reuses only the logical plan; its physical topology must be rebuilt.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
 	if executionSes.IsBackgroundSession() {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
-	if retComp != nil {
+	if retComp != nil || buildOther {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if executionIntent.Explicit || siriusStatementSelected(originSQL, prepareStmt.PrepareStmt) {
-			retComp = nil
+			retComp, buildOther = nil, false
 		}
+	}
+	if buildOther {
+		comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		prepareStmt.compiles.setOther(comp)
+		retComp = comp
 	}
 	executionStmt, owned, err := freshPreparedCloneStatement(reqCtx, prepareStmt)
 	if err != nil {
@@ -3121,6 +3129,14 @@ func (cwft *TxnComputationWrapper) markUnscopedPlanRebuilt() {
 	if ses, ok := cwft.ses.(*Session); ok && cwft.cachedPlanSQL != "" {
 		ses.invalidateCachedPlanGeneration(cwft.cachedPlanSQL, cwft.cachedPlanIndex, cwft.cachedPlanGeneration)
 	}
+}
+
+// sessionSelectLimitFinite reports whether the session's sql_select_limit is
+// finite now; an unknown value counts as finite.
+func sessionSelectLimitFinite(ses FeSession) bool {
+	value, err := ses.GetSessionSysVar(plan2.SQLSelectLimitVariable)
+	limit, ok := value.(uint64)
+	return err != nil || !ok || limit != math.MaxUint64
 }
 
 // newPreparedCompile builds the compile a prepared statement caches across

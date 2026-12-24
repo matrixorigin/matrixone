@@ -335,8 +335,8 @@ type PrepareStmt struct {
 	cursorRequested bool
 	cursor          *preparedStmtCursor
 
-	compile *compile.Compile
-	Ts      timestamp.Timestamp
+	compiles preparedCompiles
+	Ts       timestamp.Timestamp
 	// tempTableVersion is the session temporary-table mapping version used to
 	// build PreparePlan and compile.
 	tempTableVersion uint64
@@ -849,7 +849,7 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 }
 
 func (prepareStmt *PrepareStmt) releaseRuntimeCompile(runtimeCompile *compile.Compile) {
-	if runtimeCompile == nil || runtimeCompile == prepareStmt.compile {
+	if runtimeCompile == nil || prepareStmt.compiles.owns(runtimeCompile) {
 		return
 	}
 	// Compile/operator release resets execution-owned process state. Keep the
@@ -933,12 +933,7 @@ func (prepareStmt *PrepareStmt) Close() {
 	prepareStmt.paramValues = plan2.ParamValueStore{}
 	prepareStmt.bindings = nil
 
-	if prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
-	}
+	prepareStmt.compiles.releaseAll()
 	if prepareStmt.PrepareStmt != nil {
 		prepareStmt.PrepareStmt.Free()
 	}
@@ -969,21 +964,65 @@ func (prepareStmt *PrepareStmt) checkRewritePolicy(ctx context.Context) error {
 	return nil
 }
 
-// invalidateCachedCompile detaches and returns the old cached topology. The
-// caller owns its one Release unless it is also the currently running Compile,
-// whose normal execution cleanup owns that Release.
-func (prepareStmt *PrepareStmt) invalidateCachedCompile() *compile.Compile {
+// invalidateCachedCompile detaches and returns the old cached topologies. The
+// caller owns their one Release each, except for the currently running
+// Compile, whose normal execution cleanup owns that Release.
+func (prepareStmt *PrepareStmt) invalidateCachedCompile() []*compile.Compile {
 	prepareStmt.needsRebuild = true
 	prepareStmt.compileNeedsRebuild = true
-	if prepareStmt.compile == nil {
-		return nil
+	return prepareStmt.compiles.detach()
+}
+
+// preparedCompiles is the compile a prepared statement caches across
+// executions, and a second one only when the first was built for one setting
+// of the session's sql_select_limit (Compile.NullAwareSessionLimit) and an
+// execution runs with the other. Every release goes through releaseAll or
+// detach, so none of the two can be forgotten.
+type preparedCompiles struct {
+	first, other *compile.Compile
+}
+
+// get returns the compile for an execution whose sql_select_limit is finite
+// (limited) or not, and true when a compile for that setting must be built
+// first (then setOther).
+func (p *preparedCompiles) get(limited bool) (*compile.Compile, bool) {
+	if p.first == nil {
+		return nil, false
 	}
-	invalidatedCompile := prepareStmt.compile
-	invalidatedCompile.FreeOperator()
-	invalidatedCompile.SetIsPrepare(false)
-	// Clear first so PrepareStmt.Close cannot release the detached owner.
-	prepareStmt.compile = nil
-	return invalidatedCompile
+	if sensitive, built := p.first.NullAwareSessionLimit(); !sensitive || built == limited {
+		return p.first, false
+	}
+	return p.other, p.other == nil
+}
+
+func (p *preparedCompiles) setOther(c *compile.Compile) { p.other = c }
+
+func (p *preparedCompiles) owns(c *compile.Compile) bool {
+	return c != nil && (c == p.first || c == p.other)
+}
+
+// detach frees the operators of both and hands them to the caller, who
+// releases them; it clears them first so Close cannot release them again.
+func (p *preparedCompiles) detach() []*compile.Compile {
+	var detached []*compile.Compile
+	for _, c := range []*compile.Compile{p.first, p.other} {
+		if c != nil {
+			c.FreeOperator()
+			c.SetIsPrepare(false)
+			detached = append(detached, c)
+		}
+	}
+	p.first, p.other = nil, nil
+	return detached
+}
+
+// releaseAll frees and releases both; it reports whether there was one.
+func (p *preparedCompiles) releaseAll() bool {
+	detached := p.detach()
+	for _, c := range detached {
+		c.Release()
+	}
+	return len(detached) > 0
 }
 
 func (prepareStmt *PrepareStmt) resetBinaryParamState() {

@@ -208,6 +208,31 @@ select id from cx where id not in (select m from cv) limit 1;
 with c as (select max(id) as m from cx where id not in (select max(k) from cy where k < 0)) select id from cx where id not in (select m from c) and id not in (select m from c) limit 1;
 drop view cv;
 
+-- A prepared statement keeps one compile per sql_select_limit setting: an
+-- execution with the other setting does not reuse the null-aware one, and the
+-- unlimited one stays right after it.
+create table px (id bigint not null);
+create table py (k bigint not null);
+insert into px values (1),(2);
+insert into py values (1);
+prepare pnull from 'select id from px where id not in (select max(k) from py where k < 0)';
+prepare pnonull from 'select id from px where id not in (select k from py)';
+prepare pparam from 'select id from px where id > ? and id not in (select max(k) from py where k < ?)';
+execute pnull;
+set sql_select_limit = 1;
+execute pnonull;
+set sql_select_limit = default;
+execute pnull;
+execute pnonull;
+set @a = 0;
+set @b = 0;
+execute pparam using @a, @b;
+set @b = 5;
+execute pparam using @a, @b;
+deallocate prepare pnull;
+deallocate prepare pnonull;
+deallocate prepare pparam;
+
 -- A spilling build gives the same answers.
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;

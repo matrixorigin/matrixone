@@ -150,3 +150,12 @@ func (c *Compile) sessionLimitFinite() bool {
 func (c *Compile) NullAwareSessionLimit() (sensitive, limited bool) {
 	return c.nullAwareLimit != nullAwareLimitIgnored, c.nullAwareLimit == nullAwareLimitFinite
 }
+
+// SetNullAwareSessionLimitForTest marks c as built for an unlimited or a
+// finite sql_select_limit, as clearNullAwareWithoutFullConsumer records it.
+func (c *Compile) SetNullAwareSessionLimitForTest(limited bool) {
+	c.nullAwareLimit = nullAwareLimitUnlimited
+	if limited {
+		c.nullAwareLimit = nullAwareLimitFinite
+	}
+}
