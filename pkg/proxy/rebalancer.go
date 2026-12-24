@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -36,6 +37,10 @@ const (
 )
 
 type rebalancer struct {
+	load      *loadBalancer
+	resources *resourceClient
+	// The router publishes its breaker after the rebalance worker starts.
+	health  atomic.Pointer[cnHealthChecker]
 	stopper *stopper.Stopper
 	logger  *log.MOLogger
 	// diagnosticLogger aggregates repeated backend connection failures across
@@ -163,6 +168,9 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 			}
 			r.tunnelDeliver.deliver(request)
 		}
+	}
+	if r.load != nil {
+		r.balancePools(ctx, pass)
 	}
 }
 
@@ -415,7 +423,11 @@ func (r *rebalancer) handleTransfer(ctx context.Context) {
 				request.tunnel.finishTransferAttempt(noTransferIntent, false)
 				return
 			}
-			if err := request.tunnel.transfer(ctx, request.typ); err != nil {
+			attempt := ctx
+			if request.move != nil {
+				attempt = context.WithValue(ctx, moveKey{}, request.move)
+			}
+			if err := request.tunnel.transfer(attempt, request.typ); err != nil {
 				if !isMigrationRefusal(err) {
 					r.logger.Error("failed to do transfer", zap.Error(err))
 				}

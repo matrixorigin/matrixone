@@ -127,5 +127,13 @@ id
 14
 19
 24
+select id from articles where match(title, body) against('+machine +learning +finance +machine' in boolean mode) limit 1;
+id
+14
+select id from articles where match(title, body) against('+cooking +learning' in boolean mode) limit 1;
+id
+6
+select id from articles where match(title, body) against('+machine +nonexistent' in boolean mode) limit 1;
+id
 set fulltext_bloom_filter_pushdown = 0;
 drop database ft2_pushdown_test;

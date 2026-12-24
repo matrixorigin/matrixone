@@ -21,7 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util"
 )
 
-func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) string {
+func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint64) string {
 	if result == nil {
 		return ""
 	}
@@ -50,6 +50,20 @@ func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) str
 			if isValues && result.ODKU.FoundRows {
 				duplicates += rows.Unchanged
 			}
+		}
+		return fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: %d", records, duplicates, warnings)
+	case *tree.Replace:
+		if st.Rows == nil {
+			return ""
+		}
+		values, isValues := st.Rows.Select.(*tree.ValuesClause)
+		if !isValues || len(values.Rows) <= 1 {
+			return ""
+		}
+		records := uint64(len(values.Rows))
+		duplicates := uint64(0)
+		if result.AffectRows > records {
+			duplicates = result.AffectRows - records
 		}
 		return fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: %d", records, duplicates, warnings)
 	case *tree.Update:

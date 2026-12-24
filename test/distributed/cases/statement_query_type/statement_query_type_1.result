@@ -33,7 +33,7 @@ show config;
 show events;
 Db    Name    Definer    Time zone    Type    Execute at    Interval value    Interval field    Starts    Ends    Status    Originator    character_set_client    collation_connection    Database Collation
 show plugins;
-1
+Name    Status    Type    Library    License
 show profiles;
 1
 show privileges;
@@ -123,7 +123,7 @@ show config;
 show events;
 Db    Name    Definer    Time zone    Type    Execute at    Interval value    Interval field    Starts    Ends    Status    Originator    character_set_client    collation_connection    Database Collation
 show plugins;
-1
+Name    Status    Type    Library    License
 show profiles;
 1
 show privileges;

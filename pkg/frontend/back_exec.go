@@ -1520,6 +1520,11 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.procedure.sqlMode, nil
 		}
 		return "", nil
+	case "warning_count":
+		if backSes.procedure != nil && backSes.procedure.diagnostics != nil {
+			return backSes.procedure.diagnostics.GetSessionSysVar(name)
+		}
+		return uint64(0), nil
 	case queryMaxWorkers, queryPoolStrict, "optimizer_hints", "group_concat_max_len":
 		return getUpstreamSysVar()
 	case "foreign_key_checks", "mo_table_stats.force_update", "mo_table_stats.use_old_impl", "mo_table_stats.reset_update_time":
