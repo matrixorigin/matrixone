@@ -46,6 +46,39 @@ func IsStrictNoZeroDateMode(mode any) bool {
 	return strict && noZeroDate
 }
 
+// IsDataWrite uses the outer statement, including for INSERT ... SELECT.
+// A remote CN has only the coordinator's positive DML classification.
+func (proc *Process) IsDataWrite() bool {
+	if proc == nil || proc.Base == nil || proc.Base.StmtProfile == nil {
+		return false
+	}
+	stmt, query, _ := proc.GetStmtProfile().GetStatementRuntimeProfile()
+	switch strings.ToUpper(stmt) {
+	case "INSERT", "UPDATE", "REPLACE", "DELETE", "CREATETABLEASSELECT":
+		return true
+	case "":
+		return strings.EqualFold(query, "DML")
+	default:
+		return false
+	}
+}
+
+// StrictDataWrite is independent of whether the statement retains warnings.
+func (proc *Process) StrictDataWrite() bool {
+	return proc.IsDataWrite() && !proc.GetStmtProfile().GetStatementIgnore() &&
+		IsStrictMode(ResolveSQLMode(proc))
+}
+
+// SetRemoteStatementProfile restores the write policy without guessing the
+// original statement type or inferring DML from a missing SELECT flag.
+func (sp *StmtProfile) SetRemoteStatementProfile(dml, ignore bool) {
+	query := ""
+	if dml {
+		query = "DML"
+	}
+	sp.SetStatementRuntimeProfile("", query, ignore)
+}
+
 func ResolveExplicitZeroTemporalCastReturnsNull(proc *Process) (bool, error) {
 	if proc == nil {
 		return false, nil

@@ -368,6 +368,76 @@ func TestMergeOrderFloatNaNLastAndPeerTieBreak(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestMergeOrderNullOnlyKey(t *testing.T) {
+	for _, mode := range []string{"memory", "spill", "append"} {
+		for _, test := range []string{"typed", "legacy", "non-null", "short", "type-change"} {
+			t.Run(mode+"/"+test, func(t *testing.T) {
+				proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+				keyType := types.T_any
+				if test == "typed" {
+					keyType = types.T_int8
+				}
+				arg := &MergeOrder{OrderBySpecs: []*plan.OrderBySpec{
+					{Expr: newExpression(0, keyType)},
+					{Expr: newExpression(1, types.T_int8), Flag: plan.OrderBySpec_DESC},
+				}}
+				if mode != "memory" {
+					arg.SpillThreshold = 1
+				}
+				child := colexec.NewMockOperator()
+				arg.AppendChild(child)
+				t.Cleanup(func() {
+					arg.Free(proc, false, nil)
+					child.Free(proc, false, nil)
+					proc.Free()
+					require.Zero(t, proc.Mp().CurrNB())
+				})
+				for run, ids := range [][]int8{{4, 2}, {3, 1}} {
+					bat := batch.NewWithSize(2)
+					child.WithBatchs([]*batch.Batch{bat})
+					bat.SetRowCount(len(ids))
+					if test == "typed" || (run == 1 && test == "type-change") {
+						bat.Vecs[0] = vector.NewVec(types.T_int8.ToType())
+						require.NoError(t, vector.AppendFixedList(bat.Vecs[0], ids, []bool{true, true}, proc.Mp()))
+					} else {
+						v := vector.NewVec(types.T_any.ToType())
+						v.SetLength(len(ids))
+						v.SetAllNulls(len(ids))
+						if run == 1 {
+							switch test {
+							case "non-null":
+								v.GetNulls().Del(1)
+							case "short":
+								v.SetLength(1)
+							}
+						}
+						bat.Vecs[0] = v
+					}
+					bat.Vecs[1] = vector.NewVec(types.T_int8.ToType())
+					require.NoError(t, vector.AppendFixedList(bat.Vecs[1], ids, nil, proc.Mp()))
+				}
+				require.NoError(t, arg.Prepare(proc))
+				if mode == "append" {
+					arg.ctr.spillAppendEnabled = true
+					arg.ctr.spillAppendTarget = 1 << 20
+				}
+				result, err := vm.Exec(arg, proc)
+				if test != "legacy" && test != "typed" {
+					require.ErrorContains(t, err, "ANY")
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result.Batch)
+				require.Equal(t, mode != "memory", arg.ctr.spilling)
+				require.Equal(t, []int8{4, 3, 2, 1}, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[1]))
+				require.Equal(t, keyType, result.Batch.Vecs[0].GetType().Oid)
+				require.Equal(t, 4, result.Batch.Vecs[0].Length())
+				require.True(t, result.Batch.Vecs[0].AllNull())
+			})
+		}
+	}
+}
+
 func TestOrderSpill(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	arg := &MergeOrder{

@@ -80,13 +80,7 @@ func (w *IcebergWrite) Call(proc *process.Process) (vm.CallResult, error) {
 		return result, err
 	}
 	if result.Batch == nil {
-		if w.ctr.opened && !w.ctr.finished {
-			if err := w.Coordinator.Commit(proc.Ctx); err != nil {
-				return result, err
-			}
-			w.ctr.finished = true
-		}
-		return result, nil
+		return result, w.finish(proc)
 	}
 	terminal := result.Status == vm.ExecStop || result.Batch.Last()
 	if !result.Batch.IsEmpty() {
@@ -95,13 +89,7 @@ func (w *IcebergWrite) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 	}
 	if terminal {
-		if w.ctr.opened && !w.ctr.finished {
-			if err := w.Coordinator.Commit(proc.Ctx); err != nil {
-				return result, err
-			}
-			w.ctr.finished = true
-		}
-		return vm.CancelResult, nil
+		return vm.CancelResult, w.finish(proc)
 	}
 	if result.Batch.IsEmpty() {
 		return result, nil
@@ -109,6 +97,24 @@ func (w *IcebergWrite) Call(proc *process.Process) (vm.CallResult, error) {
 	result.Batch = batch.EmptyBatch
 	result.Status = vm.ExecNext
 	return result, nil
+}
+
+func (w *IcebergWrite) finish(proc *process.Process) error {
+	if !w.ctr.opened || w.ctr.finished {
+		return nil
+	}
+	if attempt := proc.GroupConcatWrites(); attempt != nil {
+		coordinator := w.Coordinator
+		attempt.StageWrite(coordinator.Commit, func(ctx context.Context, cause error) error {
+			recovery, cancel := icebergwritecore.NewRecoveryContext(ctx)
+			defer cancel()
+			return coordinator.Abort(recovery, cause)
+		})
+	} else if err := w.Coordinator.Commit(proc.Ctx); err != nil {
+		return err
+	}
+	w.ctr.finished = true
+	return nil
 }
 
 func (w *IcebergWrite) appendBatch(proc *process.Process, bat *batch.Batch) error {
