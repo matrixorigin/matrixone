@@ -229,11 +229,24 @@ func TestLineReferencePreservesVertices(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, end, got)
 	})
+	t.Run("short interior segment", func(t *testing.T) {
+		const length = 1 << 54
+		bent := LineString{Points: []Coord{{0, 0}, {length, 0}, {length, 1}, {0, 1}}}
+		got, err := PointAtDistance(bent, length)
+		require.NoError(t, err)
+		require.Equal(t, Point{X: length}, got)
+		got, err = InterpolatePoint(bent, 0.5)
+		require.NoError(t, err)
+		require.Equal(t, Point{X: length}, got)
+	})
 	t.Run("short final segment", func(t *testing.T) {
 		// Adding the final segment does not change the accumulated float64
 		// length; the end of the preceding segment isn't the end of the line.
 		short := wkt(t, "LINESTRING(0 0, 500 0, 500 0.00000000000001)").(LineString)
 		got, err := InterpolatePoint(short, 1)
+		require.NoError(t, err)
+		require.Equal(t, Point{X: 500, Y: 1e-14}, got)
+		got, err = PointAtDistance(short, 500)
 		require.NoError(t, err)
 		require.Equal(t, Point{X: 500, Y: 1e-14}, got)
 	})
