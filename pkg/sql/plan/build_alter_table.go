@@ -236,8 +236,8 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if tableDef.IsTemporary {
 		tableDef = DeepCopyTableDef(tableDef, true)
 		tableDef.Name = tableName
-		if !allowTempTableAlter(stmt) {
-			return nil, moerr.NewNYI(ctx, "alter table for temporary table")
+		if err := checkTempTableAlter(cctx, stmt, schemaName); err != nil {
+			return nil, err
 		}
 	}
 
@@ -993,9 +993,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if tableDef.IsTemporary {
-		// Foreign-key and partition operations remain unsupported.
-		if !allowTempTableAlter(stmt) {
-			return nil, moerr.NewNYI(ctx.GetContext(), "alter table for temporary table")
+		// Foreign-key, partition, and cross-database rename operations remain unsupported.
+		if err := checkTempTableAlter(ctx, stmt, schemaName); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1150,6 +1150,48 @@ func allowTempTableAlter(stmt *tree.AlterTable) bool {
 		}
 	}
 	return true
+}
+
+func checkTempTableAlter(cctx CompilerContext, stmt *tree.AlterTable, schemaName string) error {
+	if !allowTempTableAlter(stmt) {
+		return moerr.NewNYI(cctx.GetContext(), "alter table for temporary table")
+	}
+	for _, opt := range stmt.Options {
+		rename, ok := opt.(*tree.AlterOptionTableName)
+		if !ok {
+			continue
+		}
+		same, err := sameTemporaryTableSchema(cctx, rename.Name.GetDBName(), schemaName)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return moerr.NewNYI(cctx.GetContext(), "alter table for temporary table")
+		}
+	}
+	return nil
+}
+
+func sameTemporaryTableSchema(cctx CompilerContext, dstSchema, sourceSchema string) (bool, error) {
+	if dstSchema == "" || dstSchema == sourceSchema {
+		return true, nil
+	}
+	lower := cctx.GetLowerCaseTableNames()
+	if tree.NewCStr(dstSchema, lower).Compare() != tree.NewCStr(sourceSchema, lower).Compare() {
+		return false, nil
+	}
+	dstDBID, err := cctx.GetDatabaseId(dstSchema, nil)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return true, nil
+		}
+		return false, err
+	}
+	srcDBID, err := cctx.GetDatabaseId(sourceSchema, nil)
+	if err != nil {
+		return false, err
+	}
+	return dstDBID == srcDBID, nil
 }
 
 func ResolveAlterTableAlgorithm(

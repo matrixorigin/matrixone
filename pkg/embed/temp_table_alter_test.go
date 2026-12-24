@@ -251,6 +251,347 @@ func TestTemporaryTableAlter(t *testing.T) {
 			require.ErrorContains(t, err, "blob type in primary key")
 			exec(t, owner, "drop temporary table invalid_temp")
 		})
+		t.Run("cross_schema_rename", func(t *testing.T) {
+			exec(t, other, "create database temp_alter_other",
+				"create table temp_alter_wire.cross_perm (id int primary key, permanent_value int)",
+				"insert into temp_alter_wire.cross_perm values (1, 777)")
+			defer func() {
+				for _, tbl := range []string{
+					"temp_alter_wire.cross_temp",
+					"temp_alter_wire.cross_perm",
+					"temp_alter_wire.cross_copy_temp",
+					"temp_alter_wire.cross_ok",
+					"temp_alter_wire.u_same",
+					"temp_alter_wire.u_qual",
+					"temp_alter_wire.u_folded",
+					"temp_alter_wire.u_copy_qual",
+				} {
+					_, _ = owner.ExecContext(ctx, "drop temporary table if exists "+tbl)
+				}
+				_, _ = owner.ExecContext(ctx, "use temp_alter_wire")
+				exec(t, other, "drop table if exists temp_alter_wire.cross_perm",
+					"drop database if exists temp_alter_other")
+			}()
+
+			t.Run("standalone_cross_schema_rejected", func(t *testing.T) {
+				exec(t, owner, "use temp_alter_wire",
+					"create temporary table temp_alter_wire.cross_temp (id int primary key, v int)",
+					"insert into temp_alter_wire.cross_temp values (1, 10),(2, 20)")
+				defer func() {
+					_, _ = owner.ExecContext(ctx, "drop temporary table if exists temp_alter_wire.cross_temp")
+					_, _ = owner.ExecContext(ctx, "drop temporary table if exists temp_alter_wire.cross_perm")
+					_, _ = owner.ExecContext(ctx, "use temp_alter_wire")
+				}()
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename to temp_alter_other.cross_perm")
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename as temp_alter_other.cross_perm")
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename to temp_alter_other.cross_temp")
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename to temp_alter_other.cross_perm, algorithm=inplace")
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename to temp_alter_other.cross_perm, algorithm=copy")
+				exec(t, owner, "use temp_alter_other")
+				reject(t, owner, "alter table temp_alter_wire.cross_temp rename to temp_alter_other.cross_perm")
+				value(t, owner, "select sum(v) from temp_alter_wire.cross_temp", 30)
+				value(t, owner, "select permanent_value from temp_alter_wire.cross_perm", 777)
+				value(t, other, "select permanent_value from temp_alter_wire.cross_perm", 777)
+				reject(t, owner, "select * from temp_alter_other.cross_perm")
+				reject(t, owner, "select * from temp_alter_other.cross_temp")
+			})
+
+			t.Run("copy_cross_schema_rejected", func(t *testing.T) {
+				exec(t, owner, "use temp_alter_wire",
+					"create temporary table temp_alter_wire.cross_copy_temp (id int primary key, v int)",
+					"insert into temp_alter_wire.cross_copy_temp values (1, 15),(2, 25)")
+				defer func() {
+					_, _ = owner.ExecContext(ctx, "drop temporary table if exists temp_alter_wire.cross_copy_temp")
+					_, _ = owner.ExecContext(ctx, "drop temporary table if exists temp_alter_wire.cross_perm")
+				}()
+				reject(t, owner, "alter table temp_alter_wire.cross_copy_temp add column extra int default 9, rename to temp_alter_other.cross_perm")
+				reject(t, owner, "alter table temp_alter_wire.cross_copy_temp add column extra int default 9, rename to temp_alter_other.cross_copy_temp")
+				reject(t, owner, "select extra from temp_alter_wire.cross_copy_temp")
+				value(t, owner, "select sum(v) from temp_alter_wire.cross_copy_temp", 40)
+				value(t, owner, "select permanent_value from temp_alter_wire.cross_perm", 777)
+				reject(t, owner, "select * from temp_alter_other.cross_perm")
+			})
+
+			t.Run("unqualified_and_same_schema_succeed", func(t *testing.T) {
+				exec(t, owner, "use temp_alter_other",
+					"create temporary table temp_alter_wire.cross_ok (id int primary key, v int)",
+					"insert into temp_alter_wire.cross_ok values (1, 11),(2, 22)")
+				defer func() {
+					for _, tbl := range []string{
+						"temp_alter_wire.cross_ok",
+						"temp_alter_wire.u_same",
+						"temp_alter_wire.u_qual",
+						"temp_alter_wire.u_folded",
+						"temp_alter_wire.u_copy_qual",
+					} {
+						_, _ = owner.ExecContext(ctx, "drop temporary table if exists "+tbl)
+					}
+					_, _ = owner.ExecContext(ctx, "use temp_alter_wire")
+				}()
+				exec(t, owner, "alter table temp_alter_wire.cross_ok rename to u_same")
+				value(t, owner, "select sum(v) from temp_alter_wire.u_same", 33)
+				reject(t, owner, "select * from temp_alter_wire.cross_ok")
+				reject(t, owner, "select * from temp_alter_other.u_same")
+
+				exec(t, owner, "alter table temp_alter_wire.u_same rename to temp_alter_wire.u_qual")
+				value(t, owner, "select sum(v) from temp_alter_wire.u_qual", 33)
+				reject(t, owner, "select * from temp_alter_wire.u_same")
+
+				exec(t, owner, "alter table temp_alter_wire.u_qual rename to TEMP_ALTER_WIRE.u_folded")
+				value(t, owner, "select sum(v) from temp_alter_wire.u_folded", 33)
+				reject(t, owner, "select * from temp_alter_wire.u_qual")
+
+				exec(t, owner, "alter table temp_alter_wire.u_folded add column extra int default 5, rename to temp_alter_wire.u_copy_qual")
+				value(t, owner, "select sum(extra) from temp_alter_wire.u_copy_qual", 10)
+				value(t, owner, "select sum(v) from temp_alter_wire.u_copy_qual", 33)
+				reject(t, owner, "select * from temp_alter_wire.u_folded")
+				reject(t, owner, "select * from temp_alter_other.u_copy_qual")
+			})
+		})
+		t.Run("mode2_distinct_case_databases", func(t *testing.T) {
+			var origLower int
+			require.NoError(t, other.QueryRowContext(ctx, "select @@global.lower_case_table_names").Scan(&origLower))
+			var mode2Owner, mode2Other *sql.Conn
+			defer func() {
+				if mode2Owner != nil {
+					_ = mode2Owner.Close()
+				}
+				if mode2Other != nil {
+					_ = mode2Other.Close()
+				}
+				_, _ = other.ExecContext(ctx, "set global lower_case_table_names = 0")
+				if cleanupConn, err := db.Conn(ctx); err == nil {
+					for _, stmt := range []string{
+						"drop database if exists r4_case",
+						"drop database if exists R4_CASE",
+						"drop database if exists r4_single",
+					} {
+						_, _ = cleanupConn.ExecContext(ctx, stmt)
+					}
+					_ = cleanupConn.Close()
+				}
+				exec(t, other, fmt.Sprintf("set global lower_case_table_names = %d", origLower))
+			}()
+
+			exec(t, other, "set global lower_case_table_names = 0")
+			mode0Conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer func() { _ = mode0Conn.Close() }()
+			value(t, mode0Conn, "select @@lower_case_table_names", 0)
+			exec(t, mode0Conn,
+				"create database r4_case",
+				"create database R4_CASE",
+				"create database r4_single",
+				"create table r4_case.u (id int primary key, permanent_value int)",
+				"insert into r4_case.u values (1, 777)")
+			require.NoError(t, mode0Conn.Close())
+
+			var lowerID, upperID uint64
+			require.NoError(t, other.QueryRowContext(ctx,
+				"select dat_id from mo_catalog.mo_database where datname = 'r4_case'").Scan(&lowerID))
+			require.NoError(t, other.QueryRowContext(ctx,
+				"select dat_id from mo_catalog.mo_database where datname = 'R4_CASE'").Scan(&upperID))
+			require.NotZero(t, lowerID)
+			require.NotZero(t, upperID)
+			require.NotEqual(t, lowerID, upperID)
+
+			exec(t, other, "set global lower_case_table_names = 2")
+			mode2Owner, err = db.Conn(ctx)
+			require.NoError(t, err)
+			mode2Other, err = db.Conn(ctx)
+			require.NoError(t, err)
+			value(t, mode2Owner, "select @@lower_case_table_names", 2)
+			value(t, mode2Other, "select @@lower_case_table_names", 2)
+
+			t.Run("standalone_rejected", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r4_case.t (id int primary key, v int)",
+					"insert into r4_case.t values (1, 11),(2, 22)")
+				defer func() {
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r4_case.t")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r4_case.u")
+				}()
+				reject(t, mode2Owner, "alter table r4_case.t rename to R4_CASE.u")
+				reject(t, mode2Owner, "alter table r4_case.t rename to R4_CASE.t")
+				value(t, mode2Owner, "select sum(v) from r4_case.t", 33)
+				value(t, mode2Owner, "select permanent_value from r4_case.u", 777)
+				value(t, mode2Other, "select permanent_value from r4_case.u", 777)
+				reject(t, mode2Owner, "select * from R4_CASE.u")
+			})
+
+			t.Run("copy_rejected", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r4_case.t_copy (id int primary key, v int)",
+					"insert into r4_case.t_copy values (1, 13),(2, 27)")
+				defer func() {
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r4_case.t_copy")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r4_case.u")
+				}()
+				reject(t, mode2Owner, "alter table r4_case.t_copy add column extra int default 5, rename to R4_CASE.u")
+				reject(t, mode2Owner, "select extra from r4_case.t_copy")
+				value(t, mode2Owner, "select sum(v) from r4_case.t_copy", 40)
+				value(t, mode2Owner, "select permanent_value from r4_case.u", 777)
+				value(t, mode2Other, "select permanent_value from r4_case.u", 777)
+				reject(t, mode2Owner, "select * from R4_CASE.u")
+			})
+
+			t.Run("single_db_folded_spelling_succeeds", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r4_single.t_ok (id int primary key, v int)",
+					"insert into r4_single.t_ok values (1, 14),(2, 26)")
+				defer func() {
+					for _, tbl := range []string{
+						"r4_single.t_ok",
+						"r4_single.u_folded",
+						"r4_single.u_copy_folded",
+					} {
+						_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists "+tbl)
+					}
+				}()
+				exec(t, mode2Owner, "alter table r4_single.t_ok rename to R4_SINGLE.u_folded")
+				value(t, mode2Owner, "select sum(v) from r4_single.u_folded", 40)
+				reject(t, mode2Owner, "select * from r4_single.t_ok")
+
+				exec(t, mode2Owner, "alter table r4_single.u_folded add column extra int default 3, rename to R4_SINGLE.u_copy_folded")
+				value(t, mode2Owner, "select sum(extra) from r4_single.u_copy_folded", 6)
+				value(t, mode2Owner, "select sum(v) from r4_single.u_copy_folded", 40)
+				reject(t, mode2Owner, "select * from r4_single.u_folded")
+			})
+		})
+		t.Run("mode2_prepared_distinct_case_databases", func(t *testing.T) {
+			var origLower int
+			require.NoError(t, other.QueryRowContext(ctx, "select @@global.lower_case_table_names").Scan(&origLower))
+			var mode0Admin, mode2Owner *sql.Conn
+			defer func() {
+				if mode2Owner != nil {
+					_ = mode2Owner.Close()
+				}
+				if mode0Admin != nil {
+					_ = mode0Admin.Close()
+				}
+				_, _ = other.ExecContext(ctx, "set global lower_case_table_names = 0")
+				if cleanupConn, err := db.Conn(ctx); err == nil {
+					for _, stmt := range []string{
+						"drop database if exists r5_prep",
+						"drop database if exists R5_PREP",
+						"drop database if exists r5_prep_copy",
+						"drop database if exists R5_PREP_COPY",
+						"drop database if exists r5_prep_single",
+					} {
+						_, _ = cleanupConn.ExecContext(ctx, stmt)
+					}
+					_ = cleanupConn.Close()
+				}
+				exec(t, other, fmt.Sprintf("set global lower_case_table_names = %d", origLower))
+			}()
+
+			exec(t, other, "set global lower_case_table_names = 0")
+			var err error
+			mode0Admin, err = db.Conn(ctx)
+			require.NoError(t, err)
+			value(t, mode0Admin, "select @@lower_case_table_names", 0)
+			exec(t, mode0Admin,
+				"create database r5_prep",
+				"create table r5_prep.u (id int primary key, permanent_value int)",
+				"insert into r5_prep.u values (1, 777)",
+				"create database r5_prep_copy",
+				"create table r5_prep_copy.u (id int primary key, permanent_value int)",
+				"insert into r5_prep_copy.u values (1, 777)",
+				"create database r5_prep_single")
+
+			exec(t, other, "set global lower_case_table_names = 2")
+			mode2Owner, err = db.Conn(ctx)
+			require.NoError(t, err)
+			value(t, mode2Owner, "select @@lower_case_table_names", 2)
+
+			t.Run("standalone_execute_rejected_after_create_db", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r5_prep.t (id int primary key, v int)",
+					"insert into r5_prep.t values (1, 11),(2, 22)")
+				defer func() {
+					_, _ = mode2Owner.ExecContext(ctx, "deallocate prepare p_r5_standalone")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r5_prep.t")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r5_prep.u")
+				}()
+				exec(t, mode2Owner, "prepare p_r5_standalone from 'alter table r5_prep.t rename to R5_PREP.u'")
+				exec(t, mode0Admin, "create database R5_PREP")
+
+				var lowerID, upperID uint64
+				require.NoError(t, mode2Owner.QueryRowContext(ctx,
+					"select dat_id from mo_catalog.mo_database where datname = 'r5_prep'").Scan(&lowerID))
+				require.NoError(t, mode2Owner.QueryRowContext(ctx,
+					"select dat_id from mo_catalog.mo_database where datname = 'R5_PREP'").Scan(&upperID))
+				require.NotZero(t, lowerID)
+				require.NotZero(t, upperID)
+				require.NotEqual(t, lowerID, upperID)
+
+				_, err := mode2Owner.ExecContext(ctx, "execute p_r5_standalone")
+				require.ErrorContains(t, err, "not yet implemented")
+				value(t, mode2Owner, "select sum(v) from r5_prep.t", 33)
+				value(t, mode2Owner, "select permanent_value from r5_prep.u", 777)
+				value(t, mode0Admin, "select permanent_value from r5_prep.u", 777)
+				reject(t, mode2Owner, "select * from R5_PREP.u")
+			})
+
+			t.Run("copy_execute_rejected_after_create_db", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r5_prep_copy.t (id int primary key, v int)",
+					"insert into r5_prep_copy.t values (1, 11),(2, 22)")
+				defer func() {
+					_, _ = mode2Owner.ExecContext(ctx, "deallocate prepare p_r5_copy")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r5_prep_copy.t")
+					_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists r5_prep_copy.u")
+				}()
+				exec(t, mode2Owner, "prepare p_r5_copy from 'alter table r5_prep_copy.t add column extra int default 5, rename to R5_PREP_COPY.u'")
+				exec(t, mode0Admin, "create database R5_PREP_COPY")
+
+				var lowerID, upperID uint64
+				require.NoError(t, mode2Owner.QueryRowContext(ctx,
+					"select dat_id from mo_catalog.mo_database where datname = 'r5_prep_copy'").Scan(&lowerID))
+				require.NoError(t, mode2Owner.QueryRowContext(ctx,
+					"select dat_id from mo_catalog.mo_database where datname = 'R5_PREP_COPY'").Scan(&upperID))
+				require.NotZero(t, lowerID)
+				require.NotZero(t, upperID)
+				require.NotEqual(t, lowerID, upperID)
+
+				_, err := mode2Owner.ExecContext(ctx, "execute p_r5_copy")
+				require.ErrorContains(t, err, "not yet implemented")
+				reject(t, mode2Owner, "select extra from r5_prep_copy.t")
+				value(t, mode2Owner, "select sum(v) from r5_prep_copy.t", 33)
+				value(t, mode2Owner, "select permanent_value from r5_prep_copy.u", 777)
+				value(t, mode0Admin, "select permanent_value from r5_prep_copy.u", 777)
+				reject(t, mode2Owner, "select * from R5_PREP_COPY.u")
+			})
+
+			t.Run("unchanged_catalog_execute_succeeds", func(t *testing.T) {
+				exec(t, mode2Owner,
+					"create temporary table r5_prep_single.t (id int primary key, v int)",
+					"insert into r5_prep_single.t values (1, 12),(2, 21)")
+				defer func() {
+					_, _ = mode2Owner.ExecContext(ctx, "deallocate prepare p_r5_ok")
+					_, _ = mode2Owner.ExecContext(ctx, "deallocate prepare p_r5_ok_copy")
+					for _, tbl := range []string{
+						"r5_prep_single.t",
+						"r5_prep_single.u_folded",
+						"r5_prep_single.u_copy",
+					} {
+						_, _ = mode2Owner.ExecContext(ctx, "drop temporary table if exists "+tbl)
+					}
+				}()
+				exec(t, mode2Owner,
+					"prepare p_r5_ok from 'alter table r5_prep_single.t rename to R5_PREP_SINGLE.u_folded'",
+					"execute p_r5_ok")
+				value(t, mode2Owner, "select sum(v) from r5_prep_single.u_folded", 33)
+				reject(t, mode2Owner, "select * from r5_prep_single.t")
+
+				exec(t, mode2Owner,
+					"prepare p_r5_ok_copy from 'alter table r5_prep_single.u_folded add column extra int default 4, rename to R5_PREP_SINGLE.u_copy'",
+					"execute p_r5_ok_copy")
+				value(t, mode2Owner, "select sum(extra) from r5_prep_single.u_copy", 8)
+				value(t, mode2Owner, "select sum(v) from r5_prep_single.u_copy", 33)
+				reject(t, mode2Owner, "select * from r5_prep_single.u_folded")
+			})
+		})
 		t.Run("primary_key_copy_and_cleanup", func(t *testing.T) {
 			exec(t, owner, "create temporary table pk_temp (id int not null, v int)",
 				"insert into pk_temp values (1, 10),(2, 20)",
