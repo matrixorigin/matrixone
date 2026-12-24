@@ -181,6 +181,31 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, 0, rounded)
 			require.Equal(t, "0.031250", absolute)
 			require.Equal(t, "0.0313", display)
+			var inside, outside, bound int
+			row = conn.QueryRowContext(ctx, "select 1/32 between 0.031250 and 0.031250, 1/32 not between 0.031250 and 0.031250, 0.031250 between 1/32 and 1/16")
+			require.NoError(t, row.Scan(&inside, &outside, &bound))
+			require.Equal(t, 1, inside)
+			require.Equal(t, 0, outside)
+			require.Equal(t, 1, bound)
+			var sum, difference, product, nested string
+			var same, upper, upperControl int
+			row = conn.QueryRowContext(ctx, "select 1/32 + 1/32, 1/32 + 1/32 = 1/16, 1/32 not between 0 and cast(1/32 as decimal(24,6)), 1/16 not between 0 and cast(1/16 as decimal(24,6)), 1/16 - 1/32, 2 * (1/32), cast((1/32 + 1/32) * 2 as decimal(24,6))")
+			require.NoError(t, row.Scan(&sum, &same, &upper, &upperControl, &difference, &product, &nested))
+			require.Equal(t, "0.0625", sum)
+			require.Equal(t, 1, same)
+			require.Equal(t, 0, upper)
+			require.Equal(t, 0, upperControl)
+			require.Equal(t, "0.0313", difference)
+			require.Equal(t, "0.0625", product)
+			require.Equal(t, "0.125000", nested)
+			// An explicit conversion rounds at the cast, not at the outer sum.
+			// The next projection must not inherit the previous one's scale.
+			var converted, chained, standalone string
+			row = conn.QueryRowContext(ctx, "select 2 * cast(1/32 as decimal(10,4)), (1/3 + 1/3) + 1/3, 1/32")
+			require.NoError(t, row.Scan(&converted, &chained, &standalone))
+			require.Equal(t, "0.0626", converted)
+			require.Equal(t, "1.0000", chained)
+			require.Equal(t, "0.0313", standalone)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")
