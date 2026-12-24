@@ -239,20 +239,21 @@ UT_SHARD="$SHARD"
 prepared=0
 function logger() { :; }
 function prepare_python_udf_dependencies() { (( prepared += 1 )); return 0; }
-function go() {
- if [[ "$*" == "clean -testcache" ]]; then
-  [[ "$prepared" == "$WANT_PREPARE" ]] || exit 90
-  printf 'python preparation checked\n'
-  exit 0
- fi
- exit 91
-}
-run_tests
-exit 92`
+prepare_ut_python || exit 90
+[[ "$prepared" == "$WANT_PREPARE" ]] || exit 91
+if [[ "$SHARD" == all ]]; then
+ full_cluster_scope=full
+ test_scope=example/other prepare_ut_python || exit 92
+ [[ "$prepared" == 1 ]] || exit 93
+ test_scope=example/pkg/udf/python prepare_ut_python || exit 94
+ test_scope=example/pkg/tests/upgrade prepare_ut_python || exit 95
+ [[ "$prepared" == 3 ]] || exit 96
+fi
+echo "python preparation checked"`
 			out, err := scheduleHarnessWithMock(t, script, "#!/bin/bash\nexit 93\n",
 				"SHARD="+tc.shard, "WANT_PREPARE="+tc.want)
 			if err != nil || !strings.Contains(string(out), "python preparation checked") {
-				t.Fatalf("shard %s did not reach the cache boundary with expected Python setup: %v\n%s", tc.shard, err, out)
+				t.Fatalf("shard %s did not use expected Python setup: %v\n%s", tc.shard, err, out)
 			}
 		})
 	}
@@ -387,9 +388,9 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 # These cases do not override shards: each requested process gets one generation.
 [[ "$PLAN_RACE_SHARDS" == "$PLAN_RACE_PARALLEL" ]] || exit 93
 function logger() { printf '%s\n' "$*" >> "$CASE_DIR/validation-log"; }
-# Stop at the existing post-validation boundary, before cache/native work.
+# Stop after validation and before the first package query.
 function mark_ut_stage() {
- if [[ "$1" == prepare && "$3" == start ]]; then
+ if [[ "$1" == discovery && "$3" == start ]]; then
   [[ "$EXPECT_ACCEPTED" == true ]] || exit 90
   exit 0
  fi
@@ -612,6 +613,7 @@ function go() {
  if [[ "$1" == clean ]]; then return 0; fi
  if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
  shift 2
+ if [[ "$1" == -buildvcs=false ]]; then shift; fi
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
  else

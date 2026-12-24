@@ -151,6 +151,10 @@ UT_RACE_TOUCHED=${UT_RACE_TOUCHED:-"1"}
 UT_RACE_TOUCHED_BASE=${UT_RACE_TOUCHED_BASE:-}
 UT_RACE_TOUCHED_DIFF=${UT_RACE_TOUCHED_DIFF:-}
 RACE_TOUCHED_DIFF_FILE=""
+# Only a verified main PR defaults to incremental. A local run must supply
+# UT_INCREMENTAL=1 and UT_RACE_TOUCHED_BASE. 0 restores the full suite.
+UT_INCREMENTAL=${UT_INCREMENTAL:-auto}
+UT_MERGE_BASE=""
 # The cost profile is measured under -race. Divide a job that runs without
 # -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
 UT_NORACE_COST_DIVISOR=${UT_NORACE_COST_DIVISOR:-"3"}
@@ -368,6 +372,7 @@ if [[ -f $UT_STDERR ]]; then rm $UT_STDERR; fi
 if [[ -f $UT_CHECKPOINT ]]; then rm $UT_CHECKPOINT; fi
 if [[ -f $UT_FILTER ]]; then rm $UT_FILTER; fi
 if [[ -f $UT_COUNT ]]; then rm $UT_COUNT; fi
+rm -f "${UT_DIAGNOSTIC_DIR}/ut-packages.txt"
 if [[ -f "${UT_DIAGNOSTIC_DIR}/top.txt" ]]; then rm "${UT_DIAGNOSTIC_DIR}/top.txt"; fi
 if [[ -f "${UT_DIAGNOSTIC_DIR}/ut-report.json" ]]; then rm "${UT_DIAGNOSTIC_DIR}/ut-report.json"; fi
 if [[ -f "${UT_DIAGNOSTIC_DIR}/ut-checkpoint.log" ]]; then rm "${UT_DIAGNOSTIC_DIR}/ut-checkpoint.log"; fi
@@ -2490,7 +2495,14 @@ function run_embedded_prebuild(){
     local package_index=0
     local entry_index=0
     local next_entry=0
-    local norace=0
+    local norace=0 race_parallel=1 plain_parallel=4
+    # Without a preceding light wave, both compiler caches can be cold.
+    # Share four slots across the two builds only when engine cannot overlap.
+    if [[ -n "${full_cluster_scope:-}" && -z "${light_test_scope:-}" &&
+          "${shard_engine:-1}" == 0 && "${package_parallel}" == 2 ]]; then
+        race_parallel=2
+        plain_parallel=2
+    fi
     local -a entry_packages=() entry_norace=()
     local package=""
     local output_path=""
@@ -2566,13 +2578,13 @@ function run_embedded_prebuild(){
                 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                     CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
                     go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
-                    -tags "${TAGS}" -p 4 -timeout "${UT_TIMEOUT}m" \
+                    -tags "${TAGS}" -p "${plain_parallel}" -timeout "${UT_TIMEOUT}m" \
                     -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
             else
                 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                     CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
                     go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
-                    -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" \
+                    -tags "${TAGS}" -p "${race_parallel}" -timeout "${UT_TIMEOUT}m" \
                     -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
             fi
             child_pids[entry_index]=$!
@@ -3031,7 +3043,7 @@ function run_prebuilt_embedded_tests(){
     local package package_dir package_import package_index=0
     local package_parallel=${UT_EMBEDDED_PACKAGE_PARALLEL}
     local high_footprint_package='github.com/matrixorigin/matrixone/pkg/embed'
-    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=()
+    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=() race_costs=() race_skips=()
     while IFS= read -r package; do
         [[ -n "${package}" ]] || continue
         if [[ ! -x "${report_base}.package.${package_index}.test" ]] ||
@@ -3076,6 +3088,9 @@ function run_prebuilt_embedded_tests(){
             break
         fi
     done
+    if [[ -n "${pool_rotation_dirs:-}" ]]; then
+        split_pooled_jobs_by_race_need || return 1
+    fi
     if (( 10#${package_parallel} > 1 )); then
         logger "INF" "Run embedded packages with bounded parallelism ${package_parallel}" >&2
         MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${package_parallel}" \
@@ -3202,7 +3217,7 @@ function run_batched_race_fallback(){
     if (( use_owned_group == 0 )); then
         if batched_race_cancel_requested; then return 125; fi
         env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" \
             -p 1 -timeout "${fallback_timeout}s" "${package}" || status=$?
         if batched_race_cancel_requested; then
             if (( status != 0 )); then logger "ERR" "${package} fallback exited with status ${status} during cancellation" >&2; fi
@@ -3220,7 +3235,7 @@ function run_batched_race_fallback(){
         (( ignore_int == 0 )) || trap '' INT
         (( ignore_quit == 0 )) || trap '' QUIT
         exec env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" \
             -p 1 -timeout "${fallback_timeout}s" "${package}"
     ) 0<&0 &
     pid=$!
@@ -3457,9 +3472,11 @@ function select_race_rotation_packages(){
     done <<< "${selected}"
     RACE_ROTATION_ALL=0
     RACE_ROTATION_PACKAGES=${selected}
-    logger "INF" "Run $(grep -c . <<< "${selected}") of $# go test packages under -race (rotation); the others run without -race" >&2
+    logger "INF" "Rotation selects $(grep -c . <<< "${selected}") of $# go test packages before impact filtering" >&2
 }
 
+# Use -count=1 for direct test invocations instead of invalidating unrelated
+# Go test results. Prebuilt binaries already execute with -test.count=1.
 # go_test_race_rotated SCOPE ARG...: go test the packages of SCOPE, those that
 # select_race_rotation_packages chose with -race and the others without it, in
 # two consecutive go test processes writing to stdout. ARG... (flags, no
@@ -3478,11 +3495,11 @@ function go_test_race_rotated(){
     done
     if (( ${#race[@]} > 0 )); then
         env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" "$@" "${race[@]}" || status=$?
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 "$@" "${race[@]}" || status=$?
     fi
     if (( ${#norace[@]} > 0 )); then
         env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" "$@" "${norace[@]}" || norace_status=$?
+            go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" -count=1 "$@" "${norace[@]}" || norace_status=$?
         (( status != 0 )) || status=${norace_status}
     fi
     return "${status}"
@@ -3503,6 +3520,7 @@ function list_racy_test_roots(){
 function prepare_race_touched_diff(){
     local base="" url="" merge_base="" head="" out depth
     RACE_TOUCHED_DIFF_FILE=""
+    UT_MERGE_BASE=""
     [[ "${UT_RACE_SCOPE}" == rotate && "${UT_RACE_TOUCHED}" == 1 ]] || return 0
     if [[ -n "${UT_RACE_TOUCHED_DIFF}" ]]; then
         if [[ -r "${UT_RACE_TOUCHED_DIFF}" ]]; then
@@ -3547,6 +3565,7 @@ function prepare_race_touched_diff(){
         rm -f "${out}"
         return 0
     fi
+    UT_MERGE_BASE=${merge_base}
     RACE_TOUCHED_DIFF_FILE=${out}
     logger "INF" "tests touched since ${merge_base} run under -race: $(grep -c '^+++ b/' "${out}") test files changed" >&2
 }
@@ -3649,13 +3668,33 @@ function split_pooled_jobs_by_race_need(){
         race_dir_position "${race_dirs[index]}" || { dirs+=("${race_dirs[index]}"); dir_roots+=(""); dir_split+=(""); }
     done
     (( ${#dirs[@]} > 0 )) || return 0
-    if ! roots=$(list_racy_test_roots "${dirs[@]}"); then
+    # LPT rotation must see the same source inventory as the full pool.
+    # Only selected directories have binaries and can receive jobs.
+    local -a inventory=("${dirs[@]}")
+    if [[ -n "${pool_rotation_dirs:-}" ]]; then
+        for dir in "${dirs[@]}"; do
+            if [[ $'\n'"${pool_rotation_dirs}"$'\n' != *$'\n'"${dir}"$'\n'* ]]; then
+                logger "WRN" "missing ${dir} in the pool rotation inventory; run every root under -race" >&2
+                return 0
+            fi
+        done
+        inventory=()
+        while IFS= read -r dir; do inventory+=("${dir}"); done <<< "${pool_rotation_dirs}"
+    fi
+    if ! roots=$(list_racy_test_roots "${inventory[@]}"); then
         logger "WRN" "cannot select the rotation bucket; run every root under -race" >&2
         return 0
     fi
     while IFS=$'\t' read -r dir root; do
         [[ -n "${dir}${root}" ]] || continue
-        if ! race_dir_position "${dir}" || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
+        if ! race_dir_position "${dir}"; then
+            if [[ -n "${pool_rotation_dirs:-}" && $'\n'"${pool_rotation_dirs}"$'\n' == *$'\n'"${dir}"$'\n'* ]]; then
+                continue
+            fi
+            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
+            return 0
+        fi
+        if ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
             logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
             return 0
         fi
@@ -3959,7 +3998,7 @@ function run_race_test_batches_impl(){
     # LPT seeds batches with the most expensive roots first. Applying the
     # round-robin hints again can push a newly measured long test to the tail.
     # It reorders patterns only, so every job must share one command.
-    if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+    if [[ -z "${prebuilt_scope}" && "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
           ${#race_skips[@]} == 0 &&
           "${batches}" == 8 && "${parallel}" == 4 &&
           ( "${partition_layout}" != cost-lpt || "${profiled_count}" == 0 ) ]]; then
@@ -3993,6 +4032,18 @@ function run_race_test_batches_impl(){
     return "${status}"
 }
 
+function batched_embedded_package(){
+    case "$1" in
+        github.com/matrixorigin/matrixone/pkg/embed|\
+        github.com/matrixorigin/matrixone/pkg/tests/issues|\
+        github.com/matrixorigin/matrixone/pkg/tests/dml|\
+        github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
+        github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 function run_embedded_tests(){
     ut_drain_failed && return 125
     local package_scope=$1
@@ -4007,17 +4058,11 @@ function run_embedded_tests(){
     local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
     local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
     local -a batched_packages=()
-    local build_scope="" upgrade_binary="" serial_tail_scope="" pooled_batched_specs=""
+    local build_scope="" primary_binary="" serial_tail_scope="" pooled_batched_specs=""
+    local primary="" primary_batches=4 primary_contract=independent pool_rotation_dirs=""
     if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
         for package in ${package_scope}; do
-            case "${package}" in
-                github.com/matrixorigin/matrixone/pkg/embed|\
-                github.com/matrixorigin/matrixone/pkg/tests/issues|\
-                github.com/matrixorigin/matrixone/pkg/tests/dml|\
-                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
-                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
-                    batched_packages+=("${package}") ;;
-            esac
+            if batched_embedded_package "${package}"; then batched_packages+=("${package}"); fi
         done
         if (( ${#batched_packages[@]} > 0 )); then
             ordinary_scope=$(remove_packages_from_scope "${ordinary_scope}" "${batched_packages[@]}")
@@ -4030,8 +4075,9 @@ function run_embedded_tests(){
         if (( prebuild_status == 125 )); then return 125; fi
     elif [[ "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
             "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 ]] &&
-        grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}" &&
-        grep -Fxq "${multicn_package}" <<< "${ordinary_scope}"; then
+        { [[ -n "${full_cluster_scope:-}" ]] ||
+            (grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}" &&
+             grep -Fxq "${multicn_package}" <<< "${ordinary_scope}"); }; then
         local pool_safe=1 effective_go_flags pooled_scope=""
         # An unclassified owner runs alone after the pool. It must not take
         # the measured packages out of the pool with it: that serialised the
@@ -4051,15 +4097,19 @@ function run_embedded_tests(){
         if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then pool_safe=0; fi
         if (( ! pool_safe )); then serial_tail_scope=""; fi
         if (( pool_safe )); then
-            # Start the other long package first; the existing dispatcher then
-            # shares four slots between it, upgrade batches and remaining work.
-            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${pooled_scope}" "${multicn_package}")"
+            # Keep multi-CN first when present. Partial pools never add
+            # unrelated owners just to enable batching.
+            prebuild_scope=${pooled_scope}
+            if grep -Fxq "${multicn_package}" <<< "${pooled_scope}"; then
+                prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${pooled_scope}" "${multicn_package}")"
+            fi
+            if grep -Fxq "${upgrade_package}" <<< "${pooled_scope}"; then primary=${upgrade_package}; fi
             # Link the audited packages in the same bounded wave and dispatch
             # their batches in the same pool, longest first. Sequential
             # package phases each ended with a tail of idle slots.
             build_scope=${prebuild_scope}
             for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
-                build_scope+=$'\n'"${package}"
+                build_scope+="${build_scope:+$'\n'}${package}"
                 package_batches=4
                 # Shorter process generations reduce retained race-test memory.
                 if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed ||
@@ -4069,6 +4119,13 @@ function run_embedded_tests(){
                 main_contract=independent
                 if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration ]]; then
                     main_contract=cleanup-only
+                fi
+                # A partial pool need not contain upgrade. Any audited
+                # batched member can own initial inventory discovery.
+                if [[ -z "${primary}" ]]; then
+                    primary=${package}
+                    primary_batches=${package_batches}
+                    primary_contract=${main_contract}
                 fi
                 pooled_batched_specs+="${pooled_batched_specs:+$'\n'}${package} ${package_batches} ${main_contract}"
             done
@@ -4121,23 +4178,31 @@ function run_embedded_tests(){
                 prebuild_status=1
                 break
             fi
-            if [[ "${package}" == "${upgrade_package}" ]]; then
-                upgrade_binary="${report_base}.package.${package_index}.test"
+            if [[ "${package}" == "${primary}" ]]; then
+                primary_binary="${report_base}.package.${package_index}.test"
             fi
             package_index=$((package_index + 1))
         done <<< "${prebuild_scope}"
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
-        if (( pooled_ordinary )); then
+        if (( pooled_ordinary )) && [[ -n "${full_cluster_scope:-}" ]]; then
+            for package in ${full_cluster_scope}; do
+                if ! batched_embedded_package "${package}" && prebuilt_race_package_is_high_footprint "${package}"; then
+                    continue
+                fi
+                pool_rotation_dirs+="${pool_rotation_dirs:+$'\n'}${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}"
+            done
+        fi
+        if (( pooled_ordinary )) && [[ -n "${primary}" ]]; then
             UT_POOLED_BATCHED_PACKAGES=${pooled_batched_specs}
             run_ut_command embedded "pooled embedded-cluster race-test packages" \
-                run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 "${UT_EMBEDDED_POOL_PARALLEL}" 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
+                run_race_test_batches "${primary}" "${primary_binary}" "${primary_batches}" "${UT_EMBEDDED_POOL_PARALLEL}" 2 "${primary_contract}" "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
             test_status=$?
             UT_POOLED_BATCHED_PACKAGES=""
             (exit "${test_status}")
         else
-            logger "INF" "Run embedded-cluster race-test packages from binaries compiled during the issues stage"
+            logger "INF" "Run embedded-cluster race-test packages from prebuilt binaries"
             run_ut_command embedded "prebuilt embedded-cluster race-test packages" \
                 run_prebuilt_embedded_tests "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
         fi
@@ -4178,7 +4243,7 @@ function run_embedded_tests(){
         fi
         run_ut_command embedded "embedded-cluster race-test packages" \
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" \
             -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
         package_status=$?
         if (( package_status == 125 )); then return 125; fi
@@ -4298,6 +4363,65 @@ function run_engine_stage(){
     return 0
 }
 
+function prepare_ut_python(){
+    # The light stage runs the Python adapter tests. The embedded stage runs
+    # pkg/tests/upgrade, including worker-backed SQL tests.
+    if [[ -n "${full_cluster_scope:-}" ]] && ! grep -Eq '/pkg/(udf/python|tests/upgrade)$' <<< "${test_scope}"; then
+        return 0
+    fi
+    if should_run_ut_stage light || should_run_ut_stage embedded; then
+        mark_ut_stage "prepare" "prepare Python UDF dependencies" start
+        prepare_python_udf_dependencies
+        local python_udf_dependency_status=$?
+        mark_ut_stage "prepare" "prepare Python UDF dependencies" finish "${python_udf_dependency_status}"
+        if (( python_udf_dependency_status != 0 )); then
+            return 1
+        fi
+    else
+        logger "INF" "Skip Python UDF dependency preparation for UT_SHARD=${UT_SHARD}"
+    fi
+    return 0
+}
+
+# Restrict the already validated partition atomically, before any warmup.
+# Nothing in a failed or empty selection may replace the complete plan.
+function restrict_ut_packages(){
+    [[ "${UT_SHARD}" == all && "${UT_NIGHTLY}" == 0 && -n "${UT_MERGE_BASE}" ]] || return 0
+    case "${UT_INCREMENTAL}" in
+        auto) [[ -n "${GITHUB_EVENT_PATH:-}" && -z "${UT_RACE_TOUCHED_BASE}" &&
+                 "${GITHUB_EVENT_NAME:-}" == pull_request* ]] || return 0 ;;
+        1) ;;
+        *) return 0 ;;
+    esac
+    local selected group i started=${SECONDS}
+    local -a groups=() names=(light_test_scope hnsw_package serial_test_scope cluster_test_scope
+                              resource_heavy_test_scope engine_test_scope plan_package)
+    if ! selected=$(python3 optools/ut_impact.py "${UT_MERGE_BASE}" "${TAGS}" <<< "${test_scope}") ||
+        [[ -z "${selected}" ]]; then
+        logger "WRN" "No verified incremental scope; keep the full UT plan"
+        return 0
+    fi
+    for group in "${names[@]}"; do
+        groups+=("$(grep -Fxf <(printf '%s\n' "${selected}") <<< "${!group}")")
+    done
+    if ! validate_complete_partition "incremental UT package" "${selected}" "${groups[@]}"; then
+        logger "WRN" "Incremental scope mismatch; keep the full UT plan"
+        return 0
+    fi
+    logger "INF" "Incremental UT since ${UT_MERGE_BASE}: $(grep -c . <<< "${selected}") of $(grep -c . <<< "${test_scope}") packages (selection $((SECONDS - started))s)"
+    printf '%s\n' "${selected}" > "${UT_DIAGNOSTIC_DIR}/ut-packages.txt"
+    # Preserve root bucket membership even when pruning whole packages.
+    full_cluster_scope=${cluster_test_scope}
+    if [[ "${UT_POOL_ISSUES}" == 1 && "${UT_ISSUES_BATCHES}" == 8 ]]; then
+        full_cluster_scope+=$'\n'"${serial_test_scope}"
+    fi
+    for (( i=0; i<${#groups[@]}; i++ )); do
+        printf -v "${names[i]}" '%s' "${groups[i]}"
+    done
+    test_scope=${selected}
+    if [[ -z "${engine_test_scope}" ]]; then shard_engine=0; fi
+}
+
 function run_tests(){
     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
     cd $BUILD_WKSP
@@ -4317,6 +4441,7 @@ function run_tests(){
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
     echo "#  NIGHTLY:         $UT_NIGHTLY"
+    echo "#  INCREMENTAL:     $UT_INCREMENTAL"
     echo "#  RACE SCOPE: $UT_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, touched tests $UT_RACE_TOUCHED, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"
@@ -4416,35 +4541,9 @@ function run_tests(){
     fi
     mark_ut_stage "routing" "validate shard and package partition" finish 0
 
-    # The light stage runs the Python adapter tests. The embedded stage runs
-    # pkg/tests/upgrade, including worker-backed SQL tests.
-    if should_run_ut_stage light || should_run_ut_stage embedded; then
-        mark_ut_stage "prepare" "prepare Python UDF dependencies" start
-        prepare_python_udf_dependencies
-        local python_udf_dependency_status=$?
-        mark_ut_stage "prepare" "prepare Python UDF dependencies" finish "${python_udf_dependency_status}"
-        if (( python_udf_dependency_status != 0 )); then
-            UT_TEST_STATUS=1
-            return 0
-        fi
-    else
-        logger "INF" "Skip Python UDF dependency preparation for UT_SHARD=${UT_SHARD}"
-    fi
-
-    mark_ut_stage "prepare" "clean go test cache" start
-    logger "INF" "Clean go test cache"
-    local testcache_status=0
-    go clean -testcache || testcache_status=$?
-    mark_ut_stage "prepare" "clean go test cache" finish "${testcache_status}"
-    if (( testcache_status != 0 )); then
-        logger "ERR" "Failed to clean Go test cache"
-        UT_TEST_STATUS=1
-        return 0
-    fi
-
     local test_scope
     mark_ut_stage "discovery" "resolve UT package scope" start
-    if ! test_scope=$(go list ${GO_MODULE_MODE} ./...); then
+    if ! test_scope=$(go list ${GO_MODULE_MODE} -buildvcs=false ./...); then
         logger "ERR" "Failed to resolve the complete UT package scope"
         UT_TEST_STATUS=1
         mark_ut_stage "discovery" "resolve UT package scope" finish 1
@@ -4457,9 +4556,6 @@ function run_tests(){
         UT_TEST_STATUS=1
         return 0
     fi
-    local leave_out=$(egrep -lr  --include="*.go" 'Code generated by protoc-gen-gogo. DO NOT EDIT.' ./pkg/* | sort -u | xargs basename -a)
-    logger "INF" "Ingore code coverage $(echo ${leave_out[@]}|tr " " "|")"
-    local cover_profile='profile.raw'
     # Top-level cgo owns the complete thirdparty + CGo generation and stages
     # runtime libraries. A second standalone thirdparties invocation only
     # repeats the no-op scan and obscures that ownership contract.
@@ -4491,8 +4587,9 @@ function run_tests(){
     fi
 
     if [[ $SKIP_TESTS == 'race' ]]; then
+        prepare_ut_python || { UT_TEST_STATUS=1; return 0; }
         logger "INF" "Run UT packages with parallelism ${UT_PARALLEL} and process-lifecycle cluster admission"
-        run_ut_command "all" "all packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" $test_scope
+        run_ut_command "all" "all packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -count=1 -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" $test_scope
         UT_TEST_STATUS=$?
     else
         logger "INF" "Run UT with race check"
@@ -4506,7 +4603,7 @@ function run_tests(){
         local hnsw_package
         local engine_test_scope
         local serial_test_scope
-        local cluster_test_scope
+        local cluster_test_scope full_cluster_scope=""
         local resource_heavy_test_scope
         local light_test_scope
         local package
@@ -4672,6 +4769,9 @@ function run_tests(){
         # Packages that go test runs rotate as whole packages under -race.
         select_race_rotation_packages ${light_test_scope} "${hnsw_package}" ${resource_heavy_test_scope}
 
+        restrict_ut_packages
+        prepare_ut_python || { UT_TEST_STATUS=1; return 0; }
+
         if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
             if ! prepare_light_link_gate; then
                 UT_TEST_STATUS=1
@@ -4685,9 +4785,9 @@ function run_tests(){
         # helper overlap only the exclusive issues package.
         if (( UT_OVERLAP_LIGHT == 1 && UT_PARALLEL > 1 )) &&
             should_run_ut_stage light && should_run_ut_stage serial &&
-            [[ -n "${light_test_scope}" ]]; then
+            [[ -n "${light_test_scope}" && -n "${serial_test_scope}" ]]; then
             overlap_light=1
-            if should_run_ut_stage hnsw; then
+            if [[ -n "${hnsw_package}" ]] && should_run_ut_stage hnsw; then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU before light/issues overlap"
                 run_ut_command "hnsw" "HNSW race-test package" go_test_race_rotated "${hnsw_package}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m"
                 hnsw_status=$?
@@ -4708,21 +4808,21 @@ function run_tests(){
             fi
         else
             local light_run_scope=${light_test_scope} hnsw_in_light=0
-            if [[ "${UT_HNSW_IN_LIGHT}" == 1 && -n "${light_test_scope}" ]] &&
+            if [[ "${UT_HNSW_IN_LIGHT}" == 1 && -n "${light_test_scope}" && -n "${hnsw_package}" ]] &&
                 should_run_ut_stage light && should_run_ut_stage hnsw; then
                 hnsw_in_light=1
                 light_run_scope=$(order_scope_by_cost \
                     "${light_test_scope}"$'\n'"${hnsw_package}" "${UT_LIGHT_COST_PROFILE:-}")
             fi
             if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
-                if should_run_ut_stage plan; then start_plan_warm "${plan_package}"; fi
+                if [[ -n "${plan_package}" ]] && should_run_ut_stage plan; then start_plan_warm "${plan_package}"; fi
                 logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL}, hnsw included ${hnsw_in_light})"
                 run_ut_command "light" "light race-test packages" go_test_race_rotated "${light_run_scope}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m"
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
 
-            if should_run_ut_stage hnsw && (( hnsw_in_light == 0 )); then
+            if [[ -n "${hnsw_package}" ]] && should_run_ut_stage hnsw && (( hnsw_in_light == 0 )); then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU"
                 run_ut_command "hnsw" "HNSW race-test package" go_test_race_rotated "${hnsw_package}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m"
                 hnsw_status=$?
@@ -4748,14 +4848,14 @@ function run_tests(){
         if (( UT_PREBUILD_EMBEDDED == 1 && pool_issues == 0 )) &&
             (( overlap_light == 0 )) &&
             should_run_ut_stage serial && should_run_ut_stage embedded &&
-            [[ -n "${cluster_test_scope}" ]]; then
+            [[ -n "${cluster_test_scope}" && -n "${serial_test_scope}" ]]; then
             # One compiler is the bounded companion to the running issues test
             # process. More compiler groups increase memory/CPU pressure and
             # make the overlap slower on the eight-core CI runner.
             start_embedded_prebuild "${cluster_test_scope}" 1
         fi
 
-        if should_run_ut_stage serial && (( pool_issues == 0 )); then
+        if [[ -n "${serial_test_scope}" ]] && should_run_ut_stage serial && (( pool_issues == 0 )); then
             logger "INF" "Run exclusive race-test packages serially"
             for package in ${serial_test_scope}; do
                 logger "INF" "Run exclusive race-test package ${package}"
@@ -4771,7 +4871,7 @@ function run_tests(){
                     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                     consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || package_status=1
                 else
-                    run_ut_command "serial" "exclusive race-test package ${package}" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${package}"
+                    run_ut_command "serial" "exclusive race-test package ${package}" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${package}"
                     package_status=$?
                     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                 fi
@@ -4796,7 +4896,7 @@ function run_tests(){
         # path uses its bounded process pool; the authoritative fallback stays
         # as one complete command so HAKeeper and transactions do not compete
         # on constrained runners.
-        if should_run_ut_stage embedded; then
+        if should_run_ut_stage embedded && [[ -n "${cluster_test_scope}" || "${pool_issues}" == 1 ]]; then
             logger "INF" "Run embedded-cluster race-test packages with bounded package parallelism ${UT_EMBEDDED_PACKAGE_PARALLEL}"
             if (( pool_issues == 1 )); then
                 run_embedded_tests "${cluster_test_scope}"$'\n'"${serial_test_scope}"
@@ -4819,9 +4919,9 @@ function run_tests(){
         # Reserve exactly its configured process count from the existing heavy
         # budget, so plan+resource work never exceeds the configured task cap.
         # If the budget cannot admit both waves, keep the phases sequential.
-        if should_run_ut_stage heavy; then
+        if [[ -n "${resource_heavy_test_scope}" ]] && should_run_ut_stage heavy; then
             resource_heavy_parallel=${HEAVY_RACE_PARALLEL}
-            if (( UT_OVERLAP_PLAN == 1 )) && should_run_ut_stage plan &&
+            if [[ -n "${plan_package}" ]] && (( UT_OVERLAP_PLAN == 1 )) && should_run_ut_stage plan &&
                 [[ "${PLAN_RACE_PARALLEL}" =~ ^[1-9][0-9]*$ ]] &&
                 (( PLAN_RACE_PARALLEL <= 4 && HEAVY_RACE_PARALLEL > PLAN_RACE_PARALLEL )); then
                 resource_heavy_parallel=$(( HEAVY_RACE_PARALLEL - PLAN_RACE_PARALLEL ))
@@ -4837,7 +4937,7 @@ function run_tests(){
             report_cgroup_memory_usage "Resource-heavy UT"
         fi
 
-        if should_run_ut_stage plan; then
+        if [[ -n "${plan_package}" ]] && should_run_ut_stage plan; then
             if [[ -z "${PLAN_RACE_JOB_PID}" ]]; then start_plan_race "${plan_package}"; fi
             join_ut_owner PLAN_RACE_JOB_PID PLAN_RACE_DRAIN_FAILED
             plan_status=$?

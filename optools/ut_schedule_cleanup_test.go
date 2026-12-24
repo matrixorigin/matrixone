@@ -881,6 +881,7 @@ function go() {
  if [[ "$1" == clean ]]; then return 0; fi
  if [[ "$1" != list ]]; then return 0; fi
  shift 2
+ if [[ "$1" == -buildvcs=false ]]; then shift; fi
  if [[ "$1" == ./... ]]; then
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
  else

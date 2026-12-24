@@ -177,7 +177,7 @@ vendor-build: proto-vendor
 config:
 	$(info [Verify Go package graph])
 	@for i in 1 2 3; do \
-		GOPROXY="$(GOPROXY)" go list $(GO_MODULE_MODE) -test ./... >/dev/null && exit 0; \
+		GOPROXY="$(GOPROXY)" go list $(GO_MODULE_MODE) -buildvcs=false -test ./... >/dev/null && exit 0; \
 		echo "go package graph verification failed (attempt $$i/3), retrying..."; \
 		sleep $$((i * 5)); \
 	done; \

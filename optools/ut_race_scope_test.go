@@ -36,9 +36,10 @@ case "$1" in
  env) printf '\n'; exit 0 ;;
  list)
   package=${!#}; leaf=${package##*/}
-  mkdir -p "$CASE_DIR/package-$leaf"
-  printf 'package fixture\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
-  printf '%s\t%s\nfixture_test.go\n' "$CASE_DIR/package-$leaf" "$package"
+  dir="$CASE_DIR/${package#github.com/matrixorigin/matrixone/}"
+  mkdir -p "$dir"
+  printf 'package fixture\n' > "$dir/fixture_test.go"
+  printf '%s\t%s\nfixture_test.go\n' "$dir" "$package"
   exit 0 ;;
  test)
   [[ " $* " == *' -c '* ]] || exit 90
@@ -89,13 +90,20 @@ UT_RACE_SCOPE=rotate
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
+if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
+ shard_engine=0
+ full_cluster_scope=$scope
+ scope="$root/arrowload"
+ if [[ "$MODE" == subset ]]; then scope+=$'\n'"$root/dml"; fi
+ if [[ "$MODE" == batched ]]; then scope="$root/issues"; fi
+fi
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
 # TestZ is selected in source but missing from the binary: harmless.
 function list_racy_test_roots() {
  local dir
  printf '%s\n' "$@" > "$CASE_DIR/classified"
  for dir; do
-  case "${dir##*/package-}" in
+  case "${dir##*/}" in
    upgrade) printf '%s\tTestB\n' "$dir" ;;
    dml) printf '%s\tTestC\n%s\tTestZ\n' "$dir" "$dir" ;;
    issues) printf '%s\tTestA\n%s\tTestH\n' "$dir" "$dir" ;;
@@ -106,6 +114,24 @@ function list_racy_test_roots() {
 status=0
 run_embedded_tests "$scope" || status=$?
 [[ "$status" == 0 ]] || { cat "$CASE_DIR/messages" >&2; exit 95; }
+if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
+ # Same six directories determine the rotation. Only affected binaries
+ # are linked, and no upgrade or multicn job is added to enable the pool.
+ [[ $(wc -l < "$CASE_DIR/classified") == 6 ]] || exit 103
+ want=$'arrowload TestA 0\narrowload TestB 0\narrowload TestC 0\narrowload TestD 0'
+ builds=2
+ if [[ "$MODE" == subset ]]; then
+  want+=$'\ndml TestA 0\ndml TestB 0\ndml TestC 1\ndml TestD 0'
+  builds=4
+ elif [[ "$MODE" == batched ]]; then
+  want=$'issues TestA 1\nissues TestB 0\nissues TestC 0\nissues TestD 0\nissues TestE 0\nissues TestF 0\nissues TestG 0\nissues TestH 1'
+ fi
+ [[ $(grep -c ' 2$' "$CASE_DIR/compiles") == "$builds" ]] || exit 105
+ [[ $(wc -l < "$CASE_DIR/compiles") == "$builds" && $(sort "$CASE_DIR/executed") == "$want" ]] || {
+  cat "$CASE_DIR/compiles" "$CASE_DIR/executed" "$CASE_DIR/messages" >&2; exit 104
+ }
+ exit 0
+fi
 # Every package compiled once with -race (one compiler process) and once
 # without (several compiler processes).
 for leaf in upgrade arrowload multicn dml sqlintegration issues; do
@@ -127,7 +153,7 @@ else
 fi
 [[ "$(grep ' 1$' "$CASE_DIR/executed" | sort)" == "$expected" ]] || { sort "$CASE_DIR/executed" >&2; exit 102; }
 `
-	for _, mode := range []string{"split", "norace-build-failure"} {
+	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
@@ -392,12 +418,13 @@ diff <(printf '%s' "$WANT_CALLS") "$CASE_DIR/calls" >&2 || exit 92
 if [[ "$1" == version ]]; then exit 0; fi
 [[ "$1" == test ]] || exit 99
 shift
+[[ " $* " == *" -count=1 "* ]] || exit 98
 race=0
 args=()
 for arg; do
  case "$arg" in
   -race) race=1 ;;
-  -mod=*|-vet=*|-gcflags=*) ;;
+  -mod=*|-vet=*|-gcflags=*|-count=1) ;;
   *) args+=("$arg") ;;
  esac
 done
@@ -654,4 +681,122 @@ fi
 			t.Fatalf("%v\n%s", err, out)
 		}
 	})
+}
+
+// Use Go's real build constraints and a committed PR diff. Importing an
+// affected package only in tests must not select the owner's consumers.
+func TestUTImpact(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	script, err := filepath.Abs("ut_impact.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, body string) {
+		t.Helper()
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		run("git", "add", ".")
+		run("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--no-gpg-sign", "-qm", "fixture")
+		return run("git", "rev-parse", "HEAD")
+	}
+	run("git", "init", "-q")
+	write("go.mod", "module example.org/m\ngo 1.23")
+	write("a/a.go", "package a")
+	write("a/a_test.go", "package a")
+	write("b/b.go", "package b\nimport _ \"example.org/m/a\"")
+	write("c/c.go", "package c")
+	write("c/c_test.go", "package c_test\nimport _ \"example.org/m/b\"")
+	write("d/d.go", "package d\nimport _ \"example.org/m/c\"")
+	write("d/d_test.go", "package d")
+	write("e/e_test.go", "//go:build !race\n\npackage e\nimport _ \"example.org/m/a\"")
+	write("e/e.go", "package e")
+	write("f/f_test.go", "//go:build race && matrixone_test\n\npackage f\nimport _ \"example.org/m/b\"")
+	write("f/f.go", "package f")
+	base := commit()
+	check := func(want string, head string) {
+		t.Helper()
+		event := filepath.Join(root, ".git", "event.json")
+		write(".git/event.json", fmt.Sprintf(`{"pull_request":{"base":{"ref":"main"},"head":{"sha":"%s"}}}`, head))
+		cmd := exec.Command("python3", script, base, "matrixone_test")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GITHUB_EVENT_PATH="+event)
+		cmd.Stdin = strings.NewReader("example.org/m/a example.org/m/b example.org/m/c example.org/m/d example.org/m/e example.org/m/f")
+		out, err := cmd.CombinedOutput()
+		got := strings.ReplaceAll(strings.TrimSpace(string(out)), "example.org/m/", "")
+		if (want == "" && (err == nil || !strings.Contains(got, "UT impact unavailable"))) ||
+			(want != "" && (err != nil || got != want)) {
+			t.Fatalf("impact %q (%v), want %q", got, err, want)
+		}
+	}
+	write("a/a.go", "package a\nconst X = 1")
+	head := commit()
+	check("", base) // Stale event
+	check("a\nb\nc\ne\nf", head)
+	base = head
+	write("a/a_test.go", "package a\n// test helper changed")
+	head = commit()
+	check("a", head)
+	write("d/d.go", "package d\nconst Y = 1")
+	check("", head) // Dirty source outside the committed diff
+	base = commit()
+	write("a/a_test.go", "package a\n// another change")
+	write("a/testdata/input", "fixture")
+	check("", commit())
+	base = run("git", "rev-parse", "HEAD")
+	if err := os.Remove(filepath.Join(root, "a/a_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	check("", commit())
+}
+
+func TestIncrementalUTRouting(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { :; }
+UT_RACE_SCOPE=rotate UT_MERGE_BASE=base GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH=event
+function python3() {
+ [[ "$1" == optools/ut_impact.py ]] || exit 95
+ printf '%s\n' "$selection"
+}
+function check() {
+ local light_test_scope=$'a\nb' hnsw_package=h serial_test_scope=s cluster_test_scope=c
+ local resource_heavy_test_scope=r engine_test_scope=e plan_package=p shard_engine=1 full_cluster_scope=""
+ local test_scope=$'a\nb\nh\ns\nc\nr\ne\np'
+ restrict_ut_packages
+ local result="$light_test_scope$hnsw_package$serial_test_scope$cluster_test_scope$resource_heavy_test_scope$engine_test_scope$plan_package:$shard_engine"
+ [[ "${result//$'\n'/}" == "$1" ]] || { echo "got $result, expected $1"; exit 90; }
+}
+selection=$'b\nr'
+check br:0
+selection=$'h\ns\nc\ne\np'
+check hscep:1
+selection=$'b\nmissing'
+check abhscrep:1
+selection=b
+UT_NIGHTLY=1 check abhscrep:1
+UT_INCREMENTAL=0 check abhscrep:1
+UT_SHARD=light check abhscrep:1
+UT_MERGE_BASE="" check abhscrep:1
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("incremental routing: %v\n%s", err, out)
+	}
 }
