@@ -189,6 +189,21 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 	return err
 }
 
+// dropRowsUnderNullList empties the result of a left ANTI join for x NOT IN
+// (list) when the list has a NULL key: the predicate is then never TRUE. The
+// probe has run exactly as for the plain join (key evaluation, diagnostics,
+// errors, spilled buckets); only its rows are dropped. An empty batch is not
+// the end of the join. A NULL that only stands in for a deferred diagnostic
+// is no NULL key: the diagnostic fails the statement before any probe row.
+func (hashJoin *HashJoin) dropRowsUnderNullList(result *vm.CallResult) {
+	ctr := &hashJoin.ctr
+	if !ctr.naLeftList || !ctr.buildHasNullKey || result.Batch == nil || result.Batch.IsEmpty() ||
+		hashJoin.JoinDiagnostic.HasDeferredError() {
+		return
+	}
+	result.Batch.CleanOnlyData()
+}
+
 func (hashJoin *HashJoin) activateJoinDiagnostic(proc *process.Process) error {
 	ctr := &hashJoin.ctr
 	if ctr.joinDiagnosticActivated {
@@ -276,6 +291,13 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				ctr.state = End
 				continue
 			}
+			if ctr.naLeftOuter && hashJoin.Facts != nil && !ctr.naFactsDone {
+				if ctr.globalBuildRowCnt > 0 {
+					hashJoin.Facts.SawRow()
+				}
+				hashJoin.Facts.Done()
+				ctr.naFactsDone = true
+			}
 			hashJoin.decideProbe(false)
 
 			if hashJoin.CanSkipProbe && ctr.mp != nil && ctr.mp.PushedRuntimeFilterIn() && hashJoin.NonEqCond == nil {
@@ -296,6 +318,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				bat := input.Batch
 
 				if bat == nil {
+					if ctr.naRightOuter && hashJoin.Facts != nil && !ctr.naFactsDone {
+						hashJoin.Facts.Done()
+						ctr.naFactsDone = true
+					}
 					if hashJoin.EmitUnmatchedBuild() {
 						ctr.state = SyncBitmap
 					} else {
@@ -310,8 +336,16 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 					return result, nil
 				}
 
+				if bat.IsListHasRowMark() {
+					ctr.naProbeRows = ctr.naProbeRows || ctr.naRightOuter
+					continue
+				}
 				if bat.IsEmpty() {
 					continue
+				}
+				if ctr.naRightOuter && !ctr.naProbeRows {
+					ctr.naProbeRows = true
+					hashJoin.Facts.SawRow()
 				}
 				if hashJoin.JoinDiagnostic != nil && ctr.globalBuildRowCnt > 0 {
 					if err = hashJoin.activateJoinDiagnostic(proc); err != nil {
@@ -409,6 +443,7 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				(result.Batch == nil || result.Batch.IsEmpty()) {
 				return result, moerr.NewInternalErrorNoCtx("hash join hanging")
 			}
+			hashJoin.dropRowsUnderNullList(&result)
 
 			return result, nil
 
@@ -549,6 +584,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.cleanAsofIndexes(proc)
 	ctr.cleanAsofBuildLeftState(proc)
 	ctr.mp = dep.JoinMap()
+	ctr.naListHasRow = dep.ListHasRow()
 
 	// Pre-compute per-query flags for the probe loop.
 	ctr.probeEmitUnmatched = hashJoin.EmitUnmatchedProbe()
@@ -563,11 +599,28 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeResidualMarks = hashJoin.usesResidualMarks()
 	ctr.buildHasNullKey = false
 	ctr.globalBuildRowCnt = 0
+	ctr.naLeftOuter = hashJoin.NullAwareOuter && hashJoin.IsLeftAnti()
+	ctr.naLeftList = hashJoin.NullAwareList && hashJoin.IsLeftAnti()
+	ctr.naRightOuter = hashJoin.NullAwareOuter && hashJoin.IsRightAnti()
+	ctr.naRightList = hashJoin.NullAwareList && hashJoin.IsRightAnti()
+	ctr.naProbeRows, ctr.naProbeNull = false, false
+	ctr.naFactsDone = false
 
 	if ctr.mp != nil {
 		ctr.maxAllocSize = max(ctr.maxAllocSize, ctr.mp.Size())
 		ctr.buildHasNullKey = ctr.mp.HasNullKey()
 		ctr.globalBuildRowCnt = ctr.mp.GetRowCount()
+		if ctr.naLeftOuter && hashJoin.Facts != nil && !ctr.naFactsDone {
+			// Report before any probe row is read. A spilled
+			// build reads its whole probe input below; reporting after that
+			// deadlocked with a bucket that waits for this report while a
+			// producer waits to hand it a batch.
+			if ctr.globalBuildRowCnt > 0 {
+				hashJoin.Facts.SawRow()
+			}
+			hashJoin.Facts.Done()
+			ctr.naFactsDone = true
+		}
 
 		// Handle spilled build side
 		if ctr.mp.IsSpilled() {
@@ -599,6 +652,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				HashOnPK:                hashJoin.HashOnPK,
 				NeedAllocateSels:        !hashJoin.HashOnPK && !hashJoin.ProbesBuildKeyOnly(),
 				NeedBatches:             hashJoin.NeedBuildBatches(),
+				RecordNullKeyRows:       ctr.naRightOuter,
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
@@ -613,12 +667,23 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 			if err := engine.ScatterProbeTable(proc,
 				func() (*batch.Batch, error) {
 					input, err := vm.ChildrenCall(hashJoin.GetChildren(0), proc, analyzer)
+					if err == nil && ctr.naRightOuter && !ctr.naProbeRows && input.Batch != nil && (!input.Batch.IsEmpty() || input.Batch.IsListHasRowMark()) && !input.Batch.Last() {
+						ctr.naProbeRows = true
+						hashJoin.Facts.SawRow()
+					}
 					return input.Batch, err
 				},
 				analyzer,
 				func(bat *batch.Batch) ([]*vector.Vector, error) {
 					if err := ctr.evalJoinCondition(bat, proc); err != nil {
 						return nil, err
+					}
+					if ctr.naRightList && !ctr.naProbeNull {
+						for _, vec := range ctr.eqCondVecs {
+							if keyHasNull(vec) {
+								ctr.naProbeNull = true
+							}
+						}
 					}
 					return ctr.eqCondVecs, nil
 				},
@@ -628,6 +693,10 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				engine.Cleanup(proc)
 				ctr.spillEngine = nil
 				return err
+			}
+			if ctr.naRightOuter && hashJoin.Facts != nil && !ctr.naFactsDone {
+				hashJoin.Facts.Done() // this bucket's part of the list is read
+				ctr.naFactsDone = true
 			}
 			ctr.mp.Free()
 			ctr.mp = nil
@@ -794,6 +863,16 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	if err != nil {
 		return err
 	}
+	if ctr.naRightOuter || ctr.naRightList {
+		ctr.naProbeRows = true
+		if ctr.naRightList && !ctr.naProbeNull {
+			for _, vec := range ctr.eqCondVecs {
+				if keyHasNull(vec) {
+					ctr.naProbeNull = true
+				}
+			}
+		}
+	}
 
 	if hashJoin.NonEqCond != nil {
 		if ctr.joinBats[0] == nil {
@@ -959,7 +1038,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			}
 
 			if z == 0 || v == 0 {
-				if ctr.probeEmitUnmatched {
+				if ctr.probeEmitUnmatched && !(z == 0 && ctr.naLeftOuter) {
 					if err = emit(row); err != nil {
 						return err
 					}
@@ -1723,6 +1802,15 @@ func (ctr *container) emptyProbe(hashJoin *HashJoin, proc *process.Process, resu
 	if err != nil {
 		return err
 	}
+	if ctr.naLeftOuter && (ctr.globalBuildRowCnt > 0 || ctr.naListHasRow || hashJoin.Facts != nil && hashJoin.ShuffleIdx == 0) {
+		// No list row is here: an empty spill bucket of
+		// a build that has rows, or in bucket 0 of a shuffle (NULL keys of the
+		// outer side are routed there) whose part of the list is empty. A row
+		// with a NULL key stays only when the whole list is empty.
+		if done, err := ctr.emptyProbeNullAware(hashJoin, proc, result, resMP); done || err != nil {
+			return err
+		}
+	}
 	start := ctr.lastIdx
 	total := ctr.leftBat.RowCount()
 	rowCnt := total - start
@@ -1761,6 +1849,42 @@ func (ctr *container) emptyProbe(hashJoin *HashJoin, proc *process.Process, resu
 		ctr.leftBat = nil
 	}
 	return nil
+}
+
+// emptyProbeNullAware emits the rest of the probe batch
+// without its NULL-key rows when another bucket's part of the list has a row.
+// A batch without a NULL key costs one test and goes the ordinary way.
+func (ctr *container) emptyProbeNullAware(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult, resMP *mpool.MPool) (bool, error) {
+	if err := ctr.evalJoinCondition(ctr.leftBat, proc); err != nil {
+		return false, err
+	}
+	key := ctr.eqCondVecs[0]
+	if !keyHasNull(key) {
+		return false, nil
+	}
+	if ctr.globalBuildRowCnt == 0 && !ctr.naListHasRow && (hashJoin.Facts == nil || !hashJoin.Facts.HasRows(proc.Ctx)) {
+		return false, nil
+	}
+	total := ctr.leftBat.RowCount()
+	sels := make([]int64, 0, total-ctr.lastIdx)
+	for row := ctr.lastIdx; row < total; row++ {
+		if !key.IsConstNull() && !key.GetNulls().Contains(uint64(row)) {
+			sels = append(sels, int64(row))
+		}
+	}
+	for i, rp := range hashJoin.ResultCols {
+		if rp.Rel != 0 {
+			continue
+		}
+		if err := ctr.resBat.Vecs[i].Union(ctr.leftBat.Vecs[rp.Pos], sels, resMP); err != nil {
+			return false, err
+		}
+	}
+	ctr.resBat.AddRowCount(len(sels))
+	result.Batch = ctr.resBat
+	ctr.lastIdx = 0
+	ctr.leftBat = nil
+	return true, nil
 }
 
 // appendMarkForEmptyBuildBucket evaluates a MARK join when the current spill
@@ -1856,6 +1980,22 @@ func (ctr *container) syncBitmap(hashJoin *HashJoin, proc *process.Process) erro
 
 	if ctr.rightRowsMatched == nil {
 		return nil
+	}
+	if ctr.naRightOuter || ctr.naRightList {
+		// The two facts of the list become matches. A NULL
+		// key of the list matches every outer row; any row of the list matches
+		// the outer rows whose key is NULL. The merge of the workers' bitmaps
+		// then joins the facts of all workers.
+		if !ctr.naFactsDone && hashJoin.Facts != nil {
+			hashJoin.Facts.Done() // the probe ended early: this bucket has seen a row
+			ctr.naFactsDone = true
+		}
+		if ctr.naProbeNull {
+			ctr.rightRowsMatched.AddRange(0, uint64(ctr.rightRowCnt))
+		} else if rows := ctr.mp.NullKeyRows(); ctr.naRightOuter && rows != nil && !rows.IsEmpty() &&
+			(ctr.naProbeRows || ctr.naListHasRow || hashJoin.Facts != nil && hashJoin.Facts.HasRows(proc.Ctx)) {
+			ctr.rightRowsMatched.Or(rows)
+		}
 	}
 
 	if hashJoin.NumCPU > 1 {
@@ -2017,12 +2157,24 @@ func (ctr *container) appendMembershipMatches(hashJoin *HashJoin, proc *process.
 	}
 	rows := &hashJoin.uniqueLeftRows
 	selected := 0
-	for i := range count {
-		pos := ctr.vsIdx + i
-		matched := ctr.zvs[pos] != 0 && ctr.vs[pos] != 0
-		if matched == ctr.probeLeftSemi {
-			rows[selected] = int64(ctr.lastIdx + i)
-			selected++
+	if ctr.naLeftOuter {
+		// The list has rows here; an outer row with a NULL key gives no row.
+		// A loop of its own, so that the other joins keep theirs unchanged.
+		for i := range count {
+			pos := ctr.vsIdx + i
+			if ctr.zvs[pos] != 0 && ctr.vs[pos] == 0 {
+				rows[selected] = int64(ctr.lastIdx + i)
+				selected++
+			}
+		}
+	} else {
+		for i := range count {
+			pos := ctr.vsIdx + i
+			matched := ctr.zvs[pos] != 0 && ctr.vs[pos] != 0
+			if matched == ctr.probeLeftSemi {
+				rows[selected] = int64(ctr.lastIdx + i)
+				selected++
+			}
 		}
 	}
 	if selected == 0 {

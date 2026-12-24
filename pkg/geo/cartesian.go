@@ -14,7 +14,11 @@
 
 package geo
 
-import "math"
+import (
+	"math"
+	"math/big"
+	"slices"
+)
 
 // cartesian.go implements planar (SRID 0) geometric primitives: measures
 // (area, length, perimeter, distance), bounding box, centroid, and the
@@ -106,35 +110,6 @@ func Envelope(g Geometry) (bb BBox, ok bool) {
 }
 
 // --- Area -----------------------------------------------------------------
-
-// ringSignedArea returns the signed area of a ring via the shoelace formula.
-// The ring may or may not repeat its first point as the last; both are handled.
-func ringSignedArea(ring []Coord) float64 {
-	n := len(ring)
-	if n < 3 {
-		return 0
-	}
-	sum := 0.0
-	for i := range n {
-		j := (i + 1) % n
-		sum += ring[i].X*ring[j].Y - ring[j].X*ring[i].Y
-	}
-	return sum / 2
-}
-
-func polygonArea(p Polygon) float64 {
-	if len(p.Rings) == 0 {
-		return 0
-	}
-	area := math.Abs(ringSignedArea(p.Rings[0]))
-	for _, hole := range p.Rings[1:] {
-		area -= math.Abs(ringSignedArea(hole))
-	}
-	if area < 0 {
-		return 0
-	}
-	return area
-}
 
 // CartesianArea returns the planar area of g (0 for non-areal geometries).
 func CartesianArea(g Geometry) float64 {
@@ -229,7 +204,12 @@ func CartesianPerimeter(g Geometry) float64 {
 // orient returns twice the signed area of triangle (a, b, c): >0 left turn,
 // <0 right turn, ~0 collinear.
 func orient(a, b, c Coord) float64 {
-	return (b.X-a.X)*(c.Y-a.Y) - (b.Y-a.Y)*(c.X-a.X)
+	det := (b.X-a.X)*(c.Y-a.Y) - (b.Y-a.Y)*(c.X-a.X)
+	if math.IsNaN(det) {
+		// Inf-Inf and Inf*0 must not be mistaken for collinearity.
+		_, det = preciseSegment(a, b, c)
+	}
+	return det
 }
 
 // onSegment reports whether c lies on segment a-b, assuming a, b, c are
@@ -328,20 +308,112 @@ func PointInPolygon(c Coord, p Polygon) int {
 
 // --- Distance -------------------------------------------------------------
 
-// pointSegDist returns the minimum distance from c to segment a-b.
+// segmentMetric reuses the direction and length when simplifying a chain
+// against one candidate segment.
+type segmentMetric struct {
+	a, b           Coord
+	dx, dy, length float64
+}
+
+func newSegmentMetric(a, b Coord) segmentMetric {
+	dx, dy := b.X-a.X, b.Y-a.Y
+	return segmentMetric{a, b, dx, dy, math.Sqrt(dx*dx + dy*dy)}
+}
+
 func pointSegDist(c, a, b Coord) float64 {
-	dx := b.X - a.X
-	dy := b.Y - a.Y
-	if dx == 0 && dy == 0 {
-		return segLen(c, a)
+	return newSegmentMetric(a, b).distanceAbove(c, 0)
+}
+
+// distanceAbove may use the rounded result safely below tolerance. A zero
+// tolerance requests the actual distance, as required by CartesianDistance.
+func (s segmentMetric) distanceAbove(c Coord, tolerance float64) float64 {
+	if s.length > 0x1p500 || s.length < 0x1p-500 {
+		if s.a == s.b {
+			return segLen(c, s.a)
+		}
+		d, _ := preciseSegment(s.a, s.b, c)
+		return d
 	}
-	t := ((c.X-a.X)*dx + (c.Y-a.Y)*dy) / (dx*dx + dy*dy)
-	if t < 0 {
-		t = 0
-	} else if t > 1 {
-		t = 1
+	// Test each endpoint in its own frame. Reconstructing b as a+(b-a)
+	// can lose the entire endpoint on a long segment.
+	ax, ay := c.X-s.a.X, c.Y-s.a.Y
+	fromA := ax*s.dx + ay*s.dy
+	if fromA <= 0 {
+		return math.Hypot(ax, ay)
 	}
-	return segLen(c, Coord{X: a.X + t*dx, Y: a.Y + t*dy})
+	bx, by := c.X-s.b.X, c.Y-s.b.Y
+	fromB := -bx*s.dx - by*s.dy
+	if fromB <= 0 {
+		return math.Hypot(bx, by)
+	}
+	if fromB < fromA {
+		ax, ay = bx, by
+	}
+	cross := ax*s.dy - ay*s.dx
+	d := math.Abs(cross) / s.length
+	if fromA > 0 && fromB > 0 && d <= math.MaxFloat64 {
+		// For an interior projection the nearer endpoint is at most
+		// length+d away. Allow for rounding the differences, dot and
+		// cross products before discarding an insignificant deviation.
+		if d+(s.length+d)*(32*float64Epsilon) < tolerance ||
+			!crossNeedsExact(cross, Coord{ax, ay}, Coord{s.dx, s.dy}) {
+			return d
+		}
+		if cross == 0 && s.exactlyCollinear(c) {
+			return 0
+		}
+	}
+	d, _ = preciseSegment(s.a, s.b, c)
+	return d
+}
+
+// A zero determinant is common on straight lines. Certify it without
+// allocating when subtraction is exact and both products have equal residuals.
+func (s segmentMetric) exactlyCollinear(c Coord) bool {
+	x, y := c.X-s.a.X, c.Y-s.a.Y
+	p, q := x*s.dy, y*s.dx
+	return p == q && p != 0 &&
+		math.FMA(x, s.dy, -p) == math.FMA(y, s.dx, -q) &&
+		exactDifference(s.b.X, s.a.X, s.dx) && exactDifference(s.b.Y, s.a.Y, s.dy) &&
+		exactDifference(c.X, s.a.X, x) && exactDifference(c.Y, s.a.Y, y)
+}
+
+// Error-free TwoDiff residual for d = x-y.
+func exactDifference(x, y, d float64) bool {
+	b := x - d
+	return (x-(d+b))+(b-y) == 0
+}
+
+// preciseSegment recovers both the distance and orientation from the original
+// coordinates when floating-point products overflow, underflow or cancel.
+// Scaling rounded differences cannot recover a lost offset on a long diagonal.
+func preciseSegment(a, b, c Coord) (distance, determinant float64) {
+	for _, v := range [...]float64{a.X, a.Y, b.X, b.Y, c.X, c.Y} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return math.NaN(), math.NaN()
+		}
+	}
+	// Binary64 coordinates occupy at most 2098 bits in units of 2^-1074.
+	// Two differences, their product and a sum fit in 4200 bits.
+	diff := func(x, y float64) *big.Float {
+		return new(big.Float).SetPrec(4200).Sub(big.NewFloat(x), big.NewFloat(y))
+	}
+	mul := func(x, y *big.Float) *big.Float { return new(big.Float).Mul(x, y) }
+	dx, dy := diff(b.X, a.X), diff(b.Y, a.Y)
+	x, y := diff(c.X, a.X), diff(c.Y, a.Y)
+	cross := new(big.Float).Sub(mul(dx, y), mul(dy, x))
+	determinant, _ = cross.Float64()
+	dot := new(big.Float).Add(mul(dx, x), mul(dy, y))
+	if dot.Sign() <= 0 {
+		return segLen(a, c), determinant
+	}
+	length2 := new(big.Float).Add(mul(dx, dx), mul(dy, dy))
+	if dot.Cmp(length2) >= 0 {
+		return segLen(b, c), determinant
+	}
+	length := new(big.Float).SetPrec(128).Sqrt(length2)
+	distance, _ = new(big.Float).SetPrec(128).Quo(cross, length).Float64()
+	return math.Abs(distance), determinant
 }
 
 // primitives decomposes a geometry into the lowest-level pieces distance needs:
@@ -399,6 +471,7 @@ func appendSegments(out *primitives, pts []Coord) {
 	case 1:
 		out.points = append(out.points, pts[0])
 	default:
+		out.segments = slices.Grow(out.segments, len(pts)-1)
 		for i := 1; i < len(pts); i++ {
 			out.segments = append(out.segments, [2]Coord{pts[i-1], pts[i]})
 		}
@@ -429,8 +502,8 @@ func CartesianDistance(g1, g2 Geometry) (dist float64, ok bool) {
 
 	// Containment: a representative coordinate of one geometry lying within a
 	// polygon of the other means distance 0.
-	if anyPointInPolygons(a.representativeCoords(), b.polygons) ||
-		anyPointInPolygons(b.representativeCoords(), a.polygons) {
+	if len(b.polygons) > 0 && anyPointInPolygons(a.representativeCoords(), b.polygons) ||
+		len(a.polygons) > 0 && anyPointInPolygons(b.representativeCoords(), a.polygons) {
 		return 0, true
 	}
 
@@ -482,9 +555,10 @@ func anyPointInPolygons(coords []Coord, polys []Polygon) bool {
 }
 
 func segSegDist(a1, a2, b1, b2 Coord) float64 {
+	a, b := newSegmentMetric(a1, a2), newSegmentMetric(b1, b2)
 	return math.Min(
-		math.Min(pointSegDist(a1, b1, b2), pointSegDist(a2, b1, b2)),
-		math.Min(pointSegDist(b1, a1, a2), pointSegDist(b2, a1, a2)),
+		math.Min(b.distanceAbove(a1, 0), b.distanceAbove(a2, 0)),
+		math.Min(a.distanceAbove(b1, 0), a.distanceAbove(b2, 0)),
 	)
 }
 
@@ -551,8 +625,8 @@ func overlap1D(a1, a2, b1, b2 Coord) bool {
 // of the highest-dimension components present (areal, then linear, then
 // puntal). ok is false for empty geometries.
 func Centroid(g Geometry) (Coord, bool) {
-	if cx, cy, w := areaCentroid(g); w != 0 {
-		return Coord{X: cx / w, Y: cy / w}, true
+	if c, ok := surfaceCentroid(g); ok {
+		return c, true
 	}
 	if cx, cy, w := lineCentroid(g); w != 0 {
 		return Coord{X: cx / w, Y: cy / w}, true
@@ -561,60 +635,6 @@ func Centroid(g Geometry) (Coord, bool) {
 		return Coord{X: cx / float64(n), Y: cy / float64(n)}, true
 	}
 	return Coord{}, false
-}
-
-// ringCentroid returns the centroid and signed area of a single ring.
-func ringCentroid(ring []Coord) (cx, cy, area float64) {
-	n := len(ring)
-	if n < 3 {
-		return 0, 0, 0
-	}
-	for i := range n {
-		j := (i + 1) % n
-		cross := ring[i].X*ring[j].Y - ring[j].X*ring[i].Y
-		area += cross
-		cx += (ring[i].X + ring[j].X) * cross
-		cy += (ring[i].Y + ring[j].Y) * cross
-	}
-	area /= 2
-	if area == 0 {
-		return 0, 0, 0
-	}
-	cx /= 6 * area
-	cy /= 6 * area
-	return cx, cy, area
-}
-
-// areaCentroid accumulates the area-weighted centroid contributions of g.
-func areaCentroid(g Geometry) (cx, cy, w float64) {
-	switch v := g.(type) {
-	case Polygon:
-		for idx, ring := range v.Rings {
-			rcx, rcy, a := ringCentroid(ring)
-			weight := math.Abs(a)
-			if idx > 0 {
-				weight = -weight // holes subtract
-			}
-			cx += rcx * weight
-			cy += rcy * weight
-			w += weight
-		}
-	case MultiPolygon:
-		for _, p := range v.Polygons {
-			pcx, pcy, pw := areaCentroid(p)
-			cx += pcx
-			cy += pcy
-			w += pw
-		}
-	case GeometryCollection:
-		for _, sub := range v.Geometries {
-			scx, scy, sw := areaCentroid(sub)
-			cx += scx
-			cy += scy
-			w += sw
-		}
-	}
-	return cx, cy, w
 }
 
 // lineCentroid accumulates the length-weighted centroid of segment midpoints.

@@ -187,6 +187,8 @@ const (
 	ErrBadNullError           uint16 = 20353
 	ErrDupValueInType         uint16 = 20354
 	ErrUnsupportedPS          uint16 = 20355
+	ErrNoDefaultForField      uint16 = 20356
+	ErrDefaultAsValGenerated  uint16 = 20358
 
 	// Match the 4.2-dev codes without changing legacy ErrInvalidTypeForJSON callers.
 	ErrInvalidJSONTextInParam  uint16 = 20366
@@ -639,6 +641,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrWrongParamCountToNativeFct:          {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
 	ErrAESInvalidIV:                        {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
 	ErrUserLockWrongName:                   {ER_USER_LOCK_WRONG_NAME, []string{"42000"}, "Incorrect user-level lock name '%-.192s'."},
+	ErrNoDefaultForField:                   {ER_NO_DEFAULT_FOR_FIELD, []string{MySQLDefaultSqlState}, "Field '%-.192s' doesn't have a default value"},
+	ErrDefaultAsValGenerated:               {ER_DEFAULT_AS_VAL_GENERATED, []string{MySQLDefaultSqlState}, "DEFAULT function cannot be used with default value expressions"},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -2236,6 +2240,14 @@ func NewChangeWatchCapacity(ctx context.Context, detail string) *Error {
 // transaction is in READ ONLY access mode.
 func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewNoDefaultForField(ctx context.Context, field string) *Error {
+	return newError(ctx, ErrNoDefaultForField, field)
+}
+
+func NewDefaultAsValGenerated(ctx context.Context) *Error {
+	return newError(ctx, ErrDefaultAsValGenerated)
 }
 
 var contextFunc atomic.Value

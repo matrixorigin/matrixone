@@ -62,6 +62,15 @@ for arg in "$@"; do
 done
 exec /bin/rm "$@"
 EOF
+  cat >"$dir/bin/mkdir" <<'EOF'
+#!/usr/bin/env bash
+# Fail only on the second log collection, inside the EXIT trap.
+if [[ "${ICEBERG_CI_TEST_MODE}" == report-failure && -e "$GO_RUN_MARKER" && "$2" == "$MO_ICEBERG_REPORT_DIR" ]]; then
+  [[ ! -e "$GO_RUN_MARKER.collected" ]] || exit 42
+  : >"$GO_RUN_MARKER.collected"
+fi
+exec /bin/mkdir "$@"
+EOF
   cat >"$dir/bin/make" <<'EOF'
 #!/usr/bin/env bash
 for arg in "$@"; do
@@ -73,7 +82,7 @@ if [[ "${ICEBERG_CI_TEST_MODE}" == build-failure && "${1:-}" == build ]]; then
   exit 22
 fi
 if [[ -n "${bin:-}" ]]; then
-  if [[ "${ICEBERG_CI_TEST_MODE}" == cleanup-failure ]]; then
+  if [[ "${ICEBERG_CI_TEST_MODE}" == cleanup-failure || "${ICEBERG_CI_TEST_MODE}" == report-failure ]]; then
     printf '#!/usr/bin/env bash\nwhile :; do sleep 1; done\n' >"$bin"
   else
     printf '#!/usr/bin/env bash\nexit 24\n' >"$bin"
@@ -81,7 +90,7 @@ if [[ -n "${bin:-}" ]]; then
   chmod +x "$bin"
 fi
 EOF
-  chmod +x "$dir/bin"/{go,python3,docker,curl,rm,make} "$dir/$SCRIPT_REL"
+  chmod +x "$dir/bin"/{go,python3,docker,curl,rm,mkdir,make} "$dir/$SCRIPT_REL"
 }
 
 run_failure_case() {
@@ -118,31 +127,62 @@ run_failure_case adapter-failure
 run_failure_case child-failure
 
 run_cleanup_failure_case() {
+  local mode="$1" expected="$2" status=0
   local dir
   dir="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-ci-test.XXXXXX")"
   trap 'rm -rf -- "$dir"' RETURN
   make_fixture "$dir"
   local output="$dir/output.log"
-  if (
+  (
     cd "$dir"
     PATH="$dir/bin:$PATH" \
       TMPDIR="$dir/tmp" \
       MO_ICEBERG_REPORT_DIR="$dir/reports" \
-      ICEBERG_CI_TEST_MODE=cleanup-failure \
+      ICEBERG_CI_TEST_MODE="$mode" \
       GO_RUN_MARKER="$dir/go-run" \
       "$dir/$SCRIPT_REL" e2e-local
-  ) >"$output" 2>&1; then
+  ) >"$output" 2>&1 || status=$?
+  if [[ "$status" -ne "$expected" ]]; then
     cat "$output" >&2
-    fail "cleanup failure unexpectedly preserved a successful exit"
+    fail "$mode expected exit $expected, got $status"
   fi
   [[ -e "$dir/go-run" ]] || {
     cat "$output" >&2
     fail "cleanup failure did not run a successful E2E body"
   }
-  grep -F 'Iceberg E2E cleanup failed (status 31); promoting successful body exit' "$output" >/dev/null || {
+  grep -F "Iceberg E2E cleanup failed (status $expected); promoting successful body exit" "$output" >/dev/null || {
     cat "$output" >&2
     fail "cleanup failure did not emit its promotion diagnostic"
   }
 }
 
-run_cleanup_failure_case
+run_cleanup_failure_case cleanup-failure 31
+run_cleanup_failure_case report-failure 42
+
+test_external_command_env() {
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-command-test.XXXXXX")"
+  trap 'rm -rf -- "$dir"' RETURN
+  cat >"$dir/scenarios.json" <<'JSON'
+[{"id":"check-command","engines":[
+  {"name":"first","command_template":"touch started && printf '%s' {sql}","sql":"select 1"},
+  {"name":"second","command_env":"ICEBERG_TEST_CMD","sql":"select 1"}
+]}]
+JSON
+  (
+    cd "$dir"
+    local runner=(python3 "$ROOT_DIR/optools/iceberg_external_runner.py" --profile selftest
+      --scenario-file scenarios.json --report-dir reports)
+    unset ICEBERG_TEST_CMD
+    "${runner[@]}" --validate-only
+    if ICEBERG_TEST_CMD="printf 'select 1'" "${runner[@]}" >output 2>&1; then
+      fail "accepted a fixed answer without a SQL placeholder"
+    fi
+    grep -F '{sql}' output >/dev/null || fail "missing placeholder diagnostic"
+    [[ ! -e started && ! -e reports ]] || fail "started work before validating all commands"
+    ICEBERG_TEST_CMD="printf '%s' {sql}" "${runner[@]}"
+    [[ -f started ]] || fail "valid command did not run"
+  )
+}
+
+test_external_command_env
