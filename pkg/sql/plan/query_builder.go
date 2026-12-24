@@ -220,6 +220,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		compCtx:                  ctx,
 		ctxByNode:                []*BindContext{},
 		nameByColRef:             make(map[[2]int32]string),
+		scanTableAliasByTag:      make(map[int32]string),
 		protectedScans:           make(map[int32]int),
 		projectSpecialGuards:     make(map[int32]*specialIndexGuard),
 		setBitmapByDisplayNode:   make(map[[2]int32]int32),
@@ -398,6 +399,35 @@ func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
 		if alias, ok := strings.CutSuffix(builder.nameByColRef[ref], suffix); ok {
 			builder.nameByColRef[ref] = strings.ReplaceAll(alias, ".", "_") + suffix
 		}
+	}
+}
+
+// qualifiedColumnTableName removes the known column suffix, which may itself
+// contain dots. Bound column names are normalized to lower case.
+func qualifiedColumnTableName(name, column string) string {
+	if table, ok := strings.CutSuffix(name, "."+column); ok {
+		return table
+	}
+	if table, ok := strings.CutSuffix(name, "."+strings.ToLower(column)); ok {
+		return table
+	}
+	return ""
+}
+
+// inheritScanTableAlias preserves the logical SQL binding when a scan gets a
+// fresh tag, independently of the physical names registered for its columns.
+func (builder *QueryBuilder) inheritScanTableAlias(sourceTag, targetTag int32) {
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[targetTag] = alias
+	}
+}
+
+func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
+	return &plan.ColRef{
+		RelPos:  0,
+		ColPos:  colPos,
+		Name:    builder.nameByColRef[globalRef],
+		TblName: builder.scanTableAliasByTag[globalRef[0]],
 	}
 }
 
@@ -2047,14 +2077,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
+				Typ:  col.Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2080,14 +2104,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
+				Typ:  node.TableDef.Cols[0].Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 
@@ -18963,6 +18981,10 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 
 		binding = NewBinding(tag, nodeID, sqlDatabase, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
+		if alias.Alias != "" && (node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_MATERIAL_SCAN ||
+			node.NodeType == plan.Node_EXTERNAL_SCAN) {
+			builder.scanTableAliasByTag[tag] = binding.table
+		}
 		binding.originCols = originCols
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)

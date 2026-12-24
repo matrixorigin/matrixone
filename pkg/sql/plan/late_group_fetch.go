@@ -157,6 +157,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	nodeCount := len(builder.qry.Nodes)
 	// The second scan is named as the first, alias included.
 	scanTag := scan.BindingTags[0]
+	builder.inheritScanTableAlias(scanTag, fetchTag)
 	builder.tag2Table[fetchTag] = fetch.TableDef
 	for i := range fetch.TableDef.Cols {
 		if name, ok := builder.nameByColRef[[2]int32{scanTag, int32(i)}]; ok {
@@ -177,6 +178,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 		builder.ctxByNode = builder.ctxByNode[:nodeCount]
 		delete(builder.tag2NodeID, fetchTag)
 		delete(builder.tag2Table, fetchTag)
+		delete(builder.scanTableAliasByTag, fetchTag)
 		for i := range fetch.TableDef.Cols {
 			delete(builder.nameByColRef, [2]int32{fetchTag, int32(i)})
 		}
