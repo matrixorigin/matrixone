@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -3252,7 +3253,7 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.OwnsConstantFilterDiagnostics = containsStatementInvariantDiagnosticInList(proc, node.OnList)
 	arg.JoinType = node.JoinType
-	arg.NullAware = isNullAwareAnti(node)
+	arg.NullAware = isNullAwareAnti(node) && nullAwareAntiSupported(proc)
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
@@ -3268,6 +3269,23 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 // match. Only LoopJoin implements it, so such a join never takes a hash path.
 func isNullAwareAnti(node *plan.Node) bool {
 	return node.JoinType == plan.Node_ANTI && (node.NullAwareOuter || node.NullAwareList)
+}
+
+// nullAwareAntiSupported reports whether every CN decodes LoopJoin.null_aware.
+// A CN of an older version ignores the field and counts UNKNOWN as no match,
+// so until the whole cluster is upgraded every CN runs the plain ANTI join and
+// one query never gives two answers.
+func nullAwareAntiSupported(proc *process.Process) bool {
+	if proc == nil {
+		return true
+	}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return false
+	}
+	value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+	version, valid := value.(int64)
+	return ok && valid && version >= defines.MORPCVersion135
 }
 
 func constructJoinBuildOperator(

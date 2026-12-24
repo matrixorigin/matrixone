@@ -34,6 +34,13 @@ select count(*) from a where a.id > all (select k from b union all select b.k fr
 select count(*) from a where a.id > all (select max(k) from b where k < 0 except select k from b);
 select count(*) from a where a.id > all (select k from b where k = 1 union all select max(k) from b where k < 2);
 select count(*) from a where a.id > all (select k from b union all (select k from b where k > 1 union all select max(k) from b where k < 0));
+-- The list holds the result of an inner ANY or IN, which is UNKNOWN when its
+-- own list is MAX() of an empty set.
+create table t (v bool not null);
+insert into t values (true);
+select count(*) from t where v > all (select v > any (select max(v) from t where false) from t);
+select count(*) from t where v > all (select v in (select max(v) from t where false) from t);
+select count(*) from t where v > all (select v > any (select max(v) from t) from t);
 -- The outer side is a set operation that yields 2 and NULL.
 select x.v from (select id v from a where id = 2 union all select max(id) from a where id < 0) x where x.v > all (select k from b where k = 1) order by x.v;
 select x.v from (select id v from a where id = 2 union all select max(id) from a where id < 0) x where x.v > all (select k from b where k < 0) order by x.v;

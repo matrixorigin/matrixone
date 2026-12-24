@@ -21,23 +21,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An ANTI join made from the bare mark of <op> ALL is null-aware for each
-// operand that is not proven NOT NULL; NOT EXISTS, NOT IN (a hash join on an
-// equality) and correlated forms keep the plain ANTI join.
+// An ANTI join made from the bare mark of <op> ALL is null-aware, whatever the
+// declared types say; NOT EXISTS, NOT IN (a hash join on an equality) and
+// correlated forms keep the plain ANTI join.
 func TestNullAwareAntiFacts(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sql         string
 		outer, list bool
 	}{
-		{"both proven", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region r)", false, false},
-		{"list from max of an empty set", "select n_name from tpch.nation n where n.n_regionkey > all (select max(r_regionkey) from tpch.region r where r_regionkey < 0)", false, true},
-		{"list behind a left join", "select n_name from tpch.nation n where n.n_regionkey <= all (select r.r_regionkey from tpch.nation x left join tpch.region r on x.n_regionkey = r.r_regionkey)", false, true},
-		{"outer behind a left join", "select n.n_name from tpch.nation n left join tpch.region r on n.n_regionkey = r.r_regionkey where r.r_regionkey >= all (select n_nationkey from tpch.nation)", true, false},
-		{"list from a union all with an empty max", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region union all select max(r_regionkey) from tpch.region where r_regionkey < 0)", false, true},
-		{"list from a union of columns", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region union select n_regionkey from tpch.nation)", false, false},
-		{"list from an except with an empty max", "select n_name from tpch.nation n where n.n_regionkey > all (select max(r_regionkey) from tpch.region where r_regionkey < 0 except select r_regionkey from tpch.region)", false, true},
-		{"not equal all", "select n_name from tpch.nation n where n.n_regionkey <> all (select max(r_regionkey) from tpch.region r where r_regionkey < 0)", false, true},
+		{"declared not null", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region r)", true, true},
+		{"list from max of an empty set", "select n_name from tpch.nation n where n.n_regionkey > all (select max(r_regionkey) from tpch.region r where r_regionkey < 0)", true, true},
+		{"list behind a left join", "select n_name from tpch.nation n where n.n_regionkey <= all (select r.r_regionkey from tpch.nation x left join tpch.region r on x.n_regionkey = r.r_regionkey)", true, true},
+		{"outer behind a left join", "select n.n_name from tpch.nation n left join tpch.region r on n.n_regionkey = r.r_regionkey where r.r_regionkey >= all (select n_nationkey from tpch.nation)", true, true},
+		{"list from a union all with an empty max", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region union all select max(r_regionkey) from tpch.region where r_regionkey < 0)", true, true},
+		{"list from a union of columns", "select n_name from tpch.nation n where n.n_regionkey > all (select r_regionkey from tpch.region union select n_regionkey from tpch.nation)", true, true},
+		{"list from an except with an empty max", "select n_name from tpch.nation n where n.n_regionkey > all (select max(r_regionkey) from tpch.region where r_regionkey < 0 except select r_regionkey from tpch.region)", true, true},
+		{"not equal all", "select n_name from tpch.nation n where n.n_regionkey <> all (select max(r_regionkey) from tpch.region r where r_regionkey < 0)", true, true},
 		{"not exists", "select n_name from tpch.nation n where not exists (select 1 from tpch.region r where r.r_regionkey = n.n_regionkey)", false, false},
 		{"not in stays for the hash join", "select n_name from tpch.nation n where n.n_regionkey not in (select max(r_regionkey) from tpch.region r where r_regionkey < 0)", false, false},
 		{"correlated all", "select n_name from tpch.nation n where n.n_regionkey > all (select r.r_regionkey from tpch.region r where r.r_name = n.n_name)", false, false},

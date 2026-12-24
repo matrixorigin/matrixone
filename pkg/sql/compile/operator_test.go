@@ -21,9 +21,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -2197,4 +2199,39 @@ func TestLoopJoinNullAwareSurvivesDupAndRemote(t *testing.T) {
 	plain := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
 	defer plain.Release()
 	require.False(t, plain.NullAware)
+}
+
+// The flag reaches LoopJoin only when every CN decodes it: in a cluster still
+// on an older protocol version all CNs run the plain ANTI join.
+func TestLoopJoinNullAwareNeedsClusterProtocol(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	require.NotNil(t, rt)
+	old, had := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+	t.Cleanup(func() {
+		if had {
+			rt.SetGlobalVariables(moruntime.MOProtocolVersion, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion135)
+		}
+	})
+	node := &plan.Node{
+		NodeType:       plan.Node_JOIN,
+		JoinType:       plan.Node_ANTI,
+		NullAwareOuter: true,
+		NullAwareList:  true,
+		ProjectList:    []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		SendMsgList:    []plan.MsgHeader{{MsgTag: 1, MsgType: int32(message.MsgJoinMap)}},
+		OnList:         []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)},
+	}
+	types1 := []types.Type{types.T_int32.ToType()}
+	for _, tc := range []struct {
+		version int64
+		want    bool
+	}{{defines.MORPCVersion134, false}, {defines.MORPCVersion135, true}} {
+		rt.SetGlobalVariables(moruntime.MOProtocolVersion, tc.version)
+		op := constructLoopJoin(node, types1, types1, proc)
+		require.Equal(t, tc.want, op.NullAware, "protocol %d", tc.version)
+		op.Release()
+	}
 }

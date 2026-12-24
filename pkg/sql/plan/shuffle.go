@@ -824,10 +824,6 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 		}
 	}
 
-	if isSetOperationNode(node) && len(node.BindingTags) > 0 && node.BindingTags[0] == col.RelPos {
-		return builder.setOperationOutputEffectivelyNotNullableBeforeRemap(node, int(col.ColPos))
-	}
-
 	if expr, childID, materialized := materializedOutputExprBeforeRemap(node, col); materialized {
 		if expr == nil || childID < 0 {
 			return false

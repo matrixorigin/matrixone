@@ -62,6 +62,17 @@ select count(*) from a where a.id > all (select k from b where k = 1 union all s
 select count(*) from a where a.id > all (select k from b union all (select k from b where k > 1 union all select max(k) from b where k < 0));
 ➤ count(*)[-5,64,0]  𝄀
 0
+create table t (v bool not null);
+insert into t values (true);
+select count(*) from t where v > all (select v > any (select max(v) from t where false) from t);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from t where v > all (select v in (select max(v) from t where false) from t);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from t where v > all (select v > any (select max(v) from t) from t);
+➤ count(*)[-5,64,0]  𝄀
+1
 select x.v from (select id v from a where id = 2 union all select max(id) from a where id < 0) x where x.v > all (select k from b where k = 1) order by x.v;
 ➤ v[4,32,0]  𝄀
 2

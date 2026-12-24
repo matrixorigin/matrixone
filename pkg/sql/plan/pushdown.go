@@ -1116,7 +1116,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 						// NOT EXISTS reads the mark through IS TRUE, where UNKNOWN
 						// is no match; NOT IN and <op> ALL read the bare mark.
 						if isMarkColumn(fExpr.Args[0], node.BindingTags[0]) {
-							builder.markNullAwareAnti(node, leftTags, rightTags)
+							builder.markNullAwareAnti(node)
 						}
 						node.BindingTags = nil
 						break
@@ -1431,44 +1431,26 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	return nodeID, cantPushdown
 }
 
-// markNullAwareAnti sets the null-aware facts of an ANTI join made from the
-// bare mark of NOT IN or <op> ALL. NOT mark is TRUE only when the comparison
-// is FALSE for every row of the list, so an UNKNOWN comparison must count as
-// a match; a plain ANTI join counts it as no match. A fact stays false when
-// its operand is proven NOT NULL where the join reads it, and with both false
-// the join is a plain ANTI join, as before.
+// markNullAwareAnti marks an ANTI join made from the bare mark of NOT IN or
+// <op> ALL as null-aware: NOT mark is TRUE only when the comparison is FALSE
+// for every row of the list, so an UNKNOWN comparison must count as a match,
+// where a plain ANTI join counts it as no match. Declared NOT NULL types do
+// not show the NULLs of MAX() over an empty set, of an outer join, of a set
+// operation's branch or of a nested mark, so both operands are taken as
+// possibly NULL. This costs nothing: the marked joins run as loop joins, as
+// they do without the mark, and the loop join tracks UNKNOWN anyway.
 //
-// Only an uncorrelated join without an equality is marked: it runs as a loop
-// join, which honors the facts. NOT IN, whose equality makes a hash join, and
-// correlated forms, whose correlation must stay "UNKNOWN is no match", keep
-// the plain ANTI join for now.
-func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node, leftTags, rightTags map[int32]bool) {
+// Only an uncorrelated join without an equality is marked. NOT IN, whose
+// equality makes a hash join, and correlated forms, whose correlation must
+// stay "UNKNOWN is no match", keep the plain ANTI join for now.
+func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node) {
 	if len(node.OnList) != 1 {
 		return
 	}
-	cond := node.OnList[0]
-	if fn := cond.GetF(); fn != nil && IsEqualFunc(fn.Func.GetObj()) {
+	if fn := node.OnList[0].GetF(); fn != nil && IsEqualFunc(fn.Func.GetObj()) {
 		return
 	}
-	if fn := cond.GetF(); fn != nil && fn.Func.ObjName == "not" && len(fn.Args) == 1 {
-		cond = fn.Args[0]
-	}
-	fn := cond.GetF()
-	if fn == nil || len(fn.Args) != 2 {
-		node.NullAwareOuter, node.NullAwareList = true, true
-		return
-	}
-	outer, list := fn.Args[0], fn.Args[1]
-	if getJoinSide(outer, leftTags, rightTags, 0) == JoinSideRight {
-		outer, list = list, outer
-	}
-	if getJoinSide(outer, leftTags, rightTags, 0) != JoinSideLeft ||
-		getJoinSide(list, leftTags, rightTags, 0) != JoinSideRight {
-		node.NullAwareOuter, node.NullAwareList = true, true
-		return
-	}
-	node.NullAwareOuter = !builder.exprEffectivelyNotNullableBeforeRemap(outer, node.Children[0])
-	node.NullAwareList = !builder.exprEffectivelyNotNullableBeforeRemap(list, node.Children[1])
+	node.NullAwareOuter, node.NullAwareList = true, true
 }
 
 func isMarkColumn(expr *plan.Expr, markTag int32) bool {
