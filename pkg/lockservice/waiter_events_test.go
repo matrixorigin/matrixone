@@ -41,6 +41,52 @@ func TestWaiterEventsRemoveBlockedWaiter(t *testing.T) {
 	require.Equal(t, int32(1), w.refCount.Load())
 }
 
+func TestWaiterEventsRemovalKeepsOrphanCursorOnFirstUnsentWaiter(t *testing.T) {
+	events := &waiterEvents{}
+	waiters := make([]*waiter, 3)
+	for i := range waiters {
+		w := newWaiter()
+		w.txn = pb.WaitTxn{TxnID: []byte{byte(i + 1)}}
+		require.Equal(t, int32(1), w.ref("test", nil))
+		events.addToLazyCheckDeadlockC(w)
+		waiters[i] = w
+	}
+
+	events.mu.Lock()
+	events.mu.orphanCursor = 2
+	events.mu.Unlock()
+	events.removeBlockedWaiter(waiters[0])
+
+	events.mu.RLock()
+	require.Equal(t, 1, events.mu.orphanCursor)
+	require.Equal(t, []*waiter{waiters[1], waiters[2]}, events.mu.blockedWaiters)
+	events.mu.RUnlock()
+
+	events.removeBlockedWaiter(waiters[2])
+	events.mu.RLock()
+	require.Zero(t, events.mu.orphanCursor)
+	require.Equal(t, []*waiter{waiters[1]}, events.mu.blockedWaiters)
+	events.mu.RUnlock()
+}
+
+func TestAdjustOrphanCursorAfterCompaction(t *testing.T) {
+	tests := []struct {
+		name                  string
+		cursor, removed, size int
+		want                  int
+	}{
+		{name: "prefix removal", cursor: 64, removed: 1, size: 99, want: 63},
+		{name: "remove at cursor", cursor: 64, removed: 0, size: 99, want: 64},
+		{name: "all scanned", cursor: 64, removed: 1, size: 63, want: 0},
+		{name: "empty", cursor: 0, removed: 0, size: 0, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, adjustOrphanCursor(tt.cursor, tt.removed, tt.size))
+		})
+	}
+}
+
 func TestWaiterEventsTimeoutDoesNotSendToFullOwnEventChannel(t *testing.T) {
 	logger := getLogger("")
 	events := &waiterEvents{
