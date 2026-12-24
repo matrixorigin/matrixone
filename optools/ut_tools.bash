@@ -16,7 +16,7 @@
 
 GO_UT_ANALYSIS_VERSION="v0.0.0-20250711025253-f31acb12d3b1"
 
-# make ut already owns native preparation. Its invocation-local indication is
+# When Make owns native preparation, its invocation-local indication is
 # accepted only with the existing source/platform/artifact provenance proof.
 # Direct script calls, archives, and stale artifacts keep the build fallback.
 function prepare_ut_native() {
@@ -335,12 +335,16 @@ function discover_ut_packages() {
     routing=$(python3 "${BASH_SOURCE[0]%/*}/ut_impact.py" "${TAGS:-}" "${embed}" "${base}" "$@") || return $?
     cluster_test_scope=""
     affected_scope=""
+    skip_native=0
+    tests_only=0
     while IFS=$'\t' read -r kind package; do
         [[ -n "${kind}" ]] || continue
         [[ -n "${package}" ]] || return 1
-        case "${kind}" in
-            cluster) cluster_test_scope+="${cluster_test_scope:+$'\n'}${package}" ;;
-            affected) affected_scope+="${affected_scope:+$'\n'}${package}" ;;
+        case "${kind}:${package}" in
+            skip:native) skip_native=1 ;;
+            skip:rotation) tests_only=1 ;;
+            cluster:*) cluster_test_scope+="${cluster_test_scope:+$'\n'}${package}" ;;
+            affected:*) affected_scope+="${affected_scope:+$'\n'}${package}" ;;
             *) return 1 ;;
         esac
     done <<< "${routing}"

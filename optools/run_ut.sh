@@ -659,6 +659,10 @@ function prepare_light_link_gate(){
         return 1
     fi
     (( UT_LINK_PARALLEL == 0 )) && return 0
+    # At most one test binary per package can link in each go test call.
+    # The two race modes run sequentially. Avoid wrapping every tool when
+    # even all selected packages together fit within the link budget.
+    if (( $# > 0 && $# <= UT_LINK_PARALLEL )); then return 0; fi
     local go_flags
     go_flags=$(go env GOFLAGS) || return 1
     if [[ "$(uname -s)" != Linux ]] || ! command -v flock >/dev/null ||
@@ -3452,6 +3456,9 @@ function select_race_rotation_packages(){
     local selected="" package line
     RACE_ROTATION_ALL=1
     RACE_ROTATION_PACKAGES=""
+    # When every selected package has a changed test, the bucket cannot
+    # add anything. Prebuilt packages still rotate individual test roots.
+    if [[ "${tests_only:-0}" == 1 ]]; then return 0; fi
     case "${UT_RACE_SCOPE}" in
         rotate) ;;
         all) return 0 ;;
@@ -4377,10 +4384,53 @@ function run_engine_stage(){
     return 0
 }
 
+function prepare_ut_dependencies(){
+    local selected=${1:-} skip_native=${2:-0} smoke=1
+    prepare_ut_python "${selected}" || return 1
+    # Only an accepted incremental plan can waive the independent wrapper
+    # check. Native inputs, the wrapper itself and unknown changes run full.
+    if [[ -n "${selected}" && "${MO_CL_CUDA:-0}" != 1 ]] &&
+        ! grep -Fqx 'github.com/matrixorigin/matrixone/pkg/vectorindex/usearchex' <<< "${selected}"; then
+        smoke=0
+        if (( skip_native )); then
+            # Do not inject the project's link flags into runtime/cgo or net.
+            CGO_CFLAGS=""
+            CGO_LDFLAGS=""
+            logger "INF" "Selected tests need no MatrixOne native libraries"
+            return 0
+        fi
+    fi
+    mark_ut_stage "build" "native CGo prerequisites" start
+    prepare_ut_native
+    local cgo_status=$?
+    mark_ut_stage "build" "native CGo prerequisites" finish "${cgo_status}"
+    if (( cgo_status != 0 )); then
+        return 1
+    fi
+
+    # Link a CGo package and run its search through the XCall SDK with the
+    # same deterministic CPU wrapper documented for local development. This
+    # catches drift between the native build and the wrapper before the full
+    # UT matrix obscures it among unrelated package output. GPU builds have a
+    # separate, explicit CUDA/cuVS link contract.
+    if [[ "${MO_CL_CUDA:-0}" != "1" ]] && (( smoke )); then
+        logger "INF" "Smoke test the deterministic CGo test wrapper"
+        mark_ut_stage "build" "CGo wrapper smoke test" start
+        if ! .agents/skills/mo-dev/scripts/mo-cgo-test \
+            -count=1 -timeout=120s ./pkg/vectorindex/usearchex; then
+            logger "ERR" "Deterministic CGo test wrapper smoke failed"
+            mark_ut_stage "build" "CGo wrapper smoke test" finish 1
+            return 1
+        fi
+        mark_ut_stage "build" "CGo wrapper smoke test" finish 0
+    fi
+    return 0
+}
+
 function prepare_ut_python(){
     # The light stage runs the Python adapter tests. The embedded stage runs
     # pkg/tests/upgrade, including worker-backed SQL tests.
-    if [[ -n "${full_cluster_scope:-}" ]] && ! grep -Eq '/pkg/(udf/python|tests/upgrade)$' <<< "${test_scope}"; then
+    if [[ -n "${1:-}" ]] && ! grep -Eq '/pkg/(udf/python|tests/upgrade)$' <<< "$1"; then
         return 0
     fi
     if should_run_ut_stage light || should_run_ut_stage embedded; then
@@ -4410,7 +4460,7 @@ function incremental_ut_base(){
 
 # Restrict the already validated partition atomically, before any warmup.
 function restrict_ut_packages(){
-    local selected=$1 group i
+    local selected=${affected_scope} group i
     [[ -n "${selected}" ]] || return 0
     local -a groups=() names=(light_test_scope hnsw_package serial_test_scope cluster_test_scope
                               resource_heavy_test_scope engine_test_scope plan_package)
@@ -4418,6 +4468,13 @@ function restrict_ut_packages(){
         groups+=("$(grep -Fxf <(printf '%s\n' "${selected}") <<< "${!group}")")
     done
     if ! validate_complete_partition "incremental UT package" "${selected}" "${groups[@]}"; then
+        # A test-only graph may omit unrelated cluster owners. Never
+        # expand that graph into a full run on a broken partition.
+        if [[ "${tests_only:-0}" == 1 ]]; then
+            logger "ERR" "Inconsistent test-only partition"
+            return 1
+        fi
+        affected_scope=""
         logger "WRN" "Incremental scope mismatch; keep the full UT plan"
         return 0
     fi
@@ -4554,7 +4611,7 @@ function run_tests(){
     fi
     mark_ut_stage "routing" "validate shard and package partition" finish 0
 
-    local test_scope
+    local test_scope skip_native=0 tests_only=0
     mark_ut_stage "discovery" "resolve UT package scope" start
     if ! test_scope=$(go list "${GO_LIST_FLAGS[@]}" ./...); then
         logger "ERR" "Failed to resolve the complete UT package scope"
@@ -4569,38 +4626,8 @@ function run_tests(){
         UT_TEST_STATUS=1
         return 0
     fi
-    # Top-level cgo owns the complete thirdparty + CGo generation and stages
-    # runtime libraries. A second standalone thirdparties invocation only
-    # repeats the no-op scan and obscures that ownership contract.
-    mark_ut_stage "build" "native CGo prerequisites" start
-    prepare_ut_native
-    local cgo_status=$?
-    mark_ut_stage "build" "native CGo prerequisites" finish "${cgo_status}"
-    if (( cgo_status != 0 )); then
-        UT_TEST_STATUS=1
-        return 0
-    fi
-
-    # Link a CGo package and run its search through the XCall SDK with the
-    # same deterministic CPU wrapper documented for local development. This
-    # catches drift between the native build and the wrapper before the full
-    # UT matrix obscures it among unrelated package output. GPU builds have a
-    # separate, explicit CUDA/cuVS link contract.
-    if [[ "${MO_CL_CUDA:-0}" != "1" ]]; then
-        logger "INF" "Smoke test the deterministic CGo test wrapper"
-        mark_ut_stage "build" "CGo wrapper smoke test" start
-        if ! .agents/skills/mo-dev/scripts/mo-cgo-test \
-            -count=1 -timeout=120s ./pkg/vectorindex/usearchex; then
-            logger "ERR" "Deterministic CGo test wrapper smoke failed"
-            mark_ut_stage "build" "CGo wrapper smoke test" finish 1
-            UT_TEST_STATUS=1
-            return 0
-        fi
-        mark_ut_stage "build" "CGo wrapper smoke test" finish 0
-    fi
-
     if [[ $SKIP_TESTS == 'race' ]]; then
-        prepare_ut_python || { UT_TEST_STATUS=1; return 0; }
+        prepare_ut_dependencies || { UT_TEST_STATUS=1; return 0; }
         logger "INF" "Run UT packages with parallelism ${UT_PARALLEL} and process-lifecycle cluster admission"
         run_ut_command "all" "all packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -count=1 -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" $test_scope
         UT_TEST_STATUS=$?
@@ -4791,11 +4818,11 @@ function run_tests(){
         select_race_rotation_packages ${light_test_scope} "${hnsw_package}" ${resource_heavy_test_scope} \
             ${serial_owners[@]+"${serial_owners[@]}"}
 
-        restrict_ut_packages "${affected_scope}"
-        prepare_ut_python || { UT_TEST_STATUS=1; return 0; }
+        restrict_ut_packages || { UT_TEST_STATUS=1; return 0; }
+        prepare_ut_dependencies "${affected_scope}" "${skip_native}" || { UT_TEST_STATUS=1; return 0; }
 
         if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
-            if ! prepare_light_link_gate; then
+            if ! prepare_light_link_gate ${light_test_scope} ${hnsw_package}; then
                 UT_TEST_STATUS=1
                 return 0
             fi

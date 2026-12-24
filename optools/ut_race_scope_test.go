@@ -740,7 +740,8 @@ func TestUTImpact(t *testing.T) {
 	write("c/c_test.go", "package c_test\nimport _ \"example.org/m/b\"")
 	write("d/d.go", "package d\nimport _ \"example.org/m/c\"")
 	write("d/d_test.go", "package d")
-	write("e/e_test.go", "//go:build !race\n\npackage e\nimport _ \"example.org/m/a\"")
+	write("native/n.go", "package native\nimport \"C\"")
+	write("e/e_test.go", "//go:build !race\n\npackage e\nimport (_ \"example.org/m/a\"; _ \"example.org/m/native\")")
 	write("e/e.go", "package e")
 	write("f/f_test.go", "//go:build race && matrixone_test\n\npackage f\nimport _ \"example.org/m/b\"")
 	write("f/f.go", "package f")
@@ -750,12 +751,12 @@ func TestUTImpact(t *testing.T) {
 		event := filepath.Join(root, ".git", "event.json")
 		write(".git/event.json", fmt.Sprintf(`{"pull_request":{"base":{"ref":"main"},"head":{"sha":"%s"}}}`, head))
 		if len(targets) == 0 {
-			targets = []string{"./..."}
+			targets = []string{"example.org/m/a", "example.org/m/b", "example.org/m/c", "example.org/m/d", "example.org/m/e", "example.org/m/f"}
 		}
 		args := append([]string{script, "matrixone_test", "example.org/m/embed", base}, targets...)
 		cmd := exec.Command("python3", args...)
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GOWORK=off", "GITHUB_EVENT_PATH="+event)
+		cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=1", "GITHUB_EVENT_PATH="+event)
 		out, err := cmd.CombinedOutput()
 		got := strings.ReplaceAll(strings.TrimSpace(string(out)), "affected\texample.org/m/", "")
 		if err != nil || (want == "" && !strings.HasPrefix(got, "UT impact unavailable:")) ||
@@ -765,13 +766,18 @@ func TestUTImpact(t *testing.T) {
 	}
 	write("a/a.go", "package a\nconst X = 1")
 	head := commit()
-	check("", base) // Stale event
-	check("a\nb\nc\ne\nf", head)
-	check("b\nc\nf", head, "./b", "./c", "./d", "./f") // a is an input but not a test target
+	check("", base)                                                  // Stale event
+	check("a\nb\nc\ne\nf", head)                                     // e needs a native dependency only without -race
+	check("skip\tnative\nb\nc\nf", head, "./b", "./c", "./d", "./f") // a is an input but not a test target
 	base = head
 	write("a/a_test.go", "package a\n// test helper changed")
 	head = commit()
-	check("a", head)
+	check("skip\tnative\nskip\trotation\na", head)
+	check("", head, "example.org/m/b") // the edited package is excluded
+	base = head
+	write("a/a_test.go", "package a\nimport _ \"example.org/m/native\"")
+	head = commit()
+	check("skip\trotation\na", head)
 	write("d/d.go", "package d\nconst Y = 1")
 	check("", head) // Dirty source outside the committed diff
 	base = commit()
@@ -794,7 +800,8 @@ function check() {
  local light_test_scope=$'a\nb' hnsw_package=h serial_test_scope=s cluster_test_scope=c
  local resource_heavy_test_scope=r engine_test_scope=e plan_package=p shard_engine=1 full_cluster_scope=""
  local test_scope=$'a\nb\nh\ns\nc\nr\ne\np'
- if [[ -n "$(incremental_ut_base)" ]]; then restrict_ut_packages "$selection"; fi
+ local affected_scope=$selection
+ if [[ -n "$(incremental_ut_base)" ]]; then restrict_ut_packages || exit 91; fi
  local result="$light_test_scope$hnsw_package$serial_test_scope$cluster_test_scope$resource_heavy_test_scope$engine_test_scope$plan_package:$shard_engine"
  [[ "${result//$'\n'/}" == "$1" ]] || { echo "got $result, expected $1"; exit 90; }
 }

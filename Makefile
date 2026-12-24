@@ -546,7 +546,15 @@ build-typecheck: build
 # Excluding frontend test cases temporarily
 # Argument SKIP_TEST to skip a specific go test
 .PHONY: ut
+# For an incremental run the test graph decides whether native code is
+# needed. Keep Make's shared cgo owner for multi-goal invocations.
 UT_PREREQUISITES := cgo
+ifeq ($(MAKECMDGOALS),ut)
+ifneq ($(filter 1,$(UT_INCREMENTAL))$(filter pull_request pull_request_target,$(GITHUB_EVENT_NAME)),)
+UT_PREREQUISITES :=
+endif
+endif
+UT_NATIVE_GENERATION := $(if $(filter cgo,$(UT_PREREQUISITES)),$(NATIVE_PROVENANCE_ACCELERATOR):$(NATIVE_PROVENANCE_OPTIMIZATION):$(NATIVE_PROVENANCE_SIMSIMD))
 # CI times config separately to monitor module-proxy health. Let that caller
 # attest that the exact checkout already passed config instead of verifying the
 # same package graph twice; direct developer invocations retain the prerequisite.
@@ -556,14 +564,14 @@ endif
 ut: $(UT_PREREQUISITES)
 	$(info [Unit testing])
 ifeq ($(UNAME_S),darwin)
-	@cd optools && UT_NATIVE_PREPARED="$(NATIVE_PROVENANCE_ACCELERATOR):$(NATIVE_PROVENANCE_OPTIMIZATION):$(NATIVE_PROVENANCE_SIMSIMD)" ./run_ut.sh UT $(SKIP_TEST)
+	@cd optools && UT_NATIVE_PREPARED="$(UT_NATIVE_GENERATION)" ./run_ut.sh UT $(SKIP_TEST)
 else
 	# The race suite is internally partitioned into light/HNSW, exclusive issues,
 	# embedded-cluster, heavy/engine, and plan stages. Keep the outer budget above
 	# the per-package timeout so an expanded main branch cannot be killed while a
 	# selected stage is still making progress. GNU timeout sends TERM first so
 	# run_ut.sh can preserve its checkpoint and active-case diagnostics.
-	@cd optools && UT_NATIVE_PREPARED="$(NATIVE_PROVENANCE_ACCELERATOR):$(NATIVE_PROVENANCE_OPTIMIZATION):$(NATIVE_PROVENANCE_SIMSIMD)" timeout --signal=TERM --kill-after=120s $(UT_HARD_TIMEOUT) ./run_ut.sh UT $(SKIP_TEST)
+	@cd optools && UT_NATIVE_PREPARED="$(UT_NATIVE_GENERATION)" timeout --signal=TERM --kill-after=120s $(UT_HARD_TIMEOUT) ./run_ut.sh UT $(SKIP_TEST)
 endif
 
 ###############################################################################

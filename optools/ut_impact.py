@@ -64,13 +64,14 @@ class PackageGraph:
         # Ask Go for direct edges only. Requesting .Deps materializes the
         # transitive dependency list separately for every test variant.
         args = ["go", "list", "-mod=readonly", "-buildvcs=false", "-tags", tags,
-                "-test", "-deps", "-json=ImportPath,Match,ForTest,Dir,GoFiles,CgoFiles,"
+                "-test", "-deps", "-json=ImportPath,Match,ForTest,Standard,Dir,GoFiles,CgoFiles,"
                 "TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports"]
         if race:
             args.append("-race")
         self.reverse = defaultdict(set)
         self.test_users = defaultdict(set)
         self.owners = {}
+        self.native = set()
         self.tests = set()
         self.targets = set()
         # Required discovery shares the job deadline. Only the optional
@@ -83,6 +84,10 @@ class PackageGraph:
             if node.get("ForTest"):
                 continue
             pkg = node["ImportPath"]
+            # Standard packages such as net use system libraries. External
+            # Cgo and runtime library loaders need the native environment.
+            if (node.get("CgoFiles") and not node.get("Standard")) or pkg == "github.com/ebitengine/purego":
+                self.native.add(pkg)
             for dep in node.get("Imports", ()):
                 self.reverse[dep].add(pkg)
             # A local dependency can affect tests even when the runner
@@ -125,7 +130,7 @@ class PackageGraph:
         return (direct & self.targets) | self.consumers(production)
 
 
-def affected(base, tags, targets, race):
+def verified_changes(base):
     event = os.environ.get("GITHUB_EVENT_PATH")
     if event:
         pr = json.loads(Path(event).read_text())["pull_request"]
@@ -137,28 +142,53 @@ def affected(base, tags, targets, race):
     if output("git", "status", "--porcelain", "--untracked-files=all", "--",
               "*.go", "go.mod", "go.sum"):
         raise ValueError("uncommitted Go inputs")
-    selected = race.affected(changed)
-    if any(not p.endswith("_test.go") for p in changed):
-        selected.update(PackageGraph(tags, targets, False).affected(changed))
-    if not selected.intersection(race.tests):
-        raise ValueError("no affected test package")
-    return selected
+    return changed
+
+
+def discover(tags, targets, embed, changed):
+    test_only = all(p.endswith("_test.go") for p in changed)
+    if test_only:
+        # Test files cannot be imported by another package. Ask Go only
+        # about their owners unless the pool needs its full root inventory.
+        dirs = sorted({"./" + os.path.dirname(p) for p in changed})
+        race = PackageGraph(tags, dirs, True)
+        selected = race.affected(changed)
+        if not selected.issubset(targets):
+            raise ValueError("test outside the UT inventory")
+        if race.consumers({embed}):
+            race = PackageGraph(tags, targets, True)
+        native = race.consumers(race.native)
+    else:
+        race = PackageGraph(tags, targets, True)
+        plain = PackageGraph(tags, targets, False)
+        selected = race.affected(changed) | plain.affected(changed)
+        native = race.consumers(race.native) | plain.consumers(plain.native)
+    if not selected or not selected.issubset(race.targets) or not selected.intersection(race.tests):
+        raise ValueError("no valid affected test scope")
+    return race, selected, bool(selected & native), test_only
 
 
 def main(tags, embed, base, *targets):
-    # Broken cluster discovery is fatal. A bad PR diff or an unavailable
-    # optional plain graph only disables pruning.
-    race = PackageGraph(tags, targets, True)
-    for pkg in sorted(race.consumers({embed}) & (race.tests | {embed})):
-        print("cluster", pkg, sep="\t")
+    # A bad diff or optional graph disables pruning. Full discovery errors
+    # must still fail the run, including during fallback.
+    race = None
     if base:
         try:
-            selected = affected(base, tags, targets, race)
+            race, selected, needs_native, test_only = discover(
+                tags, targets, embed, verified_changes(base))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print(f"UT impact unavailable: {error}. Keeping full UT plan.", file=sys.stderr)
-            return
+    if race is None:
+        race = PackageGraph(tags, targets, True)
+    else:
+        if not needs_native:
+            print("skip", "native", sep="\t")
+        if test_only:
+            print("skip", "rotation", sep="\t")
         for pkg in sorted(selected):
             print("affected", pkg, sep="\t")
+    for pkg in sorted(race.consumers({embed}) & (race.tests | {embed})):
+        print("cluster", pkg, sep="\t")
 
 
 if __name__ == "__main__":

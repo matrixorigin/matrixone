@@ -242,11 +242,10 @@ function prepare_python_udf_dependencies() { (( prepared += 1 )); return 0; }
 prepare_ut_python || exit 90
 [[ "$prepared" == "$WANT_PREPARE" ]] || exit 91
 if [[ "$SHARD" == all ]]; then
- full_cluster_scope=full
- test_scope=example/other prepare_ut_python || exit 92
+ prepare_ut_python example/other || exit 92
  [[ "$prepared" == 1 ]] || exit 93
- test_scope=example/pkg/udf/python prepare_ut_python || exit 94
- test_scope=example/pkg/tests/upgrade prepare_ut_python || exit 95
+ prepare_ut_python example/pkg/udf/python || exit 94
+ prepare_ut_python example/pkg/tests/upgrade || exit 95
  [[ "$prepared" == 3 ]] || exit 96
 fi
 echo "python preparation checked"`

@@ -131,8 +131,10 @@ only affected packages. The runner verifies the checked-out PR head and
 reuses the touched-test merge base. The [selector](../../optools/ut_impact.py)
 maps the committed diff to active Go files under the runner's build tags.
 
-- Test-only changes select their owners without another dependency query.
-  Production changes also select transitive importers in both normal
+- For test-only changes, query the changed directories first. All selected
+  whole packages are touched, so no package bucket calculation is needed.
+  If they use an embedded cluster, load the full inventory for root rotation.
+  Production changes select transitive importers in both normal
   and race builds. Internal and external test imports select their owner
   and stop there. Its production consumers do not depend on its tests.
 - The runner intersects the complete stage partition with this set and
@@ -140,9 +142,10 @@ maps the committed diff to active Go files under the runner's build tags.
   records discovery checkpoints and counts. `ut-report/ut-packages.txt` lists the
   selected packages, including compile-only packages.
 - Missing history, dirty Go inputs, deleted files, build constraint changes,
-  unknown inputs, unavailable plain graphs and empty or inconsistent plans keep the full
-  suite. A failed test still fails the run. This models static imports.
-  Nightly full runs also exercise runtime-only relationships.
+  unknown inputs, unavailable plain graphs and empty selections keep the full
+  suite. A broken partition cannot expand a partial cluster inventory into
+  a full run. It fails before execution. Nightly full runs exercise runtime-only
+  relationships outside the static import graph.
 
 Use `UT_INCREMENTAL=0 make ut` to force the original suite. For a local
 committed change use `UT_INCREMENTAL=1 UT_RACE_TOUCHED_BASE=origin/main make ut`.
@@ -151,9 +154,17 @@ keep their original scopes. Coverage runs independently.
 
 Go reuses its build and module caches. Direct test commands use `-count=1`
 and prebuilt binaries execute afresh. No test result or impact plan is
-shared across runs. Native preparation and smoke tests still run. The UT
-runner only prepares Python UDF dependencies for an incremental set containing
-the adapter or upgrade tests. CI setup outside the runner is separate.
+shared across runs. When the entire light wave fits in the link budget,
+the runner avoids wrapping compiler invocations with the link gate.
+
+A standalone PR invocation defers native preparation to the runner. On CPU,
+an accepted incremental plan builds native dependencies for nonstandard Cgo
+or purego consumers. It runs the independent wrapper smoke test when its
+target (`pkg/vectorindex/usearchex`) is affected. Full runs retain both checks,
+including changes to native inputs, the wrapper and build scripts. Multi-goal
+Make invocations keep the shared CGo prerequisite. The runner only prepares
+Python UDF dependencies for an incremental set containing the adapter or
+upgrade tests. CI setup outside the runner is separate.
 
 For batching, the compiled binary supplies the runnable inventory. Each selected
 Test/Fuzz/Example root appears once; its subtests, fuzz seeds and internal stress
