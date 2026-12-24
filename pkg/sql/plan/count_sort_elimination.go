@@ -467,7 +467,13 @@ func (builder *QueryBuilder) leftJoinPruneIsEffectClosed(join *plan.Node) bool {
 		!countSortPrunableExprListsAreTotal(join) {
 		return false
 	}
-	stack := []int32{join.Children[1]}
+	return builder.prunableSubtreeIsEffectClosed(join.Children[1])
+}
+
+// prunableSubtreeIsEffectClosed proves that no node of the subtree rooted at
+// rootID loses an effect or a diagnostic when the whole subtree is discarded.
+func (builder *QueryBuilder) prunableSubtreeIsEffectClosed(rootID int32) bool {
+	stack := []int32{rootID}
 	for len(stack) > 0 {
 		node := builder.qry.Nodes[stack[len(stack)-1]]
 		stack = stack[:len(stack)-1]
