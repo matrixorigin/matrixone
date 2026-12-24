@@ -490,6 +490,12 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		}
 
 		start := time.Now()
+		if scan, ok := shuffle.GetChildren(0).(colexec.SkippedGroupKeys); ok {
+			if keys := scan.TakeSkippedGroupKeys(); keys != nil {
+				shuffle.countSkippedGroups(keys)
+				keys.Free(keys.MPool())
+			}
+		}
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
@@ -917,6 +923,48 @@ func (shuffle *Shuffle) takeLockWait() time.Duration {
 	wait := shuffle.ctr.lockWait
 	shuffle.ctr.lockWait = 0
 	return wait
+}
+
+var _ colexec.SkippedGroupCounter = (*Shuffle)(nil)
+
+// TakeSkippedGroups implements colexec.SkippedGroupCounter for the bucket of this
+// consumer.
+func (shuffle *Shuffle) TakeSkippedGroups() int64 {
+	pool := shuffle.ctr.shufflePool
+	if pool == nil || int(shuffle.CurrentShuffleIdx) >= len(pool.skippedGroups) {
+		return 0
+	}
+	// Mostly there is nothing: do not write to a shared cache line then.
+	if skipped := &pool.skippedGroups[shuffle.CurrentShuffleIdx]; skipped.Load() != 0 {
+		return skipped.Swap(0)
+	}
+	return 0
+}
+
+// countSkippedGroups counts the groups that the scan dropped for the buckets
+// they belong to. It routes their keys as it routes rows, and it runs before
+// the rows of their batch are published: with a row, a bucket's consumer can
+// also take the count of all groups dropped before it.
+func (shuffle *Shuffle) countSkippedGroups(keys *vector.Vector) {
+	if keys.Length() == 0 {
+		return
+	}
+	partition := bucketSelections{sels: shuffle.clearSels()}
+	if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
+		rangeShuffleVec(shuffle, &partition, keys)
+	} else {
+		getShuffledSelsByHashWithoutNull(shuffle, keys, &partition)
+	}
+	counts := shuffle.ctr.shufflePool.skippedGroups
+	if !partition.mixed {
+		counts[partition.first].Add(int64(keys.Length()))
+		return
+	}
+	for bucket, sels := range partition.sels {
+		if len(sels) > 0 {
+			counts[bucket].Add(int64(len(sels)))
+		}
+	}
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {

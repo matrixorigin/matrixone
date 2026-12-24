@@ -1337,7 +1337,8 @@ type BindContext struct {
 
 	projectColByAst map[string]int32
 
-	projectByAst []SelectField
+	projectByAst          []SelectField
+	groupedAnyValueHaving bool
 	// graphOutputColumns keeps the natural name of a rewritten projection
 	// by position after star expansion. An empty entry denotes an expression
 	// that was anonymous before it was rewritten to a slot.
