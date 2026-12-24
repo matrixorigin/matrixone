@@ -286,9 +286,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			if ctr.naLeftList && ctr.buildHasNullKey {
 				// x NOT IN (list) is never TRUE when the list has a NULL key
 				// (buildHasNullKey covers the whole build, spilled or not).
-				// The probe input is still read, as main reads it, so that its
-				// errors surface and a recursive probe's round markers pass;
-				// no row is emitted. A spilled build has read it already.
+				// The probe input is still read and its join keys evaluated, as
+				// main does, so that their errors surface and a recursive
+				// probe's round markers pass; no row is emitted. A spilled
+				// build has read it already.
 				if ctr.spillEngine != nil {
 					hashJoin.decideProbe(true)
 					ctr.state = End
@@ -334,6 +335,13 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 					return result, nil
 				}
 				if ctr.naDrain {
+					// Evaluate the join keys as the probe would, so that their
+					// errors surface; no lookup, no output.
+					if !bat.IsEmpty() && !bat.IsListHasRowMark() {
+						if err = ctr.evalJoinCondition(bat, proc); err != nil {
+							return result, err
+						}
+					}
 					continue
 				}
 

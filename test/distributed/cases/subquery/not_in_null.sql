@@ -136,6 +136,28 @@ select k from oo where k not in (select bb.k from a left join bb on a.id = bb.id
 create table e1k (id bigint not null);
 insert into e1k select result from generate_series(1, 1000) g;
 select count(*) from (select id from e1k where id * 9223372036854775807 > 0 limit 1000) o where id not in (select max(k) from b where k < 0);
+-- ... nor an error of the join key itself.
+create table ex1 (id bigint not null);
+create table ey1 (k bigint not null);
+insert into ex1 values (1),(2);
+insert into ey1 values (1);
+select count(*) from (select id * 9223372036854775807 as v from ex1) o where v not in (select max(k) from ey1 where k < 0);
+select count(*) from (select id * 9223372036854775807 as v from ex1 limit 2) o where v not in (select max(k) from ey1 where k < 0);
+-- A domain the planner chose but the compiler did not bind (a TP query, a
+-- prepared statement) leaves the join null-aware.
+create table pa (id int not null);
+create table pb (id int not null, k int not null);
+create table pc (k int not null);
+insert into pa select result from generate_series(1, 1000) g;
+insert into pb select result, result from generate_series(1, 500) g;
+insert into pc select 2000 + result from generate_series(1, 4000) g;
+-- @ignore:6,7,8
+analyze table pa, pb, pc;
+select count(*) from pa left join pb on pa.id = pb.id where pb.k not in (select k from pc);
+prepare pst from 'select count(*) from pa left join pb on pa.id = pb.id where pb.k not in (select k from pc)';
+execute pst;
+execute pst;
+deallocate prepare pst;
 -- In a recursive CTE.
 with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k < 0)) select * from r order by i;
 with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k = 1)) select * from r order by i;

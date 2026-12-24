@@ -143,19 +143,3 @@ func (builder *QueryBuilder) clearOuterFactUnderListFilter(nodeID int32) {
 		}
 	}
 }
-
-// clearOuterFactUnderJoinDomains does what clearOuterFactUnderListFilter
-// does for the join-build domains finally chosen: a domain whose source is a
-// null-aware RIGHT ANTI join filters its list by the outer keys. Candidate
-// generation stays read-only.
-func (builder *QueryBuilder) clearOuterFactUnderJoinDomains(domains []*plan.LocalRuntimeFilterDomain) {
-	for _, domain := range domains {
-		id := domain.GetSourceScanNodeId()
-		if id < 0 || int(id) >= len(builder.qry.Nodes) {
-			continue
-		}
-		if node := builder.qry.Nodes[id]; node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI && node.IsRightJoin {
-			node.NullAwareOuter = false
-		}
-	}
-}
