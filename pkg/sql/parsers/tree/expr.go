@@ -265,6 +265,7 @@ const (
 	ANY
 	SOME
 	ALL
+	MEMBER_OF
 )
 
 func (op ComparisonOp) ToString() string {
@@ -309,6 +310,8 @@ func (op ComparisonOp) ToString() string {
 		return "ilike"
 	case NOT_ILIKE:
 		return "not ilike"
+	case MEMBER_OF:
+		return "member of"
 	default:
 		return "Unknown ComparisonExprOperator"
 	}
@@ -340,6 +343,12 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		}
 	}
 	ctx.WriteString(op)
+	if node.Op == MEMBER_OF {
+		ctx.WriteString(" (")
+		ctx.PrintExpr(node, node.Right, false)
+		ctx.WriteByte(')')
+		return
+	}
 	ctx.WriteByte(' ')
 
 	if node.SubOp != ComparisonOp(0) {

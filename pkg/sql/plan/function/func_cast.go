@@ -9092,7 +9092,7 @@ func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.Functi
 func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[types.Varlena],
 	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
 	kind := source.GetSourceVector().GetPrepareParamKind()
-	if kind > vector.PrepareParamTemporal {
+	if kind > vector.PrepareParamTemporal && !kind.IsTemporal() {
 		return moerr.NewInternalErrorNoCtxf("unsupported prepared YEAR input kind %d", kind)
 	}
 	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())

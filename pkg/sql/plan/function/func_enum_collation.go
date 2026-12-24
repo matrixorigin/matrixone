@@ -119,7 +119,7 @@ func parseEnumParamNumber(input string, kind vector.PrepareParamKind) (enumParam
 		return enumParamNumber{integer: value}, err
 	}
 	if kind == vector.PrepareParamFloat || kind == vector.PrepareParamFloat32 || kind == vector.PrepareParamDecimal {
-		if kind == vector.PrepareParamDecimal && !validEnumDecimalParameter(input) {
+		if kind == vector.PrepareParamDecimal && !validDecimalParameter(input) {
 			return enumParamNumber{}, moerr.NewInvalidInputNoCtx("invalid numeric ENUM comparison parameter")
 		}
 		v, err := parsePreparedFloat(input, kind)
@@ -174,7 +174,7 @@ func parseEnumParamNumber(input string, kind vector.PrepareParamKind) (enumParam
 
 // DECIMAL parameters are text on the wire. Validate decimal syntax before
 // ParseFloat so Go-specific numeric forms cannot change SQL semantics.
-func validEnumDecimalParameter(s string) bool {
+func validDecimalParameter(s string) bool {
 	i := 0
 	if i < len(s) && (s[i] == '-' || s[i] == '+') {
 		i++
