@@ -79,6 +79,8 @@ select mo_ctl('dn','globalcheckpoint','') like '%OK%' as succeeded;
 select mo_ctl('dn','diskcleaner','force_gc') like '%OK%' as succeeded;
 restore database ga from pitr pp_ga '{{i31918_ga_original}}';
 select count(*) as n, max(id) as last_id from ga.t;
+-- @regex("database +¦ +sys +¦ +ga +¦ +t +¦ +.*'source_name':'pp_ga'.*'source_name':'pp_ga'.*",true)
+show recovery_window for database ga;
 drop pitr pp_ga;
 drop database ga;
 
@@ -111,6 +113,8 @@ restore database old31918_db table t from pitr old31918 '{{i31918_table_old}}';
 select id from old31918_db.t;
 restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
 select id, z from old31918_db.t;
+-- @regex("table +¦ +sys +¦ +old31918_db +¦ +t +¦ +.*'source_name':'old31918'.*'source_name':'old31918'.*",true)
+show recovery_window for table old31918_db t;
 drop pitr old31918;
 drop database old31918_db;
 

@@ -129,6 +129,9 @@ restore database ga from pitr pp_ga '{{i31918_ga_original}}';
 select count(*) as n, max(id) as last_id from ga.t;
 n    last_id
 20000    20000
+show recovery_window for database ga;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+database    sys    ga    t    .*'source_name':'pp_ga'.*'source_name':'pp_ga'.*
 drop pitr pp_ga;
 drop database ga;
 drop pitr if exists old31918;
@@ -171,6 +174,9 @@ restore database old31918_db table t from pitr old31918 '{{i31918_table_new}}';
 select id, z from old31918_db.t;
 id    z
 23    1
+show recovery_window for table old31918_db t;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+table    sys    old31918_db    t    .*'source_name':'old31918'.*'source_name':'old31918'.*
 drop pitr old31918;
 drop database old31918_db;
 drop pitr if exists p_part31918;
