@@ -1889,9 +1889,6 @@ type DefaultVal struct {
 
 func (node *DefaultVal) Format(ctx *FmtCtx) {
 	ctx.WriteString("default")
-	if node.Expr != nil {
-		node.Expr.Format(ctx)
-	}
 }
 
 // Accept implements NodeChecker interface
@@ -1900,12 +1897,6 @@ func (node *DefaultVal) Accept(v Visitor) (Expr, bool) {
 	if skipChildren {
 		return v.Exit(newNode)
 	}
-	node = newNode.(*DefaultVal)
-	tmpNode, ok := node.Expr.Accept(v)
-	if !ok {
-		return node, false
-	}
-	node.Expr = tmpNode
 	return v.Exit(node)
 }
 
@@ -1913,6 +1904,48 @@ func NewDefaultVal(e Expr) *DefaultVal {
 	return &DefaultVal{
 		Expr: e,
 	}
+}
+
+// DefaultFunc represents the DEFAULT(col_name) SQL function expression.
+type DefaultFunc struct {
+	exprImpl
+	Col *UnresolvedName
+}
+
+func NewDefaultFunc(col *UnresolvedName) *DefaultFunc {
+	return &DefaultFunc{
+		Col: col,
+	}
+}
+
+func (node *DefaultFunc) Format(ctx *FmtCtx) {
+	ctx.WriteString("default(")
+	if node.Col != nil {
+		quoted := ctx.quoteIdentifier
+		ctx.quoteIdentifier = true
+		node.Col.Format(ctx)
+		ctx.quoteIdentifier = quoted
+	}
+	ctx.WriteByte(')')
+}
+
+// Accept implements NodeChecker interface
+func (node *DefaultFunc) Accept(v Visitor) (Expr, bool) {
+	newNode, skipChildren := v.Enter(node)
+	if skipChildren {
+		return v.Exit(newNode)
+	}
+	node = newNode.(*DefaultFunc)
+	if node.Col != nil {
+		tmpNode, ok := node.Col.Accept(v)
+		if !ok {
+			return node, false
+		}
+		if col, ok := tmpNode.(*UnresolvedName); ok {
+			node.Col = col
+		}
+	}
+	return v.Exit(node)
 }
 
 type UpdateVal struct {
