@@ -90,15 +90,7 @@ class AsyncMoCtlManager:
 
             # Parse the JSON result
             result_str = result.rows[0][0]
-            parsed_result = _decode_moctl_result(result_str, MoCtlError)
-
-            # Check for errors in the result
-            if "result" in parsed_result and parsed_result["result"]:
-                first_result = parsed_result["result"][0]
-                if "returnStr" in first_result and first_result["returnStr"] != "OK":
-                    raise MoCtlError(f"mo_ctl operation failed: {first_result['returnStr']}")
-
-            return parsed_result
+            return _decode_moctl_result(result_str)
 
         except MoCtlError:
             raise

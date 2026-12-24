@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
-from matrixone.exceptions import AccountError
+from .exceptions import AccountError, metadata_readback
 from ._sql_literals import identifier_parts, sql_identifier
 from ._utils import rows_from_result
 
@@ -108,6 +108,7 @@ class Grant:
     object_type: Optional[str] = None
     object_name: Optional[str] = None
     user: Optional[str] = None
+    grant_option: bool = False
 
     def __str__(self) -> str:
         return f"Grant(privilege='{self.privilege}', object='{self.object_name}', user='{self.user}')"
@@ -401,10 +402,10 @@ class AccountManager(BaseAccountManager):
         try:
             sql = self._build_create_account_sql(account_name, admin_name, password, comment)
             self._get_executor().execute(sql)
-            return self.get_account(account_name)
-
         except Exception as e:
             raise AccountError(f"Failed to create account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"create account '{account_name}'"):
+            return self.get_account(account_name)
 
     def drop_account(self, account_name: str, if_exists: bool = False) -> None:
         """
@@ -447,10 +448,10 @@ class AccountManager(BaseAccountManager):
             sql = " ".join(sql_parts)
             self._get_executor().execute(sql)
 
-            return self.get_account(account_name)
-
         except Exception as e:
             raise AccountError(f"Failed to alter account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"alter account '{account_name}'"):
+            return self.get_account(account_name)
 
     def get_account(self, account_name: str) -> Account:
         """Get account by name"""
@@ -497,6 +498,9 @@ class AccountManager(BaseAccountManager):
             sql = self._build_create_user_sql(user_name, password, comment)
             self._get_executor().execute(sql)
 
+        except Exception as e:
+            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
+        with metadata_readback(AccountError, f"create user '{user_name}'"):
             # Get current account by executing SHOW ACCOUNTS
             show_sql = self._show_accounts_sql()
             result = self._get_executor().execute(show_sql)
@@ -507,13 +511,8 @@ class AccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",  # Default host
                 account=current_account,
-                created_time=datetime.now(),
-                status="ACTIVE",
                 comment=comment,
             )
-
-        except Exception as e:
-            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
 
     def drop_user(self, user_name: str, if_exists: bool = False) -> None:
         """
@@ -574,9 +573,6 @@ class AccountManager(BaseAccountManager):
             if has_operations:
                 sql = " ".join(sql_parts)
                 self._get_executor().execute(sql)
-            else:
-                # If no operations, just return current user info
-                pass
 
             # Return updated user info
             current_account = self._get_current_account()
@@ -584,10 +580,8 @@ class AccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",  # Default host
                 account=current_account,
-                created_time=datetime.now(),
-                status="LOCKED" if lock else "ACTIVE",
+                status=None if lock is None else ("LOCKED" if lock else "ACTIVE"),
                 comment=comment,
-                locked_time=datetime.now() if lock else None,
                 locked_reason=lock_reason,
             )
 
@@ -618,9 +612,6 @@ class AccountManager(BaseAccountManager):
                 name=username,
                 host=host,
                 account=current_account,
-                created_time=None,
-                status="ACTIVE",
-                comment=None,
                 locked_time=None,
                 locked_reason=None,
             )
@@ -666,10 +657,10 @@ class AccountManager(BaseAccountManager):
             sql = f"CREATE ROLE {self._client._escape_identifier(role_name)}"
             self._get_executor().execute(sql)
 
-            return self.get_role(role_name)
-
         except Exception as e:
             raise AccountError(f"Failed to create role '{role_name}': {e}") from e
+        with metadata_readback(AccountError, f"create role '{role_name}'"):
+            return self.get_role(role_name)
 
     def drop_role(self, role_name: str, if_exists: bool = False) -> None:
         """
@@ -827,13 +818,10 @@ class AccountManager(BaseAccountManager):
     # Helper methods
     def _get_current_account(self) -> str:
         """Get current account name"""
-        try:
-            # Try to get account from connection context
-            # This is a simplified approach - in practice, you might need to
-            # parse the connection string or use other methods
-            return "sys"  # Default account
-        except Exception:
-            return "sys"
+        info = self._client.get_login_info()
+        if isinstance(info, dict) and info.get("account"):
+            return info["account"]
+        return "sys"  # Unqualified logins use the default account.
 
     def _row_to_account(self, row: tuple, columns=None) -> Account:
         """Convert database row to Account object"""
@@ -850,27 +838,23 @@ class AccountManager(BaseAccountManager):
 
     def _parse_grant_statement(self, grant_statement: str) -> Grant:
         """Parse grant statement to extract components"""
-        # Example: "GRANT create account ON account  `root`@`localhost`"
-        try:
-            # Simple parsing - can be enhanced
-            parts = grant_statement.split()
-            privilege = parts[1] if len(parts) > 1 else None
-            object_type = parts[3] if len(parts) > 3 else None
-            object_name = parts[4] if len(parts) > 4 else None
-
-            # Extract user from the end
-            user_match = re.search(r"`([^`]+)`@`([^`]+)`", grant_statement)
-            user = f"{user_match.group(1)}@{user_match.group(2)}" if user_match else None
-
-            return Grant(
-                grant_statement=grant_statement,
-                privilege=privilege,
-                object_type=object_type,
-                object_name=object_name,
-                user=user,
-            )
-        except Exception:
-            return Grant(grant_statement=grant_statement)
+        raw = Grant(grant_statement=grant_statement)
+        match = re.fullmatch(
+            r"\s*GRANT\s+([\w ]+?)\s+ON\s+(account|database|table|function|procedure)\s+"
+            r"(\S+)\s+TO\s+(.+?)(\s+WITH\s+GRANT\s+OPTION)?\s*;?\s*",
+            grant_statement,
+            re.I,
+        )
+        if not match:
+            return raw
+        privilege, kind, target, principals, option = match.groups()
+        identifier = r"(?:`[^`]+`|'[^']+'|[\w%.-]+)"
+        principal = rf"{identifier}(?:@{identifier})?"
+        if not re.fullmatch(rf"{principal}(?:\s*,\s*{principal})*", principals):
+            return raw
+        return Grant(
+            grant_statement, privilege, kind, target, principals.replace("`", "").replace("'", ""), bool(option)
+        )
 
 
 class AsyncAccountManager(BaseAccountManager):
@@ -904,10 +888,10 @@ class AsyncAccountManager(BaseAccountManager):
         try:
             sql = self._build_create_account_sql(account_name, admin_name, password, comment)
             await self._get_executor().execute(sql)
-            return await self.get_account(account_name)
-
         except Exception as e:
-            raise AccountError(f"Failed to create account '{account_name}': {e}")
+            raise AccountError(f"Failed to create account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"create account '{account_name}'"):
+            return await self.get_account(account_name)
 
     async def drop_account(self, account_name: str, if_exists: bool = False) -> None:
         """Drop account asynchronously"""
@@ -942,6 +926,9 @@ class AsyncAccountManager(BaseAccountManager):
             sql = self._build_create_user_sql(user_name, password, comment)
             await self._get_executor().execute(sql)
 
+        except Exception as e:
+            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
+        with metadata_readback(AccountError, f"create user '{user_name}'"):
             # Get current account by executing SHOW ACCOUNTS
             show_sql = self._show_accounts_sql()
             result = await self._get_executor().execute(show_sql)
@@ -952,13 +939,8 @@ class AsyncAccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",
                 account=current_account,
-                created_time=datetime.now(),
-                status="ACTIVE",
                 comment=comment,
             )
-
-        except Exception as e:
-            raise AccountError(f"Failed to create user '{user_name}': {e}")
 
     async def drop_user(self, user_name: str, if_exists: bool = False) -> None:
         """Drop a user through the owning asynchronous client or session."""
