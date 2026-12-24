@@ -302,6 +302,24 @@ select @into_variable + 0 as into_value;
 -- A HEX seconds value retains integral TIME precision across the guard.
 select cast(maketime(1, 1, issue_32869_hex(4)) as varchar) as direct_time,
        cast(maketime(1, 1, issue_32869_hex((select d from inner_rows where d = 4))) as varchar) as guarded_time;
+-- DECIMAL assignment must use the magnitude before applying the destination scale.
+create table issue_32869_decimal_results(id int primary key, v decimal(8,2));
+insert into issue_32869_decimal_results select 1, issue_32869_hex(4);
+insert into issue_32869_decimal_results select 2, issue_32869_hex((select d from inner_rows where d = 4));
+select * from issue_32869_decimal_results order by id;
+-- @regex("Subquery returns more than 1 row", true)
+insert into issue_32869_decimal_results select 3, issue_32869_hex((select d from inner_rows));
+update issue_32869_decimal_results set v = 0;
+update issue_32869_decimal_results set v = issue_32869_hex((select d from inner_rows where d = 4)) where id = 1;
+insert into issue_32869_decimal_results values (2, 0) on duplicate key update v = issue_32869_hex((select d from inner_rows where d = 4));
+-- @regex("Subquery returns more than 1 row", true)
+update issue_32869_decimal_results set v = issue_32869_hex((select d from inner_rows)) where id = 1;
+create sequence issue_32869_decimal_seq start with 1;
+insert into issue_32869_decimal_results select 3, issue_32869_hex(nextval('issue_32869_decimal_seq'));
+select * from issue_32869_decimal_results order by id;
+select nextval('issue_32869_decimal_seq') as after_assignment;
+drop sequence issue_32869_decimal_seq;
+drop table issue_32869_decimal_results;
 prepare issue_32869_set_lazy from 'set @answer = case when exists(select 1 from outer_rows) then 7 else (select (select o.a from inner_rows i where i.d > o.a limit 0) from outer_rows o) end';
 execute issue_32869_set_lazy;
 select @answer;
