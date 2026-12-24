@@ -142,6 +142,17 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "0.0626", converted)
 			require.Equal(t, "1.0000", chained)
 			require.Equal(t, "0.0313", standalone)
+			// FLOOR, CEIL, ROUND and TRUNCATE round the working quotient, so
+			// the projection agrees with the comparison.
+			var floor, floorZero, floorControl, ceil, rounded2048, truncated string
+			row = conn.QueryRowContext(ctx, "select floor(32767/32768), floor(32767/32768) = 0, floor(32766/32768), ceil(-32767/32768), round(1/2048, 3), truncate(32767/32768, 2)")
+			require.NoError(t, row.Scan(&floor, &floorZero, &floorControl, &ceil, &rounded2048, &truncated))
+			require.Equal(t, "0", floor)
+			require.Equal(t, "1", floorZero)
+			require.Equal(t, "0", floorControl)
+			require.Equal(t, "0", ceil)
+			require.Equal(t, "0.000", rounded2048)
+			require.Equal(t, "0.9900", truncated)
 		})
 		t.Run("precision limits", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=30")

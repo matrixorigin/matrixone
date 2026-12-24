@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -85,5 +86,84 @@ func TestIntegerLiteralDivisionRoundsAtOutputScale(t *testing.T) {
 			actual := types.Decimal128{B0_63: uint64(dec.A), B64_127: uint64(dec.B)}
 			require.Equal(t, tc.want, actual.Format(tc.scale))
 		})
+	}
+}
+
+// Functions that round or truncate on their own must see the working quotient,
+// not the value already rounded at div_precision_increment. Expected values
+// match MySQL 8.0.45. TRUNCATE keeps its operand scale in MatrixOne, so only
+// its value is compared with MySQL (0.99, -0.99).
+func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
+	for _, tc := range []struct {
+		scale int64
+		sql   string
+		want  string
+	}{
+		{4, "select floor(32767/32768)", "0"},
+		{4, "select floor(32766/32768)", "0"},
+		{4, "select floor(-1/32768)", "-1"},
+		{4, "select ceil(1/32768)", "1"},
+		{4, "select ceiling(-32767/32768)", "0"},
+		{4, "select floor(1/3*3)", "0"},
+		{4, "select floor(1/32768 + 32767/32768)", "0"},
+		{4, "select floor(cast(32767/32768 as decimal(10,2)))", "1"},
+		{4, "select abs(floor(32767/32768))", "0"},
+		{4, "select floor(32767/32768) + 0", "0"},
+		{4, "select floor(1/3) + 1/3", "0.3333"},
+		{4, "select ceil(2/3) * (1/3)", "0.3333"},
+		{4, "select round(32767/32768)", "1"},
+		{4, "select round(1/2048, 3)", "0.000"},
+		{4, "select round(-1/2048, 3)", "0.000"},
+		{4, "select round(1/3, 2)", "0.33"},
+		{4, "select round(1/3, 6)", "0.3333"},
+		{4, "select round(2/3, 6)", "0.6667"},
+		{4, "select round(1/3, 10)", "0.3333"},
+		{4, "select round(1/3*3, 4)", "1.0000"},
+		{4, "select truncate(32767/32768, 2)", "0.9900"},
+		{4, "select truncate(-32767/32768, 2)", "-0.9900"},
+		{4, "select truncate(1/3, 6)", "0.3333"},
+		{0, "select floor(1/2)", "0"},
+		{0, "select ceil(1/2)", "0"},
+		{0, "select round(1/3, 2)", "0"},
+		{12, "select floor(999999999999/1000000000000)", "0"},
+		{12, "select round(1/3, 11)", "0.33333333333"},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.sql, tc.scale), func(t *testing.T) {
+			ctx := NewMockCompilerContext(true)
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "div_precision_increment" && system && !global {
+					return tc.scale, nil
+				}
+				return (&MockCompilerContext{}).ResolveVariable(name, system, global)
+			}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			builder := &QueryBuilder{compCtx: ctx}
+			binder := NewDefaultBinder(t.Context(), builder, NewBindContext(builder, nil), planpb.Type{}, nil)
+			bound, err := binder.BindExpr(expr, 0, false)
+			require.NoError(t, err)
+			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, ctx.GetProcess(), false, true)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, formatFoldedNumeric(t, folded))
+		})
+	}
+}
+
+func formatFoldedNumeric(t *testing.T, e *planpb.Expr) string {
+	t.Helper()
+	lit := e.GetLit()
+	require.NotNil(t, lit, "expression was not folded: %v", e)
+	switch v := lit.Value.(type) {
+	case *planpb.Literal_Decimal128Val:
+		return types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}.Format(e.Typ.Scale)
+	case *planpb.Literal_Decimal64Val:
+		return types.Decimal64(v.Decimal64Val.A).Format(e.Typ.Scale)
+	case *planpb.Literal_I64Val:
+		return fmt.Sprint(v.I64Val)
+	default:
+		t.Fatalf("unexpected literal %T", lit.Value)
+		return ""
 	}
 }

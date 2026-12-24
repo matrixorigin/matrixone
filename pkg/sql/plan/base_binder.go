@@ -3114,8 +3114,11 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	// Keep working precision through the entire arithmetic expression. Its
 	// ordinary type is propagated separately, before folding can erase the
 	// operands. Comparisons and explicit decimal casts own their conversion.
+	// FLOOR, CEIL, ROUND and TRUNCATE apply their own rounding, so they also
+	// consume the working quotient and only cap the displayed scale.
 	switch name {
-	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs":
+	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs",
+		"floor", "ceil", "ceiling", "round", "truncate":
 		if !b.division.consume && !b.division.project {
 			b.division.project = true
 			defer func() { b.division = divisionContext{} }()
@@ -3141,6 +3144,10 @@ func (b *baseBinder) arithmeticDisplayType(name string, args []*Expr) (Type, boo
 		return Type{}, false
 	}
 	left, leftChanged := b.division.display[args[0]]
+	if isDecimalRoundingFunction(name) {
+		// The digits argument does not contribute to the display scale.
+		return left, leftChanged
+	}
 	if len(args) == 1 {
 		return left, leftChanged && (name == "abs" || name == "unary_plus" || name == "unary_minus")
 	}
@@ -3159,6 +3166,14 @@ func (b *baseBinder) arithmeticDisplayType(name string, args []*Expr) (Type, boo
 	}
 	_, _, display, ok := function.ResolveNumericBinaryTypes(name, makeTypeByPlan2Type(left), makeTypeByPlan2Type(right), nil)
 	return makePlan2Type(&display), ok && display.Oid.IsDecimal()
+}
+
+func isDecimalRoundingFunction(name string) bool {
+	switch name {
+	case "floor", "ceil", "ceiling", "round", "truncate":
+		return true
+	}
+	return false
 }
 
 func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedLeft(name string, astArgs []tree.Expr, depth int32, repeatedLeft bool) (*plan.Expr, error) {
@@ -3473,6 +3488,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 		display, hasDisplay := b.arithmeticDisplayType(name, args)
 		e, err := b.bindFunction(name, args)
 		if err == nil {
+			if hasDisplay && types.T(e.Typ.Id).IsDecimal() && isDecimalRoundingFunction(name) {
+				// Keep the function's own result scale unless it exceeds
+				// the scale the rounded operand would have displayed.
+				scale := min(e.Typ.Scale, display.Scale)
+				display = e.Typ
+				display.Scale = scale
+			}
 			if hasDisplay && types.T(e.Typ.Id).IsDecimal() && e.Typ.Scale != display.Scale {
 				b.division.display[e] = display
 			}
