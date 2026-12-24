@@ -164,7 +164,7 @@ func installBackExecStatsInfo(
 }
 
 func (back *backExec) Exec(ctx context.Context, sql string) (retErr error) {
-	return back.exec(ctx, sql, "", false)
+	return back.exec(ctx, &UserInput{sql: sql})
 }
 
 func (back *backExec) execWithProcessHook(
@@ -180,17 +180,17 @@ func (back *backExec) execWithProcessHook(
 	defer func() {
 		back.backSes.processHook = previous
 	}()
-	return back.exec(ctx, sql, "", false)
+	return back.exec(ctx, &UserInput{sql: sql})
 }
 
 // ExecWithSQLMode executes sql using sqlMode to parse it. The original SQL text
 // is retained so DDL which persists its source text, such as CREATE VIEW, is
 // not rewritten during execution.
 func (back *backExec) ExecWithSQLMode(ctx context.Context, sql string, sqlMode string) (retErr error) {
-	return back.exec(ctx, sql, sqlMode, true)
+	return back.exec(ctx, &UserInput{sql: sql, parserSQLMode: sqlMode, useParserSQLMode: true})
 }
 
-func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useSQLMode bool) (retErr error) {
+func (back *backExec) exec(ctx context.Context, input *UserInput) (retErr error) {
 	back.backSes.EnterFPrint(FPBackExecExec)
 	defer back.backSes.ExitFPrint(FPBackExecExec)
 	defer func() {
@@ -217,13 +217,17 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		v = int64(1)
 	}
 
+	sql := input.getSql()
 	var statements []tree.Statement
-	if useSQLMode {
+	if input.stmt != nil {
+		// The caller owns the parsed AST for the duration of execution.
+		statements = []tree.Statement{input.stmt}
+	} else if input.useParserSQLMode {
 		lowerCase, modeErr := plan2.RestoredViewLowerCaseTableNames(ctx, sql, v.(int64))
 		if modeErr != nil {
 			return modeErr
 		}
-		statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, sqlMode)
+		statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, input.parserSQLMode)
 	} else {
 		statements, err = mysql.Parse(ctx, sql, v.(int64))
 	}
@@ -231,8 +235,8 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		return err
 	}
 	defer func() {
-		for _, stmt := range statements {
-			stmt.Free()
+		if input.stmt == nil {
+			freeStatements(statements)
 		}
 	}()
 
@@ -250,18 +254,8 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		}
 	}
 
-	var isRestore bool
-	if len(statements) == 1 {
-		isRestore = isBackgroundRestoreSQL(statements[0], sql)
-	}
-
-	userInput := &UserInput{
-		sql:              sql,
-		parserSQLMode:    sqlMode,
-		useParserSQLMode: useSQLMode,
-		isRestore:        isRestore,
-		isInternalInput:  back.internalExecution,
-	}
+	input.isRestore = len(statements) == 1 && isBackgroundRestoreSQL(statements[0], sql)
+	input.isInternalInput = back.internalExecution
 	execCtx := ExecCtx{
 		reqCtx: ctx,
 		ses:    back.backSes,
@@ -273,7 +267,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		back.statsArray.Add(tmpStatsArray)
 	}()
 
-	err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, userInput) // statsInfo ,
+	err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, input) // statsInfo ,
 	if err != nil {
 		// if is restore and stmt is create view
 		if back.backSes.GetRestore() {
@@ -284,7 +278,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 				defer func() {
 					back.backSes.SetRestoreFail(false)
 				}()
-				err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, userInput)
+				err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, input)
 				if err != nil {
 					return err
 				}
@@ -359,10 +353,7 @@ func (back *backExec) ExecRestore(ctx context.Context, sql string, opAccount uin
 }
 
 func (back *backExec) ExecStmt(ctx context.Context, statement tree.Statement) error {
-	if ctx == nil {
-		return moerr.NewInternalError(context.Background(), "context is nil")
-	}
-	return nil
+	return back.exec(ctx, &UserInput{stmt: statement, sql: tree.String(statement, dialect.MYSQL)})
 }
 
 func (back *backExec) GetExecResultSet() []interface{} {
@@ -454,6 +445,11 @@ func doComQueryInBack(
 		StorageEngine: pu.StorageEngine,
 		IsRestore:     backSes.GetRestore(),
 	}
+	// Keep expression evaluation and retry restoration on the same caller snapshot.
+	lastInsertID := backSes.GetLastInsertID()
+	proc.SetLastInsertID(lastInsertID)
+	proc.Base.SessionInfo.LastInsertID = lastInsertID
+	proc.Base.SessionInfo.LastInsertIDSet = true
 	proc.SetAffectedRows(backSes.lastAffectedRows)
 	bindBackExecSession(proc, backSes, execCtx.reqCtx)
 	proc.SetStmtProfile(&backSes.stmtProfile)
@@ -539,7 +535,10 @@ func doComQueryInBack(
 		}
 	}()
 
-	sqlRecord := parsers.HandleSqlForRecord(input.getSql())
+	sqlRecord := []string{input.getSql()}
+	if input.stmt == nil {
+		sqlRecord = parsers.HandleSqlForRecord(input.getSql())
+	}
 
 	for i, cw := range cws {
 		backSes.mrs = &MysqlResultSet{}
@@ -592,7 +591,11 @@ func doComQueryInBack(
 			                     <- has active transaction
 		*/
 		if backSes.GetTxnHandler().InActiveTxn() {
-			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, backSes, stmt)
+			admissionCtx := execCtx.reqCtx
+			if input.procedureStatement && input.useParserSQLMode && IsPrepareStatement(stmt) {
+				admissionCtx = context.WithValue(admissionCtx, preparedSQLModeKey{}, input.parserSQLMode)
+			}
+			err = canExecuteStatementInUncommittedTransaction(admissionCtx, backSes, stmt)
 			if err != nil {
 				return err
 			}
@@ -626,6 +629,9 @@ func doComQueryInBack(
 		if err != nil {
 			return err
 		}
+		if input.procedureStatement {
+			publishProcedureInsertID(backSes, execCtx)
+		}
 		if _, ok := stmt.(*tree.CallStmt); ok {
 			if err = appendNestedCallResults(execCtx.reqCtx, backSes, execCtx.results); err != nil {
 				return err
@@ -641,6 +647,14 @@ func refreshBackgroundStatementScopedSessionInfo(backSes *backSession, input *Us
 	nativeMode := backSes.currentMatrixOneNativeMode()
 	if input != nil && input.useParserSQLMode {
 		nativeMode = mysql.HasMatrixOneNativeSQLMode(input.parserSQLMode)
+	}
+	if proc != nil && proc.Base != nil {
+		if mode, ok := preparedSQLMode(proc.GetTopContext()); ok {
+			// Background work started by a prepared statement inherits its
+			// request mode, including an explicitly empty mode.
+			proc.GetSessionInfo().SqlMode = mode
+			nativeMode = mysql.HasMatrixOneNativeSQLMode(mode)
+		}
 	}
 	backSes.effectiveMatrixOneNativeMode = nativeMode
 	backSes.hasEffectiveMatrixOneNativeMode = true
@@ -800,6 +814,11 @@ func executeStmtInBack(backSes *backSession,
 ) (err error) {
 	execCtx.ses.EnterFPrint(FPExecStmtInBack)
 	defer execCtx.ses.ExitFPrint(FPExecStmtInBack)
+	if _, ok := execCtx.stmt.(*tree.Execute); ok {
+		// Compile replaces EXECUTE with its body. Release the outer bindings
+		// only after all of that body's derived expressions have returned.
+		defer clearExecuteParams(execCtx.proc, execCtx.cw)
+	}
 	var cmpBegin time.Time
 	var ret interface{}
 
@@ -995,7 +1014,9 @@ var GetComputationWrapperInBack = func(execCtx *ExecCtx, db string, input *UserI
 	}
 
 	for _, stmt := range stmts {
-		cw = append(cw, InitTxnComputationWrapper(ses, stmt, proc))
+		wrapper := InitTxnComputationWrapper(ses, stmt, proc)
+		wrapper.stmtBorrowed = input.getStmt() != nil
+		cw = append(cw, wrapper)
 	}
 	return cw, nil
 }
@@ -1046,77 +1067,82 @@ func executeSQLInBackgroundSession(reqCtx context.Context, bh BackgroundExec, sq
 	return getResultSet(reqCtx, bh)
 }
 
-// executeStmtInSameSession executes the statement in the same session.
-// To be clear, only for the select statement derived from the set_var statement
-// in an independent transaction
+// executeStmtInSameSession evaluates a scalar SELECT derived from SET or DO.
 func executeStmtInSameSession(
-	ctx context.Context,
-	ses *Session,
+	state *feSessionImpl,
 	execCtx *ExecCtx,
-	stmt tree.Statement,
+	input *UserInput,
 	resper Responser,
-	preparedExpression bool,
-	preparedParamVals []any,
-	preparedBinaryExecute bool,
+	output outputCallBackFunc,
 ) error {
+	ses := execCtx.ses
 	ses.EnterFPrint(FPExecStmtInSameSession)
 	defer ses.ExitFPrint(FPExecStmtInSameSession)
-	switch stmt.(type) {
+	switch input.stmt.(type) {
 	case *tree.Select, *tree.ParenSelect:
 	default:
-		return moerr.NewInternalError(ctx, "executeStmtInSameSession can not run non select statement in the same session")
+		return moerr.NewInternalError(execCtx.reqCtx, "executeStmtInSameSession can not run non select statement in the same session")
 	}
-
-	if ses.GetTxnHandler() == nil {
-		panic("need txn handler 3")
-	}
-
-	prevDB := ses.GetDatabaseName()
-	prevOptionBits := ses.GetTxnHandler().GetOptionBits()
-	prevServerStatus := ses.GetTxnHandler().GetServerStatus()
-	//autocommit = on
-	ses.GetTxnHandler().setAutocommitOn()
-	//1. replace output callback by batchFetcher.
-	// the result batch will be saved in the session.
-	// you can get the result batch by calling GetResultBatches()
-	ses.SetOutputCallback(batchFetcher)
-	//2. Use the internal responder so query output never reaches the client.
-	prevProto := ses.ReplaceResponser(resper)
-	//3. replace the derived stmt
-	prevDerivedStmt := ses.ReplaceDerivedStmt(true)
-	// inherit database
-	ses.SetDatabaseName(prevDB)
-	proc := ses.proc
+	defer ses.GetTxnHandler().withDerivedAutocommit()()
+	defer state.SetOutputCallback(state.outputCallback)
+	state.SetOutputCallback(output)
+	previousResponder := state.ReplaceResponser(resper)
+	defer state.ReplaceResponser(previousResponder)
+	previousDerived := state.ReplaceDerivedStmt(true)
+	defer state.ReplaceDerivedStmt(previousDerived)
+	// Compilation and cleanup may both clear the derived query's bindings.
+	// The outer execution retains ownership until every expression finishes.
+	proc := execCtx.proc
 	prepareParams := proc.DetachPrepareParams()
 	proc.BorrowPrepareParams(prepareParams)
-	//restore normal protocol and output callback
+	defer proc.RestorePrepareParams(prepareParams)
+	defer proc.Free()
+	if client, ok := ses.(*Session); ok {
+		return doComQuery(client, execCtx, input)
+	}
+	// Use CALL's existing workspace statement. A fresh background query would
+	// create a new process without the EXECUTE bindings or procedure scope.
+	back := ses.(*backSession)
+	defer back.SetMysqlResultSet(back.GetMysqlResultSet())
+	back.SetMysqlResultSet(&MysqlResultSet{})
+	previousResult, previousID := back.rs, proc.Base.SessionInfo.ConnectionID
 	defer func() {
-		defer proc.RestorePrepareParams(prepareParams)
-		ses.ReplaceDerivedStmt(prevDerivedStmt)
-		//@todo we need to improve: make one session, one proc, one txnOperator
-		p := ses.GetTxnCompileCtx().GetProcess()
-		p.Free()
-		execCtx.proc = proc
-		ses.GetTxnHandler().SetOptionBits(prevOptionBits)
-		ses.GetTxnHandler().SetServerStatus(prevServerStatus)
-		ses.SetOutputCallback(getDataFromPipeline)
-		ses.ReplaceResponser(prevProto)
-		if ses.GetTxnHandler() == nil {
-			panic("need txn handler 4")
-		}
+		back.rs = previousResult
+		proc.Base.SessionInfo.ConnectionID = previousID
 	}()
-	ses.Debug(ctx, "query trace(ExecStmtInSameSession)",
-		logutil.ConnectionIdField(ses.GetConnectionID()))
-	//3. execute the statement
-	return doComQuery(ses, execCtx, &UserInput{
-		stmt:                       stmt,
-		isInternalInput:            true,
-		sameStatementAuthorization: true,
-		isSetExpression:            true,
-		isPreparedExpression:       preparedExpression,
-		preparedParamVals:          preparedParamVals,
-		preparedBinaryExecute:      preparedBinaryExecute,
-	})
+	proc.Base.SessionInfo.ConnectionID = uint64(resper.GetU32(CONNID))
+	cw := InitTxnComputationWrapper(back, input.stmt, proc)
+	defer cw.Free()
+	execCtx.input, execCtx.stmt, execCtx.cw = input, input.stmt, cw
+	back.GetTxnCompileCtx().SetExecCtx(execCtx)
+	if err := executeStmtWithTxn(back, nil, execCtx); err != nil {
+		return err
+	}
+	// Background result handling has no protocol metadata callback. Preserve
+	// the binary domain of assigned expressions just as the client path does.
+	return resper.RespPreMeta(execCtx, nil)
+}
+
+// scalarExpressionResponder suppresses wire output while retaining the
+// connection properties used by SQL functions and the planner.
+type scalarExpressionResponder struct {
+	NullResp
+	live     Responser
+	database string
+}
+
+func (r *scalarExpressionResponder) GetStr(id PropertyID) string {
+	if id == DBNAME {
+		return r.database
+	}
+	return r.live.GetStr(id)
+}
+func (r *scalarExpressionResponder) GetU32(id PropertyID) uint32 { return r.live.GetU32(id) }
+func (r *scalarExpressionResponder) GetU8(id PropertyID) uint8   { return r.live.GetU8(id) }
+func (r *scalarExpressionResponder) GetBool(id PropertyID) bool  { return r.live.GetBool(id) }
+
+func discardExpressionResult(FeSession, *ExecCtx, *batch.Batch, *perfcounter.CounterSet) error {
+	return nil
 }
 
 // fakeDataSetFetcher2 gets the result set from the pipeline and save it in the session.
@@ -1180,12 +1206,13 @@ func batchFetcher(handle FeSession, execCtx *ExecCtx, dataSet *batch.Batch, _ *p
 	if execCtx != nil && isPerformStatement(execCtx.stmt) {
 		return nil
 	}
-	ses := handle.(*Session)
-	ses.SaveResultSet()
 	if dataSet == nil {
 		return nil
 	}
-	return ses.AppendResultBatch(dataSet)
+	if back, ok := handle.(*backSession); ok {
+		return back.AppendResultBatch(dataSet)
+	}
+	return handle.(*Session).AppendResultBatch(dataSet)
 }
 
 // getResultSet extracts the result set
@@ -1461,6 +1488,9 @@ func (backSes *backSession) GetProc() *process.Process {
 }
 
 func (backSes *backSession) GetLastInsertID() uint64 {
+	if owner := upstreamUserSession(backSes); owner != nil {
+		return owner.GetLastInsertID()
+	}
 	return 0
 }
 
@@ -1554,6 +1584,28 @@ func (backSes *backSession) SetUserDefinedVar(name string, value interface{}, sq
 		return moerr.NewInternalError(context.Background(), "do not support set user defined var in background exec")
 	}
 	return backSes.upstream.SetUserDefinedVar(name, value, sql)
+}
+
+// SQL expressions in CALL read system variables through the owning connection.
+func (backSes *backSession) resolveSystemVariable(ctx context.Context, name string, global bool) (interface{}, error) {
+	if ctx.Value(defines.InSp{}) == true {
+		if !global {
+			// The procedure can be executing in a different database from the caller.
+			if value, handled, err := databaseDefaultSystemVariable(backSes, strings.ToLower(name)); handled {
+				return value, err
+			}
+		}
+		if owner := upstreamUserSession(backSes); owner != nil {
+			if global {
+				return owner.GetGlobalSysVar(name)
+			}
+			return owner.GetSessionSysVar(name)
+		}
+	}
+	if global {
+		return backSes.GetGlobalSysVar(name)
+	}
+	return backSes.GetSessionSysVar(name)
 }
 
 func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
@@ -1879,7 +1931,12 @@ func (backSes *backSession) GetSqlModeNoAutoValueOnZero() (bool, bool) {
 	if backSes == nil || backSes.upstream == nil {
 		return false, false
 	}
-	return backSes.upstream.GetSqlModeNoAutoValueOnZero()
+	if tcc := backSes.txnCompileCtx; tcc != nil && tcc.execCtx != nil {
+		if mode, ok := preparedSQLMode(tcc.execCtx.reqCtx); ok {
+			return parseNoAutoValueOnZero(mode)
+		}
+	}
+	return backSes.upstream.sessionSQLModeNoAutoValueOnZero()
 }
 
 // AppendWarningDiagnostic forwards expression warnings produced by a

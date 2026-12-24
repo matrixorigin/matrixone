@@ -391,12 +391,15 @@ class PineconeCompatibleIndex:
         return values
 
     def _materialize_matches(self, results, id_column, labels, info, namespace):
-        id_label = labels[id_column]
-        vector_label = labels.get(self.vector_column)
-        metadata = {k: v for k, v in labels.items() if k not in (id_column, self.vector_column)}
+        id_label = labels[id_column].lower()
+        vector_label = labels.get(self.vector_column, '').lower()
+        metadata = {k: v.lower() for k, v in labels.items() if k not in (id_column, self.vector_column)}
         matches = []
-        for row in results:
+        for result in results:
             try:
+                row = {key.lower(): value for key, value in result.items()}
+                if len(row) != len(result):
+                    raise ValueError('Ambiguous vector response column names')
                 values = self._numeric_vector(row[vector_label], info) if vector_label else None
                 if row[id_label] is None:
                     raise ValueError('Vector response has no primary key')
