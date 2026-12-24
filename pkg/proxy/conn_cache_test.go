@@ -424,6 +424,10 @@ func TestConnCache(t *testing.T) {
 	t.Run("pop - skip route-ineligible cn before reuse", func(t *testing.T) {
 		runTestWithNewConnCacheWithRefresh(t, nil, func(cc ConnCache) {
 			ccc := cc.(*connCache)
+			// Keep discovery eligible so the login-specific filter decides.
+			ccc.moCluster = &cacheTestDiscovery{states: []metadata.CNService{
+				{ServiceID: "bad-cn", WorkState: metadata.WorkState_Working},
+			}}
 			var checkedClient clientInfo
 			ccc.canReuseCN = func(cn *CNServer, client clientInfo) bool {
 				checkedClient = client
@@ -558,7 +562,13 @@ func TestConnCachePopRechecksHandoff(t *testing.T) {
 					return nil
 				}
 				runTestWithNewConnCacheWithRefresh(t, refresh, func(cache ConnCache) {
-					cache.(*connCache).canReuseCN = func(cn *CNServer, _ clientInfo) bool {
+					// Isolate the mock CNs from any process-wide discovery snapshot.
+					cc := cache.(*connCache)
+					cc.moCluster = &cacheTestDiscovery{states: []metadata.CNService{
+						{ServiceID: first.cn.uuid, WorkState: metadata.WorkState_Working},
+						{ServiceID: second.cn.uuid, WorkState: metadata.WorkState_Working},
+					}}
+					cc.canReuseCN = func(cn *CNServer, _ clientInfo) bool {
 						return cn == second.cn || eligible
 					}
 					client := cacheTestClient()
