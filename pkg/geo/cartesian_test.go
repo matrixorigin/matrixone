@@ -261,7 +261,7 @@ func TestRingMeasuresThinShell(t *testing.T) {
 // The squared scale estimates can overflow or underflow even though all
 // determinants and first moments are ordinary finite numbers.
 func TestRingScaleRange(t *testing.T) {
-	for _, size := range []float64{1e-100, 1e100} {
+	for _, size := range []float64{1e-100, 1e-78, 1e-76, 1e-52, 1e-50, 1e50, 1e52, 1e76, 1e78, 1e100} {
 		ring := []Coord{{0, 0}, {size, 0}, {0, size}, {0, 0}}
 		var g Geometry = Polygon{Rings: [][]Coord{ring}}
 		require.InEpsilon(t, size*size/2, CartesianArea(g), 1e-14)

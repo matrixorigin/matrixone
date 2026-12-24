@@ -32,17 +32,16 @@ func fanProducts(o, a, b Coord) (float64, float64) {
 	return (a.X - o.X) * (b.Y - a.Y), (a.Y - o.Y) * (b.X - a.X)
 }
 
-// Use a local triangle fan to avoid cancellation from a common translation.
-func measureRing(r []Coord, moments bool) ringMeasures {
-	if len(r) < 3 {
-		return ringMeasures{}
+// The closing edge through the fan origin contributes no area or moment.
+func openRing(r []Coord) []Coord {
+	if len(r) > 0 && r[len(r)-1] == r[0] {
+		return r[:len(r)-1]
 	}
+	return r
+}
+
+func ringProducts(r []Coord, moments bool) (area, x, y, products2, tx2, ty2 float64) {
 	o := r[0]
-	// The closing edge through the origin contributes no area or moment.
-	if r[len(r)-1] == o {
-		r = r[:len(r)-1]
-	}
-	var area, x, y, products2, tx2, ty2 float64
 	for i := 2; i < len(r); i++ {
 		a, b := r[i-1], r[i]
 		p, q := fanProducts(o, a, b)
@@ -57,6 +56,20 @@ func measureRing(r []Coord, moments bool) ringMeasures {
 			ty2 += ty * ty
 		}
 	}
+	if moments {
+		x += o.X * area
+		y += o.Y * area
+	}
+	return
+}
+
+func measureRing(r []Coord, moments bool) ringMeasures {
+	r = openRing(r)
+	if len(r) < 3 {
+		return ringMeasures{}
+	}
+	o := r[0]
+	area, x, y, products2, tx2, ty2 := ringProducts(r, moments)
 	// Cauchy-Schwarz bounds sum(|p|+|q|) by sqrt(2*n*sum(p²+q²)).
 	// For moments replace n with sum(tx²) or sum(ty²). This keeps abs
 	// and square roots out of the edge loop without ignoring cancellation.
@@ -67,8 +80,6 @@ func measureRing(r []Coord, moments bool) ringMeasures {
 	if moments {
 		sx = norm * math.Sqrt(tx2)
 		sy = norm * math.Sqrt(ty2)
-		x += o.X * area
-		y += o.Y * area
 	}
 	// Squaring can overflow or underflow even when the unsquared
 	// products are well scaled. Recover the tighter absolute sums in
@@ -98,16 +109,40 @@ func absoluteScales(r []Coord, moments bool) (scale, sx, sy float64) {
 	return
 }
 
+const cancellationLimit = 1024
+
 // Fall back when cancellation costs ten or more bits, or when subnormal
 // products, overflow or non-finite arithmetic invalidate relative estimates.
 func reliableSum(sum, scale float64) bool {
-	return math.Abs(sum) <= math.MaxFloat64 && math.Abs(sum) > scale/1024 && math.Abs(sum) >= 0x1p-1022
+	return math.Abs(sum) <= math.MaxFloat64 && math.Abs(sum) > scale/cancellationLimit && math.Abs(sum) >= 0x1p-1022
+}
+
+// A single ring needs only the comparison, not the scale itself. Square
+// the Cauchy-Schwarz bound and leave out-of-range cases to absoluteScales.
+func wellScaledArea(area, size, n float64) bool {
+	a2 := area * area
+	return size >= 0x1p-1022 && a2 >= 0x1p-1022 && a2 <= math.MaxFloat64 && a2 > size*(n*(2.0/(cancellationLimit*cancellationLimit)))
 }
 
 func ringSignedArea(r []Coord) float64 {
-	m := measureRing(r, false)
-	if reliableSum(m.area, m.scale) || len(r) < 3 {
-		return m.area / 2
+	r = openRing(r)
+	if len(r) < 3 {
+		return 0
+	}
+	// Keep this common area-only loop independent of moment accumulators.
+	var area, size float64
+	o := r[0]
+	for i := 2; i < len(r); i++ {
+		p, q := fanProducts(o, r[i-1], r[i])
+		area += p - q
+		size += p*p + q*q
+	}
+	if wellScaledArea(area, size, float64(len(r)-2)) {
+		return area / 2
+	}
+	scale, _, _ := absoluteScales(r, false)
+	if reliableSum(area, scale) {
+		return area / 2
 	}
 	var exact exactMeasures
 	exact.setRing(r, false)
@@ -175,13 +210,35 @@ func visitPolygons(g Geometry, visit func(Polygon) bool) bool {
 // A well-scaled symmetric ring need not take the exact path solely because
 // its centroid lies on an axis. Tiny products still need an underflow check.
 func reliableMoment(sum, scale, area float64) bool {
-	return reliableSum(sum, scale) || (math.Abs(sum) <= math.MaxFloat64 && scale >= 0x1p-1022 && scale/1024 <= math.Abs(area))
+	return reliableSum(sum, scale) || (math.Abs(sum) <= math.MaxFloat64 && scale >= 0x1p-1022 && scale/cancellationLimit <= math.Abs(area))
+}
+
+func wellScaledMoment(sum, terms2, origin, area, n, limit float64) bool {
+	bound := limit * (terms2 + n*origin*origin)
+	return terms2 >= 0x1p-1022 && bound >= 0x1p-1022 && math.Abs(sum) <= math.MaxFloat64 &&
+		(sum*sum > bound || area*area > bound)
 }
 
 func surfaceCentroid(g Geometry) (Coord, bool) {
 	var m ringMeasures
 	if p, ok := g.(Polygon); ok && len(p.Rings) == 1 {
-		m = measureRing(p.Rings[0], true)
+		r := openRing(p.Rings[0])
+		if len(r) < 3 {
+			return Coord{}, false
+		}
+		area, x, y, size, tx, ty := ringProducts(r, true)
+		o := r[0]
+		n := float64(len(r) - 2)
+		// Squaring the moment bound uses (a+b)² <= 2(a²+b²).
+		// Compare against both absolute and relative accuracy as in reliableMoment.
+		limit := size * (4.0 / (cancellationLimit * cancellationLimit))
+		if wellScaledArea(area, size, n) &&
+			wellScaledMoment(x, tx, o.X, area, n, limit) &&
+			wellScaledMoment(y, ty, o.Y, area, n, limit) {
+			return Coord{x / (3 * area), y / (3 * area)}, true
+		}
+		scale, sx, sy := absoluteScales(r, true)
+		m = ringMeasures{area, x, y, scale, sx + math.Abs(o.X)*scale, sy + math.Abs(o.Y)*scale}
 	} else {
 		if !visitPolygons(g, func(p Polygon) bool { return m.addPolygon(p, true) }) {
 			return preciseSurfaceCentroid(g)
