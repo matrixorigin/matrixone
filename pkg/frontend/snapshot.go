@@ -1269,6 +1269,15 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	return
 }
 
+// A missing target can be recreated by restore. Only an explicit clone to
+// a different account may write to an existing, different identity.
+func checkRestoreAccountIdentity(ctx context.Context, source, target string, objectID uint64, targetID uint32, exists bool) error {
+	if exists && strings.EqualFold(source, target) && objectID != uint64(targetID) {
+		return moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", target)
+	}
+	return nil
+}
+
 func preflightRestoreSnapshotEntry(
 	ctx context.Context,
 	ses *Session,
@@ -1299,6 +1308,11 @@ func preflightRestoreSnapshotEntry(
 		targetAccount, targetExists, err := restoreTargetAccountID(ctx, bh, targetName)
 		if err != nil {
 			return err
+		}
+		if snapshot.level == tree.SNAPSHOTLEVELACCOUNT.String() {
+			if err = checkRestoreAccountIdentity(ctx, snapshot.accountName, targetName, snapshot.objId, targetAccount, targetExists); err != nil {
+				return err
+			}
 		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, string(stmt.AccountName), targetName, sourceAccount, targetAccount, targetExists, snapshot.ts); err != nil {
 			return err

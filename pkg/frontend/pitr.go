@@ -1069,6 +1069,16 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
+		if pitr.level == tree.PITRLEVELACCOUNT.String() {
+			// A name lookup after reuse can resolve the new account even at the
+			// requested timestamp. The policy must still describe the source.
+			if pitr.objId != accountRecord.accountId {
+				return stats, moerr.NewInternalErrorf(ctx, "cannot restore account %s: account identity changed", fromAccount)
+			}
+			if err = checkRestoreAccountIdentity(ctx, fromAccount, accountName, pitr.objId, targetAccount, targetExists); err != nil {
+				return stats, err
+			}
+		}
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), targetAccount, targetExists, ts); err != nil {
 			return stats, err
 		}
@@ -2383,7 +2393,8 @@ func checkPitrValidOrNot(pitrRecord *pitrRecord, stmt *tree.RestorePitr, tenantI
 			if pitrRecord.level == tree.PITRLEVELDATABASE.String() || pitrRecord.level == tree.PITRLEVELTABLE.String() || pitrRecord.level == tree.PITRLEVELCLUSTER.String() {
 				return moerr.NewInternalErrorNoCtxf("restore level %v is not allowed for account restore", pitrRecord.level)
 			}
-			if pitrRecord.level == tree.PITRLEVELACCOUNT.String() && pitrRecord.accountId != uint64(tenantInfo.TenantID) {
+			if pitrRecord.level == tree.PITRLEVELACCOUNT.String() &&
+				(pitrRecord.accountId != uint64(tenantInfo.TenantID) || pitrRecord.objId != uint64(tenantInfo.TenantID)) {
 				return moerr.NewInternalErrorNoCtxf("pitr %s is not allowed to restore account %v", pitrRecord.pitrName, tenantInfo.GetTenant())
 			}
 		} else {

@@ -1,0 +1,55 @@
+drop pitr if exists p31433;
+drop snapshot if exists s31433;
+drop account if exists acc31433;
+create account acc31433 admin_name = 'admin' identified by '111' comment 'protected';
+create snapshot s31433 for account acc31433;
+create pitr p31433 for account acc31433 range 2 'h';
+drop account acc31433;
+internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
+show accounts like 'acc31433';
+account_name    admin_name    created_time    status    suspended_time    db_count    tbl_count    size    snapshot_size    comments
+acc31433    admin    2026-12-24 00:00:00    open    null    5    75    0.0    0.0    protected
+show snapshots where snapshot_name = 's31433';
+snapshot_name    timestamp    snapshot_level    account_name    database_name    table_name    creator_account
+s31433    2026-12-24 00:00:00    account    acc31433            sys
+show pitr where pitr_name = 'p31433';
+PITR_NAME    CREATED_TIME    MODIFIED_TIME    PITR_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    PITR_LENGTH    PITR_UNIT    CREATOR_ACCOUNT
+p31433    2026-12-24 00:00:00    2026-12-24 00:00:00    account    acc31433    *    *    2    h    sys
+drop snapshot s31433;
+drop account if exists acc31433;
+internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
+drop pitr p31433;
+drop snapshot if exists s31433;
+create snapshot s31433 for account acc31433;
+drop account if exists acc31433;
+internal error: cannot drop account acc31433: drop account-level snapshots and PITR policies first
+drop snapshot s31433;
+drop account acc31433;
+select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'acc31433';
+remaining_accounts
+0
+drop account if exists owner31433;
+create account owner31433 admin_name = 'admin' identified by '111';
+drop snapshot if exists own_s31433;
+drop pitr if exists own_p31433;
+create snapshot own_s31433 for account;
+create pitr own_p31433 for account range 2 'h';
+select count(*) as local_snapshots from mo_catalog.mo_snapshots where sname = 'own_s31433';
+local_snapshots
+1
+set @owner_id = (select account_id from mo_catalog.mo_account where account_name = 'owner31433');
+select count(*) as snapshot_catalog from mo_catalog.mo_tables where account_id = @owner_id and reldatabase = 'mo_catalog' and relname = 'mo_snapshots';
+snapshot_catalog
+1
+alter account owner31433 suspend;
+drop snapshot own_s31433;
+internal error: snapshot own_s31433 does not exist
+drop pitr own_p31433;
+internal error: pitr own_p31433 does not exist
+drop account owner31433;
+select count(*) as remaining from mo_catalog.mo_pitr where create_account = @owner_id;
+remaining
+0
+select count(*) as snapshot_catalog from mo_catalog.mo_tables where account_id = @owner_id and reldatabase = 'mo_catalog' and relname = 'mo_snapshots';
+snapshot_catalog
+0

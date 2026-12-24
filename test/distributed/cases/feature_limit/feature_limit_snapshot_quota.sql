@@ -9,6 +9,9 @@ drop snapshot if exists fl_snap_sys_old;
 drop snapshot if exists fl_snap_sys_disabled;
 drop snapshot if exists fl_snap_sys_second;
 drop account if exists fl_snap_acc;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_quota_owner;
+create snapshot before_quota_owner for cluster;
 create account fl_snap_acc admin_name = 'admin' identified by '111';
 
 -- Ensure registry exists and allows snapshot scopes used by CREATE SNAPSHOT.
@@ -107,7 +110,8 @@ drop snapshot fl_snap_tenant_first;
 -- Retained sys snapshots belong to the old physical account incarnation.
 create snapshot fl_snap_sys_old for account fl_snap_acc;
 set @fl_snap_old_id = @fl_snap_id;
-drop account fl_snap_acc;
+restore cluster{snapshot='before_quota_owner'};
+drop snapshot before_quota_owner;
 create account fl_snap_acc admin_name = 'admin' identified by '111';
 set @fl_snap_id = (select account_id from mo_catalog.mo_account where account_name = 'fl_snap_acc');
 select @fl_snap_id != @fl_snap_old_id;
