@@ -555,6 +555,7 @@ func (k *lockTableKeeper) doKeepLockTableBind(ctx context.Context) {
 	requestAllocator := k.service.allocatorStateSnapshot()
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseDoKeepLockTableBind)
 	defer cancel()
+	sent := time.Now()
 	resp, err := k.client.Send(ctx, req)
 	if err != nil {
 		err = moerr.AttachCause(ctx, err)
@@ -575,6 +576,7 @@ func (k *lockTableKeeper) doKeepLockTableBind(ctx context.Context) {
 			k.groupTables); !accepted {
 			return
 		}
+		k.service.observeRetirement(sent, resp.KeepLockTableBind)
 		switch resp.KeepLockTableBind.Status {
 		case pb.Status_ServiceLockEnable:
 			if !k.service.isStatus(pb.Status_ServiceLockEnable) {
@@ -607,6 +609,18 @@ func (k *lockTableKeeper) doKeepLockTableBind(ctx context.Context) {
 			version: resp.KeepLockTableBind.AllocatorVersion,
 		},
 		requestAllocator)
+	if _, accepted := k.service.observeAllocatorStateWithHoldersFromSnapshot(
+		"keepalive-ok-false-response",
+		allocatorState{
+			id:      resp.KeepLockTableBind.AllocatorID,
+			version: resp.KeepLockTableBind.AllocatorVersion,
+		},
+		requestAllocator,
+		true,
+		k.groupTables,
+	); accepted {
+		k.service.observeRetirement(sent, resp.KeepLockTableBind)
+	}
 
 	if n > 0 {
 		// Keep bind receiving an explicit failure means that all the binds of the local

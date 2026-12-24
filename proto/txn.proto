@@ -245,6 +245,9 @@ message TxnCommitRequest {
     // lockservice incarnation. It distinguishes a new Commit from a delayed
     // Commit that was created before an unknown outcome was fenced.
     uint64                    CommitSequence = 4;
+    // Sampled together at transaction creation, never refreshed at Commit.
+    uint64                    RetiredEpoch = 5;
+    string                    RecoveryAllocatorID = 6;
 }
 
 // TxnCommitResponse response of TxnCommitRequest. 

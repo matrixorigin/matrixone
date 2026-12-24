@@ -645,6 +645,11 @@ func (client *txnClient) doCreateTxn(
 		return nil, err
 	}
 
+	// Freeze admission evidence before publishing this operator generation.
+	// Never let an old transaction borrow a new registration at commit.
+	if source, ok := client.lockService.(lockservice.RecoveryStampProvider); ok {
+		op.reset.recovery = source.TxnRecoveryStamp(ctx, client.closeCtx)
+	}
 	op.timestampWaiter = client.timestampWaiter
 	if op.opts.options.UserTxn() {
 		op.reset.unknownCommitResolved = client.releaseUnknownCommitAdmission

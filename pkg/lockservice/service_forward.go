@@ -50,6 +50,9 @@ func (s *service) forwardLock(
 
 	req.Method = pb.Method_ForwardLock
 	req.LockTable = l.getBind()
+	// The cached route is shared by the forwarding CN. The source epoch
+	// therefore identifies this requester, not the current lock-table owner.
+	req.LockTable.SourceEpoch = cachedSourceEpoch(l)
 	req.Lock.Options = opts
 	req.Lock.TxnID = txnID
 	req.Lock.ServiceID = s.serviceID
@@ -181,7 +184,15 @@ func (s *service) handleResolveForwardBind(
 	ctx, cancelClose := contextWithServiceClose(ctx, serviceCtx)
 	defer cancelClose()
 
-	bind, allocator, err := s.resolveForwardBind(ctx, req)
+	var bind pb.LockTable
+	var allocator allocatorState
+	err := s.withForwardBindResolver(ctx, req.Lock.TxnID, func(ctx context.Context) error {
+		lookup := req.GetBind
+		var err error
+		bind, allocator, err = getLockTableBindWithContext(ctx, s.remote.client, lookup.Group, lookup.Table,
+			lookup.OriginTable, lookup.ServiceID, lookup.Sharding)
+		return err
+	})
 	if err == nil {
 		resp.GetBind = pb.GetBindResponse{
 			LockTable: bind, AllocatorID: allocator.id, AllocatorVersion: allocator.version,
@@ -190,48 +201,56 @@ func (s *service) handleResolveForwardBind(
 	writeResponse(s.logger, cancel, resp, err, cs)
 }
 
-func (s *service) resolveForwardBind(
-	ctx context.Context, req *pb.Request,
-) (bind pb.LockTable, allocator allocatorState, err error) {
-	ctx, finish, err := s.bindLookupContext(ctx, req.Lock.TxnID)
+// Keep one worker reservation and one fence subscription across all TN
+// lookups for a reply. Publish only after the final fence check succeeds.
+func (s *service) withForwardBindResolver(
+	ctx context.Context, txnID []byte, lookup func(context.Context) error,
+) (err error) {
+	ctx, finish, err := s.bindLookupContext(ctx, txnID)
 	if err != nil {
-		return bind, allocator, err
+		return err
 	}
 	defer finish(&err)
 	if err := s.acquireForwardBindSlot(ctx); err != nil {
-		return bind, allocator, err
+		return err
 	}
 	defer s.forwardBindResolvers.Add(-1)
 
-	lookup := req.GetBind
-	return getLockTableBindWithContext(ctx, s.remote.client, lookup.Group, lookup.Table,
-		lookup.OriginTable, lookup.ServiceID, lookup.Sharding)
+	if err := ctx.Err(); err != nil {
+		return lockWaitContextError(ctx, err)
+	}
+	err = lookup(ctx)
+	if ctx.Err() != nil {
+		return lockWaitContextError(ctx, ctx.Err())
+	}
+	return err
 }
 
 func (s *service) refreshForwardBinding(
-	ctx context.Context, previous pb.LockTable, origin uint64, txnID []byte,
-) (bind pb.LockTable, allocator allocatorState, err error) {
-	ctx, finish, err := s.bindLookupContext(ctx, txnID)
-	if err != nil {
-		return bind, allocator, err
-	}
-	defer finish(&err)
-	if err := s.acquireForwardBindSlot(ctx); err != nil {
-		return bind, allocator, err
-	}
-	defer s.forwardBindResolvers.Add(-1)
-
-	requestAllocator := s.allocatorStateSnapshot()
-	bind, allocator, err = getLockTableBindWithContext(
-		ctx, s.remote.client, previous.Group, previous.Table,
-		origin, s.serviceID, previous.Sharding,
-	)
-	if err != nil {
-		if ctx.Err() != nil {
-			return bind, allocator, lockWaitContextError(ctx, ctx.Err())
+	ctx context.Context, resp *pb.Response, req *pb.Request, previous pb.LockTable, origin uint64,
+) error {
+	var bind pb.LockTable
+	err := s.withForwardBindResolver(ctx, req.Lock.TxnID, func(ctx context.Context) error {
+		requestAllocator := s.allocatorStateSnapshot()
+		var allocator allocatorState
+		var err error
+		bind, allocator, err = getLockTableBindWithContext(
+			ctx, s.remote.client, previous.Group, previous.Table,
+			origin, s.serviceID, previous.Sharding,
+		)
+		if err != nil || ctx.Err() != nil {
+			return ErrLockTableBindChanged
 		}
-		return bind, allocator, ErrLockTableBindChanged
+		if err := s.handleBindChangedFromAllocator("forward-lock", previous, bind, allocator, requestAllocator); err != nil {
+			return err
+		}
+		if !bind.Changed(req.LockTable) {
+			return ErrLockTableBindChanged
+		}
+		return s.resolveMirrorEpoch(ctx, req, &bind, allocator)
+	})
+	if err != nil {
+		return err
 	}
-	err = s.handleBindChangedFromAllocator("forward-lock", previous, bind, allocator, requestAllocator)
-	return
+	return s.setForwardBinding(resp, bind)
 }
