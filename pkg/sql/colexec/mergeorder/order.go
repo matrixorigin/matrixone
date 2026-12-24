@@ -47,6 +47,11 @@ func (ctr *container) prepareInMemoryMerge(proc *process.Process, fs []*plan.Ord
 		ctr.orderCols[i] = cols
 	}
 	ctr.generateCompares(fs)
+	for i, cols := range ctr.orderCols {
+		if err := compare.CheckOrderInput(cols, ctr.batchList[i].RowCount(), ctr.compares, nil); err != nil {
+			return err
+		}
+	}
 	ctr.indexList = make([]int64, len(ctr.batchList))
 	ctr.initInMemoryHeap()
 	return nil
@@ -70,7 +75,7 @@ func (ctr *container) generateCompares(fs []*plan.OrderBySpec) {
 
 		exprTyp := fs[i].Expr.Typ
 		typ := vector.ProtoTypeToType(exprTyp)
-		ctr.compares[i] = compare.NewOrderWithCollation(typ, desc, nullsLast, fs[i].Collation)
+		ctr.compares[i] = compare.NewOrderWithNullOnlyAny(typ, desc, nullsLast, fs[i].Collation)
 	}
 }
 
@@ -532,6 +537,10 @@ func (mergeOrder *MergeOrder) Call(proc *process.Process) (vm.CallResult, error)
 				continue
 			}
 
+			// Check payload columns too, including the single-run passthrough.
+			if err := compare.CheckOrderInput(input.Batch.Vecs, input.Batch.RowCount(), nil, nil); err != nil {
+				return vm.CancelResult, err
+			}
 			if ctr.shouldSpill(int64(input.Batch.Size())) {
 				if !ctr.spilling {
 					ctr.generateCompares(mergeOrder.OrderBySpecs)

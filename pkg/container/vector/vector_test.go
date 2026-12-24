@@ -4138,3 +4138,55 @@ func TestCloneWindowToConstNullBorrowedData(t *testing.T) {
 	owner.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestShrinkLegacyNullColumn(t *testing.T) {
+	for _, negate := range []bool{false, true} {
+		v := NewVec(types.T_any.ToType())
+		v.SetLength(4)
+		v.GetNulls().AddRange(0, 4)
+		v.Shrink([]int64{1, 3}, negate)
+		require.Equal(t, 2, v.Length())
+		require.True(t, v.AllNull())
+		var mask bitmap.Bitmap
+		mask.InitWithSize(2)
+		mask.Add(1)
+		v.ShrinkByMask(&mask, negate, 0)
+		require.Equal(t, 1, v.Length())
+		require.True(t, v.AllNull())
+		v.CleanOnlyData()
+		require.Zero(t, v.Length())
+		require.False(t, v.HasNull())
+	}
+}
+
+func TestShuffleLegacyNullColumn(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	v := NewVec(types.T_any.ToType())
+	defer v.Free(mp)
+	v.SetLength(4)
+	v.SetAllNulls(4)
+	v.GetGrouping().Add(2)
+	v.SetSorted(true)
+	require.NoError(t, v.Shuffle([]int64{2, 0, 2}, mp))
+	require.True(t, v.IsNullOnlyAny())
+	require.Equal(t, 3, v.Length())
+	require.False(t, v.GetSorted())
+	require.True(t, v.GetGrouping().Contains(0))
+	require.False(t, v.GetGrouping().Contains(1))
+	require.True(t, v.GetGrouping().Contains(2))
+	var buf []byte
+	require.NoError(t, v.ShuffleWithBuf([]int64{1, 0, 2}, mp, &buf))
+	require.False(t, v.GetGrouping().Contains(0))
+	require.True(t, v.GetGrouping().Contains(1))
+	require.True(t, v.IsNullOnlyAny())
+	// A stale bit outside the current range must not mask a non-NULL row.
+	v.GetNulls().Del(1)
+	v.GetNulls().Add(3)
+	require.False(t, v.IsNullOnlyAny())
+	require.Error(t, v.Shuffle([]int64{1}, mp))
+	require.Equal(t, 3, v.Length())
+	v.SetAllNulls(3)
+	require.NoError(t, v.Shuffle(nil, mp))
+	require.Zero(t, v.Length())
+}

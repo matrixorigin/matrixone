@@ -15,11 +15,63 @@
 package compare
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// CheckOrderInput verifies payload-free ANY vectors before sorting or copying
+// them. MergeOrder uses declared key types, while Top derives its comparators
+// from the first batch and may map spill keys back to input columns.
+func CheckOrderInput(vecs []*vector.Vector, rows int, cmps []Compare, spillKeys []int32) error {
+	for _, vec := range vecs {
+		if vec.GetType().Oid != types.T_any {
+			continue
+		}
+		if vec.Length() != rows {
+			return moerr.NewInternalErrorNoCtxf("ANY column has %d rows, expected %d", vec.Length(), rows)
+		}
+		if !vec.IsNullOnlyAny() {
+			return moerr.NewInternalErrorNoCtx("cannot order non-NULL ANY values")
+		}
+	}
+	for i, cmp := range cmps {
+		pos := i
+		if len(spillKeys) != 0 {
+			if i >= len(spillKeys) {
+				return moerr.NewInternalErrorNoCtx("missing spill key for order comparator")
+			}
+			pos = int(spillKeys[i])
+		}
+		_, nullOnly := cmp.(*nullOrder)
+		if pos < 0 || pos >= len(vecs) || nullOnly != (vecs[pos].GetType().Oid == types.T_any) {
+			return moerr.NewInternalErrorNoCtx("ANY column changed type during sort")
+		}
+	}
+	return nil
+}
+
+// NewOrderWithNullOnlyAny is for operators that validate each batch with
+// CheckOrderInput. Generic comparisons cannot assume ANY values are NULL.
+func NewOrderWithNullOnlyAny(typ types.Type, desc, nullsLast bool, collation string) Compare {
+	if typ.Oid == types.T_any {
+		return new(nullOrder)
+	}
+	return NewOrderWithCollation(typ, desc, nullsLast, collation)
+}
+
+// nullOrder is for legacy ANY columns validated by CheckOrderInput. There is
+// no physical value to compare. Copy still transfers NULL and grouping bits.
+type nullOrder [2]*vector.Vector
+
+func (c *nullOrder) Set(i int, v *vector.Vector)      { c[i] = v }
+func (c *nullOrder) Vector() *vector.Vector           { return c[0] }
+func (*nullOrder) Compare(int, int, int64, int64) int { return 0 }
+func (c *nullOrder) Copy(from, to int, src, dst int64, proc *process.Process) error {
+	return c[to].Copy(c[from], dst, src, proc.Mp())
+}
 
 // New constructs the generic vector comparator used by equality and identity
 // consumers. SQL ORDER BY operators must use NewOrder.
