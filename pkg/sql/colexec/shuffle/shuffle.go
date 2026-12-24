@@ -1237,8 +1237,13 @@ func (shuffle *Shuffle) evalAndShuffle(bat *batch.Batch, proc *process.Process) 
 // row with a NULL key, which CopyNullKey sends to every bucket. A batch costs
 // one flag test once the row is sent, and one NULL test before.
 func (shuffle *Shuffle) nullKeyCopyPending(key *vector.Vector) bool {
-	return shuffle.CopyNullKey && !shuffle.ctr.nullKeySent &&
-		(key.IsConstNull() || !key.IsConst() && key.GetNulls().Any())
+	if !shuffle.CopyNullKey || shuffle.ctr.nullKeySent || key.Length() == 0 {
+		return false
+	}
+	// Within the logical length: a vector shortened by SetLength (LIMIT) may
+	// keep NULL bits past it.
+	return key.IsConstNull() ||
+		!key.IsConst() && key.GetNulls().GetBitmap().CountRange(0, uint64(key.Length())) > 0
 }
 
 // routeWithNullKeyCopy routes one batch by row lists, as the ordinary mixed
@@ -1268,14 +1273,19 @@ func (shuffle *Shuffle) routeWithNullKeyCopy(bat *batch.Batch, key *vector.Vecto
 	if !partition.mixed {
 		partition.startMixed(rows)
 	}
-	null := int64(0)
-	if !key.IsConstNull() {
+	null := int64(-1)
+	if key.IsConstNull() {
+		null = 0
+	} else {
 		for row := 0; row < rows; row++ {
 			if key.GetNulls().Contains(uint64(row)) {
 				null = int64(row)
 				break
 			}
 		}
+	}
+	if null < 0 {
+		return nil, shuffle.enqueueBySels(bat, proc)
 	}
 	for bucket, sels := range partition.sels {
 		if at, found := slices.BinarySearch(sels, null); !found {

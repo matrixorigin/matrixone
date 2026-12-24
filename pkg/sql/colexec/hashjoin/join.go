@@ -283,13 +283,18 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				hashJoin.Facts.Done()
 				ctr.naFactsDone = true
 			}
-			if ctr.naLeftList && ctr.buildHasNullKey && !hashJoin.recursiveProbe {
-				// x NOT IN (list) is never TRUE when the list has a NULL key.
-				// buildHasNullKey covers the whole build, also when it spilled
-				// and its in-memory map is already freed.
-				hashJoin.decideProbe(true)
-				ctr.state = End
-				continue
+			if ctr.naLeftList && ctr.buildHasNullKey {
+				// x NOT IN (list) is never TRUE when the list has a NULL key
+				// (buildHasNullKey covers the whole build, spilled or not).
+				// The probe input is still read, as main reads it, so that its
+				// errors surface and a recursive probe's round markers pass;
+				// no row is emitted. A spilled build has read it already.
+				if ctr.spillEngine != nil {
+					hashJoin.decideProbe(true)
+					ctr.state = End
+					continue
+				}
+				ctr.naDrain = true
 			}
 			hashJoin.decideProbe(false)
 
@@ -327,6 +332,9 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				if bat.Last() {
 					result.Batch = input.Batch
 					return result, nil
+				}
+				if ctr.naDrain {
+					continue
 				}
 
 				if bat.IsListHasRowMark() {
@@ -595,6 +603,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.naRightOuter = hashJoin.NullAwareOuter && hashJoin.IsRightAnti()
 	ctr.naRightList = hashJoin.NullAwareList && hashJoin.IsRightAnti()
 	ctr.naProbeRows, ctr.naProbeNull = false, false
+	ctr.naDrain = false
 	ctr.naFactsDone = false
 
 	if ctr.mp != nil {
@@ -671,7 +680,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 					}
 					if ctr.naRightList && !ctr.naProbeNull {
 						for _, vec := range ctr.eqCondVecs {
-							if vec.IsConstNull() || (!vec.IsConst() && vec.GetNulls().Any()) {
+							if keyHasNull(vec) {
 								ctr.naProbeNull = true
 							}
 						}
@@ -858,7 +867,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		ctr.naProbeRows = true
 		if ctr.naRightList && !ctr.naProbeNull {
 			for _, vec := range ctr.eqCondVecs {
-				if vec.IsConstNull() || (!vec.IsConst() && vec.GetNulls().Any()) {
+				if keyHasNull(vec) {
 					ctr.naProbeNull = true
 				}
 			}
@@ -1829,7 +1838,7 @@ func (ctr *container) emptyProbeNullAware(hashJoin *HashJoin, proc *process.Proc
 		return false, err
 	}
 	key := ctr.eqCondVecs[0]
-	if !key.IsConstNull() && (key.IsConst() || !key.GetNulls().Any()) {
+	if !keyHasNull(key) {
 		return false, nil
 	}
 	if ctr.globalBuildRowCnt == 0 && !ctr.naListHasRow && (hashJoin.Facts == nil || !hashJoin.Facts.HasRows(proc.Ctx)) {

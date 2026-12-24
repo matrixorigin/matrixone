@@ -24,8 +24,9 @@ import (
 // that reaches a table scan through projections that pass it on, filters,
 // either input of an INNER join and the preserved (first) input of LEFT,
 // SEMI, ANTI, SINGLE and MARK joins (their inputs are not swapped yet when
-// the ANTI join is made). Everything else is unproven: the output of an
-// aggregate (MAX() over no rows), of a set operation, of a mark, of a window,
+// the ANTI join is made), and an aggregate's group key whose input expression
+// is proven. Everything else is unproven: an aggregate's result (MAX() over
+// no rows), the output of a set operation, of a mark, of a window,
 // of a CTE or a table function, the NULL-extended side of an outer join, and
 // any expression. A wrong "proven" would keep the plain ANTI join and its
 // wrong answer; a wrong "unproven" only costs the null-aware work.
@@ -33,11 +34,18 @@ func (builder *QueryBuilder) nullAwareOperandProven(expr *plan.Expr, nodeID int3
 	if lit := expr.GetLit(); lit != nil {
 		return !lit.Isnull
 	}
+	return builder.nullAwareOperandProvenAt(expr, nodeID, 0)
+}
+
+func (builder *QueryBuilder) nullAwareOperandProvenAt(expr *plan.Expr, nodeID int32, depth int) bool {
+	if lit := expr.GetLit(); lit != nil {
+		return !lit.Isnull
+	}
 	col := expr.GetCol()
 	if col == nil || !expr.Typ.NotNullable {
 		return false
 	}
-	return builder.nullAwareColumnProven(col.RelPos, col.ColPos, nodeID, 0)
+	return builder.nullAwareColumnProven(col.RelPos, col.ColPos, nodeID, depth)
 }
 
 func (builder *QueryBuilder) nullAwareColumnProven(tag, pos, nodeID int32, depth int) bool {
@@ -80,6 +88,15 @@ func (builder *QueryBuilder) nullAwareColumnProven(tag, pos, nodeID int32, depth
 			return false
 		}
 		return builder.nullAwareColumnProven(tag, pos, node.Children[0], depth+1)
+	case plan.Node_AGG:
+		// A group key repeats the values of its input expression: it is
+		// NULL only if that expression can be NULL. Aggregate results (MAX()
+		// over no rows) are never proven, and neither are the keys of grouping
+		// sets and ROLLUP, whose super-aggregate rows carry NULL keys.
+		if !owns || len(node.Children) != 1 || len(node.GroupingFlag) > 0 || pos < 0 || int(pos) >= len(node.GroupBy) {
+			return false
+		}
+		return builder.nullAwareOperandProvenAt(node.GroupBy[pos], node.Children[0], depth+1)
 	case plan.Node_JOIN:
 		if owns || len(node.Children) != 2 {
 			return false
@@ -123,6 +140,22 @@ func (builder *QueryBuilder) clearOuterFactUnderListFilter(nodeID int32) {
 		if spec.GetExpr() != nil || spec.GetBuildExpr() != nil {
 			node.NullAwareOuter = false
 			return
+		}
+	}
+}
+
+// clearOuterFactUnderJoinDomains does what clearOuterFactUnderListFilter
+// does for the join-build domains finally chosen: a domain whose source is a
+// null-aware RIGHT ANTI join filters its list by the outer keys. Candidate
+// generation stays read-only.
+func (builder *QueryBuilder) clearOuterFactUnderJoinDomains(domains []*plan.LocalRuntimeFilterDomain) {
+	for _, domain := range domains {
+		id := domain.GetSourceScanNodeId()
+		if id < 0 || int(id) >= len(builder.qry.Nodes) {
+			continue
+		}
+		if node := builder.qry.Nodes[id]; node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_ANTI && node.IsRightJoin {
+			node.NullAwareOuter = false
 		}
 	}
 }

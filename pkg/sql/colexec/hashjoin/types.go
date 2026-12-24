@@ -134,6 +134,7 @@ type container struct {
 	naProbeNull          bool // ... and a NULL key
 	naFactsDone          bool // this bucket told the others that its part of the list is complete
 	naListHasRow         bool // the build got the mark: another bucket's part of the list has a row
+	naDrain              bool // the list has a NULL key: read the probe input, emit nothing
 	asofLeftCol          int
 	asofResidualEquality bool
 	asofStrict           bool
@@ -825,4 +826,19 @@ func (f *ListFacts) HasRows(ctx context.Context) bool {
 	case <-ctx.Done():
 	}
 	return f.rows.Load()
+}
+
+// keyHasNull reports whether a key vector has a NULL within its logical
+// length. A vector shortened by SetLength (LIMIT) may keep NULL bits past it.
+func keyHasNull(vec *vector.Vector) bool {
+	if vec == nil || vec.Length() == 0 {
+		return false
+	}
+	if vec.IsConstNull() {
+		return true
+	}
+	if vec.IsConst() {
+		return false
+	}
+	return vec.GetNulls().GetBitmap().CountRange(0, uint64(vec.Length())) > 0
 }

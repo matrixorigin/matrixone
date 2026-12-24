@@ -5077,6 +5077,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return stats.GetStats().NdvMap[column]
 		})
 		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
+		builder.clearOuterFactUnderJoinDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
 	return builder.qry, nil
 }

@@ -104,6 +104,10 @@ const (
 
 const HashBuildAllocationSiteBatchRowEnds mpool.AllocationSite = 61
 
+// HashBuildAllocationSiteNullKeyRows is the bitmap of the build rows whose
+// key is NULL (HashmapBuilder.RecordNullKeyRows).
+const HashBuildAllocationSiteNullKeyRows mpool.AllocationSite = 62
+
 type container struct {
 	state           int
 	runtimeFilterIn bool

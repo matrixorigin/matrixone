@@ -225,10 +225,20 @@ func (hb *HashmapBuilder) observeNullKeys(keyVecs []*vector.Vector) {
 // batch without a NULL key costs one test per key column.
 func (hb *HashmapBuilder) recordNullKeyRows(keyVecs []*vector.Vector, base int64, mp *mpool.MPool) error {
 	for _, vec := range keyVecs {
-		if vec == nil || vec.Length() == 0 || !vec.IsConstNull() && (vec.IsConst() || !vec.GetNulls().Any()) {
+		if vec == nil || vec.Length() == 0 || !vec.IsConstNull() &&
+			(vec.IsConst() || vec.GetNulls().GetBitmap().CountRange(0, uint64(vec.Length())) == 0) {
 			continue
 		}
 		if hb.NullKeyRows == nil {
+			// As large as the build and alive during the probe: it counts
+			// against the statement's memory like the build itself.
+			if hb.mapAllocationAccount != nil {
+				var err error
+				if mp, err = mp.WithAccount(hb.mapAllocationAccount, mpool.AllocationOwnerHashBuild,
+					HashBuildAllocationSiteNullKeyRows, mpool.AllocationCapacityClassDefault); err != nil {
+					return err
+				}
+			}
 			rows := &bitmap.Bitmap{}
 			if err := rows.InitWithSize(int64(hb.Batches.RowCount()), mp); err != nil {
 				return err

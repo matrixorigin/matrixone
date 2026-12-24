@@ -125,6 +125,33 @@ select count(*) from m200k where m200k.id > 199990 and m200k.id not in (select t
 select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10 where x.id <= 20) o where o.k not in (select k from b1m where k < 0);
 select count(*) from (select t.k as k from a1m x left join b1m t on x.id = t.id + 10) o where o.k not in (select k from b1m where k > 999990);
 
+-- A LIMIT inside the list: only the rows it keeps count (2 and 1 here).
+create table oo (k int not null);
+create table bb (id int not null, k int not null);
+insert into oo values (9);
+insert into bb values (1,1),(2,2);
+select k from oo where k not in (select bb.k from a left join bb on a.id = bb.id order by bb.k desc limit 2);
+select k from oo where k not in (select bb.k from a left join bb on a.id = bb.id order by bb.k desc limit 3);
+-- A NULL list key does not hide an error of the outer side.
+create table e1k (id bigint not null);
+insert into e1k select result from generate_series(1, 1000) g;
+select count(*) from (select id from e1k where id * 9223372036854775807 > 0 limit 1000) o where id not in (select max(k) from b where k < 0);
+-- In a recursive CTE.
+with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k < 0)) select * from r order by i;
+with recursive r(i) as (select id from a where id = 1 union all select i + 1 from r where i < 3 and i not in (select max(k) from b where k = 1)) select * from r order by i;
+-- A join-build domain considered but not chosen leaves the join null-aware.
+create table d1k (id int not null);
+create table dj (id int not null);
+create table db5 (id int not null, k int not null);
+create table dc (k int not null);
+insert into d1k select result from generate_series(1, 1000) g;
+insert into dj select result from generate_series(401, 900) g;
+insert into db5 select result, result from generate_series(1, 500) g;
+insert into dc select 2000 + result % 2 from generate_series(1, 4000) g;
+-- @ignore:6,7,8
+analyze table d1k, dj, db5, dc;
+select count(*) from d1k join dj on d1k.id = dj.id left join db5 on d1k.id = db5.id where db5.k not in (select k from dc);
+
 -- A spilling build gives the same answers.
 set @saved_join_spill_mem = @@join_spill_mem;
 set join_spill_mem = 1048576;
