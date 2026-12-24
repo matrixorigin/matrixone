@@ -70,6 +70,9 @@ message LockOptions {
 
 // LockTable describes which CN manages a Table's Locks.
 message LockTable {
+  // Keep lockTableIntent within the Go inline map value limit. The generated
+  // ProtoSize method computes the wire size directly.
+  option (gogoproto.goproto_sizecache) = false;
   // Table table id
   uint64   Table       = 1;
   // ServiceID lock service id, a cn node will only run one instance of LockService
@@ -83,6 +86,9 @@ message LockTable {
   uint64   OriginTable = 7;
   // AllocatorID identifies the allocator process that created this bind.
   string   AllocatorID = 8;
+  // Requester registration at remote lock acquisition. This is commit
+  // evidence, not part of the table owner identity. Zero is unqualified.
+  uint64   SourceEpoch = 9;
 }
 
 // Method lock table operations
@@ -208,6 +214,8 @@ message LockRequest {
   LockOptions         Options     = 4 [(gogoproto.nullable) = false];
   // AdmissionDeadline limits remote holder creation, independently of row wait.
   int64               AdmissionDeadline = 5;
+  // A proxy shared row can represent additional readers at the source.
+  bool                ProxyShared = 6;
 }
 
 // LockResponse lock response
@@ -283,6 +291,7 @@ message GetBindRequest {
   uint32   Group       = 3;
   Sharding Sharding    = 4;
   uint64   OriginTable = 5;
+  bool     WithSourceEpoch = 6;
 }
 
 // GetBindResponse get bind request from allocator response. TN -> CN
@@ -298,6 +307,8 @@ message KeepLockTableBindRequest {
   Status Status = 2;
   repeated bytes TxnIDs = 3;
   repeated LockTable LockTables = 4 [(gogoproto.nullable) = false];
+  // Renew registration without changing drain state or transaction inventory.
+  bool RenewOnly = 5;
 }
 
 // KeepLockTableBindResponse keep lock table bind response. TN -> CN
@@ -306,6 +317,12 @@ message KeepLockTableBindResponse {
   Status Status = 2;
   uint64 AllocatorVersion = 3;
   string AllocatorID = 4;
+  uint64 RetiredEpoch = 5;
+  // True when this allocator registration's lock-table binds were retired.
+  bool BindRetired = 6;
+  // Owner registration epoch whose local tables need eviction. Resume may
+  // advance RetiredEpoch after a fresh owner table has already been rebound.
+  uint64 BindRetiredEpoch = 7;
 }
 
 // SetRestartServiceRequest set restart lock service request from allocator request. operator -> TN
@@ -391,10 +408,15 @@ message GetActiveTxnResponse {
 message CheckOrphanRequest {
   string ServiceID = 1;
   bytes  Txn       = 2;
+  // Optional request to fence this transaction only on a retired source.
+  LockTable RecoveryBind = 3;
 }
 
 message CheckOrphanResponse {
   bool  Orphan = 1;
+  // Old peers omit both fields. Orphan alone never authorizes early unlock.
+  CheckOrphanRequest Recovered = 2;
+  timestamp.Timestamp FenceTS = 3;
 }
 
 

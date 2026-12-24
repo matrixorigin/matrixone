@@ -151,6 +151,7 @@ func (s *service) initRemote() {
 			return checkRemoteActiveTxn(s.remote.client, txn)
 		},
 	)
+	s.activeTxnHolder.(*mapBasedTxnHolder).onUnknown = s.tryRetiredSource
 
 	rpcServer, err := NewServer(
 		s.cfg.ServiceID,
@@ -439,6 +440,9 @@ func (s *service) handleRemoteLock(
 		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewFencedTxnLockRejectedNoCtx(), cs, logFields)
 		return
 	}
+	// Preserve the acquisition proof separately from the canonical local bind.
+	bind.SourceEpoch = req.LockTable.SourceEpoch
+	proxyShared := req.Lock.ProxyShared
 	if txn.lockTableBindTouched(bind, l) &&
 		bind.ServiceID == s.serviceID &&
 		!admission.consume(bind) {
@@ -454,6 +458,7 @@ func (s *service) handleRemoteLock(
 		req.Lock.Rows,
 		LockOptions{
 			LockOptions:                req.Lock.Options,
+			proxyShared:                proxyShared,
 			async:                      true,
 			remoteLockOwnerWaitTimeout: s.cfg.RemoteLockOwnerWaitTimeout.Duration,
 		},
@@ -515,7 +520,12 @@ func (s *service) handleForwardLock(
 		return
 	}
 	ctx, cancelServiceClose := contextWithServiceClose(ctx, admission.serviceCtx)
+	// A delayed owner change can still need TN after the handler returns.
+	bindCtx, cancelBind := newLockWaitContext(ctx, req.Lock.Options)
 	completion := newAsyncLockAdmissionCompletion(func() {
+		if cancelBind != nil {
+			cancelBind()
+		}
 		cancelServiceClose()
 		s.endLockAdmission(admission)
 	})
@@ -526,10 +536,6 @@ func (s *service) handleForwardLock(
 		}
 	}()
 
-	bindCtx, cancelBind := newLockWaitContext(ctx, req.Lock.Options)
-	if cancelBind != nil {
-		defer cancelBind()
-	}
 	originTable := req.LockTable.OriginTable
 	if originTable == 0 {
 		originTable = req.LockTable.Table
@@ -569,27 +575,21 @@ func (s *service) handleForwardLock(
 	bind := l.getBind()
 	current := s.tableGroups.get(bind.Group, bind.Table)
 	if !sameLockTableForTxn(current, l) {
+		s.bindChangeMu.RUnlock()
 		var err error = ErrLockTableNotFound
 		if s.activeTxnHolder.isTxnFenced(req.Lock.TxnID) {
 			err = moerr.NewFencedTxnLockRejectedNoCtx()
 		} else if current != nil {
-			err = s.forwardOwnerChange(resp, req.LockTable, current.getBind())
+			err = s.forwardOwnerChange(
+				bindCtx, resp, req, current.getBind())
 		}
-		s.bindChangeMu.RUnlock()
 		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
 	currentBind := current.getBind()
 	if currentBind.Changed(req.LockTable) {
 		s.bindChangeMu.RUnlock()
-		refreshed, allocator, err := s.refreshForwardBinding(bindCtx, currentBind, originTable, req.Lock.TxnID)
-		if err == nil {
-			if refreshed.Changed(req.LockTable) {
-				setForwardBinding(resp, refreshed, allocator)
-			} else {
-				err = ErrLockTableBindChanged
-			}
-		}
+		err := s.refreshForwardBinding(bindCtx, resp, req, currentBind, originTable)
 		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
@@ -637,6 +637,7 @@ func (s *service) handleForwardLock(
 		!admission.consume(bind) {
 		s.incRef(bind.Group, bind.Table)
 	}
+	proxyShared := req.Lock.ProxyShared
 	txnID := append([]byte(nil), req.Lock.TxnID...)
 	s.bindChangeMu.RUnlock()
 	defer txn.Unlock()
@@ -647,6 +648,7 @@ func (s *service) handleForwardLock(
 		req.Lock.Rows,
 		LockOptions{
 			LockOptions:                req.Lock.Options,
+			proxyShared:                proxyShared,
 			async:                      true,
 			remoteLockOwnerWaitTimeout: s.cfg.RemoteLockOwnerWaitTimeout.Duration,
 		},
@@ -661,7 +663,8 @@ func (s *service) handleForwardLock(
 				current := s.tableGroups.get(bind.Group, bind.Table)
 				err = s.bindChangeError(txn, bind, current)
 				if err == ErrLockTableOwnerChanged {
-					err = s.forwardOwnerChange(resp, bind, current.getBind())
+					err = s.forwardOwnerChange(
+						bindCtx, resp, req, current.getBind())
 				}
 			}
 			resp.Lock.Result = result
@@ -670,21 +673,57 @@ func (s *service) handleForwardLock(
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
 }
 
-// A replacement published before admission or during a rejected RPC
-// already carries the allocator's decision. Return it without a new lookup.
-func (s *service) forwardOwnerChange(resp *pb.Response, old, next pb.LockTable) error {
+func (s *service) forwardOwnerChange(
+	ctx context.Context, resp *pb.Response, req *pb.Request, next pb.LockTable,
+) error {
 	allocator := s.allocatorStateSnapshot()
-	if !hasNewLockOwner(old, next) || next.AllocatorID != allocator.id || next.Version < allocator.version {
+	if !hasNewLockOwner(req.LockTable, next) || next.AllocatorID != allocator.id || next.Version < allocator.version {
 		return ErrLockTableBindChanged
 	}
-	setForwardBinding(resp, next, allocator)
+	if req.LockTable.AllocatorID != allocator.id {
+		if err := s.withForwardBindResolver(ctx, req.Lock.TxnID, func(ctx context.Context) error {
+			return s.resolveMirrorEpoch(ctx, req, &next, allocator)
+		}); err != nil {
+			return err
+		}
+	} else {
+		next.SourceEpoch = req.LockTable.SourceEpoch
+	}
+	return s.setForwardBinding(resp, next)
+}
+
+// The mirror also uses this route for direct locks. Its registration epoch
+// survives owner changes, but belongs to exactly one allocator incarnation.
+func (s *service) resolveMirrorEpoch(
+	ctx context.Context, req *pb.Request, bind *pb.LockTable, allocator allocatorState,
+) error {
+	if req.LockTable.AllocatorID == allocator.id {
+		bind.SourceEpoch = req.LockTable.SourceEpoch
+		return nil
+	}
+	fresh, state, err := getLockTableBindWithContext(
+		ctx, s.remote.client, bind.Group, bind.Table, bind.OriginTable, req.Lock.ServiceID, bind.Sharding)
+	if err != nil || state.id != allocator.id || !sameRecoveryBind(fresh, *bind) || fresh.SourceEpoch == 0 {
+		return ErrLockTableBindChanged
+	}
+	bind.SourceEpoch = fresh.SourceEpoch
 	return nil
 }
 
-func setForwardBinding(resp *pb.Response, bind pb.LockTable, allocator allocatorState) {
+func (s *service) setForwardBinding(resp *pb.Response, bind pb.LockTable) error {
+	// TN may have built the reply before a local rebind or eviction. Read
+	// the live route at publication without taking bindChangeMu: an async
+	// owner-change callback can already hold the transaction lock.
+	current := s.tableGroups.get(bind.Group, bind.Table)
+	allocator := s.allocatorStateSnapshot()
+	if current == nil || !sameRecoveryBind(current.getBind(), bind) ||
+		allocator.id != bind.AllocatorID || bind.Version < allocator.version {
+		return ErrLockTableBindChanged
+	}
 	resp.NewBind = &bind
 	resp.GetBind.AllocatorID = allocator.id
 	resp.GetBind.AllocatorVersion = allocator.version
+	return nil
 }
 
 func remoteLockResponseLogFields(req *pb.Request) func() []zap.Field {
@@ -1065,7 +1104,7 @@ func (s *service) unlockTimeoutRemoteTxn(ctx context.Context) {
 					s.logger.Warn("unlock orphan txn with fence timestamp",
 						bytesArrayField("txn", [][]byte{txnID}),
 						zap.String("fence-ts", fenceTS.DebugString()))
-					s.Unlock(ctx, txnID, fenceTS)
+					_ = s.unlockRemoteOrphan(ctx, txnID, fenceTS)
 				}
 			}
 
@@ -1083,8 +1122,11 @@ func (s *service) checkTxnTimeout(ctx context.Context) {
 	}
 	txns := s.activeTxnHolder.getAllTxnID()
 	for _, t := range txns {
-		txn := s.activeTxnHolder.getActiveTxn(t, false, "")
-		createOn := txn.remoteService
+		entry := s.activeTxnHolder.peekTxn(t)
+		if entry.txn == nil {
+			continue
+		}
+		createOn := entry.remoteService
 		if len(createOn) == 0 {
 			if canUnlock, fenceTS := s.canUnlockLocalTxn(t); canUnlock {
 				s.logger.Warn("found timeout txn",
@@ -1096,17 +1138,16 @@ func (s *service) checkTxnTimeout(ctx context.Context) {
 		}
 
 		waitTxn := pb.WaitTxn{TxnID: t, CreatedOn: createOn}
-		if !s.activeTxnHolder.isValidRemoteTxn(waitTxn) {
-			canUnlock, fenceTS := s.activeTxnHolder.canUnlockRemoteTxn(waitTxn)
-			if !canUnlock {
-				s.logger.Warn("found timeout txn but cannot confirm it is safe to unlock",
-					bytesArrayField("txn", [][]byte{t}))
-				continue
-			}
+		// Drain closes the entire holder. Reconfirm admission after the
+		// liveness check and use only the final allocator fence.
+		if s.activeTxnHolder.isValidRemoteTxn(waitTxn) {
+			continue
+		}
+		if ok, fenceTS := s.activeTxnHolder.canUnlockRemoteTxn(waitTxn); ok {
 			s.logger.Warn("found timeout txn",
 				bytesArrayField("txn", [][]byte{t}),
 				zap.String("fence-ts", fenceTS.DebugString()))
-			_ = s.Unlock(ctx, t, fenceTS)
+			_ = s.unlockRemoteOrphan(ctx, t, fenceTS)
 		}
 	}
 }
@@ -1166,6 +1207,7 @@ func getLockTableBindWithContext(
 
 	req.Method = pb.Method_GetBind
 	req.GetBind.ServiceID = serviceID
+	req.GetBind.WithSourceEpoch = true
 	req.GetBind.Table = tableID
 	req.GetBind.OriginTable = originTableID
 	req.GetBind.Sharding = sharding

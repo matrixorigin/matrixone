@@ -70,6 +70,9 @@ func newLockRPCContext(ctx context.Context, opts pb.LockOptions) (context.Contex
 // remoteLockTable the lock corresponding to the Table is managed by a remote LockTable.
 // And the remoteLockTable acts as a proxy for this LockTable locally.
 type remoteLockTable struct {
+	// Commit evidence belongs to the requester. Keep the cached owner binding
+	// identical on all CNs, including mirrors and the owner itself.
+	sourceEpoch                 uint64
 	logger                      *log.MOLogger
 	removeLockTimeout           time.Duration
 	serviceID                   string
@@ -89,7 +92,10 @@ func newRemoteLockTable(
 	logger *log.MOLogger,
 ) *remoteLockTable {
 	logger = logger.With(zap.String("binding", binding.DebugString()))
+	epoch := binding.SourceEpoch
+	binding.SourceEpoch = 0
 	l := &remoteLockTable{
+		sourceEpoch:        epoch,
 		logger:             logger,
 		removeLockTimeout:  removeLockTimeout,
 		serviceID:          serviceID,
@@ -120,8 +126,10 @@ func (l *remoteLockTable) lock(
 	defer releaseRequest(req)
 
 	req.LockTable = l.bind
+	req.LockTable.SourceEpoch = l.sourceEpoch
 	req.Method = pb.Method_Lock
 	req.Lock.Options = opts.LockOptions
+	req.Lock.ProxyShared = opts.shared != nil || opts.proxyShared
 	req.Lock.TxnID = txn.txnID
 	req.Lock.ServiceID = l.serviceID
 	req.Lock.Rows = rows
@@ -329,7 +337,11 @@ func (l *remoteLockTable) lock(
 			txn.retainRemoteCleanup(l, 0)
 		}
 		logRemoteLockAdded(l.logger, txn, rows, opts, l.bind)
-		cb(resp.Lock.Result, err)
+		result := resp.Lock.Result
+		// The owner knows its table version. The requester owns the registration
+		// used for this RPC, including when it coordinates a forwarded lock.
+		result.LockedOn.SourceEpoch = l.sourceEpoch
+		cb(result, err)
 		return
 	}
 

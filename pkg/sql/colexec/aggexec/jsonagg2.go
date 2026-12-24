@@ -290,7 +290,7 @@ func (exec *jsonObjectAggExec) BatchFill(offset int, groups []uint64, vectors []
 			valRow = 0
 		}
 		if vectors[0].IsNull(uint64(keyRow)) {
-			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
+			return moerr.NewJSONDocumentNullKeyNoCtx()
 		}
 		if exec.distinct {
 			need, err := exec.distinctHash.fill(int(grp-1), vectors, row)
