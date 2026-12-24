@@ -844,12 +844,14 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records []process.WarningDiagnostic
-	maxCnt  int
-	budget  *process.WarningDiagnosticBudget
-	charge  uint64
-	total   uint64
-	sealed  bool
+	records       []process.WarningDiagnostic
+	maxCnt        int
+	budget        *process.WarningDiagnosticBudget
+	charge        uint64
+	total         uint64 // Warnings and notes reported in OK/EOF packets.
+	errorTotal    uint64 // Errors also contribute to @@warning_count.
+	previousTotal uint64
+	sealed        bool
 }
 
 func (e *errInfo) reset() {
@@ -863,7 +865,11 @@ func (e *errInfo) reset() {
 		e.records = e.records[:0]
 	}
 	e.charge = 0
+	// The next statement can read @@warning_count after its own
+	// diagnostics area has been cleared.
+	e.previousTotal = e.total + min(e.errorTotal, ^uint64(0)-e.total)
 	e.total = 0
+	e.errorTotal = 0
 	e.sealed = false
 	e.budget = nil
 }
@@ -1452,6 +1458,10 @@ func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
 	info := ses.errInfo
 	if info == nil {
 		return
+	}
+	// Count the error even when the diagnostic record cannot be retained.
+	if info.errorTotal != ^uint64(0) {
+		info.errorTotal++
 	}
 	info.maxCnt = limit
 	if info.sealed || len(info.records) >= limit {
