@@ -318,6 +318,8 @@ type QueryBuilder struct {
 
 	ctxByNode                        []*BindContext
 	correlatedDerivedSetBoundary     map[int32]struct{}
+	distinctPageUnions               []int32
+	setProbeGroups                   map[int32]plan.Node_JoinType
 	flattenedCorrelatedSets          map[int32]flattenedCorrelatedSet
 	nameByColRef                     map[[2]int32]string
 	protectedScans                   map[int32]int
