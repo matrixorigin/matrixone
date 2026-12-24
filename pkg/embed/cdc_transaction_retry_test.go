@@ -35,6 +35,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	mysql "github.com/matrixorigin/mysql"
 	"github.com/stretchr/testify/assert"
@@ -536,7 +538,7 @@ func startCDCBeginFaultProxy(t *testing.T, ctx context.Context, targetPort int, 
 }
 
 // TestCDCReplayPendingWatermark reproduces a sink commit that is visible
-// when PAUSE suppresses publication of the corresponding checkpoint.
+// after a crash loses the corresponding checkpoint.
 func TestCDCReplayPendingWatermark(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -603,11 +605,9 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		wait("running", types.TS{})
 		require.Equal(t, "1,2", keys(sinkKeys))
 
-		// Block only checkpoint publication, using the same gate as PAUSE.
-		// The real reader and sink still commit the insert.
+		// A graceful pause drains committed progress. Save the last durable
+		// checkpoint so we can recreate the crash window after that barrier.
 		updater := cdc.GetCDCWatermarkUpdater(cn.ServiceID(), nil)
-		updater.MarkTaskPaused(taskID)
-		defer updater.UnmarkTaskPaused(taskID)
 		flushCDCWatermarkForRead(t, ctx, cn, updater)
 		_, before, err := status()
 		require.NoError(t, err)
@@ -620,6 +620,17 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		require.NoError(t, err)
 		wait("paused", types.TS{})
 		flushCDCWatermarkForRead(t, ctx, cn, updater)
+		// The real sink committed key 3. Rewind only the paused task's
+		// checkpoint, after evicting any cached progress on either CN.
+		key := &cdc.WatermarkKey{TaskId: taskID, DBName: "replay_src", TableName: "t"}
+		require.NoError(t, updater.RemoveCachedWM(ctx, key))
+		stmt := fmt.Sprintf(`UPDATE mo_catalog.mo_cdc_watermark SET watermark='%s'
+            WHERE account_id=0 AND task_id='%s' AND db_name='replay_src' AND table_name='t'`, before, taskID)
+		res, err := cn.RawService().(cnservice.Service).GetSQLExecutor().Exec(
+			defines.AttachAccountId(ctx, 0), stmt, executor.Options{}.WithWaitCommittedLogApplied())
+		require.NoError(t, err)
+		res.Close()
+		require.Equal(t, uint64(1), res.AffectedRows)
 		_, after, err := status()
 		require.NoError(t, err)
 		require.Equal(t, before, after, "the committed insert must still be pending at resume")
