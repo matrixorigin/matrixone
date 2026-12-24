@@ -1520,7 +1520,7 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 			return backSes.procedure.sqlMode, nil
 		}
 		return "", nil
-	case "warning_count":
+	case "warning_count", "error_count":
 		if backSes.procedure != nil && backSes.procedure.diagnostics != nil {
 			return backSes.procedure.diagnostics.GetSessionSysVar(name)
 		}

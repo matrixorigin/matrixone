@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	InFilterCardLimitNonPK   = 10000
-	InFilterCardLimitPK      = 1000000
-	BloomFilterCardLimit     = 100 * InFilterCardLimitNonPK
-	InFilterSelectivityLimit = 0.3
+	InFilterCardLimitNonPK     = 10000
+	InFilterCardLimitPK        = 1000000
+	BloomFilterCardLimit       = 100 * InFilterCardLimitNonPK
+	InFilterSelectivityLimit   = 0.3
+	runtimeFilterMaxBuildRatio = 0.1
 )
 
 func GetInFilterCardLimit(sid string) int32 {
@@ -553,6 +554,20 @@ func (builder *QueryBuilder) indexOwnerProbeKeySlot(node, scan *plan.Node) (int,
 	return keySlot, keySlot >= 0 && ownerSlot >= 0 && keySlot != ownerSlot
 }
 
+// A single key can probe the original storage column without changing join
+// equality. HashBuild closes the exact filter over both signs of zero.
+// Float PK readers skip sorted point searches because of NaNs. Request a
+// row filter as well as block pruning before serializing the probe rows.
+func storageFilterInputs(probe, build *plan.Expr) (*plan.Expr, *plan.Expr, bool) {
+	if raw := function.ConstraintKeyInput(probe); raw != nil && function.ConstraintKeyInput(build) != nil {
+		return raw, build, types.T(raw.Typ.Id).IsFloat()
+	}
+	if col, src := function.SerializedFloatColumn(probe), function.SerializedFloatColumn(build); col != nil && src != nil {
+		return col, src, true
+	}
+	return probe, build, false
+}
+
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	if builder.qry.Nodes[nodeID].QueryPublicationBarrier || builder.hasPartialQueryPublication(nodeID) {
 		return
@@ -602,8 +617,14 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	}
 
 	leftChild := builder.qry.Nodes[node.Children[0]]
-
-	// TODO: build runtime filters deeper than 1 level
+	var group *plan.Node
+	if leftChild.NodeType == plan.Node_AGG {
+		group = leftChild
+		leftChild = builder.setGroupProbe(node, group)
+		if leftChild == nil {
+			return
+		}
+	}
 	if leftChild.NodeType != plan.Node_TABLE_SCAN || leftChild.Limit != nil || leftChild.Offset != nil {
 		return
 	}
@@ -639,7 +660,7 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	}
 
 	var probeExprs, buildExprs []*plan.Expr
-
+	var filterRows bool
 	publicationScope := builder.queryPublicationBoundaryBelow(nodeID)
 	for _, expr := range node.OnList {
 		if publicationScope && !builder.queryPublicationExprIsTotal(expr) {
@@ -647,12 +668,16 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 		}
 		if isEquiCond(expr, leftTags, rightTags) {
 			args := expr.GetF().Args
-			if !ExprIsZonemappable(builder.GetContext(), args[0]) &&
-				serializedRuntimeFilterComponentCol(args[0]) == nil {
+			probe, build := args[0], args[1]
+			if len(node.OnList) == 1 && (node.JoinType == plan.Node_DEDUP || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_ANTI && node.IsRightJoin) {
+				probe, build, filterRows = storageFilterInputs(probe, build)
+			}
+			if !ExprIsZonemappable(builder.GetContext(), probe) &&
+				serializedRuntimeFilterComponentCol(probe) == nil {
 				return
 			}
-			probeExprs = append(probeExprs, args[0])
-			buildExprs = append(buildExprs, args[1])
+			probeExprs = append(probeExprs, probe)
+			buildExprs = append(buildExprs, build)
 
 		}
 	}
@@ -660,6 +685,16 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	// No equi condition found
 	if probeExprs == nil {
 		return
+	}
+
+	if group != nil {
+		// The join still compares the group output. The scan filter must
+		// reference the corresponding input slot, never the aggregate tag.
+		col := probeExprs[0].GetCol()
+		if col == nil || col.RelPos != group.BindingTags[0] || col.ColPos != 0 {
+			return
+		}
+		probeExprs[0] = group.GroupBy[0]
 	}
 
 	// The owner equality must stay in the join, but need not be part of the
@@ -808,14 +843,16 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 			// Keep the exact IN filter even when its NDV is still tiny.
 			pointODKU := node.JoinType == plan.Node_RIGHT && builder.singleRowODKUProbes[nodeID] &&
 				sortOrder == 0 && probeCol.Name == tableDef.Pkey.PkeyColName
-			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !pointODKU {
+			if buildSize/probeNdv >= runtimeFilterMaxBuildRatio && !boundedDedupPK && !pointODKU {
 				if !allowSingleton() {
 					return
 				}
 				singletonAdmission = true
 			}
 			if sortOrder != 0 {
-				if node.Stats.HashmapStats.HashmapSize/probeNdv >= 0.1*probeNdv/leftChild.Stats.TableCnt {
+				// Even on scattered keys, a selective filter before grouping
+				// saves the cost of building the discarded groups.
+				if group == nil && buildSize/probeNdv >= runtimeFilterMaxBuildRatio*probeNdv/leftChild.Stats.TableCnt {
 					if !allowSingleton() {
 						return
 					}
@@ -832,10 +869,13 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 			//}
 		}
 
-		notOnPk := probeCol.Name != tableDef.Pkey.PkeyColName
+		notOnPk := filterRows || probeCol.Name != tableDef.Pkey.PkeyColName
 		inLimit := GetInFilterCardLimit(sid)
 		if sortOrder == 0 {
 			inLimit = GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt)
+		}
+		if group != nil && (inLimit <= 0 || rightChild.Stats.Outcnt > float64(inLimit)) {
+			return
 		}
 		if singletonAdmission && inLimit <= 0 {
 			return
@@ -872,6 +912,13 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 		}
 		leftChild.RuntimeFilterProbeList = append(leftChild.RuntimeFilterProbeList, probeSpec)
 		node.RuntimeFilterBuildList = append(node.RuntimeFilterBuildList, buildSpec)
+		// Only a single grouping key bounds the surviving groups by the
+		// build keys. Keep parallel grouping for additional DISTINCT columns.
+		if group != nil && len(group.GroupBy) == 1 && group.Stats.HashmapStats.Shuffle &&
+			builder.smallSetCountDomain(buildExprs[0], min(inLimit, threshHoldForShuffleGroup)) {
+			group.Stats.HashmapStats.Shuffle = false
+			group.Stats.HashmapStats.ShuffleColIdx = -1
+		}
 		// SINGLE output cardinality belongs to its semantic preserved side.  Do
 		// not feed the existing probe-side RF heuristic into SINGLE stats here;
 		// preserved-side cardinality and cost selection are a separate phase.

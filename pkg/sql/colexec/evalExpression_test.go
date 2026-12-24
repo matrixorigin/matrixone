@@ -15,7 +15,9 @@
 package colexec
 
 import (
+	"encoding/hex"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -420,6 +422,36 @@ func TestFixedExpressionExecutor(t *testing.T) {
 	}
 	typExpressionExecutor.Free()
 	require.Equal(t, curr2, proc.Mp().CurrNB())
+}
+
+func TestFloatLiteralKeepsDeclaredTypeAndSign(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		typ types.Type
+		lit *plan.Literal
+	}{
+		{types.New(types.T_float32, 0, -1), &plan.Literal{Value: &plan.Literal_Fval{Fval: float32(zero)}}},
+		{types.New(types.T_float64, 10, 2), &plan.Literal{Value: &plan.Literal_Dval{Dval: zero}}},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			exec, err := NewExpressionExecutor(proc, &plan.Expr{
+				Typ:  plan.Type{Id: int32(tc.typ.Oid), Width: tc.typ.Width, Scale: tc.typ.Scale},
+				Expr: &plan.Expr_Lit{Lit: tc.lit},
+			})
+			require.NoError(t, err)
+			defer exec.Free()
+			v, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.typ, *v.GetType())
+			if tc.typ.Oid == types.T_float32 {
+				require.True(t, math.Signbit(float64(vector.GetFixedAtWithTypeCheck[float32](v, 0))))
+			} else {
+				require.True(t, math.Signbit(vector.GetFixedAtWithTypeCheck[float64](v, 0)))
+			}
+		})
+	}
 }
 
 func TestGeometryLiteralExpressionExecutor(t *testing.T) {
@@ -1803,6 +1835,52 @@ func TestExpressionReset(t *testing.T) {
 		proc.Free()
 		require.Equal(t, originNb, proc.Mp().CurrNB())
 	}
+}
+
+func TestStoredAndFreshExplicitIntegerCast(t *testing.T) {
+	// CAST('5x' AS SIGNED) marshaled by v4.2.9's plan.Expr with CAST 21:1.
+	data, err := hex.DecodeString("0a0208173a230a0d2081808080d002420463617374120a0a02083d12045a02357812060a0208175a00")
+	require.NoError(t, err)
+	var expr plan.Expr
+	require.NoError(t, expr.Unmarshal(data))
+	require.False(t, expr.GetF().SyntaxExplicitCast)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.Base.SessionInfo.SqlMode = "STRICT_TRANS_TABLES"
+	legacy, free, err := GetReadonlyResultFromNoColumnExpression(proc, &expr)
+	require.NoError(t, err)
+	defer free()
+	require.EqualValues(t, 5, vector.GetFixedAtNoTypeCheck[int64](legacy, 0))
+
+	// Preserve the same ordinal on the wire, including across executor reuse.
+	expr.GetF().SyntaxExplicitCast = true
+	data, err = expr.Marshal()
+	require.NoError(t, err)
+	var fresh plan.Expr
+	require.NoError(t, fresh.Unmarshal(data))
+	require.Equal(t, expr.GetF().Func.Obj, fresh.GetF().Func.Obj)
+	exec, err := NewExpressionExecutor(proc, &fresh)
+	require.NoError(t, err)
+	defer exec.Free()
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	warnings := process.NewWarningDiagnosticBatch(1, true, process.NewWarningDiagnosticBudget(4096))
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	result, err := exec.Eval(proc, nil, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, vector.GetFixedAtNoTypeCheck[int64](result, 0))
+	count, records, budget, charge, _ := warnings.Take()
+	budget.Release(charge)
+	require.EqualValues(t, 1, count)
+	require.Len(t, records, 1)
+	require.EqualValues(t, 1292, records[0].Code)
+	proc.SetWarningDiagnosticBatch(nil)
+	exec.ResetForNextQuery()
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	_, err = exec.Eval(proc, nil, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue), "%v", err)
 }
 
 func TestVolatileStringAssignmentCastReset(t *testing.T) {

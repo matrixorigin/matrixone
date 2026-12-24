@@ -143,9 +143,20 @@ func (s *service) ForceRefreshLockTableBinds(
 		}
 
 		for _, v := range targets {
-			if v == id && (matcher == nil || matcher(l.getBind())) {
+			if v != id {
+				continue
+			}
+			if matcher == nil {
 				return true
 			}
+			bind := l.getBind()
+			if proxy, ok := l.(*localLockTableProxy); ok {
+				l = proxy.remote
+			}
+			if remote, ok := l.(*remoteLockTable); ok {
+				bind.SourceEpoch = remote.sourceEpoch
+			}
+			return matcher(bind)
 		}
 		return false
 	}

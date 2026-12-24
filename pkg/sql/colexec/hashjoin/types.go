@@ -130,6 +130,8 @@ type container struct {
 
 	maxAllocSize int64
 
+	probeRows *distinctProbeRows
+
 	// spill support
 	spillEngine       *spillutil.SpillEngine
 	spillThreshold    int64
@@ -153,8 +155,9 @@ type HashJoin struct {
 	Mailbox *BitmapMailbox
 	NumCPU  uint64
 
-	HashOnPK     bool
-	CanSkipProbe bool
+	HashOnPK      bool
+	CanSkipProbe  bool
+	DistinctProbe bool // Local hint from an enclosing UNION DISTINCT, never required for correctness.
 
 	IsShuffle  bool
 	ShuffleIdx int32
@@ -304,11 +307,13 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 		hashJoin.OpAnalyzer.Alloc(ctr.maxAllocSize)
 	}
 	ctr.leftBat = nil
+	ctr.probeRows = nil
 	ctr.maxAllocSize = 0
 }
 
 func (hashJoin *HashJoin) Free(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &hashJoin.ctr
+	ctr.probeRows = nil
 	ctr.cleanBatch(proc)
 	ctr.cleanBucketBatches(proc)
 	ctr.cleanEqCondExecutors()

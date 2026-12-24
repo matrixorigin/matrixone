@@ -131,6 +131,7 @@ func (c *Compile) Compile(
 		v2.TxnStatementCompileDurationHistogram.Observe(time.Since(compileStart).Seconds())
 	}()
 
+	var validateFullText bool
 	// trace for pessimistic txn and check if it needs to lock meta table.
 	if txnOperator := c.proc.GetTxnOperator(); txnOperator != nil && txnOperator.Txn().IsPessimistic() {
 		seq := txnOperator.NextSequence()
@@ -161,6 +162,13 @@ func (c *Compile) Compile(
 						break
 					}
 				}
+				// An unresolved MATCH may have been planned before another CN
+				// committed CREATE INDEX. Collect the scan tables so the existing
+				// metadata lock can force a replan before evaluating the placeholder.
+				if !c.needLockMeta && hasUnresolvedFullText(qry.Query) {
+					validateFullText = true
+					c.needLockMeta = true
+				}
 			case plan.Query_INSERT:
 				markInsertTableScansNotLockMeta(qry.Query)
 				c.needLockMeta = true
@@ -180,10 +188,19 @@ func (c *Compile) Compile(
 	c.proc.ReplaceTopCtx(topContext)
 
 	// from plan to scope.
-	if c.scopes, err = c.compileScope(queryPlan); err != nil {
+	c.scopes, err = c.compileScope(queryPlan)
+	if validateFullText {
+		// The lock keys are now in c.lockMeta. Keep the TP small-extent
+		// read hint in Scope.Run exclusive to SELECT with LOCK_OP.
+		c.needLockMeta = false
+	}
+	if err != nil {
 		return err
 	}
 	triggerStatementPlanCompiledFault(c.proc.Ctx, queryPlan)
+	if validateFullText {
+		fault.TriggerFaultWithContext(c.proc.Ctx, "unresolved-fulltext-plan-compiled")
+	}
 	// todo: this is redundant.
 	for _, s := range c.scopes {
 		if len(s.NodeInfo.Addr) == 0 {
@@ -196,6 +213,117 @@ func (c *Compile) Compile(
 		c.publishedView.ready = true
 	}
 	return err
+}
+
+// The optimizer may retain obsolete filters in Nodes after a successful
+// fulltext rewrite. Only inspect the executable graph. Every SourceStep is
+// already represented by a root in Steps.
+func hasUnresolvedFullText(query *plan.Query) bool {
+	var small [64]bool
+	visited := small[:]
+	if len(query.Nodes) > len(visited) {
+		visited = make([]bool, len(query.Nodes))
+	}
+	var stack [16]int32
+	pending := append(stack[:0], query.Steps...)
+	for len(pending) > 0 {
+		id := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if id < 0 || int(id) >= len(query.Nodes) || visited[id] {
+			continue
+		}
+		visited[id] = true
+		node := query.Nodes[id]
+		if node == nil {
+			continue
+		}
+		if nodeContainsUnresolvedFullText(node) {
+			return true
+		}
+		pending = append(pending, node.Children...)
+	}
+	return false
+}
+
+func nodeContainsUnresolvedFullText(node *plan.Node) bool {
+	// Inspect runtime expressions, excluding table defaults and catalog metadata.
+	for _, expressions := range [][]*plan.Expr{
+		node.FilterList, node.ProjectList, node.OnList, node.GroupBy,
+		node.AggList, node.WinSpecList, node.TblFuncExprList,
+		node.BlockFilterList, node.FillVal, node.TimeWindowPartitionBy,
+		{node.Limit, node.Offset, node.Interval, node.Sliding, node.Timestamp,
+			node.WEnd, node.SingleJoinDistinctKey},
+	} {
+		if expressionsContainUnresolvedFullText(expressions) {
+			return true
+		}
+	}
+	if orderContainsUnresolvedFullText(node.OrderBy) {
+		return true
+	}
+	if reader := node.IndexReaderParam; reader != nil {
+		if orderContainsUnresolvedFullText(reader.OrderBy) || expressionsContainUnresolvedFullText([]*plan.Expr{
+			reader.Limit, reader.DistRange.GetLowerBound(), reader.DistRange.GetUpperBound(),
+		}) {
+			return true
+		}
+	}
+	for _, filters := range [][]*plan.RuntimeFilterSpec{node.RuntimeFilterProbeList, node.RuntimeFilterBuildList} {
+		for _, filter := range filters {
+			if expressionsContainUnresolvedFullText([]*plan.Expr{filter.GetExpr(), filter.GetBuildExpr()}) {
+				return true
+			}
+		}
+	}
+	for _, column := range node.RowsetData.GetCols() {
+		for _, value := range column.GetData() {
+			if exprContainsUnresolvedFullText(value.GetExpr()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderContainsUnresolvedFullText(orders []*plan.OrderBySpec) bool {
+	for _, order := range orders {
+		if exprContainsUnresolvedFullText(order.GetExpr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func expressionsContainUnresolvedFullText(exprs []*plan.Expr) bool {
+	for _, expr := range exprs {
+		if exprContainsUnresolvedFullText(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprContainsUnresolvedFullText(expr *plan.Expr) bool {
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_F:
+		switch e.F.GetFunc().GetObjName() {
+		case "fulltext_match", "fulltext_match_score":
+			return true
+		}
+		return expressionsContainUnresolvedFullText(e.F.GetArgs())
+	case *plan.Expr_List:
+		return expressionsContainUnresolvedFullText(e.List.GetList())
+	case *plan.Expr_Sub:
+		return exprContainsUnresolvedFullText(e.Sub.GetChild())
+	case *plan.Expr_W:
+		w := e.W
+		return exprContainsUnresolvedFullText(w.GetWindowFunc()) ||
+			expressionsContainUnresolvedFullText(w.GetPartitionBy()) ||
+			orderContainsUnresolvedFullText(w.GetOrderBy()) ||
+			exprContainsUnresolvedFullText(w.GetFrame().GetStart().GetVal()) ||
+			exprContainsUnresolvedFullText(w.GetFrame().GetEnd().GetVal())
+	}
+	return false
 }
 
 const indexDDLPlanCompiledFault = "index-ddl-plan-compiled"

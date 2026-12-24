@@ -300,6 +300,51 @@ func TestFloatRuntimeFilterUsesOnlySoundEncoding(t *testing.T) {
 		})
 	}
 
+	for _, test := range []struct {
+		name               string
+		fold, serial, anti bool
+	}{
+		{"UPDATE claim", true, false, false},
+		{"physical index lookup", false, true, false},
+		{"INSERT admission", true, true, false},
+		{"INSERT IGNORE admission", true, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builder := newRuntimeFilterSingleTestBuilder(false)
+			typ := planpb.Type{Id: int32(types.T_float64)}
+			for _, scan := range builder.qry.Nodes[:2] {
+				scan.TableDef.Cols[0].Typ = typ
+			}
+			join := builder.qry.Nodes[2]
+			join.JoinType = planpb.Node_RIGHT
+			if test.anti {
+				join.JoinType = planpb.Node_ANTI
+				join.IsRightJoin = true
+			}
+			eq := makeRuntimeFilterTestEq(typ, 1, 2, 0, 0)
+			args := eq.GetF().Args
+			for i, col := range args {
+				if test.fold {
+					args[i] = foldConstraintKey(col, false)
+				}
+				if test.serial {
+					var err error
+					args[i], err = bindPrimaryKeyIdentityExpr(builder, args[i], typ)
+					require.NoError(t, err)
+				}
+			}
+			join.OnList = []*planpb.Expr{eq}
+			before := DeepCopyExpr(eq)
+			builder.generateRuntimeFilters(2)
+			require.Equal(t, before, join.OnList[0])
+			require.Len(t, join.RuntimeFilterBuildList, 1)
+			require.Equal(t, planpb.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_FLOAT_ZERO_CLOSED_V1, join.RuntimeFilterBuildList[0].KeyEncoding)
+			require.Len(t, builder.qry.Nodes[0].RuntimeFilterProbeList, 1)
+			require.True(t, builder.qry.Nodes[0].RuntimeFilterProbeList[0].NotOnPk, "reader cannot point-search floating keys")
+			require.NotNil(t, builder.qry.Nodes[0].RuntimeFilterProbeList[0].Expr.GetCol())
+		})
+	}
+
 	t.Run("different decimal scales", func(t *testing.T) {
 		builder := newRuntimeFilterSingleTestBuilder(true)
 		probeType := planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}

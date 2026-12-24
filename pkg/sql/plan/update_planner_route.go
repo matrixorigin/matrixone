@@ -37,6 +37,7 @@ const (
 type updatePlannerRouteReason string
 
 const (
+	updateRouteReasonKeyAdmission    updatePlannerRouteReason = "key_admission"
 	updateRouteReasonNone            updatePlannerRouteReason = "none"
 	updateRouteReasonMultiTarget     updatePlannerRouteReason = "multi_target"
 	updateRouteReasonForeignKey      updatePlannerRouteReason = "foreign_key"

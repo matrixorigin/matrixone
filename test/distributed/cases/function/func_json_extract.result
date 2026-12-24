@@ -53,9 +53,9 @@ select json_extract('{"a": [1, "2", {"a": "bb"}]}','$**.a');
 json_extract({"a": [1, "2", {"a": "bb"}]}, $**.a)
 [[1, "2", {"a": "bb"}], "bb"]
 select  json_extract('{"a":"a1","b":"b1"}','$.**');
-invalid input: invalid json path '$.**'
+Invalid JSON path expression.
 select  json_extract('{"a":"a1","b":"b1"}','$**.1');
-invalid input: invalid json path '$**.1'
+Invalid JSON path expression.
 drop table if exists t1;
 create table t1 (a json,b int);
 insert into t1(a,b) values ('{"a":1,"b":2,"c":3}',1);
@@ -192,12 +192,12 @@ select json_extract('[1,2,3]','$[last-2 to last]');
 json_extract([1,2,3], $[last-2 to last])
 [1, 2, 3]
 select json_extract('[1,2,3]','$[last-1 to last-2]');
-invalid input: invalid json path '$[last-1 to last-2]'
+Invalid JSON path expression.
 select json_extract('[1,2,3]','$[last-8 to last-2]');
 json_extract([1,2,3], $[last-8 to last-2])
 [1]
 select json_extract('[1,2,3]','$[last-2 to last-8]');
-invalid input: invalid json path '$[last-2 to last-8]'
+Invalid JSON path expression.
 select json_extract('[1,2,3]','$[0 to last-8]');
 json_extract([1,2,3], $[0 to last-8])
 null
@@ -283,9 +283,9 @@ invalid input: json_extract_string should use a path that retrives a single valu
 select json_extract_string('{"a": [1, "2", {"a": "bb"}]}','$**.a');
 invalid input: json_extract_string should use a path that retrives a single value
 select json_extract_string('{"a":"a1","b":"b1"}','$.**');
-invalid input: invalid json path '$.**'
+Invalid JSON path expression.
 select json_extract_string('{"a":"a1","b":"b1"}','$**.1');
-invalid input: invalid json path '$**.1'
+Invalid JSON path expression.
 select json_extract_float64('{"a":1,"b":2,"c":3}','$.a');
 json_extract_float64({"a":1,"b":2,"c":3}, $.a)
 1.0
@@ -341,9 +341,9 @@ invalid input: json_extract_float64 should use a path that retrives a single val
 select json_extract_float64('{"a": [1, "2", {"a": "bb"}]}','$**.a');
 invalid input: json_extract_float64 should use a path that retrives a single value
 select json_extract_float64('{"a":"a1","b":"b1"}','$.**');
-invalid input: invalid json path '$.**'
+Invalid JSON path expression.
 select json_extract_float64('{"a":"a1","b":"b1"}','$**.1');
-invalid input: invalid json path '$**.1'
+Invalid JSON path expression.
 select json_extract_float64('{"a":123456789012345678901234567890,"b":2,"c":3}','$.a');
 json_extract_float64({"a":123456789012345678901234567890,"b":2,"c":3}, $.a)
 1.2345678901234568E29
@@ -354,7 +354,7 @@ select json_extract_float64('{"a":null,"b":2,"c":3}','$.a');
 json_extract_float64({"a":null,"b":2,"c":3}, $.a)
 null
 select json_extract_float64('{"a":NaN,"b":2,"c":3}','$.a');
-invalid input: json text {"a":NaN,"b":2,"c":3}
+Data truncation: Invalid JSON text in argument 1 to function json_extract_float64: invalid JSON document.
 select json_extract_float64('{"a":1e10,"b":2,"c":3}','$.a');
 json_extract_float64({"a":1e10,"b":2,"c":3}, $.a)
 1.0E10

@@ -615,8 +615,8 @@ func verifyISCPRepairDoesNotUndoOptimisticUnregister(t *testing.T, ctx context.C
 	require.Equal(t, iscp.ISCPJobState_Running, jobState, "subsequent repair must skip retired history")
 }
 
-// Inject a same-owner heartbeat after candidate work and before the lease
-// guard. The scan must not make a healthy owner lose the repair transaction.
+// A same-owner heartbeat can invalidate the fixed repair snapshot. Force
+// that conflict and verify that a fresh recovery attempt repairs every job.
 func verifyRepairDuringHeartbeat(t *testing.T, ctx context.Context, first, second embed.ServiceOperator, conn *sql.Conn, ts taskservice.TaskService, tableID, jobID uint64) {
 	t.Helper()
 	var daemonID uint64
@@ -653,6 +653,7 @@ func verifyRepairDuringHeartbeat(t *testing.T, ctx context.Context, first, secon
         select account_id,table_id,'repair_late',job_id+20000,job_spec,%d,watermark,job_status,create_at,null
         from mo_catalog.mo_iscp_log where account_id=0 and table_id=%d and job_name='index_hv' and job_id=%d`, iscp.ISCPJobState_Completed, tableID, jobID)
 	execSQL(lateSQL, 1)
+	seedTS := svc.GetTxnClient().GetLatestCommitTS()
 	otherCN := first
 	if owner == first.ServiceID() {
 		otherCN = second
@@ -664,22 +665,23 @@ func verifyRepairDuringHeartbeat(t *testing.T, ctx context.Context, first, secon
 	require.Equal(t, owner, daemon[0].TaskRunner)
 
 	originalExec := iscp.ExecWithResult
-	injected := false
+	var firstCommitErr error
+	heartbeatSent, lateJobStarted := false, false
 	iscp.ExecWithResult = func(c context.Context, q, cn string, tx client.TxnOperator) (executor.Result, error) {
 		out, e := originalExec(c, q, cn, tx)
-		if e == nil && !injected && (strings.HasPrefix(strings.TrimSpace(q), "UPDATE mo_catalog.mo_iscp_log") || strings.HasPrefix(q, "SELECT account_id, table_id, job_name, job_id FROM mo_catalog.mo_iscp_log")) {
-			injected = true
-			lateResult, lateErr := otherSvc.GetSQLExecutor().Exec(c, fmt.Sprintf("update mo_catalog.mo_iscp_log set job_state=%d where account_id=0 and table_id=%d and job_name='repair_late'", iscp.ISCPJobState_Running, tableID), executor.Options{}.WithAccountID(0))
-			affected := lateResult.AffectedRows
-			lateResult.Close()
-			if lateErr != nil {
-				out.Close()
-				return executor.Result{}, lateErr
-			}
-			if affected != 1 {
-				out.Close()
-				return executor.Result{}, fmt.Errorf("late job update affected %d rows", affected)
-			}
+		if e != nil || cn != owner || lateJobStarted {
+			return out, e
+		}
+		switch {
+		case !heartbeatSent && strings.HasPrefix(q, "UPDATE mo_catalog.mo_iscp_log"):
+			// The batch has pinned its SI snapshot but has not locked the
+			// lease yet. The heartbeat must invalidate this attempt regardless
+			// of how quickly the owner applies the remote logtail.
+			tx.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(
+				func(_ context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
+					firstCommitErr = event.Err
+					return nil
+				}))
 			daemon[0].LastHeartbeat = time.Now().UTC()
 			n, heartbeatErr := ts.GetStorage().HeartbeatDaemonTask(c, daemon)
 			if heartbeatErr != nil {
@@ -690,20 +692,46 @@ func verifyRepairDuringHeartbeat(t *testing.T, ctx context.Context, first, secon
 				out.Close()
 				return executor.Result{}, fmt.Errorf("heartbeat affected %d rows", n)
 			}
+			heartbeatSent = true
+		case heartbeatSent && strings.HasPrefix(q, "SELECT account_id, table_id, job_name, job_id FROM mo_catalog.mo_iscp_log"):
+			// Start the late job after the retry selects its candidates so
+			// only a subsequent scan can find it.
+			lateUpdate := fmt.Sprintf("update mo_catalog.mo_iscp_log set job_state=%d where account_id=0 and table_id=%d and job_name='repair_late'", iscp.ISCPJobState_Running, tableID)
+			lateResult, lateErr := otherSvc.GetSQLExecutor().Exec(c, lateUpdate,
+				executor.Options{}.WithAccountID(0).WithMinCommittedTS(seedTS))
+			affected := lateResult.AffectedRows
+			lateResult.Close()
+			if lateErr != nil {
+				out.Close()
+				return executor.Result{}, lateErr
+			}
+			if affected != 1 {
+				out.Close()
+				return executor.Result{}, fmt.Errorf("late job update affected %d rows", affected)
+			}
+			// The next scan must see the peer write. The already selected
+			// candidates remain unchanged even after logtail catches up.
+			if _, err := svc.GetTxnClient().WaitLogTailAppliedAt(c, otherSvc.GetTxnClient().GetLatestCommitTS()); err != nil {
+				out.Close()
+				return executor.Result{}, err
+			}
+			lateJobStarted = true
 		}
 		return out, e
 	}
 	t.Cleanup(func() { iscp.ExecWithResult = originalExec })
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
-	manual, err := iscp.NewISCPTaskExecutor(ctx, svc.GetEngine(), svc.GetTxnClient(), owner, daemonID, &iscp.ISCPExecutorOption{GCInterval: time.Hour, SyncTaskInterval: time.Hour, FlushWatermarkInterval: time.Hour, RetryTimes: 1}, mp)
+	manual, err := iscp.NewISCPTaskExecutor(ctx, svc.GetEngine(), svc.GetTxnClient(), owner, daemonID, &iscp.ISCPExecutorOption{GCInterval: time.Hour, SyncTaskInterval: time.Hour, FlushWatermarkInterval: time.Hour, RetryTimes: 2}, mp)
 	if manual != nil {
 		t.Cleanup(func() { require.NoError(t, manual.Cancel()) })
 	}
 	require.NoError(t, err)
 	err = manual.Start()
-	require.True(t, injected, "the controlled heartbeat must reach the repair boundary")
-	require.NoError(t, err, "a healthy owner must recover despite a heartbeat during its scan")
+	require.True(t, heartbeatSent, "the heartbeat must reach the repair boundary")
+	require.True(t, moerr.IsMoErrCode(firstCommitErr, moerr.ErrTxnWWConflict), "expected the first batch to conflict with the heartbeat: %v", firstCommitErr)
+	require.NoError(t, err, "the same owner must recover on the next attempt")
+	require.True(t, lateJobStarted, "the retry must select candidates again")
 	var state int
 	var readErr error
 	require.Eventually(t, func() bool {

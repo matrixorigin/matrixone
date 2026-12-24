@@ -68,14 +68,13 @@ type jsonOverlapValueView struct {
 }
 
 type jsonOverlapOperand struct {
-	parameter    *vector.Vector
-	wrapper      vector.FunctionParameterWrapper[types.Varlena]
-	functionName string
-	cached       bool
-	document     bytejson.ByteJson
-	isNull       bool
-	err          error
-	prepared     jsonOverlapPreparedArray
+	parameter *vector.Vector
+	wrapper   vector.FunctionParameterWrapper[types.Varlena]
+	cached    bool
+	document  bytejson.ByteJson
+	isNull    bool
+	err       error
+	prepared  jsonOverlapPreparedArray
 }
 
 func jsonOverlapsCheckFn(_ []overload, inputs []types.Type) checkResult {
@@ -135,7 +134,7 @@ func jsonOverlaps(
 			continue
 		}
 
-		leftDocument, leftNull, err := left.documentAt(row, proc)
+		leftDocument, leftNull, err := left.documentAt(row, proc, 1, "json_overlaps")
 		if err != nil {
 			return err
 		}
@@ -146,7 +145,7 @@ func jsonOverlaps(
 			continue
 		}
 
-		rightDocument, rightNull, err := right.documentAt(row, proc)
+		rightDocument, rightNull, err := right.documentAt(row, proc, 2, "json_overlaps")
 		if err != nil {
 			return err
 		}
@@ -205,6 +204,8 @@ func jsonOverlapEvaluableRows(left, right *jsonOverlapOperand, length int, selec
 func (operand *jsonOverlapOperand) documentAt(
 	row uint64,
 	proc *process.Process,
+	argument int,
+	function string,
 ) (bytejson.ByteJson, bool, error) {
 	if operand.parameter.IsConst() && operand.cached {
 		return operand.document, operand.isNull, operand.err
@@ -224,11 +225,7 @@ func (operand *jsonOverlapOperand) documentAt(
 			)
 		}
 		if err != nil && !bytejson.IsJSONDocumentDepthError(err) {
-			name := operand.functionName
-			if name == "" {
-				name = "json_overlaps"
-			}
-			err = moerr.NewInvalidArg(proc.Ctx, name, "invalid JSON document")
+			err = moerr.NewInvalidJSONTextInParam(proc.Ctx, argument, function)
 		}
 	}
 

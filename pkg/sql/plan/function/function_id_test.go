@@ -741,6 +741,7 @@ var predefinedFunids = map[int]int{
 	LAST_KAFKA_MESSAGE_ID:         567,
 	ENUM_DISPLAY_TO_INDEX:         568,
 	JSON_ARRAY_APPEND:             571,
+	JSON_ARRAY_INSERT:             586,
 	FIRST_ROW:                     637,
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
@@ -761,7 +762,8 @@ var predefinedFunids = map[int]int{
 	UNICODE_CI_KEY:              660,
 	UNICODE_CI_LIKE:             661,
 	MO_VIEW_SQL:                 662,
-	FUNCTION_END_NUMBER:         663,
+	CONSTRAINT_KEY:              664,
+	FUNCTION_END_NUMBER:         665,
 }
 
 func Test_funids(t *testing.T) {

@@ -254,8 +254,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if types.T(typ.Id).IsMySQLString() {
 			expr = userVariableTextRead(expr)
 		}
-		if useExplicitCastOverload(exprImpl.Type) {
-			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
+		if useExplicitCastOverload(b.GetContext(), exprImpl.Type) {
+			castCtx := b.GetContext()
+			if b.builder != nil && b.builder.legacyIntegerCast {
+				castCtx = context.WithValue(castCtx, legacyIntegerCastBindingKey{}, true)
+			}
+			expr, err = appendExplicitCastBeforeExpr(castCtx, expr, typ)
+			if err == nil && b.builder != nil && b.builder.collectSelectWarnings && function.MayWarnOnIntegerCast(expr.GetF()) {
+				b.builder.qry.WarningExpressionCount++
+			}
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
 		}
@@ -384,7 +391,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	return
 }
 
-func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
+func useExplicitCastOverload(ctx context.Context, typ tree.ResolvableTypeReference) bool {
 	t, ok := typ.(*tree.T)
 	if !ok {
 		return false
@@ -393,6 +400,9 @@ func useExplicitCastOverload(typ tree.ResolvableTypeReference) bool {
 	switch defines.MysqlType(internal.Oid) {
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return true
+	case defines.MYSQL_TYPE_JSON:
+		legacy, _ := ctx.Value(legacyJSONCastBindingKey{}).(bool)
+		return !legacy
 	case defines.MYSQL_TYPE_LONGLONG:
 		family := strings.ToLower(internal.FamilyString)
 		return family == "signed" || family == "integer" ||
@@ -433,6 +443,11 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	typ := types.T_text.ToType()
+	// Diagnostic counts have a fixed unsigned type, including in prepared
+	// expressions. Their values are resolved at statement execution.
+	if astExpr.System && (strings.EqualFold(astExpr.Name, "warning_count") || strings.EqualFold(astExpr.Name, "error_count")) {
+		typ = types.T_uint64.ToType()
+	}
 	var boundKind vector.PrepareParamKind
 	var frozen bool
 	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {
@@ -2831,9 +2846,13 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 			defer func() { binder.typ = saved }()
 		}
 	}
-	// Both CONVERT USING and CHAR USING can raise conversion warnings.
-	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
-	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
+	// CONVERT USING, CHAR USING and STR_TO_DATE/TO_DATE can raise scalar
+	// warnings. Enable the plan's attempt-scoped diagnostics even for a plain
+	// SELECT or strict write into a nullable column.
+	if (strings.EqualFold(funcName, "convert") ||
+		strings.EqualFold(funcName, "str_to_date") ||
+		strings.EqualFold(funcName, "to_date")) &&
+		b.builder != nil && b.builder.qry != nil {
 		b.builder.qry.WarningExpressionCount++
 	}
 	if strings.EqualFold(funcName, defines.IvfExactPkInName) {
@@ -5977,7 +5996,20 @@ func appendCastBeforeExpr(ctx context.Context, expr *Expr, toType Type, isBin ..
 }
 
 func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {
-	return appendCastBeforeExprWithOverload(ctx, expr, toType, 1)
+	cast, err := appendCastBeforeExprWithOverload(ctx, expr, toType, 1)
+	if err != nil {
+		return nil, err
+	}
+	// Keep CAST 1 and leave unrelated stored expressions (including
+	// DECIMAL casts) byte-compatible with v4.2.9.
+	if legacy, _ := ctx.Value(legacyIntegerCastBindingKey{}).(bool); !legacy {
+		source := types.T(expr.Typ.Id)
+		if fn := cast.GetF(); fn != nil && types.T(toType.Id).IsInteger() &&
+			(source.IsMySQLString() || source == types.T_datalink) {
+			fn.SyntaxExplicitCast = true
+		}
+	}
+	return cast, nil
 }
 
 // A string consumer reads the value held by the session without first

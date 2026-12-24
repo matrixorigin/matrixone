@@ -290,6 +290,8 @@ message HashJoin {
   repeated plan.RuntimeFilterSpec runtime_filter_build_list = 15;
   // One-based right input column of a left SINGLE join.
   int32 single_distinct_key = 16;
+  // An enclosing UNION DISTINCT permits local suppression of duplicate probe rows.
+  bool distinct_probe = 20;
 }
 
 message LoopJoin {

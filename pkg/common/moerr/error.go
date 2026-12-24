@@ -130,13 +130,17 @@ const (
 
 	ErrIllegalMixOfCollations uint16 = 20338
 	// Keep the serialized code distinct from errors already allocated on main.
-	ErrDupValueInType          uint16 = 20353
-	ErrInvalidJSONPathWildcard uint16 = 20340
-	ErrInvalidJSONPath         uint16 = 20359
+	ErrDupValueInType           uint16 = 20353
+	ErrInvalidJSONPathWildcard  uint16 = 20340
+	ErrInvalidJSONPath          uint16 = 20359
+	ErrInvalidJSONPathArrayCell uint16 = 20372
 
 	ErrInvalidJSONCharset      uint16 = 20331
 	ErrInvalidJSONTextInParam  uint16 = 20366
 	ErrInvalidTypeForJSONParam uint16 = 20368
+	ErrJSONDocumentNullKey     uint16 = 20369
+	ErrJSONVacuousPath         uint16 = 20370
+	ErrJSONBadOneOrAllArg      uint16 = 20371
 
 	ErrDropNonExistsTable    uint16 = 20345
 	ErrBadNullError          uint16 = 20364
@@ -525,11 +529,15 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
-	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
-	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
-	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
-	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
-	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
+	ErrInvalidTypeForJSONParam:  {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONCharset:       {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
+	ErrInvalidJSONTextInParam:   {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONPath:          {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
+	ErrInvalidJSONPathArrayCell: {ER_INVALID_JSON_PATH_ARRAY_CELL, []string{"42000"}, "A path expression is not a path to a cell in an array."},
+	ErrInvalidJSONPathWildcard:  {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
+	ErrJSONDocumentNullKey:      {ER_JSON_DOCUMENT_NULL_KEY, []string{"22032"}, "JSON documents may not contain NULL member names."},
+	ErrJSONVacuousPath:          {ER_JSON_VACUOUS_PATH, []string{"42000"}, "The path expression '$' is not allowed in this context."},
+	ErrJSONBadOneOrAllArg:       {ER_JSON_BAD_ONE_OR_ALL_ARG, []string{"42000"}, "The oneOrAll argument to %s may take these values: 'one' or 'all'."},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -1292,8 +1300,28 @@ func NewInvalidJSONPath(ctx context.Context) *Error {
 	return newError(ctx, ErrInvalidJSONPath)
 }
 
+func NewInvalidJSONPathArrayCell(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPathArrayCell)
+}
+
 func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
 	return newError(ctx, ErrInvalidJSONPathWildcard)
+}
+
+func NewJSONDocumentNullKey(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONDocumentNullKey)
+}
+
+func NewJSONDocumentNullKeyNoCtx() *Error {
+	return NewJSONDocumentNullKey(Context())
+}
+
+func NewJSONVacuousPath(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONVacuousPath)
+}
+
+func NewJSONBadOneOrAllArg(ctx context.Context, function string) *Error {
+	return newError(ctx, ErrJSONBadOneOrAllArg, function)
 }
 
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {

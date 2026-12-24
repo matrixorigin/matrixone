@@ -17,7 +17,8 @@ package function
 import "github.com/matrixorigin/matrixone/pkg/pb/plan"
 
 // IsRuntimeConstant reports whether expr evaluates to a single row-independent
-// value for a scan, matching the planner's index-filter admission rule.
+// value without per-row diagnostics for a scan, matching the planner's
+// index-filter and zonemap admission rules.
 func IsRuntimeConstant(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
@@ -31,7 +32,7 @@ func IsRuntimeConstant(expr *plan.Expr) bool {
 			return false
 		}
 		f, exists := GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() {
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() || MayWarnOnIntegerCast(exprImpl.F) {
 			return false
 		}
 		for _, subExpr := range exprImpl.F.Args {

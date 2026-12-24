@@ -47,75 +47,83 @@ func (r *ConstantFold) Match(node *plan.Node) bool {
 	return true
 }
 
-func (r *ConstantFold) Apply(node *plan.Node, _ *plan.Query, proc *process.Process) {
+func (r *ConstantFold) Apply(node *plan.Node, qry *plan.Query, proc *process.Process) {
+	fold := func(expr *plan.Expr) *plan.Expr {
+		out := r.constantFold(expr, proc)
+		if qry != nil && qry.WarningExpressionCount == 0 && ContainsRowScopedDiagnostics(out) {
+			qry.WarningExpressionCount = 1
+		}
+		return out
+	}
+
 	if node.Limit != nil {
-		node.Limit = r.constantFold(node.Limit, proc)
+		node.Limit = fold(node.Limit)
 	}
 	if node.Offset != nil {
-		node.Offset = r.constantFold(node.Offset, proc)
+		node.Offset = fold(node.Offset)
 	}
 	// if n.Interval != nil {
-	// 	n.Interval = r.constantFold(n.Interval, proc)
+	// 	n.Interval = fold(n.Interval)
 	// }
 	// if n.Sliding != nil {
-	// 	n.Sliding = r.constantFold(n.Sliding, proc)
+	// 	n.Sliding = fold(n.Sliding)
 	// }
 
 	for i := range node.OnList {
-		node.OnList[i] = r.constantFold(node.OnList[i], proc)
+		node.OnList[i] = fold(node.OnList[i])
 	}
 
 	for i := range node.FilterList {
-		node.FilterList[i] = r.constantFold(node.FilterList[i], proc)
+		node.FilterList[i] = fold(node.FilterList[i])
 	}
 
 	for i := range node.BlockFilterList {
-		node.BlockFilterList[i] = r.constantFold(node.BlockFilterList[i], proc)
+		node.BlockFilterList[i] = fold(node.BlockFilterList[i])
 	}
 
 	for i := range node.ProjectList {
-		node.ProjectList[i] = r.constantFold(node.ProjectList[i], proc)
+		node.ProjectList[i] = fold(node.ProjectList[i])
 	}
 
 	for i := range node.GroupBy {
-		node.GroupBy[i] = r.constantFold(node.GroupBy[i], proc)
+		node.GroupBy[i] = fold(node.GroupBy[i])
 	}
 
 	// for i := range n.GroupingSet {
-	// 	n.GroupingSet[i] = r.constantFold(n.GroupingSet[i], proc)
+	// 	n.GroupingSet[i] = fold(n.GroupingSet[i])
 	// }
 
 	for i := range node.AggList {
-		node.AggList[i] = r.constantFold(node.AggList[i], proc)
+		node.AggList[i] = fold(node.AggList[i])
 	}
 
 	for i := range node.WinSpecList {
-		node.WinSpecList[i] = r.constantFold(node.WinSpecList[i], proc)
+		node.WinSpecList[i] = fold(node.WinSpecList[i])
 	}
 
 	for _, orderBy := range node.OrderBy {
-		orderBy.Expr = r.constantFold(orderBy.Expr, proc)
+		orderBy.Expr = fold(orderBy.Expr)
 	}
 
 	if node.IndexReaderParam != nil {
 		for _, orderBy := range node.IndexReaderParam.OrderBy {
-			orderBy.Expr = r.constantFold(orderBy.Expr, proc)
+			orderBy.Expr = fold(orderBy.Expr)
 		}
 
-		node.IndexReaderParam.Limit = r.constantFold(node.IndexReaderParam.Limit, proc)
+		node.IndexReaderParam.Limit = fold(node.IndexReaderParam.Limit)
 
 		if distRange := node.IndexReaderParam.DistRange; distRange != nil {
-			distRange.LowerBound = r.constantFold(distRange.LowerBound, proc)
-			distRange.UpperBound = r.constantFold(distRange.UpperBound, proc)
+			distRange.LowerBound = fold(distRange.LowerBound)
+			distRange.UpperBound = fold(distRange.UpperBound)
 		}
 	}
 
 	// for i := range n.TblFuncExprList {
-	// 	n.TblFuncExprList[i] = r.constantFold(n.TblFuncExprList[i], proc)
+	// 	n.TblFuncExprList[i] = fold(n.TblFuncExprList[i])
 	// }
 
 	// for i := range n.FillVal {
-	// 	n.FillVal[i] = r.constantFold(n.FillVal[i], proc)
+	// 	n.FillVal[i] = fold(n.FillVal[i])
 	// }
 
 }
@@ -207,11 +215,14 @@ func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *pla
 		return expr
 	}
 
-	vec, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{r.bat})
+	vec, free, warned, err := EvaluateConstantExpression(proc, expr, r.bat)
 	if err != nil {
 		return expr
 	}
 	defer free()
+	if warned {
+		return expr
+	}
 
 	if isVec {
 		data, err := vec.MarshalBinary()
@@ -704,7 +715,7 @@ func IsConstant(e *plan.Expr, varAndParamIsConst bool) bool {
 		if !exists {
 			return false
 		}
-		if f.CannotFold() { // function cannot be fold
+		if f.CannotFold() || function.MayWarnOnIntegerCast(ef.F) {
 			return false
 		}
 		if f.IsRealTimeRelated() && !varAndParamIsConst {
@@ -787,4 +798,52 @@ func isZeroLiteral(lit *plan.Literal) bool {
 		return v.Decimal128Val.A == 0 && v.Decimal128Val.B == 0
 	}
 	return false
+}
+
+// ContainsRowScopedDiagnostics reports whether expr calls any overload whose
+// per-row diagnostics must not be collapsed away by folding.
+func ContainsRowScopedDiagnostics(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_F:
+		if e.F == nil {
+			return false
+		}
+		if e.F.Func != nil {
+			if f, ok := function.GetFunctionByIdWithoutError(e.F.Func.GetObj()); ok && f.HasRowScopedDiagnostics() {
+				return true
+			}
+		}
+		for _, arg := range e.F.Args {
+			if ContainsRowScopedDiagnostics(arg) {
+				return true
+			}
+		}
+	case *plan.Expr_List:
+		if e.List != nil {
+			for _, item := range e.List.List {
+				if ContainsRowScopedDiagnostics(item) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// EvaluateConstantExpression evaluates a constant expression with an isolated
+// warning probe when the expression tree contains row-scoped diagnostics.
+func EvaluateConstantExpression(proc *process.Process, expr *plan.Expr, bat *batch.Batch) (vec *vector.Vector, free func(), warned bool, err error) {
+	evalProc := proc
+	var probe *process.WarningDiagnosticBatch
+	if proc != nil && ContainsRowScopedDiagnostics(expr) {
+		probe = process.NewWarningProbe()
+		evalProc = proc.NewNoContextChildProc(0)
+		evalProc.Ctx = proc.Ctx
+		evalProc.SetWarningDiagnosticBatch(probe)
+	}
+	vec, free, err = colexec.GetReadonlyResultFromExpression(evalProc, expr, []*batch.Batch{bat})
+	return vec, free, probe != nil && probe.Warned(), err
 }

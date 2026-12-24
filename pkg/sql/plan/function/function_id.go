@@ -825,6 +825,7 @@ const (
 
 	// Shared with main.
 	JSON_ARRAY_APPEND = 571
+	JSON_ARRAY_INSERT = 586
 
 	// FIRST_ROW is an internal aggregate used to select one complete match.
 	FIRST_ROW = 637
@@ -863,7 +864,9 @@ const (
 	UNICODE_CI_KEY          = 660
 	UNICODE_CI_LIKE         = 661
 	MO_VIEW_SQL             = 662
-	FUNCTION_END_NUMBER     = 663
+	// Generated only for DML comparison keys. Never persisted in table expressions.
+	CONSTRAINT_KEY      = 664
+	FUNCTION_END_NUMBER = 665
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1154,6 +1157,7 @@ var functionIdRegister = map[string]int32{
 	"collation":                      COLLATION,
 	"json_array":                     JSON_ARRAY,
 	"json_array_append":              JSON_ARRAY_APPEND,
+	"json_array_insert":              JSON_ARRAY_INSERT,
 	"json_extract":                   JSON_EXTRACT,
 	"json_extract_string":            JSON_EXTRACT_STRING,
 	"json_extract_float64":           JSON_EXTRACT_FLOAT64,

@@ -252,8 +252,9 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		}
 		existingRelations = append(existingRelations, r)
 
-		if features.IsPartition(t.GetExtraInfo().FeatureFlag) ||
-			features.IsIndexTable(t.GetExtraInfo().FeatureFlag) {
+		extraFlag := t.GetExtraInfo().GetFeatureFlag()
+		if features.IsPartition(extraFlag) ||
+			features.IsIndexTable(extraFlag) {
 			ignoreTables = append(ignoreTables, r)
 			continue
 		}
@@ -3822,22 +3823,21 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
 		WithReplacementTable(identity)
 	dropOpts = dropOpts.WithReplacementTable(identity)
+	sourceExtra := rel.GetExtraInfo()
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
 	if protectQueryPublication && identity.LogicalID != 0 {
-		extra := rel.GetExtraInfo()
-		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, extra)
-		originTableID, originVersion := extra.TableTruncateOrigin(
-			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
-		)
-		// TRUNCATE and the equivalent DELETE fast path both re-create the
-		// same column set from SHOW CREATE. Other CREATE paths start fresh.
-		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(func(extra *api.SchemaExtra) error {
-			extra.TruncateOriginTableId = originTableID
-			extra.TruncateOriginSchemaVersion = originVersion
-			extra.TruncateOriginLogicalId = identity.LogicalID
-			return nil
-		})
+		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, sourceExtra)
+	}
+	if adjustExtra := buildTruncateTableExtraAdjuster(
+		sourceExtra,
+		c.adjustTableExtraFunc,
+		protectQueryPublication,
+		identity.LogicalID,
+		rel.GetTableID(c.proc.Ctx),
+		tableDef.Version,
+	); adjustExtra != nil {
+		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(adjustExtra)
 	}
 	if truncate.IsDelete {
 		// DELETE must report visible rows even when optimizer statistics are stale or missing.
@@ -3909,6 +3909,66 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	return nil
+}
+
+func composeAdjustTableExtraFuncs(fns ...func(*api.SchemaExtra) error) func(*api.SchemaExtra) error {
+	var active []func(*api.SchemaExtra) error
+	for _, fn := range fns {
+		if fn != nil {
+			active = append(active, fn)
+		}
+	}
+	switch len(active) {
+	case 0:
+		return nil
+	case 1:
+		return active[0]
+	default:
+		return func(extra *api.SchemaExtra) error {
+			for _, fn := range active {
+				if err := fn(extra); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+}
+
+func buildTruncateTableExtraAdjuster(
+	sourceExtra *api.SchemaExtra,
+	inheritedAdjust func(*api.SchemaExtra) error,
+	protectQueryPublication bool,
+	logicalID uint64,
+	tableID uint64,
+	version uint32,
+) func(*api.SchemaExtra) error {
+	var fns []func(*api.SchemaExtra) error
+	if sourceExtra != nil && features.IsPartition(sourceExtra.FeatureFlag) {
+		parentTableID := sourceExtra.ParentTableID
+		fns = append(fns, func(extra *api.SchemaExtra) error {
+			extra.FeatureFlag |= features.Partition
+			if parentTableID != 0 {
+				extra.ParentTableID = parentTableID
+			}
+			return nil
+		})
+	}
+	if inheritedAdjust != nil {
+		fns = append(fns, inheritedAdjust)
+	}
+	if protectQueryPublication && logicalID != 0 {
+		originTableID, originVersion := sourceExtra.TableTruncateOrigin(logicalID, tableID, version)
+		// TRUNCATE and the equivalent DELETE fast path both re-create the
+		// same column set from SHOW CREATE. Other CREATE paths start fresh.
+		fns = append(fns, func(extra *api.SchemaExtra) error {
+			extra.TruncateOriginTableId = originTableID
+			extra.TruncateOriginSchemaVersion = originVersion
+			extra.TruncateOriginLogicalId = logicalID
+			return nil
+		})
+	}
+	return composeAdjustTableExtraFuncs(fns...)
 }
 
 func cloneCreateIndexForPartition(

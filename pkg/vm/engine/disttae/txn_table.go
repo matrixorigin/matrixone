@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -3036,6 +3037,9 @@ func (tbl *txnTable) PKPersistedBetween(
 		return true, nil
 	}
 
+	// Zone-map AnyIn and SubVecIn binary-search the probe vector. Sort
+	// before the first pruning decision, including newly added zero signs.
+	keys.InplaceSort()
 	isFakePK := tbl.GetTableDef(ctx).Pkey.PkeyColName == catalog.FakePrimaryKeyColName
 	if err := ForeachCommittedObjects(cObjs, delObjs, p,
 		func(obj objectio.ObjectEntry) (err2 error) {
@@ -3113,7 +3117,6 @@ func (tbl *txnTable) PKPersistedBetween(
 		return true, err
 	}
 
-	keys.InplaceSort()
 	bytes, _ := keys.MarshalBinary()
 	colExpr := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), tbl.tableDef.Pkey.PkeyColName)
 	inExpr := plan2.MakeInExpr(
@@ -3516,6 +3519,21 @@ func (tbl *txnTable) getPartitionStateForPKCheck(
 	}
 }
 
+// Lock claims compare signed zeros equally. Version indexes and persisted
+// Bloom filters compare physical bytes. Expand the owned probe once for both.
+func (tbl *txnTable) closeLockProbes(keys *vector.Vector, mp *mpool.MPool) (bool, error) {
+	switch keys.GetType().Oid {
+	case types.T_float32, types.T_float64:
+		return true, runtimefilter.CloseFloatSignedZero(keys, mp)
+	case types.T_varchar, types.T_varbinary:
+		if !catalog.IsUniqueIndexTable(tbl.tableName) && tbl.tableDef != nil && tbl.tableDef.GetPkey().GetPkeyColName() != catalog.CPrimaryKeyColName {
+			return true, nil
+		}
+		return runtimefilter.ClosePackedSignedZero(keys, math.MaxInt, mp)
+	}
+	return true, nil
+}
+
 func (tbl *txnTable) primaryKeysMayBeChanged(
 	ctx context.Context,
 	from types.TS,
@@ -3582,6 +3600,15 @@ func (tbl *txnTable) primaryKeysMayBeChanged(
 		snap = part.Snapshot()
 	}
 
+	if requireSubscribed {
+		exact, err := tbl.closeLockProbes(keysVector, mp)
+		if err != nil {
+			return false, err
+		}
+		if !exact {
+			return true, nil
+		}
+	}
 	var packer *types.Packer
 	put := tbl.eng.(*Engine).packerPool.Get(&packer)
 	defer put.Put()
@@ -3957,8 +3984,17 @@ func (tbl *txnTable) GetExtraInfo() *api.SchemaExtra {
 }
 
 // dupVectorWithoutNulls returns an owned copy of v with NULL rows removed.
-// If v has no NULLs it returns Dup(v). The caller must Free the result.
+// Expandable constant probes need a flat, writable copy. A single value
+// covers every repetition. The caller must Free the result.
 func dupVectorWithoutNulls(v *vector.Vector, mp *mpool.MPool) (*vector.Vector, error) {
+	if v.IsConst() && !v.IsConstNull() && v.Length() > 0 && (v.GetType().Oid.IsFloat() || v.GetType().IsVarlen()) {
+		out := vector.NewVec(*v.GetType())
+		if err := out.UnionOne(v, 0, mp); err != nil {
+			out.Free(mp)
+			return nil, err
+		}
+		return out, nil
+	}
 	if !v.HasNull() {
 		if v.AllocationAccountSelection() != nil {
 			// PK validation borrows caller-owned data. Its locally sorted copy is a

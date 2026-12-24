@@ -269,8 +269,6 @@ type computeFn func([]byte, []*bytejson.Path) (bytejson.ByteJson, error)
 
 type computeExtractFn func([]byte, []*bytejson.Path) (bytejson.ByteJson, bool, error)
 
-type computeJsonFn func([]byte, []*bytejson.Path, []bytejson.ByteJson) (bytejson.ByteJson, error)
-
 func computeString(json []byte, paths []*bytejson.Path) (bytejson.ByteJson, error) {
 	bj, err := types.ParseSliceToByteJson(json)
 	if err != nil {
@@ -361,11 +359,11 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 			continue
 		}
 
-		target, err := parseJsonContainsDocument(proc, targetVec, targetBytes)
+		target, err := parseJSONDocumentArgument(proc.Ctx, targetBytes, targetVec.GetType().Oid == types.T_json, 1, "json_contains")
 		if err != nil {
 			return err
 		}
-		candidate, err := parseJsonContainsDocument(proc, candidateVec, candidateBytes)
+		candidate, err := parseJSONDocumentArgument(proc.Ctx, candidateBytes, candidateVec.GetType().Oid == types.T_json, 2, "json_contains")
 		if err != nil {
 			return err
 		}
@@ -379,8 +377,11 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 				continue
 			}
 			path, err := types.ParseStringToPath(string(pathBytes))
-			if err != nil || !path.IsSimple() {
-				return moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid path expression")
+			if err != nil {
+				return moerr.NewInvalidJSONPath(proc.Ctx)
+			}
+			if !path.IsSimple() {
+				return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
 			}
 			var exists bool
 			target, exists = target.QuerySimpleContainPath(&path)
@@ -442,7 +443,7 @@ func (op *opBuiltInJsonContainsPath) jsonContainsPath(parameters []*vector.Vecto
 			}
 			continue
 		}
-		doc, err := parseJsonContainsPathDocument(proc, docVec, docBytes)
+		doc, err := parseJSONDocumentArgument(proc.Ctx, docBytes, docVec.GetType().Oid == types.T_json, 1, "json_contains_path")
 		if err != nil {
 			return err
 		}
@@ -530,7 +531,7 @@ func (op *opBuiltInJsonContainsPath) getMode(modeVec *vector.Vector, wrapper vec
 	case strings.EqualFold(modeText, "all"):
 		mode = jsonContainsPathAll
 	default:
-		return jsonContainsPathOne, false, moerr.NewInvalidArg(proc.Ctx, "json_contains_path", "one_or_all must be one or all")
+		return jsonContainsPathOne, false, moerr.NewJSONBadOneOrAllArg(proc.Ctx, "json_contains_path")
 	}
 	if modeVec.IsConst() {
 		op.modeCache = jsonContainsPathModeCache{valid: true, text: modeText, mode: mode}
@@ -561,7 +562,7 @@ func (op *opBuiltInJsonContainsPath) getPath(pathVec *vector.Vector, wrapper vec
 	pathText := string(pathBytes)
 	path, err := types.ParseStringToPath(pathText)
 	if err != nil {
-		return nil, false, moerr.NewInvalidArg(proc.Ctx, "json_contains_path", "invalid path expression")
+		return nil, false, moerr.NewInvalidJSONPath(proc.Ctx)
 	}
 	if pathVec.IsConst() {
 		*cache = jsonContainsPathPathCache{valid: true, text: pathText, path: &path}
@@ -569,28 +570,15 @@ func (op *opBuiltInJsonContainsPath) getPath(pathVec *vector.Vector, wrapper vec
 	return &path, false, nil
 }
 
-func parseJsonContainsDocument(proc *process.Process, v *vector.Vector, data []byte) (bytejson.ByteJson, error) {
-	if v.GetType().Oid == types.T_json {
+func parseJSONDocumentArgument(ctx context.Context, data []byte, isJSON bool, argument int, function string) (bytejson.ByteJson, error) {
+	if isJSON {
 		return types.DecodeJson(data), nil
 	}
-
-	bj, err := types.ParseSliceToByteJson(data)
+	document, err := types.ParseSliceToByteJson(data)
 	if err != nil {
-		return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid JSON document")
+		return bytejson.Null, moerr.NewInvalidJSONTextInParam(ctx, argument, function)
 	}
-	return bj, nil
-}
-
-func parseJsonContainsPathDocument(proc *process.Process, v *vector.Vector, data []byte) (bytejson.ByteJson, error) {
-	if v.GetType().Oid == types.T_json {
-		return types.DecodeJson(data), nil
-	}
-
-	bj, err := types.ParseSliceToByteJson(data)
-	if err != nil {
-		return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_contains_path", "invalid JSON document")
-	}
-	return bj, nil
+	return document, nil
 }
 
 func jsonContainsValue(target, candidate bytejson.ByteJson) bool {
@@ -872,15 +860,9 @@ func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			continue
 		}
 
-		var bj bytejson.ByteJson
-		var err error
-		if jsonVec.GetType().Oid == types.T_json {
-			bj = types.DecodeJson(jsonBytes)
-		} else {
-			bj, err = types.ParseSliceToByteJson(jsonBytes)
-			if err != nil {
-				return err
-			}
+		bj, err := parseJSONDocumentArgument(proc.Ctx, jsonBytes, jsonVec.GetType().Oid == types.T_json, 1, "json_length")
+		if err != nil {
+			return err
 		}
 
 		hasPath := len(parameters) > 1
@@ -895,7 +877,7 @@ func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			}
 			parsedPath, err := types.ParseStringToPath(string(pathStr))
 			if err != nil {
-				return err
+				return moerr.NewInvalidJSONPath(proc.Ctx)
 			}
 			bj = bj.Query([]*bytejson.Path{&parsedPath})
 		}
@@ -925,71 +907,6 @@ func jsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		}
 	}
 	return nil
-}
-
-func computeJsonSet(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj := types.DecodeJson(json)
-	return bj.Modify(paths, newVal, bytejson.JsonModifySet)
-}
-
-func computeStringJsonSet(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		return bytejson.Null, err
-	}
-	return bj.Modify(paths, newVal, bytejson.JsonModifySet)
-}
-
-func computeJsonInsert(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj := types.DecodeJson(json)
-	return bj.Modify(paths, newVal, bytejson.JsonModifyInsert)
-}
-
-func computeStringJsonInsert(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		return bytejson.Null, err
-	}
-	return bj.Modify(paths, newVal, bytejson.JsonModifyInsert)
-}
-
-func computeJsonReplace(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj := types.DecodeJson(json)
-	return bj.Modify(paths, newVal, bytejson.JsonModifyReplace)
-}
-
-func computeStringJsonReplace(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		return bytejson.Null, err
-	}
-	return bj.Modify(paths, newVal, bytejson.JsonModifyReplace)
-}
-
-func computeJsonArrayAppend(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj := types.DecodeJson(json)
-	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayAppend)
-}
-
-func computeStringJsonArrayAppend(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		return bytejson.Null, err
-	}
-	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayAppend)
-}
-
-func computeJsonRemove(json []byte, paths []*bytejson.Path) (bytejson.ByteJson, error) {
-	bj := types.DecodeJson(json)
-	return bj.Remove(paths)
-}
-
-func computeStringJsonRemove(json []byte, paths []*bytejson.Path) (bytejson.ByteJson, error) {
-	bj, err := types.ParseSliceToByteJson(json)
-	if err != nil {
-		return bytejson.Null, err
-	}
-	return bj.Remove(paths)
 }
 
 func (op *opBuiltInJsonExtract) buildPath(params []*vector.Vector, length int, selectList *FunctionSelectList) error {
@@ -1140,7 +1057,7 @@ func (op *opBuiltInJsonExtract) jsonExtract(parameters []*vector.Vector, result 
 
 	// build all paths
 	if err = op.buildPath(parameters, length, selectList); err != nil {
-		return err
+		return moerr.NewInvalidJSONPath(proc.Ctx)
 	}
 
 	if op.simple {
@@ -1181,7 +1098,7 @@ func (op *opBuiltInJsonExtract) jsonExtract(parameters []*vector.Vector, result 
 		} else {
 			out, exists, err := fn(jsonBytes, paths)
 			if err != nil {
-				return err
+				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_extract")
 			}
 			if !exists {
 				if err = rs.AppendBytes(nil, true); err != nil {
@@ -1217,7 +1134,7 @@ func (op *opBuiltInJsonExtract) jsonExtractString(parameters []*vector.Vector, r
 
 	// build all paths
 	if err = op.buildPath(parameters, length, selectList); err != nil {
-		return err
+		return moerr.NewInvalidJSONPath(proc.Ctx)
 	}
 
 	if !op.simple || op.npath > 1 {
@@ -1253,7 +1170,7 @@ func (op *opBuiltInJsonExtract) jsonExtractString(parameters []*vector.Vector, r
 		} else {
 			out, err := fn(jsonBytes, paths)
 			if err != nil {
-				return err
+				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_extract_string")
 			}
 			if out.IsNull() {
 				if err = rs.AppendBytes(nil, true); err != nil {
@@ -1301,7 +1218,7 @@ func (op *opBuiltInJsonExtract) jsonExtractFloat64(parameters []*vector.Vector, 
 
 	// build all paths
 	if err = op.buildPath(parameters, length, selectList); err != nil {
-		return err
+		return moerr.NewInvalidJSONPath(proc.Ctx)
 	}
 	if !op.simple || op.npath > 1 {
 		return moerr.NewInvalidInput(proc.Ctx, "json_extract_float64 should use a path that retrives a single value")
@@ -1337,7 +1254,7 @@ func (op *opBuiltInJsonExtract) jsonExtractFloat64(parameters []*vector.Vector, 
 		} else {
 			out, err := fn(jsonBytes, paths)
 			if err != nil {
-				return err
+				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_extract_float64")
 			}
 			if out.IsNull() {
 				if err = rs.Append(0, true); err != nil {
@@ -1391,9 +1308,13 @@ func newOpBuiltInJsonRemove() *opBuiltInJsonRemove {
 	return &opBuiltInJsonRemove{}
 }
 
+func validJSONModifyArgumentCount(count int) bool {
+	return count >= 3 && count%2 == 1
+}
+
 // JSON_SET
 func jsonSetCheckFn(overloads []overload, inputs []types.Type) checkResult {
-	if len(inputs) >= 3 && len(inputs)%2 == 1 {
+	if validJSONModifyArgumentCount(len(inputs)) {
 		ts := make([]types.Type, len(inputs))
 		allMatch := true
 		for i, input := range inputs {
@@ -1512,10 +1433,78 @@ func (op *opBuiltInJsonSet) buildJsonArrayAppend(parameters []*vector.Vector, re
 	return op.buildJsonFunction(parameters, result, proc, length, selectList, bytejson.JsonModifyArrayAppend)
 }
 
-func (op *opBuiltInJsonRemove) buildJsonRemove(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	var fn computeFn
+func (op *opBuiltInJsonSet) buildJsonArrayInsert(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	if selectList.IgnoreAllRow() {
+		for i := 0; i < length; i++ {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	jsonWrapper := vector.GenerateFunctionStrParameter(parameters[0])
 
+rowLoop:
+	for i := uint64(0); i < uint64(length); i++ {
+		if selectList.Contains(i) {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+		jsonBytes, isNull := jsonWrapper.GetStrValue(i)
+		if isNull {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Validate the document before looking at any path. Each pair is then
+		// evaluated against the result of the preceding pair.
+		var document bytejson.ByteJson
+		var err error
+		if parameters[0].GetType().Oid == types.T_json {
+			document = types.DecodeJson(jsonBytes)
+		} else {
+			document, err = types.ParseSliceToByteJsonWithDepthLimit(jsonBytes, bytejson.JSONDocumentMaxNestingDepth)
+			if err != nil {
+				if bytejson.IsJSONDocumentDepthError(err) {
+					return err
+				}
+				return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_array_insert")
+			}
+		}
+		for j := 1; j < len(parameters); j += 2 {
+			pathBytes, isNull := vector.GenerateFunctionStrParameter(parameters[j]).GetStrValue(i)
+			if isNull {
+				if err := rs.AppendBytes(nil, true); err != nil {
+					return err
+				}
+				continue rowLoop
+			}
+			path, err := types.ParseStringToPath(string(pathBytes))
+			if err != nil {
+				return moerr.NewInvalidJSONPath(proc.Ctx)
+			}
+			document, err = document.ArrayInsert(&path, func() (bytejson.ByteJson, error) {
+				return op.buildJsonModifyValue(proc, parameters[j+1], int(i), bytejson.JsonModifyArrayInsert)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if err := rs.AppendByteJson(document, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (op *opBuiltInJsonRemove) buildJsonRemove(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	jsonVec := parameters[0]
+	isJSON := jsonVec.GetType().Oid == types.T_json
 	jsonWrapper := vector.GenerateFunctionStrParameter(jsonVec)
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
@@ -1526,12 +1515,6 @@ func (op *opBuiltInJsonRemove) buildJsonRemove(parameters []*vector.Vector, resu
 			}
 		}
 		return nil
-	}
-
-	if jsonVec.GetType().Oid == types.T_json {
-		fn = computeJsonRemove
-	} else {
-		fn = computeStringJsonRemove
 	}
 
 rowLoop:
@@ -1563,15 +1546,22 @@ rowLoop:
 
 			p, err := types.ParseStringToPath(string(pathBytes))
 			if err != nil {
-				return err
+				return moerr.NewInvalidJSONPath(proc.Ctx)
 			}
-			if !p.IsSimple() || p.String() == "$" {
-				return moerr.NewInvalidArg(proc.Ctx, "json_remove", "invalid path expression")
+			if !p.IsSimple() {
+				return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
+			}
+			if p.String() == "$" {
+				return moerr.NewJSONVacuousPath(proc.Ctx)
 			}
 			pathExprs = append(pathExprs, &p)
 		}
 
-		out, err := fn(jsonBytes, pathExprs)
+		document, err := parseJSONDocumentArgument(proc.Ctx, jsonBytes, isJSON, 1, "json_remove")
+		if err != nil {
+			return err
+		}
+		out, err := document.Remove(pathExprs)
 		if err != nil {
 			return err
 		}
@@ -1613,7 +1603,7 @@ func (op *opBuiltInJsonMerge) buildJsonMergePatch(parameters []*vector.Vector, r
 		}
 		known := false
 		for j, wrapper := range wrappers {
-			document, isSQLNull, err := jsonMergeDocument(wrapper, i)
+			document, isSQLNull, err := jsonMergeDocument(proc.Ctx, wrapper, i, j+1, "json_merge_patch")
 			if err != nil {
 				return err
 			}
@@ -1690,7 +1680,7 @@ rowLoop:
 			return err
 		}
 		for j, wrapper := range wrappers {
-			document, isSQLNull, err := jsonMergeDocument(wrapper, i)
+			document, isSQLNull, err := jsonMergeDocument(proc.Ctx, wrapper, i, j+1, "json_merge_preserve")
 			if err != nil {
 				return err
 			}
@@ -1727,21 +1717,18 @@ rowLoop:
 }
 
 func jsonMergeDocument(
+	ctx context.Context,
 	wrapper vector.FunctionParameterWrapper[types.Varlena],
 	row uint64,
+	argument int,
+	function string,
 ) (bytejson.ByteJson, bool, error) {
 	documentBytes, isSQLNull := wrapper.GetStrValue(row)
 	if isSQLNull {
 		return bytejson.Null, true, nil
 	}
-	if wrapper.GetType().Oid == types.T_json {
-		return types.DecodeJson(documentBytes), false, nil
-	}
-	document, err := types.ParseSliceToByteJson(documentBytes)
-	if err != nil {
-		return bytejson.Null, false, err
-	}
-	return document, false, nil
+	document, err := parseJSONDocumentArgument(ctx, documentBytes, wrapper.GetType().Oid == types.T_json, argument, function)
+	return document, false, err
 }
 
 func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, jsonFuncType bytejson.JsonModifyType) error {
@@ -1750,9 +1737,9 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 	// the rest of the parameters are the path-value pairs
 	// the path is a string, the value is a json object
 	var err error
-	var fn computeJsonFn
 
 	jsonVec := parameters[0]
+	isJSON := jsonVec.GetType().Oid == types.T_json
 	jsonWrapper := vector.GenerateFunctionStrParameter(jsonVec)
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
@@ -1765,34 +1752,12 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 		return nil
 	}
 
-	switch jsonFuncType {
-	case bytejson.JsonModifySet:
-		if jsonVec.GetType().Oid == types.T_json {
-			fn = computeJsonSet
-		} else {
-			fn = computeStringJsonSet
-		}
-	case bytejson.JsonModifyInsert:
-		if jsonVec.GetType().Oid == types.T_json {
-			fn = computeJsonInsert
-		} else {
-			fn = computeStringJsonInsert
-		}
-	case bytejson.JsonModifyReplace:
-		if jsonVec.GetType().Oid == types.T_json {
-			fn = computeJsonReplace
-		} else {
-			fn = computeStringJsonReplace
-		}
-	case bytejson.JsonModifyArrayAppend:
-		if jsonVec.GetType().Oid == types.T_json {
-			fn = computeJsonArrayAppend
-		} else {
-			fn = computeStringJsonArrayAppend
-		}
-	default:
+	functionName := jsonModifyFunctionName(jsonFuncType)
+	if functionName == "" {
 		return moerr.NewInvalidInput(proc.Ctx, "invalid json function type")
 	}
+
+	isArrayModifier := jsonFuncType == bytejson.JsonModifyArrayAppend
 
 rowLoop:
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1824,16 +1789,10 @@ rowLoop:
 			pathStr := string(pathBytes)
 			p, err := types.ParseStringToPath(pathStr)
 			if err != nil {
-				if jsonFuncType == bytejson.JsonModifyArrayAppend {
-					return moerr.NewInvalidJSONPath(proc.Ctx)
-				}
-				return err
+				return moerr.NewInvalidJSONPath(proc.Ctx)
 			}
 			if !p.IsSimple() {
-				if jsonFuncType == bytejson.JsonModifyArrayAppend {
-					return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
-				}
-				return moerr.NewInvalidArg(proc.Ctx, jsonModifyFunctionName(jsonFuncType), "invalid path expression")
+				return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
 			}
 
 			pathExprs = append(pathExprs, &p)
@@ -1842,18 +1801,22 @@ rowLoop:
 		// build all values
 		valExprs := make([]bytejson.ByteJson, 0, (len(parameters)-1)/2+1)
 		for j := 2; j < len(parameters); j += 2 {
-			val, err := op.buildJsonModifyValue(proc, parameters[j], int(i))
+			val, err := op.buildJsonModifyValue(proc, parameters[j], int(i), jsonFuncType)
 			if err != nil {
 				return err
 			}
 			valExprs = append(valExprs, val)
 		}
 
-		out, err := fn(jsonBytes, pathExprs, valExprs)
+		document, err := parseJSONDocumentArgument(proc.Ctx, jsonBytes, isJSON, 1, functionName)
 		if err != nil {
 			return err
 		}
-		if out.IsNull() && jsonFuncType != bytejson.JsonModifyArrayAppend {
+		out, err := document.Modify(pathExprs, valExprs, jsonFuncType)
+		if err != nil {
+			return err
+		}
+		if out.IsNull() && !isArrayModifier {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
@@ -1877,16 +1840,60 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 	case bytejson.JsonModifyArrayAppend:
 		return "json_array_append"
 	default:
-		return "json_modify"
+		return ""
 	}
 }
 
-func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int) (bytejson.ByteJson, error) {
+func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int, mode bytejson.JsonModifyType) (bytejson.ByteJson, error) {
+	// 4.2 transports prepared scalars as text with a separate source kind.
+	// ARRAY_INSERT consumes that kind only at value positions.
+	if mode == bytejson.JsonModifyArrayInsert && v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
+		if value, handled, err := jsonPreparedScalar(proc, v, row, "json_array_insert"); handled {
+			return value, err
+		}
+	}
 	elem, err := (&opBuiltInJsonArray{}).convertToAny(proc, v, row)
 	if err != nil {
 		return bytejson.Null, err
 	}
 	return bytejson.CreateByteJSON(elem)
+}
+
+// jsonPreparedScalar converts a non-NULL text vector with prepared SQL type metadata.
+func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functionName string) (bytejson.ByteJson, bool, error) {
+	kind := v.GetPrepareParamKind()
+	switch kind {
+	case vector.PrepareParamDate:
+		return newTypedByteJson(bytejson.TpCodeDate, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamTime:
+		return newTypedByteJson(bytejson.TpCodeTime, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamDatetime:
+		return newTypedByteJson(bytejson.TpCodeDatetime, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamBinaryString:
+		return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamDecimal:
+		value := string(v.GetBytesAt(row))
+		if !validDecimalParameter(value) {
+			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid decimal parameter for %s", functionName)
+		}
+		return newTypedByteJson(bytejson.TpCodeDecimal, value), true, nil
+	case vector.PrepareParamFloat32:
+		value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
+		if err != nil {
+			return bytejson.Null, true, err
+		}
+		out, err := bytejson.CreateByteJSON(value)
+		return out, true, err
+	case vector.PrepareParamBoolean:
+		value := string(v.GetBytesAt(row))
+		out, err := bytejson.CreateByteJSON(value == "1" || value == "true")
+		return out, true, err
+	}
+	if !kind.IsString() {
+		out, err := types.ParseSliceToByteJson(v.GetBytesAt(row))
+		return out, true, err
+	}
+	return bytejson.Null, false, nil
 }
 
 type opBuiltInJsonArray struct{}
@@ -2198,7 +2205,7 @@ func (op *opBuiltInJsonObject) jsonObject(params []*vector.Vector, result vector
 		for i := 0; i < len(params); i += 2 {
 			// key must not be NULL
 			if params[i].IsNull(uint64(j)) {
-				return moerr.NewInvalidInputf(proc.Ctx, "JSON documents may not contain NULL member names")
+				return moerr.NewJSONDocumentNullKey(proc.Ctx)
 			}
 			// key may be any type, convert to string representation.
 			keyAny, err := arrayOp.convertToAny(proc, params[i], j)
@@ -2235,7 +2242,7 @@ func (op *opBuiltInJsonObject) jsonObject(params []*vector.Vector, result vector
 					}
 				}
 			case nil:
-				return moerr.NewInvalidInputf(proc.Ctx, "JSON documents may not contain NULL member names")
+				return moerr.NewJSONDocumentNullKey(proc.Ctx)
 			default:
 				key = fmt.Sprint(v)
 			}
@@ -2292,15 +2299,9 @@ func (op *opBuiltInJsonType) jsonType(params []*vector.Vector, result vector.Fun
 			}
 			continue
 		}
-		var bj bytejson.ByteJson
-		var err error
-		if isBinary {
-			bj = types.DecodeJson(val)
-		} else {
-			bj, err = types.ParseStringToByteJson(string(val))
-			if err != nil {
-				return err
-			}
+		bj, err := parseJSONDocumentArgument(proc.Ctx, val, isBinary, 1, "json_type")
+		if err != nil {
+			return err
 		}
 		tn := bj.TYPE()
 		if tn == "LITERAL" {
@@ -2359,7 +2360,7 @@ func jsonLengthRoot(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	strFn := func(v []byte) (int64, error) {
 		bj, err := types.ParseSliceToByteJson(v)
 		if err != nil {
-			return 0, moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid JSON document")
+			return 0, moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_length")
 		}
 		return jsonValueLength(bj), nil
 	}
@@ -2407,11 +2408,11 @@ func jsonLengthWithPath(ivecs []*vector.Vector, result vector.FunctionResultWrap
 			bj, err = types.ParseSliceToByteJson(jsonBytes)
 		}
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid JSON document")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_length")
 		}
 		path, err := types.ParseStringToPath(string(pathBytes))
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_length", "invalid path expression")
+			return moerr.NewInvalidJSONPath(proc.Ctx)
 		}
 		val := bj.Query([]*bytejson.Path{&path})
 		if val.IsNull() {
@@ -2473,7 +2474,7 @@ func jsonKeysRoot(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 			bj = types.DecodeJson(v)
 		}
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_keys", "invalid JSON document")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_keys")
 		}
 		keysArray, err := buildJsonKeysArray(bj)
 		if err != nil || keysArray.IsNull() {
@@ -2521,11 +2522,11 @@ func jsonKeysWithPath(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 			bj, err = types.ParseSliceToByteJson(jsonBytes)
 		}
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_keys", "invalid JSON document")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_keys")
 		}
 		path, err := types.ParseStringToPath(string(pathBytes))
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_keys", "invalid path expression")
+			return moerr.NewInvalidJSONPath(proc.Ctx)
 		}
 		val := bj.Query([]*bytejson.Path{&path})
 		if val.IsNull() || val.Type != bytejson.TpCodeObject {
@@ -2588,7 +2589,7 @@ func JsonPretty(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			bj = types.DecodeJson(v)
 		}
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_pretty", "invalid JSON document")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_pretty")
 		}
 		out, err := jsonPrettyPrint(bj, 0)
 		if err != nil {
@@ -2719,7 +2720,7 @@ func JsonSchemaValid(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 		}
 		schemaBJ, err := parseSchemaJSON(schemaBytes, schemaIsStr)
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_schema_valid", "invalid schema JSON")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_schema_valid")
 		}
 		if err := validateSchemaObject(proc.Ctx, "json_schema_valid", schemaBJ); err != nil {
 			return err
@@ -2797,7 +2798,7 @@ func JsonSchemaValidationReport(ivecs []*vector.Vector, result vector.FunctionRe
 		}
 		schemaBJ, err := parseSchemaJSON(schemaBytes, schemaIsStr)
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_schema_validation_report", "invalid schema JSON")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_schema_validation_report")
 		}
 		if err := validateSchemaObject(proc.Ctx, "json_schema_validation_report", schemaBJ); err != nil {
 			return err
@@ -2896,7 +2897,7 @@ func doJsonSchemaValidateCached(p1, p2 vector.FunctionParameterWrapper[types.Var
 	if docIsStr {
 		docBJ, err := types.ParseSliceToByteJson(docBytes)
 		if err != nil {
-			return nil, moerr.NewInvalidArg(proc.Ctx, fnName, "invalid document JSON")
+			return nil, moerr.NewInvalidJSONTextInParam(proc.Ctx, 2, fnName)
 		}
 		docJSON, _ = docBJ.MarshalJSON()
 	} else {
@@ -2922,7 +2923,7 @@ func doJsonSchemaValidateCached(p1, p2 vector.FunctionParameterWrapper[types.Var
 	schemaBytes, _ := p1.GetStrValue(row)
 	schemaBJ, err := parseSchemaJSON(schemaBytes, schemaIsStr)
 	if err != nil {
-		return nil, moerr.NewInvalidArg(proc.Ctx, fnName, "invalid schema JSON")
+		return nil, moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, fnName)
 	}
 	if err := validateSchemaObject(proc.Ctx, fnName, schemaBJ); err != nil {
 		return nil, err
@@ -3122,10 +3123,10 @@ func JsonValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		pathStr := string(pathBytes)
 		path, err := types.ParseStringToPath(pathStr)
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_value", "invalid path expression")
+			return moerr.NewInvalidJSONPath(proc.Ctx)
 		}
 		if !path.IsSimple() {
-			return moerr.NewInvalidArg(proc.Ctx, "json_value", "invalid path expression")
+			return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
 		}
 		// Extract value at path.
 		var bj bytejson.ByteJson
@@ -3135,7 +3136,7 @@ func JsonValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 			bj = types.DecodeJson(jsonBytes)
 		}
 		if err != nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_value", "invalid JSON document")
+			return moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_value")
 		}
 		val := bj.Query([]*bytejson.Path{&path})
 		if val.IsNull() {

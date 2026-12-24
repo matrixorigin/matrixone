@@ -57,10 +57,10 @@ func CoerceUserVariableNumber(value any, source vector.PrepareParamKind, target 
 			bits = 64
 		}
 		if signed {
-			number, err := parseSignedExplicitCastString(input, bits)
+			number, err := parseSignedExplicitCastString(input, bits, nil)
 			return strconv.FormatInt(number, 10), err
 		}
-		number, err := parseUnsignedExplicitCastString(input, bits)
+		number, err := parseUnsignedExplicitCastString(input, bits, nil)
 		return strconv.FormatUint(number, 10), err
 	case types.T_float32, types.T_float64:
 		if source.IsString() {

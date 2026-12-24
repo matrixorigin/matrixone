@@ -48,7 +48,120 @@ type restoreTestTxnSender struct{ rpc.TxnSender }
 
 func (restoreTestTxnSender) Close() error { return nil }
 
+func setupTxnIsolationTestClient(t *testing.T, mode txn.TxnMode, isolation txn.TxnIsolation) string {
+	t.Helper()
+	service := t.Name()
+	rt := moruntime.DefaultRuntime()
+	rt.SetGlobalVariables(moruntime.TxnMode, mode)
+	rt.SetGlobalVariables(moruntime.TxnIsolation, isolation)
+	rt.SetGlobalVariables(moruntime.TxnOptions, []client.TxnOption{client.WithSkipPushClientReady()})
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	txnClient := client.NewTxnClient(service, restoreTestTxnSender{})
+	t.Cleanup(func() { require.NoError(t, txnClient.Close()) })
+	txnClient.Resume()
+	InitServerLevelVars(service)
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	setPu(service, &config.ParameterUnit{SV: sv, TxnClient: txnClient})
+	return service
+}
+
 func TestBackgroundRestoreTxnModePreservesConfiguredIsolation(t *testing.T) {
+	service := setupTxnIsolationTestClient(t, txn.TxnMode_Optimistic, txn.TxnIsolation_SI)
+	for _, tc := range []struct {
+		name    string
+		restore bool
+		forceRC bool
+		mode    txn.TxnMode
+		level   txn.TxnIsolation
+	}{
+		{"account or cluster restore", true, false, txn.TxnMode_Pessimistic, txn.TxnIsolation_SI},
+		{"database or table restore", true, true, txn.TxnMode_Pessimistic, txn.TxnIsolation_RC},
+		{"ordinary background transaction", false, false, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &TxnHandler{txnCtx: t.Context()}
+			back := &backSession{feSessionImpl: feSessionImpl{service: service}, forcePessimisticRC: tc.forceRC}
+			back.SetRestore(tc.restore)
+			require.NoError(t, handler.createTxnOpUnsafe(&ExecCtx{reqCtx: t.Context(), ses: back}, nil))
+			t.Cleanup(func() { require.NoError(t, handler.txnOp.Rollback(context.Background())) })
+			meta := handler.txnOp.Txn()
+			require.Equal(t, tc.mode, meta.Mode)
+			require.Equal(t, tc.level, meta.Isolation)
+		})
+	}
+}
+
+func TestSetTransactionIsolationTxnMeta(t *testing.T) {
+	for _, mode := range []txn.TxnIsolation{txn.TxnIsolation_RC, txn.TxnIsolation_SI} {
+		t.Run(mode.String(), func(t *testing.T) {
+			testSetTransactionIsolationTxnMeta(t, mode)
+		})
+	}
+}
+
+func testSetTransactionIsolationTxnMeta(t *testing.T, defaultIsolation txn.TxnIsolation) {
+	service := setupTxnIsolationTestClient(t, txn.TxnMode_Pessimistic, defaultIsolation)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	workspace := mock_frontend.NewMockWorkspace(ctrl)
+	workspace.EXPECT().GetHaveDDL().Return(false).AnyTimes()
+	workspace.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
+	storage.EXPECT().New(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, op client.TxnOperator) error {
+		op.AddWorkspace(workspace)
+		return nil
+	}).AnyTimes()
+	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+
+	handler := InitTxnHandler(service, storage, ctx, nil)
+	defer handler.Close()
+	ses := &Session{feSessionImpl: feSessionImpl{service: service, txnHandler: handler}}
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses}
+	txnStatement, err := mysql.ParseOne(ctx, "set transaction isolation level repeatable read, read only", 1)
+	require.NoError(t, err)
+	defer txnStatement.Free()
+	require.NoError(t, setTransactionCharacteristics(ses, execCtx, txnStatement.(*tree.SetTransaction)))
+	require.True(t, handler.hasPendingCharacteristics())
+
+	defer func() {
+		if handler.InActiveTxn() {
+			execCtx.txnOpt.byRollback = true
+			require.NoError(t, handler.Rollback(execCtx))
+		}
+	}()
+	execCtx.stmt = &tree.BeginTransaction{}
+	execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: true}
+	require.NoError(t, handler.Create(execCtx))
+	require.Equal(t, defaultIsolation, handler.GetTxn().Txn().Isolation)
+	require.Equal(t, defaultIsolation == txn.TxnIsolation_RC, handler.GetTxn().(interface{ RepeatableReads() bool }).RepeatableReads())
+	require.False(t, handler.hasPendingCharacteristics())
+	_, readOnly := handler.readOnlyMode()
+	require.True(t, readOnly)
+
+	execCtx.txnOpt.byRollback = true
+	require.NoError(t, handler.Rollback(execCtx))
+	execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: true}
+	require.NoError(t, handler.Create(execCtx))
+	require.Equal(t, defaultIsolation, handler.GetTxn().Txn().Isolation)
+	require.False(t, handler.GetTxn().(interface{ RepeatableReads() bool }).RepeatableReads())
+	_, readOnly = handler.readOnlyMode()
+	require.False(t, readOnly)
+
+	execCtx.txnOpt.byRollback = true
+	require.NoError(t, handler.Rollback(execCtx))
+	stmt, err := mysql.ParseOne(ctx, "set transaction isolation level read committed", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.NoError(t, setTransactionCharacteristics(ses, execCtx, stmt.(*tree.SetTransaction)))
+	execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: true}
+	require.NoError(t, handler.Create(execCtx))
+	require.Equal(t, txn.TxnIsolation_RC, handler.GetTxn().Txn().Isolation)
+	require.False(t, handler.GetTxn().(interface{ RepeatableReads() bool }).RepeatableReads())
+}
+
+func TestStatementExportLoggerTxnModeOnOptimisticCN(t *testing.T) {
 	service := t.Name()
 	rt := moruntime.DefaultRuntime()
 	rt.SetGlobalVariables(moruntime.TxnMode, txn.TxnMode_Optimistic)
@@ -65,21 +178,24 @@ func TestBackgroundRestoreTxnModePreservesConfiguredIsolation(t *testing.T) {
 	setPu(service, &config.ParameterUnit{SV: sv, TxnClient: txnClient})
 
 	for _, tc := range []struct {
-		name    string
-		restore bool
-		forceRC bool
-		mode    txn.TxnMode
-		level   txn.TxnIsolation
+		name     string
+		user     string
+		explicit bool
+		mode     txn.TxnMode
+		level    txn.TxnIsolation
 	}{
-		{"account or cluster restore", true, false, txn.TxnMode_Pessimistic, txn.TxnIsolation_SI},
-		{"database or table restore", true, true, txn.TxnMode_Pessimistic, txn.TxnIsolation_RC},
-		{"ordinary background transaction", false, false, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
+		{"logger explicit", "mo_logger", true, txn.TxnMode_Pessimistic, txn.TxnIsolation_RC},
+		{"logger implicit", "mo_logger", false, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
+		{"other user explicit", "root", true, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := &TxnHandler{txnCtx: t.Context()}
-			back := &backSession{feSessionImpl: feSessionImpl{service: service}, forcePessimisticRC: tc.forceRC}
-			back.SetRestore(tc.restore)
-			require.NoError(t, handler.createTxnOpUnsafe(&ExecCtx{reqCtx: t.Context(), ses: back}))
+			back := &backSession{feSessionImpl: feSessionImpl{service: service}}
+			back.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: tc.user})
+			require.NoError(t, handler.createTxnOpUnsafe(&ExecCtx{
+				reqCtx: t.Context(), ses: back,
+				txnOpt: FeTxnOption{byBegin: tc.explicit},
+			}, nil))
 			t.Cleanup(func() { require.NoError(t, handler.txnOp.Rollback(context.Background())) })
 			meta := handler.txnOp.Txn()
 			require.Equal(t, tc.mode, meta.Mode)
