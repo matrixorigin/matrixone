@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"runtime"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -30,6 +32,12 @@ const (
 	localDomainBitmapMinProbeRows = 2_000_000
 )
 
+// localDomainBitmapFaster says that a bitmap is known to be tested faster than a
+// bloom filter on this machine. That is measured on arm64 only. On amd64 the
+// bloom filter's AVX2 loop takes 34 instructions per key and the bitmap's 21,
+// too close to rely on without a measurement. It is a variable for tests.
+var localDomainBitmapFaster = runtime.GOARCH == "arm64"
+
 // localRuntimeFilterDomainsWithStats plans the domains of q with the table
 // statistics that stats returns, nil when a table has none.
 func localRuntimeFilterDomainsWithStats(q *planpb.Query, stats func(tableID uint64) *pb.StatsInfo) []*planpb.LocalRuntimeFilterDomain {
@@ -40,6 +48,9 @@ func localRuntimeFilterDomainsWithStats(q *planpb.Query, stats func(tableID uint
 		}
 		return s.NdvMap[column]
 	})
+	if !localDomainBitmapFaster {
+		return domains
+	}
 	var parents []int32
 	for _, d := range domains {
 		if q.Nodes[d.SourceScanNodeId].NodeType != planpb.Node_JOIN {

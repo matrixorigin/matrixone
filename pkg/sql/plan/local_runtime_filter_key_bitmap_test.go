@@ -47,7 +47,25 @@ func keyBitmapTestQuery() (*planpb.Query, map[uint64]*pb.StatsInfo) {
 	return q, stats
 }
 
+func setLocalDomainBitmapFaster(t *testing.T, faster bool) {
+	old := localDomainBitmapFaster
+	localDomainBitmapFaster = faster
+	t.Cleanup(func() { localDomainBitmapFaster = old })
+}
+
+// Without a measurement for the machine's CPUs every domain keeps its bloom filter.
+func TestKeyBitmapNeedsAMeasuredArchitecture(t *testing.T) {
+	for _, faster := range []bool{false, true} {
+		setLocalDomainBitmapFaster(t, faster)
+		q, stats := keyBitmapTestQuery()
+		domains := localRuntimeFilterDomainsWithStats(q, func(id uint64) *pb.StatsInfo { return stats[id] })
+		require.Len(t, domains, 1)
+		require.Equal(t, faster, domains[0].KeyBitmap)
+	}
+}
+
 func TestKeyBitmapAdmission(t *testing.T) {
+	setLocalDomainBitmapFaster(t, true)
 	limit := GetColExpr(planpb.Type{Id: int32(types.T_uint64)}, 0, 0)
 	above := func(kind planpb.Node_NodeType) func(*planpb.Query, map[uint64]*pb.StatsInfo) {
 		return func(q *planpb.Query, _ map[uint64]*pb.StatsInfo) { q.Nodes[3].NodeType = kind }
@@ -115,6 +133,7 @@ func TestKeyBitmapAdmission(t *testing.T) {
 
 // The TPC-H filters that may become a bitmap at SF100, and no others.
 func TestKeyBitmapTPCH(t *testing.T) {
+	setLocalDomainBitmapFaster(t, true)
 	var got []string
 	for i := 1; i <= 22; i++ {
 		sql, err := os.ReadFile(fmt.Sprintf("tpch/q%d.sql", i))
