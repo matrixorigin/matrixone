@@ -105,27 +105,23 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 }
 
 // exactSteps splits ps into the steps of a filter. Neighbors that compare a
-// column with constants are one step. A later step of bounds joins the first one
-// of its column, whose pass over the rows runs anyway. Only whole steps join, so
-// no other step gains or loses a predicate.
+// column with constants are one step.
 func exactSteps(ps []ExactScanPredicate) []exactStep {
 	var steps []exactStep
-	firstOf := make(map[int]int) // column -> its first step of bounds
+	var seen uint64 // the columns with bounds, modulo 64
+	again := false
 	for rest := ps; len(rest) > 0; {
 		step := exactStep{ps: exactConstRun(rest)}
 		rest = rest[len(step.ps):]
 		if step.isBounds() {
-			p := &step.ps[0]
-			first, ok := firstOf[p.Column]
-			if ok && steps[first].ps[0].Type.Oid == p.Type.Oid {
-				steps[first].ps = append(steps[first].ps, step.ps...)
-				continue
-			}
-			if !ok {
-				firstOf[p.Column] = len(steps)
-			}
+			column := uint64(1) << (uint(step.ps[0].Column) % 64)
+			again = again || seen&column != 0
+			seen |= column
 		}
 		steps = append(steps, step)
+	}
+	if again {
+		steps = joinExactBounds(steps)
 	}
 	for i := range steps {
 		if len(steps[i].ps) > 1 {
@@ -133,6 +129,29 @@ func exactSteps(ps []ExactScanPredicate) []exactStep {
 		}
 	}
 	return steps
+}
+
+// joinExactBounds joins a step of bounds to the first one of its column, whose
+// pass over the rows runs anyway. Only whole steps join, so no other step gains or
+// loses a predicate. It reuses steps.
+func joinExactBounds(steps []exactStep) []exactStep {
+	firstOf := make(map[int]int) // column -> its first step of bounds in joined
+	joined := steps[:0]
+	for _, step := range steps {
+		if step.isBounds() {
+			p := &step.ps[0]
+			first, ok := firstOf[p.Column]
+			if ok && joined[first].ps[0].Type.Oid == p.Type.Oid {
+				joined[first].ps = append(joined[first].ps, step.ps...)
+				continue
+			}
+			if !ok {
+				firstOf[p.Column] = len(joined)
+			}
+		}
+		joined = append(joined, step)
+	}
+	return joined
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
