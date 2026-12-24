@@ -431,6 +431,20 @@ func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 					scope = "table recovery_window_34635 t"
 				}
 				exec("create pitr rw31918 for " + scope + " range 1 'h'" + tc.suffix)
+				restore := func(at string) error {
+					_, err := db.ExecContext(ctx, fmt.Sprintf("restore %s from pitr rw31918 '%s'", target, at))
+					return err
+				}
+				first := readPitrWindows(t, ctx, db, "show recovery_window for account sys", "sys", "t", "rw31918")[0].start
+				if tc.level == "table" {
+					exec("truncate table recovery_window_34635.t")
+				} else {
+					require.NoError(t, restore(first.Format("2006-01-02 15:04:05.999999999")))
+				}
+				require.NoError(t, restore(first.Format("2006-01-02 15:04:05.999999999")))
+				var bound int
+				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on t.reldatabase=p.database_name where p.pitr_name='rw31918' and p.pitr_status=1 and t.relname='t' and p.obj_id=if(p.level='table',t.rel_id,t.reldatabase_id)").Scan(&bound))
+				require.Equal(t, 1, bound)
 				exec("insert into recovery_window_34635.t values (2)")
 				if tc.level == "table" {
 					exec("drop table recovery_window_34635.t")
@@ -441,15 +455,12 @@ func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 				exec("create table recovery_window_34635.t (id int primary key)")
 				exec("insert into recovery_window_34635.t values (99)")
 				windows := readPitrWindows(t, ctx, db, "show recovery_window for account sys", "sys", "t", "rw31918")
-				require.Len(t, windows, 1)
-				restore := func(at string) error {
-					_, err := db.ExecContext(ctx, fmt.Sprintf("restore %s from pitr rw31918 '%s'", target, at))
-					return err
-				}
+				require.NotEmpty(t, windows)
 				var now string
 				require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&now))
 				require.ErrorContains(t, restore(now), "was not active")
-				for i, at := range []time.Time{windows[0].start, windows[0].end} {
+				end := slices.MaxFunc(windows, func(a, b observedRecoveryWindow) int { return a.end.Compare(b.end) }).end
+				for i, at := range []time.Time{first, end} {
 					require.NoError(t, restore(at.Format("2006-01-02 15:04:05.999999999")))
 					var ids string
 					require.NoError(t, db.QueryRowContext(ctx, "select group_concat(id order by id) from recovery_window_34635.t").Scan(&ids))

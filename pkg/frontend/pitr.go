@@ -982,6 +982,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	var (
 		restoreLevel             tree.RestoreLevel
 		ts                       int64
+		verifiedPolicy           string
 		pitrExist                bool
 		sortedFkTbls             []string
 		fkTableMap               map[string]*tableInfo
@@ -1012,7 +1013,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			err = flushRestoredBranchOrigins(ctx, bh)
 		}
 		if err == nil {
-			err = rebindRestoredPitrs(ctx, bh)
+			err = rebindRestoredPitrs(ctx, bh, ts, verifiedPolicy)
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -1054,21 +1055,35 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	if err = checkPitrInValidDurtion(ts, pitr, ses.GetTimeZone(), time.Now()); err != nil {
 		return stats, err
 	}
-	// Use the same inclusive retirement boundary as SHOW. Both CREATE paths
-	// stamp create_time before commit, so the UUID need not be visible at
-	// the first valid instant (create_time + 1).
+	// At SHOW's first valid instant CREATE may not have committed yet.
+	// In that gap require a physical binding from the UUID's change history.
 	if pitr.hasStatus && (pitr.level == "database" || pitr.level == "table") {
 		source, id := compile.PitrRestoreSource(pitr.level == "database", ts)
-		rows, err := historicalLineageQuery(defines.AttachAccountId(ctx, sysAccountID), bh, fmt.Sprintf(
-			"select p.pitr_id from mo_catalog.mo_pitr p %s"+
+		sysCtx := defines.AttachAccountId(ctx, sysAccountID)
+		rows, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
+			"select if(h.obj_id is null,ifnull(%s,0),0) from mo_catalog.mo_pitr p %s"+
 				"where p.create_account = %d and p.pitr_id = '%s' and (p.pitr_status = 1 or p.pitr_status_changed_time >= %d) "+
-				"and (%s is null or %s = ifnull(h.obj_id,p.obj_id))",
-			source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id))
+				"and (%s is null or h.obj_id is null or %s = h.obj_id)",
+			id, source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id))
 		if err != nil {
 			return stats, err
 		}
 		if !execResultArrayHasData(rows) {
 			return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+		}
+		sourceID, err := rows[0].GetUint64(sysCtx, 0, 0)
+		if err != nil {
+			return stats, err
+		}
+		if sourceID != 0 && sourceID != pitr.objId {
+			versions := map[uint64]bool{}
+			if err = collectPitrVersions(sysCtx, ses, bh, ts, backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime-1, map[string]map[uint64]bool{pitr.pitrId: versions}); err != nil {
+				return stats, err
+			}
+			if !versions[sourceID] {
+				return stats, moerr.NewInternalErrorf(ctx, "pitr %s was not active at the requested timestamp", pitrName)
+			}
+			verifiedPolicy = pitr.pitrId
 		}
 	}
 

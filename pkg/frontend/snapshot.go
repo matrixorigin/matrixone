@@ -921,13 +921,9 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
-func rebindRestoredPitrs(ctx context.Context, bh BackgroundExec) error {
-	history, ok := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
-	if !ok {
-		return nil
-	}
+func rebindRestoredPitrs(ctx context.Context, bh BackgroundExec, at int64, verifiedPolicy string) error {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	return compile.RebindRestoredPitrs(ctx, history.snapshot.Physical(), time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
+	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
 		bh.ClearExecResultSet()
 		return bh.Exec(sysCtx, sql)
 	})
@@ -953,6 +949,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	tblName := string(stmt.TableName)
 	snapshotName := string(stmt.SnapShotName)
 
+	var snapshot *snapshotRecord
 	var restoreAccount uint32
 	var toAccountId uint32
 	var retiredMongoDBAccountIDs []uint32
@@ -965,7 +962,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			err = flushRestoredBranchOrigins(ctx, bh)
 		}
 		if err == nil {
-			err = rebindRestoredPitrs(ctx, bh)
+			err = rebindRestoredPitrs(ctx, bh, snapshot.ts, "")
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
@@ -989,7 +986,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if stmt.Level == tree.RESTORELEVELACCOUNT && !ses.GetTenantInfo().IsSysTenant() {
 		target = ses.GetTenantInfo()
 	}
-	snapshot, err := lookupSnapshotByName(ctx, bh, snapshotName, target)
+	snapshot, err = lookupSnapshotByName(ctx, bh, snapshotName, target)
 	if err != nil {
 		return stats, err
 	}

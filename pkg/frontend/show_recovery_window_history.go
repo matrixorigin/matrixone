@@ -167,26 +167,24 @@ func collectRecoveryBindings(ctx context.Context, ses *Session, bh BackgroundExe
 	if len(byID) == 0 {
 		return nil
 	}
-	rows, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
-		"select pitr_id, obj_id from mo_catalog.mo_pitr {MO_TS = %d} where account_id in (%s) and level in ('database','table')", start, strings.Join(accounts, ",")))
+	rows, err := getStringColsList(ctx, bh, fmt.Sprintf(
+		"select pitr_id, cast(obj_id as varchar(20)) from mo_catalog.mo_pitr {MO_TS = %d} where account_id in (%s) and level in ('database','table')", start, strings.Join(accounts, ",")), 0, 1)
 	if err != nil {
 		return err
 	}
-	if execResultArrayHasData(rows) {
-		for i := uint64(0); i < rows[0].GetRowCount(); i++ {
-			id, err := rows[0].GetString(ctx, i, 0)
+	for _, row := range rows {
+		if objects := byID[row[0]]; objects != nil {
+			obj, err := strconv.ParseUint(row[1], 10, 64)
 			if err != nil {
 				return err
 			}
-			if objects := byID[id]; objects != nil {
-				obj, err := rows[0].GetUint64(ctx, i, 1)
-				if err != nil {
-					return err
-				}
-				objects[obj] = true
-			}
+			objects[obj] = true
 		}
 	}
+	return collectPitrVersions(ctx, ses, bh, start, end, byID)
+}
+
+func collectPitrVersions(ctx context.Context, ses *Session, bh BackgroundExec, start, end int64, byID map[string]map[uint64]bool) error {
 	db, err := ses.GetTxnHandler().GetStorage().Database(ctx, catalog.MO_CATALOG, backgroundExecTxnOperator(bh))
 	if err != nil {
 		return err
