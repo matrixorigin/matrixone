@@ -188,7 +188,14 @@ func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
 		return false
 	}
 	ses, ok := tcc.GetSession().(*Session)
-	if !ok || ses == nil || !ses.updateChangedRows() {
+	if !ok || ses == nil {
+		return false
+	}
+	if frozen := tcc.execCtx.preparedCountChangedRows; frozen != nil {
+		if !*frozen || ses.GetIsInternal() {
+			return false
+		}
+	} else if !ses.updateChangedRows() {
 		return false
 	}
 	switch tcc.execCtx.stmt.(type) {

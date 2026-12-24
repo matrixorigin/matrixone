@@ -2621,6 +2621,7 @@ func createPrepareStmtInSession(
 		protocolVersion:       protocolVersion,
 		getFromSendLongData:   make(map[int]struct{}),
 		schedulingSQLMode:     sqlMode,
+		countChangedRows:      owner.updateChangedRows(),
 		roleRules:             roleRules,
 		optionalRewrites:      optionalRewrites,
 	}

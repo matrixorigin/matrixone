@@ -671,10 +671,14 @@ func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerConte
 	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
 		previousDB := compilerCtx.GetDatabase()
 		previousVariables := execCtx.boundUserVariableTypes
+		// Replanning must retain the UPDATE count mode selected at PREPARE.
+		previousCounts := execCtx.preparedCountChangedRows
+		execCtx.preparedCountChangedRows = &prepared.countChangedRows
 		execCtx.boundUserVariableTypes = prepared.userVariableTypes
 		compilerCtx.SetDatabase(prepared.defaultDatabase)
 		defer func() {
 			execCtx.boundUserVariableTypes = previousVariables
+			execCtx.preparedCountChangedRows = previousCounts
 			compilerCtx.SetDatabase(previousDB)
 		}()
 		return fn()
