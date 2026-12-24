@@ -736,6 +736,91 @@ func BenchmarkLocalDomainFillCosts(b *testing.B) {
 	}
 }
 
+// Several joins filter one scan: each batch is tested by every filter in turn,
+// so the filters share the caches, which no filter's own size shows. "one" is a
+// bitmap beside bloom filters; the spans marked wide make the bitmaps as large
+// as bitmapFits allows. Run it with -cpu 1,10.
+func BenchmarkLocalDomainFiltersInTurn(b *testing.B) {
+	const batches = 64
+	type size struct{ span, build int64 }
+	type filter struct {
+		bloom  *bloomfilter.BlockedFilter
+		bitmap *docfilter.CbitmapFilter
+		probes []*vector.Vector
+	}
+	small, medium, large := size{1_000_000, 80_000}, size{1_500_000, 190_000}, size{15_000_000, 1_900_000}
+	for _, test := range []struct {
+		name  string
+		sizes []size
+	}{
+		{"small", []size{small, small, small}},
+		{"medium", []size{medium, medium, medium}},
+		{"large", []size{large, large, large}},
+		{"mixed", []size{large, medium, small}},
+		{"smallwide", []size{{1_300_000, 80_000}, {1_300_000, 80_000}, {1_300_000, 80_000}}},
+		{"largewide", []size{{40_000_000, 1_900_000}, {40_000_000, 1_900_000}, {40_000_000, 1_900_000}}},
+	} {
+		mp := mpool.MustNewZero()
+		rng := rand.New(rand.NewPCG(2, 3))
+		filters := make([]filter, len(test.sizes))
+		for i, size := range test.sizes {
+			f := &filters[i]
+			var ok bool
+			f.bloom, ok = bloomfilter.NewBlockedFilter(size.build)
+			require.True(b, ok)
+			bytes, ok := docfilter.CbitmapBytes(uint64(size.span))
+			require.True(b, ok)
+			var err error
+			f.bitmap, err = docfilter.NewCbitmapFilterIn(make([]byte, bytes), 1, uint64(size.span))
+			require.NoError(b, err)
+			keys := make([]int64, LocalDomainBatchRows)
+			random := func() *vector.Vector {
+				for j := range keys {
+					keys[j] = 1 + rng.Int64N(size.span)
+				}
+				return testutil.MakeInt64Vector(keys, nil, mp)
+			}
+			for from := int64(0); from < size.build; from += LocalDomainBatchRows {
+				vec := random()
+				require.True(b, f.bloom.AddVector(vec))
+				f.bitmap.AddFixedVector(vec)
+				vec.Free(mp)
+			}
+			for range batches {
+				f.probes = append(f.probes, random())
+			}
+		}
+		for n := 1; n <= len(filters); n++ {
+			for _, mode := range []string{"bloom", "one", "bitmap"} {
+				b.Run(fmt.Sprintf("%s/filters=%d/%s", test.name, n, mode), func(b *testing.B) {
+					var worker atomic.Int64
+					b.RunParallel(func(pb *testing.PB) {
+						mask := make([]uint8, LocalDomainBatchRows)
+						for i := worker.Add(1) * 37; pb.Next(); i++ {
+							for j := range filters[:n] {
+								f := &filters[j]
+								if mode == "bitmap" || mode == "one" && j == 0 {
+									f.bitmap.TestFixedVectorInto(f.probes[i%batches], mask)
+								} else {
+									f.bloom.TestFixedVectorInto(f.probes[i%batches], mask)
+								}
+							}
+						}
+					})
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())*float64(runtime.GOMAXPROCS(0))/
+						float64(int64(b.N)*int64(n)*LocalDomainBatchRows), "cpu-ns/row")
+				})
+			}
+		}
+		for _, f := range filters {
+			f.bloom.Free()
+			for _, vec := range f.probes {
+				vec.Free(mp)
+			}
+		}
+	}
+}
+
 // The per-worker state fits the 256 bytes that a domain reserves for it beside
 // the mask and the row list: table_scan checks its own part.
 func TestLocalDomainProbeSize(t *testing.T) {

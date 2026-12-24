@@ -80,9 +80,11 @@ const (
 	localDomainRunSample = 1024
 
 	// What a fill costs, in picoseconds: a build row is read for the range of the
-	// keys and then written, while the other workers wait.
-	localDomainRangeRowPs = 600
-	localDomainWriteRowPs = 1800
+	// keys and then written, while the other workers wait. These and
+	// localDomainRowSavesPs are the less favorable values of two machines
+	// (BenchmarkLocalDomainFillCosts with -cpu 10).
+	localDomainRangeRowPs = 660
+	localDomainWriteRowPs = 1030
 	// localDomainSmallFilterBytes separates the filters for which
 	// localDomainRowSavesPs has a value.
 	localDomainSmallFilterBytes = 1 << 20
@@ -454,7 +456,7 @@ func localDomainRowSavesPs(filterBytes uint64) float64 {
 	if filterBytes <= localDomainSmallFilterBytes {
 		return 500
 	}
-	return 1000
+	return 600
 }
 
 // localDomainFillPays compares the saving on the rows still to be read, of
