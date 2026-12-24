@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	limitop "github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	offsetop "github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -849,6 +850,70 @@ func TestRewriteAutoModeInTableExpr_ApplyTableExpr(t *testing.T) {
 	right := applyExpr.Right.(*tree.AliasedTableExpr).Expr.(*tree.Subquery).Select.(*tree.Select)
 	assert.Equal(t, "pre", left.RankOption.Option["mode"])
 	assert.Equal(t, "pre", right.RankOption.Option["mode"])
+}
+
+func TestHasUnresolvedFullTextPlannerPaths(t *testing.T) {
+	for _, tc := range []struct {
+		sql        string
+		unresolved bool
+	}{
+		{"select empno from constraint_test.emp where ename = 'hello'", false},
+		{"select empno from constraint_test.emp where match(ename) against('hello')", true},
+		{"select empno from constraint_test.emp order by match(ename) against('hello')", true},
+		{"select l.empno from constraint_test.emp l join constraint_test.emp r on match(l.ename) against('hello')", true},
+		{"select count(*) from constraint_test.emp group by match(ename) against('hello')", true},
+		{"select max(match(ename) against('hello')) from constraint_test.emp", true},
+		{"select row_number() over (order by match(ename) against('hello')) from constraint_test.emp", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			ctx := plan2.NewMockOptimizer(true).CurrentContext()
+			ctx.GetProcess().SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "BM25", nil })
+			stmts, err := mysql.Parse(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			built, err := plan2.BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			require.Equal(t, tc.unresolved, hasUnresolvedFullText(built.GetQuery()))
+		})
+	}
+}
+
+func TestHasUnresolvedFullTextReachability(t *testing.T) {
+	call := func(name string, args ...*plan.Expr) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: name}, Args: args,
+		}}}
+	}
+	match := call("fulltext_match")
+	score := call("round", call("fulltext_match_score"))
+	q := &plan.Query{
+		Steps: []int32{0, 2},
+		Nodes: []*plan.Node{
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{1}},
+			{NodeType: plan.Node_FILTER, FilterList: []*plan.Expr{match}},
+			{NodeType: plan.Node_PROJECT, Children: []int32{3, 3}},
+			{NodeType: plan.Node_FUNCTION_SCAN, TblFuncExprList: []*plan.Expr{call("fulltext2_search")}},
+		},
+	}
+	// Rewriting can leave an orphan filter and source table metadata.
+	q.Nodes[3].TableDef = &plan.TableDef{Cols: []*plan.ColDef{{Default: &plan.Default{Expr: match}}}}
+	require.False(t, hasUnresolvedFullText(q))
+	q.Nodes[3].ProjectList = []*plan.Expr{score}
+	require.True(t, hasUnresolvedFullText(q))
+	q.Nodes[3].ProjectList = nil
+	q.Nodes[2].Children = []int32{1}
+	require.True(t, hasUnresolvedFullText(q))
+
+	for _, node := range []*plan.Node{
+		{OnList: []*plan.Expr{{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{match}}}}}},
+		{SingleJoinDistinctKey: score},
+		{IndexReaderParam: &plan.IndexReaderParam{DistRange: &plan.DistRange{LowerBound: score}}},
+		{RuntimeFilterProbeList: []*plan.RuntimeFilterSpec{{Expr: match}}},
+		{RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{{BuildExpr: score}}},
+		{RowsetData: &plan.RowsetData{Cols: []*plan.ColData{{Data: []*plan.RowsetExpr{{Expr: match}}}}}},
+	} {
+		require.True(t, nodeContainsUnresolvedFullText(node))
+	}
 }
 
 func TestMarkInsertTableScansNotLockMetaDoesNotMutateWriteTarget(t *testing.T) {
