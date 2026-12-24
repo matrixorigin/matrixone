@@ -114,7 +114,45 @@ from .version import FeatureRequirement, VersionInfo, VersionManager, requires_v
 from .sqlalchemy_select import select, compile_select_to_sql
 from .sqlalchemy_ext.snapshot import with_snapshot, enable_snapshot_method
 
-__version__ = "0.1.16"
+
+def _package_version():
+    from importlib.metadata import PackageNotFoundError, version
+    from pathlib import Path
+
+    distribution = "matrixone-python-sdk"
+    # A source checkout can shadow an older installed wheel. In that case
+    # report the checkout's own static project metadata, not the other install.
+    manifest = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if manifest.is_file():
+        import re
+
+        fields = {}
+        in_project = False
+        try:
+            with manifest.open(encoding="utf-8") as source:
+                for raw in source:
+                    line = raw.strip()
+                    if line.startswith("["):
+                        if in_project:
+                            break
+                        in_project = line.split("#", 1)[0].strip() == "[project]"
+                    elif in_project:
+                        # These are the single-line fields in our manifest;
+                        # core Python 3.8 does not have a TOML reader.
+                        field = re.fullmatch(r"""(name|version)\s*=\s*(["'])([^"']+)\2\s*(?:#.*)?""", line)
+                        if field:
+                            fields[field[1]] = field[3]
+        except (OSError, UnicodeError):
+            pass
+        if fields.get("name") == distribution and fields.get("version"):
+            return fields["version"]
+    try:
+        return version(distribution)
+    except PackageNotFoundError:
+        return "0+unknown"
+
+
+__version__ = _package_version()
 __all__ = [
     "with_snapshot",
     "enable_snapshot_method",
