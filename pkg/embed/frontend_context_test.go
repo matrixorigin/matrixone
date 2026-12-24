@@ -207,6 +207,16 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "1.0000", chained)
 			require.Equal(t, "0.0313", standalone)
 		})
+		t.Run("conditional comparison precision", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var signed, exact, fallback, selected, branch, text int
+			row := conn.QueryRowContext(ctx, `select coalesce(-1/32,-1/32)=-1/32,
+ coalesce(-1/16,-1/16)=-1/16, ifnull(null,-1/32)=-1/32,
+ if(true,-1/32,0)=-1/32, (case when true then -1/32 else 0 end)=-1/32,
+ coalesce(length(concat('',1/3)),0)=6`)
+			require.NoError(t, row.Scan(&signed, &exact, &fallback, &selected, &branch, &text))
+			require.Equal(t, []int{1, 1, 1, 1, 1, 1}, []int{signed, exact, fallback, selected, branch, text})
+		})
 		t.Run("text scale in predicates", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=4")
 			var text string

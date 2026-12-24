@@ -3141,7 +3141,10 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	default:
 		// Text consumers must see the same scale in projections and predicates.
-		if b.division.project || b.division.consume {
+		// Conditional results pass their selected value to the comparison.
+		// Nested text functions still establish their own display boundary.
+		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
+		if b.division.project || (b.division.consume && !conditional) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
