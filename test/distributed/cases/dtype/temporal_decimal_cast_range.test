@@ -30,5 +30,14 @@ from temporal_decimal_cast_range_t order by id;
 set time_zone = '+08:00';
 select cast(ts as decimal(20,6)) as timestamp_session_zone
 from temporal_decimal_cast_range_t where id = 1;
+-- DECIMAL256 must pack local time and round only at the final scale.
+select cast(cast('2026-10-28' as date) as decimal(39,2)) as d39, cast(cast(2026 as year) as decimal(50,1)) as y50;
+select id, cast(d as decimal(39,2)) as d39, cast(tm as decimal(50,2)) as tm50, cast(dt as decimal(65,30)) as dt65, cast(ts as decimal(50,4)) as ts50 from temporal_decimal_cast_range_t order by id;
+select cast(cast('2026-10-28 01:02:03.5' as datetime(1)) as decimal(39,30)) as clamped;
+drop table if exists temporal_decimal_now;
+create table temporal_decimal_now(packed decimal(50,4), ts timestamp(6));
+insert into temporal_decimal_now values (now(), now());
+select count(*) from temporal_decimal_now where packed = cast(ts as decimal(38,4)) and packed > 0;
+drop table temporal_decimal_now;
 drop table temporal_decimal_cast_range_t;
 set time_zone = @temporal_decimal_saved_time_zone;
