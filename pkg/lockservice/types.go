@@ -175,6 +175,7 @@ type CommitSequenceProvider interface {
 // A zero value is reserved for legacy/internal callers and is rejected while a
 // persistent unknown-commit fence is active.
 type CommitRequestMeta struct {
+	Recovery         RecoveryStamp
 	DeadlineUnixNano int64
 	Sequence         uint64
 }
@@ -298,7 +299,8 @@ type Server interface {
 
 // LockOptions options for lock
 type LockOptions struct {
-	shared *sharedOps // local proxy batch, never sent to the owner
+	shared      *sharedOps // local proxy batch, never sent to the owner
+	proxyShared bool       // remote shared lock may represent proxy readers
 	pb.LockOptions
 	async                      bool
 	remoteLockOwnerWaitTimeout time.Duration

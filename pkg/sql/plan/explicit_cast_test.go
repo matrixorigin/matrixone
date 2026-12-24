@@ -56,6 +56,7 @@ func TestUseExplicitCastOverload(t *testing.T) {
 		{name: "signed integer", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), FamilyString: "integer"}, want: true},
 		{name: "unsigned", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONGLONG), Unsigned: true}, want: true},
 		{name: "decimal", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_NEWDECIMAL), FamilyString: "decimal"}, want: true},
+		{name: "json", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_JSON), FamilyString: "json"}, want: true},
 		{name: "tinyint", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_TINY), FamilyString: "tinyint"}},
 		{name: "smallint", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_SHORT), FamilyString: "smallint"}},
 		{name: "int", typ: tree.InternalType{Oid: uint32(defines.MYSQL_TYPE_LONG), FamilyString: "int"}},
@@ -64,7 +65,10 @@ func TestUseExplicitCastOverload(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.want, useExplicitCastOverload(&tree.T{InternalType: test.typ}))
+			typ := &tree.T{InternalType: test.typ}
+			require.Equal(t, test.want, useExplicitCastOverload(t.Context(), typ))
+			legacyCtx := context.WithValue(t.Context(), legacyJSONCastBindingKey{}, true)
+			require.Equal(t, test.want && test.typ.Oid != uint32(defines.MYSQL_TYPE_JSON), useExplicitCastOverload(legacyCtx, typ))
 		})
 	}
 }

@@ -88,7 +88,7 @@ query_geo_projection  𝄀
 query_set_projection
 select id from query_sales.orders
 where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null;
-invalid input: json text invalid json
+Data truncation: Invalid JSON text in argument 1 to function json_extract: invalid JSON document.
 create publication paid_orders database query_sales query
 (select o.id as order_id, c.region, c.id as matched_customer, o.amount from orders o left join query_sales.customers c
 on o.customer_id = c.id where o.status = 'paid') account query_reader, query_reader_two;

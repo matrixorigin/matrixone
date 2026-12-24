@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -435,4 +436,26 @@ func TestJsonAggNonDistinctWrapperPaths(t *testing.T) {
 	rightArray.Free()
 	leftObject.Free()
 	rightObject.Free()
+}
+
+func TestJSONObjectAggNullKeyDiagnostics(t *testing.T) {
+	mp := mpool.MustNewZero()
+	keyType, valueType := types.T_varchar.ToType(), types.T_int64.ToType()
+	exec := newJsonObjectAggExec(mp, multiAggInfo{
+		argTypes: []types.Type{keyType, valueType},
+		retType:  types.T_json.ToType(),
+	})
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+
+	key := vector.NewConstNull(keyType, 1, mp)
+	defer key.Free(mp)
+	value := buildFixedVec(t, mp, valueType, []int64{1})
+	defer value.Free(mp)
+	err := exec.Fill(0, 0, []*vector.Vector{key, value})
+	var diagnostic *moerr.Error
+	require.ErrorAs(t, err, &diagnostic)
+	require.Equal(t, uint16(3158), diagnostic.MySQLCode(), err)
+	require.Equal(t, "22032", diagnostic.SqlState())
+	require.Equal(t, "JSON documents may not contain NULL member names.", diagnostic.Error())
 }
