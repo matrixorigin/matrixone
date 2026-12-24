@@ -943,14 +943,7 @@ func (h *Handle) HandleDiskCleaner(
 		if ts.IsEmpty() {
 			return nil, moerr.NewInvalidArgNoCtx(key, value)
 		}
-		cleaner := h.db.DiskCleaner.GetCleaner()
-		_, _, isActive := cleaner.GetBackupProtection()
-		if isActive {
-			cleaner.UpdateBackupProtection(ts)
-		} else {
-			cleaner.SetBackupProtection(ts)
-		}
-		return
+		return nil, h.db.DiskCleaner.GetCleaner().SetBackupProtection(ts)
 	default:
 		return nil, moerr.NewInvalidArgNoCtx(key, value)
 	}

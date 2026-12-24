@@ -32,11 +32,17 @@ type Collation struct {
 var Collations = func() []*Collation {
 	collations := make([]*Collation, 0, len(sysview.SupportedCollationDefinitions))
 	for _, definition := range sysview.SupportedCollationDefinitions {
+		// Keep the catalog's case-sensitive YES flag separate from SHOW's
+		// MySQL-compatible spelling for the utf8mb4 default.
+		isDefault := definition.IsDefault
+		if definition.Name == "utf8mb4_0900_ai_ci" && isDefault == "YES" {
+			isDefault = "Yes"
+		}
 		collations = append(collations, &Collation{
 			collationName: definition.Name,
 			charset:       definition.Charset,
 			id:            definition.ID,
-			isDefault:     definition.IsDefault,
+			isDefault:     isDefault,
 			isCompiled:    definition.IsCompiled,
 			sortLen:       definition.SortLen,
 			padAttribute:  definition.PadAttribute,

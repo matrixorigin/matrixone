@@ -26,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+var _ vm.ModificationArgument = (*PartitionDelete)(nil)
+
 type PartitionDelete struct {
 	vm.OperatorBase
 
@@ -93,8 +95,6 @@ func (op *PartitionDelete) Call(
 
 	if op.raw.ctr.resBat == nil {
 		op.raw.ctr.resBat = makeDelBatch(*input.Batch.GetVector(int32(op.raw.DeleteCtx.PrimaryKeyIdx)).GetType())
-	} else {
-		op.raw.ctr.resBat.CleanOnlyData()
 	}
 
 	op.raw.delegated = true
@@ -130,6 +130,7 @@ func (op *PartitionDelete) Call(
 			if err != nil {
 				return false
 			}
+			op.raw.ctr.resBat.CleanOnlyData()
 			op.raw.ctr.source = rel
 			op.raw.input = vm.CallResult{Batch: bat}
 			_, e := op.raw.Call(proc)
@@ -179,4 +180,8 @@ func (op *PartitionDelete) GetOperatorBase() *vm.OperatorBase {
 
 func (op *PartitionDelete) GetDelete() *Deletion {
 	return op.raw
+}
+
+func (op *PartitionDelete) GetAffectedRows() uint64 {
+	return op.raw.GetAffectedRows()
 }

@@ -587,6 +587,16 @@ insert into t_dt_sub_fresh(id,dt) values (1,'2024-01-01 00:00:01.2'),(2,'2024-01
 select count(*) as mismatches from t_dt_sub c join t_dt_sub_fresh f using(id) where not (c.g <=> f.g);
 
 -- ============================================================
--- 44. Cleanup
+-- 44. Stored generated index backfill, diagnostics and cleanup
 -- ============================================================
+create table t_gidx(id int primary key, amount int);
+insert into t_gidx values(1,4);
+alter table t_gidx add doubled int generated always as (amount*2) virtual;
+alter table t_gidx add bill int generated always as (doubled+1) stored, add index by_bill(bill);
+alter table t_gidx drop column doubled;
+select id,bill from t_gidx force index(by_bill) where bill=9;
+update t_gidx set amount=6 where id=1;
+select id,bill from t_gidx force index(by_bill) where bill=13;
+create unique index ux_expr on t_gidx ((abs(amount)));
+select id,bill from t_gidx;
 drop database test_generated_col;

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -3285,6 +3286,23 @@ func TestSessionDatabaseNullability(t *testing.T) {
 			for i, nullable := range wantNullable {
 				require.Equal(t, nullable, columns[i].GetDefault().GetNullAbility(), columns[i].Name)
 			}
+		})
+	}
+}
+
+func TestBuildTruncateTemporaryTableDoesNotTargetPermanentTable(t *testing.T) {
+	for _, prepare := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepare=%t", prepare), func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "truncate table nation", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			ctx := NewMockCompilerContext(false)
+			ctx.tables["nation"].IsTemporary = true
+
+			_, err = BuildPlan(ctx, stmt, prepare)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+			require.Equal(t, "no such table tpch.nation", err.Error())
 		})
 	}
 }
