@@ -488,6 +488,13 @@ async def test_joined_base_loads_subtype_state(asynchronous):
                 employee = await result if asynchronous else result
                 assert type(employee) is Employee and employee.salary == 100
 
+            # The caller can still join the child table and reference its columns.
+            child = Employee.__table__
+            joined = client.query(Person).join(child, Person.id == child.c.id).filter(child.c.salary == 100)
+            result = joined.all()
+            rows = await result if asynchronous else result
+            assert [(type(row), row.id, row.salary) for row in rows] == [(Employee, 1, 100)]
+
             mixed = client.query(Person, Person.kind).alias("p").order_by(Person.id)
             result = mixed.all()
             rows = await result if asynchronous else result
