@@ -253,8 +253,11 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	return buildAlterTableCopy(stmt, cctx, &source, schemaName, recompute)
 }
 
-func isNewStoredColumnIndex(first tree.AlterTableOption, idx *tree.Index, target *TableDef) bool {
-	add, ok := first.(*tree.AlterAddCol)
+func isNewStoredColumnIndex(options []tree.AlterTableOption, idx *tree.Index) bool {
+	if len(options) != 2 {
+		return false
+	}
+	add, ok := options[0].(*tree.AlterAddCol)
 	if !ok || len(idx.KeyParts) != 1 || (idx.KeyType != tree.INDEX_TYPE_INVALID && idx.KeyType != tree.INDEX_TYPE_BTREE) {
 		return false
 	}
@@ -262,8 +265,8 @@ func isNewStoredColumnIndex(first tree.AlterTableOption, idx *tree.Index, target
 	if part == nil || part.Expr != nil || part.ColName == nil || part.ColName.ColName() != add.Column.Name.ColName() {
 		return false
 	}
-	col := FindColumn(target.Cols, part.ColName.ColName())
-	return col != nil && col.GeneratedCol != nil && col.GeneratedCol.IsStored
+	generated := extractGeneratedAttr(add.Column)
+	return generated != nil && generated.Stored
 }
 
 // Build the index in the target schema before generating COPY's CREATE TABLE.
@@ -330,10 +333,13 @@ func validateAlterTableCopyOptions(
 			}
 			currentName = newName
 		case *tree.AlterOptionAdd:
-			_, supported = option.Def.(*tree.PrimaryKeyIndex)
-			// The COPY builder validates the column and index against the new schema.
-			if _, index := option.Def.(*tree.Index); index && len(stmt.Options) == 2 && stmt.Options[1] == spec {
-				_, supported = stmt.Options[0].(*tree.AlterAddCol)
+			switch def := option.Def.(type) {
+			case *tree.PrimaryKeyIndex:
+			case *tree.Index:
+				// Only a new stored column and its own index can be built together.
+				supported = isNewStoredColumnIndex(stmt.Options, def)
+			default:
+				supported = false
 			}
 		case *tree.AlterOptionDrop:
 			supported = option.Typ == tree.AlterTableDropColumn ||
@@ -422,9 +428,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			case *tree.PrimaryKeyIndex:
 				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
 			case *tree.Index:
-				// Only the generated-column pair is supported here. Unrelated
-				// ADD INDEX operations still use the in-place algorithm.
-				if len(validAlterSpecs) != 2 || !isNewStoredColumnIndex(validAlterSpecs[0], optionAdd, copyTableDef) {
+				// The option pair was validated before COPY. Verify the bound column too.
+				col := FindColumn(copyTableDef.Cols, optionAdd.KeyParts[0].ColName.ColName())
+				if col == nil || col.GeneratedCol == nil || !col.GeneratedCol.IsStored {
 					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
 				}
 				err = addStoredColumnIndex(cctx, copyTableDef, optionAdd)
