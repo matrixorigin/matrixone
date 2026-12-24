@@ -1456,6 +1456,21 @@ func preparedSetExpression(execCtx *ExecCtx) bool {
 }
 
 func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	var countOnly bool
+	var limit *tree.Limit
+	switch stmt := execCtx.stmt.(type) {
+	case *tree.ShowErrors:
+		countOnly, limit = stmt.Count, stmt.Limit
+	case *tree.ShowWarnings:
+		countOnly, limit = stmt.Count, stmt.Limit
+	}
+	if countOnly {
+		return doShowDiagnosticCount(ses, execCtx, errorsOnly)
+	}
+	offset, rowCount, err := parseDiagnosticLimit(execCtx.reqCtx, limit)
+	if err != nil {
+		return err
+	}
 
 	levelCol := new(MysqlColumn)
 	levelCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
@@ -1476,10 +1491,19 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	mrs.AddColumn(MsgCol)
 
 	info := ses.diagnosticsSnapshot()
+	var skipped, added uint64
 	for _, condition := range info.records {
 		if errorsOnly && condition.Level != "Error" {
 			continue
 		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		if added >= rowCount {
+			break
+		}
+		added++
 		row := make([]interface{}, 3)
 		row[0] = condition.Level
 		row[1] = int16(condition.Code)
@@ -1489,10 +1513,81 @@ func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
 }
 
-func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
-	err := doShowErrors(ses.(*Session), execCtx, errorsOnly)
+func doShowDiagnosticCount(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
+	warningCount, errorCount := ses.diagnosticCounts()
+	name := "@@session.warning_count"
+	value := warningCount
+	if errorsOnly {
+		name = "@@session.error_count"
+		value = errorCount
+	}
+
+	column := new(MysqlColumn)
+	column.SetName(name)
+	column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	column.SetSigned(false)
+
+	mrs := ses.GetMysqlResultSet()
+	mrs.AddColumn(column)
+	mrs.AddRow([]interface{}{value})
+	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
+}
+
+func parseDiagnosticLimit(ctx context.Context, limit *tree.Limit) (offset, rowCount uint64, err error) {
+	if limit == nil {
+		return 0, math.MaxUint64, nil
+	}
+	if limit.Count == nil {
+		return 0, 0, moerr.NewInvalidInput(ctx, "SHOW diagnostics LIMIT requires a row count")
+	}
+	if limit.Offset != nil {
+		offset, err = parseDiagnosticLimitExpr(ctx, limit.Offset, "offset")
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	rowCount, err = parseDiagnosticLimitExpr(ctx, limit.Count, "row count")
 	if err != nil {
-		return err
+		return 0, 0, err
+	}
+	return offset, rowCount, nil
+}
+
+func parseDiagnosticLimitExpr(ctx context.Context, expr tree.Expr, part string) (uint64, error) {
+	switch value := expr.(type) {
+	case *tree.ParenExpr:
+		return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+	case *tree.UnaryExpr:
+		if value.Op == tree.UNARY_PLUS {
+			return parseDiagnosticLimitExpr(ctx, value.Expr, part)
+		}
+		return 0, moerr.NewInvalidInputf(ctx,
+			"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+	case *tree.NumVal:
+		switch value.ValType {
+		case tree.P_int64:
+			v, ok := value.Int64()
+			if ok && v >= 0 && !value.Negative() {
+				return uint64(v), nil
+			}
+		case tree.P_uint64:
+			v, ok := value.Uint64()
+			if ok && !value.Negative() {
+				return v, nil
+			}
+		}
+	}
+	return 0, moerr.NewInvalidInputf(ctx,
+		"SHOW diagnostics LIMIT %s must be a non-negative integer", part)
+}
+
+func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
+	session := ses.(*Session)
+	err := doShowErrors(session, execCtx, errorsOnly)
+	if err != nil && isTopLevelClientStatement(session, execCtx, execCtx.input) {
+		// Only a successful diagnostic statement preserves the previous
+		// area. The ERR packet will record this statement's own condition.
+		session.resetDiagnostics()
 	}
 	return err
 }

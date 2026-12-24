@@ -32,7 +32,7 @@ func IsRuntimeConstant(expr *plan.Expr) bool {
 			return false
 		}
 		f, exists := GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() {
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() || MayWarnOnIntegerCast(exprImpl.F) {
 			return false
 		}
 		for _, subExpr := range exprImpl.F.Args {
