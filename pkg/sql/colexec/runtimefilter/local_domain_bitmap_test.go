@@ -227,7 +227,7 @@ func TestLocalDomainBitmapDeclines(t *testing.T) {
 			}
 			require.True(t, p.bloomForGood, "the trial is over")
 			s := p.Stats()
-			require.Zero(t, s.Rows+s.Untested)
+			require.Zero(t, s.Rows)
 			require.Equal(t, tc.decided, s.Decided)
 			require.Equal(t, tc.reason, s.Reason)
 			b.free() // blocks if the fill kept a loan
@@ -331,74 +331,47 @@ type idleRecorder struct{ waits int }
 
 func (r *idleRecorder) WaitStop(time.Time) { r.waits++ }
 
-// A worker that meets a fill sleeps until it ends, goes on untested once the
-// fill takes too long, and leaves at once when its statement is canceled.
+// A worker that meets a fill sleeps until it ends, however long the writer has
+// no CPU, and leaves only when its statement is canceled.
 func TestLocalDomainWaitForFill(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		wait     time.Duration
-		cancel   bool
-		untested bool
-	}{
-		{name: "until it ends", wait: time.Hour},
-		{name: "too long", wait: time.Millisecond, untested: true},
-		{name: "canceled", wait: time.Hour, cancel: true, untested: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-			b.bitmap.wait = tc.wait
-			b.offer()
-			b.AddProbeRows(manyRows)
-			vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
-			t.Cleanup(func() { vec.Free(b.mp) })
-			writing, release := make(chan struct{}), make(chan struct{})
-			setLocalDomainTestHook(t, func(step string) {
-				if step == "overwrite" { // the writer loses its CPU
-					close(writing)
-					<-release
-				}
-			})
-			filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
-			var wg sync.WaitGroup
-			wg.Go(func() {
-				for range localDomainDecideBatches + 1 {
-					b.check(t, filler, vec, make([]uint8, 8192))
-				}
-			})
-			<-writing
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if tc.cancel {
-				cancel()
-			}
-			mask := make([]uint8, 8192)
-			if tc.untested {
-				for i := range 2 { // the second time without a wait
-					idle := &idleRecorder{}
-					require.Equal(t, LocalDomainUntested, other.Test(ctx, vec, mask, 8192, idle))
-					require.Equal(t, i == 0, idle.waits == 1)
-				}
-				require.EqualValues(t, 2*8192, other.Stats().Untested)
-				close(release)
-				wg.Wait()
-			} else {
-				tested := make(chan bool)
-				go func() { tested <- b.check(t, other, vec, mask) }()
-				select {
-				case <-tested:
-					t.Error("tested during the fill")
-				case <-time.After(20 * time.Millisecond):
-				}
-				close(release)
-				require.True(t, <-tested)
-				wg.Wait()
-				require.Zero(t, other.Stats().Untested)
-			}
-			require.True(t, b.check(t, other, vec, mask))
-			require.Positive(t, other.Stats().Rows, "the bitmap is in use after the fill")
-			b.free()
-		})
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.offer()
+	b.AddProbeRows(manyRows)
+	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+	t.Cleanup(func() { vec.Free(b.mp) })
+	writing, release := make(chan struct{}), make(chan struct{})
+	setLocalDomainTestHook(t, func(step string) {
+		if step == "overwrite" { // the writer loses its CPU
+			close(writing)
+			<-release
+		}
+	})
+	filler, other, canceled := b.NewProbe(b.bloom), b.NewProbe(b.bloom), b.NewProbe(b.bloom)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range localDomainDecideBatches + 1 {
+			b.check(t, filler, vec, make([]uint8, 8192))
+		}
+	})
+	<-writing
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	idle := &idleRecorder{}
+	mask := make([]uint8, 8192)
+	require.Equal(t, LocalDomainStopped, canceled.Test(ctx, vec, mask, 8192, idle))
+	require.Equal(t, 1, idle.waits)
+	tested := make(chan bool)
+	go func() { tested <- b.check(t, other, vec, mask) }()
+	select {
+	case <-tested:
+		t.Error("tested during the fill")
+	case <-time.After(20 * time.Millisecond):
 	}
+	close(release)
+	require.True(t, <-tested)
+	wg.Wait()
+	require.EqualValues(t, 8192, other.Stats().Rows)
+	b.free()
 }
 
 // The filling worker writes only after a worker that was inside its test when
@@ -406,7 +379,7 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-		b.bitmap.testWait, b.bitmap.wait = time.Hour, time.Millisecond
+		b.bitmap.testWait = time.Hour
 		if stuck {
 			b.bitmap.testWait = time.Microsecond
 		}
@@ -445,12 +418,14 @@ func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
 		if stuck { // the fill gives up although the other test still runs
 			fill()
 			require.True(t, b.check(t, other, vec, mask))
-			require.Zero(t, other.Stats().Rows+other.Stats().Untested)
+			require.Zero(t, other.Stats().Rows)
 			require.Equal(t, LocalDomainFillTestRunning, filler.Stats().Reason)
 		} else {
 			wg.Go(fill)
 			<-announced
-			require.Equal(t, LocalDomainUntested, testBatch(context.Background(), other, vec, mask))
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.Equal(t, LocalDomainStopped, testBatch(ctx, other, vec, mask))
 		}
 		require.False(t, overwritten.Load())
 		close(release)
@@ -461,6 +436,28 @@ func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
 		b.free()
 		vec.Free(b.mp)
 	}
+}
+
+// A filling worker that regains its CPU after its time has passed keeps the
+// bloom filter, also when the last test has ended meanwhile.
+func TestLocalDomainFillGivesUpAfterItsTime(t *testing.T) {
+	b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
+	b.offer()
+	b.AddProbeRows(manyRows)
+	vec := testutil.MakeInt64Vector(sequence(0, 8192), nil, b.mp)
+	t.Cleanup(func() { vec.Free(b.mp) })
+	setLocalDomainTestHook(t, func(step string) {
+		if step == "waited" {
+			time.Sleep(2 * b.bitmap.testWait)
+		}
+	})
+	p := b.NewProbe(b.bloom)
+	for range localDomainDecideBatches + 2 {
+		require.True(t, b.check(t, p, vec, make([]uint8, 8192)))
+	}
+	require.Zero(t, p.Stats().Rows)
+	require.Equal(t, LocalDomainFillTestRunning, p.Stats().Reason)
+	b.free()
 }
 
 func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
@@ -504,10 +501,14 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 					t.Fatal("the fill kept the table")
 				}
 				// Before the first write the bloom filter is intact. Then a
-				// cancel does not stop the fill, and a panic leaves no filter:
-				// rows pass, none is lost.
+				// cancel does not stop the fill, and after a panic every other
+				// worker ends the statement.
 				overwrite := step == "overwrite"
-				require.Equal(t, !overwrite || !panics, b.check(t, other, vec, mask))
+				if overwrite && panics {
+					require.Equal(t, LocalDomainStopped, testBatch(context.Background(), other, vec, mask))
+				} else {
+					require.True(t, b.check(t, other, vec, mask))
+				}
 				require.Equal(t, overwrite && !panics, other.Stats().Rows != 0)
 			})
 		}

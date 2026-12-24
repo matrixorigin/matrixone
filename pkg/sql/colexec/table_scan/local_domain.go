@@ -15,6 +15,7 @@
 package table_scan
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -245,9 +247,11 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 			switch p.probe.Test(proc.Ctx, vec, p.mask, read, tableScan.OpAnalyzer) {
 			case runtimefilter.LocalDomainTested:
 				matched = true
-			case runtimefilter.LocalDomainUntested:
-				p.bypassed += int64(bat.RowCount())
-				continue
+			case runtimefilter.LocalDomainStopped:
+				if err := context.Cause(proc.Ctx); err != nil {
+					return nil, false, err
+				}
+				return nil, false, moerr.NewInternalErrorNoCtx("a join key filter was left incomplete")
 			}
 		}
 		if !matched {
@@ -600,9 +604,8 @@ func (tableScan *TableScan) releaseLocalDomains() {
 			stats.AddExtraStat("RuntimeDomainBypassedRows", probe.bypassed)
 			if probe.probe != nil {
 				s := probe.probe.Stats()
-				if s.Rows != 0 || s.Untested != 0 {
+				if s.Rows != 0 {
 					stats.AddExtraStat("RuntimeDomainBitmapRows", s.Rows)
-					stats.AddExtraStat("RuntimeDomainBitmapUntestedRows", s.Untested)
 				}
 				if s.Decided != 0 {
 					stats.AddExtraStat("RuntimeDomainBitmapDecided", s.Decided)
