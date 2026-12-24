@@ -128,6 +128,11 @@ var supportedAggInNewFramework = []FuncNew{
 		class:      plan.Function_AGG,
 		layout:     STANDARD_FUNCTION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+			// SQL predicates contribute 1 or 0 to SUM. A nullable cast preserves
+			// UNKNOWN, including the null-extended side of an outer join.
+			if len(inputs) == 1 && inputs[0].Oid == types.T_bool {
+				return newCheckResultWithCast(0, []types.Type{types.T_int64.ToType()})
+			}
 			return fixedUnaryAggTypeCheck(inputs, SumSupportedTypes)
 		},
 

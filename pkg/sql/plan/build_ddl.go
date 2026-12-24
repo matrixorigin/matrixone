@@ -2990,6 +2990,12 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 
 func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
+		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
+		for _, part := range indexInfo.KeyParts {
+			if part == nil || part.Expr != nil || part.ColName == nil {
+				return moerr.NewNotSupported(ctx.GetContext(), "unique expression indexes")
+			}
+		}
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
@@ -3746,6 +3752,13 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 	} else {
+		// Temporary tables shadow same-named permanent tables, but TRUNCATE is
+		// not supported for temporary tables. Reject the visible temporary table
+		// here so execution can never fall through to the hidden permanent table.
+		if tableDef.GetIsTemporary() {
+			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
+		}
+
 		if tableDef.TableType == catalog.SystemSourceRel {
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate source '%v' ", truncateTable.Table)
 		}

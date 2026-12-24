@@ -55,7 +55,8 @@ const (
 
 // the AST for the constant numeric value.
 type NumVal struct {
-	ValType P_TYPE
+	ExplicitCollation string
+	ValType           P_TYPE
 
 	// negative is the sign label
 	negative bool
@@ -189,6 +190,14 @@ func NewNumVal[T bool | int64 | uint64 | float64 | string](val T, originString s
 }
 
 func (node *NumVal) Format(ctx *FmtCtx) {
+	if node.ExplicitCollation != "" {
+		plain := *node
+		plain.ExplicitCollation = ""
+		plain.Format(ctx)
+		ctx.WriteString(" collate ")
+		ctx.WriteString(node.ExplicitCollation)
+		return
+	}
 	if ctx.byteExactBinaryLiterals {
 		switch node.ValType {
 		case P_ScoreBinary:

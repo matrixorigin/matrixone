@@ -122,6 +122,7 @@ type dmlPlanCtx struct {
 	// whose base-table delete is owned by another operator (modern REPLACE).
 	// Recursive child actions still build their normal delete/update branches.
 	skipTargetDelete               bool
+	selfCascadeExpanded            bool
 	preserveUpdateSourceProjection bool
 	logicalAffectedRows            bool
 	countChanges                   bool
@@ -819,8 +820,13 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				continue
 			}
 			seenChild[tableId] = true
-			// stmt: delete p, c from child_tbl c join parent_tbl p on c.pid = p.id , skip
-			if _, existInDelTable := delCtx.allDelTableIDs[tableId]; existInDelTable {
+			// A joined DELETE may select only some of the referencing rows.
+			// Skipping checks merely because the child is another target can
+			// leave surviving children without a parent.
+			if _, target := delCtx.allDelTableIDs[tableId]; target {
+				if !isUpdate && !delCtx.skipTargetDelete && tableId != delCtx.tableDef.TblId {
+					return moerr.NewNotSupported(ctx.GetContext(), "multi-table DELETE targeting both sides of a foreign key")
+				}
 				continue
 			}
 
@@ -1245,6 +1251,27 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						}
 					}
 
+					refAction := fk.OnDelete
+					if isUpdate {
+						refAction = fk.OnUpdate
+					} else if fkSelfReferCond && refAction == plan.ForeignKeyDef_CASCADE &&
+						!delCtx.skipTargetDelete && !delCtx.selfCascadeExpanded {
+						// An unrestricted DELETE covers all descendants unless a row
+						// policy or tenant filter can narrow the scan.
+						if delCtx.isDeleteWithoutFilters && !builder.roleRuleRowLocalWrite &&
+							!util.TableIsClusterTable(delCtx.tableDef.GetTableType()) {
+							continue
+						}
+						// Only REPLACE expands self-cascades. For other deletes,
+						// allow leaves and reject referenced rows at execution time.
+						refAction = plan.ForeignKeyDef_RESTRICT
+					}
+					if isUpdate && delCtx.checkMode == filterUpdateCheck {
+						if err := checkIgnoreUpdateAction(builder, fk); err != nil {
+							return err
+						}
+					}
+
 					// build join conds
 					joinConds := make([]*Expr, len(fk.Cols))
 					rightConds := make([]*Expr, len(fk.Cols))
@@ -1362,13 +1389,6 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 							}},
 						}
 						parentActionProjection[len(fk.Cols)] = rowIDExpr
-					}
-
-					var refAction plan.ForeignKeyDef_RefAction
-					if isUpdate {
-						refAction = fk.OnUpdate
-					} else {
-						refAction = fk.OnDelete
 					}
 
 					lastNodeId = appendDeleteSourceScan()
@@ -1727,6 +1747,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								upPlanCtx.rowIdPos = childRowIdPos
 								upPlanCtx.sourceStep = newSourceStep
 								upPlanCtx.sourceTag = childActionTag
+								upPlanCtx.selfCascadeExpanded = fkSelfReferCond && delCtx.skipTargetDelete
 								upPlanCtx.beginIdx = 0
 								upPlanCtx.allDelTableIDs = allDelTableIDs
 								upPlanCtx.isFkRecursionCall = true

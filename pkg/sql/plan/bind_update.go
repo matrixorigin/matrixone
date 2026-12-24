@@ -596,6 +596,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		selectNode,
 		oldColName2Idx,
 		newColName2Idx,
+		stmt.Ignore,
 	)
 	if err != nil {
 		return 0, err
