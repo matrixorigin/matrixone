@@ -4942,6 +4942,10 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	stmt *tree.Select, ctx *BindContext, isRoot bool,
 	branchOrders *groupingSetBranchOrders,
 ) (nodeID int32, err error) {
+	ctx.queryBlockOwner = ctx
+	if ctx.bindingRecurStmt() && ctx.cteState.recursiveRefQueryBlock == nil {
+		ctx.cteState.recursiveRefQueryBlock = ctx
+	}
 	if scope := builder.showMetadata; scope != nil && stmt == scope.base {
 		first := len(builder.qry.Nodes)
 		defer func() {
@@ -10731,9 +10735,17 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		viewCtx.viewChain = []string{viewPrivilegeKey}
 	}
 
-	if viewCtx.viewInBinding(schema, table, viewStmt) {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s reference itself", table)
+	// A view starts a new SQL name scope, so walking BindContext.parent
+	// misses cycles. Track only active expansions on this builder, using
+	// the effective account and snapshot already resolved for privileges.
+	if _, active := builder.activeViews[viewPrivilegeKey]; active {
+		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s references itself", table)
 	}
+	if builder.activeViews == nil {
+		builder.activeViews = make(map[string]struct{})
+	}
+	builder.activeViews[viewPrivilegeKey] = struct{}{}
+	defer delete(builder.activeViews, viewPrivilegeKey)
 	viewCtx.cteName = table
 	viewCtx.cteDatabase = schema
 
@@ -11096,19 +11108,22 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
+				if state, active := ctx.activeRecursiveCTE(cteRef); active {
+					if state.cteBindType == CteBindTypeInitStmt {
+						return 0, moerr.NewParseErrorf(builder.GetContext(),
+							"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
+					}
+					if ctx.queryBlockOwner != state.recursiveRefQueryBlock {
+						return 0, moerr.NewParseErrorf(builder.GetContext(),
+							"In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
+					}
+					return state.recScanNodeId, nil
+				}
 				if ctx.cteInBinding(table) {
 					if ctx.bindingNonRecurCte() {
 						return 0, moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 					}
 				}
-				// Only the CTE currently being expanded is backed by the
-				// recursive scan. Other CTEs visible from the declaration scope
-				// must still be bound as their own producers.
-				if ctx.bindingRecurStmt() && cteRef == ctx.cteState.cte {
-					nodeID = ctx.cteState.recScanNodeId
-					return
-				}
-
 				nodeID, err = builder.bindCte(ctx, stmt, cteRef, table)
 				if err != nil {
 					return 0, err
@@ -11530,9 +11545,19 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else if tableDef.TableType == catalog.SystemSourceRel {
 			return 0, moerr.NewNotSupportedf(builder.GetContext(), "source table %s.%s", schema, table)
 		} else if tableDef.TableType == catalog.SystemViewRel {
-			if yes, dbOfView, nameOfView := builder.compCtx.GetBuildingAlterView(); yes {
-				if dbOfView == schema && nameOfView == table {
-					return 0, moerr.NewInternalErrorf(builder.GetContext(), "there is a recursive reference to the view %s", nameOfView)
+			// CREATE OR REPLACE VIEW and ALTER VIEW change the current catalog
+			// object. A same-named View resolved from an explicit historical
+			// snapshot belongs to a different catalog domain and is a valid source.
+			if !builder.isHistoricalSnapshot(snapshot) {
+				if yes, dbOfView, nameOfView := builder.compCtx.GetBuildingAlterView(); yes {
+					lowerCaseTableNames := ctx.lower
+					databaseMatches := tree.NewCStr(dbOfView, lowerCaseTableNames).Compare() ==
+						tree.NewCStr(schema, lowerCaseTableNames).Compare()
+					viewMatches := tree.NewCStr(nameOfView, lowerCaseTableNames).Compare() ==
+						tree.NewCStr(table, lowerCaseTableNames).Compare()
+					if databaseMatches && viewMatches {
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "there is a recursive reference to the view %s", nameOfView)
+					}
 				}
 			}
 
@@ -12723,3 +12748,21 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 
 // LockSkipLocked is the row conflict policy on a LOCK_OP plan node.
 const LockSkipLocked = "skip_locked"
+
+// isHistoricalSnapshot reports whether relation resolution will switch from
+// the current transaction to the requested snapshot transaction.
+func (builder *QueryBuilder) isHistoricalSnapshot(snapshot *Snapshot) bool {
+	if !IsSnapshotValid(snapshot) {
+		return false
+	}
+
+	proc := builder.compCtx.GetProcess()
+	if proc == nil {
+		return false
+	}
+	txnOp := proc.GetTxnOperator()
+	if txnOp == nil {
+		return false
+	}
+	return snapshot.TS.Less(txnOp.Txn().SnapshotTS)
+}
