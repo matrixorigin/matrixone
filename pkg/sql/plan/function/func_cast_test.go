@@ -4323,6 +4323,44 @@ func TestDecimal256ToOthersDispatcher(t *testing.T) {
 	}
 }
 
+func TestCastJsonToTemporal(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+8", 8*60*60)
+	dt, err := types.ParseDatetime("2024-02-29 12:34:56.125", 3)
+	require.NoError(t, err)
+	tm, err := types.ParseTime("-12:34:56.125", 3)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		target types.Type
+		input  string
+		want   any
+	}{
+		{types.T_date.ToType(), "2024-02-29", []types.Date{dt.ToDate(), 0, 0}},
+		{types.New(types.T_time, 0, 3), "-12:34:56.125", []types.Time{tm, 0, 0}},
+		{types.New(types.T_datetime, 0, 3), "2024-02-29 12:34:56.125", []types.Datetime{dt, 0, 0}},
+		{types.New(types.T_timestamp, 0, 3), "2024-02-29 12:34:56.125", []types.Timestamp{dt.ToTimestamp(proc.GetSessionInfo().TimeZone), 0, 0}},
+	} {
+		t.Run(tc.target.String(), func(t *testing.T) {
+			require.True(t, IfTypeCastSupported(types.T_json, tc.target.Oid))
+			target := NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil)
+			nulls := []bool{false, false, true}
+			values := makeJSONEncodedFromText(t, []string{fmt.Sprintf("%q", tc.input), "null", ""}, nulls)
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), values, nulls), target},
+				NewFunctionTestResult(tc.target, false, tc.want, []bool{false, true, true}), NewExplicitCast)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+			for _, invalid := range []string{"20240229", "true", "[]", "{}"} {
+				values := makeJSONEncodedFromText(t, []string{invalid}, nil)
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), values, nil), target},
+					NewFunctionTestResult(tc.target, true, nil, nil), NewExplicitCast)
+				t.Cleanup(fc.Free)
+				_, err := fc.DebugRun()
+				require.ErrorContains(t, err, "[JSON -> "+tc.target.Oid.String()+"]")
+			}
+		})
+	}
+}
+
 func TestCastJsonToNumeric(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
@@ -4346,6 +4384,23 @@ func TestCastJsonToNumeric(t *testing.T) {
 		}
 		require.True(t, succeed, "case %s: %s", name, info)
 	}
+
+	t.Run("json_to_decimal256", func(t *testing.T) {
+		target := types.New(types.T_decimal256, 65, 30)
+		want := make([]types.Decimal256, 5)
+		for i, text := range []string{"18446744073709551615", "1.5", "-9007199254740993.125"} {
+			v, err := types.ParseDecimal256(text, 65, 30)
+			require.NoError(t, err)
+			want[i] = v
+		}
+		run(t, "wide", []string{"18446744073709551615", "1.5", `"-9007199254740993.125"`, "null", ""},
+			[]bool{false, false, false, false, true}, target, want, []bool{false, false, false, true, true}, false)
+		run(t, "overflow", []string{"18446744073709551615"}, nil, types.New(types.T_decimal256, 39, 30), nil, nil, true)
+		run(t, "invalid", []string{"{}"}, nil, target, nil, nil, true)
+		for _, doc := range []string{`"12tail"`, `"1e+"`, `" 12"`, `"12 "`, `"0x10"`, `"1e2tail"`, "true"} {
+			run(t, doc, []string{doc}, nil, target, nil, nil, true)
+		}
+	})
 
 	t.Run("json_number_to_int64", func(t *testing.T) {
 		run(t, "int64", []string{"1", "2", "-3"}, nil,
@@ -4929,6 +4984,8 @@ func emptySliceForCastTarget(oid types.T) any {
 		return []types.Decimal64{}
 	case types.T_decimal128:
 		return []types.Decimal128{}
+	case types.T_decimal256:
+		return []types.Decimal256{}
 	default:
 		return []int64{}
 	}

@@ -923,6 +923,20 @@ func caseCheckTypes(_ []overload, inputs []types.Type) checkResult {
 			return newCheckResultWithCast(0, finalTypes)
 		}
 
+		if retType, handled, valid := conditionalJSONType(source); handled {
+			if !valid {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			finalTypes := make([]types.Type, l)
+			for i := range finalTypes {
+				if isValue(i) {
+					finalTypes[i] = retType
+				} else {
+					finalTypes[i] = caseConditionFinalType(inputs, i)
+				}
+			}
+			return newCheckResultWithCast(0, finalTypes)
+		}
 		if retType, ok := binaryStringCommonType(source); ok {
 			finalTypes := make([]types.Type, len(inputs))
 			for i := range finalTypes {
@@ -1398,6 +1412,12 @@ func iffCheckTypes(_ []overload, inputs []types.Type) checkResult {
 				finalTypes := []types.Type{conditionType, retType, retType}
 				return newCheckResultWithCast(0, finalTypes)
 			}
+		}
+		if retType, handled, valid := conditionalJSONType(source); handled {
+			if !valid {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
 		}
 		if retType, ok := binaryStringCommonType(source); ok {
 			return newCheckResultWithCast(0, []types.Type{conditionType, retType, retType})
