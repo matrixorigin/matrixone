@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -24,6 +25,41 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+// COPY replays COLLATE even for a 4.2 table whose keys were written as
+// raw text. Do not fold distinct stored keys into the same DML target.
+// Both expression binding and runtime matchers consume the scan schema.
+// Copy only affected columns, leaving the catalog and DDL types intact.
+func bindRawTextKeys(table *TableDef) *TableDef {
+	bound := table
+	for i, col := range table.Cols {
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) || !hasRawTextKey(table, col.Name) {
+			continue
+		}
+		if bound == table {
+			bound = CloneTableDefForPlan(table, true)
+		}
+		key := *col
+		key.Typ.EnumEncoding = types.EnumCollationLegacy
+		bound.Cols[i] = &key
+	}
+	return bound
+}
+
+func hasRawTextKey(table *TableDef, name string) bool {
+	pk := table.Pkey
+	raw := pk != nil && (pk.PkeyColName == name || slices.Contains(pk.Names, name))
+	for _, idx := range table.Indexes {
+		if !idx.Unique || !slices.Contains(idx.Parts, name) {
+			continue
+		}
+		if unicodeCIIndex(idx) {
+			return false
+		}
+		raw = true
+	}
+	return raw
+}
 
 func textColumnCollationScale(name string) (int32, bool) {
 	switch name {
