@@ -1,0 +1,52 @@
+drop database if exists range_exists_extremum;
+create database range_exists_extremum;
+use range_exists_extremum;
+create table outer_keys (k bigint);
+create table inner_keys (k bigint);
+insert into outer_keys values (0),(1),(1),(2),(3),(null);
+insert into outer_keys select null from generate_series(1,506) g;
+insert into inner_keys values (1),(1),(2),(null);
+insert into inner_keys select null from generate_series(1,508) g;
+select count(*), sum(q.k) from outer_keys q where exists (select 1 from inner_keys t where t.k > q.k);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+3  ¦  2
+select count(*), sum(q.k) from outer_keys q where exists (select 1 from inner_keys t where q.k <= t.k);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+4  ¦  4
+select count(*), sum(q.k) from outer_keys q where exists (select 1 from inner_keys t where t.k < q.k);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+2  ¦  5
+select count(*), sum(q.k) from outer_keys q where exists (select 1 from inner_keys t where q.k >= t.k);
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+4  ¦  7
+prepare range_query from 'select count(*), sum(q.k) from outer_keys q where exists (select 1 from inner_keys t where t.k > q.k)';
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+3  ¦  2
+insert into inner_keys values (4);
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+5  ¦  7
+delete from inner_keys where k = 4;
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+3  ¦  2
+begin;
+update inner_keys set k = 5 where k = 2;
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+5  ¦  7
+rollback;
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+3  ¦  2
+update inner_keys set k = null where k is not null;
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+delete from inner_keys;
+execute range_query;
+➤ count(*)[-5,64,0]  ¦  sum(q.k)[3,38,0]  𝄀
+0  ¦  null
+deallocate prepare range_query;
+drop database range_exists_extremum;

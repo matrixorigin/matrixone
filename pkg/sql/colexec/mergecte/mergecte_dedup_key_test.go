@@ -16,6 +16,7 @@ package mergecte
 
 import (
 	"errors"
+	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -139,14 +140,13 @@ func TestMergeCTEDedupKeysKeepFirstRow(t *testing.T) {
 
 		require.NoError(t, arg.Prepare(proc))
 		require.Equal(t, want, runPathRounds(t, arg, proc))
-		require.NotNil(t, arg.ctr.packed, "two integer keys are packed, not the whole row")
+		require.NotNil(t, arg.ctr.keys, "two integer keys are a key set, not the whole row")
 		for _, vec := range arg.ctr.keyVecs[:cap(arg.ctr.keyVecs)] {
 			require.Nil(t, vec, "the operator must not keep its input")
 		}
 
 		arg.Reset(proc, false, nil)
-		require.Nil(t, arg.ctr.hashTable)
-		require.Nil(t, arg.ctr.packed)
+		require.Nil(t, arg.ctr.keys)
 		freeMergeCTEChildren(arg, proc, false)
 	}
 }
@@ -211,4 +211,63 @@ func TestMergeCTEDedupKeysAllocationFailureAndReuse(t *testing.T) {
 	require.Error(t, err, "filtering must not fit")
 	_, _, err = measure(1 << 24)
 	require.NoError(t, err, "the operator must work again after a failure")
+}
+
+// Split over workers, a key of chosen columns keeps the first row of each key,
+// whatever its other columns hold.
+func TestMergeCTEDedupKeysSplit(t *testing.T) {
+	proc := testutil.NewProc(t)
+	for _, keys := range [][]int32{{0, 1}, {1}, {2, 0}} {
+		arg := NewArgument().WithNodeCnt(1).WithDistinct(true).WithDedupKeys(keys)
+		arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
+		stopWorkersOnFailure(t, arg)
+		require.NoError(t, arg.Prepare(proc))
+		oids := make([]types.T, len(keys))
+		for i := range oids {
+			oids[i] = types.T_int64
+		}
+		usePackedPairs(t, arg, proc, oids)
+		rnd := rand.New(rand.NewSource(int64(len(keys))))
+		seen := make(map[[3]int64]bool)
+		var want [][3]int64
+		for range 6 {
+			bat := batch.NewWithSize(3)
+			for c := range bat.Vecs {
+				bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			}
+			for range 8192 {
+				row := [3]int64{rnd.Int63n(64), rnd.Int63n(1 << 15), rnd.Int63n(1 << 40)}
+				for c, v := range row {
+					require.NoError(t, vector.AppendFixed(bat.Vecs[c], v, false, proc.Mp()))
+				}
+				var key [3]int64
+				for i, pos := range keys {
+					key[i] = row[pos]
+				}
+				if !seen[key] {
+					seen[key] = true
+					want = append(want, row)
+				}
+			}
+			bat.SetRowCount(8192)
+			_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+			require.NoError(t, err)
+			bat.Clean(proc.Mp())
+		}
+		_, tables := setTables(arg.ctr.keys)
+		require.Equal(t, 4, tables, "keys %v", keys)
+		var got [][3]int64
+		for _, bat := range arg.ctr.bats {
+			cols := [3][]int64{}
+			for c := range cols {
+				cols[c] = vector.MustFixedColNoTypeCheck[int64](bat.Vecs[c])
+			}
+			for i := range bat.RowCount() {
+				got = append(got, [3]int64{cols[0][i], cols[1][i], cols[2][i]})
+			}
+		}
+		require.Equal(t, want, got, "keys %v", keys)
+		arg.Reset(proc, false, nil)
+		arg.Free(proc, false, nil)
+	}
 }

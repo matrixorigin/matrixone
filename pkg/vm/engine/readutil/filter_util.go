@@ -17,6 +17,8 @@ package readutil
 import (
 	"bytes"
 	"fmt"
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -108,9 +110,13 @@ func EncodePrimaryKey(v any, packer *types.Packer) []byte {
 	return packer.Bytes()
 }
 
-func EncodePrimaryKeyVector(vec *vector.Vector, packer *types.Packer) (ret [][]byte) {
+func EncodePrimaryKeyVector(vec *vector.Vector, packer *types.Packer) [][]byte {
+	return encodePrimaryKeyVector(vec, packer, 0)
+}
+
+func encodePrimaryKeyVector(vec *vector.Vector, packer *types.Packer, extra int) (ret [][]byte) {
 	if vec.Length() > 0 || vec.IsConstNull() {
-		ret = make([][]byte, 0, vec.Length())
+		ret = make([][]byte, 0, vec.Length()+extra)
 	}
 	visitEncodedPrimaryKeyVector(vec, packer, func(key []byte, repeats int) {
 		owned := bytes.Clone(key)
@@ -341,4 +347,29 @@ func visitEncodedPrimaryKeyVector(vec *vector.Vector, packer *types.Packer, visi
 		}
 	}
 
+}
+
+// missingFloatZero returns the position and sign of a missing zero probe.
+// Do not mutate shared IN vectors or change the physical keys used for writes.
+func missingFloatZero[T float32 | float64](vec *vector.Vector) (int, T) {
+	if vec.IsConstNull() {
+		return -1, 0
+	}
+	pos := -1
+	var peer T
+	for i, v := range vector.MustFixedColNoTypeCheck[T](vec) {
+		if v != 0 || vec.IsNull(uint64(i)) {
+			continue
+		}
+		if pos >= 0 && math.Signbit(float64(v)) == math.Signbit(float64(peer)) {
+			// Both signs are already in the probe set.
+			return -1, 0
+		}
+		pos, peer = i, -v
+	}
+	// Insert the missing sign next to its peer in packed key order.
+	if pos >= 0 && !math.Signbit(float64(peer)) {
+		pos++
+	}
+	return pos, peer
 }

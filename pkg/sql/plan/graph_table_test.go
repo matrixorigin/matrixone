@@ -31,7 +31,7 @@ import (
 // registerGraph stores a graph in the mock compiler's catalog as CREATE
 // PROPERTY GRAPH would, without checking the declaration, so that a test can
 // also query a graph whose declaration does not fit its tables.
-func registerGraph(t *testing.T, compiler *MockCompilerContext, ddl string) {
+func registerGraph(t testing.TB, compiler *MockCompilerContext, ddl string) {
 	t.Helper()
 	decl, err := ParseGraphDeclaration(context.Background(), ddl)
 	require.NoError(t, err, ddl)
@@ -733,6 +733,9 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"quantifier without an upper bound", "select * from graph_table(org_graph match (a)-[is reports_to]->{2,}(b) columns (b.name as n))", "quantifier {2,} without an upper bound"},
 		{"quantifier above the limit", "select * from graph_table(org_graph match (a)-[is reports_to]->{1,11}(b) columns (b.name as n))", "quantifier {1,11}: the upper bound must be at most 10"},
 		{"reversed bounds of a search", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
+		{"search with a lower bound above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,}(b) columns (b.name as n))", "quantifier {11,}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with both bounds above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,20}(b) columns (b.name as n))", "quantifier {11,20}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with a huge lower bound", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]-{1000000000,}(b) columns (b.name as n))", "the lower bound must be at most 10 in ANY SHORTEST"},
 		{"search without a quantifier", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->(b) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
 		{"search over two hops", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->*(b)-[is reports_to]->(c) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
 		{"search over a vertex", "select * from graph_table(org_graph match any shortest (a) columns (a.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
@@ -876,5 +879,64 @@ func TestGraphKeyKept(t *testing.T) {
 		{typ(types.T_char, 16, 0), typ(types.T_varchar, 16, 0), false},
 	} {
 		require.Equal(t, tc.kept, graphKeyKept(tc.from, tc.to), "%v -> %v", tc.from, tc.to)
+	}
+}
+
+// A name in a subquery of a moved ANY SHORTEST start condition finds what it
+// finds in the same pattern without ANY SHORTEST: not a column of the scans
+// that the search generates, nor those scans under their generated names
+// (#35430).
+func TestGraphTableAnyShortestStartConditionNames(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphCompanyDDL,
+		"create table pgq_far (id int primary key, label varchar(8), wcol int)",
+		"create table pgq_toward (id bigint primary key, src bigint, dst bigint, tcol int)")
+	registerGraph(t, compiler, graphSplitDecl)
+	registerGraph(t, compiler, `create property graph toward
+		vertex tables (pgq_employee as people key (id) label person properties (name),
+			pgq_far as far key (id) label far properties (label))
+		edge tables (pgq_toward as toward key (id) source key (src) references people (id)
+			destination key (dst) references far (id) label goes no properties)`)
+	build := func(prepare bool, sql string) error {
+		_, err := BuildPlan(compiler, parseGraphStatement(t, compiler, sql), prepare, nil)
+		return err
+	}
+	both := func(graph, start, rest string) (string, string) {
+		return "select * from graph_table(" + graph + " match any shortest " + start + rest,
+			"select * from graph_table(" + graph + " match " + start + strings.Replace(strings.Replace(rest, "->+", "->", 1), "->*", "->", 1)
+	}
+	for _, tc := range []struct{ graph, start, rest, want string }{
+		// a physical column of the start that is no property, and a property
+		{"split_graph", "(a where exists (select 1 from pgq_reports r where manager_id = 1))", "-[is reports_to]->+(b) columns (a.name as a))", "column manager_id does not exist"},
+		{"split_graph", "(a where exists (select 1 from pgq_reports r where manager_id = 1))", "-[is reports_to]->*(b) columns (a.name as a))", "column manager_id does not exist"},
+		{"split_graph", "(a where exists (select 1 from pgq_reports r where name = 'x'))", "-[is reports_to]->+(b) columns (a.name as a))", "column name does not exist"},
+		{"split_graph", "(a)", "-[is reports_to]->+(b) where exists (select 1 from pgq_reports r where manager_id = 1 and r.id = length(a.name)) columns (a.name as a))", "column manager_id does not exist"},
+		{"split_graph", "(a where exists (select 1 from pgq_reports x where exists (select 1 from pgq_reports y where manager_id = y.id)))", "-[is reports_to]->+(b) columns (a.name as a))", "column manager_id does not exist"},
+		{"split_graph", "(a)", "-[is reports_to]->+(b) where exists (select 1 from pgq_reports x where manager_id = 1) columns (a.name as a))", "column manager_id does not exist"},
+		// the edge and the vertex it reaches, by name and by column
+		{"split_graph", "(a where exists (select 1 from pgq_reports r where e.id = 1))", "-[is reports_to]->+(b) columns (a.name as a))", "missing FROM-clause entry for table 'e'"},
+		{"split_graph", "(a where exists (select 1 from pgq_employee r where src = 1))", "-[is reports_to]->+(b) columns (a.name as a))", "column src does not exist"},
+		{"toward", "(a is person where exists (select 1 from pgq_reports r where w.id = 1))", "-[is goes]->+(b) columns (a.name as a))", "missing FROM-clause entry for table 'w'"},
+		{"toward", "(a is person where exists (select 1 from pgq_reports r where wcol = 1))", "-[is goes]->+(b) columns (a.name as a))", "column wcol does not exist"},
+		{"toward", "(a is person where exists (select 1 from pgq_reports r where tcol = 1))", "-[is goes]->+(b) columns (a.name as a))", "column tcol does not exist"},
+	} {
+		shortest, plain := both(tc.graph, tc.start, tc.rest)
+		for _, prepare := range []bool{false, true} {
+			require.ErrorContains(t, build(prepare, plain), tc.want, plain)
+			require.ErrorContains(t, build(prepare, shortest), tc.want, shortest)
+		}
+	}
+	for _, sql := range []string{
+		// the subquery's own column and a property of the start
+		"select * from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports r where id = length(a.name)))-[is reports_to]->+(b) columns (a.name as a))",
+		// a name that the enclosing query has reads its column, as without ANY SHORTEST
+		"select * from pgq_company c where exists (select 1 from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports x where name = 'q'))-[is reports_to]->+(b) columns (a.name as a)) g)",
+		"select * from pgq_company c where exists (select 1 from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports x where c.id = x.id))-[is reports_to]->+(b) columns (a.name as a)) g)",
+		// a table of the subquery under a generated name
+		"select * from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports `start edge` where `start edge`.id = 1))-[is reports_to]->+(b) columns (a.name as a))",
+		"select * from graph_table(toward match any shortest (a is person where exists (select 1 from pgq_far `start arrival` where `start arrival`.wcol = 1))-[is goes]->+(b) columns (a.name as a))",
+	} {
+		for _, prepare := range []bool{false, true} {
+			require.NoError(t, build(prepare, sql), sql)
+		}
 	}
 }

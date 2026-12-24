@@ -30,7 +30,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -52,7 +54,14 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	if tenantInfo != nil {
 		tenantId = tenantInfo.GetTenantID()
 	}
-	incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	suppressFallbackAccounting := execCtx.suppressFallbackRollbackAccounting &&
+		plan2.IsInstantAddCopyFallback(execErr)
+	if !suppressFallbackAccounting && plan2.IsInstantAddCopyFallback(execErr) {
+		execErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+	}
+	if !suppressFallbackAccounting {
+		incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+	}
 	/*
 		Cases    | set Autocommit = 1/0 | BEGIN statement |
 		---------------------------------------------------
@@ -71,10 +80,46 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, execErr)
 		return execErr
 	}
-	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback ||
+	// A rejected first rename under autocommit=0 owns the newly opened
+	// transaction. An existing transaction keeps its earlier statements.
+	rejectedFirstRename := execCtx.txnOpt.activeTxnAtStartKnown && !execCtx.txnOpt.activeTxnAtStart &&
+		errors.Is(execErr, compile.ErrSequenceRenameInTxn)
+	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback || rejectedFirstRename ||
 		isErrorRollbackWholeTxn(execErr) ||
 		sessionRollsBackTxnOnError(ses, execErr)
+	// Rollback discards the workspace. Only a live, unwritten T1 can be
+	// replayed, regardless of how the ADD reached us (SQL or EXECUTE).
+	var t1 TxnOperator
+	canRestart := false
+	if suppressFallbackAccounting {
+		t1 = ses.GetTxnHandler().GetTxn()
+		if t1 != nil {
+			ws := t1.GetWorkspace()
+			canRestart = ws != nil && ws.WriteOffset() == 0
+		}
+	}
 	txnErr := ses.GetTxnHandler().Rollback(execCtx)
+	if suppressFallbackAccounting {
+		if execCtx.proc != nil {
+			execCtx.proc.Base.TxnOperator = nil
+		}
+		if txnErr != nil {
+			// A failed or queued unlock alone is retryable. Never mask an
+			// independent rollback failure, even if unlock also failed.
+			status := ses.GetTxnHandler().LastBoundedUnlockStatus()
+			outcome, ok := t1.(interface{ RollbackFailedOnlyOnUnlock() bool })
+			if ok && outcome.RollbackFailedOnlyOnUnlock() &&
+				(status == lockservice.BoundedUnlockDeferredQueued || status == lockservice.BoundedUnlockFailed) {
+				ses.Error(execCtx.reqCtx, txnErr.Error())
+				txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+			}
+		} else if !canRestart {
+			txnErr = normalizeInstantAddCopyFallbackError(execCtx.reqCtx, execErr)
+		}
+		if txnErr != nil {
+			incStatementErrorsCounter(execCtx.tenant, tenantId, execCtx.stmt)
+		}
+	}
 	if txnErr != nil {
 		ses.Error(execCtx.reqCtx, execErr.Error())
 		// A nested fatal error may already have sealed the cleanup owner. Keep
@@ -88,7 +133,9 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, txnErr)
 		return txnErr
 	}
-	logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	if !suppressFallbackAccounting {
+		logRolledBackStatement(execCtx.reqCtx, ses, execErr)
+	}
 	return execErr
 }
 
@@ -259,6 +306,8 @@ type FeTxnOption struct {
 	// transaction created to execute the SET statement itself.
 	activeTxnAtStart      bool
 	activeTxnAtStartKnown bool
+	// Capture the effective SELECT before planning can rewrite its expressions.
+	sessionReadOnlyProbe bool
 	// forcePessimisticObjectLifecycle marks lifecycle statements whose owning
 	// transaction must be both pessimistic and RC.
 	forcePessimisticObjectLifecycle bool
@@ -290,6 +339,7 @@ func (opt *FeTxnOption) Close() {
 	opt.byRollback = false
 	opt.activeTxnAtStart = false
 	opt.activeTxnAtStartKnown = false
+	opt.sessionReadOnlyProbe = false
 	opt.forcePessimisticObjectLifecycle = false
 	opt.forcePessimisticLifecycleMode = false
 	opt.implicitCommitBefore = false
@@ -619,6 +669,21 @@ func (th *TxnHandler) nextTxnIsolationSnapshot() (pbtxn.TxnIsolation, bool) {
 	return th.nextTxnIsolation, th.hasNextTxnIsolation
 }
 
+func (th *TxnHandler) restoreNextTxnIsolation(isolation pbtxn.TxnIsolation, has bool) {
+	if th == nil {
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if has {
+		th.nextTxnIsolation = isolation
+		th.hasNextTxnIsolation = true
+		return
+	}
+	th.nextTxnIsolation = 0
+	th.hasNextTxnIsolation = false
+}
+
 // txnIsolationUnsafe returns the isolation override for the transaction being
 // created and whether a next-transaction override must be consumed after New
 // successfully publishes an owned operator. The caller must hold th.mu.
@@ -681,6 +746,8 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	var err error
+	execCtx.txnOpt.sessionReadOnlyProbe = execCtx.txnOpt.activeTxnAtStartKnown &&
+		!execCtx.txnOpt.activeTxnAtStart && isSessionReadOnlyProbe(execCtx.effectiveTxnStatement)
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
@@ -953,10 +1020,16 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	// shared explicit transactions keep their configured semantics and are
 	// validated by the quota checker instead.
 	selectedIsolation, hasSelectedIsolation, consumeNextTxnIsolation := th.txnIsolationUnsafe(
-		statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
+		!execCtx.txnOpt.sessionReadOnlyProbe &&
+			statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
 	)
 	backSes, forceBackgroundPessimistic := execCtx.ses.(*backSession)
 	if execCtx.txnOpt.forcePessimisticObjectLifecycle ||
+		// The statement export writer requests RC for its explicit transaction.
+		// Only the internal logger's one-shot override changes the txn mode;
+		// ordinary RC sessions retain their configured mode.
+		(execCtx.txnOpt.byBegin && accountID == 0 && userName == "mo_logger" &&
+			consumeNextTxnIsolation && selectedIsolation == pbtxn.TxnIsolation_RC) ||
 		(forceBackgroundPessimistic && backSes.forcePessimisticRC) {
 		// DROP, CREATE OR REPLACE VIEW, and object-scoped GRANT must
 		// participate in one catalog-row lock protocol even when the deployment
@@ -1374,7 +1447,7 @@ func needToFinishTransactionAtStatementEnd(execCtx *ExecCtx) bool {
 	if execCtx == nil {
 		return false
 	}
-	if execCtx.txnOpt.implicitCommitBefore {
+	if execCtx.txnOpt.implicitCommitBefore || execCtx.txnOpt.sessionReadOnlyProbe {
 		return true
 	}
 	if statementContainsTransactionCharacteristic(execCtx.stmt) {
@@ -1398,6 +1471,37 @@ func needToFinishTransactionAtStatementEnd(execCtx *ExecCtx) bool {
 		return true
 	}
 	return false
+}
+
+// Connector/J reads the session access mode before sending a write. Like SET,
+// this metadata probe must neither start a user transaction nor consume its
+// pending isolation level. A query that also reads data is a regular SELECT.
+func isSessionReadOnlyProbe(stmt tree.Statement) bool {
+	sel, ok := stmt.(*tree.Select)
+	if !ok || sel.IsPerform || sel.With != nil || sel.TimeWindow != nil || sel.RankOption != nil ||
+		len(sel.OrderBy) != 0 || sel.Limit != nil || sel.SelectLockInfo != nil ||
+		sel.Ep != nil || len(sel.IntoVars) != 0 {
+		return false
+	}
+	clause, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 || clause.Option != tree.QuerySpecOptionNone ||
+		clause.Where != nil || clause.GroupBy != nil || clause.Having != nil || len(clause.Windows) != 0 {
+		return false
+	}
+	v, ok := clause.Exprs[0].Expr.(*tree.VarExpr)
+	if !ok || !v.System || v.Global || !isTransactionReadOnlySystemVariable(v.Name) {
+		return false
+	}
+	// The MySQL parser represents an omitted FROM by a single unnamed table.
+	if clause.From == nil || len(clause.From.Tables) != 1 {
+		return false
+	}
+	aliased, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
+	if !ok {
+		return false
+	}
+	table, ok := aliased.Expr.(*tree.TableName)
+	return ok && table.ObjectName == ""
 }
 
 // transactionIsolationAssignmentScope returns the transaction-characteristic
@@ -1544,7 +1648,8 @@ func (th *TxnHandler) rollbackUnsafe(
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafeBeforeRollbackWithTxn)
 		execCtx.ses.SetTxnId(th.txnOp.Txn().ID)
 		tempTxnKey := tempTableTxnKey(th.txnOp)
-		haveDDL := th.txnOp.GetWorkspace().GetHaveDDL()
+		ws := th.txnOp.GetWorkspace()
+		haveDDL := ws != nil && ws.GetHaveDDL()
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})

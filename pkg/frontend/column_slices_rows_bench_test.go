@@ -49,6 +49,10 @@ func columnSlicesBenchBatch(tb testing.TB, colTypes []types.Type, mp *mpool.MPoo
 				err = vector.AppendFixed(v, int32(r), null, mp)
 			case types.T_decimal64:
 				err = vector.AppendFixed(v, types.Decimal64(r*100+7), null, mp)
+			case types.T_decimal128:
+				err = vector.AppendFixed(v, types.Decimal128{B0_63: uint64(800000000 + r*977)}, null, mp)
+			case types.T_decimal256:
+				err = vector.AppendFixed(v, types.Decimal256{B0_63: uint64(800000000 + r*977)}, null, mp)
 			case types.T_date:
 				err = vector.AppendFixed(v, types.Date(700000+r), null, mp)
 			case types.T_datetime:
@@ -78,10 +82,13 @@ func BenchmarkColumnSlicesRows(b *testing.B) {
 		types.T_varchar.ToType(), types.T_date.ToType(), types.New(types.T_datetime, 0, 0),
 		types.T_int64.ToType(), types.T_varchar.ToType(),
 	}
+	// The result of TPC-H Q11: a key and a DECIMAL256 sum.
+	keySum := []types.Type{types.T_int32.ToType(), types.New(types.T_decimal256, 47, 2)}
+	keySum128 := []types.Type{types.T_int32.ToType(), types.New(types.T_decimal128, 38, 2)}
 	for _, shape := range []struct {
 		name  string
 		types []types.Type
-	}{{"int64x8", int64s}, {"mixed8", mixed}} {
+	}{{"int64x8", int64s}, {"mixed8", mixed}, {"key+decimal256", keySum}, {"key+decimal128", keySum128}} {
 		for _, binaryRow := range []bool{false, true} {
 			b.Run(fmt.Sprintf("%s/binary=%v", shape.name, binaryRow), func(b *testing.B) {
 				proto := wireBenchProtocol(b)

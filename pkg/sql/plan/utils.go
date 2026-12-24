@@ -364,6 +364,7 @@ func replaceColRefs(expr *plan.Expr, tag int32, projects []*plan.Expr) *plan.Exp
 	return expr
 }
 
+// Tag -1 matches by position, just like replaceColRefsForSet.
 func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*plan.Expr) bool {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
@@ -374,7 +375,10 @@ func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*pl
 		}
 	case *plan.Expr_Col:
 		colRef := exprImpl.Col
-		return colRef.RelPos == tag && ContainsVolatileFunction(projects[colRef.ColPos])
+		if tag != -1 && colRef.RelPos != tag {
+			return false
+		}
+		return colRef.ColPos < 0 || int(colRef.ColPos) >= len(projects) || ContainsVolatileFunction(projects[colRef.ColPos])
 	case *plan.Expr_W:
 		if replaceColRefsIntroducesVolatile(exprImpl.W.WindowFunc, tag, projects) {
 			return true
@@ -711,16 +715,17 @@ func unionSlice(left, right []string) []string {
 	if len(right) < 1 {
 		return left
 	}
+	// Keep first-seen order: it decides the order of the filters derived from a
+	// DNF, and a map's order would make the plan change from run to run.
 	m := make(map[string]bool, len(left)+len(right))
-	for _, s := range left {
-		m[s] = true
-	}
-	for _, s := range right {
-		m[s] = true
-	}
-	ret := make([]string, 0)
-	for s := range m {
-		ret = append(ret, s)
+	ret := make([]string, 0, len(left)+len(right))
+	for _, list := range [][]string{left, right} {
+		for _, s := range list {
+			if !m[s] {
+				m[s] = true
+				ret = append(ret, s)
+			}
+		}
 	}
 	return ret
 }
@@ -2221,7 +2226,13 @@ func constantFoldWithPreparedExactSource(
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+// unwindTupleComparison expands a row ordering comparison. Each field before the
+// last occurs in a strict and in an equality comparison; share, if set, receives
+// both bound comparisons before they are combined.
+func unwindTupleComparison(
+	ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int,
+	share func(strict, equal *plan.Expr) error,
+) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
 		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
 			leftExprs[idx],
@@ -2245,7 +2256,13 @@ func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, r
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	if share != nil {
+		if err = share(expr, eqExpr); err != nil {
+			return nil, err
+		}
+	}
+
+	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1, share)
 	if err != nil {
 		return nil, err
 	}
@@ -3364,6 +3381,16 @@ func StatFile(param *tree.ExternParam) error {
 		return err
 	}
 	defer CloseETLWithType(param, filePath, fs)
+	if s3, ok := fs.(*fileservice.S3FS); ok && param.ScanType == tree.S3 && param.Format == tree.PARQUET && s3.SupportsObjectIdentity() {
+		id, err := s3.StatFileIdentity(param.Ctx, readPath)
+		if err != nil {
+			return err
+		}
+		param.Ctx = nil
+		param.FileSize = id.Size
+		param.ParquetLoadIdentities = map[string]fileservice.ObjectIdentity{filePath: id}
+		return nil
+	}
 	st, err := fs.StatFile(param.Ctx, readPath)
 	if err != nil {
 		return err
@@ -3399,13 +3426,33 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			l.PushBack(path.Join(prefix, entry.Name))
+			name := path.Join(prefix, entry.Name)
+			l.PushBack(name)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
+				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
+					if id, ok := s3.ListedObjectIdentity(entry); ok {
+						param.ParquetLoadIdentities[name] = id
+					}
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// ReadLoadDir collects identities only for this expansion. An incomplete
+// listing falls back to the existing per-file HEAD before any data read.
+func ReadLoadDir(param *tree.ExternParam) ([]string, []int64, error) {
+	if param.ScanType != tree.S3 || param.Format != tree.PARQUET {
+		return ReadDir(param)
+	}
+	param.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity)
+	paths, sizes, err := ReadDir(param)
+	if err != nil || len(paths) != len(param.ParquetLoadIdentities) {
+		param.ParquetLoadIdentities = nil
+	}
+	return paths, sizes, err
 }
 
 // ReadDir support "etl:" and "/..." absolute path, NOT support relative path.
@@ -9103,10 +9150,17 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 	}
 	return objRef.SubscriptionName
 }
-func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	loc, err := time.LoadLocation("Local")
-	if err != nil {
-		return 0, err
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+		}
+		return utc.UnixNano(), nil
+	}
+	if loc == nil {
+		loc = time.Local
 	}
 	if len(timeStamp) == 0 {
 		return 0, moerr.NewInvalidInputNoCtx("timestamp is empty")
@@ -9115,7 +9169,11 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	ts = t.UTC().UnixNano()
+	utc := t.UTC()
+	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	}
+	ts = utc.UnixNano()
 	return ts, nil
 }
 

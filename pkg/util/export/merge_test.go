@@ -630,66 +630,114 @@ func TestInitMerge(t *testing.T) {
 	}
 }
 
+func statementRecoveryTestTable() *table.Table {
+	return &table.Table{Database: "system", Table: "statement_info", Columns: []table.Column{
+		table.TextColumn("statement_id", ""), table.TextColumn("account_id", ""), table.TextColumn("request_at", ""), table.TextColumn("status", ""),
+		table.TextColumn("statement", ""), table.TextColumn("error", ""), table.TextColumn("exec_plan", ""),
+	}}
+}
+
 func TestMergeStatementInfoOversizedCSVRecovery(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	fs := testutil.NewFS(t)
 	t.Cleanup(func() { fs.Close(context.Background()) })
-	tbl := &table.Table{Database: "system", Table: "statement_info", Columns: []table.Column{table.TextColumn("statement", ""), table.TextColumn("error", ""), table.TextColumn("exec_plan", "")}}
+	tbl := statementRecoveryTestTable()
 	var content bytes.Buffer
 	writer := csv.NewWriter(&content)
-	require.NoError(t, writer.Write([]string{strings.Repeat("s", 65536), strings.Repeat("e", 65536), `{"plan":"` + strings.Repeat("p", 65536) + `"}`}))
+	require.NoError(t, writer.Write([]string{"id", "0", "2026-01-01 00:00:00", "Success", strings.Repeat("s", 65536), strings.Repeat("e", 65536), `{"plan":"` + strings.Repeat("p", 65536) + `"}`}))
 	writer.Flush()
 	require.NoError(t, writer.Error())
 	filePath := "etl:sys/logs/oversized-statement-info.csv"
 	require.NoError(t, fs.Write(ctx, fileservice.IOVector{FilePath: filePath, Entries: []fileservice.IOEntry{{Size: int64(content.Len()), Data: content.Bytes()}}}))
-	fail := true
-	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, query string) error {
-		const prefix = "LOAD DATA INLINE FORMAT='csv', DATA='"
-		const suffix = "' INTO TABLE system.statement_info FIELDS TERMINATED BY ','"
-		if !strings.HasPrefix(query, prefix) || !strings.HasSuffix(query, suffix) {
-			return fmt.Errorf("unexpected LOAD envelope")
-		}
-		decoded, err := csv.NewReader(strings.NewReader(strings.TrimSuffix(strings.TrimPrefix(query, prefix), suffix))).ReadAll()
-		if err != nil {
-			return err
-		}
-		require.Len(t, decoded, 1)
-		for _, value := range decoded[0] {
-			require.LessOrEqual(t, len(value), 65535)
-		}
-		require.True(t, strings.HasSuffix(decoded[0][0], db_holder.StatementInfoTruncationMarker))
-		require.True(t, strings.HasSuffix(decoded[0][1], db_holder.StatementInfoTruncationMarker))
-		var summary map[string]any
-		require.NoError(t, json.Unmarshal([]byte(decoded[0][2]), &summary))
-		require.Equal(t, true, summary["truncated"])
-		require.Equal(t, float64(65547), summary["original_bytes"])
-		if fail {
-			cancel()
-		}
-		return nil
-	})))
-	require.NoError(t, err)
-	defer db.Close()
-	oldProvider := db_holder.GetOrInitDBConn
-	oldBackoff := db_holder.DBConnErrCount
-	db_holder.DBConnErrCount = db_holder.NewReConnectionBackOff(time.Minute, db_holder.DBConnRetryThreshold)
-	db_holder.GetOrInitDBConn = func(bool, bool) (*sql.DB, error) { return db, nil }
+	oldProvider, oldBackoff := db_holder.GetOrInitDBConn, db_holder.DBConnErrCount
 	t.Cleanup(func() { db_holder.GetOrInitDBConn = oldProvider; db_holder.DBConnErrCount = oldBackoff })
-	merge, err := NewMerge(context.Background(), "", WithFileService(fs), WithTable(tbl))
+	db_holder.DBConnErrCount = db_holder.NewReConnectionBackOff(time.Minute, 100)
+	merge, err := NewMerge(t.Context(), "", WithFileService(fs), WithTable(tbl))
 	require.NoError(t, err)
 	defer merge.Stop()
 	merge.isRecordExisted = func(context.Context, []string, *table.Table, db_holder.DBConnProvider) (bool, error) {
 		return false, nil
 	}
-	mock.ExpectExec("load").WillReturnError(errors.New("temporary DB failure"))
-	require.ErrorIs(t, merge.doMergeFiles(ctx, []*FileMeta{{FilePath: filePath}}), context.Canceled)
-	_, err = fs.StatFile(context.Background(), filePath)
-	require.NoError(t, err, "failed upload must retain original CSV")
-	fail = false
-	mock.ExpectExec("load").WillReturnResult(sqlmock.NewResult(0, 1))
-	require.NoError(t, merge.doMergeFiles(context.Background(), []*FileMeta{{FilePath: filePath}}))
-	_, err = fs.StatFile(context.Background(), filePath)
-	require.Error(t, err, "successful upload must remove source CSV")
+	for _, fail := range []bool{true, false} {
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(want, query string) error {
+			if want != "load" {
+				return sqlmock.QueryMatcherRegexp.Match(want, query)
+			}
+			const prefix = "LOAD DATA INLINE FORMAT='csv', DATA='"
+			const suffix = "' INTO TABLE system.statement_info FIELDS TERMINATED BY ','"
+			if !strings.HasPrefix(query, prefix) || !strings.HasSuffix(query, suffix) {
+				return fmt.Errorf("unexpected LOAD envelope")
+			}
+			decoded, err := csv.NewReader(strings.NewReader(strings.TrimSuffix(strings.TrimPrefix(query, prefix), suffix))).ReadAll()
+			if err != nil {
+				return err
+			}
+			require.Len(t, decoded, 1)
+			require.Equal(t, []string{"id", "0", "2026-01-01 00:00:00", "Success"}, decoded[0][:4])
+			for _, value := range decoded[0][4:] {
+				require.LessOrEqual(t, len(value), 65535)
+			}
+			require.True(t, strings.HasSuffix(decoded[0][4], db_holder.StatementInfoTruncationMarker))
+			require.True(t, strings.HasSuffix(decoded[0][5], db_holder.StatementInfoTruncationMarker))
+			var summary map[string]any
+			require.NoError(t, json.Unmarshal([]byte(decoded[0][6]), &summary))
+			require.Equal(t, true, summary["truncated"])
+			require.Equal(t, float64(65547), summary["original_bytes"])
+			if fail {
+				cancel()
+			}
+			return nil
+		})))
+		require.NoError(t, err)
+		defer db.Close()
+		db_holder.GetOrInitDBConn = func(bool, bool) (*sql.DB, error) { return db, nil }
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT mo_ctl").WillReturnRows(sqlmock.NewRows([]string{"lock"}).AddRow("OK"))
+		mock.ExpectQuery("SELECT EXISTS").WithArgs("id", "Success", "2026-01-01 00:00:00", uint32(0)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		if fail {
+			mock.ExpectExec("load").WillReturnError(errors.New("temporary DB failure"))
+			mock.ExpectRollback()
+			require.ErrorIs(t, merge.doMergeFiles(ctx, []*FileMeta{{FilePath: filePath}}), context.Canceled)
+			_, err = fs.StatFile(t.Context(), filePath)
+			require.NoError(t, err, "failed upload must retain original CSV")
+			require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, time.Second, time.Millisecond)
+		} else {
+			mock.ExpectExec("load").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+			require.NoError(t, merge.doMergeFiles(t.Context(), []*FileMeta{{FilePath: filePath}}))
+			_, err = fs.StatFile(t.Context(), filePath)
+			require.Error(t, err, "successful upload must remove source CSV")
+			require.NoError(t, mock.ExpectationsWereMet())
+		}
+	}
+}
+
+func TestMergeStatementInfoRechecksAfterFence(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewFS(t)
+	defer fs.Close(context.Background())
+	data := []byte("id,0,2026-01-01 00:00:00,Success,select 1,,{}\n")
+	filePath := "etl:sys/logs/late-commit.csv"
+	require.NoError(t, fs.Write(ctx, fileservice.IOVector{FilePath: filePath, Entries: []fileservice.IOEntry{{Size: int64(len(data)), Data: data}}}))
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	oldProvider, oldBackoff := db_holder.GetOrInitDBConn, db_holder.DBConnErrCount
+	defer func() { db_holder.GetOrInitDBConn = oldProvider; db_holder.DBConnErrCount = oldBackoff }()
+	db_holder.GetOrInitDBConn = func(bool, bool) (*sql.DB, error) { return db, nil }
+	db_holder.DBConnErrCount = db_holder.NewReConnectionBackOff(time.Minute, 100)
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("id", "Success", "2026-01-01 00:00:00", uint32(0)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	// The live writer commits between the advisory read and the fenced read.
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT mo_ctl").WillReturnRows(sqlmock.NewRows([]string{"lock"}).AddRow("OK"))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("id", "Success", "2026-01-01 00:00:00", uint32(0)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectRollback()
+	merge, err := NewMerge(ctx, "", WithFileService(fs), WithTable(statementRecoveryTestTable()))
+	require.NoError(t, err)
+	defer merge.Stop()
+	require.NoError(t, merge.doMergeFiles(ctx, []*FileMeta{{FilePath: filePath}}))
+	_, err = fs.StatFile(ctx, filePath)
+	require.Error(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

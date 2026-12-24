@@ -531,8 +531,9 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 	return true
 }
 
-// dropFills ends the waiting fills of the object at filePath into both caches and stops
-// the running ones a prefetch or PrefetchFile made.
+// dropFills ends waiting fills and stops running prefetches. A buffered HTTP
+// fill made by a reader can also reopen while Delete is in flight, so stop it
+// before the delete request takes room.
 func (d *DiskCache) dropFills(filePath string) {
 	key := d.objectKey(filePath)
 	f := &d.prefetchObjects
@@ -542,6 +543,8 @@ func (d *DiskCache) dropFills(filePath string) {
 		if p.pos >= 0 {
 			d.endLocked(p, nil)
 		} else if p.queued || p.prefetched {
+			p.stop()
+		} else if p.canBufferForRecovery() {
 			p.stop()
 		}
 	}

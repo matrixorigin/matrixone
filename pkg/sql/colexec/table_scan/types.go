@@ -46,6 +46,7 @@ type container struct {
 	filterExecutors           []colexec.ExpressionExecutor
 	runtimeFilterExecutors    []colexec.ExpressionExecutor
 	allFilterExecutors        []colexec.ExpressionExecutor // runtime + static; elements owned by above slices
+	filterRetry               colexec.FilterRetry
 	earlyColumns              []int
 	lateColumns               []int
 	filterReadMetrics         bool
@@ -89,6 +90,9 @@ type TableScan struct {
 	ReadPolicy         fileservice.Policy // added to the read context's fileservice policy
 
 	PreferSmallExtentReads bool
+	// DictOutput keeps dictionary-coded columns coded in the batches the
+	// scan returns: set when its consumer reads DICT vectors natively.
+	DictOutput bool
 
 	vm.OperatorBase
 	colexec.Projection

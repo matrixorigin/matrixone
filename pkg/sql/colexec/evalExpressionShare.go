@@ -61,7 +61,7 @@ type SharedSubexpressions struct {
 func ShareCommonSubexpressions(roots []*plan.Expr, executors []*ExpressionExecutor) *SharedSubexpressions {
 	d := shareDiscovery{remaining: shareMaxNodes}
 	for i, root := range roots {
-		d.visit(root, executors[i], -1, true)
+		d.visit(root, executors[i], -1, true, false)
 		if d.exhausted {
 			return nil
 		}
@@ -179,10 +179,11 @@ type shareDiscovery struct {
 	exhausted bool
 }
 
-// visit records the function nodes evaluated on all of their root's rows
-// (eager) and returns the subtree's node count, whether it reads a column,
-// and whether every node in it may be shared.
-func (d *shareDiscovery) visit(expr *plan.Expr, slot *ExpressionExecutor, parent int, eager bool) (int, bool, bool) {
+// visit records function nodes whose results are evaluated on all root rows
+// (eager). proofEager means an absorbing parent evaluates this node's arguments
+// unconditionally even when this node's own payload is optional. It returns the
+// subtree's node count, whether it reads a column, and whether it may be shared.
+func (d *shareDiscovery) visit(expr *plan.Expr, slot *ExpressionExecutor, parent int, eager, proofEager bool) (int, bool, bool) {
 	if d.remaining == 0 {
 		d.exhausted = true
 		return 0, false, false
@@ -214,11 +215,18 @@ func (d *shareDiscovery) visit(expr *plan.Expr, slot *ExpressionExecutor, parent
 		parent = index
 	}
 	// A conditional function's arguments decide whether it may be shared,
-	// but are not shared themselves.
+	// but are not normally shared themselves. Absorbing AND's LHS and nested
+	// REPEAT's outer count are evaluated unconditionally relative to an eager parent.
 	argumentsEager := eager && !fn.evaluatesArgumentsOnSubsets()
 	size, rows, shareable := 1, false, plainExpressionFunction(fn) && fn.jsonProjection == nil
 	for i, arg := range expr.GetF().Args {
-		n, r, s := d.visit(arg, &fn.parameterExecutor[i], parent, argumentsEager)
+		argumentEager := argumentsEager || proofEager ||
+			(eager && ((i == 0 && fn.canSkipAndRHS()) || (i == 1 && fn.canSkipRepeatSource())))
+		// A proof-only parent evaluates its direct children normally. Only a
+		// normally evaluated absorbing parent has an optional source whose proof
+		// inputs need a separate eagerness transition.
+		argumentProofEager := eager && i == 0 && fn.canSkipRepeatSource()
+		n, r, s := d.visit(arg, &fn.parameterExecutor[i], parent, argumentEager, argumentProofEager)
 		if d.exhausted {
 			return 0, false, false
 		}

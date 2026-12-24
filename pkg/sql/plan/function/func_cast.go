@@ -665,6 +665,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_time,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary,
 	},
@@ -733,7 +734,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary,
-		types.T_datetime, types.T_timestamp,
+		types.T_time, types.T_datetime, types.T_timestamp,
 		types.T_year,
 	},
 
@@ -1403,7 +1404,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		err = float32ToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_float64:
 		s := vector.GenerateFunctionFixedTypeParameter[float64](from)
-		err = float64ToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
+		err = float64ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_decimal64:
 		var s vector.FunctionParameterWrapper[types.Decimal64]
 		if toType.Oid == types.T_decimal64 || toType.Oid == types.T_decimal128 {
@@ -2447,8 +2448,9 @@ func float32ToOthers(proc *process.Process,
 
 func float64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[float64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
+	// typeswitch:partial only TIME is supported; other temporal conversions remain unsupported.
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
@@ -2498,6 +2500,9 @@ func float64ToOthers(proc *process.Process,
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
 		return floatToDecimal128(source, rs, length)
+	case types.T_time:
+		rs := vector.MustFunctionResult[types.Time](result)
+		return float64ToTime(proc, source, rs, length, mode)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
@@ -6483,6 +6488,40 @@ func decimal256ToUnsigned[T constraints.Unsigned](
 	return nil
 }
 
+func float64ToTime(proc *process.Process, from vector.FunctionParameterWrapper[float64],
+	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
+	truncate, err := process.ResolveTimeTruncateFractional(proc)
+	if err != nil {
+		return err
+	}
+	toType := to.GetType()
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := from.GetValue(i)
+		if null {
+			if err := to.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		value := strconv.FormatFloat(v, 'f', -1, 64)
+		if truncate {
+			value = truncateTemporalFractionForParse(value, toType.Scale)
+		}
+		result, err := types.ParseTime(value, toType.Scale)
+		if err != nil {
+			return err
+		}
+		result, err = mysqlTimeForCast(proc.Ctx, proc, result, mode, toType.Scale, i)
+		if err != nil {
+			return err
+		}
+		if err = to.Append(result, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func decimal64ToTime(proc *process.Process, from vector.FunctionParameterWrapper[types.Decimal64],
 	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	return decimalToTime(proc, from, to, length, mode, types.ParseDecimal64ToTime)
@@ -7867,23 +7906,31 @@ func CompatibilityModeFromProcess(proc *process.Process) SQLCompatibilityMode {
 	return SQLCompatibilityMySQL
 }
 
+// newUnreportedCastError is the error for text that is not a number. An explicit
+// CAST creates it for every such row and mostly turns it into a warning. A report
+// records a stack and writes a row to the error log, which is far more work than
+// the CAST. If the error does fail the statement, the statement reports it.
+func newUnreportedCastError(format string, args ...any) error {
+	return moerr.NewInvalidInputf(moerr.NoReportContext(), format, args...)
+}
+
 func parseCastNumericToken(s string) (castNumericToken, error) {
 	trimmed, body, negative, _ := splitCastNumericSign(s)
 	if body == "" {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 	if body[0] == '+' || body[0] == '-' {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 	if strings.IndexFunc(body, unicode.IsSpace) >= 0 {
-		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+		return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 	}
 
 	base := castNumericRadix(body)
 	if base != 10 {
 		body = body[2:]
 		if body == "" {
-			return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
+			return castNumericToken{}, newUnreportedCastError("%q is invalid numeric string", trimmed)
 		}
 	}
 	return castNumericToken{digits: body, base: base, negative: negative}, nil
@@ -7909,7 +7956,7 @@ func prefixedDigitsToDecimalString(digits string, base int) (string, error) {
 	}
 	var value big.Int
 	if _, ok := value.SetString(digits, base); !ok {
-		return "", moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", digits)
+		return "", newUnreportedCastError("%q is invalid numeric string", digits)
 	}
 	return value.String(), nil
 }
@@ -9239,7 +9286,7 @@ func decimalCastCoefficient(token castNumericToken, width, scale int32, scratch 
 	var facts decimalPrefixFacts
 	prefix, negative, ok := scanDecimalPrefix(s, &facts)
 	if !ok || prefix != s {
-		return nil, false, false, moerr.NewInvalidInputNoCtxf("%q is invalid decimal string", s)
+		return nil, false, false, newUnreportedCastError("%q is invalid decimal string", s)
 	}
 	coefficient, overflow, err := quantizeDecimalCoefficient(facts, width, scale, scratch)
 	return coefficient, negative, overflow, err
@@ -10318,12 +10365,11 @@ func strToStr(
 			return err
 		}
 	}
-	// Without padding or assignment diagnostics a CHAR value that already
+	// Without padding or assignment diagnostics a CHAR/VARCHAR value that already
 	// fits needs no conversion. Byte length is a sufficient (not necessary)
 	// proof of the rune bound, including for malformed UTF-8.
-	if toType.Oid == types.T_char && destLen > 0 && !padSetOperationChar &&
-		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) &&
-		from.GetSourceVector().GetType().Eq(toType) && totype == toType {
+	if (toType.Oid == types.T_char || toType.Oid == types.T_varchar && types.IsTextCollation(toType.Charset)) && destLen > 0 && !padSetOperationChar &&
+		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) && totype == toType {
 		if done, err := to.TryAppendInlineBytes(from.GetSourceVector(), length, destLen); done {
 			return err
 		}
@@ -10429,7 +10475,7 @@ func strToStr(
 			s := convertByteSliceToString(v)
 			// A negative width follows the T_binary width:-1 convention and
 			// means no length limit; it must never truncate or reject.
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
+			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && destLen >= 0 && len(s) > destLen && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -10480,7 +10526,7 @@ func strToStr(
 					return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 						"Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
 				}
-			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
+			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && destLen >= 0 && len(s) > destLen && utf8.RuneCountInString(s) > destLen {
 				return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 					"Src length %v is larger than Dest length %v", len(s), destLen))
 			}

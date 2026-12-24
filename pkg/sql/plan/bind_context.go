@@ -656,6 +656,9 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 
 	leftCoalesce := left.outerUsingCols[col]
 	rightCoalesce := right.outerUsingCols[col]
+	if err := bc.checkUsingMemberLists(col, leftBinding, leftCoalesce, rightBinding, rightCoalesce); err != nil {
+		return nil, err
+	}
 
 	chosen, chosenCoalesce := leftBinding, leftCoalesce
 	if typ == plan.Node_RIGHT {
@@ -708,6 +711,60 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 	expr, err := BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "=", []*plan.Expr{leftEq, rightEq})
 
 	return expr, err
+}
+
+// checkUsingMemberLists rejects a USING column whose ENUM or SET lists number a
+// label differently on the two sides. The equality compares stored numbers, so
+// it would match different labels. Comparing labels instead costs the join its
+// index lookup. A side merged by a prior FULL OUTER JOIN ... USING(col) stands
+// for all its arms, which that join has already checked against each other. A
+// View may still be defined with such a join, so that one an earlier version
+// created can be described, dumped and restored; reading it fails.
+func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms []string, right *Binding, rightArms []string) error {
+	if err := bc.builder.checkPlanningCanceled(); err != nil {
+		return err
+	}
+	leftBindings := bc.usingArms(left, leftArms)
+	rightBindings := bc.usingArms(right, rightArms)
+	if bc.builder.usingMemberLists.sameNumbering(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
+		return nil
+	}
+	if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {
+		return nil
+	}
+	return moerr.NewNotSupportedf(bc.binder.GetContext(),
+		"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON with %s = %s and any other join columns",
+		col, usingOperandText(col, leftBindings), usingOperandText(col, rightBindings))
+}
+
+func usingTypes(col string, arms []*Binding) []*plan.Type {
+	columns := make([]*plan.Type, len(arms))
+	for i, arm := range arms {
+		columns[i] = arm.types[arm.colIdByName[col]]
+	}
+	return columns
+}
+
+func (bc *BindContext) usingArms(binding *Binding, tables []string) []*Binding {
+	if len(tables) < 2 {
+		return []*Binding{binding}
+	}
+	arms := make([]*Binding, len(tables))
+	for i, table := range tables {
+		arms[i] = bc.bindingByTable[table]
+	}
+	return arms
+}
+
+func usingOperandText(col string, arms []*Binding) string {
+	names := make([]string, len(arms))
+	for i, arm := range arms {
+		names[i] = arm.table + "." + col
+	}
+	if len(names) == 1 {
+		return names[0]
+	}
+	return "coalesce(" + strings.Join(names, ", ") + ")"
 }
 
 // buildUsingEqOperand returns the operand for one side of a USING equality.

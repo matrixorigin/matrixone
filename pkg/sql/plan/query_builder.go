@@ -2382,6 +2382,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
+		// Projection cleanup can inline the projection whose binding tag a scalar
+		// reaggregation reuses, which renames this node's own HAVING refs too.
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
@@ -4622,6 +4625,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 }
 
 func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error) {
+	// An error return leaves the join-ordering estimate scope.
+	defer func() { builder.orderingJoins = false }()
 	defer func() { builder.queryCreated = true }()
 	if err := builder.qry.ValidateIntegerPrecision(); err != nil {
 		return nil, err
@@ -4669,6 +4674,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
+	if standaloneSelect {
+		builder.removeInSubquerySorts()
+	}
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4676,6 +4684,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
+			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
@@ -4683,9 +4692,16 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
+		var rangeExists *rangeExistsCandidate
+		if standaloneSelect {
+			rangeExists = builder.captureRangeExists(rootID)
+		}
 		var points compositePointCapture
 		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
+			return nil, err
+		}
+		if err = builder.rewriteRangeExists(rootID, rangeExists); err != nil {
 			return nil, err
 		}
 		// WHERE predicates are initially represented by a Filter between AGG
@@ -4746,8 +4762,17 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err != nil {
 			return nil, err
 		}
+		// Join ordering reads the order of the inputs of the INNER joins it is
+		// given, so they are ordered on its estimates (see fewKeysJoinRows).
+		// The sides chosen for the other joins only set flags, on the bound.
+		// Both read estimates made before any inputs are swapped.
 		ReCalcNodeStats(rootID, builder, true, false, true)
-		builder.determineBuildAndProbeSide(rootID, true)
+		builder.determineJoinSides(rootID, false)
+		// The rewrites from here to join ordering shape its input; they see
+		// the same estimates as the ordering itself.
+		builder.orderingJoins = true
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.determineJoinSides(rootID, true)
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
 		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
@@ -4763,6 +4788,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4779,6 +4805,10 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
 		rootID = builder.applyAssociativeLaw(rootID)
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.recordCapacityRows(rootID)
+		builder.orderingJoins = false
+		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
 		rootID = builder.pushDownGroupedMeasures(rootID)
@@ -4873,6 +4903,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
@@ -5006,6 +5039,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			}
 			return stats.GetStats().NdvMap[column]
 		})
+		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
 	return builder.qry, nil
 }
@@ -6367,6 +6401,9 @@ func (builder *QueryBuilder) bindRecursiveCte(
 
 	//3. bind recursive parts
 	for i, r := range stmts {
+		if err = builder.checkPlanningCanceled(); err != nil {
+			return
+		}
 		memberParent := cteRef.declarationCtx
 		if bodyScope != nil {
 			memberParent = bodyScope
@@ -14016,12 +14053,10 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectSemanticKeys = append(ctx.projectSemanticKeys, semanticKey)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := resultColumnDirectColRef(proj); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
@@ -18625,7 +18660,16 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 			bindingAlias.Alias = tree.Identifier(name)
 		}
-		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
+		// A scan that a GRAPH_TABLE generated is read through its alias only:
+		// every name the planner writes for it is qualified, and a name of a
+		// user's subquery must not find its columns.
+		generated := false
+		if builder.graphScans != nil {
+			if name, ok := tbl.Expr.(*tree.TableName); ok {
+				_, generated = builder.graphScans[name]
+			}
+		}
+		err = builder.addBindingWithColumns(nodeID, bindingAlias, ctx, sqlDatabase, !generated)
 		if err != nil {
 			return
 		}
@@ -18761,6 +18805,12 @@ func (builder *QueryBuilder) genNewMsgTag() (ret int32) {
 }
 
 func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string) error {
+	return builder.addBindingWithColumns(nodeID, alias, ctx, sqlDatabase, true)
+}
+
+// addBindingWithColumns adds the binding of a node; byColumn also makes its
+// columns readable without a qualifier.
+func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string, byColumn bool) error {
 	node := builder.qry.Nodes[nodeID]
 
 	var cols []string
@@ -19009,7 +19059,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		ctx.bindingByTable[binding.table] = binding
 	}
 
-	if bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
+	if byColumn && bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
 		for _, col := range binding.cols {
 			if _, ok := ctx.bindingByCol[col]; ok {
 				ctx.bindingByCol[col] = nil
@@ -19818,7 +19868,11 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 			}
 		} else if tsExpr.Type == tree.ASOFTIMESTAMP {
 			var ts int64
-			if ts, err = doResolveTimeStamp(lit.Sval); err != nil {
+			loc := time.Local
+			if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
+				loc = proc.GetSessionInfo().TimeZone
+			}
+			if ts, err = doResolveTimeStampInLocation(lit.Sval, loc); err != nil {
 				return
 			}
 			if err = builder.validateTimestampHint(ts, lit.Sval, false); err != nil {

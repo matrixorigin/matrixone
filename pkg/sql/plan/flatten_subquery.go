@@ -1262,6 +1262,10 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if err != nil {
 			return 0, nil, err
 		}
+		if subquery.Typ == plan.SubqueryRef_IN && consumer == existentialFilterTrue &&
+			subquery.RowSize == 1 && len(preds) == 0 && subID == subquery.NodeId {
+			builder.recordInSubquerySort(nodeID, subID, subquery.Child)
+		}
 		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
 		return nodeID, markExpr, nil
 
@@ -1322,6 +1326,7 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 		// CAST9 is a pure, execution-stable conversion even though SQL-mode
 		// sensitivity forbids folding. Only this nullable, match-guarded lift
 		// may use that proof; diagnostic/unstable inputs remain inadmissible.
+		// The same holds for the label display of an outer ENUM/SET column.
 		if containsVolatileFunctionImpl(ctx.projects[i], true) ||
 			(hasCorrCol(ctx.projects[i]) && !builder.casePreservesType(ctx.projects[i])) {
 			return unsafe()
@@ -1933,6 +1938,184 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, nil)
 }
 
+// checkLabelRowFields admits a row whose fields before the last read an
+// ENUM/SET label and are otherwise pure (#35514). A numeric CAST can bind an
+// ordinal where a string function should read the label, differently for an
+// outer and a correlated copy of the same expression (#35439). Such a row stays
+// rejected, whichever field holds the ordinal.
+func (builder *QueryBuilder) checkLabelRowFields(fields []*plan.Expr) error {
+	if slices.ContainsFunc(fields[:len(fields)-1], func(field *plan.Expr) bool {
+		return containsVolatileFunctionAllowing(field, rowOrderingLabel)
+	}) {
+		return moerr.NewNYI(builder.GetContext(),
+			"volatile row ordering comparison requires single evaluation")
+	}
+	if slices.ContainsFunc(fields, func(field *plan.Expr) bool {
+		return readsEnumSetOrdinalAsText(field, true)
+	}) {
+		return moerr.NewNYI(builder.GetContext(),
+			"row ordering comparison with an ENUM or SET ordinal inside a non-numeric expression")
+	}
+	return nil
+}
+
+// readsEnumSetOrdinalAsText reports whether an ENUM/SET operand without its
+// label conversion has a consumer other than the row comparison itself,
+// arithmetic or a numeric cast under one of these.
+func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
+	if expr == nil {
+		return false
+	}
+	if isEnumOrSetPlanType(&expr.Typ) && !numericConsumer {
+		return true
+	}
+	if list := expr.GetList(); list != nil {
+		return slices.ContainsFunc(list.List, func(item *plan.Expr) bool {
+			return readsEnumSetOrdinalAsText(item, false)
+		})
+	}
+	if dependent := expr.GetDependent(); dependent != nil {
+		return slices.ContainsFunc(dependent.Inputs, readsEnumSetOrdinalAsTextInValue) ||
+			slices.ContainsFunc(dependent.Lhs, readsEnumSetOrdinalAsTextInValue) ||
+			predicateReadsEnumSetOrdinalAsText(dependent.Comparison)
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || validMySQLSpecialDisplayCall(fn) {
+		return false
+	}
+	args := fn.Args
+	switch fn.Func.ObjName {
+	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus", "unary_tilde":
+		numericConsumer = true
+	case "cast":
+		args = args[:min(len(args), 1)] // the second argument only carries the target type
+		numericConsumer = numericConsumer && makeTypeByPlan2Expr(expr).IsNumeric()
+	default:
+		numericConsumer = false
+	}
+	return slices.ContainsFunc(args, func(arg *plan.Expr) bool {
+		return readsEnumSetOrdinalAsText(arg, numericConsumer)
+	})
+}
+
+// predicateReadsEnumSetOrdinalAsText is the check for a filter or join
+// condition. A direct comparison of an ENUM/SET column uses its ordinal
+// correctly: the binder converts the other operand to match.
+func predicateReadsEnumSetOrdinalAsText(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return readsEnumSetOrdinalAsText(expr, true)
+	}
+	switch fn.Func.ObjName {
+	case "and", "or", "xor", "not", "istrue", "isnottrue", "isfalse", "isnotfalse":
+		return slices.ContainsFunc(fn.Args, predicateReadsEnumSetOrdinalAsText)
+	case "=", "<=>", "<>", "!=", "<", "<=", ">", ">=", "between", "in", "not_in",
+		"isnull", "is_null", "isnotnull", "is_not_null":
+		return slices.ContainsFunc(fn.Args, func(arg *plan.Expr) bool {
+			if list := arg.GetList(); list != nil {
+				return slices.ContainsFunc(list.List, readsEnumSetOrdinalAsTextInValue)
+			}
+			return readsEnumSetOrdinalAsTextInValue(arg)
+		})
+	default:
+		return readsEnumSetOrdinalAsText(expr, true)
+	}
+}
+
+func readsEnumSetOrdinalAsTextInValue(expr *plan.Expr) bool {
+	return readsEnumSetOrdinalAsText(expr, true)
+}
+
+// planReadsEnumSetOrdinalAsText applies the check to the plan built so far. A
+// compared field can refer to a subquery, a derived table, a set operation, an
+// aggregate or a window. Its value depends on what these compute and also on
+// the filters, join conditions and sort keys that select and order their rows.
+// All of them are plan nodes by now. Tracing one field to its sources is not
+// worth the code, so any such ordinal keeps the row rejected.
+func (builder *QueryBuilder) planReadsEnumSetOrdinalAsText() bool {
+	value := readsEnumSetOrdinalAsTextInValue
+	orderReads := func(orderBy *plan.OrderBySpec) bool {
+		return value(orderBy.GetExpr())
+	}
+	argumentReads := func(expr *plan.Expr) bool {
+		window := expr.GetW()
+		if window == nil {
+			return slices.ContainsFunc(expr.GetF().GetArgs(), value)
+		}
+		return slices.ContainsFunc(window.WindowFunc.GetF().GetArgs(), value) ||
+			slices.ContainsFunc(window.PartitionBy, value) || slices.ContainsFunc(window.OrderBy, orderReads)
+	}
+	return slices.ContainsFunc(builder.qry.Nodes, func(node *plan.Node) bool {
+		return slices.ContainsFunc(node.ProjectList, value) || slices.ContainsFunc(node.GroupBy, value) ||
+			slices.ContainsFunc(node.TblFuncExprList, value) || slices.ContainsFunc(node.TimeWindowPartitionBy, value) ||
+			slices.ContainsFunc(node.OrderBy, orderReads) ||
+			slices.ContainsFunc(node.AggList, argumentReads) || slices.ContainsFunc(node.WinSpecList, argumentReads) ||
+			slices.ContainsFunc(node.FilterList, predicateReadsEnumSetOrdinalAsText) ||
+			slices.ContainsFunc(node.OnList, predicateReadsEnumSetOrdinalAsText)
+	})
+}
+
+// shareRowFieldOperands makes the strict and the equality comparison of one
+// field evaluate each computed operand once. It runs after binding, so the
+// implicit conversions of the comparison, which can issue a warning per
+// evaluation, are shared as well.
+//
+// Only corresponding whole operands are paired. An equal expression elsewhere,
+// such as in a branch of IF, can hold values for a subset of the rows.
+func (builder *QueryBuilder) shareRowFieldOperands(strict, equal *plan.Expr) error {
+	strictOperands, equalOperands := comparisonOperandSlots(strict), comparisonOperandSlots(equal)
+	if len(strictOperands) != 2 || len(equalOperands) != 2 {
+		return moerr.NewNYI(builder.GetContext(),
+			"volatile row ordering comparison requires single evaluation")
+	}
+	for i := range strictOperands {
+		left, right := *strictOperands[i], *equalOperands[i]
+		// An ENUM column compared with a literal reads its label in the strict
+		// comparison and its ordinal in the equality, with nothing to share.
+		if left.GetF() == nil || right.GetF() == nil {
+			continue
+		}
+		if !exprStructuralEqual(left, right) {
+			return moerr.NewNYI(builder.GetContext(),
+				"volatile row ordering comparison requires single evaluation")
+		}
+		if left.AuxId < 0 {
+			continue
+		}
+		id, err := (&baseBinder{builder: builder, sysCtx: builder.GetContext()}).allocateVolatileExprMemoID()
+		if err != nil {
+			return err
+		}
+		for _, slot := range []**plan.Expr{strictOperands[i], equalOperands[i]} {
+			memo := **slot
+			memo.AuxId = id
+			*slot = &memo
+		}
+	}
+	return nil
+}
+
+// comparisonOperandSlots returns the operands of a bound comparison, below the
+// helpers that compare ENUM text by collation. The helpers evaluate their
+// arguments for every row and issue no diagnostics.
+func comparisonOperandSlots(comparison *plan.Expr) []**plan.Expr {
+	fn := comparison.GetF()
+	if fn == nil || len(fn.Args) != 2 {
+		return nil
+	}
+	if compare := fn.Args[0].GetF(); compare != nil && compare.Func.GetObjName() == "_enum_general_ci_compare" {
+		fn = compare
+	}
+	slots := make([]**plan.Expr, len(fn.Args))
+	for i := range fn.Args {
+		slots[i] = &fn.Args[i]
+		if key := fn.Args[i].GetF(); key != nil && key.Func.GetObjName() == "_enum_general_ci_key" {
+			slots[i] = &key.Args[0]
+		}
+	}
+	return slots
+}
+
 func (builder *QueryBuilder) generateRowComparisonWithSource(
 	op string,
 	child *plan.Expr,
@@ -1975,16 +2158,25 @@ func (builder *QueryBuilder) generateRowComparisonWithSource(
 			return combinePlanExprsBalanced(builder.GetContext(), logicalOp, comparisons)
 
 		case "<", "<=", ">", ">=":
-			if guardVolatile {
-				for i := 0; i < len(childList)-1; i++ {
-					if containsVolatileFunction(childList[i]) || containsVolatileFunction(projects[i]) {
-						return nil, moerr.NewNYI(builder.GetContext(),
-							"volatile row ordering comparison requires single evaluation")
-					}
+			// Only reconsider rows the ordinary volatility check rejects (#35514).
+			last := len(childList) - 1
+			var share func(strict, equal *plan.Expr) error
+			if guardVolatile && (slices.ContainsFunc(childList[:last], containsVolatileFunction) ||
+				slices.ContainsFunc(projects[:last], containsVolatileFunction)) {
+				if err := builder.checkLabelRowFields(childList); err != nil {
+					return nil, err
 				}
+				if err := builder.checkLabelRowFields(projects); err != nil {
+					return nil, err
+				}
+				if builder.planReadsEnumSetOrdinalAsText() {
+					return nil, moerr.NewNYI(builder.GetContext(),
+						"row ordering comparison with an ENUM or SET ordinal inside a non-numeric expression")
+				}
+				share = builder.shareRowFieldOperands
 			}
 			nonEqOp := op[:1] // <= -> <, >= -> >
-			return unwindTupleComparison(builder.GetContext(), nonEqOp, op, childList, projects, 0)
+			return unwindTupleComparison(builder.GetContext(), nonEqOp, op, childList, projects, 0, share)
 
 		default:
 			return nil, moerr.NewNotSupported(builder.GetContext(), "row constructor only support comparison operators")

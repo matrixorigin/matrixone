@@ -47,6 +47,7 @@ import (
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	mo_config "github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -148,10 +149,12 @@ func getParameterUnit(configFile string, eng engine.Engine, txnClient TxnClient)
 	return pu, nil
 }
 
-// WildcardMatch implements wildcard pattern match algorithm.
-// pattern and target are ascii characters
-// TODO: add \_ and \%
+// WildcardMatch matches an ASCII LIKE pattern with the default backslash escape.
 func WildcardMatch(pattern, target string) bool {
+	return wildcardMatch(pattern, target, true)
+}
+
+func wildcardMatch(pattern, target string, escapeEnabled bool) bool {
 	var p = 0
 	var t = 0
 	var positionOfPercentPlusOne int = -1
@@ -159,8 +162,14 @@ func WildcardMatch(pattern, target string) bool {
 	plen := len(pattern)
 	tlen := len(target)
 	for t < tlen {
+		// A trailing backslash is literal. On a mismatch, retry from the
+		// last unescaped percent, including any escape that follows it.
+		escaped := escapeEnabled && p+1 < plen && pattern[p] == '\\'
+		if escaped {
+			p++
+		}
 		//%
-		if p < plen && pattern[p] == '%' {
+		if p < plen && !escaped && pattern[p] == '%' {
 			p++
 			positionOfPercentPlusOne = p
 			if p >= plen {
@@ -169,7 +178,7 @@ func WildcardMatch(pattern, target string) bool {
 			}
 			//means % matches empty
 			positionOfTargetEncounterPercent = t
-		} else if p < plen && (pattern[p] == '_' || pattern[p] == target[t]) { //match or _
+		} else if p < plen && (pattern[p] == target[t] || (!escaped && pattern[p] == '_')) {
 			p++
 			t++
 		} else {
@@ -1398,6 +1407,44 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 
 		// typeswitch:partial colTyps come from mysqlColDef2PlanResultColDef, which maps MySQL FLOAT/DOUBLE only to T_float32/T_float64
 		switch typ.Oid {
+		case types.T_json:
+			for _, row := range rows {
+				var doc bytejson.ByteJson
+				// DIFF provides native JSON. Parse only cells supplied as JSON text.
+				switch v := row[colIndex].(type) {
+				case nil:
+				case bytejson.ByteJson:
+					doc = v
+				case []byte:
+					doc, err = types.ParseSliceToByteJson(v)
+				case string:
+					doc, err = types.ParseStringToByteJson(v)
+				default:
+					return nil, nil, moerr.NewInternalErrorNoCtxf("cannot convert %T to JSON", v)
+				}
+				if err != nil {
+					return nil, nil, err
+				}
+				if err = vector.AppendByteJson(vec, doc, row[colIndex] == nil, pool); err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_blob:
+			for _, row := range rows {
+				var val []byte
+				switch v := row[colIndex].(type) {
+				case nil:
+				case []byte:
+					val = v
+				case string:
+					val = []byte(v)
+				default:
+					return nil, nil, moerr.NewInternalErrorNoCtxf("cannot convert %T to BLOB", v)
+				}
+				if err = vector.AppendBytes(vec, val, row[colIndex] == nil, pool); err != nil {
+					return nil, nil, err
+				}
+			}
 		case types.T_varchar, types.T_text, types.T_varbinary:
 			// Byte-valued and vector-valued cells must save the exact bytes
 			// the client-visible result presents (issue #31535): fmt.Sprintf
@@ -1565,7 +1612,7 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 					return nil, nil, err
 				}
 			}
-		case types.T_uint64:
+		case types.T_uint64, types.T_bit:
 			for rowIdx, row := range rows {
 				var val uint64
 				if row[colIndex] == nil {
@@ -1574,6 +1621,8 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 					}
 				} else if val, err = getUnsignedRowValue(row[colIndex]); err != nil {
 					return nil, nil, err
+				} else if typ.Oid == types.T_bit && val>>typ.Width != 0 {
+					return nil, nil, moerr.NewInternalErrorNoCtxf("%d exceeds BIT(%d)", val, typ.Width)
 				}
 
 				err := vector.AppendFixed[uint64](vec, val, false, pool)
@@ -1912,6 +1961,23 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 				}
 				tType = types.New(types.T_varchar, types.MaxVarcharLen, 0)
 			}
+		case defines.MYSQL_TYPE_JSON:
+			tType = types.T_json.ToType()
+			pType = plan.Type{Id: int32(tType.Oid)}
+		case defines.MYSQL_TYPE_BIT:
+			if col.Length() == 0 || col.Length() > types.MaxBitLen {
+				return nil, nil, nil, moerr.NewInternalErrorNoCtxf("invalid BIT width %d", col.Length())
+			}
+			tType = types.New(types.T_bit, int32(col.Length()), 0)
+			pType = plan.Type{Id: int32(tType.Oid), Width: tType.Width}
+		case defines.MYSQL_TYPE_TINY_BLOB, defines.MYSQL_TYPE_BLOB,
+			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB:
+			// setMysqlColumnTypeInfo uses MaxUint32 for an unbounded BLOB.
+			tType = types.T_blob.ToType()
+			if col.Length() <= math.MaxInt32 {
+				tType.Width = int32(col.Length())
+			}
+			pType = plan.Type{Id: int32(tType.Oid), Width: tType.Width}
 		case defines.MYSQL_TYPE_TEXT:
 			pType = plan.Type{
 				Id: int32(types.T_text),
@@ -2239,6 +2305,9 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 			return err
 		}
 		col.SetCharset(d.ProtocolID)
+		if d.Semantics == collation.BinaryBytes || d.Semantics == collation.LegacyBin || d.Semantics == collation.BinPadSpace || d.Semantics == collation.UCA900Bin {
+			col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))
+		}
 	}
 	if typ.Oid == types.T_binary || typ.Oid == types.T_varbinary {
 		col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))

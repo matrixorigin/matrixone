@@ -909,6 +909,7 @@ type FunctionExpressionExecutor struct {
 	// only selected rows, and scatter the result back to the original row
 	// positions. These buffers are allocated lazily and reused across batches.
 	parameterGather
+	dictEval           dictEval
 	selectedResult     vector.FunctionResultWrapper
 	selectedNullResult *vector.Vector
 
@@ -922,6 +923,9 @@ type FunctionExpressionExecutor struct {
 	jsonProjection *jsonProjectionBinding
 	byteRoundTrip  byteRoundTripKind
 	iffNullResults [2]*vector.Vector
+	// absorbedParameter is an executor-owned, non-NULL placeholder for a
+	// proven-unobservable AND RHS or zero-count REPEAT source.
+	absorbedParameter *vector.Vector
 }
 
 type ColumnExpressionExecutor struct {
@@ -1723,6 +1727,21 @@ func (expr *FunctionExpressionExecutor) iffNullResult(index, length int) (*vecto
 	return result, nil
 }
 
+func nativeJSONCaseError(proc *process.Process) error {
+	return moerr.NewNotSupported(proc.Ctx,
+		"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+}
+
+// Folding and dependent expressions choose an arm before the CASE kernel
+// runs. They must agree with EvalCase even when the condition stays JSON.
+func scalarCaseConditionTruthy(proc *process.Process, condition *vector.Vector) (bool, error) {
+	mode := function.CompatibilityModeFromProcess(proc)
+	if condition.GetType().Oid == types.T_json && mode != function.SQLCompatibilityMySQL {
+		return false, nativeJSONCaseError(proc)
+	}
+	return function.IffConditionTruthyAt(condition, 0, false, mode)
+}
+
 func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	rowCount := expressionRowCount(batches)
 	mode := function.CompatibilityModeFromProcess(proc)
@@ -1747,8 +1766,7 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 					// cross-mode. Fail closed with the typed error instead of
 					// letting the BOOL parameter decoding assert on a T_json
 					// vector and never decode JSON as BOOL.
-					return moerr.NewNotSupported(proc.Ctx,
-						"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+					return nativeJSONCaseError(proc)
 				}
 				// A JSON condition keeps its own domain through the searched CASE
 				// and evaluates per row with MySQL conditional numeric coercion,
@@ -2110,14 +2128,19 @@ func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap
 
 // evaluatesArgumentsOnSubsets reports whether Eval may evaluate an argument
 // on fewer rows than it was given: the branches of IFF, CASE, COALESCE and
-// JSON ELT. Every other function evaluates each argument on its own rows and
-// selection. Keep in step with Eval's dispatch below.
+// JSON ELT, or a proven-absorbing AND/REPEAT argument. Every other function
+// evaluates each argument on its own rows and selection. Keep in step with
+// Eval's dispatch below.
 func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
 	switch expr.fid {
 	case function.IFF, function.CASE, function.COALESCE:
 		return true
 	case function.ELT:
 		return int32(expr.overloadID) == 1
+	case function.AND:
+		return expr.canSkipAndRHS()
+	case function.REPEAT:
+		return expr.canSkipRepeatSource()
 	}
 	return false
 }
@@ -2177,6 +2200,14 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		if err != nil {
 			return nil, err
 		}
+	} else if expr.canSkipAndRHS() {
+		if err = expr.evalAbsorbingAnd(proc, batches, selectList); err != nil {
+			return nil, err
+		}
+	} else if expr.canSkipRepeatSource() {
+		if err = expr.evalAbsorbingRepeat(proc, batches, selectList); err != nil {
+			return nil, err
+		}
 	} else {
 		for i := range expr.parameterExecutor {
 			expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selectList)
@@ -2186,6 +2217,20 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	return expr.evalWithParameters(proc, batches, selectList, selectedCount, rowCount)
+}
+
+// evalWithParameters owns the normal post-parameter evaluation path. An
+// absorbing proof may call it with exactly the parameters it has already
+// evaluated, rather than repeating those arguments on a fallback.
+func (expr *FunctionExpressionExecutor) evalWithParameters(
+	proc *process.Process,
+	batches []*batch.Batch,
+	selectList *bitmap.Bitmap,
+	selectedCount int,
+	rowCount int,
+) (*vector.Vector, error) {
+	var err error
 	if expr.strict && rowCount > 0 {
 		if hasConstNull(expr.parameterResults) {
 			return expr.makeNullResult(rowCount)
@@ -2205,7 +2250,8 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	}
 
 	// Bound consumers share the same row demand and use physical row indexes.
-	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
+	bound := expr.rowJSONProjection()
+	if bound != nil && bound.group.frame.input == batches[0] &&
 		expr.parameterResults[0].GetType().Oid != types.T_json {
 		expr.resetResultType(expr.resultVector)
 		if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -2223,6 +2269,12 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 		if selectedCount < rowCount {
 			return expr.evalSelectedRows(proc, rowCount, selectList)
+		}
+	}
+
+	if rowCount > 0 && bound == nil {
+		if out, ok, err := expr.evalOnDict(proc, rowCount); err != nil || ok {
+			return out, err
 		}
 	}
 
@@ -2363,6 +2415,11 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.selectedNullResult = nil
 	}
 	expr.parameterGather.free(expr.m)
+	expr.dictEval.free(expr.m)
+	if expr.absorbedParameter != nil {
+		expr.absorbedParameter.Free(expr.m)
+		expr.absorbedParameter = nil
+	}
 	for _, p := range expr.parameterExecutor {
 		if p != nil {
 			p.Free()
