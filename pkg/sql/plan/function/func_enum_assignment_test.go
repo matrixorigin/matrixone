@@ -109,3 +109,27 @@ func TestValidateExtractedEnumOrdinal(t *testing.T) {
 	ok, info = check.RunAndFree()
 	require.True(t, ok, info)
 }
+
+// mo_enum_ignore_fill is coalesce for two values of one ENUM type: the stored
+// value, or the fill where it is NULL. It applies no assignment rules, so the
+// empty error value 0 passes outside IGNORE too (#35858).
+func TestEnumIgnoreFill(t *testing.T) {
+	enum := types.T_enum.ToType()
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	run := func(values []types.Enum, nulls []bool, fill types.Enum, fillNull bool, want []types.Enum, wantNulls []bool) {
+		t.Helper()
+		check := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(enum, values, nulls),
+			NewFunctionTestConstInput(enum, []types.Enum{fill}, []bool{fillNull}),
+		}, NewFunctionTestResult(enum, false, want, wantNulls), enumIgnoreFill)
+		ok, info := check.RunAndFree()
+		require.True(t, ok, info)
+	}
+	run([]types.Enum{0, 1, 2, 0}, []bool{false, false, false, true}, 1, false,
+		[]types.Enum{0, 1, 2, 1}, []bool{false, false, false, false})
+	run([]types.Enum{2, 0}, []bool{false, true}, 0, false,
+		[]types.Enum{2, 0}, []bool{false, false})
+	run([]types.Enum{2, 0}, []bool{false, true}, 0, true,
+		[]types.Enum{2, 0}, []bool{false, true})
+}

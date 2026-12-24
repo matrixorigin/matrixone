@@ -1,0 +1,20 @@
+-- @bvt:parallel
+select cast(json_extract('{"d":"2024-02-29"}', '$.d') as date) as d, cast(cast('"12:34:56"' as json) as time) as tm;
+select cast(cast('"2026-01-31 01:02:03"' as json) as datetime) as dt, cast(cast('"2026-01-31 01:02:03"' as json) as timestamp) as ts;
+select cast(cast('null' as json) as date) as d, cast(json_extract('{}', '$.missing') as time) as tm;
+select cast(cast('20240131' as json) as date);
+select cast(cast('[]' as json) as timestamp);
+drop database if exists cast_json_temporal;
+create database cast_json_temporal;
+use cast_json_temporal;
+create table src(jd json not null, jt json not null, jdt json not null);
+insert into src values ('null', 'null', 'null'), ('"2024-02-29"', '"12:34:56"', '"2024-02-29 12:34:56"'), ('"bad"', '"bad"', '""');
+select cast(jd as date) as d, count(*) as n from src group by d order by d;
+select cast(jt as time) as tm, count(*) as n from src group by tm order by tm;
+select cast(jdt as datetime) as dt, count(*) as n from src group by dt order by dt;
+select cast(jdt as timestamp) as ts, count(*) as n from src group by ts order by ts;
+create view v as select cast(jd as date) as d, cast(jt as time) as tm, cast(jdt as datetime) as dt, cast(jdt as timestamp) as ts from src;
+create table dst as select cast(jd as date) as d, cast(jt as time) as tm, cast(jdt as datetime) as dt, cast(jdt as timestamp) as ts from src;
+select table_name, column_name, is_nullable from information_schema.columns where table_schema = 'cast_json_temporal' and table_name in ('v', 'dst') order by table_name, ordinal_position;
+select d, tm, dt, ts from dst order by d;
+drop database cast_json_temporal;
