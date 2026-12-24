@@ -180,14 +180,15 @@ func (tcc *TxnCompilerContext) MySQLDDLCompat() bool {
 	return ok && ses.mysqlDDLCompat()
 }
 
-// ClientUpdateCounts opts in only for foreground MySQL requests. Background
-// executors use the matched count for internal state transitions.
+// ClientUpdateCounts opts in only for foreground MySQL requests that set
+// mo_update_changed_rows. Background executors use the matched count for
+// internal state transitions.
 func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
 	if tcc.execCtx == nil || tcc.execCtx.reqCtx == nil || defines.IsInternalExecutor(tcc.execCtx.reqCtx) {
 		return false
 	}
 	ses, ok := tcc.GetSession().(*Session)
-	if !ok || ses == nil || ses.GetIsInternal() {
+	if !ok || ses == nil || !ses.updateChangedRows() {
 		return false
 	}
 	switch tcc.execCtx.stmt.(type) {

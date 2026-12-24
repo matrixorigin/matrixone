@@ -1608,6 +1608,16 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
 		Default: int8(0),
 	},
+	// MySQL reports changed rather than matched rows for UPDATE. Computing it
+	// reads the old value of every assigned column, which adds a column decode
+	// to each point UPDATE, so clients opt in.
+	"mo_update_changed_rows": {
+		Name:    "mo_update_changed_rows",
+		Scope:   ScopeBoth,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("mo_update_changed_rows"),
+		Default: int8(0),
+	},
 	//whether TN does primary key uniqueness check against transaction's workspace or not.
 	"mo_pk_check_by_dn": {
 		Name:              "mo_pk_check_by_dn",
