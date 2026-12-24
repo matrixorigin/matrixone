@@ -280,11 +280,16 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.domainOnlyReader = false
 	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
+	selectable := tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength
+	// Only this filter's ordinary read tests all bounds in one pass too, so it
+	// stays the better one for blocks with deleted rows.
+	oneBetween := len(tableScan.FilterExprs) == 1 && isBetween(tableScan.FilterExprs[0])
 	// The exact loader reads every column before it filters; a scan that
 	// defers wide columns (TEXT, BLOB, JSON, wide VARCHAR) keeps its deferred
 	// schedule, which reads them only for blocks with surviving rows.
 	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength &&
-		len(tableScan.ctr.lateColumns) == 0 {
+		len(tableScan.ctr.lateColumns) == 0 &&
+		(!oneBetween || selectable && len(tableScan.Attrs) == len(tableScan.Types)) {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
 	}
 	if program != nil && len(tableScan.ctr.earlyColumns) == 0 {
@@ -297,7 +302,6 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	// or a selection callback; an Apply-only request must leave late columns.
 	// PAD_CHAR_TO_FULL_LENGTH pads before filtering, so it gets neither and
 	// stays on the eager path, which pads and filters the whole batch.
-	selectable := tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength
 	if len(tableScan.ctr.earlyColumns) == 0 && selectable && len(tableScan.ctr.allFilterExecutors) > 0 &&
 		len(tableScan.Attrs) == len(tableScan.Types) {
 		// Keep the eager path's all-column schedule. Scoped filtering may
@@ -312,6 +316,7 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 		return
 	}
 	tableScan.ctr.readerFilter = tableScan.newReaderFilter(proc, tableScan.OutputAllocation, program)
+	tableScan.ctr.readerFilter.ExactWholeBlocks = oneBetween
 	if selectable {
 		tableScan.setReaderSelect(proc)
 	}

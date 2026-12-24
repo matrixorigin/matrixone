@@ -54,6 +54,29 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{between}, withString), "one BETWEEN beside a string column")
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, withString))
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{between, expr}, columns))
+	// One BETWEEN takes the exact path only for whole blocks, and only where
+	// the reader's own selection serves the other blocks.
+	proc := testutil.NewProc(t)
+	for _, tc := range []struct {
+		filters      []*pb.Expr
+		account      bool
+		exact, whole bool
+	}{
+		{[]*pb.Expr{between}, true, true, true},
+		{[]*pb.Expr{between}, false, false, false},
+		{[]*pb.Expr{between, expr}, true, true, false},
+		{[]*pb.Expr{between, expr}, false, true, false},
+	} {
+		scan := &TableScan{Attrs: []string{"a"}, Types: columns, FilterExprs: tc.filters}
+		if tc.account {
+			scan.OutputAllocation = proc.Mp()
+		}
+		scan.prepareReaderFilter(proc)
+		request := scan.ctr.readerFilter
+		require.Equal(t, tc.exact, request != nil && request.Exact != nil)
+		require.Equal(t, tc.whole, request != nil && request.ExactWholeBlocks)
+		scan.closeExactScan()
+	}
 	andFn, err := function.GetFunctionByName(t.Context(), "and", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
 	compound := &pb.Expr{Typ: between.Typ, Expr: &pb.Expr_F{F: &pb.Function{
@@ -117,8 +140,7 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	charIn := compileExactScanFilter([]*pb.Expr{inList(t, char, char, []string{"MAIL", "SHIP"}, false)},
 		[]pb.Type{{Id: int32(types.T_char), Width: 10}})
 	require.NotNil(t, charIn, "CHAR column IN a CHAR list, as TPC-H Q12 l_shipmode")
-	proc := testutil.NewProc(t)
-	rangeScan := &TableScan{Attrs: []string{"v"}, Types: columns, FilterExprs: []*pb.Expr{between}}
+	rangeScan := &TableScan{Attrs: []string{"v"}, Types: columns, OutputAllocation: proc.Mp(), FilterExprs: []*pb.Expr{between}}
 	t.Cleanup(func() { rangeScan.Free(proc, false, nil) })
 	require.NoError(t, rangeScan.Prepare(proc))
 	require.NotNil(t, rangeScan.ctr.readerFilter)
