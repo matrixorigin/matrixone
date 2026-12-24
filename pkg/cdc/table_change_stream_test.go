@@ -1161,42 +1161,28 @@ func TestTableChangeStream_Run_ContextCancel(t *testing.T) {
 	require.Empty(t, h.Sinker().opsSnapshot(), "cancel should not produce sink or cleanup operations")
 }
 
-// Test ActiveRoutine Pause
 func TestTableChangeStream_Run_Pause(t *testing.T) {
-	h := newTableStreamHarness(t)
-	defer h.Close()
+	updater := newWatermarkUpdaterStub()
+	h := newTableStreamHarness(t, withHarnessWatermarkUpdater(updater))
+	ar := h.NewActiveRoutine()
 
-	ready := make(chan struct{})
-	h.SetCollectFactory(func(fromTs, toTs types.TS) (engine.ChangesHandle, error) {
-		return &blockingChangesHandle{ready: ready}, nil
+	// Deliver pause inside Next, after the loop's first check and before
+	// the empty result can advance the watermark.
+	h.SetCollectHandleSequence(&beforeNextChangesHandle{
+		ChangesHandle: newImmediateChangesHandle(nil),
+		before:        ar.ClosePause,
 	})
 
-	ar := h.NewActiveRoutine()
-	errCh := h.RunStreamAsync(ar)
-
 	select {
-	case <-ready:
+	case err := <-h.RunStreamAsync(ar):
+		require.ErrorContains(t, err, "paused")
 	case <-time.After(2 * time.Second):
-		t.Fatal("collector did not block as expected")
+		t.Fatal("stream did not stop after pause")
 	}
 
-	ar.ClosePause()
-	h.Cancel()
-
-	var runErr error
-	select {
-	case runErr = <-errCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stream did not stop after pause")
-	}
-
-	require.Error(t, runErr)
-	if !errors.Is(runErr, context.Canceled) {
-		require.Contains(t, runErr.Error(), "paused")
-	}
-
-	require.False(t, h.Stream().GetRetryable(), "pause should not mark stream retryable")
-	require.Empty(t, h.Sinker().opsSnapshot(), "pause should abort before any sink operations")
+	require.False(t, h.Stream().GetRetryable())
+	require.Empty(t, h.Sinker().opsSnapshot())
+	require.Zero(t, updater.updateCalls.Load(), "pause must prevent watermark advancement")
 }
 
 func TestTableChangeStream_ConcurrentStopSignalsCleanup(t *testing.T) {
