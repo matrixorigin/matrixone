@@ -4686,6 +4686,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if standaloneSelect {
 			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
