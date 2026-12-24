@@ -801,5 +801,69 @@ func TestStrToDateInvalidWarning1411(t *testing.T) {
 				{Level: "Warning", Code: 1292, Message: "Truncated incorrect date value: '2024-01-02xyz'"},
 			}, showWarnings(t))
 		})
+
+		// 12. Nested diagnostic AND/OR still suppresses skipped-row warnings while diagnostic-free AND/OR preserves 3-valued results.
+		t.Run("nested_and_or_and_diagnostic_free_control", func(t *testing.T) {
+			execOK(t, "CREATE TABLE r5_nested_sc_t (id INT PRIMARY KEY, enabled BOOL, a BIGINT, raw VARCHAR(64))")
+			execOK(t, "INSERT INTO r5_nested_sc_t VALUES (1, FALSE, 0, '2024-02-31'), (2, TRUE, 1, 'not-a-date'), (3, TRUE, 0, '2024-01-02xyz'), (4, NULL, 0, '2024-02-31'), (5, TRUE, NULL, '2024-02-31')")
+
+			// Row 1 skipped by enabled=FALSE, row 2 skipped by a=1; rows 3..5 emit 1292, 1411, 1411.
+			vals, wireWarnings := queryStrings(t, "SELECT enabled AND (a = 1 OR STR_TO_DATE(raw, '%Y-%m-%d') IS NULL) FROM r5_nested_sc_t ORDER BY id")
+			require.Equal(t, []sql.NullString{
+				{String: "0", Valid: true},
+				{String: "1", Valid: true},
+				{String: "0", Valid: true},
+				{Valid: false},
+				{String: "1", Valid: true},
+			}, vals)
+			require.EqualValues(t, 3, wireWarnings)
+			require.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1292, Message: "Truncated incorrect date value: '2024-01-02xyz'"},
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+			}, showWarnings(t))
+
+			// Same nested predicate in WHERE: conjunct 1 (enabled) filters out FALSE (row 1) and NULL (row 4),
+			// and inner OR short-circuits a=1 (row 2), leaving rows 3 (1292) and 5 (1411) -> 2 warnings.
+			vals, wireWarnings = queryStrings(t, "SELECT id FROM r5_nested_sc_t WHERE enabled AND (a = 1 OR STR_TO_DATE(raw, '%Y-%m-%d') IS NULL) ORDER BY id")
+			require.Equal(t, []sql.NullString{
+				{String: "2", Valid: true},
+				{String: "5", Valid: true},
+			}, vals)
+			require.EqualValues(t, 2, wireWarnings)
+			require.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1292, Message: "Truncated incorrect date value: '2024-01-02xyz'"},
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+			}, showWarnings(t))
+
+			// Diagnostic-free AND/OR direct-vector control with wide VARCHAR payloads and 3-valued NULLs.
+			wide := strings.Repeat("a", 1024)
+			execOK(t, "CREATE TABLE r5_plain_sc_t (id INT PRIMARY KEY, enabled BOOL, payload VARCHAR(2048))")
+			execOK(t, "INSERT INTO r5_plain_sc_t VALUES (1, FALSE, '"+wide+"'), (2, NULL, '"+wide+"'), (3, TRUE, ''), (4, NULL, ''), (5, TRUE, '"+wide+"'), (6, FALSE, '')")
+
+			vals, wireWarnings = queryStrings(t, "SELECT enabled AND LENGTH(payload) > 0 FROM r5_plain_sc_t ORDER BY id")
+			require.Equal(t, []sql.NullString{
+				{String: "0", Valid: true},
+				{Valid: false},
+				{String: "0", Valid: true},
+				{String: "0", Valid: true},
+				{String: "1", Valid: true},
+				{String: "0", Valid: true},
+			}, vals)
+			require.EqualValues(t, 0, wireWarnings)
+			require.Empty(t, showWarnings(t))
+
+			vals, wireWarnings = queryStrings(t, "SELECT enabled OR LENGTH(payload) > 0 FROM r5_plain_sc_t ORDER BY id")
+			require.Equal(t, []sql.NullString{
+				{String: "1", Valid: true},
+				{String: "1", Valid: true},
+				{String: "1", Valid: true},
+				{Valid: false},
+				{String: "1", Valid: true},
+				{String: "0", Valid: true},
+			}, vals)
+			require.EqualValues(t, 0, wireWarnings)
+			require.Empty(t, showWarnings(t))
+		})
 	})
 }

@@ -48,9 +48,12 @@ type functionInformationForEval struct {
 	overloadID int64
 
 	// whether the function is volatile, time-dependent, or emits per-row diagnostics.
-	// they were used to determine whether the function can be folded.
-	volatile, timeDependent bool
-	rowScopedDiagnostics    bool
+	// they were used to determine whether the function can be folded and whether
+	// logical AND/OR must run per-row masked short-circuit evaluation.
+	volatile, timeDependent     bool
+	rowScopedDiagnostics        bool
+	subtreeRowScopedDiagnostics bool
+	shortCircuitLogical         bool
 
 	// the function's evalFn and freeFn.
 	evalFn func(
@@ -314,8 +317,7 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 	if expr.fid == function.IFF ||
 		expr.fid == function.CASE ||
 		expr.fid == function.COALESCE ||
-		expr.fid == function.AND ||
-		expr.fid == function.OR {
+		expr.shortCircuitLogical {
 		if expr.volatile || (!atRuntime && expr.timeDependent) {
 			return nil
 		}

@@ -205,6 +205,9 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
+			if executorHasRowScopedDiagnostics(subExecutor) {
+				executor.subtreeRowScopedDiagnostics = true
+			}
 		}
 		return executor, nil
 
@@ -225,6 +228,7 @@ func NewExpressionExecutorWithAllocation(
 			executor.overloadID = overloadID
 			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
 			executor.rowScopedDiagnostics = overload.HasRowScopedDiagnostics()
+			executor.subtreeRowScopedDiagnostics = executor.rowScopedDiagnostics
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
@@ -242,11 +246,28 @@ func NewExpressionExecutorWithAllocation(
 				return nil, paramErr
 			}
 			executor.SetParameter(i, subExecutor)
+			if executorHasRowScopedDiagnostics(subExecutor) {
+				executor.subtreeRowScopedDiagnostics = true
+				if i > 0 && (executor.fid == function.AND || executor.fid == function.OR) {
+					executor.shortCircuitLogical = true
+				}
+			}
 		}
 		return executor, nil
 	}
 
 	return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("unsupported expression executor for %v now", planExpr))
+}
+
+func executorHasRowScopedDiagnostics(executor ExpressionExecutor) bool {
+	switch expr := executor.(type) {
+	case *FunctionExpressionExecutor:
+		return expr.subtreeRowScopedDiagnostics
+	case *ListExpressionExecutor:
+		return expr.subtreeRowScopedDiagnostics
+	default:
+		return false
+	}
 }
 
 func expressionRuntimeType(typ plan.Type) types.Type {
@@ -651,9 +672,10 @@ type ListExpressionExecutor struct {
 	mp         *mpool.MPool
 	allocation *vector.AllocationAccountSelection
 
-	typ               types.Type
-	resultVector      *vector.Vector
-	parameterExecutor []ExpressionExecutor
+	typ                         types.Type
+	resultVector                *vector.Vector
+	parameterExecutor           []ExpressionExecutor
+	subtreeRowScopedDiagnostics bool
 }
 
 func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
@@ -944,10 +966,36 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	return nil
 }
 
-func (expr *FunctionExpressionExecutor) EvalLogical(
+func allRowsSelected(selectList []bool, rowCount int) bool {
+	if selectList == nil {
+		return true
+	}
+	for i := 0; i < rowCount; i++ {
+		if i >= len(selectList) || !selectList[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func evalChildWithDiagMask(
+	child ExpressionExecutor,
+	proc *process.Process,
+	batches []*batch.Batch,
+	branchSelectList []bool,
+	diagSelectList []bool,
+) (*vector.Vector, error) {
+	if fn, ok := child.(*FunctionExpressionExecutor); ok && (fn.fid == function.AND || fn.fid == function.OR) {
+		return fn.evalWithMasks(proc, batches, branchSelectList, diagSelectList)
+	}
+	return child.Eval(proc, batches, diagSelectList)
+}
+
+func (expr *FunctionExpressionExecutor) evalLogical(
 	proc *process.Process,
 	batches []*batch.Batch,
 	selectList []bool,
+	diagSelectList []bool,
 	shortCircuitValue bool,
 ) (err error) {
 	rowCount := expressionRowCount(batches)
@@ -955,11 +1003,24 @@ func (expr *FunctionExpressionExecutor) EvalLogical(
 		expr.selectList1 = make([]bool, rowCount)
 	}
 	remaining := expr.selectList1[:rowCount]
-	allSelected := selectList == nil
+
+	// Keep the caller's branch mask separate from the narrower logical
+	// short-circuit mask. Normalize an all-TRUE inherited branch mask (for
+	// example from IF(cond, ...)) to nil so non-diagnostic operands keep
+	// direct vector evaluation without vector.Union payload copies.
+	branchSelectList := selectList
+	if allRowsSelected(selectList, rowCount) {
+		branchSelectList = nil
+	}
+
+	activeMask := diagSelectList
+	if activeMask == nil {
+		activeMask = branchSelectList
+	}
 	selectedCount := 0
-	if selectList != nil {
+	if activeMask != nil {
 		for i := range remaining {
-			if i < len(selectList) && selectList[i] {
+			if i < len(activeMask) && activeMask[i] {
 				remaining[i] = true
 				selectedCount++
 			} else {
@@ -972,6 +1033,7 @@ func (expr *FunctionExpressionExecutor) EvalLogical(
 		}
 		selectedCount = rowCount
 	}
+	allSelected := selectedCount == rowCount
 
 	for i := range expr.parameterExecutor {
 		if selectedCount == 0 {
@@ -981,11 +1043,16 @@ func (expr *FunctionExpressionExecutor) EvalLogical(
 			}
 			continue
 		}
-		var childSelectList []bool
-		if !allSelected {
-			childSelectList = remaining
+		child := expr.parameterExecutor[i]
+		if executorHasRowScopedDiagnostics(child) {
+			var childDiagMask []bool
+			if !allSelected {
+				childDiagMask = remaining
+			}
+			expr.parameterResults[i], err = evalChildWithDiagMask(child, proc, batches, branchSelectList, childDiagMask)
+		} else {
+			expr.parameterResults[i], err = child.Eval(proc, batches, branchSelectList)
 		}
-		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, childSelectList)
 		if err != nil {
 			return err
 		}
@@ -1155,6 +1222,15 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 }
 
 func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+	return expr.evalWithMasks(proc, batches, selectList, nil)
+}
+
+func (expr *FunctionExpressionExecutor) evalWithMasks(
+	proc *process.Process,
+	batches []*batch.Batch,
+	selectList []bool,
+	diagSelectList []bool,
+) (*vector.Vector, error) {
 	if len(batches) == 0 {
 		batches = []*batch.Batch{batch.EmptyForConstFoldBatch}
 	}
@@ -1190,15 +1266,27 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		if err != nil {
 			return nil, err
 		}
-	} else if expr.fid == function.AND {
-		err = expr.EvalLogical(proc, batches, selectList, false)
+	} else if expr.shortCircuitLogical && expr.fid == function.AND {
+		err = expr.evalLogical(proc, batches, selectList, diagSelectList, false)
 		if err != nil {
 			return nil, err
 		}
-	} else if expr.fid == function.OR {
-		err = expr.EvalLogical(proc, batches, selectList, true)
+	} else if expr.shortCircuitLogical && expr.fid == function.OR {
+		err = expr.evalLogical(proc, batches, selectList, diagSelectList, true)
 		if err != nil {
 			return nil, err
+		}
+	} else if diagSelectList != nil && (expr.fid == function.AND || expr.fid == function.OR) {
+		for i := range expr.parameterExecutor {
+			child := expr.parameterExecutor[i]
+			if executorHasRowScopedDiagnostics(child) {
+				expr.parameterResults[i], err = evalChildWithDiagMask(child, proc, batches, selectList, diagSelectList)
+			} else {
+				expr.parameterResults[i], err = child.Eval(proc, batches, selectList)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		for i := range expr.parameterExecutor {
