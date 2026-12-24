@@ -118,7 +118,10 @@ class IVFConfig:
             with self.engine.begin() as conn:
                 # Get IVF index setting
                 result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'experimental_ivf_index'")
-                ivf_setting = result.fetchone()
+                try:
+                    ivf_setting = result.fetchone()
+                finally:
+                    result.close()
                 if ivf_setting:
                     from .hnsw_config import _decode_boolean_setting
 
@@ -126,7 +129,10 @@ class IVFConfig:
 
                 # Get probe limit setting
                 result = _exec_sql_safe(conn, "SHOW VARIABLES LIKE 'probe_limit'")
-                probe_setting = result.fetchone()
+                try:
+                    probe_setting = result.fetchone()
+                finally:
+                    result.close()
                 if probe_setting:
                     status["probe_limit"] = int(probe_setting[1])
 
