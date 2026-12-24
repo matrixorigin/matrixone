@@ -254,7 +254,7 @@ drop pitr p11;
 -- @session
 
 
--- authority: nonsys creates pitr, verify nonsys only can view and manage own pitr
+-- authority: a tenant can see its own and sys-managed account policies but only manage its own
 -- @session:id=1&user=acc01:test_account&password=111
 drop pitr if exists p11;
 create pitr p11 for account range 1 'd';

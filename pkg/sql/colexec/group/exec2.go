@@ -503,6 +503,11 @@ func (group *Group) Call(
 				}
 			}
 
+			group.ctr.skippedGroups = 0
+			if child, ok := group.GetChildren(0).(colexec.SkippedGroupCounter); ok {
+				group.ctr.skippedGroups = child.TakeSkippedGroups()
+			}
+
 			// build one batch.
 			var needSpill bool
 			input := r.Batch
@@ -745,6 +750,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		}
 		var hashBytesBefore int64
 		var compactHitRows, directIndexRows int64
+		// skippedCounted: this hash table knows the groups skipped up to here.
+		// One that is built within the batch, after a spill, does not.
+		skippedCounted := false
 		compactEligible := !group.ctr.portableStringGroups && !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -770,6 +778,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			for {
 				err = nil
 				if group.ctr.hr.IsEmpty() {
+					skippedCounted = false
 					err = group.ctr.buildInputHashTable(proc.Ctx, group.OpAnalyzer)
 					if err == nil {
 						hashBytesBefore = group.ctr.hr.Hash.Size()
@@ -847,6 +856,12 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					group.ctr.cancelGroupByPreflights()
 				}
 				if err == nil {
+					if skipped := group.ctr.skippedGroups; skipped > 0 && !skippedCounted {
+						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok {
+							h.AddSkippedGroups(skipped)
+						}
+						skippedCounted = true
+					}
 					vals, more, insertErr := group.ctr.commitGroupByChunk(
 						group.ctr.groupByEvaluate.Vec, i, n, preview)
 					if insertErr != nil {
@@ -1519,4 +1534,44 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	res := vm.NewCallResult()
 	res.Batch = batch
 	return res, hasMore, nil
+}
+
+// ReadsWholeInput implements vm.WholeInputReader for these aggregates over all
+// rows; without a GROUP BY there is one group, so nothing is spilled or returned
+// before the end:
+//   - COUNT adds the number of rows, which is the same in any batches.
+//   - SUM of DECIMAL up to 38 digits adds integers in a type with at least 22 more digits than the
+//     argument, so no partial sum overflows and their order does not matter.
+//
+// Nothing else is proven. A SUM of floats, for example, first adds up each batch by
+// itself, and so depends on the batches.
+func (group *Group) ReadsWholeInput(child int) bool {
+	if child != 0 || group.SortRollup || group.DynamicGrouping || len(group.GroupBy) != 0 {
+		return false
+	}
+	var all []*plan.Expr // together, as the memory for a batch is that of all
+	for i := range group.Aggs {
+		agg := &group.Aggs[i]
+		args := agg.GetArgExpressions()
+		all = append(all, args...)
+		if agg.IsDistinct() {
+			return false
+		}
+		switch agg.GetAggID() {
+		case aggexec.AggIdOfCountStar, aggexec.AggIdOfCountColumn:
+		case aggexec.AggIdOfSum:
+			if len(args) != 1 {
+				return false
+			}
+			// typeswitch:partial a DECIMAL256 argument leaves a partial sum fewer spare digits
+			switch types.T(args[0].Typ.Id) {
+			case types.T_decimal64, types.T_decimal128:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(group.Aggs) > 0 && colexec.CanRegroupRows(all)
 }

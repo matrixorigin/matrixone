@@ -137,6 +137,10 @@ func NewService(
 		addressMgr:  address.NewAddressManager(cfg.ServiceHost, cfg.PortBase),
 		gossipNode:  gossipNode,
 	}
+	// Register the CN-local adaptive query budget once the service runtime is
+	// available. Runtime registration is nil-safe for construction tests that
+	// intentionally omit a service runtime.
+	runtime.RegisterQueryConcurrencyTracker(cfg.UUID)
 	colexec.NewServer(cfg.UUID)
 	constructed := false
 	defer func() {

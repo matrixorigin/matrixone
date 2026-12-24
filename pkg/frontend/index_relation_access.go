@@ -229,7 +229,7 @@ func checkExplicitIndexTargetCatalog(execCtx *ExecCtx, target explicitIndexTarge
 		snapshot, err = tcc.ResolveSnapshotWithSnapshotName(target.snapshotName)
 	case target.pitrTimestamp != "":
 		var ts int64
-		ts, err = doResolveTimeStampInLocation(target.pitrTimestamp, ses.GetTimeZone())
+		ts, err = resolvePitrRestoreTimestamp(execCtx.reqCtx, target.pitrTimestamp, ses.GetTimeZone())
 		if err == nil {
 			snapshot = &pbplan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
 		}
@@ -443,16 +443,24 @@ func checkFrontendIndexTargetWithResolver(execCtx *ExecCtx, stmt tree.Statement,
 	case *tree.LoadTable:
 		return checkTableInScope(st.Table, true)
 	case *tree.Load:
-		if resolve == nil || st.Table == nil {
+		if resolve == nil {
 			return nil
 		}
-		name := string(st.Table.ObjectName)
-		// Fresh planning checks resolved kinds and flags. Keep preflight for
-		// reserved names and plans that may execute without binding again.
-		if !catalog.RequiresPrivilegedRelationAccess(name, "", 0) && !loadMayReusePlan(execCtx) {
-			return nil
+		for _, target := range st.TargetTables() {
+			if target == nil {
+				continue
+			}
+			name := string(target.ObjectName)
+			// Fresh planning checks resolved kinds and flags. Keep preflight for
+			// reserved names and plans that may execute without binding again.
+			if !catalog.RequiresPrivilegedRelationAccess(name, "", 0) && !loadMayReusePlan(execCtx) {
+				continue
+			}
+			if err := resolve(explicitIndexTarget{database: string(target.SchemaName), table: name}); err != nil {
+				return err
+			}
 		}
-		return resolve(explicitIndexTarget{database: string(st.Table.SchemaName), table: name})
+		return nil
 	case *tree.AnalyzeStmt:
 		for _, entry := range st.Entries {
 			if entry != nil {

@@ -222,6 +222,7 @@ const (
 	JSONLINE = "jsonline"
 	PARQUET  = "parquet"
 	ARROW    = "arrow"
+	MCAP     = "mcap"
 )
 
 // Arrow IPC container kinds. AUTO probes the object content; it never relies
@@ -273,6 +274,10 @@ type ExParamConst struct {
 	Data                  string
 	Tail                  *TailParameter
 	StageName             Identifier
+
+	// MCAPLoad is a derived LOAD-only descriptor. The source options retain
+	// the original format and allow_missing value.
+	MCAPLoad *MCAPLoadDescriptor `json:",omitempty"`
 
 	HiveStageAccountID    *uint32       `json:",omitempty"`
 	HiveTable             *HiveTableRef `json:",omitempty"`
@@ -369,15 +374,97 @@ type TailParameter struct {
 	Assignments UpdateExprs
 }
 
+// MCAPLoadDescriptor describes the typed slots of a shared LOAD source.
+// Slot names are the physical scan column names, independent of pruning.
+type MCAPLoadDescriptor struct {
+	Topics       []string
+	AllowMissing bool
+	RouteColumn  string
+	Slots        map[string]MCAPSlot
+}
+
+type MCAPSlot struct {
+	Route int
+	Field string
+}
+
+type MCAPMapping struct {
+	Table   *TableName
+	Topic   string
+	Columns IdentifierList
+}
+
 // Load data statement
 type Load struct {
 	statementImpl
 	Local             bool
 	DuplicateHandling DuplicateKey
 	Table             *TableName
+	MCAPMappings      []MCAPMapping
 	Accounts          IdentifierList
 	//Partition
 	Param *ExternParam
+}
+
+// TargetTables returns each written table once, in statement order. Table is
+// a compatibility alias of the first mapping for mapped LOAD statements.
+func (node *Load) TargetTables() TableNames {
+	if len(node.MCAPMappings) == 0 {
+		return TableNames{node.Table}
+	}
+	tables := make(TableNames, len(node.MCAPMappings))
+	for i, mapping := range node.MCAPMappings {
+		tables[i] = mapping.Table
+	}
+	return tables
+}
+
+// HasMCAPOptions recognizes the entire option list, including invalid mixed
+// formats that must reach MCAP admission rather than ordinary LOAD binding.
+func (param *ExternParam) HasMCAPOptions() bool {
+	if param == nil {
+		return false
+	}
+	if strings.EqualFold(param.Format, MCAP) || param.MCAPLoad != nil {
+		return true
+	}
+	for i := 0; i+1 < len(param.Option); i += 2 {
+		switch strings.ToLower(param.Option[i]) {
+		case "topic", "allow_missing":
+			return true
+		case "format":
+			if strings.EqualFold(param.Option[i+1], MCAP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func formatMCAPLiteral(ctx *FmtCtx, value string) {
+	if !ctx.NoBackslashEscape() {
+		value = FormatString(value)
+	}
+	ctx.WriteByte('\'')
+	ctx.WriteString(strings.ReplaceAll(value, "'", "''"))
+	ctx.WriteByte('\'')
+}
+
+func formatMCAPOptions(ctx *FmtCtx, options []string) {
+	ctx.WriteByte('{')
+	for i := 0; i+1 < len(options); i += 2 {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		key, value := options[i], options[i+1]
+		formatMCAPLiteral(ctx, key)
+		ctx.WriteByte('=')
+		if strings.EqualFold(key, "access_key_id") || strings.EqualFold(key, "secret_access_key") {
+			value = "******"
+		}
+		formatMCAPLiteral(ctx, value)
+	}
+	ctx.WriteByte('}')
 }
 
 func (node *Load) Format(ctx *FmtCtx) {
@@ -417,7 +504,11 @@ func (node *Load) Format(ctx *FmtCtx) {
 				} else {
 					ctx.WriteString(" infile ")
 				}
-				formatS3option(ctx, node.Param.Option)
+				if node.Param.HasMCAPOptions() || len(node.MCAPMappings) > 0 {
+					formatMCAPOptions(ctx, node.Param.Option)
+				} else {
+					formatS3option(ctx, node.Param.Option)
+				}
 			}
 		}
 	}
@@ -430,8 +521,28 @@ func (node *Load) Format(ctx *FmtCtx) {
 	case *DuplicateKeyReplace:
 		ctx.WriteString(" replace")
 	}
-	ctx.WriteString(" into table ")
-	node.Table.Format(ctx)
+	if len(node.MCAPMappings) > 0 {
+		quoteIdentifier := ctx.quoteIdentifier
+		ctx.quoteIdentifier = true
+		for i, mapping := range node.MCAPMappings {
+			if i > 0 {
+				ctx.WriteByte(',')
+			}
+			ctx.WriteString(" into table ")
+			mapping.Table.Format(ctx)
+			ctx.WriteString(" from ")
+			formatMCAPLiteral(ctx, mapping.Topic)
+			if len(mapping.Columns) > 0 {
+				ctx.WriteString(" (")
+				mapping.Columns.Format(ctx)
+				ctx.WriteByte(')')
+			}
+		}
+		ctx.quoteIdentifier = quoteIdentifier
+	} else {
+		ctx.WriteString(" into table ")
+		node.Table.Format(ctx)
+	}
 
 	if node.Accounts != nil {
 		ctx.WriteString(" accounts(")

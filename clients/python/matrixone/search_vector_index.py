@@ -84,6 +84,8 @@ from ._sql_literals import (
 from typing import Any, Dict, List, Optional
 from .exceptions import QueryError
 
+_INTEGER_BOUNDS = {'int8': (-128, 127), 'uint8': (0, 255)}
+
 
 @dataclass
 class VectorMatch:
@@ -234,21 +236,23 @@ class PineconeCompatibleIndex:
         return self._parse_index_info(result.rows[0][1], for_upsert=for_upsert)
 
     def _parse_index_info(self, create_sql, *, for_upsert=False):
-        info = dict(algorithm=None, metric='l2', dimensions=None, parameters={})
+        from .sqlalchemy_ext.dialect import parse_vector_type
+
         identifier = INDEX_IDENTIFIER
         column_name = self.vector_column
-        vector_pattern = (
-            r'(?:`'
-            + re.escape(column_name.replace('`', '``'))
-            + r'`|\b'
-            + re.escape(column_name)
-            + r'\b)\s+vec(?:f32|f64)\s*\(\s*(\d+)\s*\)'
+        column_pattern = re.compile(
+            r'(?:`' + re.escape(column_name.replace('`', '``')) + r'`|' + re.escape(column_name) + r')\s+', re.I
         )
         _, definitions, _ = split_table_ddl(create_sql, backslash_escapes=True)
         for definition in definitions:
-            match = re.match(vector_pattern, definition, re.IGNORECASE)
+            match = column_pattern.match(definition)
             if match:
-                info['dimensions'] = int(match.group(1))
+                vector = parse_vector_type(definition[match.end() :])
+                if vector is not None and vector.dimension:
+                    break
+        else:
+            raise ValueError(f'Vector type or dimension unavailable for column {column_name!r}')
+        info = dict(algorithm=None, metric='l2', dimensions=vector.dimension, precision=vector.precision, parameters={})
         patterns = [
             r'(?:KEY|INDEX)\s+' + identifier + r'\s+USING\s+(\w+)\s*\(\s*(' + INDEX_COLUMNS + r')\s*\)\s*(.*)',
             r'CREATE\s+(?:VECTOR\s+)?INDEX\s+'
@@ -354,7 +358,7 @@ class PineconeCompatibleIndex:
         return conditions, parameters
 
     @staticmethod
-    def _numeric_vector(value, dimensions=None):
+    def _numeric_vector(value, info):
         if isinstance(value, str):
             try:
                 value = json.loads(value)
@@ -362,11 +366,29 @@ class PineconeCompatibleIndex:
                 raise ValueError('Malformed vector text') from error
         if not isinstance(value, (list, tuple)) or not value:
             raise ValueError('Vector values must be a nonempty numeric list')
-        if any(isinstance(v, bool) or not isinstance(v, numbers.Real) or not math.isfinite(v) for v in value):
-            raise ValueError('Vector values must contain only finite numbers')
-        if dimensions is not None and len(value) != dimensions:
+        if len(value) != info['dimensions']:
             raise ValueError('Vector dimensions do not match the column')
-        return [float(v) for v in value]
+        # Integer vector literals cannot contain a decimal point, even for
+        # integral floats. Never truncate fractional or out-of-range input.
+        bounds = _INTEGER_BOUNDS.get(info['precision'])
+        values = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, numbers.Real):
+                raise ValueError('Vector values must contain only finite numbers')
+            if bounds:
+                low, high = bounds
+                if not low <= item <= high or int(item) != item:
+                    raise ValueError(f'Vector values must be integers in [{low}, {high}]')
+                values.append(int(item))
+            else:
+                try:
+                    number = float(item)
+                except OverflowError as exc:
+                    raise ValueError('Vector values must contain only finite numbers') from exc
+                if not math.isfinite(number):
+                    raise ValueError('Vector values must contain only finite numbers')
+                values.append(number)
+        return values
 
     def _materialize_matches(self, results, id_column, labels, info, namespace):
         id_label = labels[id_column]
@@ -375,7 +397,7 @@ class PineconeCompatibleIndex:
         matches = []
         for row in results:
             try:
-                values = self._numeric_vector(row[vector_label], info['dimensions']) if vector_label else None
+                values = self._numeric_vector(row[vector_label], info) if vector_label else None
                 if row[id_label] is None:
                     raise ValueError('Vector response has no primary key')
                 score = float(row['distance'])
@@ -402,7 +424,7 @@ class PineconeCompatibleIndex:
             if any(column not in known_columns for column in vector):
                 raise ValueError('Unknown upsert column')
             data = dict(vector)
-            data[self.vector_column] = self._numeric_vector(data[self.vector_column], info['dimensions'])
+            data[self.vector_column] = self._numeric_vector(data[self.vector_column], info)
             columns = list(data)
             names = [sql_identifier(column, force=True) for column in columns]
             updates = ', '.join(
@@ -550,7 +572,7 @@ class PineconeCompatibleIndex:
         results = self.client.vector_ops.similarity_search(
             self.table_name,
             vector_column=sql_identifier(self.vector_column, force=True),
-            query_vector=vector,
+            query_vector=self._numeric_vector(vector, index_info),
             distance_type=self._distance_type(index_info),
             limit=top_k,
             select_columns=projection,
@@ -598,7 +620,7 @@ class PineconeCompatibleIndex:
         results = await self.client.vector_ops.similarity_search(
             self.table_name,
             vector_column=sql_identifier(self.vector_column, force=True),
-            query_vector=vector,
+            query_vector=self._numeric_vector(vector, index_info),
             distance_type=self._distance_type(index_info),
             limit=top_k,
             select_columns=projection,
