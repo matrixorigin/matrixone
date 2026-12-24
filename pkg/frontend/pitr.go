@@ -1012,7 +1012,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			err = flushRestoredBranchOrigins(ctx, bh)
 		}
 		if err == nil {
-			err = rebindRestoredPitrs(ctx, bh, ts, verifiedPolicy)
+			err = rebindRestoredPitrs(ctx, ses, bh, ts, verifiedPolicy)
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()

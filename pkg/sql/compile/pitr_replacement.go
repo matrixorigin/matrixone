@@ -93,7 +93,7 @@ func PitrRestoreSource(database bool, at int64) (joins, id, logical string) {
 }
 
 // RebindRestoredPitrs checks source and target. verifiedPolicy covers the CREATE commit gap.
-func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int64, batchSize int, exec func(string) error) error {
+func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int64, batchSize int, verify func(string) ([]string, error), exec func(string) error) error {
 	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
 	for scope, drops := range pending {
 		level, catalog, on, id := "table", "mo_tables", "t.reldatabase = p.database_name and t.relname = p.table_name", "t.rel_id"
@@ -112,12 +112,32 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 				}
 				matches[i] = "(" + match + ")"
 			}
+			filter := fmt.Sprintf("where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
+				scope.account, level, strings.Join(ids, ","))
+			// A snapshot may predate the policy. After an earlier restore, the
+			// current binding alone cannot identify the original source.
+			candidates := fmt.Sprintf("select p.pitr_id, %s, ifnull(%s,0) from mo_catalog.mo_pitr p %s%s "+
+				"and h.obj_id is null and %s is not null and p.obj_id not in (%s,ifnull(%s,0))",
+				sourceID, logical, source, filter, sourceID, sourceID, logical)
+			verified, err := verify(candidates)
+			if err != nil {
+				return err
+			}
+			if verifiedPolicy != "" {
+				verified = append(verified, verifiedPolicy)
+			}
+			match := fmt.Sprintf("ifnull(h.obj_id,p.obj_id) in (%s,%s)", sourceID, logical)
+			if len(verified) > 0 {
+				for i, policy := range verified {
+					verified[i] = "'" + sqlquote.EscapeString(policy) + "'"
+				}
+				match += " or (h.obj_id is null and cast(p.pitr_id as varchar(36)) in (" + strings.Join(verified, ",") + "))"
+			}
 			sql := fmt.Sprintf("update mo_catalog.mo_pitr p %s"+
-				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and (ifnull(h.obj_id,p.obj_id) in (%s,%s) or cast(p.pitr_id as varchar(36)) = '%s') "+
+				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and (%s) "+
 				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
-				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) "+
-				"where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
-				source, catalog, on, strings.Join(matches, " or "), sourceID, logical, sqlquote.EscapeString(verifiedPolicy), id, id, id, now, scope.account, level, strings.Join(ids, ","))
+				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) %s",
+				source, catalog, on, strings.Join(matches, " or "), match, id, id, id, now, filter)
 			if err := exec(sql); err != nil {
 				return err
 			}

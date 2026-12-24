@@ -921,9 +921,46 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
-func rebindRestoredPitrs(ctx context.Context, bh BackgroundExec, at int64, verifiedPolicy string) error {
+func rebindRestoredPitrs(ctx context.Context, ses *Session, bh BackgroundExec, at int64, verifiedPolicy string) error {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
+	verify := func(sql string) ([]string, error) {
+		rows, err := historicalLineageQuery(sysCtx, bh, sql)
+		if err != nil || !execResultArrayHasData(rows) {
+			return nil, err
+		}
+		versions := make(map[string]map[uint64]bool)
+		sources := make(map[string][2]uint64)
+		for _, result := range rows {
+			for i := uint64(0); i < result.GetRowCount(); i++ {
+				policy, err := result.GetString(sysCtx, i, 0)
+				if err != nil {
+					return nil, err
+				}
+				id, err := result.GetUint64(sysCtx, i, 1)
+				if err != nil {
+					return nil, err
+				}
+				logical, err := result.GetUint64(sysCtx, i, 2)
+				if err != nil {
+					return nil, err
+				}
+				sources[policy] = [2]uint64{id, logical}
+				versions[policy] = make(map[uint64]bool)
+			}
+		}
+		end := backgroundExecTxnOperator(bh).SnapshotTS().PhysicalTime - 1
+		if err := collectPitrVersions(sysCtx, ses, bh, at, end, versions); err != nil {
+			return nil, err
+		}
+		var verified []string
+		for policy, ids := range sources {
+			if versions[policy][ids[0]] || (ids[1] != 0 && versions[policy][ids[1]]) {
+				verified = append(verified, policy)
+			}
+		}
+		return verified, nil
+	}
+	return compile.RebindRestoredPitrs(ctx, verifiedPolicy, at, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), verify, func(sql string) error {
 		bh.ClearExecResultSet()
 		return bh.Exec(sysCtx, sql)
 	})
@@ -962,7 +999,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			err = flushRestoredBranchOrigins(ctx, bh)
 		}
 		if err == nil {
-			err = rebindRestoredPitrs(ctx, bh, snapshot.ts, "")
+			err = rebindRestoredPitrs(ctx, ses, bh, snapshot.ts, "")
 		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()

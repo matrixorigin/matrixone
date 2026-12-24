@@ -334,13 +334,13 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 
 func TestRestoreTableAfterRenameBack(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, mode := range []string{"pitr", "snapshot"} {
 			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
 				exec := func(q string) {
 					t.Helper()
 					_, err := db.ExecContext(ctx, q)
@@ -404,13 +404,13 @@ func TestRestoreTableAfterRenameBack(t *testing.T) {
 
 func TestPitrReplacementIdentity(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
 		for _, mode := range []string{"ordinary", "internal", "rename-truncate", "rename-copy", "legacy"} {
 			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
 				exec := func(q string) {
 					t.Helper()
 					_, err := db.ExecContext(ctx, q)
@@ -542,13 +542,13 @@ func TestPitrSequenceAndViewReplacement(t *testing.T) {
 
 func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
-		for _, mode := range []string{"pitr", "snapshot"} {
+		for _, mode := range []string{"pitr", "snapshot", "snapshot-before-policy"} {
 			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
 				exec := func(q string) {
 					t.Helper()
 					_, err := db.ExecContext(ctx, q)
@@ -574,18 +574,30 @@ func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
 				exec("use recovery_window_34635")
 				exec("create sequence s start with 10")
 				exec("create view v as select 10 as x")
+				if mode == "snapshot-before-policy" {
+					exec("create snapshot bulk31918 for database recovery_window_34635")
+				}
 				exec("create pitr s31918 for table recovery_window_34635 s range 1 'h'")
 				exec("create pitr v31918 for table recovery_window_34635 v range 1 'h' internal")
 				exec("create pitr db31918 for database recovery_window_34635 range 1 'h'")
 				restore := "restore database recovery_window_34635 from pitr db31918 '" + capture() + "'"
 				if mode == "snapshot" {
 					exec("create snapshot bulk31918 for database recovery_window_34635")
+				}
+				if mode != "pitr" {
 					restore = "restore database sys.recovery_window_34635{snapshot='bulk31918'}"
 				}
 				exec("alter sequence s start with 20")
 				exec("alter view v as select 20 as x")
 				exec(restore)
-				if mode == "snapshot" {
+				if mode == "snapshot-before-policy" {
+					exec(restore)
+					var bound int
+					require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pitr p join mo_catalog.mo_database d "+
+						"on p.account_id=d.account_id and p.database_name=d.datname and p.obj_id=d.dat_id where p.pitr_name='db31918' and p.pitr_status=1").Scan(&bound))
+					require.Equal(t, 1, bound)
+				}
+				if mode != "pitr" {
 					exec("drop snapshot bulk31918")
 				}
 				at := capture()
@@ -624,8 +636,6 @@ func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
 
 func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
@@ -633,6 +643,8 @@ func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 			{"table", ""}, {"database", ""}, {"table", " internal"}, {"database", " internal"},
 		} {
 			t.Run(tc.level+tc.suffix, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
 				exec := func(query string) {
 					t.Helper()
 					_, err := db.ExecContext(ctx, query)
