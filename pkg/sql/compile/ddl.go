@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -706,6 +707,22 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 
 	tblName := qry.GetTableDef().GetName()
 	isTemp := qry.GetTableDef().GetIsTemporary()
+	aliasName := tblName
+	if isTemp {
+		var err error
+		tblName, err = resolveAlterTemporaryTable(c, dbName, qry.TableDef)
+		if err != nil {
+			return err
+		}
+		originalCtx := c.proc.Ctx
+		c.proc.Ctx = attachAlterTemporaryTableSession(c)
+		defer func() { c.proc.Ctx = originalCtx }()
+		qry = proto.Clone(qry).(*plan.AlterTable)
+		qry.TableDef.Name = tblName
+		if qry.CopyTableDef != nil {
+			qry.CopyTableDef.Name = tblName
+		}
+	}
 	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
 		return convertDBEOBToNoSuchTable(c.proc.Ctx, err, dbName, tblName)
@@ -715,6 +732,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 	rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil)
 	if err != nil {
 		return err
+	}
+	if isTemp && rel.GetTableID(c.proc.Ctx) != qry.TableDef.TblId {
+		return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
 	// An ignored option still requires the target relation to exist.
 	if len(qry.Actions) == 0 && qry.AlterPartition == nil {
@@ -1356,11 +1376,15 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 				return err
 			}
 		case *plan.AlterTable_Action_AlterName:
-			reqs = append(reqs, api.NewRenameTableReq(
-				did, tid,
-				act.AlterName.OldName,
-				act.AlterName.NewName,
-			))
+			oldName, newName := act.AlterName.OldName, act.AlterName.NewName
+			if isTemp {
+				oldName = tblName
+				newName, err = alterTemporaryRenameTarget(c, dbName, aliasName, tblName, newName)
+				if err != nil {
+					return err
+				}
+			}
+			reqs = append(reqs, api.NewRenameTableReq(did, tid, oldName, newName))
 		case *plan.AlterTable_Action_AlterRenameColumn:
 			hasDefReplace = true
 			// The allocator row is keyed by its logical column slot (the same
@@ -1602,6 +1626,17 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCle
 			}
 		}
 	}
+	if isTemp {
+		for _, action := range qry.Actions {
+			if rename := action.GetAlterName(); rename != nil {
+				cleanup.publishTempRename = func() error {
+					return renameTemporaryTableAlias(c, dbName, aliasName, rename.NewName,
+						defines.GenTempTableName(c.proc.GetSessionInfo().SessionId, dbName, rename.NewName))
+				}
+				break
+			}
+		}
+	}
 	return nil
 }
 
@@ -1638,40 +1673,10 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 			return moerr.NewTableAlreadyExists(c.proc.Ctx, aliasName)
 		}
 
-		type tempIndexTableState struct {
-			def         *plan.TableDef
-			name        string
-			tableType   string
-			isTemporary bool
-			tableID     uint64
-		}
-		type tempIndexState struct {
-			def            *plan.IndexDef
-			indexTableName string
-		}
-		originalTableName := qry.TableDef.Name
-		indexTableStates := make([]tempIndexTableState, 0, len(qry.IndexTables))
-		for _, def := range qry.IndexTables {
-			indexTableStates = append(indexTableStates, tempIndexTableState{
-				def: def, name: def.Name, tableType: def.TableType, isTemporary: def.IsTemporary, tableID: def.TblId,
-			})
-		}
-		indexStates := make([]tempIndexState, 0, len(qry.TableDef.Indexes))
-		for _, idx := range qry.TableDef.Indexes {
-			indexStates = append(indexStates, tempIndexState{def: idx, indexTableName: idx.IndexTableName})
-		}
-		defer func() {
-			qry.TableDef.Name = originalTableName
-			for _, state := range indexTableStates {
-				state.def.Name = state.name
-				state.def.TableType = state.tableType
-				state.def.IsTemporary = state.isTemporary
-				state.def.TblId = state.tableID
-			}
-			for _, state := range indexStates {
-				state.def.IndexTableName = state.indexTableName
-			}
-		}()
+		// Engine constraints retain pointers to index definitions. A temporary
+		// CREATE used by ALTER COPY must own its physical metadata for the
+		// lifetime of the replacement, while the cached plan stays logical.
+		qry = proto.Clone(qry).(*plan.CreateTable)
 
 		realName := defines.GenTempTableName(c.proc.Base.SessionInfo.SessionId, dbName, aliasName)
 		qry.TableDef.Name = realName

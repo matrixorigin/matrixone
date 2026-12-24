@@ -2768,3 +2768,80 @@ func TestSequenceLiteralLimits(t *testing.T) {
 	_, err = makeSequenceBatch(proc, typ, opts, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }
+
+func TestAlterTemporaryTableRejectsStaleAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alias string
+		code  uint16
+	}{
+		{"missing", "", moerr.ErrNoSuchTable},
+		{"recreated", "physical_t", moerr.ErrTxnNeedRetryWithDefChanged},
+	} {
+		for _, copyTable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/copy=%v", tc.name, copyTable), func(t *testing.T) {
+				eng := newStubEngine()
+				db := newStubDatabase("test")
+				db.rels["t"] = newStubRelation("t")
+				db.rels["physical_t"] = &stubRelation{name: "physical_t", tableID: 2}
+				eng.dbs["test"] = db
+				proc := testutil.NewProcess(t)
+				proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
+				c := NewCompile("test", "test", "alter table t add column v int", "", "", eng, proc, nil, false, nil, time.Now())
+				defer c.Release()
+				session := &trackingTempTableSession{tables: make(map[string]string)}
+				if tc.alias != "" {
+					session.AddTempTable("test", "t", tc.alias)
+				}
+				c.proc.Session = session
+				s := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+					Definition: &plan2.DataDefinition_AlterTable{AlterTable: &plan2.AlterTable{
+						Database: "test", TableDef: &plan2.TableDef{Name: "t", TblId: 1, IsTemporary: true},
+					}},
+				}}}}
+				var err error
+				if copyTable {
+					err = s.AlterTableCopy(c)
+				} else {
+					err = s.AlterTableInplace(c)
+				}
+				require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+				require.Equal(t, "t", s.Plan.GetDdl().GetAlterTable().TableDef.Name)
+				require.Contains(t, db.rels, "t")
+				require.Contains(t, db.rels, "physical_t")
+				name, exists := session.GetTempTable("test", "t")
+				require.Equal(t, tc.alias != "", exists)
+				require.Equal(t, tc.alias, name)
+			})
+		}
+	}
+}
+
+func TestAlterTemporaryTableRenameExecution(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	c := NewCompile("test", "test", "alter table t rename to dest", "", "", nil, proc, nil, false, nil, time.Now())
+	defer c.Release()
+	_, err := resolveAlterTemporaryTable(c, "test", &plan2.TableDef{Name: "t"})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+	c.proc.Session = &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t", "test.dest": "physical_dest"}}
+	name, err := alterTemporaryRenameTarget(c, "test", "t", "physical_t", "t")
+	require.NoError(t, err)
+	require.Equal(t, "physical_t", name)
+	_, err = alterTemporaryRenameTarget(c, "test", "t", "physical_t", "dest")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTableAlreadyExists), "%v", err)
+	require.Error(t, renameTemporaryTableAlias(c, "test", "t", "new_dest", "physical_new_dest"))
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	published := false
+	cleanup.publishTempRename = func() error {
+		published = true
+		return nil
+	}
+	err = moerr.NewInternalErrorNoCtx("failed statement")
+	cleanup.finish(&err)
+	require.False(t, published)
+	err = nil
+	cleanup.finish(&err)
+	require.NoError(t, err)
+	require.True(t, published)
+}

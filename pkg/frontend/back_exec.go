@@ -1786,6 +1786,13 @@ func (backSes *backSession) RemoveTempTableByRealName(dbName, realName string) {
 	backSes.upstream.RemoveTempTableByRealName(dbName, realName)
 }
 
+func (backSes *backSession) RenameTempTable(ctx context.Context, op TxnOperator, db, oldAlias, newAlias, newReal string) error {
+	if backSes == nil || backSes.upstream == nil {
+		return moerr.NewInternalError(ctx, "temporary table rename requires a session owner")
+	}
+	return backSes.upstream.RenameTempTable(ctx, op, db, oldAlias, newAlias, newReal)
+}
+
 func (backSes *backSession) RemoveTempTable(dbName, alias string) {
 	if backSes == nil || backSes.upstream == nil {
 		return

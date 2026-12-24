@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -1386,5 +1387,133 @@ func TestAlterTableAutoIncrementTypeBoundary(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestAlterTemporaryTablePlan(t *testing.T) {
+	for _, tc := range []struct {
+		option string
+		copy   bool
+	}{
+		{"ADD COLUMN extra INT DEFAULT 7", true},
+		{"DROP COLUMN v", true},
+		{"MODIFY COLUMN v BIGINT", true},
+		{"CHANGE COLUMN v value_col BIGINT", true},
+		{"RENAME COLUMN v TO value_col", false},
+		{"RENAME TO renamed", false},
+		{"ADD INDEX idx_v(v)", false},
+		{"ADD UNIQUE KEY idx_v(v)", false},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.IsTemporary = true
+			source.TableType = catalog.SystemTemporaryTable
+			source.Name = "__mo_tmp_physical_source"
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+tc.option)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.True(t, alter.TableDef.IsTemporary)
+			require.Equal(t, "auto_incr_t", alter.TableDef.Name)
+			require.Equal(t, "__mo_tmp_physical_source", source.Name)
+			if tc.copy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+				require.Contains(t, alter.CreateTmpTableSql, "CREATE TEMPORARY TABLE")
+				require.LessOrEqual(t, len(alter.CopyTableDef.Name), 64)
+				require.Contains(t, alter.InsertTmpDataSql, "`auto_incr_t`")
+			} else {
+				require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			}
+		})
+	}
+}
+
+func TestAlterTemporaryTableRenameDestination(t *testing.T) {
+	for _, temporary := range []bool{false, true} {
+		for _, option := range []string{"RENAME TO destination", "ADD COLUMN extra INT, RENAME TO destination"} {
+			t.Run(fmt.Sprintf("temporary=%v/%s", temporary, option), func(t *testing.T) {
+				mock := newAutoIncrementAlterOptimizer()
+				source := mock.ctxt.tables["auto_incr_t"]
+				source.IsTemporary = true
+				source.TableType = catalog.SystemTemporaryTable
+				dest := DeepCopyTableDef(source, true)
+				dest.Name = "destination"
+				dest.IsTemporary = temporary
+				mock.ctxt.tables["destination"] = dest
+				mock.ctxt.objects["destination"] = &ObjectRef{SchemaName: "constraint_test", ObjName: "destination"}
+				p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+option)
+				if temporary {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTableAlreadyExists), "%v", err)
+					return
+				}
+				require.NoError(t, err)
+				require.Empty(t, p.GetDdl().GetAlterTable().UpdateFkSqls)
+			})
+		}
+	}
+}
+
+func TestAlterTemporaryTableUnsupported(t *testing.T) {
+	for _, stmt := range []string{
+		"ALTER TABLE constraint_test.auto_incr_t ADD CONSTRAINT fk FOREIGN KEY(v) REFERENCES other(id)",
+		"ALTER TABLE constraint_test.auto_incr_t DROP FOREIGN KEY fk",
+		"ALTER TABLE constraint_test.auto_incr_t RENAME TO a, RENAME TO b",
+		"RENAME TABLE constraint_test.auto_incr_t TO destination",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.IsTemporary = true
+			source.TableType = catalog.SystemTemporaryTable
+			_, err := buildSingleStmt(mock, t, stmt)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestAlterTemporaryTableRenameIndexMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, oldColumn, newColumn string
+		temporary, secondary       bool
+	}{
+		{"temp_secondary", "v", "v2", true, true},
+		{"temp_primary_with_secondary", "id", "id2", true, true},
+		{"temp_primary_only", "id", "id2", true, false},
+		{"permanent_control", "v", "v2", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer()
+			source := mock.ctxt.tables["auto_incr_t"]
+			source.DbName = "constraint_test"
+			for _, col := range source.Cols {
+				col.OriginName = col.Name
+			}
+			source.IsTemporary = tc.temporary
+			if tc.temporary {
+				source.TableType = catalog.SystemTemporaryTable
+				source.Name = "__mo_tmp_physical_source"
+			}
+			if tc.secondary {
+				source.Indexes = []*plan.IndexDef{{
+					IndexName: "idx_v", Parts: []string{"v", catalog.CreateAlias("id")},
+					IndexTableName: "physical_index", TableExist: true, Visible: true,
+				}}
+			}
+			p, err := buildSingleStmt(mock, t, fmt.Sprintf(
+				"ALTER TABLE constraint_test.auto_incr_t RENAME COLUMN %s TO %s", tc.oldColumn, tc.newColumn))
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Equal(t, source.TblId, alter.TableDef.TblId)
+			updates := strings.Join(alter.UpdateFkSqls, "\n")
+			require.Contains(t, updates, fmt.Sprintf(
+				"update `mo_catalog`.`mo_indexes` set column_name = '%s' where table_id = %d and column_name = '%s'",
+				tc.newColumn, source.TblId, tc.oldColumn))
+			if tc.temporary {
+				require.NotContains(t, updates, "mo_foreign_keys")
+			} else {
+				require.Contains(t, updates, "mo_foreign_keys")
+			}
+		})
 	}
 }
