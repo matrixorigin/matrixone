@@ -104,5 +104,22 @@ CHINA    null
 country    city
 (select country,city from t1 intersect all select country,city from t2 where country='JAPAN') order by 1,2;
 country    city
+create table bag_l(x int);
+create table bag_r(x int);
+insert into bag_l values (1),(1),(1),(2),(null),(null),(5);
+insert into bag_r values (1),(1),(3),(3),(null),(5),(5);
+select x from bag_l except all select x from bag_r order by x;
+x
+null
+1
+2
+select x from bag_r except all select x from bag_l order by x;
+x
+3
+3
+5
+select x from bag_l except all select x from bag_l order by x;
+x
+drop table bag_l, bag_r;
 t1 intersect all select * from t2 ;
 SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 2 near "t1 intersect all select * from t2 ;";

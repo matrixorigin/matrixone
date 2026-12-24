@@ -350,8 +350,10 @@ select * from fk_check_child force index(idx_fk_check_pid) where pid in (1, 2, 4
 id    pid    upper_bound
 10    1    5
 20    2    10
-update ignore fk_check_parent set id = 6 where id = 1;
+update fk_check_parent set id = 6 where id = 1;
 constraint violation: Check constraint 'ck_cascade_bound' is violated
+update ignore fk_check_parent set id = 6 where id = 1;
+not supported: UPDATE IGNORE of a referenced key with cascading actions
 update fk_check_parent p join update_peer u on p.id = u.id set p.id = 6;
 constraint violation: Check constraint 'ck_cascade_bound' is violated
 select * from fk_check_parent order by id;
