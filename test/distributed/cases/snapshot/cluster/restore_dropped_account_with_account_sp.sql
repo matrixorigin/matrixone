@@ -63,7 +63,7 @@ create account acc01 admin_name = 'test_account' identified by '123456';
 
 restore account acc01{snapshot="snapshot_acc01_dropped_created"};
 
--- @session:id=4&user=acc01:test_account&password=111
+-- @session:id=4&user=acc01:test_account&password=123456
 select count(*) as restored_databases from information_schema.schemata where schema_name = 'db01';
 -- @session
 
