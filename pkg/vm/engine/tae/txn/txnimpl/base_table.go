@@ -209,6 +209,9 @@ func (tbl *baseTable) validateDataObjectLayout(ctx context.Context, stats object
 	if stats.BlkCnt() == 0 || stats.BlkCnt() > uint32(^uint16(0)) || stats.Rows() == 0 {
 		return moerr.NewInvalidInputNoCtx("invalid data object statistics")
 	}
+	if stats.GetAppendable() {
+		return moerr.NewInvalidInputNoCtx("appendable data object upload is not supported for schema-evolved table")
+	}
 	location := stats.BlockLocation(0, tbl.schema.Extra.BlockMaxRows)
 	metadata, err := objectio.FastLoadObjectMeta(ctx, &location, false, tbl.txnTable.store.rt.Fs)
 	if err != nil {
@@ -218,12 +221,31 @@ func (tbl *baseTable) validateDataObjectLayout(ctx context.Context, stats object
 	if !ok {
 		return moerr.NewInvalidInputNoCtx("invalid data object block metadata")
 	}
+	dataMeta := metadata.MustDataMeta()
+	objHdr := dataMeta.BlockHeader()
 	var rows uint64
+	var userCols uint16
+	for _, col := range tbl.schema.ColDefs {
+		if !col.IsPhyAddr() {
+			userCols++
+		}
+	}
 	maxSeq := tbl.schema.MaxSeqnum()
+	expectedMetaCols := maxSeq + 1
+	expectedCols := userCols
+	if objHdr.MaxSeqnum() != maxSeq ||
+		objHdr.Rows() != stats.Rows() ||
+		objHdr.ColumnCount() != expectedCols ||
+		objHdr.MetaColumnCount() != expectedMetaCols ||
+		objHdr.ColumnCount() != blocks[0].GetColumnCount() ||
+		objHdr.MetaColumnCount() != blocks[0].GetMetaColumnCount() ||
+		maxSeq >= objHdr.MetaColumnCount() {
+		return moerr.NewInvalidInputNoCtx("inconsistent data object header metadata")
+	}
 	for _, block := range blocks {
 		if block.GetMaxSeqnum() != maxSeq || maxSeq >= block.GetMetaColumnCount() ||
-			block.GetColumnCount() != blocks[0].GetColumnCount() ||
-			block.GetMetaColumnCount() != blocks[0].GetMetaColumnCount() {
+			block.GetColumnCount() != expectedCols ||
+			block.GetMetaColumnCount() != expectedMetaCols {
 			return moerr.NewInvalidInputNoCtx("inconsistent data object block layout")
 		}
 		rows += uint64(block.GetRows())
