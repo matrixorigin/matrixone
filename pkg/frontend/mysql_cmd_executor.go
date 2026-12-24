@@ -1562,7 +1562,9 @@ func (ses *Session) mysqlDDLCompat() bool {
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
 	case *tree.TruncateTable:
-		return true
+		// Preserve MySQL's default boundary, but let native clients roll
+		// back a reload and any preceding writes in the same transaction.
+		return !ses.sqlModeHasMatrixOneNative()
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
 			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&

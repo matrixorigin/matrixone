@@ -7613,6 +7613,9 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 
 func TestClientDDLCommitBoundary(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 80)
+	if !requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("default TRUNCATE must commit")
+	}
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("default CREATE must stay transactional")
 	}
@@ -7636,5 +7639,8 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 	scalarSQL(t, ses, wire, "set sql_mode='MATRIXONE_NATIVE'")
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("native CREATE must stay transactional")
+	}
+	if requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
 	}
 }
