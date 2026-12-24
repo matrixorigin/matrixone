@@ -1053,6 +1053,9 @@ func constructCreateTableSQLWithCommentFormat(
 		if err = json.Unmarshal([]byte(tableDef.Createsql), param); err != nil {
 			return "", nil, err
 		}
+		if err = ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+			return "", nil, err
+		}
 		if param.ScanType == tree.S3 {
 			if err = InitS3Param(param); err != nil {
 				return "", nil, err
@@ -1972,6 +1975,7 @@ func formatInfileExternalOptionsForShowCreate(param *tree.ExternParam, sqlMode s
 		formatStrLitForSQLMode("FILEPATH", sqlMode)+"="+formatStrLitForSQLMode(maskServiceArgumentCredentialsForShowCreate(param.Filepath), sqlMode))
 	appendInfileOptionForShowCreate(&parts, "COMPRESSION", param.CompressType, sqlMode)
 	appendInfileOptionForShowCreate(&parts, "FORMAT", param.Format, sqlMode)
+	appendInfileOptionForShowCreate(&parts, "TOPIC", GetMCAPTopic(param), sqlMode)
 	appendInfileOptionForShowCreate(&parts, "JSONDATA", param.JsonData, sqlMode)
 	if pattern, writable := GetWriteFilePattern(param); writable {
 		// A writable external table must retain its write pattern or the
@@ -2021,6 +2025,7 @@ func formatS3ExternalOptionsForShowCreate(param *tree.ExternParam, sqlMode strin
 	}
 	appendExternalOptionForShowCreate(&parts, "compression", param.CompressType, false, sqlMode)
 	appendExternalOptionForShowCreate(&parts, "format", param.Format, false, sqlMode)
+	appendExternalOptionForShowCreate(&parts, "topic", GetMCAPTopic(param), false, sqlMode)
 	appendExternalOptionForShowCreate(&parts, "jsondata", param.JsonData, false, sqlMode)
 	appendExternalOptionForShowCreate(&parts, JSONBinaryOptionKey, param.JsonBinary, false, sqlMode)
 	if pattern, ok := GetWriteFilePattern(param); ok {
