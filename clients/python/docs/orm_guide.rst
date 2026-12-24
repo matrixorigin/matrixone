@@ -576,10 +576,10 @@ Transaction Management with ORM
        # Transfer money using transaction
        try:
            # Use client transaction API
-           with client.transaction() as tx:
+           with client.session() as tx:
                # Update balances
-               tx.query(Account).filter(Account.name == "Alice").update({"balance": 900.00})
-               tx.query(Account).filter(Account.name == "Bob").update({"balance": 600.00})
+               tx.query(Account).filter(Account.name == "Alice").update({"balance": 900.00}).execute()
+               tx.query(Account).filter(Account.name == "Bob").update({"balance": 600.00}).execute()
                
                # Record transaction
                tx.insert(Transaction, {

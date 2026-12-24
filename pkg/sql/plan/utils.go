@@ -2891,6 +2891,9 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 }
 
 func InitInfileParam(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -2906,7 +2909,7 @@ func InitInfileParam(param *tree.ExternParam) error {
 			param.CompressType = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -2923,6 +2926,8 @@ func InitInfileParam(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -2931,6 +2936,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -2951,6 +2959,9 @@ func InitInfileParam(param *tree.ExternParam) error {
 }
 
 func InitS3Param(param *tree.ExternParam) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
@@ -2983,7 +2994,7 @@ func InitS3Param(param *tree.ExternParam) error {
 			param.S3Param.ExternalId = param.Option[i+1]
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3000,6 +3011,8 @@ func InitS3Param(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3008,6 +3021,9 @@ func InitS3Param(param *tree.ExternParam) error {
 		default:
 			return moerr.NewBadConfigf(param.Ctx, "the keyword '%s' is not support", key)
 		}
+	}
+	if param.Format == tree.MCAP {
+		param.CompressType = tree.NOCOMPRESS
 	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
@@ -3135,6 +3151,9 @@ func GetCSVComment(param *tree.ExternParam) string {
 }
 
 func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	param.ScanType = tree.S3
 	param.S3Param = &tree.S3Parameter{}
@@ -3194,9 +3213,13 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			// InitInfileOrStageParam. Keep the raw option for show/serialization
 			// compatibility, but never let it override the resolved S3 prefix.
 			continue
+		case "compression":
+			if !param.HasMCAPOptions() {
+				return moerr.NewBadConfig(param.Ctx, "the keyword 'compression' is not support")
+			}
 		case "format":
 			format := strings.ToLower(param.Option[i+1])
-			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW {
+			if format != tree.CSV && format != tree.JSONLINE && format != tree.PARQUET && format != tree.ARROW && format != tree.MCAP {
 				return moerr.NewBadConfigf(param.Ctx, "the format '%s' is not supported", format)
 			}
 			param.Format = format
@@ -3213,6 +3236,8 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case "topic", "allow_missing":
+			// Validated by validateMCAPOptions before normalization.
 		case JSONBinaryOptionKey:
 			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
@@ -3223,6 +3248,12 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		}
 	}
 
+	if param.Format == tree.MCAP {
+		if !validMCAPCompression(param.CompressType) {
+			return moerr.NewNotSupported(param.Ctx, "outer compression is not supported for MCAP")
+		}
+		param.CompressType = tree.NOCOMPRESS
+	}
 	if err := validateHiveOptionConsistency(param); err != nil {
 		return err
 	}
@@ -3240,6 +3271,9 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 }
 
 func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) error {
+	if err := validateMCAPOptions(param.Ctx, param); err != nil {
+		return err
+	}
 
 	fpath := GetFilePathFromParam(param)
 	if param.StageFilepath != "" {
@@ -3402,7 +3436,12 @@ func StatFile(param *tree.ExternParam) error {
 
 // readDirEntries pushes to l the paths of the entries of the directory prefix that match
 // pattern, files if last and directories otherwise, and to l2 the sizes of the files.
-func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List) error {
+func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, l, l2 *list.List, mcapBudget *int) error {
+	if mcapBudget != nil {
+		if err := param.Ctx.Err(); err != nil {
+			return err
+		}
+	}
 	fs, readPath, err := GetForETLWithType(param, prefix)
 	if err != nil {
 		return err
@@ -3418,6 +3457,11 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 		if err != nil {
 			return err
 		}
+		if mcapBudget != nil {
+			if err := param.Ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if entry.IsDir != last {
 			matched, err := path.Match(pattern, entry.Name)
 			if err != nil {
@@ -3426,13 +3470,19 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			name := path.Join(prefix, entry.Name)
-			l.PushBack(name)
+			matchedPath := path.Join(prefix, entry.Name)
+			if mcapBudget != nil {
+				if l.Len() >= 65536 || len(matchedPath) > *mcapBudget {
+					return moerr.NewInvalidInput(param.Ctx, "MCAP file list limit")
+				}
+				*mcapBudget -= len(matchedPath)
+			}
+			l.PushBack(matchedPath)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
 				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
 					if id, ok := s3.ListedObjectIdentity(entry); ok {
-						param.ParquetLoadIdentities[name] = id
+						param.ParquetLoadIdentities[matchedPath] = id
 					}
 				}
 			}
@@ -3474,14 +3524,22 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 		l.PushBack(pathDir[0])
 	}
 
+	var mcapBudget *int
+	if param.Format == tree.MCAP {
+		remaining := 16<<20 - len(l.Front().Value.(string))
+		mcapBudget = &remaining
+	}
 	for i := 1; i < len(pathDir); i++ {
 		length := l.Len()
 		for j := 0; j < length; j++ {
 			prefix := l.Front().Value.(string)
-			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2); err != nil {
+			l.Remove(l.Front())
+			if mcapBudget != nil {
+				*mcapBudget += len(prefix)
+			}
+			if err := readDirEntries(param, prefix, pathDir[i], i+1 == len(pathDir), l, l2, mcapBudget); err != nil {
 				return nil, nil, err
 			}
-			l.Remove(l.Front())
 		}
 	}
 	length := l.Len()
@@ -7650,7 +7708,7 @@ func refreshPreparedPlanProjectionExprType(
 			// A projected aggregate can change from provisional TEXT to a
 			// numeric domain after its producer has been specialized. CAST7
 			// is text-only; select the numeric integer conversion here.
-			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), rebindArgs[0].GetLit().GetIsBin())
+			target := function.IntegerBitSourceTarget(types.T(rebindArgs[0].Typ.Id), plan.NumericLiteralSource(rebindArgs[0]).GetIsBin())
 			rebound, err = appendIntegerArgument(ctx, rebindArgs[0], target, false)
 		}
 		if rebound == nil && err == nil {
@@ -9153,11 +9211,7 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
 	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
 	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
-		utc := t.UTC()
-		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
-		}
-		return utc.UnixNano(), nil
+		return checkedUnixNano(t, timeStamp)
 	}
 	if loc == nil {
 		loc = time.Local
@@ -9169,12 +9223,39 @@ func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int6
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	utc := t.UTC()
-	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	return checkedUnixNano(t, timeStamp)
+}
+
+// ParseTimeTravelTimestamp parses TIMESTAMP hints and PITR restore literals.
+// Only unqualified inputs use the caller's default location. Recovery windows
+// also emit offsets separated by a space during a repeated DST hour.
+func ParseTimeTravelTimestamp(input string, loc *time.Location) (int64, error) {
+	if loc == nil {
+		loc = time.Local
 	}
-	ts = utc.UnixNano()
-	return ts, nil
+	layout := "2006-01-02 15:04:05"
+	if i := strings.LastIndexAny(input, "+-Z"); i > 10 {
+		if input[i-1] == ' ' {
+			layout += " "
+		}
+		layout += "Z07:00"
+		// time.Parse accepts hour 24 and minute 60, normalizing malformed offsets.
+		if zone := input[i:]; len(zone) == 6 && (zone[1:3] > "23" || zone[4:] > "59") {
+			return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp offset: %s", zone)
+		}
+	}
+	t, err := time.ParseInLocation(layout, input, loc)
+	if err != nil {
+		return 0, err
+	}
+	return checkedUnixNano(t, input)
+}
+
+func checkedUnixNano(t time.Time, input string) (int64, error) {
+	if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", input)
+	}
+	return t.UnixNano(), nil
 }
 
 func onlyHasHiddenPrimaryKey(tableDef *TableDef) bool {

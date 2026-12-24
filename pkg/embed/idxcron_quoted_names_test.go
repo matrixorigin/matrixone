@@ -165,6 +165,9 @@ func TestIdxcronQuotedTableRename(t *testing.T) {
 			register(catalogCtx, dbName, siblingName, action)
 			factory := idxcron.IndexUpdateTaskExecutorFactory(service, svc.GetEngine(), svc.GetTxnClient(), nil)
 			require.NoError(t, factory(catalogCtx, nil))
+			// The executor commits using its own transaction. Read both statuses
+			// only after the SQL connection can observe that commit.
+			waitForLatestCommit(t, ctx, svc, svc)
 			for _, name := range []string{indexName, siblingName} {
 				var status, message string
 				require.NoError(t, conn.QueryRowContext(ctx, "select json_extract_string(status, '$.status'), json_extract_string(status, '$.msg') from mo_catalog.mo_index_update where account_id=0 and table_id=? and index_name=?", tableID, name).Scan(&status, &message))

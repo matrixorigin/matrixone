@@ -997,8 +997,13 @@ const (
 	// UDA runs a CREATE AGGREGATE aggregate; see UdaFunctionName.
 	UDA = 662
 	// NATIVE_UDF evaluates a CREATE FUNCTION ... LANGUAGE C or LIB call.
-	NATIVE_UDF          = 663
-	FUNCTION_END_NUMBER = 664
+	NATIVE_UDF = 663
+	// MO_ENUM_IGNORE_FILL returns a stored ENUM value, or the fill value
+	// where it is NULL. Plan-internal: it has no SQL name, so it cannot be
+	// called from SQL or shadow a user function; only the INSERT IGNORE fill
+	// rewrite builds it, through EnumIgnoreFillOverloadID.
+	MO_ENUM_IGNORE_FILL = 664
+	FUNCTION_END_NUMBER = 665
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1322,7 +1327,9 @@ var functionIdRegister = map[string]int32{
 	"json_object":                    JSON_OBJECT,
 	"json_arrayagg":                  JSON_ARRAYAGG,
 	"array_agg":                      JSON_ARRAYAGG,
+	"json_group_array":               JSON_ARRAYAGG,
 	"json_objectagg":                 JSON_OBJECTAGG,
+	"json_group_object":              JSON_OBJECTAGG,
 	"json_quote":                     JSON_QUOTE,
 	"json_unquote":                   JSON_UNQUOTE,
 	"json_row":                       JSON_ROW,
@@ -1348,6 +1355,7 @@ var functionIdRegister = map[string]int32{
 	"json_merge_preserve":            JSON_MERGE_PRESERVE,
 	"json_overlaps":                  JSON_OVERLAPS,
 	"member of":                      INTERNAL_JSON_MEMBER_OF,
+	"json_member_of":                 INTERNAL_JSON_MEMBER_OF,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,
 	"json_pretty":                    JSON_PRETTY,

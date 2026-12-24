@@ -1684,8 +1684,100 @@ func TestFrontendTextWireResultColumns(t *testing.T) {
 		require.Equal(t, wireType, column.ColumnType(), "conversion must not mutate wire metadata")
 
 		column.SetCharset(charsetBinary)
-		_, _, _, err = mysqlColDef2PlanResultColDef([]Column{column})
-		require.Error(t, err, "binary BLOB must not be silently treated as TEXT")
+		result, columnTypes, _, err = mysqlColDef2PlanResultColDef([]Column{column})
+		require.NoError(t, err)
+		require.Equal(t, int32(types.T_blob), result.ResultCols[0].Typ.Id)
+		require.Equal(t, types.T_blob, columnTypes[0].Oid)
+		require.Equal(t, wireType, column.ColumnType())
+	}
+}
+
+func Test_mysqlColDef2PlanResultColDefSavedDiff(t *testing.T) {
+	for _, typ := range []types.Type{
+		types.T_json.ToType(), types.New(types.T_bit, 9, 0), types.T_bit.ToType(),
+		types.T_blob.ToType(), types.New(types.T_blob, types.MaxTinyTextLen, 0),
+		types.New(types.T_blob, types.MaxStringSize, 0), types.New(types.T_blob, types.MaxMediumTextLen, 0),
+		types.New(types.T_blob, types.MaxLongTextLen, 0),
+	} {
+		t.Run(fmt.Sprintf("%s(%d)", typ.Oid, typ.Width), func(t *testing.T) {
+			col := new(MysqlColumn)
+			require.NoError(t, setMysqlColumnTypeInfo(context.Background(), typ, col))
+			defs, typs, _, err := mysqlColDef2PlanResultColDef([]Column{col})
+			require.NoError(t, err)
+			require.Equal(t, typ.Oid, typs[0].Oid)
+			require.Equal(t, typ.Width, typs[0].Width)
+			require.Equal(t, int32(typ.Oid), defs.ResultCols[0].Typ.Id)
+			require.Equal(t, typ.Width, defs.ResultCols[0].Typ.Width)
+		})
+	}
+	for _, width := range []uint32{0, types.MaxBitLen + 1} {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_BIT)
+		col.SetLength(width)
+		_, _, _, err := mysqlColDef2PlanResultColDef([]Column{col})
+		require.Error(t, err)
+	}
+}
+
+func Test_convertRowsIntoBatchSavedDiff(t *testing.T) {
+	pool := mpool.MustNewZero()
+	defer mpool.DeleteMPool(pool)
+	cols := make([]Column, 0, 3)
+	for _, typ := range []types.Type{types.T_json.ToType(), types.T_bit.ToType(), types.T_blob.ToType()} {
+		col := new(MysqlColumn)
+		require.NoError(t, setMysqlColumnTypeInfo(context.Background(), typ, col))
+		cols = append(cols, col)
+	}
+	doc, err := types.ParseStringToByteJson(`{"a":[1,true,null,"中文"]}`)
+	require.NoError(t, err)
+	raw := []byte{0, 0xff, 0x80, 0}
+	rows := [][]any{
+		{doc, uint64(math.MaxUint64), raw},
+		{nil, nil, nil},
+		{[]byte("null"), uint64(0), []byte{}},
+		{`"text"`, uint64(1), "bytes"},
+	}
+	data, _, err := convertRowsIntoBatch(pool, cols, rows)
+	require.NoError(t, err)
+	defer data.Clean(pool)
+	for i, typ := range []types.T{types.T_json, types.T_bit, types.T_blob} {
+		v := data.Vecs[i]
+		require.Equal(t, typ, v.GetType().Oid)
+		for j := range rows {
+			require.Equal(t, j == 1, v.GetNulls().Contains(uint64(j)))
+		}
+	}
+	require.Equal(t, doc, types.DecodeJson(data.Vecs[0].GetBytesAt(0)))
+	require.Equal(t, "null", types.DecodeJson(data.Vecs[0].GetBytesAt(2)).String())
+	require.Equal(t, `"text"`, types.DecodeJson(data.Vecs[0].GetBytesAt(3)).String())
+	require.Equal(t, uint64(math.MaxUint64), vector.GetFixedAtNoTypeCheck[uint64](data.Vecs[1], 0))
+	require.Zero(t, vector.GetFixedAtNoTypeCheck[uint64](data.Vecs[1], 2))
+	require.Equal(t, raw, data.Vecs[2].GetBytesAt(0))
+	require.Empty(t, data.Vecs[2].GetBytesAt(2))
+	require.Equal(t, []byte("bytes"), data.Vecs[2].GetBytesAt(3))
+}
+
+func Test_convertRowsIntoBatchSavedDiffErrors(t *testing.T) {
+	pool := mpool.MustNewZero()
+	defer mpool.DeleteMPool(pool)
+	for _, tc := range []struct {
+		typ types.Type
+		bad any
+	}{
+		{types.T_json.ToType(), []byte("{")},
+		{types.T_json.ToType(), true},
+		{types.New(types.T_bit, 9, 0), uint64(512)},
+		{types.T_bit.ToType(), int64(-1)},
+		{types.T_blob.ToType(), 42},
+	} {
+		col := new(MysqlColumn)
+		require.NoError(t, setMysqlColumnTypeInfo(context.Background(), tc.typ, col))
+		before := pool.CurrNB()
+		data, defs, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{nil}, {tc.bad}})
+		require.Error(t, err)
+		require.Nil(t, data)
+		require.Nil(t, defs)
+		require.Equal(t, before, pool.CurrNB())
 	}
 }
 

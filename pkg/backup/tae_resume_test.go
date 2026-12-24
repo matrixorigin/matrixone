@@ -314,7 +314,7 @@ func TestResumeLocalObjectLength(t *testing.T) {
 				var files []*taeFile
 				err := execBackup(
 					ctx, "", src, dst, checkpointNames, 1, types.TS{}, "full",
-					&files, nil, nil, backupFileCopier{},
+					&files, nil, backupFileCopier{},
 				)
 				require.ErrorIs(t, err, tc.wantErr)
 				require.Nil(t, files)

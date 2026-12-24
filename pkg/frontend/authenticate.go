@@ -1238,13 +1238,13 @@ var (
 		comment,
 		character_set_client,
 		collation_connection,
-		database_collation) values ('%s','%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
+		database_collation) values ('%s','%s','%s',%s,'%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
 
 	updateMoStoredProcedureFormat = `update mo_catalog.mo_stored_procedure
 			set 
 			    args = '%s',
 				lang = '%s',
-			    body = '%s',
+			    body = %s,
 				sql_mode = '%s',
 				db = '%s',
 			    definer = %s,
@@ -7174,7 +7174,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeTable
 		typs = append(typs, PrivilegeTypeInsert, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership)
 		writeDatabaseAndTableDirectly = true
-		appendWriteTableNameDatabaseName(st.Table)
+		appendWriteTableNamesDatabaseNames(st.TargetTables())
 		if st.Table != nil {
 			dbName = string(st.Table.SchemaName)
 		}
@@ -10170,9 +10170,21 @@ func authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ctx conte
 					})
 				}
 			}
-		} else if len(arr) == 0 {
-			if loadStmt, ok := stmt.(*tree.Load); ok {
-				if dbName, tableName, hasTarget := getLoadTargetTableName(loadStmt, ses); hasTarget {
+		} else if loadStmt, ok := stmt.(*tree.Load); ok && (len(arr) == 0 || len(loadStmt.MCAPMappings) > 0) {
+			for _, target := range loadStmt.TargetTables() {
+				dbName, tableName, hasTarget := getLoadTableName(target, ses)
+				if !hasTarget {
+					return false, stats, nil
+				}
+				found := false
+				for _, tip := range arr {
+					if tip.typ == PrivilegeTypeInsert && tip.objType == objectTypeTable &&
+						tip.databaseName == dbName && tip.tableName == tableName {
+						found = true
+						break
+					}
+				}
+				if !found {
 					arr = append(arr, privilegeTips{
 						typ:                   PrivilegeTypeInsert,
 						objType:               objectTypeTable,
@@ -10269,15 +10281,15 @@ func getShowIndexTableName(name *tree.UnresolvedObjectName, ses *Session) (strin
 	return dbName, tableName, true
 }
 
-func getLoadTargetTableName(stmt *tree.Load, ses *Session) (string, string, bool) {
-	if stmt == nil || stmt.Table == nil {
+func getLoadTableName(target *tree.TableName, ses *Session) (string, string, bool) {
+	if target == nil {
 		return "", "", false
 	}
-	dbName := string(stmt.Table.SchemaName)
+	dbName := string(target.SchemaName)
 	if dbName == "" {
 		dbName = ses.GetDatabaseName()
 	}
-	tableName := string(stmt.Table.ObjectName)
+	tableName := string(target.ObjectName)
 	if dbName == "" || tableName == "" {
 		return "", "", false
 	}
@@ -14075,14 +14087,14 @@ func persistStoredProcedure(
 		}
 		persistSQL = fmt.Sprintf(updateMoStoredProcedureFormat,
 			definition.args,
-			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
+			definition.lang, quoteSQLStringLiteral(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
 			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci",
 			int32(id))
 	} else {
 		persistSQL = fmt.Sprintf(initMoStoredProcedureFormat,
 			definition.name,
 			definition.args,
-			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
+			definition.lang, quoteSQLStringLiteral(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
 			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
 	}
 	return bh.Exec(ctx, persistSQL)
@@ -14526,6 +14538,7 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
+	interpreter.bodySQLMode = spSQLMode
 
 	switch spLang {
 	case "sql":

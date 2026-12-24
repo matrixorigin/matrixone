@@ -1400,6 +1400,15 @@ func (ses *Session) getQueryId(internalSql bool) []string {
 }
 
 func (ses *Session) GetSqlModeNoAutoValueOnZero() (bool, bool) {
+	if ses.proc != nil && ses.proc.Base != nil {
+		if mode, ok := preparedSQLMode(ses.proc.GetTopContext()); ok {
+			return parseNoAutoValueOnZero(mode)
+		}
+	}
+	return ses.sessionSQLModeNoAutoValueOnZero()
+}
+
+func (ses *Session) sessionSQLModeNoAutoValueOnZero() (bool, bool) {
 	v := atomic.LoadInt32(&ses.sqlModeNoAutoValueOnZero)
 	if v == 1 {
 		return true, true
@@ -1485,18 +1494,6 @@ func (ses *Session) sqlModeHasHighNotPrecedence() bool {
 	}
 	has, ok := sqlModeHasHighNotPrecedenceValue(value)
 	return ok && has
-}
-
-func (ses *Session) sqlModeHasNoUnsignedSubtraction() bool {
-	if ses == nil {
-		return false
-	}
-	value, err := ses.GetSessionSysVar("sql_mode")
-	if err != nil {
-		return false
-	}
-	mode, ok := value.(string)
-	return ok && mysql.HasSQLMode(mode, "NO_UNSIGNED_SUBTRACTION")
 }
 
 func (ses *Session) currentDivPrecisionIncrement() int64 {
@@ -3288,6 +3285,15 @@ func (ses *Session) getPrepareStmt(ctx context.Context, name string, allowInvali
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
 }
 
+// SQL EXECUTE has a wire-level diagnostic distinct from the internal lookup.
+func getSQLExecutePreparedStmt(ctx context.Context, ses FeSession, name string) (*PrepareStmt, error) {
+	stmt, err := ses.GetPrepareStmt(ctx, name)
+	if stmt == nil && moerr.IsMoErrCode(err, moerr.ErrInvalidState) {
+		return nil, moerr.NewUnknownStmtHandler(ctx, strings.ToLower(name), "EXECUTE")
+	}
+	return stmt, err
+}
+
 func (ses *Session) getPrepareStmtAllowInvalidated(ctx context.Context, name string) (*PrepareStmt, error) {
 	return ses.getPrepareStmt(ctx, name, true)
 }
@@ -4515,6 +4521,8 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 	ses.EnterFPrint(FPMigrateDB)
 	defer ses.ExitFPrint(FPMigrateDB)
 	if d.db == "" {
+		// The destination may still have the database from the login packet.
+		ses.SetDatabaseName("")
 		return nil
 	}
 	tempExecCtx := &ExecCtx{
@@ -4523,7 +4531,7 @@ func (d *dbMigration) Migrate(ctx context.Context, ses *Session) error {
 		ses:         ses,
 	}
 	defer tempExecCtx.Close()
-	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use `" + d.db + "`"})
+	return doComQuery(ses, tempExecCtx, &UserInput{sql: "use " + sqlquote.Ident(d.db)})
 }
 
 type prepareStmtMigration struct {
@@ -4799,9 +4807,7 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if cause := context.Cause(migrationCtx); cause != nil {
 			return cause
 		}
-		ses.Warnf(migrationCtx, "the database %s may have been deleted, "+
-			"so continue to mirgrate session, conn ID: %d, err: %v",
-			req.DB, req.ConnID, err)
+		return err
 	}
 	if len(req.UserDefinedVars) > 0 && !req.UserDefinedVarsExported {
 		return moerr.NewInternalError(ctx, "user variables were provided without a typed migration snapshot")
@@ -4856,12 +4862,6 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		ses.installUserDefinedVars(userVars)
 	}
 	if req.SystemVariablesExported {
-		migrationExecCtx := &ExecCtx{
-			reqCtx:      migrationCtx,
-			inMigration: true,
-			ses:         ses,
-		}
-		defer migrationExecCtx.Close()
 		for _, variable := range systemVars {
 			if variable.nextTransaction {
 				isolation, err := txnIsolationFromSystemValue(migrationCtx, variable.value)
@@ -4879,34 +4879,10 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 					migrationNextTxnIsolationKey, req.SystemVariablesReplayable)
 				continue
 			}
-			var oldAutocommit interface{}
-			if variable.name == "autocommit" {
-				oldAutocommit, err = ses.GetSessionSysVar(variable.name)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
 			if err := ses.restoreSessionSysVar(migrationCtx, variable.name, variable.value); err != nil {
 				return moerr.AttachCause(migrationCtx, err)
 			}
 			ses.markMigrationSystemVarReplayable(variable.name, req.SystemVariablesReplayable)
-			if variable.name == "autocommit" {
-				oldValue, err := valueIsBoolTrue(oldAutocommit)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				newValue, err := valueIsBoolTrue(variable.value)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				txnHandler := ses.GetTxnHandler()
-				if txnHandler == nil {
-					return moerr.NewInternalError(migrationCtx, "transaction handler is not initialized")
-				}
-				if err := txnHandler.SetAutocommit(migrationExecCtx, oldValue, newValue); err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
 			if variable.runtimeValuePresent {
 				ses.applySessionSysVarSideEffects(variable.name, variable.runtimeValue)
 			} else {
@@ -4930,6 +4906,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		}
 	}
 
+	// PREPARE binds unqualified names against the compiler's database.
+	// Neither that binding nor DATABASE() may drift from the exported DB.
+	if ses.GetDatabaseName() != req.DB || ses.GetTxnCompileCtx().GetDatabase() != req.DB {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	var maxStmtID uint32
 	for _, p := range req.PrepareStmts {
 		if p == nil {
@@ -4950,6 +4931,13 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
+	// Internal statements commit their work under forced autocommit. Restore
+	// the idle client's masks before a command such as PING reads them.
+	autocommit, err := autocommitValue(ses)
+	if err != nil {
+		return moerr.AttachCause(migrationCtx, err)
+	}
+	ses.GetTxnHandler().restoreIdleAutocommit(autocommit)
 	return nil
 }
 

@@ -153,7 +153,7 @@ type Cleaner interface {
 	ISCPTables() (map[uint64]types.TS, error)
 
 	// Backup protection methods
-	SetBackupProtection(protectedTS types.TS)
+	SetBackupProtection(protectedTS types.TS) error
 	UpdateBackupProtection(protectedTS types.TS)
 	RemoveBackupProtection()
 	GetBackupProtection() (protectedTS types.TS, lastUpdateTime time.Time, isActive bool)

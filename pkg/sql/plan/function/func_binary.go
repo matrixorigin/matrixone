@@ -1303,9 +1303,10 @@ func coalesceBinaryStringReturnType(resultOID types.T, parameters []types.Type) 
 	return resultOID.ToType()
 }
 
-// coalesceJSONResult must run before the generic string-numeric rule. It scans
-// every branch so a numeric argument cannot hide a bounded or binary JSON cast.
-func coalesceJSONResult(overloads []overload, inputs []types.Type) (checkResult, bool) {
+// conditionalJSONType checks all value branches before the generic string/numeric
+// rule can select a bounded VARCHAR or hide a binary peer. JSON with only JSON
+// or untyped NULL peers stays on the ordinary JSON resolution path.
+func conditionalJSONType(inputs []types.Type) (target types.Type, handled, valid bool) {
 	hasJSON := false
 	hasCharacter := false
 	hasNumeric := false
@@ -1328,19 +1329,25 @@ func coalesceJSONResult(overloads []overload, inputs []types.Type) (checkResult,
 		}
 	}
 	if !hasJSON {
-		return checkResult{}, false
+		return types.Type{}, false, true
 	}
 	if hasBinary {
+		return types.Type{}, true, false
+	}
+	if !hasNumeric && (hasOther || !hasCharacter) {
+		return types.Type{}, false, true
+	}
+	return commonConditionalStringType(types.T_text.ToType(), inputs), true, true
+}
+
+func coalesceJSONResult(overloads []overload, inputs []types.Type) (checkResult, bool) {
+	target, handled, valid := conditionalJSONType(inputs)
+	if !handled {
+		return checkResult{}, false
+	}
+	if !valid {
 		return newCheckResultWithFailure(failedFunctionParametersWrong), true
 	}
-	if hasOther && !hasNumeric {
-		return checkResult{}, false
-	}
-	if !hasCharacter && !hasNumeric {
-		return checkResult{}, false
-	}
-
-	target := commonConditionalStringType(types.T_text.ToType(), inputs)
 	for i, over := range overloads {
 		if len(over.args) != 1 || over.args[0] != target.Oid {
 			continue

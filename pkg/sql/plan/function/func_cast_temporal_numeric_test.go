@@ -27,7 +27,7 @@ import (
 )
 
 func TestExplicitCastTemporalDecimalRange(t *testing.T) {
-	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128} {
+	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
 		for _, tc := range []struct {
 			name   string
 			source types.T
@@ -93,7 +93,7 @@ func TestExplicitCastTemporalDecimalRange(t *testing.T) {
 }
 
 func TestTemporalDecimalOverflowModes(t *testing.T) {
-	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128} {
+	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
 		for _, tc := range []struct {
 			name string
 			fn   executeLogicOfOverload
@@ -115,6 +115,30 @@ func TestTemporalDecimalOverflowModes(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestWideTemporalDecimalDiagnostics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	sink := &numericWarningSession{}
+	proc.WarningSink = sink
+	dt, err := types.ParseDatetime("2026-10-28 01:02:03.555555", 6)
+	require.NoError(t, err)
+	input := NewFunctionTestInput(types.New(types.T_datetime, 0, 6), []types.Datetime{0, dt}, []bool{true, false})
+	run := func(target types.Type, fn executeLogicOfOverload, want string) {
+		t.Helper()
+		fc := NewFunctionTestCase(proc, []FunctionTestInput{input, NewFunctionTestInput(target, emptyCastTargetValues(target), nil)},
+			NewFunctionTestResult(target, false, nil, nil), fn)
+		defer fc.Free()
+		got, err := fc.DebugRun()
+		require.NoError(t, err)
+		require.True(t, got.IsNull(0))
+		require.Equal(t, want, explicitCastDecimalTestValue(got, 1))
+	}
+	run(types.New(types.T_decimal128, 38, 4), NewAssignCast, "20261028010203.5556")
+	run(types.New(types.T_decimal256, 50, 4), NewAssignCast, "20261028010203.5556")
+	require.Empty(t, sink.warnings)
+	run(types.New(types.T_decimal256, 39, 30), NewExplicitCast, "999999999.999999999999999999999999999999")
+	require.Equal(t, []numericWarning{{1264, "Out of range value for column 'decimal' at row 2"}}, sink.warnings)
 }
 
 func TestPackedDatetimeDecimal128MatchesParser(t *testing.T) {
@@ -513,6 +537,12 @@ func TestTemporalNumericCastOverloadSupportsDateAndYearDecimal(t *testing.T) {
 		{name: "date to decimal128", source: types.T_date, target: types.T_decimal128},
 		{name: "year to decimal64", source: types.T_year, target: types.T_decimal64},
 		{name: "year to decimal128", source: types.T_year, target: types.T_decimal128},
+		{name: "date to decimal256", source: types.T_date, target: types.T_decimal256},
+		{name: "time to decimal256", source: types.T_time, target: types.T_decimal256},
+		{name: "year to decimal256", source: types.T_year, target: types.T_decimal256},
+		{name: "datetime to decimal256", source: types.T_datetime, target: types.T_decimal256},
+		{name: "timestamp to decimal256", source: types.T_timestamp, target: types.T_decimal256},
+		{name: "json to decimal256", source: types.T_json, target: types.T_decimal256},
 		{name: "decimal64 to datetime", source: types.T_decimal64, target: types.T_datetime},
 		{name: "decimal128 to datetime", source: types.T_decimal128, target: types.T_datetime},
 		{name: "decimal64 to timestamp", source: types.T_decimal64, target: types.T_timestamp},
