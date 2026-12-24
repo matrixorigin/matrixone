@@ -155,6 +155,21 @@ func preparedExactNumericStringType(ctx context.Context, ordinal int) (types.Typ
 	return PreparedRuntimeTypeFromString(spelling)
 }
 
+// preparedStringIsNull reports whether the value at ordinal is NULL. Like the
+// lexical type above, the answer depends on the value and not only on its type.
+func preparedStringIsNull(ctx context.Context, ordinal int) bool {
+	state := preparedBindingState(ctx)
+	if state == nil || ordinal < 0 || ordinal >= len(state.values) {
+		return false
+	}
+	state.valueDependent = true
+	value := state.values[ordinal]
+	if param, ok := AsParamValue(value); ok {
+		value = param.Value
+	}
+	return value == nil
+}
+
 func preparedSourceBindings(ctx context.Context) []PreparedSourceBinding {
 	if state := preparedBindingState(ctx); state != nil {
 		return state.bindings

@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -238,6 +239,10 @@ func handleGetObject(
 	// Use the authorized account context for execution
 	ctx = defines.AttachAccountId(ctx, uint32(accountID))
 
+	return sendGetObjectResult(ctx, ses, mrs, objectName, chunkIndex)
+}
+
+func sendGetObjectResult(ctx context.Context, ses *Session, mrs *MysqlResultSet, objectName string, chunkIndex int64) error {
 	// Get fileservice
 	fs, err := GetObjectFSProvider(ses)
 	if err != nil {
@@ -251,12 +256,14 @@ func handleGetObject(
 	}
 	fileSize := dirEntry.Size
 
-	// Calculate total data chunks (chunk 0 is metadata, chunks 1+ are data)
-	var totalChunks int64
-	if fileSize <= getObjectChunkSize {
-		totalChunks = 1
-	} else {
-		totalChunks = (fileSize + getObjectChunkSize - 1) / getObjectChunkSize // 向上取整
+	// Chunk zero is metadata. Round up without overflowing on large files.
+	totalChunks := int64(1)
+	if fileSize > getObjectChunkSize {
+		totalChunks = 1 + (fileSize-1)/getObjectChunkSize
+	}
+	// Both chunk fields are signed LONG on the wire and in saved results.
+	if totalChunks > math.MaxInt32 {
+		return moerr.NewInvalidInput(ctx, "total_chunks exceeds signed LONG range")
 	}
 
 	// Validate chunk index
@@ -269,14 +276,7 @@ func handleGetObject(
 	}
 
 	var data []byte
-	var isComplete bool
-
-	if chunkIndex == 0 {
-		// Metadata only request - return nil data with metadata information
-		data = nil
-		isComplete = false
-
-	} else {
+	if chunkIndex > 0 {
 		// Data chunk request (chunkIndex >= 1)
 		// Calculate offset: chunk 1 starts at offset 0, chunk 2 at getObjectChunkSize, etc.
 		offset := (chunkIndex - 1) * getObjectChunkSize
@@ -291,20 +291,9 @@ func handleGetObject(
 		if err != nil {
 			return err
 		}
-
-		isComplete = (chunkIndex == totalChunks)
 	}
 
-	// Add row with the result
-	row := make([]any, 5)
-	row[0] = data
-	row[1] = fileSize
-	row[2] = chunkIndex
-	row[3] = totalChunks
-	row[4] = isComplete
-	mrs.AddRow(row)
-
-	// Save query result if needed
+	mrs.AddRow([]any{data, fileSize, int32(chunkIndex), int32(totalChunks), boolToInt(chunkIndex == totalChunks)})
 	return trySaveQueryResult(ctx, ses, mrs)
 }
 
@@ -374,68 +363,5 @@ func handleInternalGetObject(ses FeSession, execCtx *ExecCtx, ic *InternalCmdGet
 	// Use the authorized account context for execution
 	ctx = defines.AttachAccountId(ctx, uint32(accountID))
 
-	// Step 2: Get fileservice
-	fs, err := GetObjectFSProvider(session)
-	if err != nil {
-		return err
-	}
-
-	// Get file size
-	dirEntry, err := fs.StatFile(ctx, objectName)
-	if err != nil {
-		return err
-	}
-	fileSize := dirEntry.Size
-
-	// Calculate total data chunks (chunk 0 is metadata, chunks 1+ are data)
-	var totalChunks int64
-	if fileSize <= getObjectChunkSize {
-		totalChunks = 1
-	} else {
-		totalChunks = (fileSize + getObjectChunkSize - 1) / getObjectChunkSize
-	}
-
-	// Validate chunk index
-	if chunkIndex < 0 {
-		return moerr.NewInvalidInput(ctx, "invalid chunk_index: must be >= 0")
-	}
-	if chunkIndex > totalChunks {
-		return moerr.NewInvalidInput(ctx, fmt.Sprintf("invalid chunk_index: %d, file has only %d data chunks (chunk 0 is metadata)", chunkIndex, totalChunks))
-	}
-
-	var data []byte
-	var isComplete bool
-
-	if chunkIndex == 0 {
-		// Metadata only request - return nil data with metadata information
-		data = nil
-		isComplete = false
-	} else {
-		// Data chunk request (chunkIndex >= 1)
-		offset := (chunkIndex - 1) * getObjectChunkSize
-		size := int64(getObjectChunkSize)
-		if chunkIndex == totalChunks {
-			size = fileSize - offset
-		}
-
-		// Read the chunk data
-		data, err = GetObjectDataReader(ctx, session, objectName, offset, size)
-		if err != nil {
-			return err
-		}
-
-		isComplete = (chunkIndex == totalChunks)
-	}
-
-	// Add row with the result
-	row := make([]any, 5)
-	row[0] = data
-	row[1] = fileSize
-	row[2] = chunkIndex
-	row[3] = totalChunks
-	row[4] = isComplete
-	mrs.AddRow(row)
-
-	// Save query result if needed
-	return trySaveQueryResult(ctx, session, mrs)
+	return sendGetObjectResult(ctx, session, mrs, objectName, chunkIndex)
 }
