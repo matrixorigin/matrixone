@@ -1493,6 +1493,9 @@ func sortFilterListByStats(ctx context.Context, nodeID int32, builder *QueryBuil
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN:
 		if node.ObjRef != nil && len(node.FilterList) >= 1 {
+			if slices.ContainsFunc(node.FilterList, evaluationCountMatters) {
+				return
+			}
 			// Use a STABLE sort with a strict comparator, deliberately not a plain
 			// (unstable) sort. Filter evaluation order is semantically significant
 			// here: it decides which predicate a vector/IVF index probes with (see

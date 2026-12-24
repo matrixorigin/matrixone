@@ -554,7 +554,7 @@ func scalarResultMayVary(expr *plan.Expr, stableSequenceReads bool) bool {
 		}
 		functionID, _ := function.DecodeOverloadID(item.F.Func.Obj)
 		read := stableSequenceReads && (functionID == function.CURRVAL || functionID == function.LASTVAL)
-		if !read && (overload.CannotFold() || function.HasExecutionSideEffects(functionID)) {
+		if !read && (overload.CannotFold() || overload.HasRowScopedDiagnostics() || function.HasExecutionSideEffects(functionID)) {
 			return true
 		}
 		for _, arg := range item.F.Args {
@@ -2765,7 +2765,7 @@ func exprMayChangeWhenRepeated(expr *plan.Expr) bool {
 			return true
 		}
 		overload, ok := function.GetFunctionByIdWithoutError(exprImpl.F.Func.Obj)
-		if !ok || overload.CannotFold() {
+		if !ok || overload.CannotFold() || overload.HasRowScopedDiagnostics() {
 			return true
 		}
 		for _, arg := range exprImpl.F.Args {
