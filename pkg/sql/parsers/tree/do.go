@@ -14,16 +14,29 @@
 
 package tree
 
-// Do statement
+// Do evaluates its expressions for their side effects and discards the values.
 type Do struct {
 	statementImpl
-	Exprs []Expr
+	Exprs               []DoExpr
+	HasParameterMarkers bool
+}
+
+type DoExpr struct {
+	Expr   Expr
+	Target *VarExpr
 }
 
 func (node *Do) Format(ctx *FmtCtx) {
 	ctx.WriteString("do ")
-	for _, e := range node.Exprs {
-		e.Format(ctx)
+	for i, item := range node.Exprs {
+		if i != 0 {
+			ctx.WriteString(", ")
+		}
+		if item.Target != nil {
+			item.Target.Format(ctx)
+			ctx.WriteString(" := ")
+		}
+		item.Expr.Format(ctx)
 	}
 }
 
