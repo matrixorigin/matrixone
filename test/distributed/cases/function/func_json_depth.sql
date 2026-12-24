@@ -17,9 +17,10 @@ INSERT INTO t_json_depth VALUES (0, '{"a":[1]}'), (1, 'not-json'), (2, '{"a":{"b
 SELECT id, JSON_DEPTH(doc) FROM t_json_depth ORDER BY id;
 DROP TABLE t_json_depth;
 
--- Invalid document, non-string source, and binary charset are distinct errors.
+-- Invalid document and rejected source domains.
 SELECT JSON_DEPTH('not-json') AS result;
 SELECT JSON_DEPTH(1) AS result;
+SELECT JSON_DEPTH(1.25) AS result;
 SELECT JSON_DEPTH(CAST('1' AS BINARY)) AS result;
 
 -- 100 container levels are accepted (SQL depth 101); 101 are rejected.
@@ -36,6 +37,8 @@ SET @json_depth_input = 42;
 EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = CAST('{"a":[1]}' AS BINARY);
 EXECUTE json_depth_prepared USING @json_depth_input;
+SET @json_depth_input = 43;
+EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = NULL;
 EXECUTE json_depth_prepared USING @json_depth_input;
 SET @json_depth_input = 'not-json';
@@ -45,10 +48,21 @@ EXECUTE json_depth_prepared USING @json_depth_input;
 DEALLOCATE PREPARE json_depth_prepared;
 SET @json_depth_input = NULL;
 
+-- A second predicate can discard a malformed row before JSON_DEPTH retries.
+DROP TABLE IF EXISTS t_json_depth_filter;
+CREATE TABLE t_json_depth_filter (doc VARCHAR(64), gate VARCHAR(64));
+INSERT INTO t_json_depth_filter VALUES ('[1]', '[2]'), ('bad', '1');
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(doc) > 1 AND JSON_DEPTH(gate) > 1;
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(gate) > 1 AND JSON_DEPTH(doc) > 1;
+UPDATE t_json_depth_filter SET gate = '[1]' WHERE doc = 'bad';
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(doc) > 1 AND JSON_DEPTH(gate) > 1;
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(gate) > 1 AND JSON_DEPTH(doc) > 1;
+DROP TABLE t_json_depth_filter;
+
 -- Independent teardown residue check (DROP IF EXISTS alone can hide leftovers).
 DROP TABLE IF EXISTS t_json_depth_teardown;
 CREATE TABLE t_json_depth_teardown (id INT PRIMARY KEY, doc VARCHAR(64));
 INSERT INTO t_json_depth_teardown VALUES (1, '[]');
 SELECT JSON_DEPTH(doc) FROM t_json_depth_teardown;
 DROP TABLE t_json_depth_teardown;
-SELECT COUNT(*) AS residue FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('t_json_depth', 't_json_depth_teardown');
+SELECT COUNT(*) AS residue FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('t_json_depth', 't_json_depth_filter', 't_json_depth_teardown');
