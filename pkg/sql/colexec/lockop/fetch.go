@@ -360,6 +360,9 @@ func fetchFloat32Rows(
 	filterCols []int32) (bool, [][]byte, lock.Granularity) {
 	fn := func(v float32) []byte {
 		parker.Reset()
+		if v == 0 {
+			v = 0
+		}
 		parker.EncodeFloat32(v)
 		return parker.Bytes()
 	}
@@ -387,6 +390,9 @@ func fetchFloat64Rows(
 	filterCols []int32) (bool, [][]byte, lock.Granularity) {
 	fn := func(v float64) []byte {
 		parker.Reset()
+		if v == 0 {
+			v = 0
+		}
 		parker.EncodeFloat64(v)
 		return parker.Bytes()
 	}

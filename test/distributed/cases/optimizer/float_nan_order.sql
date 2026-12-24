@@ -8,13 +8,14 @@ drop database if exists float_nan_order;
 create database float_nan_order;
 use float_nan_order;
 
--- A secondary index stores the DOUBLE primary key inside its encoded hidden
+-- A secondary index stores the leading DOUBLE primary-key part inside its encoded hidden
 -- key. The index remains a valid access path, but that encoding must not
 -- replace the logical float sort or drive an early LIMIT.
 create table t_double_order (
-  k double primary key,
+  k double,
   tenant int,
   id int,
+  primary key(k,id),
   key idx_tenant(tenant)
 );
 insert into t_double_order values

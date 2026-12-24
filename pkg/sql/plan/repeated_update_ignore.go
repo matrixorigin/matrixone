@@ -21,34 +21,34 @@ import (
 )
 
 type repeatedUniqueLookup struct {
-	index    *planpb.IndexDef
-	primary  bool
-	original int
-	current  int
-	proposed int
-	lockKey  int
-	hit      int
-	ref      *planpb.ObjectRef
-	table    *planpb.TableDef
+	index     *planpb.IndexDef
+	primary   bool
+	countHits bool
+	original  int
+	current   int
+	proposed  int
+	hit       int
+	ref       *planpb.ObjectRef
+	table     *planpb.TableDef
 }
 
-// repeatedPrimaryKey returns the stored primary-key value and its identity
-// representation. FLOAT/DOUBLE identity follows the existing duplicate check.
+// Share the typed admission key between the owner ledger, lock and probe.
+// Only the join needs the serialized identity for a scalar floating key.
 func repeatedPrimaryKey(
 	builder *QueryBuilder, table *planpb.TableDef, input []*planpb.Expr, positions []int, original bool,
-) (*planpb.Expr, *planpb.Expr, error) {
+) (*planpb.Expr, error) {
 	if table.Pkey == nil {
-		return nil, nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary key")
+		return nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary key")
 	}
 	pkPos, _ := getPkPos(table, false)
 	if pkPos < 0 || pkPos >= len(table.Cols) {
-		return nil, nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary key")
+		return nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary key")
 	}
 	var raw *planpb.Expr
 	if table.Pkey.PkeyColName != catalog.CPrimaryKeyColName || original {
 		pos := positions[pkPos]
 		if pos < 0 || pos >= len(input) {
-			return nil, nil, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE primary key")
+			return nil, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE primary key")
 		}
 		raw = DeepCopyExpr(input[pos])
 	} else {
@@ -56,18 +56,17 @@ func repeatedPrimaryKey(
 		for i, name := range table.Pkey.Names {
 			col, ok := table.Name2ColIndex[name]
 			if !ok || col < 0 || int(col) >= len(positions) || positions[col] < 0 || positions[col] >= len(input) {
-				return nil, nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary-key column")
+				return nil, moerr.NewInternalErrorNoCtx("missing repeated UPDATE primary-key column")
 			}
 			parts[i] = DeepCopyExpr(input[positions[col]])
 		}
 		var err error
 		raw, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", parts)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	identity, err := bindPrimaryKeyIdentityExpr(builder, DeepCopyExpr(raw), raw.Typ)
-	return raw, identity, err
+	return constraintKey(table, table.Pkey.Names, raw), nil
 }
 
 func appendRepeatedPrimaryLookup(
@@ -86,16 +85,18 @@ func appendRepeatedPrimaryLookup(
 	scan := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, Stats: &planpb.Stats{}, ObjRef: target.objRef, TableDef: table, ProjectList: scanProject}
 	scanID := builder.appendNode(scan, bindCtx)
 	left := &planpb.Expr{Typ: table.Cols[pkPos].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: int32(pkPos), Name: table.Cols[pkPos].Name}}}
-	left, err := bindPrimaryKeyIdentityExpr(builder, left, left.Typ)
-	if err != nil {
-		return -1, err
-	}
+	left = constraintKey(table, table.Pkey.Names, left)
 	input := builder.qry.Nodes[last].ProjectList
 	if keyPos < 0 || keyPos >= len(input) {
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE primary proposal")
 	}
 	right := &planpb.Expr{Typ: input[keyPos].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: int32(keyPos)}}}
-	cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*planpb.Expr{left, right})
+	// A packed build must advertise its normalization so HashBuild publishes
+	// both physical encodings for a zero-bearing tuple.
+	if len(table.Pkey.Names) > 1 {
+		right = constraintKey(table, table.Pkey.Names, right)
+	}
+	cond, err := bindStoredKeyEquality(builder, left, right, left.Typ)
 	if err != nil {
 		return -1, err
 	}
@@ -105,11 +106,12 @@ func appendRepeatedPrimaryLookup(
 		NodeType: planpb.Node_JOIN, Children: []int32{scanID, last}, JoinType: planpb.Node_RIGHT,
 		IsRightJoin: true, OnList: []*planpb.Expr{cond}, ProjectList: project,
 	}
-	if left.GetCol() != nil {
+	probeKey, source, filterRows := storageFilterInputs(cond.GetF().Args[0], cond.GetF().Args[1])
+	if probeKey.GetCol() != nil {
 		tag := builder.genNewMsgTag()
-		buildKey := &planpb.Expr{Typ: cond.GetF().Args[1].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
+		buildKey := &planpb.Expr{Typ: source.Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
 		probe, build, ok := builder.makeExactRuntimeFilterPair(tag, false,
-			GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), scan.Stats.TableCnt), left, buildKey, false)
+			GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), scan.Stats.TableCnt), probeKey, buildKey, filterRows)
 		if ok {
 			scan.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{probe}
 			scan.Stats.ForceOneCN = true
@@ -146,9 +148,47 @@ func repeatedIndexKey(
 		}
 	}
 	if len(parts) == 1 {
-		return parts[0], nil
+		return constraintKey(table, index.Parts, parts[0]), nil
 	}
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", parts)
+	key, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", parts)
+	if err != nil {
+		return nil, err
+	}
+	return constraintKey(table, index.Parts, key), nil
+}
+
+// A legacy snapshot can contain several physical encodings of the same
+// floating key. Collapse each lookup before the next join so that each RowID
+// still contributes exactly one decision, even with multiple UNIQUE indexes.
+func countRepeatedLookupHits(builder *QueryBuilder, bindCtx *BindContext, last int32, rowID, hit int) (int32, error) {
+	input := getProjectionByLastNode(builder, last)
+	project := make([]*planpb.Expr, hit+1)
+	aggs := make([]*planpb.Expr, 0, hit)
+	for i, col := range input[:hit+1] {
+		if i == rowID {
+			project[i] = GetColExpr(col.Typ, -1, 0)
+			continue
+		}
+		name := "_first_row"
+		if i == hit {
+			// A RIGHT JOIN miss has a NULL snapshot RowID.
+			name = "count"
+			col.Typ.NotNullable = false
+		}
+		agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), name, []*planpb.Expr{col})
+		if err != nil {
+			return -1, err
+		}
+		if i != hit {
+			agg.Typ = col.Typ
+		}
+		aggs = append(aggs, agg)
+		project[i] = GetColExpr(agg.Typ, -2, int32(len(aggs)))
+	}
+	return builder.appendNode(&planpb.Node{
+		NodeType: planpb.Node_AGG, Children: []int32{last}, GroupBy: []*planpb.Expr{input[rowID]},
+		AggList: aggs, ProjectList: project, SpillMem: builder.aggSpillMem,
+	}, bindCtx), nil
 }
 
 // appendRepeatedIndexAdmission adds candidate-driven snapshot lookups and
@@ -193,26 +233,26 @@ func appendRepeatedIndexAdmission(
 		}
 	}
 	if primaryChanged {
-		lookup := repeatedUniqueLookup{primary: true, ref: target.objRef, table: table, original: len(projection)}
-		_, key, err := repeatedPrimaryKey(builder, table, input, original, true)
+		lookup := repeatedUniqueLookup{
+			primary: true, countHits: hasFloatPart(table, table.Pkey.Names), original: len(projection),
+		}
+		key, err := repeatedPrimaryKey(builder, table, input, original, true)
 		if err != nil {
 			return -1, nil, err
 		}
 		projection = append(projection, key)
 		lookup.current = len(projection)
-		_, key, err = repeatedPrimaryKey(builder, table, input, current, false)
+		key, err = repeatedPrimaryKey(builder, table, input, current, false)
 		if err != nil {
 			return -1, nil, err
 		}
 		projection = append(projection, key)
 		lookup.proposed = len(projection)
-		raw, key, err := repeatedPrimaryKey(builder, table, input, proposed, false)
+		key, err = repeatedPrimaryKey(builder, table, input, proposed, false)
 		if err != nil {
 			return -1, nil, err
 		}
 		projection = append(projection, key)
-		lookup.lockKey = len(projection)
-		projection = append(projection, raw)
 		lookups = append(lookups, lookup)
 	}
 	for _, index := range table.Indexes {
@@ -232,7 +272,7 @@ func appendRepeatedIndexAdmission(
 		if len(index.Parts) == 0 {
 			return -1, nil, moerr.NewInternalErrorNoCtx("empty repeated UPDATE unique key")
 		}
-		lookup := repeatedUniqueLookup{index: index, original: len(projection)}
+		lookup := repeatedUniqueLookup{index: index, countHits: hasFloatPart(table, index.Parts), original: len(projection)}
 		key, err := repeatedIndexKey(builder, table, index, input, original)
 		if err != nil {
 			return -1, nil, err
@@ -279,6 +319,12 @@ func appendRepeatedIndexAdmission(
 		if err != nil {
 			return -1, nil, err
 		}
+		if lookup.countHits {
+			last, err = countRepeatedLookupHits(builder, bindCtx, last, target.rowIdPos, lookup.hit)
+			if err != nil {
+				return -1, nil, err
+			}
+		}
 	}
 
 	pkPos, pkType := getPkPos(table, false)
@@ -286,8 +332,8 @@ func appendRepeatedIndexAdmission(
 	for _, lookup := range lookups {
 		if lookup.primary {
 			locks = append(locks, &planpb.LockTarget{
-				TableId: table.TblId, PrimaryColIdxInBat: int32(lookup.lockKey),
-				PrimaryColTyp: projection[lookup.lockKey].Typ, RefreshTsIdxInBat: -1,
+				TableId: table.TblId, PrimaryColIdxInBat: int32(lookup.proposed),
+				PrimaryColTyp: projection[lookup.proposed].Typ, RefreshTsIdxInBat: -1,
 			})
 			continue
 		}
@@ -305,14 +351,16 @@ func appendRepeatedIndexAdmission(
 	projection = getProjectionByLastNode(builder, last)
 	keys := make([]planpb.UpdateUniqueKey, len(lookups))
 	for i, lookup := range lookups {
-		hit, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*planpb.Expr{DeepCopyExpr(projection[lookup.hit])})
-		if err != nil {
-			return -1, nil, err
+		if !lookup.countHits {
+			hit, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*planpb.Expr{projection[lookup.hit]})
+			if err != nil {
+				return -1, nil, err
+			}
+			projection[lookup.hit] = hit
 		}
 		keys[i] = planpb.UpdateUniqueKey{
-			Original: int32(lookup.original), Current: int32(lookup.current), Proposed: int32(lookup.proposed), SnapshotHit: int32(len(projection)),
+			Original: int32(lookup.original), Current: int32(lookup.current), Proposed: int32(lookup.proposed), SnapshotHit: int32(lookup.hit),
 		}
-		projection = append(projection, hit)
 	}
 	last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: projection}, bindCtx)
 	return last, keys, nil
