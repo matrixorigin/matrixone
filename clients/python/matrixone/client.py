@@ -2387,34 +2387,28 @@ class Client(BaseMatrixOneClient):
             ], primary_key='id')
         """
 
+        from .vector_manager import VectorManager
+
+        statements = []
+        names = set()
+        for definition in indexes or ():
+            name, column, kind = definition["name"], definition["column"], definition["type"]
+            if column not in columns or name in names:
+                raise ValueError(f"Unknown column or duplicate index: {column}, {name}")
+            names.add(name)
+            params = definition.get("params", {})
+            if kind == "hnsw":
+                setup = [VectorManager._build_enable_hnsw_sql()]
+                sql = VectorManager._build_create_hnsw_sql(table_name, name, column, **params)
+            elif kind == "ivfflat":
+                setup, sql = VectorManager._build_create_ivf_sql(table_name, name, column, **params)
+            else:
+                raise ValueError(f"Unsupported index type: {kind}")
+            statements.extend([*setup, sql])
+
         self.create_table(table_name, columns, **kwargs)
-
-        # Create indexes if specified
-        if indexes:
-            for index_def in indexes:
-                index_name = index_def["name"]
-                column_name = index_def["column"]
-                index_type = index_def["type"]
-                params = index_def.get("params", {})
-
-                # Convert index type and enable indexing
-                if index_type == "hnsw":
-                    # Enable HNSW indexing
-                    self.vector_index.enable_hnsw()
-                elif index_type == "ivfflat":
-                    # Enable IVF indexing
-                    self.vector_index.enable_ivf()
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
-                # Create the index using separated APIs
-                if index_type == "ivfflat":
-                    self.vector_index.create_ivf(table_name=table_name, name=index_name, column=column_name, **params)
-                elif index_type == "hnsw":
-                    self.vector_index.create_hnsw(table_name=table_name, name=index_name, column=column_name, **params)
-                else:
-                    raise ValueError(f"Unsupported index type: {index_type}")
-
+        for sql in statements:
+            self.execute(sql)
         return self
 
     def create_table_orm(self, table_name: str, *columns, **kwargs) -> "Client":

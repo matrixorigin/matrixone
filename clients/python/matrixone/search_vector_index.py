@@ -550,7 +550,7 @@ class PineconeCompatibleIndex:
         results = self.client.vector_ops.similarity_search(
             self.table_name,
             vector_column=sql_identifier(self.vector_column, force=True),
-            query_vector=vector,
+            query_vector=self._numeric_vector(vector, index_info.get('dimensions')),
             distance_type=self._distance_type(index_info),
             limit=top_k,
             select_columns=projection,
@@ -598,7 +598,7 @@ class PineconeCompatibleIndex:
         results = await self.client.vector_ops.similarity_search(
             self.table_name,
             vector_column=sql_identifier(self.vector_column, force=True),
-            query_vector=vector,
+            query_vector=self._numeric_vector(vector, index_info.get('dimensions')),
             distance_type=self._distance_type(index_info),
             limit=top_k,
             select_columns=projection,
