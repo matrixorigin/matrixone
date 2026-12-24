@@ -279,6 +279,15 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// Otherwise the parser shifts an implicit alias (SELECT x member FROM t)
+	// as the start of the MEMBER [OF] (...) predicate.
+	if typ == MEMBER {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next != OF && next != '(' {
+			typ = ID
+		}
+	}
+
 	// LOCKED remains a valid identifier outside this contextual suffix.
 	if typ == UPDATE && l.lastToken == FOR {
 		snapshot := *l.scanner

@@ -795,6 +795,7 @@ func sqlTaskInt64(v any) int64 {
 %type <parenTableExpr> table_subquery
 %type <str> inner_join straight_join outer_join natural_join apply_type dedup_join
 %type <funcType> func_type_opt
+%type <str> generic_function_name
 %type <funcExpr> function_call_generic
 %type <funcExpr> function_call_keyword
 %type <funcExpr> function_call_nonkeyword
@@ -980,6 +981,7 @@ func sqlTaskInt64(v any) int64 {
 %left <str> RETURNING
 %token <str> ARRAY
 %token <str> SERIAL
+%left <str> MEMBER
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -13205,8 +13207,12 @@ std_dev_pop:
 |   STDDEV
 |   STDDEV_POP
 
+generic_function_name:
+    ID
+|   MEMBER
+
 function_call_generic:
-    ID '(' expression_list_opt ')'
+    generic_function_name '(' expression_list_opt ')'
     {
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -13908,6 +13914,10 @@ predicate:
     {
         $$ = tree.NewComparisonExpr(tree.NOT_IN, $1, $4)
     }
+|   bit_expr MEMBER opt_of '(' simple_expr ')' %prec IN
+    {
+        $$ = tree.NewComparisonExpr(tree.MEMBER_OF, $1, $5)
+    }
 |   bit_expr LIKE simple_expr like_escape_opt
     {
         $$ = tree.NewComparisonExprWithEscape(tree.LIKE, $1, $3, $4)
@@ -13950,6 +13960,10 @@ like_escape_opt:
     {
         $$ = $2
     }
+
+opt_of:
+    /* EMPTY */
+|   OF
 
 col_tuple:
     tuple_expression
@@ -15497,6 +15511,7 @@ non_reserved_keyword:
 |   MEDIUMINT
 |   MEDIUMTEXT
 |   MEMORY
+|   MEMBER
 |   METADATA
 |   MODE
 |   MULTILINESTRING
