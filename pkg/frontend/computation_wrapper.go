@@ -1787,39 +1787,9 @@ func initExecuteStmtParamWithResolverInSession(
 		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
-				// Prepare-time compiles are cached and must not retain a statement-owned trace.
-				// The execution path attaches the current wrapper trace after cache retrieval.
-				comp, err := createCompile(
-					execCtx,
-					executionSes,
-					cwft.proc,
-					prepareStmt.defaultDatabase,
-					true,
-					originSQL,
-					originSQL,
-					&prepareStmt.schedulingSQLMode,
-					prepareStmt.PrepareStmt,
-					preparePlan.Plan,
-					&prepareStmt.Ts,
-					cwft.planGenerationReused,
-					owner.GetOutputCallback(execCtx),
-					true,
-					nil,
-					nil,
-					groupConcatMaxLenFloor,
-					nil,
-					&prepareStmt.legacyRadixBinding,
-				)
+				comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
 				if err != nil {
-					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
-						return nil, nil, nil, "", false, err
-					}
-				}
-				// do not save ap query now()
-				if comp != nil && !comp.IsTpQuery() {
-					comp.SetIsPrepare(false)
-					comp.Release()
-					comp = nil
+					return nil, nil, nil, "", false, err
 				}
 				prepareStmt.compile = comp
 			}
@@ -3151,6 +3121,55 @@ func (cwft *TxnComputationWrapper) markUnscopedPlanRebuilt() {
 	if ses, ok := cwft.ses.(*Session); ok && cwft.cachedPlanSQL != "" {
 		ses.invalidateCachedPlanGeneration(cwft.cachedPlanSQL, cwft.cachedPlanIndex, cwft.cachedPlanGeneration)
 	}
+}
+
+// newPreparedCompile builds the compile a prepared statement caches across
+// executions, or nil for a statement that is not a TP query.
+func newPreparedCompile(
+	execCtx *ExecCtx,
+	owner *Session,
+	executionSes FeSession,
+	cwft *TxnComputationWrapper,
+	prepareStmt *PrepareStmt,
+	preparePlan *plan.Prepare,
+	originSQL string,
+	groupConcatMaxLenFloor uint64,
+) (*compile.Compile, error) {
+	// Prepare-time compiles are cached and must not retain a statement-owned trace.
+	// The execution path attaches the current wrapper trace after cache retrieval.
+	comp, err := createCompile(
+		execCtx,
+		executionSes,
+		cwft.proc,
+		prepareStmt.defaultDatabase,
+		true,
+		originSQL,
+		originSQL,
+		&prepareStmt.schedulingSQLMode,
+		prepareStmt.PrepareStmt,
+		preparePlan.Plan,
+		&prepareStmt.Ts,
+		cwft.planGenerationReused,
+		owner.GetOutputCallback(execCtx),
+		true,
+		nil,
+		nil,
+		groupConcatMaxLenFloor,
+		nil,
+		&prepareStmt.legacyRadixBinding,
+	)
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
+			return nil, err
+		}
+	}
+	// do not save ap query now()
+	if comp != nil && !comp.IsTpQuery() {
+		comp.SetIsPrepare(false)
+		comp.Release()
+		comp = nil
+	}
+	return comp, nil
 }
 
 func createCompile(
