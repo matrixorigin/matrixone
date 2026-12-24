@@ -35,7 +35,7 @@ drop snapshot if exists sn2;
 drop snapshot if exists sn1;
 -- @session
 
-drop account if exists acc1;
+drop account if exists acc01;
 
 drop snapshot if exists sn1;
 create snapshot sn1 for table db1 tbl1;
@@ -78,7 +78,7 @@ drop snapshot if exists sn2;
 drop snapshot if exists sn1;
 -- @session
 
-drop account if exists acc1;
+drop account if exists acc01;
 
 create snapshot sn1 for account;
 create snapshot sn1 for account;
@@ -108,7 +108,7 @@ show snapshots;
 drop snapshot if exists sn1;
 -- @session
 
-drop account if exists acc1;
+drop account if exists acc01;
 
 drop account if exists acc02;
 create account acc02 admin_name = 'test_account' identified by '111';

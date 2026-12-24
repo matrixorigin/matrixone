@@ -566,7 +566,8 @@ func scatterFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out int)
 }
 
 // scatterNullsByMask marks the rows of v from out on that mask leaves
-// unselected, a run at a time, and the selected rows whose value in w is NULL.
+// unselected, a word of the mask at a time, and the selected rows whose value
+// in w is NULL.
 func scatterNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 	words := (rows + 63) / 64
 	mr := newMaskReader(mask)
@@ -580,15 +581,9 @@ func scatterNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 		if i == words-1 && rows%64 != 0 {
 			valid >>= uint(64 - rows%64)
 		}
-		// Runs of unselected rows.
-		for u := ^word & valid; u != 0; {
-			start := bits.TrailingZeros64(u)
-			n := bits.TrailingZeros64(^(u >> uint(start)))
-			v.nsp.AddRange(uint64(out+64*i+start), uint64(out+64*i+start+n))
-			if start+n == 64 {
-				break
-			}
-			u &= ^uint64(0) << uint(start+n)
+		// The unselected rows of this word, placed at rows out+64*i on.
+		if u := ^word & valid; u != 0 {
+			markUnselectedWord(v, u, out+64*i, out+rows)
 		}
 	}
 	if w.IsConst() || w.nsp.IsEmpty() {
@@ -601,6 +596,22 @@ func scatterNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 		}
 		in++
 	})
+}
+
+// markUnselectedWord sets the rows at and after row of v whose bits are set in
+// u. It grows v's null bitmap to end rows first, as Nulls.AddRange would.
+func markUnselectedWord(v *Vector, u uint64, row, end int) {
+	nulls := v.nsp.GetBitmap()
+	if err := nulls.TryExpandWithSize(end); err != nil {
+		panic(err) // as Nulls.AddRange does
+	}
+	dst, shift := row/64, uint(row%64)
+	nulls.OrWord(dst, u<<shift)
+	if shift != 0 {
+		if hi := u >> (64 - shift); hi != 0 {
+			nulls.OrWord(dst+1, hi)
+		}
+	}
 }
 
 // scatterRowsByMask is ScatterByMask a row at a time, for variable-length

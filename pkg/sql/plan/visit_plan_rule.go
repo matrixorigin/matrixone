@@ -5402,6 +5402,9 @@ func preserveReboundFunctionMetadata(original, rebound *plan.Function) {
 	}
 	rebound.AggConfig = DeepCopyAggregateConfig(original.AggConfig)
 	if original.Func != nil && rebound.Func != nil {
+		if plan.IsGuardedLiteralCase(original) && rebound.Func.GetObjName() == "case" && len(rebound.Args) == 2 {
+			rebound.Func.Obj = original.Func.Obj
+		}
 		// DISTINCT is encoded in the high bit of the function object ID, not in
 		// the aggregate config. Binding from a name recreates only the base
 		// overload, so keep this semantic flag when a prepared expression is

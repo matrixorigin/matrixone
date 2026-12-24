@@ -656,7 +656,17 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 		return
 	}
 	if node.IsRightJoin {
-		if node.Stats.HashmapStats.HashmapSize < threshHoldForRightJoinShuffle {
+		rows := node.Stats.HashmapStats.HashmapSize
+		if node.JoinType == plan.Node_SEMI || node.JoinType == plan.Node_ANTI {
+			// A non-shuffled right semi/anti join gathers the entire probe.
+			// Few-key estimates can compound across INNER joins (TPC-H Q21).
+			// Use the pre-bound build estimate only for shuffle admission.
+			build := builder.qry.Nodes[buildChild]
+			if build.NodeType == plan.Node_JOIN && build.JoinType == plan.Node_INNER {
+				rows = max(rows, builder.capacityRows[build])
+			}
+		}
+		if rows < threshHoldForRightJoinShuffle {
 			return
 		}
 	} else {

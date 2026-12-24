@@ -1113,6 +1113,11 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 						if !builder.subqueryPredicatePlanningDisabled() {
 							node.OnList = unwrapIsTrueFromMarkJoinEqualities(node.OnList, leftTags, rightTags, markTag)
 						}
+						// NOT EXISTS reads the mark through IS TRUE, where UNKNOWN
+						// is no match; NOT IN and <op> ALL read the bare mark.
+						if isMarkColumn(fExpr.Args[0], node.BindingTags[0]) {
+							builder.markNullAwareAnti(node)
+						}
 						node.BindingTags = nil
 						break
 					}
@@ -1424,6 +1429,31 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			fmt.Sprintf("pushdownFilters:after (nodeID: %d, no change, cantPushdown: %d)", nodeID, len(cantPushdown)))
 	}
 	return nodeID, cantPushdown
+}
+
+// markNullAwareAnti marks an ANTI join made from the bare mark of NOT IN or
+// <op> ALL as null-aware: NOT mark is TRUE only when the comparison is FALSE
+// for every row of the list, so an UNKNOWN comparison must count as a match,
+// where a plain ANTI join counts it as no match. Declared NOT NULL types do
+// not show the NULLs of MAX() over an empty set, of an outer join, of a set
+// operation's branch or of a nested mark, so both operands are taken as
+// possibly NULL. The marked joins run as loop joins, as they do without the
+// mark, and reuse the UNKNOWN tracking the loop join already does: no extra
+// scan or pass.
+//
+// Only an uncorrelated join without an equality is marked. NOT IN, whose
+// equality makes a hash join, and correlated forms, whose correlation must
+// stay "UNKNOWN is no match", keep the plain ANTI join for now. A comparison
+// that reads only the list (a constant on the left) is pushed into the list
+// as a filter before the join runs and keeps main's answer (#35955).
+func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node) {
+	if len(node.OnList) != 1 {
+		return
+	}
+	if fn := node.OnList[0].GetF(); fn != nil && IsEqualFunc(fn.Func.GetObj()) {
+		return
+	}
+	node.NullAwareOuter, node.NullAwareList = true, true
 }
 
 func isMarkColumn(expr *plan.Expr, markTag int32) bool {
