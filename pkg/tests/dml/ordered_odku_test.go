@@ -206,6 +206,9 @@ func TestODKUSystematicSQL(t *testing.T) {
 					client, err := dd.Conn(ctx)
 					require.NoError(t, err)
 					defer client.Close()
+					// UPDATE counts matched rows by default; these assertions cover changed rows.
+					_, err = client.ExecContext(ctx, "set session mo_update_changed_rows = 1")
+					require.NoError(t, err)
 					noop := int64(0)
 					if foundRows {
 						noop = 1
