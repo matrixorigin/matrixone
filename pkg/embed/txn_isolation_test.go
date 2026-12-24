@@ -22,9 +22,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -272,6 +275,120 @@ func TestSetTransactionIsolationSnapshot(t *testing.T) {
 			exec(t, fresh, "start transaction")
 			defer exec(t, fresh, "rollback")
 			snapshot(t, fresh, 0, 1, true)
+		})
+
+		t.Run("mixed unsupported isolation rejects without partial state", func(t *testing.T) {
+			defer exec(t, reader, "rollback",
+				"set session transaction isolation level repeatable read, read write",
+				"set global transaction isolation level repeatable read, read write")
+			assertNotSupported := func(t *testing.T, stmt string, err error, want string) {
+				t.Helper()
+				var sqlErr *mysql.MySQLError
+				if assert.ErrorAs(t, err, &sqlErr, stmt) {
+					assert.Equal(t, moerr.ErrNotSupported, sqlErr.Number, stmt)
+					assert.Equal(t, "HY000", string(sqlErr.SQLState[:]), stmt)
+					assert.Contains(t, sqlErr.Message, want, stmt)
+				}
+			}
+			assertVar := func(t *testing.T, conn *sql.Conn, stmt, want string) {
+				t.Helper()
+				var got string
+				if assert.NoError(t, conn.QueryRowContext(ctx, stmt).Scan(&got), stmt) {
+					assert.Equal(t, want, got, stmt)
+				}
+			}
+
+			t.Run("one-shot", func(t *testing.T) {
+				defer exec(t, reader, "rollback")
+				exec(t, reader, "set session transaction isolation level read committed, read write")
+				for _, tc := range []struct{ stmt, want string }{
+					{"set transaction isolation level serializable, read only", "isolation level serializable"},
+					{"set transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+				} {
+					_, err := reader.ExecContext(ctx, tc.stmt)
+					assertNotSupported(t, tc.stmt, err, tc.want)
+				}
+				exec(t, writer, "update txn_isolation_probe.items set n = 0 where id = 1")
+				exec(t, reader, "start transaction")
+				_, err := reader.ExecContext(ctx, "update txn_isolation_probe.items set n = 5 where id = 1")
+				assert.NoError(t, err, "transaction after rejected one-shot must stay read-write")
+				exec(t, reader, "rollback", "start transaction")
+				snapshot(t, reader, 0, 1, false)
+				exec(t, reader, "rollback")
+			})
+
+			t.Run("valid mixed control", func(t *testing.T) {
+				defer exec(t, reader, "rollback")
+				exec(t, reader, "set session transaction isolation level read committed, read write")
+				exec(t, writer, "update txn_isolation_probe.items set n = 0 where id = 1")
+				exec(t, reader, "set transaction isolation level repeatable read, read only", "start transaction")
+				const blockedWrite = "update txn_isolation_probe.items set n = 99 where id = 1"
+				_, err := reader.ExecContext(ctx, blockedWrite)
+				requireReadOnlySQLError(t, blockedWrite, err, 1792, "25006")
+				snapshot(t, reader, 0, 1, true)
+				exec(t, reader, "rollback")
+			})
+
+			t.Run("session", func(t *testing.T) {
+				defer exec(t, reader, "rollback",
+					"set session transaction isolation level read committed, read write")
+				exec(t, reader, "set session transaction isolation level read committed, read write")
+				for _, tc := range []struct{ stmt, want string }{
+					{"set session transaction isolation level serializable, read only", "isolation level serializable"},
+					{"set session transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+				} {
+					_, err := reader.ExecContext(ctx, tc.stmt)
+					assertNotSupported(t, tc.stmt, err, tc.want)
+				}
+				assertVar(t, reader, "select @@session.transaction_isolation", "READ-COMMITTED")
+				assertVar(t, reader, "select @@session.transaction_read_only", "0")
+				exec(t, writer, "update txn_isolation_probe.items set n = 0 where id = 1")
+				exec(t, reader, "start transaction")
+				_, err := reader.ExecContext(ctx, "update txn_isolation_probe.items set n = 7 where id = 1")
+				assert.NoError(t, err, "session after rejected SET SESSION must stay read-write")
+				exec(t, reader, "rollback", "start transaction")
+				snapshot(t, reader, 0, 1, false)
+				exec(t, reader, "rollback")
+			})
+
+			t.Run("global", func(t *testing.T) {
+				defer exec(t, reader, "rollback",
+					"set global transaction isolation level read committed, read write")
+				exec(t, reader,
+					"set session transaction isolation level read committed, read write",
+					"set global transaction isolation level read committed, read write")
+				for _, tc := range []struct{ stmt, want string }{
+					{"set global transaction isolation level serializable, read only", "isolation level serializable"},
+					{"set global transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+				} {
+					_, err := reader.ExecContext(ctx, tc.stmt)
+					assertNotSupported(t, tc.stmt, err, tc.want)
+				}
+				assertVar(t, reader, "select @@global.transaction_isolation", "READ-COMMITTED")
+				assertVar(t, reader, "select @@global.transaction_read_only", "0")
+				fresh, err := db.Conn(ctx)
+				require.NoError(t, err)
+				defer fresh.Close()
+				assertVar(t, fresh, "select @@session.transaction_isolation", "READ-COMMITTED")
+				assertVar(t, fresh, "select @@session.transaction_read_only", "0")
+				exec(t, writer, "update txn_isolation_probe.items set n = 0 where id = 1")
+				exec(t, fresh, "start transaction")
+				_, err = fresh.ExecContext(ctx, "update txn_isolation_probe.items set n = 8 where id = 1")
+				assert.NoError(t, err, "new session after rejected SET GLOBAL must stay read-write")
+				exec(t, fresh, "rollback", "start transaction")
+				snapshot(t, fresh, 0, 1, false)
+				exec(t, fresh, "rollback")
+			})
+
+			t.Run("legacy duplicate-isolation control", func(t *testing.T) {
+				defer exec(t, reader, "set global transaction read write")
+				exec(t, reader,
+					"set session transaction isolation level read committed, read write",
+					"set global transaction isolation level read committed, read write",
+					"set global transaction isolation level read committed, read write, isolation level serializable, read only")
+				check(t, reader, "select @@global.transaction_isolation", "READ-COMMITTED")
+				check(t, reader, "select @@global.transaction_read_only", "1")
+			})
 		})
 	})
 }

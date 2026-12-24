@@ -18,14 +18,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/prashantv/gostub"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -326,4 +331,192 @@ func TestSetTransactionIsolationAliasOrdering(t *testing.T) {
 	require.False(t, th.hasPendingCharacteristics())
 	_, readOnly := th.readOnlyMode()
 	require.True(t, readOnly)
+}
+
+func TestSetTransactionUnsupportedMixedCharacteristics(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 89)
+	th := ses.GetTxnHandler()
+
+	ctrl := gomock.NewController(t)
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	bgPersistCalls := 0
+	bh.EXPECT().ClearExecResultSet().AnyTimes()
+	bh.EXPECT().GetExecResultSet().Return(nil).AnyTimes()
+	bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, stmt string) error {
+		if strings.Contains(stmt, "mo_mysql_compatibility_mode") {
+			bgPersistCalls++
+		}
+		return nil
+	}).AnyTimes()
+	bh.EXPECT().Close().AnyTimes()
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	defer stub.Reset()
+
+	assertNotSupported := func(t *testing.T, sql string, err error, wantLevel string) {
+		t.Helper()
+		if assert.Error(t, err, sql) {
+			assert.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%s: got %v", sql, err)
+			assert.ErrorContains(t, err, wantLevel, sql)
+		}
+	}
+	assertPending := func(t *testing.T, wantIso tree.IsolationLevelType, wantMode tree.AccessModeType) {
+		t.Helper()
+		th.mu.Lock()
+		gotIso, gotMode := th.nextTxnIsolation, th.nextAccessMode
+		th.mu.Unlock()
+		assert.Equal(t, wantIso, gotIso)
+		assert.Equal(t, wantMode, gotMode)
+	}
+
+	scalarSQL(t, ses, wire, "set session transaction isolation level read committed, read write")
+	globalIsoBefore, err := ses.GetGlobalSysVar("transaction_isolation")
+	require.NoError(t, err)
+	globalROBefore, err := ses.GetGlobalSysVar("transaction_read_only")
+	require.NoError(t, err)
+
+	t.Run("one-shot rejects unsupported mixed lists without changing pending state", func(t *testing.T) {
+		for _, tc := range []struct{ sql, want string }{
+			{"set transaction isolation level serializable", "isolation level serializable"},
+			{"set transaction isolation level read uncommitted", "isolation level read uncommitted"},
+			{"set transaction isolation level serializable, read only", "isolation level serializable"},
+			{"set transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+			{"set transaction read write, read only, isolation level serializable", "isolation level serializable"},
+		} {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(tc.sql))
+			assertNotSupported(t, tc.sql, err, tc.want)
+			assertPending(t, tree.ISOLATION_LEVEL_NONE, tree.ACCESS_MODE_NONE)
+			assert.False(t, th.hasPendingCharacteristics(), tc.sql)
+		}
+		// Unknown isolation enum is also rejected before publishing access mode.
+		err := setTransactionCharacteristics(ses, &ExecCtx{reqCtx: t.Context(), ses: ses}, &tree.SetTransaction{
+			CharacterList: []*tree.TransactionCharacteristic{
+				{IsLevel: true, Isolation: tree.IsolationLevelType(99)},
+				{IsLevel: false, Access: tree.ACCESS_MODE_READ_ONLY},
+			},
+		})
+		assertNotSupported(t, "unknown isolation enum", err, "isolation level unknown")
+		assertPending(t, tree.ISOLATION_LEVEL_NONE, tree.ACCESS_MODE_NONE)
+
+		scalarSQL(t, ses, wire, "start transaction")
+		active, readOnly := th.readOnlyMode()
+		assert.True(t, active)
+		assert.False(t, readOnly)
+		scalarSQL(t, ses, wire, "rollback")
+
+		// Pre-existing pending characteristics stay intact after rejection.
+		scalarSQL(t, ses, wire, "set transaction isolation level repeatable read, read write")
+		assertPending(t, tree.ISOLATION_LEVEL_REPEATABLE_READ, tree.ACCESS_MODE_READ_WRITE)
+		for _, tc := range []struct{ sql, want string }{
+			{"set transaction isolation level serializable, read only", "isolation level serializable"},
+			{"set transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+		} {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(tc.sql))
+			assertNotSupported(t, tc.sql, err, tc.want)
+			assertPending(t, tree.ISOLATION_LEVEL_REPEATABLE_READ, tree.ACCESS_MODE_READ_WRITE)
+		}
+		scalarSQL(t, ses, wire, "start transaction")
+		active, readOnly = th.readOnlyMode()
+		assert.True(t, active)
+		assert.False(t, readOnly)
+		scalarSQL(t, ses, wire, "rollback")
+	})
+
+	t.Run("session rejects unsupported mixed lists without mutating session defaults", func(t *testing.T) {
+		defer scalarSQL(t, ses, wire, "set session transaction isolation level read committed, read write")
+		freshSes, freshWire := newScalarSQLTestSession(t, 90)
+		require.False(t, freshSes.isolationExplicit.Load())
+		for _, tc := range []struct{ sql, want string }{
+			{"set session transaction isolation level serializable, read only", "isolation level serializable"},
+			{"set session transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+		} {
+			_, err := scalarSQLRequest(t, freshSes, freshWire, COM_QUERY, []byte(tc.sql))
+			assertNotSupported(t, tc.sql, err, tc.want)
+			assert.False(t, freshSes.isolationExplicit.Load(), tc.sql)
+			gotIso, err := freshSes.GetSessionSysVar("transaction_isolation")
+			require.NoError(t, err)
+			assert.Equal(t, "REPEATABLE-READ", gotIso, tc.sql)
+			gotRO, err := freshSes.GetSessionSysVar("transaction_read_only")
+			require.NoError(t, err)
+			assert.Equal(t, int64(0), gotRO, tc.sql)
+		}
+
+		for _, tc := range []struct{ sql, want string }{
+			{"set session transaction isolation level serializable, read only", "isolation level serializable"},
+			{"set session transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+		} {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(tc.sql))
+			assertNotSupported(t, tc.sql, err, tc.want)
+			for _, name := range []string{"transaction_isolation", "tx_isolation"} {
+				gotIso, err := ses.GetSessionSysVar(name)
+				require.NoError(t, err)
+				assert.Equal(t, "READ-COMMITTED", gotIso, tc.sql)
+			}
+			for _, name := range []string{"transaction_read_only", "tx_read_only"} {
+				gotRO, err := ses.GetSessionSysVar(name)
+				require.NoError(t, err)
+				assert.Equal(t, int64(0), gotRO, tc.sql)
+			}
+		}
+		scalarSQL(t, ses, wire, "start transaction")
+		active, readOnly := th.readOnlyMode()
+		assert.True(t, active)
+		assert.False(t, readOnly)
+		scalarSQL(t, ses, wire, "rollback")
+	})
+
+	t.Run("global rejects unsupported mixed lists without persisting or mutating globals", func(t *testing.T) {
+		ses.SetTenantInfo(getDefaultAccount())
+		defer ses.SetTenantInfo(nil)
+		defer scalarSQL(t, ses, wire, "set global transaction read write")
+		bgPersistCalls = 0
+		for _, tc := range []struct{ sql, want string }{
+			{"set global transaction isolation level serializable, read only", "isolation level serializable"},
+			{"set global transaction read only, isolation level read uncommitted", "isolation level read uncommitted"},
+		} {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(tc.sql))
+			assertNotSupported(t, tc.sql, err, tc.want)
+			assert.Zero(t, bgPersistCalls, tc.sql)
+			gotIso, err := ses.GetGlobalSysVar("transaction_isolation")
+			require.NoError(t, err)
+			assert.Equal(t, globalIsoBefore, gotIso, tc.sql)
+			gotRO, err := ses.GetGlobalSysVar("transaction_read_only")
+			require.NoError(t, err)
+			assert.Equal(t, globalROBefore, gotRO, tc.sql)
+		}
+	})
+
+	t.Run("valid mixed controls apply both characteristics", func(t *testing.T) {
+		for _, sql := range []string{
+			"set transaction isolation level repeatable read, read only",
+			"set transaction read only, isolation level repeatable read",
+		} {
+			scalarSQL(t, ses, wire, sql)
+			assertPending(t, tree.ISOLATION_LEVEL_REPEATABLE_READ, tree.ACCESS_MODE_READ_ONLY)
+			scalarSQL(t, ses, wire, "start transaction")
+			active, readOnly := th.readOnlyMode()
+			require.True(t, active)
+			require.True(t, readOnly)
+			scalarSQL(t, ses, wire, "rollback")
+			require.False(t, th.hasPendingCharacteristics())
+		}
+	})
+
+	t.Run("legacy duplicate-isolation lists stay compatible", func(t *testing.T) {
+		ses.SetTenantInfo(getDefaultAccount())
+		defer ses.SetTenantInfo(nil)
+		bgPersistCalls = 0
+		scalarSQL(t, ses, wire,
+			"set global transaction isolation level read committed, read write, isolation level serializable, read only")
+		require.Positive(t, bgPersistCalls)
+		gotIso, err := ses.GetGlobalSysVar("transaction_isolation")
+		require.NoError(t, err)
+		require.Equal(t, globalIsoBefore, gotIso)
+		gotRO, err := ses.GetGlobalSysVar("transaction_read_only")
+		require.NoError(t, err)
+		require.Equal(t, int64(1), gotRO)
+		scalarSQL(t, ses, wire, "set global transaction read write")
+		gotRO, err = ses.GetGlobalSysVar("transaction_read_only")
+		require.NoError(t, err)
+		require.Equal(t, int64(0), gotRO)
+	})
 }

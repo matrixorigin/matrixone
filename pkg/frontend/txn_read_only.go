@@ -47,9 +47,11 @@ func setTransactionCharacteristics(ses *Session, execCtx *ExecCtx, stmt *tree.Se
 	// Keep the last clause of each kind, as in the 4.2 access-mode implementation.
 	mode := tree.ACCESS_MODE_NONE
 	isolation := tree.ISOLATION_LEVEL_NONE
+	isolationClauses := 0
 	for _, item := range stmt.CharacterList {
 		if item.IsLevel {
 			isolation = item.Isolation
+			isolationClauses++
 		} else {
 			mode = item.Access
 		}
@@ -62,10 +64,10 @@ func setTransactionCharacteristics(ses *Session, execCtx *ExecCtx, stmt *tree.Se
 		level = "REPEATABLE-READ"
 	case tree.ISOLATION_LEVEL_NONE:
 	default:
-		if len(stmt.CharacterList) == 1 {
+		if isolationClauses <= 1 {
 			return moerr.NewNotSupported(ctx, isolation.String())
 		}
-		// Mixed lists can carry legacy isolation levels. Apply their access mode.
+		// Legacy multi-isolation lists ignore an unsupported final level and still apply access mode.
 	}
 	if next {
 		if level != "" {
