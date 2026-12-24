@@ -909,6 +909,41 @@ func multiInsertUnionColumnsWithDefaultDependencies(
 	return columns, nil
 }
 
+// appendPositionalInsertSinkScan registers a shared INSERT source consumer.
+func (builder *QueryBuilder) appendPositionalInsertSinkScan(bCtx *BindContext, sourceStep int32, srcCols []*plan.ColDef) (int32, int32) {
+	scanTag := builder.genNewBindTag()
+	scanCols := make([]*plan.ColDef, len(srcCols))
+	for i, col := range srcCols {
+		scanCols[i] = &plan.ColDef{Name: col.Name, Typ: col.Typ}
+	}
+	scanID := builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_SINK_SCAN,
+		SourceStep:  []int32{sourceStep},
+		ProjectList: getProjectionByLastNodeWithTag(builder, builder.qry.Steps[sourceStep], scanTag),
+		BindingTags: []int32{scanTag},
+		TableDef:    &plan.TableDef{Name: multiInsertSourceAlias, Cols: scanCols},
+	}, bCtx)
+	// This scan projects the shared source sink BY POSITION. createQuery prunes
+	// the columns no branch referenced from that sink and records the resulting
+	// shift in sinkColRef; only nodes registered here get their ColPos repaired
+	// afterwards. Without the registration a branch that reads a strict subset of
+	// the source columns keeps pre-prune positions into a narrower batch and the
+	// projection panics with an index-out-of-range.
+	if builder.positionalSinkScans == nil {
+		builder.positionalSinkScans = make(map[int32]struct{})
+	}
+	builder.positionalSinkScans[scanID] = struct{}{}
+	return scanID, scanTag
+}
+
+func (builder *QueryBuilder) bindInsertRoutePredicate(scanTag, routePos, want int32) (*plan.Expr, error) {
+	col := &plan.Expr{
+		Typ:  makePlan2Int32ConstExprWithType(0).Typ,
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: routePos}},
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{col, makePlan2Int32ConstExprWithType(want)})
+}
+
 // bindMultiInsertBranchSource builds one clause's row image:
 //
 //	SINK_SCAN(source) -> [FILTER] -> PROJECT
@@ -938,28 +973,7 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 	// reachable only through the alias added below.
 	bCtx := newCTEDeclarationContext(builder, bindCtx)
 
-	scanTag := builder.genNewBindTag()
-	scanCols := make([]*plan.ColDef, len(srcCols))
-	for i, col := range srcCols {
-		scanCols[i] = &plan.ColDef{Name: col.Name, Typ: col.Typ}
-	}
-	scanID := builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_SINK_SCAN,
-		SourceStep:  []int32{sourceStep},
-		ProjectList: getProjectionByLastNodeWithTag(builder, builder.qry.Steps[sourceStep], scanTag),
-		BindingTags: []int32{scanTag},
-		TableDef:    &plan.TableDef{Name: multiInsertSourceAlias, Cols: scanCols},
-	}, bCtx)
-	// This scan projects the shared source sink BY POSITION. createQuery prunes
-	// the columns no branch referenced from that sink and records the resulting
-	// shift in sinkColRef; only nodes registered here get their ColPos repaired
-	// afterwards. Without the registration a branch that reads a strict subset of
-	// the source columns keeps pre-prune positions into a narrower batch and the
-	// projection panics with an index-out-of-range.
-	if builder.positionalSinkScans == nil {
-		builder.positionalSinkScans = make(map[int32]struct{})
-	}
-	builder.positionalSinkScans[scanID] = struct{}{}
+	scanID, scanTag := builder.appendPositionalInsertSinkScan(bCtx, sourceStep, srcCols)
 	if err := builder.addBinding(scanID, tree.AliasClause{Alias: multiInsertSourceAlias}, bCtx, ""); err != nil {
 		return 0, err
 	}
@@ -988,26 +1002,18 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: int32(pos)}},
 		}
 	}
-	route := func(want int32) (*plan.Expr, error) {
-		col := &plan.Expr{
-			Typ:  makePlan2Int32ConstExprWithType(0).Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: int32(selectors.routePos)}},
-		}
-		return BindFuncExprImplByPlanExpr(builder.GetContext(), "=",
-			[]*plan.Expr{col, makePlan2Int32ConstExprWithType(want)})
-	}
 	var filterList []*plan.Expr
 	switch {
 	case selectors.routePos >= 0 && branch.condIdx >= 0:
 		// INSERT FIRST: the route column already names the winning WHEN, so a
 		// branch is one integer test and needs no exclusion terms.
-		claimed, err := route(int32(branch.condIdx))
+		claimed, err := builder.bindInsertRoutePredicate(scanTag, int32(selectors.routePos), int32(branch.condIdx))
 		if err != nil {
 			return 0, err
 		}
 		filterList = append(filterList, claimed)
 	case selectors.routePos >= 0 && branch.isElse:
-		unclaimed, err := route(noMultiInsertRoute)
+		unclaimed, err := builder.bindInsertRoutePredicate(scanTag, int32(selectors.routePos), noMultiInsertRoute)
 		if err != nil {
 			return 0, err
 		}

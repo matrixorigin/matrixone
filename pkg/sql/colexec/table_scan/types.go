@@ -70,6 +70,7 @@ type container struct {
 	// selection is the scan's selected-output machinery (selection.go).
 	selection selectionState
 	having    groupHavingState
+	collect   collectState
 }
 
 type TableScan struct {
@@ -280,6 +281,10 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 		tableScan.ctr.buf.FreeSelection()
 	}
 	tableScan.ctr.selection.reset()
+	if n := tableScan.ctr.collect.collected; n > 0 && tableScan.OpAnalyzer != nil {
+		tableScan.OpAnalyzer.GetOpStats().AddExtraStat("ScanCollectedBatches", n)
+	}
+	tableScan.ctr.collect.reset()
 	if tableScan.allocationAccount != nil {
 		tableScan.Free(proc, pipelineFailed, err)
 	}
@@ -293,6 +298,7 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.releaseLocalDomains()
 	tableScan.ctr.having.freeKeys()
 	tableScan.ctr.selection.free(tableScan.mp(proc))
+	tableScan.ctr.collect.free()
 	if tableScan.ctr.buf != nil {
 		// The output vectors were created with the scan's output pool.
 		tableScan.ctr.buf.Clean(tableScan.mp(proc))

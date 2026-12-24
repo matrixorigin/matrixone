@@ -210,6 +210,32 @@ func TestExecutionResourceGenerationAvailableMemory(t *testing.T) {
 	require.ErrorIs(t, err, ErrExecutionResourceInvalid)
 }
 
+func TestExecutionResourceGenerationHalfMemoryFree(t *testing.T) {
+	budget := MustNewExecutionResourceBudget(100, 80)
+	first, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer first.Close()
+	second, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	defer second.Close()
+
+	require.True(t, first.HalfMemoryFree())
+	require.NoError(t, first.AcquireAllocationCapacity(40))
+	require.True(t, first.HalfMemoryFree())
+	require.NoError(t, first.AcquireAllocationCapacity(1))
+	require.False(t, first.HalfMemoryFree(), "the statement uses more than half of its limit")
+	require.True(t, second.HalfMemoryFree())
+	require.NoError(t, second.AcquireAllocationCapacity(10))
+	require.False(t, second.HalfMemoryFree(), "both together use more than half of the CN's memory")
+	first.ReleaseAllocationCapacity(41)
+	require.True(t, second.HalfMemoryFree())
+	second.ReleaseAllocationCapacity(10)
+	second.Close()
+	require.False(t, second.HalfMemoryFree())
+	var missing *ExecutionResourceGeneration
+	require.False(t, missing.HalfMemoryFree())
+}
+
 func TestExecutionResourceBudgetAdmissionIdentifiesResource(t *testing.T) {
 	b := MustNewExecutionResourceBudget(10, 10)
 	g, err := b.OpenGenerationWithSpillCaps(1, 10, 5, 1)
