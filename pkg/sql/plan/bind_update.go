@@ -985,7 +985,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	}
 	appendAutomaticAssignments := func(guard bool) error {
 		changedPredicates := make(map[string]*plan.Expr)
-		needsAutomaticConsumer := false
+		// Sequential generated recomputation must consume the materialized
+		// assignment image rather than inline a second volatile RHS copy.
+		needsAutomaticConsumer := sequentialAssignments && slices.ContainsFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
+			return col.GeneratedCol != nil
+		})
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue

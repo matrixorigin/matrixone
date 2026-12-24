@@ -156,4 +156,95 @@ update error_t set n=nextval('s_error') where v=2 limit 1;
 select 1 as alive_after_error;
 select * from error_t order by v;
 
+-- A dependent STORED generated column consumes the materialized assignment,
+-- not a second NEXTVAL call. The selected row and sequence each advance once.
+create table generated_t(v int primary key, n bigint, g bigint generated always as (n+1) stored);
+insert into generated_t(v,n) values(1,null),(2,null),(3,null);
+create sequence s_generated as bigint start with 1 no cycle;
+update generated_t set n=nextval('s_generated') order by v limit 1;
+select cast(row_count() as signed) as affected_rows;
+select v,n,g from generated_t order by v;
+select last_seq_num,is_called from s_generated;
+select cast(nextval('s_generated') as signed) as next_value;
+
+-- An independent generated expression still reads the unchanged base image.
+create table generated_independent_t(v int primary key, n bigint, g bigint generated always as (v+100) stored);
+insert into generated_independent_t(v,n) values(1,null),(2,null),(3,null);
+create sequence s_generated_independent as bigint start with 1 no cycle;
+update generated_independent_t set n=nextval('s_generated_independent') order by v limit 1;
+select v,n,g from generated_independent_t order by v;
+select cast(nextval('s_generated_independent') as signed) as next_value;
+
+-- Generated dependency order and generated assignment casts are preserved.
+create table generated_chain_t(v int primary key, n bigint, g1 bigint generated always as (n+1) stored, g2 bigint generated always as (g1+1) stored);
+insert into generated_chain_t(v,n) values(1,null),(2,null),(3,null);
+create sequence s_generated_chain as bigint start with 1 no cycle;
+update generated_chain_t set n=nextval('s_generated_chain') order by v limit 1;
+select v,n,g1,g2 from generated_chain_t order by v;
+select cast(nextval('s_generated_chain') as signed) as next_value;
+create table generated_cast_t(v int primary key, n bigint, g varchar(16) generated always as (cast(n as char)) stored);
+insert into generated_cast_t(v,n) values(1,null),(2,null),(3,null);
+create sequence s_generated_cast as bigint start with 1 no cycle;
+update generated_cast_t set n=nextval('s_generated_cast') order by v limit 1;
+select v,n,g from generated_cast_t order by v;
+select cast(nextval('s_generated_cast') as signed) as next_value;
+
+-- No admitted row means no assignment or generated-column evaluation.
+create sequence s_generated_zero as bigint start with 1 no cycle;
+update generated_t set n=nextval('s_generated_zero') where v=-1 limit 1;
+select cast(row_count() as signed) as affected_rows;
+update generated_t set n=nextval('s_generated_zero') limit 0;
+select cast(row_count() as signed) as affected_rows;
+select cast(nextval('s_generated_zero') as signed) as next_value;
+
+-- Repeated prepared execution advances distinct rows while OLD/NEW values and
+-- primary, unique and secondary indexes consume the same materialized image.
+create table generated_prepared_t(v int primary key, n bigint, g bigint generated always as (n+1) stored, unique key uk_generated_g(g), key idx_generated_n(n));
+insert into generated_prepared_t(v,n) values(1,null),(2,null),(3,null);
+create sequence s_generated_prep as bigint start with 1 no cycle;
+prepare generated_prep from 'update generated_prepared_t set n=nextval(''s_generated_prep'') where n is null order by v limit 1';
+execute generated_prep;
+select cast(row_count() as signed) as affected_rows;
+execute generated_prep;
+select cast(row_count() as signed) as affected_rows;
+deallocate prepare generated_prep;
+select v,n,g from generated_prepared_t order by v;
+select last_seq_num,is_called from s_generated_prep;
+select cast(nextval('s_generated_prep') as signed) as next_value;
+select index_name,non_unique,seq_in_index,column_name from information_schema.statistics where table_schema='issue_35476_db' and table_name='generated_prepared_t' order by index_name,seq_in_index;
+
+-- Existing ON UPDATE staging remains in effect beside a dependent generated column.
+create table generated_on_update_t(v int primary key, n bigint, ts timestamp default current_timestamp on update current_timestamp, g bigint generated always as (n+1) stored);
+insert into generated_on_update_t(v,n,ts) values(1,null,'2000-01-01 00:00:00'),(2,null,'2000-01-01 00:00:00'),(3,null,'2000-01-01 00:00:00');
+create sequence s_generated_on_update as bigint start with 1 no cycle;
+update generated_on_update_t set n=nextval('s_generated_on_update') order by v limit 1;
+select v,n,g,cast(ts>'2000-01-01 00:00:00' as signed) as on_update_advanced from generated_on_update_t order by v;
+select cast(nextval('s_generated_on_update') as signed) as next_value;
+
+-- Joined and UPDATE FROM routes keep their existing nonsequential behavior.
+create table generated_join_src(v int primary key, n bigint);
+create table generated_join_dst(v int primary key, n bigint, g bigint generated always as (n+1) stored);
+insert into generated_join_src values(1,101),(2,102),(3,103);
+insert into generated_join_dst(v,n) values(1,null),(2,null),(3,null);
+update generated_join_dst as d join generated_join_src as s on d.v=s.v set d.n=s.n where d.v=1;
+select cast(row_count() as signed) as affected_rows;
+select v,n,g from generated_join_dst order by v;
+create table generated_from_src(v int primary key, n bigint);
+create table generated_from_dst(v int primary key, n bigint, g bigint generated always as (n+1) stored);
+insert into generated_from_src values(1,201),(2,202),(3,203);
+insert into generated_from_dst(v,n) values(1,null),(2,null),(3,null);
+update generated_from_dst as d set d.n=s.n from generated_from_src as s where d.v=s.v and d.v=1;
+select cast(row_count() as signed) as affected_rows;
+select v,n,g from generated_from_dst order by v;
+
+-- A dependent generated column cannot hide a real sequence exhaustion error.
+create table generated_error_t(v int primary key, n bigint, g bigint generated always as (n+1) stored);
+insert into generated_error_t(v,n) values(1,null),(2,null);
+create sequence s_generated_error as bigint minvalue 0 maxvalue 1 start with 1 no cycle;
+update generated_error_t set n=nextval('s_generated_error') where v=1 limit 1;
+select cast(row_count() as signed) as affected_rows;
+update generated_error_t set n=nextval('s_generated_error') where v=2 limit 1;
+select 1 as alive_after_generated_error;
+select * from generated_error_t order by v;
+
 drop database issue_35476_db;
