@@ -820,6 +820,24 @@ func mysqlSpecialTypeFuncNames(typ *plan.Type) (string, string, string, error) {
 }
 
 // The value stays at argument 1 for both the two- and three-argument forms.
+// enumIgnoreFillName names mo_enum_ignore_fill in plans and EXPLAIN. The
+// function has no SQL name: it is coalesce for two values of one ENUM type,
+// without the assignment rules of an ENUM cast.
+const enumIgnoreFillName = "mo_enum_ignore_fill"
+
+// enumIgnoreFillExpr returns ref, or fill where ref is NULL, as the ENUM type
+// typ. Both must be stored values of that type, such as a column reference
+// and its implicit fill value.
+func enumIgnoreFillExpr(ref, fill *plan.Expr, typ plan.Type) *plan.Expr {
+	return &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &ObjectRef{Obj: function.EnumIgnoreFillOverloadID(), ObjName: enumIgnoreFillName},
+			Args: []*plan.Expr{ref, fill},
+		}},
+	}
+}
+
 func mysqlSpecialTypeArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 	args := []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value}
 	if isEnumPlanType(typ) && typ.GetEnumEncoding() != 0 {
