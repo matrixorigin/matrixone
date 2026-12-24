@@ -89,8 +89,8 @@ if [[ "$1" == tool && "$2" == test2json ]]; then
  fi
  if [[ "$MODE" == execute-cancel-resistant && "$leaf" == a ]]; then
   ps -o pgid= -p $$ | tr -d ' ' > "$CASE_DIR/pgid-execute-resistant-a"
-  printf 'ready\n' >&8
   trap '' TERM
+  printf 'ready\n' >&8
   while :; do read -r _ <&9 || true; done
  fi
  if [[ "$MODE" == test-failure && "$leaf" == b ]]; then
@@ -155,6 +155,20 @@ UT_RACE_COST_PROFILE="$CASE_DIR/absent.tsv"
 `
 	if out, err := scheduleHarness(t, script); err != nil {
 		t.Fatalf("pooled package profile cost: %v\n%s", err, out)
+	}
+}
+
+// Each case can start an embedded pool with parallel builds, tests
+// and watchdogs. Bound concurrent pools, leaving unrelated fixtures and the
+// parallelism inside each runner unchanged.
+var embeddedPoolSlots = make(chan struct{}, 2)
+
+func runEmbeddedPoolCase(t *testing.T, mode, script, mock string) {
+	t.Helper()
+	embeddedPoolSlots <- struct{}{}
+	defer func() { <-embeddedPoolSlots }()
+	if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
+		t.Fatalf("embedded pool %s: %v\n%s", mode, err, out)
 	}
 }
 
@@ -344,10 +358,7 @@ if [[ "$MODE" == success ]]; then
 fi
 [[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
 `
-			out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode)
-			if err != nil {
-				t.Fatalf("ordinary pool %s: %v\n%s", mode, err, out)
-			}
+			runEmbeddedPoolCase(t, mode, script, mock)
 		})
 	}
 }
@@ -1226,17 +1237,23 @@ func TestEmbeddedPrebuiltOuterCancellationKillsResistantGroup(t *testing.T) {
 			t.Run("parallel="+parallel+"/drain="+drain, func(t *testing.T) {
 				script := embeddedSetup + `
 scope=$'example/a\nexample/b'
-if [[ "$DRAIN" != complete ]]; then
- original_stop=$(declare -f terminate_ut_process_groups)
- eval "${original_stop/terminate_ut_process_groups/real_terminate_ut_process_groups}"
- function terminate_ut_process_groups() {
+function logger() { printf '%s\n' "$*" >> "$CASE_DIR/messages"; }
+original_stop=$(declare -f terminate_ut_process_groups)
+eval "${original_stop/terminate_ut_process_groups/real_terminate_ut_process_groups}"
+function terminate_ut_process_groups() {
+  if [[ "$DRAIN" == complete ]]; then
+   # The child already ignores TERM. Exercise the real TERM and KILL sweep
+   # with one grace tick instead of waiting out the production grace period.
+   shift
+   real_terminate_ut_process_groups 1 "$@"
+   return $?
+  fi
   real_terminate_ut_process_groups "$@" || return $?
   # Drain the fixture before modeling loss of its ownership acknowledgement.
   # A killed helper cannot prove independently admitted groups were stopped.
   if [[ "$DRAIN" == helper-killed ]]; then fixture_self_pid fixture_pid; kill -KILL "$fixture_pid"; fi
   return 125
- }
-fi
+}
 cleanup_check() {
  status=$?
  if [[ "$DRAIN" != complete ]]; then
@@ -1244,7 +1261,9 @@ cleanup_check() {
   [[ "$status" == 125 ]] || status=93
   [[ -d "$artifact_dir" && -f "$PREBUILT_RACE_REPORT.00" ]] || status=94
  else
-  ! kill -0 -- "-$(<"$CASE_DIR/pgid-execute-resistant-a")" 2>/dev/null || status=90
+  pgid=$(<"$CASE_DIR/pgid-execute-resistant-a")
+  grep -Fqx "ERR UT cancellation: force stopping process group $pgid" "$CASE_DIR/messages" || status=95
+  ! kill -0 -- "-$pgid" 2>/dev/null || status=90
   [[ ! -d "$artifact_dir" ]] || status=91
  fi
  [[ -z "$CLUSTER_PREBUILD_JOB_PID$CURRENT_UT_PID" ]] || status=92

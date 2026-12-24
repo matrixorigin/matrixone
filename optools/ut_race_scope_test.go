@@ -205,9 +205,7 @@ fi
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
-				t.Fatalf("race scope %s: %v\n%s", mode, err, out)
-			}
+			runEmbeddedPoolCase(t, mode, script, mock)
 		})
 	}
 }
