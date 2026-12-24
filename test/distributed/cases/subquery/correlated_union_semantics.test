@@ -6,6 +6,41 @@ create table outer_t(id int, b int);
 create table inner_t(k int, b int, v int, e enum('zero','one','two'));
 insert into outer_t values (1,1),(2,1),(3,1),(4,1),(null,1);
 insert into inner_t values (1,1,1,'one'),(1,1,2,'two'),(1,2,3,'one'),(2,1,2,'two'),(3,1,null,'zero');
+-- A root page observes the combined set, never the existence of either arm alone.
+select o.id from outer_t o where exists ((select 1 from inner_t i where i.k=o.id) union all (select 1 from inner_t i where i.k=o.id+1) limit 0) order by o.id;
+select o.id from outer_t o where exists ((select 1 from inner_t i where i.k=o.id) union all (select 1 from inner_t i where i.k=o.id) limit 1 offset 1) order by o.id;
+select o.id from outer_t o where exists ((select i.v from inner_t i where i.k=o.id) union (select i.v from inner_t i where i.k=o.id) limit 1 offset 1) order by o.id;
+select o.id from outer_t o where not exists ((select 1 from inner_t i where i.k=o.id) union (select 1 from inner_t i where i.k=o.b) limit 1 offset 1) order by o.id;
+select o.id from outer_t o where exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.b) limit 1 offset 3) order by o.id;
+-- The inner UNION must compare both the value and the binding before UNION ALL drops the value.
+select o.id from outer_t o where exists (select 2 union select i.v from inner_t i where i.k=o.id union all select 2 order by 1 limit 1 offset 2) order by o.id;
+-- A one-row arm participates in duplicate elimination before each binding is paged.
+select o.id from outer_t o where exists ((select i.v from inner_t i where i.k=o.id) union all (select null) limit 1) order by o.id;
+select o.id from outer_t o where exists ((select null) union (select i.v from inner_t i where i.k=o.id) order by 1 desc limit 1 offset 1) order by o.id;
+select o.id from outer_t o where not exists ((select i.v from inner_t i where i.k=o.id) union all (select cast(null as char)) limit 1 offset 1) order by o.id;
+-- An independent one-row operand can make an unmatched comparison UNKNOWN.
+select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select cast(null as char)) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union all select cast(null as char)) as miss from outer_t o order by o.id;
+select o.id from outer_t o where exists ((select 1 as v from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.b) order by v desc limit 1 offset 3) order by o.id;
+prepare p from 'select o.id from outer_t o where not exists ((select 1 from inner_t i where i.k=o.id+?) union all (select 2 from inner_t i where i.k=o.b) limit 0) and o.id=?';
+set @first_key=1;
+set @second_key=3;
+execute p using @first_key,@second_key;
+execute p using @second_key,@first_key;
+deallocate prepare p;
+prepare p from 'select o.id from outer_t o where exists (select i.v from inner_t i where i.k=o.id and i.v=? union all select null limit 1 offset 1) order by o.id';
+execute p using @first_key;
+set @second_key=2;
+execute p using @second_key;
+deallocate prepare p;
+-- A primary-key predicate is also inferred on the grouped set. Count each distinct row once.
+create table page_outer(id int primary key, a int, b int);
+insert into page_outer values (1,3,1),(2,2,2),(3,null,3);
+prepare p from 'select o.id from page_outer o where o.id=? and exists (select x.v from inner_t x where x.k=o.a union select y.v from inner_t y where y.k=o.b limit 1 offset 1)';
+execute p using @first_key;
+execute p using @second_key;
+deallocate prepare p;
+drop table page_outer;
+select o.id, o.id in (select i.k from inner_t i where i.k=o.id union select null) as hit, o.id not in (select i.k from inner_t i where i.k=o.id union select null) as miss from outer_t o order by o.id;
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
 -- Each UNION operand keeps its own correlation, including an uncorrelated arm.
 select exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.b)) as hit from outer_t o where o.id=4;
