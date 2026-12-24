@@ -568,14 +568,15 @@ func legacyBinaryVarcharWidening(oldType, newType planpb.Type) bool {
 		oldType.SameCollation(newType) && oldType.PadSpace == newType.PadSpace
 }
 
-// legacyBinaryVarcharWideningAfterDumpRestore admits the exact declaration /
-// argument divergence produced when LOAD normalizes legacy text to utf8mb4_bin
-// but transplants the released BINARY tree. The original declaration still has
-// to match every requested non-width attribute, and the persisted argument has
-// to match the original declaration: target metadata alone proves nothing.
+// legacyBinaryVarcharWideningAfterDumpRestore admits declaration / argument
+// divergence produced when LOAD normalizes legacy text to utf8mb4_bin or when
+// released INPLACE widening leaves a previously narrower BINARY argument. The
+// original declaration still has to match every requested non-width attribute,
+// and the argument must have the same type ID and non-width metadata without
+// being wider than that declaration: target metadata alone proves nothing.
 func legacyBinaryVarcharWideningAfterDumpRestore(argType, originalType, newType planpb.Type) bool {
 	if !legacyBinaryVarcharWidening(originalType, newType) ||
-		argType.Id != originalType.Id || argType.Width != originalType.Width ||
+		argType.Id != originalType.Id || argType.Width < 0 || argType.Width > originalType.Width ||
 		argType.Scale != originalType.Scale || argType.AutoIncr != originalType.AutoIncr ||
 		argType.Enumvalues != originalType.Enumvalues || argType.PadSpace != originalType.PadSpace {
 		return false
