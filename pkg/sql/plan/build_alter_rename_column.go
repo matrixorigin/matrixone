@@ -442,6 +442,7 @@ func addRenameContextToAlterCtx(
 	alterCtx.UpdateSqls = append(alterCtx.UpdateSqls,
 		getSqlForRenameColumn(tableDef.DbName,
 			originTblName,
+			oldColName,
 			oldColNameOrigin,
 			newColNameOrigin)...)
 

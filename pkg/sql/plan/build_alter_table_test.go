@@ -373,7 +373,7 @@ func TestCaseOnlyChangeColumnUsesCopyAlterAndUpdatesForeignKeyCatalog(t *testing
 	// These update the child-side column_name and parent-side refer_column_name
 	// entries respectively, so either side of an FK relation retains the new
 	// spelling after the COPY replacement.
-	require.Equal(t, getSqlForRenameColumn("tpch", "metadata_only", "v", "V"), alter.UpdateFkSqls)
+	require.Equal(t, getSqlForRenameColumn("tpch", "metadata_only", "v", "v", "V"), alter.UpdateFkSqls)
 }
 
 func newMetadataOnlyChangeColumnOptimizer(t *testing.T) *MockOptimizer {

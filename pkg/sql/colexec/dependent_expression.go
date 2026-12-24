@@ -380,7 +380,10 @@ func (t *dependentExpressionTask) Step(ctx context.Context) (vm.ContinuationStep
 				t.next = len(instruction.args)
 				break
 			}
-			truth := !value.IsNull(0) && vector.GetFixedAtNoTypeCheck[bool](value, 0)
+			truth, err := scalarCaseConditionTruthy(f.proc, value)
+			if err != nil {
+				return vm.ContinuationStep{}, err
+			}
 			if truth {
 				t.selected = true
 				t.next++

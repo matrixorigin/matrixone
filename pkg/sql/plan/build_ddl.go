@@ -5775,7 +5775,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			nameOrigin := keyPart.ColName.ColNameOrigin()
 			name := keyPart.ColName.ColName()
 			if _, ok := colMap[name]; !ok {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", nameOrigin)
+				return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), nameOrigin)
 			}
 			if err := checkIndexColumnSupportabilityWithKeyFormat(
 				ctx.GetContext(), colMap[name], keyPart, "unique", tableDef.KeyFormat,
@@ -6160,7 +6160,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
-			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", keyPart.ColName.ColNameOrigin())
+			return nil, nil, moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), keyPart.ColName.ColNameOrigin())
 		}
 		indexKind := "secondary"
 		if indexInfo.KeyType == tree.INDEX_TYPE_RTREE {
@@ -8657,6 +8657,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 
@@ -9585,7 +9586,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}
@@ -9606,9 +9608,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under

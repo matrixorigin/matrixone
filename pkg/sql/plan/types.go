@@ -475,6 +475,7 @@ type QueryBuilder struct {
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
 	discardedExistenceAggs  map[[2]int32]bool
+	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}
@@ -578,6 +579,8 @@ type QueryBuilder struct {
 	// column that owns its exchange. Both maps are planner-local; HashMapStats
 	// carries the final physical decision after shuffle planning.
 	distinctKeyShuffleCols map[*plan.Node]int32
+	// Candidate-specific input estimate after a group domain filter. Never an admission bound.
+	filteredGroupBuildRows map[*plan.Node]float64
 
 	// base-table joins built by the fulltext rewrite whose driving search an outer score
 	// sort may bound like the implicit LIMIT, keyed by join node id.
@@ -903,6 +906,9 @@ type OptimizerHints struct {
 	// rollupSort: 1 forces the sort rollup path, 2 forces the legacy hash/
 	// grouping-set path, and 0 selects using the ROLLUP cost model.
 	rollupSort int
+	// lateGroupFetch: non-zero keeps the wide group columns of a table in
+	// GROUP BY instead of reading them after ORDER BY ... LIMIT.
+	lateGroupFetch int
 }
 
 // cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
