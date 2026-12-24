@@ -2209,6 +2209,7 @@ func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
 	join.IsShuffle = true
 	join.ShuffleIdx = -1
 	join.NullAwareOuter, join.NullAwareList = true, true
+	join.EqConds = [][]*plan.Expr{{}, {}}
 	dupCtx := newOperatorDupContext()
 	j1 := dupOperatorWithContext(join, 0, 2, dupCtx).(*hashjoin.HashJoin)
 	j2 := dupOperatorWithContext(join, 1, 2, dupCtx).(*hashjoin.HashJoin)
