@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -451,4 +452,27 @@ func TestHandleDiskCleaner_AddCheckerMinTS(t *testing.T) {
 	req.Value = "1234567890-invalid"
 	_, err = h.HandleDiskCleaner(context.Background(), txn.TxnMeta{}, req, resp)
 	require.Error(t, err)
+}
+
+func TestHandleBackupProtectionBusy(t *testing.T) {
+	h := mockTAEHandle(t.Context(), t, &options.Options{})
+	require.NoError(t, h.db.DiskCleaner.FlushQueue(t.Context()))
+	c := h.db.DiskCleaner.GetCleaner()
+	ts := types.BuildTS(100, 0)
+	require.NoError(t, c.SetBackupProtection(ts))
+	defer c.RemoveBackupProtection()
+
+	// An active lease must not let add_checker bypass the mutation barrier.
+	tasks := c.(interface {
+		StartMutationTask(string)
+		StopMutationTask()
+	})
+	tasks.StartMutationTask("gc-process")
+	defer tasks.StopMutationTask()
+	req := &cmd_util.DiskCleaner{Op: cmd_util.AddChecker, Key: cmd_util.CheckerKeyBackup, Value: "200-0"}
+	_, err := h.HandleDiskCleaner(t.Context(), txn.TxnMeta{}, req, &api.TNStringResponse{})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
+	got, _, active := c.GetBackupProtection()
+	require.True(t, active)
+	require.Equal(t, ts, got)
 }

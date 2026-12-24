@@ -76,3 +76,45 @@ CREATE TABLE regexp_subject_collation (c CHAR(5) COLLATE utf8mb4_general_ci, t T
 INSERT INTO regexp_subject_collation VALUES ('Alice', 'Alice', 'Alice');
 SELECT c REGEXP '^alice$' AS char_ci, t REGEXP '^alice$' AS text_ci, b REGEXP '^alice$' AS char_bin, c NOT REGEXP '^alice$' AS not_char_ci FROM regexp_subject_collation;
 DROP TABLE regexp_subject_collation;
+
+-- Preserve the explicit comparison collation in both predicate spellings.
+SELECT 'AAB' COLLATE utf8mb4_unicode_ci REGEXP 'a(?=b)' AS op_ci, REGEXP_LIKE('AAB' COLLATE utf8mb4_unicode_ci, 'a(?=b)') AS fn_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'n') AS flag_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'c') AS flag_cs;
+SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
+
+-- #35576: explicit literal collations
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci AS partial_weight, 'ß' COLLATE utf8mb4_unicode_ci LIKE 'ss' AS two_literals, 'ß' LIKE '_' COLLATE utf8mb4_unicode_ci AS one_char, 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci AS folded;
+SELECT 'ß' LIKE 's%' COLLATE utf8mb4_general_ci AS general_ci, 'É_' COLLATE utf8mb4_unicode_ci LIKE 'e!_' ESCAPE '!' AS escaped_char;
+SELECT 'S' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_bin AS pattern_ci, 'ß' LIKE 's%' COLLATE utf8mb4_unicode_ci ESCAPE '!' COLLATE utf8mb4_general_ci AS full_weight;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_general_ci AS v;
+SELECT 'STRASSE' COLLATE utf8mb4_general_ci = 'straße' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci = 'STRASSE' AS v;
+SELECT 'straße' = 'STRASE' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_general_ci = 'STRASE' AS v;
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_bin = 'STRASE' AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <> 'STRASSE' AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci <=> 'STRASSE' AS v;
+SELECT 'STRASSE ' = (('straße')) COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'straße' COLLATE utf8mb4_unicode_ci IN ('STRASSE','xyz') AS v;
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_bin AS v;
+
+-- #35577: predicate lookarounds, atomic groups and backreferences
+SELECT 'aab' REGEXP 'a(?=b)' AS v;
+SELECT 'aab' REGEXP 'a(?!c)' AS v;
+SELECT 'aab' REGEXP '(?<=a)b' AS v;
+SELECT 'aab' REGEXP '(?<!c)b' AS v;
+SELECT 'aab' REGEXP '(?>a)b' AS v;
+SELECT 'aab' REGEXP '(a)\\1' AS v;
+SELECT 'aac' REGEXP 'a(?=b)' AS v;
+SELECT 'ac' REGEXP 'a(?!c)' AS v;
+SELECT 'cb' REGEXP '(?<=a)b' AS v;
+SELECT 'cb' REGEXP '(?<!c)b' AS v;
+SELECT 'ac' REGEXP '(?>a)b' AS v;
+SELECT 'ab' REGEXP '(a)\\1' AS v;
