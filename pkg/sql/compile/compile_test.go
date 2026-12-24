@@ -22,6 +22,7 @@ import (
 	goruntime "runtime"
 	godebug "runtime/debug"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2593,6 +2594,194 @@ func TestMarkQueryRunningPreservesLegacyContract(t *testing.T) {
 
 	MarkQueryDone(c, txnOperator)
 	require.False(t, c.proc.GetBaseProcessRunningStatus())
+}
+
+func TestFinishQueryObservesLateFence(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		trigger, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		c := &Compile{proc: testutil.NewProcess(t), originSQL: "select 1"}
+		c.proc.Base.GetContextBase().BuildQueryCtx(ctx)
+		require.NoError(t, TryMarkQueryRunning(c, op))
+		query, _ := process.GetQueryCtxCauseCancelFromProc(c.proc)
+		require.NoError(t, query.Err())
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+		<-query.Done()
+		finishQuery(c, op, &err)
+		require.ErrorIs(t, err, reason)
+		require.True(t, moerr.MustRollbackTxn(err))
+		require.False(t, c.proc.GetBaseProcessRunningStatus())
+		require.Zero(t, c.runSqlToken)
+	})
+}
+
+type blockingSiriusExecution struct {
+	started chan struct{}
+	ctxErr  error
+}
+
+func (e *blockingSiriusExecution) Run(
+	ctx context.Context,
+	_ *mpool.MPool,
+	_ *perfcounter.CounterSet,
+	_ func(*batch.Batch, *perfcounter.CounterSet) error,
+) error {
+	close(e.started)
+	<-ctx.Done()
+	e.ctxErr = context.Cause(ctx)
+	return e.ctxErr
+}
+
+func (e *blockingSiriusExecution) Cleanup(context.Context) error                { return nil }
+func (e *blockingSiriusExecution) CleanupAfterRun(context.Context, error) error { return nil }
+
+func TestCompileRunRetryAndSiriusCancelOnTxnFence(t *testing.T) {
+	t.Run("rc retry attempt cancels promptly on fence", func(t *testing.T) {
+		client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+			baseCtx, baseCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer baseCancel()
+			op, err := tc.New(baseCtx, timestamp.Timestamp{}, client.WithTxnIsolation(txn.TxnIsolation_RC))
+			require.NoError(t, err)
+			defer op.Rollback(baseCtx)
+			op.AddWorkspace(&Ws{})
+
+			trigger, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+
+			proc := testutil.NewProcess(t)
+			proc.Base.TxnClient = tc
+			proc.Base.TxnOperator = op
+			proc.Ctx = baseCtx
+			proc.ReplaceTopCtx(baseCtx)
+
+			compilerCtx := plan2.NewMockCompilerContext(true, proc)
+			stmts, err := mysql.Parse(baseCtx, "select 1", 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+			require.NoError(t, err)
+			pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+
+			attempt2Entered := make(chan struct{})
+			var attempt2Cause atomic.Value
+			var attempts atomic.Int32
+
+			c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+			var runWG sync.WaitGroup
+			defer func() {
+				baseCancel()
+				runWG.Wait()
+				c.Release()
+			}()
+			require.NoError(t, c.Compile(baseCtx, pn, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil {
+					return nil
+				}
+				if attempts.Add(1) == 1 {
+					return moerr.NewTxnNeedRetryNoCtx()
+				}
+				close(attempt2Entered)
+				qCtx, _ := process.GetQueryCtxFromProc(proc)
+				<-qCtx.Done()
+				attempt2Cause.Store(context.Cause(qCtx))
+				return context.Cause(qCtx)
+			}))
+
+			runDone := make(chan error, 1)
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				_, runErr := c.Run(0)
+				runDone <- runErr
+			}()
+
+			select {
+			case <-attempt2Entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("retry attempt 2 did not start")
+			}
+
+			reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+			trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+
+			select {
+			case runErr := <-runDone:
+				require.True(t, moerr.IsMoErrCode(runErr, moerr.ErrCannotCommitOnInvalidCN))
+			case <-time.After(2 * time.Second):
+				t.Fatal("retry attempt 2 did not cancel promptly on CN fence")
+			}
+			cause, ok := attempt2Cause.Load().(error)
+			require.True(t, ok)
+			require.True(t, moerr.IsMoErrCode(cause, moerr.ErrCannotCommitOnInvalidCN))
+			require.Equal(t, int32(2), attempts.Load())
+			require.Equal(t, 1, c.retryTimes)
+			require.NoError(t, proc.GetTopContext().Err(), "restored top context must remain live after Run")
+		})
+	})
+
+	t.Run("sirius read cancels promptly on fence", func(t *testing.T) {
+		client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+			baseCtx, baseCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer baseCancel()
+			op, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+			defer op.Rollback(baseCtx)
+			op.AddWorkspace(&Ws{})
+
+			trigger, err := tc.New(baseCtx, timestamp.Timestamp{})
+			require.NoError(t, err)
+
+			proc := testutil.NewProcess(t)
+			proc.Base.TxnClient = tc
+			proc.Base.TxnOperator = op
+			proc.Ctx = baseCtx
+			proc.ReplaceTopCtx(baseCtx)
+
+			exec := &blockingSiriusExecution{started: make(chan struct{})}
+			c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, &tree.Select{}, false, nil, time.Now())
+			var runWG sync.WaitGroup
+			defer func() {
+				baseCancel()
+				runWG.Wait()
+				c.Release()
+			}()
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{}}}
+			c.siriusRead = newSiriusReadOwner(exec, &SiriusRuntime{CleanupTimeout: time.Second})
+
+			runDone := make(chan error, 1)
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				_, runErr := c.Run(0)
+				runDone <- runErr
+			}()
+
+			select {
+			case <-exec.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("sirius read did not start")
+			}
+
+			reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+			trigger.(client.DeferredTxnRollback).RollbackAfterRunningSQL(reason)
+
+			select {
+			case runErr := <-runDone:
+				require.ErrorIs(t, runErr, reason)
+				require.True(t, moerr.MustRollbackTxn(runErr))
+			case <-time.After(2 * time.Second):
+				t.Fatal("sirius read did not cancel promptly on CN fence")
+			}
+			require.True(t, moerr.IsMoErrCode(exec.ctxErr, moerr.ErrCannotCommitOnInvalidCN))
+			require.NoError(t, proc.GetTopContext().Err(), "restored top context must remain live after Run")
+		})
+	})
 }
 
 func TestTryMarkQueryRunningRejectsSealedTransaction(t *testing.T) {

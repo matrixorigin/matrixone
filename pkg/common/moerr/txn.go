@@ -52,6 +52,7 @@ var wholeTxnRollbackCodes = [...]uint16{
 	ErrLockTableNotFound, ErrDeadlockCheckBusy, ErrLockConflict,
 	ErrTxnUnknown, ErrBackendClosed, ErrNoAvailableBackend,
 	ErrBackendCannotConnect, ErrTxnWriteConflict,
+	ErrCannotCommitOnInvalidCN, ErrCannotCommitOrphan,
 }
 
 // WholeTxnRollbackCodes returns a copy for diagnostics/tests without exposing

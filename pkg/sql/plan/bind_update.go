@@ -235,19 +235,6 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{allEqual})
 }
 
-// A parameterized SET expression must retain its source type until the final
-// assignment conversion, rather than inheriting the SET bitmap's numeric type.
-func (builder *QueryBuilder) deferSetUpdateNumericContext(typ plan.Type, expr tree.Expr) bool {
-	if !isSetPlanType(&typ) ||
-		(!builder.isReusablePlan() && preparedSourceBindings(builder.GetContext()) == nil) {
-		return false
-	}
-	if _, bare := unwrapParenExpr(expr).(*tree.ParamExpr); bare {
-		return false
-	}
-	return checkExprHasParamExpr([]tree.Expr{expr})
-}
-
 // normalizeUpdateAssignment resolves the value owned by an explicit assignment.
 // Callers choose the input row image: preceding values for sequential UPDATE,
 // original values for simultaneous joined UPDATE.
@@ -374,16 +361,15 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		rhsBindCtx, rhsBinder := builder.newSequentialUpdateProjectionBinder(
 			bindCtx, currentNodeID, currentTag, tableDef, alias, currentProjectList, stageLegacy,
 		)
-		_, columnAssignment := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
-		if target := tableDef.Cols[columnIndex].Typ; (useNumericAssignmentContext(target, ignore) ||
-			columnAssignment && isEnumOrSetPlanType(&target)) &&
-			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSetUpdateNumericContext(target, astExpr) {
+		target := tableDef.Cols[columnIndex].Typ
+		if useNumericAssignmentContext(target, ignore) && !isPreparedAssignmentParam(builder, astExpr) {
 			rhsBinder.numericTargetType = &target
 		}
 		rhs, err := rhsBinder.BindExpr(astExpr, 0, true)
 		if err != nil {
 			return 0, nil, 0, err
 		}
+		rhs = mysqlSpecialAssignmentValue(astExpr, rhs, target)
 		currentNodeID, rhs, err = builder.flattenSubqueries(currentNodeID, rhs, rhsBindCtx)
 		if err != nil {
 			return 0, nil, 0, err
@@ -574,17 +560,20 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	updateAutoIncrCols := make([]bool, len(dmlCtx.aliases))
 	colOffsets := make([]int32, len(dmlCtx.aliases))
 	updateNumericTargets := make(map[int32]Type)
+	updateTargets := make(map[int32]*Type)
 	inlineIrregularIndexes := make([][]*plan.IndexDef, len(dmlCtx.aliases))
 	// MySQL guarantees left-to-right evaluation only for single-table UPDATE.
 	// Keep the existing simultaneous projection path for multi-target and UPDATE
 	// FROM statements, whose assignment order is not guaranteed by MySQL.
+	// A limited UPDATE must also select its row image before evaluating any
+	// assignment: otherwise a volatile RHS runs for rows discarded by LIMIT.
 	hasOnUpdateColumn := len(dmlCtx.tableDefs) == 1 && len(dmlCtx.tableDefs[0].Cols) > 0 &&
 		slices.IndexFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
 			return col != nil && col.OnUpdate != nil && col.OnUpdate.Expr != nil
 		}) >= 0
 	sequentialAssignments := !updateHasMultipleSourceTables(stmt) && len(dmlCtx.tableDefs) == 1 &&
 		len(dmlCtx.updateAssignments) == 1 &&
-		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn) && stmt.From == nil
+		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn || stmt.Limit != nil) && stmt.From == nil
 	sequentialExprs := make([][]UpdateAssignment, len(dmlCtx.aliases))
 
 	for i, alias := range dmlCtx.aliases {
@@ -690,12 +679,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 			}
 
-			deferNumericContext := false
-			_, columnAssignment := unwrapParenExpr(updateExpr).(*tree.UnresolvedName)
 			for _, colDef := range tableDef.Cols {
 				if colDef.Name == colName {
-					deferNumericContext = builder.deferSetUpdateNumericContext(colDef.Typ, updateExpr)
-
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {
 							if constExpr.ValType == tree.P_null {
@@ -717,9 +702,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 
 			oldPos := oldColName2Idx[alias+"."+colName]
-			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; (useNumericAssignmentContext(typ, stmt.Ignore) ||
-				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferNumericContext && !isPreparedAssignmentParam(builder, updateExpr) {
-				updateNumericTargets[oldPos] = typ
+			target := &tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ
+			updateTargets[oldPos] = target
+			if useNumericAssignmentContext(*target, stmt.Ignore) && !isPreparedAssignmentParam(builder, updateExpr) {
+				updateNumericTargets[oldPos] = *target
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
 			oldColName2Idx[alias+"."+colName] = int32(len(selectList))
@@ -767,6 +753,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	bindCtx.numericProjectionTypes = make([]Type, len(selectList))
 	for pos, typ := range updateNumericTargets {
 		bindCtx.numericProjectionTypes[pos] = typ
+	}
+	if len(updateTargets) > 0 {
+		bindCtx.assignmentTargets = make([]*Type, len(selectList))
+		for pos, typ := range updateTargets {
+			bindCtx.assignmentTargets[pos] = typ
+		}
 	}
 
 	previousScope := builder.updateTargetScope
@@ -989,7 +981,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	}
 	appendAutomaticAssignments := func(guard bool) error {
 		changedPredicates := make(map[string]*plan.Expr)
-		needsAutomaticConsumer := false
+		// Sequential generated recomputation must consume the materialized
+		// assignment image rather than inline a second volatile RHS copy.
+		needsAutomaticConsumer := sequentialAssignments && slices.ContainsFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
+			return col.GeneratedCol != nil
+		})
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue
@@ -3185,8 +3181,8 @@ func generatedColumnDefaultAssignment(col *plan.ColDef, expr tree.Expr) bool {
 	if col.GeneratedCol == nil {
 		return false
 	}
-	_, isDefault := expr.(*tree.DefaultVal)
-	return isDefault
+	_, ok := expr.(*tree.DefaultVal)
+	return ok
 }
 
 func validateRepeatedPhysicalTargetPrimaryKeyUpdate(ctx context.Context, dmlCtx *DMLContext) error {

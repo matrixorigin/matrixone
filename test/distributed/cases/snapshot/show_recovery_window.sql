@@ -114,6 +114,7 @@ drop snapshot sys_sp2;
 drop snapshot sys_sp3;
 drop snapshot sys_sp4;
 drop pitr sys_pitr0;
+drop account acc1;
 drop pitr sys_pitr1;
 drop pitr sys_pitr2;
 drop pitr sys_pitr3;

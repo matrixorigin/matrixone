@@ -92,7 +92,7 @@ func (v *Vector) UnionByMask(w *Vector, mask *bitmap.Bitmap, mp *mpool.MPool) er
 func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt int) {
 	dst := toSliceOfLengthNoTypeCheck[T](v, out+cnt)
 	src := toSliceOfLengthNoTypeCheck[T](w, rows)
-	if ws := ownedWordsFor(mask, rows); ws != nil {
+	if ws := directWordsFor(mask, rows); ws != nil {
 		// The word holding row rows-1 needs its bits past rows cleared; keep
 		// that test out of the loop over the (mostly zero) other words.
 		last, tail := tailOf(rows)
@@ -135,7 +135,7 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 		return
 	}
 	words := maskWords(mask, rows)
-	mr := newMaskReader(mask)
+	mr := maskReader{mask: mask}
 	for i := 0; i < words; i++ {
 		if word := selectedWord(&mr, i, rows); word != 0 {
 			out = gatherWord(dst, src, word, 64*i, out)
@@ -239,12 +239,13 @@ func selectedCount(mask *bitmap.Bitmap, rows int) int {
 	return mask.CountRange(0, uint64(rows))
 }
 
-// ownedWordsFor returns the words of an owned mask that cover rows [0, rows),
-// or nil for a read-only view (read through Word instead). Bits at or past
-// rows in word tailOf(rows) must be cleared by the caller.
-func ownedWordsFor(mask *bitmap.Bitmap, rows int) []uint64 {
+// directWordsFor returns the words of mask that cover rows [0, rows), or nil
+// when they cannot be read in place (Bitmap.DirectWords) and are read through
+// Word instead. Bits at or past rows in word tailOf(rows) must be cleared by
+// the caller.
+func directWordsFor(mask *bitmap.Bitmap, rows int) []uint64 {
 	words := maskWords(mask, rows)
-	data := mask.OwnedWords()
+	data := mask.DirectWords()
 	if len(data) < words || data == nil {
 		return nil
 	}
@@ -260,15 +261,15 @@ func tailOf(rows int) (int, uint64) {
 	return (rows - 1) / 64, ^uint64(0) >> uint(64-rows%64)
 }
 
-// maskReader reads a selection a word at a time: straight from the words of
-// an owned bitmap, through Word for a read-only view.
+// maskReader reads a selection a word at a time: straight from its words where
+// Bitmap.DirectWords allows it, through Word otherwise.
 type maskReader struct {
 	mask  *bitmap.Bitmap
 	words []uint64
 }
 
 func newMaskReader(mask *bitmap.Bitmap) maskReader {
-	words := mask.OwnedWords()
+	words := mask.DirectWords()
 	if len(words) < mask.NumWords() {
 		// Not the shape the invariant promises; read through Word.
 		words = nil

@@ -43,8 +43,8 @@ func TestCleanerDoesNotDeleteTombstoneCreatedAfterServiceSnapshot(
 			defer close(releaseLaterCycles)
 
 			// Ensure both services are included in the cleaner snapshot.
-			a.getCtl("s1")
-			a.getCtl("s2")
+			a.getCtl("s1").tryCannotCommit("seed-s1")
+			a.getCtl("s2").tryCannotCommit("seed-s2")
 
 			targetService := <-firstService
 			<-secondQueryEntered

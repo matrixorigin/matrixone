@@ -556,7 +556,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.numericProjectionTypes, subCtx.assignmentTargets = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
 		info.rootId, err = builder.bindSelect(stmt.Rows, subCtx, false)
 		if err != nil {
 			return false, nil, nil, err
@@ -1702,7 +1702,7 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 		return nil, err
 	}
 	var rewritten bool
-	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType)
+	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType, false)
 	if err != nil || rewritten {
 		return expr, err
 	}
@@ -1766,14 +1766,23 @@ func (builder *QueryBuilder) isStoredDecimalAssignmentSource(expr *Expr, target 
 	return false
 }
 
-func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type) (*Expr, bool, error) {
+func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type, explicitCast bool) (*Expr, bool, error) {
 	if builder == nil || expr == nil || sourceExpr == nil {
 		return expr, false, nil
 	}
 	if makeTypeByPlan2Type(targetType).IsNumeric() && !isSetPlanType(&targetType) {
+		var field *Type
 		if col := expr.GetCol(); col != nil {
 			if nodeID, ok := builder.tag2NodeID[col.RelPos]; ok && nodeID >= 0 && int(nodeID) < len(builder.ctxByNode) {
 				if owner := builder.ctxByNode[nodeID]; owner != nil {
+					// A flattened scalar UPDATE may point straight at the
+					// inner SELECT. Its field identity ends at that boundary.
+					if !explicitCast && owner.subqueryNestingDepth > 0 {
+						return expr, false, nil
+					}
+					if !explicitCast && types.T(expr.Typ.Id).IsMySQLString() && col.RelPos == owner.rootTag() {
+						field = enumSetResultTypeFromProvenance(owner.outputColumnProvenanceForProject(col.ColPos))
+					}
 					if typ := owner.mysqlSpecialCanonicalTypeForExpr(expr); isSetPlanType(typ) {
 						value, err := makeCanonicalSetValue(builder.GetContext(), expr, typ)
 						return value, false, err
@@ -1784,9 +1793,17 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		if raw, ok := builder.materializeTransparentMySQLSpecialValue(expr); ok {
 			return raw, false, nil
 		}
+		// Grouping and deduplication may retain a field declaration even
+		// when no individual input slot survives. Decode only lossless labels.
+		if mysqlSpecialNumericTypeReversible(field) {
+			value, err := makeMySQLSpecialNumericValue(builder.GetContext(), expr, field)
+			return value, false, err
+		}
 	}
-	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, true, nil) {
+	// Explicit integer CAST can request a hidden SET bitmap. An assignment
+	// must use the result exposed by a scalar subquery or set operation.
+	if explicitCast && types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
+		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, projectedSetCast, nil) {
 		bitmap, ok := builder.materializeProjectedSetBitmap(expr, nil)
 		if !ok {
 			return nil, false, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven SET bitmap projection")
@@ -1804,13 +1821,21 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
-	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, visited)
+	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, projectedJSON, visited)
 }
+
+type displayProjectionUse uint8
+
+const (
+	projectedJSON displayProjectionUse = iota
+	projectedSetCast
+	projectedStorageAssignment
+)
 
 func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	expr *Expr,
 	isDisplayValue func(*Expr) bool,
-	requireAllSetInputs bool,
+	use displayProjectionUse,
 	visited map[[2]int32]struct{},
 ) bool {
 	if isDisplayValue(expr) {
@@ -1824,13 +1849,13 @@ func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	if !ok {
 		return false
 	}
-	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, use, visited)
 }
 
 func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	nodeID, colPos int32,
 	isDisplayValue func(*Expr) bool,
-	requireAllSetInputs bool,
+	use displayProjectionUse,
 	visited map[[2]int32]struct{},
 ) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -1850,29 +1875,38 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	if colPos < 0 || int(colPos) >= len(node.ProjectList) {
 		return false
 	}
+	if use == projectedStorageAssignment {
+		// Carrying hidden storage must never change a DISTINCT/group key.
+		if node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_UNION_ALL {
+			return false
+		}
+		if int(nodeID) < len(builder.ctxByNode) {
+			if owner := builder.ctxByNode[nodeID]; owner != nil && (owner.isDistinct || len(owner.groups) != 0 || owner.subqueryNestingDepth != 0) {
+				return false
+			}
+		}
+	}
 	switch node.NodeType {
 	case plan.Node_UNION, plan.Node_UNION_ALL,
 		plan.Node_MINUS, plan.Node_MINUS_ALL,
 		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
-		if !requireAllSetInputs && node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL {
+		if use == projectedJSON && node.NodeType != plan.Node_UNION && node.NodeType != plan.Node_UNION_ALL {
 			if len(node.Children) == 0 || node.Children[0] < 0 || int(node.Children[0]) >= len(builder.qry.Nodes) {
 				return false
 			}
-			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, visited)
+			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, use, visited)
 		}
 		if len(node.Children) == 0 {
 			return false
 		}
 		hasDisplayValue := false
 		for _, childID := range node.Children {
-			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, visited) {
+			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, use, visited) {
 				hasDisplayValue = true
 				continue
 			}
-			// A NULL branch is neutral only for a SET proof that has at least
-			// one real SET display branch. Do not let an all-NULL expression or
-			// an unrelated integer assignment enter the SET materializer.
-			if requireAllSetInputs && builder.isProjectedNullValueAtNode(childID, colPos, nil) {
+			// A bare NULL is neutral only alongside a proven storage value.
+			if use != projectedJSON && builder.isProjectedNullValueAtNode(childID, colPos, nil) {
 				continue
 			}
 			return false
@@ -1880,13 +1914,12 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 		return hasDisplayValue
 	}
 
-	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, use, visited)
 }
 
 // isProjectedNullValueAtNode follows a projection boundary to prove that an
-// output column is a NULL literal. It is used only to admit a neutral NULL
-// branch alongside a separately proven SET display branch; an all-NULL set
-// operation must not acquire SET provenance by itself.
+// output column is a NULL literal. An all-NULL set operation must not
+// acquire storage provenance by itself.
 func (builder *QueryBuilder) isProjectedNullValueAtNode(
 	nodeID, colPos int32,
 	visited map[[2]int32]struct{},
@@ -2050,16 +2083,18 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	return GetColExpr(raw.Typ, col.RelPos, pos)
 }
 
-// materializeProjectedSetBitmap carries a proven SET bitmap through projection
-// boundaries. Set-operation inputs are materialized at the same hidden position
-// so the node can expose one physical uint64 output. The proof phase above runs
-// first, therefore mixed SET/VARCHAR operations are never mutated here.
-func (builder *QueryBuilder) materializeProjectedSetBitmap(
-	expr *Expr,
-	visited map[[2]int32]struct{},
+func (builder *QueryBuilder) materializeProjectedSetBitmap(expr *Expr, visited map[[2]int32]struct{}) (*Expr, bool) {
+	return builder.materializeProjectedStorage(expr, Type{Id: int32(types.T_uint64)}, visited)
+}
+
+// After proving compatibility, carry one hidden slot at the same position in
+// every arm. Keep ENUM's declaration for conversion and SET's physical bitmap
+// for numeric consumers. Assignment restores the SET declaration at the edge.
+func (builder *QueryBuilder) materializeProjectedStorage(
+	expr *Expr, storageType Type, visited map[[2]int32]struct{},
 ) (*Expr, bool) {
-	if bitmap, ok := storedSetBitmapExpr(expr); ok {
-		return bitmap, true
+	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
+		return raw, true
 	}
 	col := expr.GetCol()
 	if col == nil {
@@ -2069,11 +2104,11 @@ func (builder *QueryBuilder) materializeProjectedSetBitmap(
 	if !ok {
 		return expr, false
 	}
-	return builder.materializeProjectedSetBitmapAtNode(nodeID, col.ColPos, col.RelPos, visited)
+	return builder.materializeProjectedStorageAtNode(nodeID, col.ColPos, col.RelPos, storageType, visited)
 }
 
-func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
-	nodeID, colPos, outputTag int32,
+func (builder *QueryBuilder) materializeProjectedStorageAtNode(
+	nodeID, colPos, outputTag int32, storageType Type,
 	visited map[[2]int32]struct{},
 ) (*Expr, bool) {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -2084,9 +2119,12 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 	if colPos < 0 || int(colPos) >= len(node.ProjectList) {
 		return nil, false
 	}
-	bitmapType := plan.Type{Id: int32(types.T_uint64), NotNullable: node.ProjectList[colPos].Typ.NotNullable}
+	storageType.NotNullable = node.ProjectList[colPos].Typ.NotNullable
+	if isSetPlanType(&storageType) {
+		storageType.Enumvalues = ""
+	}
 	if pos, ok := builder.setBitmapByDisplayNode[key]; ok {
-		return GetColExpr(bitmapType, outputTag, pos), true
+		return GetColExpr(storageType, outputTag, pos), true
 	}
 	if visited == nil {
 		visited = make(map[[2]int32]struct{})
@@ -2112,42 +2150,44 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 			if len(child.BindingTags) == 0 {
 				return nil, false
 			}
-			bitmap, found := builder.materializeProjectedSetBitmapAtNode(childID, colPos, child.BindingTags[0], visited)
-			if !found || bitmap.GetCol() == nil || bitmap.GetCol().ColPos != pos {
+			raw, found := builder.materializeProjectedStorageAtNode(childID, colPos, child.BindingTags[0], storageType, visited)
+			if !found || raw.GetCol() == nil || raw.GetCol().ColPos != pos {
 				return nil, false
 			}
 		}
 		leftTag := builder.qry.Nodes[node.Children[0]].BindingTags[0]
-		node.ProjectList = append(node.ProjectList, GetColExpr(bitmapType, leftTag, pos))
+		node.ProjectList = append(node.ProjectList, GetColExpr(storageType, leftTag, pos))
 		builder.setBitmapByDisplayNode[key] = pos
-		return GetColExpr(bitmapType, outputTag, pos), true
+		return GetColExpr(storageType, outputTag, pos), true
 	}
 
 	displayExpr := node.ProjectList[colPos]
-	// A pure NULL UNION branch has no stored SET bitmap, but it must still
-	// contribute a nullable hidden bitmap column so that the set operation keeps
-	// NULL rows NULL while non-NULL branches retain their original bitmaps.
+	var raw *Expr
 	if isNullLiteralExpr(displayExpr) {
-		bitmap := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
+		storageType.NotNullable = false
+		raw = &plan.Expr{
+			Typ:  storageType,
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
 		}
-		pos := int32(len(node.ProjectList))
-		node.ProjectList = append(node.ProjectList, bitmap)
-		builder.setBitmapByDisplayNode[key] = pos
-		return GetColExpr(bitmap.Typ, outputTag, pos), true
-	}
-
-	bitmap, found := builder.materializeProjectedSetBitmap(displayExpr, visited)
-	if !found {
-		return nil, false
+	} else {
+		var found bool
+		raw, found = builder.materializeProjectedStorage(displayExpr, storageType, visited)
+		if !found {
+			return nil, false
+		}
 	}
 	pos := int32(len(node.ProjectList))
-	node.ProjectList = append(node.ProjectList, bitmap)
-	bitmapType = bitmap.Typ
-	bitmapType.Enumvalues = ""
+	node.ProjectList = append(node.ProjectList, raw)
 	builder.setBitmapByDisplayNode[key] = pos
-	return GetColExpr(bitmapType, outputTag, pos), true
+	return GetColExpr(raw.Typ, outputTag, pos), true
+}
+
+func bindInsertValueExpr(binder Binder, astExpr tree.Expr, colTyp Type) (*plan.Expr, error) {
+	expr, err := binder.BindExpr(astExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	return mysqlSpecialAssignmentValue(astExpr, expr, colTyp), nil
 }
 
 func forceCastExprWithName(ctx context.Context, expr *Expr, targetType Type, funcName string) (*Expr, error) {
@@ -2622,6 +2662,7 @@ func buildValueScan(
 			}
 			binder := NewDefaultBinder(builder.GetContext(), nil, nil, sourceType, nil)
 			binder.builder = builder
+			binder.tableDef = tableDef
 			for _, r := range slt.Rows {
 				// Keep legacy implicit TIMESTAMP NULL semantics consistent with
 				// the main INSERT value-scan path. This must run before the
@@ -2686,7 +2727,7 @@ func buildValueScan(
 						return nil, err
 					}
 				} else {
-					defExpr, err = binder.BindExpr(r[i], 0, true)
+					defExpr, err = bindInsertValueExpr(binder, r[i], col.Typ)
 					if err != nil {
 						return nil, err
 					}

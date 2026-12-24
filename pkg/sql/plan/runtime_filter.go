@@ -103,9 +103,14 @@ func analyzeRuntimeFilterJoinPolicy(node *plan.Node) runtimeFilterJoinPolicy {
 		}
 
 	case plan.Node_ANTI:
+		// A RIGHT ANTI join's filter drops list rows whose key the outer side
+		// lacks, NULL keys included. A null-aware join must see a NULL list
+		// key (x NOT IN (list) is then never TRUE), so a list key that is not
+		// proven NOT NULL gets no filter; the local domains follow this policy.
+		eligible := node.IsRightJoin && !node.NullAwareList
 		return runtimeFilterJoinPolicy{
-			eligible:              node.IsRightJoin,
-			requiresLocalDelivery: node.IsRightJoin,
+			eligible:              eligible,
+			requiresLocalDelivery: eligible,
 		}
 
 	case plan.Node_DEDUP:
