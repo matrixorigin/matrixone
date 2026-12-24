@@ -31,8 +31,8 @@ import (
 
 var scanCollectedBatches = regexp.MustCompile(`ScanCollectedBatches:[1-9]`)
 
-// A selective scan collects the few rows of each block if the result cannot depend
-// on the batches. MAX does not allow it, so with it the same query gives the
+// A selective scan below a join collects the few rows of each block if the result
+// cannot depend on the batches. MAX does not allow it, so with it the same query gives the
 // expected rows.
 func TestScanCollectsForExactAggregates(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
@@ -87,30 +87,34 @@ func TestScanCollectsForExactAggregates(t *testing.T) {
 			return plan
 		}
 
+		// The filter makes dim the smaller side, so that f is not read into the hash table.
+		const joined = "f, dim where f.k = dim.k and dim.name = 'name 3' and "
 		const join = "f, dim where f.k = dim.k and f.c = 'c7' and (dim.name = 'name 3' and f.n >= 5000 or dim.name = 'name 4' and f.n <= 400000)"
-		check("count", "count(*)", "f where c = 'c7'", true)
-		check("sum of decimals", "sum(d), count(s)", "f where c = 'c7'", true)
+		// Only a join does so much for each batch that collecting pays.
+		check("no join", "count(*)", "f where c = 'c7'", false)
+		check("count", "count(*)", joined+"c = 'c7'", true)
+		check("sum of decimals", "sum(d), count(s)", joined+"c = 'c7'", true)
 		check("join with a filter above", "sum(f.d), count(*)", join, true)
-		check("no row", "sum(d), count(*)", "f where c = 'c7' and s = 'none'", false)
-		check("sum of floats", "sum(x), count(*)", "f where c = 'c7'", false)
+		check("no row", "sum(d), count(*)", joined+"c = 'c7' and s = 'none'", false)
+		check("sum of floats", "sum(x), count(*)", joined+"c = 'c7'", false)
 		// prefix_eq takes the prefix from the first row of the batch.
-		check("first row decides", "count(if(prefix_eq(p, p), 1, null))", "f where c = 'c7'", false)
-		check("first row decides in the filter", "count(*)", "f where c = 'c7' and (prefix_eq(p, p) or v < 0)", false)
-		check("large strings", "count(length(space(big)))", "f where c = 'c7'", false)
-		check("large strings in the filter", "count(*)", "f where c = 'c7' and length(space(big)) >= 0", false)
-		check("other filter", "count(*)", "f where v = 7", false)
-		check("text", "count(txt), sum(d)", "f where c = 'c7'", false)
+		check("first row decides", "count(if(prefix_eq(p, p), 1, null))", joined+"c = 'c7'", false)
+		check("first row decides in the filter", "count(*)", joined+"c = 'c7' and (prefix_eq(p, p) or v < 0)", false)
+		check("large strings", "count(length(space(big)))", joined+"c = 'c7'", false)
+		check("large strings in the filter", "count(*)", joined+"c = 'c7' and length(space(big)) >= 0", false)
+		check("other filter", "count(*)", joined+"v = 7", false)
+		check("text", "count(txt), sum(d)", joined+"c = 'c7'", false)
 
 		execSQLDB(t, ctx, db, "begin")
 		execSQLDB(t, ctx, db, "insert into f select id + 1000000, k, v, n, c, p, big, d, x, s, txt from f where v = 7 and id < 100000")
 		execSQLDB(t, ctx, db, "delete from f where v = 7 and id > 400000 and id < 900000")
-		check("own changes", "sum(d), count(*)", "f where c = 'c7'", true)
+		check("own changes", "sum(d), count(*)", joined+"c = 'c7'", true)
 		execSQLDB(t, ctx, db, "rollback")
 
 		force := plan2.GetForceScanOnMultiCN()
 		defer plan2.SetForceScanOnMultiCN(force)
 		plan2.SetForceScanOnMultiCN(true)
-		require.Contains(t, check("two CNs", "sum(d), count(*)", "f where c = 'c7'", true), readiness.peerAddr)
+		require.Contains(t, check("two CNs", "sum(d), count(*)", joined+"c = 'c7'", true), readiness.peerAddr)
 		require.Contains(t, check("join on two CNs", "sum(f.d), count(*)", join, true), readiness.peerAddr)
 	})
 }

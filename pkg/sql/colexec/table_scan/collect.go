@@ -219,7 +219,7 @@ func (c *collectState) sizeWith(more *batch.Batch) (size uint64, ok bool) {
 	} else if c.pending != nil {
 		columns = len(c.pending.Vecs)
 	}
-	copied := 0
+	copied := collectRows / 8 // no null bitmap that has to grow is larger
 	grown := func(used, capacity, added int) bool {
 		if used+added <= capacity {
 			return true

@@ -34,9 +34,22 @@ type RowHolder interface {
 // operator that implements neither interface forbids it for its children.
 func configureHeldRows(op Operator) {
 	reader, whole := op.(WholeInputReader)
-	for i := range op.GetOperatorBase().Children {
-		SetChildMayHoldRows(op, i, whole && reader.ReadsWholeInput(i))
+	for i, child := range op.GetOperatorBase().Children {
+		SetChildMayHoldRows(op, i, whole && hashJoinIn(child) && reader.ReadsWholeInput(i))
 	}
+}
+
+// hashJoinIn reports whether op or an operator below it in its pipeline is a hash
+// join. Only a join does so much for each batch that fewer of them are worth a copy
+// of the rows; without one, a query that counts many columns gets slower.
+func hashJoinIn(op Operator) bool {
+	for op.OpType() != HashJoin {
+		if op.GetOperatorBase().NumChildren() == 0 {
+			return false
+		}
+		op = op.GetOperatorBase().GetChildren(0)
+	}
+	return true
 }
 
 // SetChildMayHoldRows passes the permission to one child of op.

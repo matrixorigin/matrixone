@@ -494,6 +494,7 @@ func TestScanSizeCountsOnlyStringsOfItsRows(t *testing.T) {
 	type part struct {
 		batches, rows, dropped, width int
 		nulls                         bool
+		columns                       int // instead of the three of strings: numbers
 	}
 	// Strings of width, width/2 and 8 bytes; short ones are stored in the row itself.
 	run := func(t *testing.T, parts []part) (sizes []uint64) {
@@ -505,7 +506,19 @@ func TestScanSizeCountsOnlyStringsOfItsRows(t *testing.T) {
 		var most uint64
 		for _, p := range parts {
 			buf := batch.NewWithSize(3)
+			if p.columns > 0 {
+				buf = batch.NewWithSize(p.columns)
+				for i := range buf.Vecs {
+					buf.Vecs[i] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+					for row := range p.rows + p.dropped {
+						require.NoError(t, vector.AppendFixed(buf.Vecs[i], int32(row), p.nulls && row == 0, proc.Mp()))
+					}
+				}
+			}
 			for i, width := range []int{p.width, p.width / 2, 8} {
+				if p.columns > 0 {
+					break
+				}
 				buf.Vecs[i] = vector.NewVec(types.New(types.T_varchar, 1024, 0), proc.Mp())
 				for row := range p.rows + p.dropped {
 					require.NoError(t, vector.AppendBytes(buf.Vecs[i], make([]byte, width), p.nulls && row%9 == 8, proc.Mp()))
@@ -564,6 +577,12 @@ func TestScanSizeCountsOnlyStringsOfItsRows(t *testing.T) {
 		{batches: 116, rows: 64, width: 8},
 		{batches: 1, rows: 64, width: 1024},
 		{batches: 1, rows: 64, dropped: 1, width: 1024},
+	})
+
+	// The first NULL comes late, and the null bitmaps grow with the last batch: the
+	// old and the new one of a column exist together.
+	run(t, []part{
+		{batches: 126, rows: 64, columns: 30}, {batches: 2, rows: 64, columns: 30, nulls: true},
 	})
 
 	rng := rand.New(rand.NewPCG(1, 2))
