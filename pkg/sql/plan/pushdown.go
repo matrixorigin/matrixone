@@ -1437,8 +1437,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 // where a plain ANTI join counts it as no match. Declared NOT NULL types do
 // not show the NULLs of MAX() over an empty set, of an outer join, of a set
 // operation's branch or of a nested mark, so both operands are taken as
-// possibly NULL. This costs nothing: the marked joins run as loop joins, as
-// they do without the mark, and the loop join tracks UNKNOWN anyway.
+// possibly NULL. The marked joins run as loop joins, as they do without the
+// mark, and reuse the UNKNOWN tracking the loop join already does: no extra
+// scan or pass.
 //
 // Only an uncorrelated join without an equality is marked. NOT IN, whose
 // equality makes a hash join, and correlated forms, whose correlation must

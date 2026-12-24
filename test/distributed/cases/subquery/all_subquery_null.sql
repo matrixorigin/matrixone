@@ -28,12 +28,12 @@ select count(*) from a left join b on a.id = b.id where b.k > all (select id fro
 select count(*) from a left join b on a.id = b.id where b.k >= all (select id from a where id = 1);
 select count(*) from a left join b on a.id = b.id where b.k <> all (select id from a where id = 3);
 -- The list comes from a set operation: a branch can yield NULL.
-select count(*) from a where a.id > all (select k from b union all select max(k) from b where k < 0);
-select count(*) from a where a.id > all (select k from b union select max(k) from b where k < 0);
-select count(*) from a where a.id > all (select k from b union all select b.k from a x left join b on x.id = b.id);
+select count(*) from a where a.id > all (select k from b where k = 1 union all select max(k) from b where k < 0);
+select count(*) from a where a.id > all (select k from b where k = 1 union select max(k) from b where k < 0);
+select count(*) from a where a.id > all (select k from b where k = 1 union all select b.k from a x left join b on x.id = b.id);
 select count(*) from a where a.id > all (select max(k) from b where k < 0 except select k from b);
 select count(*) from a where a.id > all (select k from b where k = 1 union all select max(k) from b where k < 2);
-select count(*) from a where a.id > all (select k from b union all (select k from b where k > 1 union all select max(k) from b where k < 0));
+select count(*) from a where a.id > all (select k from b where k = 1 union all (select k from b where k > 5 union all select max(k) from b where k < 0));
 -- The list holds the result of an inner ANY or IN, which is UNKNOWN when its
 -- own list is MAX() of an empty set.
 create table t (v bool not null);
