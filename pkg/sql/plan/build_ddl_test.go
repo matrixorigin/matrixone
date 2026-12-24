@@ -1981,7 +1981,7 @@ func TestBuildCreateOrReplaceViewRejectsRecursiveDefinition(t *testing.T) {
 		{
 			name:    "past timestamp without snapshot",
 			sql:     "create or replace view v as select n_nationkey from v {timestamp = '2020-01-01 00:00:00'}",
-			wantErr: "invalid argument invalid timestamp value, no corresponding snapshot , bad value 2020-01-01 00:00:00",
+			wantErr: "invalid argument invalid timestamp value, no corresponding snapshot (interpreted as 2020-01-01T00:00:00Z, default UTC, valid window [now - 1h0m0s, now] or a matching snapshot), bad value 2020-01-01 00:00:00",
 		},
 		{
 			name:            "if not exists keeps body as no-op",
@@ -10593,4 +10593,43 @@ func TestInlineVectorIndexWithoutOptionsUsesParamsFromTree(t *testing.T) {
 			require.Equal(t, want, got)
 		})
 	}
+}
+
+func TestTimestampHintTimeZones(t *testing.T) {
+	mock := NewMockCompilerContext(false, nil)
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("session", 8*3600)
+	mock.GetProcessFunc = func() *process.Process { return proc }
+	ctx := &viewReplacementCompilerContext{
+		rootSQLCompilerContext: &rootSQLCompilerContext{MockCompilerContext: mock},
+		timestampValid:         true,
+	}
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	resolve := func(s string) (*Snapshot, error) {
+		return builder.ResolveTsHint(&tree.AtTimeStamp{
+			Type: tree.ATTIMESTAMPTIME, Expr: tree.NewNumVal(s, s, false, tree.P_char),
+		})
+	}
+	want := time.Date(2020, 1, 1, 4, 45, 10, 720204123, time.UTC).UnixNano()
+	for _, s := range []string{
+		"2020-01-01 04:45:10.720204123",
+		"2020-01-01 04:45:10.720204123Z",
+		"2020-01-01 12:45:10.720204123+08:00",
+		"2019-12-31 23:45:10.720204123 -05:00",
+	} {
+		t.Run(s, func(t *testing.T) {
+			snapshot, err := resolve(s)
+			require.NoError(t, err)
+			require.Equal(t, want, snapshot.TS.PhysicalTime)
+		})
+	}
+	for _, s := range []string{"2020-01-01 04:45:10+24:00", "2020-01-01 04:45:10-01:60", "2999-01-01 00:00:00Z"} {
+		_, err := resolve(s)
+		require.Error(t, err, s)
+	}
+	ctx.timestampValid = false
+	_, err := resolve("2020-01-01 12:45:10.720204123+08:00")
+	require.ErrorContains(t, err, "2020-01-01T04:45:10.720204123Z")
+	require.ErrorContains(t, err, "default UTC")
+	require.ErrorContains(t, err, "valid window")
 }

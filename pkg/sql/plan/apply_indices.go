@@ -6067,9 +6067,33 @@ func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Nod
 	return scan
 }
 
+// nameRegularIndexOnlyScan records the source binding independently of the
+// physical column names used by text EXPLAIN and scan consumers.
+func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
+	tag := scan.BindingTags[0]
+	builder.addNameByColRef(tag, scan.TableDef)
+	sourceTag := source.BindingTags[0]
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[tag] = alias
+		return
+	}
+	var tableName string
+	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
+		if binding := ctx.bindingByTag[sourceTag]; binding != nil {
+			tableName = binding.table
+		}
+	}
+	if tableName == "" && len(source.TableDef.Cols) > 0 {
+		tableName = qualifiedColumnTableName(builder.nameByColRef[[2]int32{sourceTag, 0}], source.TableDef.Cols[0].Name)
+	}
+	if tableName != "" {
+		builder.scanTableAliasByTag[tag] = tableName
+	}
+}
+
 // appendRegularIndexOnlyScan publishes an already constructed scan.
 func (builder *QueryBuilder) appendRegularIndexOnlyScan(source, scan *plan.Node) int32 {
-	builder.addNameByColRef(scan.BindingTags[0], scan.TableDef)
+	builder.nameRegularIndexOnlyScan(source, scan)
 	id := builder.appendNode(scan, builder.ctxByNode[source.NodeId])
 	builder.inheritIndexHints(id, source.NodeId)
 	forceScanNodeStatsTP(id, builder)
@@ -6121,6 +6145,7 @@ func (builder *QueryBuilder) trySpatialIndexOnlyScan(idxDef *IndexDef, node *pla
 		newFilterList = append(newFilterList, replaceColumnsForExpr(DeepCopyExpr(filter), spatialColMap))
 	}
 
+	builder.inheritScanTableAlias(node.BindingTags[0], idxTag)
 	idxScanInfo := plan.IndexScanInfo{
 		IsIndexScan:    true,
 		IndexName:      idxDef.IndexName,

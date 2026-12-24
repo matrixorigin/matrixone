@@ -3605,8 +3605,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if err != nil {
 					return 0, err
 				}
-				if radix := boundDecimalRadixAssignmentSource(updateExpr, colDef.Typ); radix != nil {
-					updateExpr = radix
+				updateExpr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), updateExpr, updateExpr, colDef.Typ)
+				if err != nil {
+					return 0, err
 				}
 			}
 
@@ -5960,14 +5961,7 @@ func (builder *QueryBuilder) insertDecimalRadixAssignment(nodeID int32, pos int,
 	if source.Typ.NotNullable {
 		return radix, nil
 	}
-	isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*Expr{source})
-	if err != nil {
-		return nil, err
-	}
-	nullValue := makePlan2NullConstExprWithType()
-	nullValue.Typ = radix.Typ
-	nullValue.Typ.NotNullable = false
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{isNull, nullValue, radix})
+	return decimalRadixAssignmentWithNullCheck(builder.GetContext(), source, radix)
 }
 
 // castInsertSourceColumn casts one bound source column to its target column

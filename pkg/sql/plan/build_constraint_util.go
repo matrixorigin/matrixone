@@ -864,8 +864,9 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 						if err != nil {
 							return false, nil, nil, err
 						}
-						if radix := boundDecimalRadixAssignmentSource(defExpr, col.Typ); radix != nil {
-							defExpr = radix
+						defExpr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), defExpr, defExpr, col.Typ)
+						if err != nil {
+							return false, nil, nil, err
 						}
 					}
 					defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
@@ -1695,10 +1696,11 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	); err != nil {
 		return nil, err
 	}
-	if radix := boundDecimalRadixAssignmentSource(sourceExpr, targetType); radix != nil {
-		expr = radix
-	}
 	var err error
+	expr, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), expr, sourceExpr, targetType)
+	if err != nil {
+		return nil, err
+	}
 	var rewritten bool
 	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType)
 	if err != nil || rewritten {
@@ -2226,26 +2228,47 @@ func insertDecimalLiteralNeedsAdjustment(proc *process.Process, numVal *tree.Num
 	return err != nil || !canInsert
 }
 
-// boundDecimalRadixAssignmentSource normalizes only syntax-owned radix
+// normalizeBoundDecimalRadixAssignment normalizes only syntax-owned radix
 // literals. Binary data and persisted column expressions keep their decoding.
-func boundDecimalRadixAssignmentSource(source *Expr, target Type) *Expr {
+func normalizeBoundDecimalRadixAssignment(ctx context.Context, expr, source *Expr, target Type) (*Expr, error) {
 	if !types.T(target.Id).IsDecimal() || !isBinaryNumericLiteral(source) {
-		return nil
+		return expr, nil
 	}
-	lit := source.GetLit()
-	if lit.Isnull || lit.Src != nil {
-		return nil
+	lit := plan.NumericLiteralSource(source)
+	if lit == nil || lit.Isnull || lit.Src != nil {
+		return expr, nil
 	}
 	value, ok := lit.Value.(*plan.Literal_Sval)
 	if !ok {
-		return nil
+		return expr, nil
 	}
 	raw := strings.TrimLeft(value.Sval, "\x00")
-	if len(raw) > 32 {
-		return MakePlan2StringConstExprWithType("1e77")
+	digits := "1e77"
+	if len(raw) <= 32 {
+		var magnitude big.Int
+		digits = magnitude.SetBytes([]byte(raw)).String()
 	}
-	var magnitude big.Int
-	return MakePlan2StringConstExprWithType(magnitude.SetBytes([]byte(raw)).String())
+	radix := MakePlan2StringConstExprWithType(digits)
+	if !plan.IsGuardedLiteralCase(source.GetF()) {
+		return radix, nil
+	}
+	if expr == source {
+		return replaceGuardedLiteral(ctx, source, radix)
+	}
+	// The producer owns the guarded expression. Consume its projected value
+	// once, including its NULL and error behavior, without copying the guard.
+	return decimalRadixAssignmentWithNullCheck(ctx, expr, radix)
+}
+
+func decimalRadixAssignmentWithNullCheck(ctx context.Context, source, radix *Expr) (*Expr, error) {
+	isNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{source})
+	if err != nil {
+		return nil, err
+	}
+	nullValue := makePlan2NullConstExprWithType()
+	nullValue.Typ = radix.Typ
+	nullValue.Typ.NotNullable = false
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{isNull, nullValue, radix})
 }
 
 // decimalRadixAssignmentSource serves VALUES before binding their literals.

@@ -20002,3 +20002,40 @@ func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
 		})
 	}
 }
+
+type sqlUDFArgumentCompiler struct{ *plan2.MockCompilerContext }
+
+func (c *sqlUDFArgumentCompiler) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {
+	if name == "f_discard" {
+		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
+	}
+	return c.MockCompilerContext.ResolveUdf(name, args)
+}
+
+func TestSQLUDFArgumentSelectPrivilege(t *testing.T) {
+	for _, sql := range []string{
+		"select f_discard((select r_regionkey from region))",
+		"select exists(select f_discard((select r_regionkey from region)) from nation)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			compiler := &sqlUDFArgumentCompiler{plan2.NewMockCompilerContext(true, newPlanTestProcess(t))}
+			query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			tips, err := extractPrivilegeTipsFromPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: query}})
+			require.NoError(t, err)
+			found := false
+			for _, tip := range tips {
+				if tip.tableName == "region" {
+					require.Equal(t, PrivilegeTypeSelect, tip.typ)
+					require.Equal(t, objectTypeTable, tip.objType)
+					require.Equal(t, "tpch", tip.databaseName)
+					found = true
+				}
+			}
+			require.True(t, found)
+		})
+	}
+}

@@ -862,6 +862,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			LeftTypes:  convertToPlanTypes(t.LeftTypes),
 			RightTypes: convertToPlanTypes(t.RightTypes),
 			JoinMapTag: t.JoinMapTag,
+			NullAware:  t.NullAware,
 		}
 	case *offset.Offset:
 		in.Offset = t.OffsetExpr
@@ -1505,6 +1506,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.NonEqCond = t.NonEqCond
 		arg.JoinMapTag = t.JoinMapTag
 		arg.JoinType = t.JoinType
+		arg.NullAware = t.NullAware
 		op = arg
 	case vm.IndexJoin:
 		t := opr.GetIndexJoin()
@@ -2069,6 +2071,14 @@ func validateRemoteExpressionPipeline(
 func validateRemoteExpressionFeatures(proc *process.Process, features plan.RemoteExpressionFeatures) error {
 	if !features.Any() {
 		return nil
+	}
+	if features.GuardedLiteralCase {
+		if proc == nil {
+			return moerr.NewNotSupportedNoCtx("guarded SQL UDF literal requires protocol v135")
+		}
+		if err := plan2.RequirePersistedProtocolVersion(proc.Ctx, proc, defines.MORPCVersion135); err != nil {
+			return err
+		}
 	}
 	if features.InvalidDecimalStatisticalResultContract {
 		return moerr.NewNotSupportedNoCtx("decimal statistical result contract requires rebinding")

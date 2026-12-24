@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -503,6 +504,13 @@ type Compile struct {
 
 	// ncpu set as system.GoRoutines() while NewCompile, instead of global static value.
 	ncpu int
+	// queryNCPU is an execution-local budget. ncpu remains the immutable
+	// physical CN capacity used for placement and identity metadata.
+	queryNCPU           int32
+	adaptiveMarker      *moruntime.QueryConcurrencyMarker
+	dopReleased         atomic.Bool
+	adaptiveWrappedCtx  context.Context
+	adaptivePreviousTop context.Context
 
 	adjustTableExtraFunc     func(*api.SchemaExtra) error
 	disableDropAutoIncrement bool

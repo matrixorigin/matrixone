@@ -245,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
 		c.DiscardPreflight()
@@ -341,6 +342,8 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.releaseAdaptiveDOPSlot()
+	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
@@ -1516,14 +1519,8 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
 		defer func() { c.sequencePublications = nil }()
 	}
-	c.execType = vectorQueryExecType(sequenceExecType(
-		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
-	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
-	if executor.RequiresLocalExecution(c.proc.Ctx) && c.execType == plan2.ExecTypeAP_MULTICN {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
+	c.execType = c.classifyQueryExecType(qry)
+	c.admitAdaptiveDOP(c.proc.GetTopContext(), qry, c.execType)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
@@ -1543,12 +1540,17 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, cantCompileForPrepareErr
 	}
 
-	ncpu := int32(c.ncpu)
+	ncpu := c.effectiveNCPU()
 	if qry.MaxDop > 0 {
 		ncpu = min(ncpu, int32(qry.MaxDop))
 	}
 
-	plan2.CalcQueryDOP(c.pn, ncpu, len(c.cnList), c.execType)
+	// SHOW dispatches its embedded query here while c.pn remains a DDL plan.
+	dopPlan := c.pn
+	if dopPlan.GetDdl() != nil {
+		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
+	}
+	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
 
 	c.initAnalyzeModule(qry)
 	firstStep := c.firstStepToCompile(qry)
@@ -1658,7 +1660,7 @@ func (c *Compile) compileSinkScan(qry *plan.Query, nodeId int32) error {
 		for _, s := range n.SourceStep {
 			var edge *process.PipelineEdge
 			if c.anal.qry.LoadTag {
-				edge = process.NewPipelineEdge(int(c.ncpu), 0)
+				edge = process.NewPipelineEdge(int(c.effectiveNCPU()), 0)
 			} else {
 				edge = process.NewPipelineEdge(1, 0)
 			}
@@ -3927,7 +3929,7 @@ func (c *Compile) compileExternScanParallelWrite(node *plan.Node, param *tree.Ex
 }
 
 func (c *Compile) dispatchLoadSource(node *plan.Node, scope *Scope) ([]*Scope, error) {
-	mcpu := c.getLoadWriteS3ParallelSize(node, c.ncpu) // dop of insert scopes
+	mcpu := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU())) // dop of insert scopes
 	if mcpu == 1 {
 		return []*Scope{scope}, nil
 	}
@@ -4947,8 +4949,8 @@ func (c *Compile) parquetLoadFileFanoutDOP(node *plan.Node, param *tree.ExternPa
 			return dop
 		}
 	}
-	if c.ncpu > 0 {
-		return c.capFanoutByMaxDop(c.ncpu)
+	if c.effectiveNCPU() > 0 {
+		return c.capFanoutByMaxDop(int(c.effectiveNCPU()))
 	}
 	return 1
 }
@@ -4995,7 +4997,7 @@ func (c *Compile) getHiveFileFanoutNodes(node *plan.Node, param *tree.ExternPara
 		}
 	}
 
-	mcpu := c.ncpu
+	mcpu := int(c.effectiveNCPU())
 	if mcpu <= 0 {
 		mcpu = 1
 	}
@@ -5443,7 +5445,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
 	stageNodes := c.externalScanStageNodes(node, param)
 	if len(stageNodes) == 0 && loadTimeScanNeedsCoordinator(node, param) {
-		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(c.ncpu, 1))}}
+		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(int(c.effectiveNCPU()), 1))}}
 	}
 	if len(stageNodes) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("external scan stage has no query workers")
@@ -5453,7 +5455,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		// after admission. Keep the selected local CN, and size a private
 		// worker budget by the test threshold, actual CPUs, and query max_dop.
 		stageNodes = slices.Clone(stageNodes)
-		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], c.ncpu, testConfig.MinSize))
+		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], int(c.effectiveNCPU()), testConfig.MinSize))
 	}
 
 	if param.ScanType == tree.S3 {
@@ -5483,7 +5485,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		param.Strict && param.Parallel && param.ParallelLoadRequested &&
 		!param.Local && param.ScanType != tree.INLINE &&
 		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
-		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, c.ncpu)))
+		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, int(c.effectiveNCPU()))))
 		if param.ScanType == tree.S3 {
 			readers = min(readers, external.S3ParallelMaxnum)
 		}
@@ -5982,7 +5984,7 @@ func (c *Compile) indexSearchScanParallelism(node *plan.Node, capacity int) (int
 	if !ok || !plan2.VectorLocalDOPEnabled(hints) {
 		return 1, nil
 	}
-	return max(1, min(int(node.Stats.Dop), capacity, c.ncpu)), nil
+	return max(1, min(int(node.Stats.Dop), capacity, int(c.effectiveNCPU()))), nil
 }
 
 func (c *Compile) getCompileTableScanDataSourceTxn(s *Scope) (client.TxnOperator, context.Context, error) {
@@ -7176,7 +7178,8 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
+		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) ||
+			isNullAwareAnti(node) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
@@ -7608,7 +7611,7 @@ func (c *Compile) broadcastJoinUsesHash(node *plan.Node) bool {
 	if isMixedJSONNumericAsof(node) {
 		return true
 	}
-	isEq := plan2.IsEquiJoin2(node.OnList)
+	isEq := plan2.IsEquiJoin2(node.OnList) && !isNullAwareAnti(node)
 	if isEq && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT ||
 		node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_SEMI ||
 		node.JoinType == plan.Node_ANTI || node.JoinType == plan.Node_SINGLE ||
@@ -7674,8 +7677,8 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 				//product_l2 join is very time_consuming, increase the parallelism
 				rs[i].NodeInfo.Mcpu *= 8
 			}
-			if rs[i].NodeInfo.Mcpu > c.ncpu {
-				rs[i].NodeInfo.Mcpu = c.ncpu
+			if rs[i].NodeInfo.Mcpu > int(c.effectiveNCPU()) {
+				rs[i].NodeInfo.Mcpu = int(c.effectiveNCPU())
 			}
 		}
 		c.anal.isFirst = false
@@ -9443,7 +9446,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 				loadMergeReceiverChannelBufferSize,
 				dataScope.Proc.Reg.MergeReceivers[0].NilBatchCnt)
 		}
-		parallelSize := c.getLoadWriteS3ParallelSize(node, c.ncpu)
+		parallelSize := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU()))
 		scopes := make([]*Scope, 0, parallelSize)
 		c.hasMergeOp = true
 		for i := 0; i < parallelSize; i++ {
@@ -9543,7 +9546,7 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 	currentFirstFlag := c.anal.isFirst
 	if toWriteS3 {
 		if len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1 {
-			mcpu := c.getParallelSizeForExternalScan(node, c.ncpu)
+			mcpu := c.getParallelSizeForExternalScan(node, int(c.effectiveNCPU()))
 			if mcpu > 1 {
 				oldScope := ss[0]
 
@@ -9934,7 +9937,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
-		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
+		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
