@@ -1,0 +1,295 @@
+drop database if exists cte_common_topn;
+create database cte_common_topn;
+use cte_common_topn;
+create table t_8192(k bigint not null primary key, v bigint not null, d bigint);
+insert into t_8192 select g.result, g.result, case when mod(g.result,11)=0 then null else mod(g.result,257) end from generate_series(1,8192) g;
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c order by k+0, k limit 8)) u;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
+-- @regex("Sink Scan", true)
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Aggregate Functions: max\(t_8192\.k\), max\(t_8192\.v\)(?:(?!Plan 1:).)*Plan 1:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: (max(t_8192.k) + 0) INTERNAL, max(t_8192.k) INTERNAL  𝄀
+              Limit: 8  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    Aggregate Functions: max(t_8192.k), max(t_8192.v)  𝄀
+                    ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(k), sum(v), sum(d)  𝄀
+        ->  Union All  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c order by k+0, k limit 8)) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+16  ¦  123576  ¦  123576  ¦  1758
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d order by max(k)+0, max(k) limit 8)
+select count(*), sum(k), sum(v), sum(d) from (select k, v, d from c union all select k, v, d from c) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+16  ¦  123576  ¦  123576  ¦  1758
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select * from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c order by k+0, k limit 8)) u order by k, d;
+➤ k[-5,64,0]  ¦  v[-5,64,0]  ¦  d[-5,64,0]  𝄀
+7685  ¦  7685  ¦  232  𝄀
+7685  ¦  7685  ¦  232  𝄀
+7696  ¦  7696  ¦  243  𝄀
+7696  ¦  7696  ¦  243  𝄀
+7707  ¦  7707  ¦  254  𝄀
+7707  ¦  7707  ¦  254  𝄀
+7718  ¦  7718  ¦  8  𝄀
+7718  ¦  7718  ¦  8  𝄀
+7729  ¦  7729  ¦  19  𝄀
+7729  ¦  7729  ¦  19  𝄀
+7740  ¦  7740  ¦  30  𝄀
+7740  ¦  7740  ¦  30  𝄀
+7751  ¦  7751  ¦  41  𝄀
+7751  ¦  7751  ¦  41  𝄀
+7762  ¦  7762  ¦  52  𝄀
+7762  ¦  7762  ¦  52
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select * from ((select k, d from c order by k desc limit 5) union all (select k, d from c order by k desc limit 5)) u order by k desc, d;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*DESC(?:(?!Plan 1:).)*Limit: 5\b(?:(?!Plan 1:).)*Plan 1:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: max(t_8192.k) DESC  𝄀
+              Limit: 5  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    Aggregate Functions: max(t_8192.k)  𝄀
+                    ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: k DESC, d INTERNAL  𝄀
+        ->  Union All  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: c.k DESC  𝄀
+                          Limit: 5  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: c.k DESC  𝄀
+                          Limit: 5  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select * from ((select k, d from c order by k desc limit 5) union all (select k, d from c order by k desc limit 5)) u order by k desc, d;
+➤ k[-5,64,0]  ¦  d[-5,64,0]  𝄀
+8192  ¦  225  𝄀
+8192  ¦  225  𝄀
+8191  ¦  224  𝄀
+8191  ¦  224  𝄀
+8190  ¦  223  𝄀
+8190  ¦  223  𝄀
+8189  ¦  222  𝄀
+8189  ¦  222  𝄀
+8188  ¦  221  𝄀
+8188  ¦  221
+select * from ((select max(k) as k, d from t_8192 group by d order by k desc limit 5) union all (select max(k) as k, d from t_8192 group by d order by k desc limit 5)) u order by k desc, d;
+➤ k[-5,64,0]  ¦  d[-5,64,0]  𝄀
+8192  ¦  225  𝄀
+8192  ¦  225  𝄀
+8191  ¦  224  𝄀
+8191  ¦  224  𝄀
+8190  ¦  223  𝄀
+8190  ¦  223  𝄀
+8189  ¦  222  𝄀
+8189  ¦  222  𝄀
+8188  ¦  221  𝄀
+8188  ¦  221
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c order by k+0, k limit 9)) u;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Limit:(?:(?!Plan 1:).)*Plan 1:", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Aggregate  𝄀
+              Group Key: t_8192.d  𝄀
+              Aggregate Functions: max(t_8192.k), max(t_8192.v)  𝄀
+              ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(k), sum(v), sum(d)  𝄀
+        ->  Union All  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 9  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c order by k+0, k limit 9)) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+17  ¦  131349  ¦  131349  ¦  1821
+select count(*), sum(k), sum(v), sum(d) from ((select max(k) as k, max(v) as v, d from t_8192 group by d order by max(k)+0, max(k) limit 8) union all (select max(k) as k, max(v) as v, d from t_8192 group by d order by max(k)+0, max(k) limit 9)) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+17  ¦  131349  ¦  131349  ¦  1821
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c)) u;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Limit:(?:(?!Plan 1:).)*Plan 1:", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Aggregate  𝄀
+              Group Key: t_8192.d  𝄀
+              Aggregate Functions: max(t_8192.k), max(t_8192.v)  𝄀
+              ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(k), sum(v), sum(d)  𝄀
+        ->  Union All  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+              ->  Project  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8) union all (select k, v, d from c)) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+266  ¦  2136509  ¦  2136509  ¦  33775
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8 offset 2) union all (select k, v, d from c order by k+0, k limit 8 offset 2)) u;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Limit:(?:(?!Plan 1:).)*Plan 1:", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Aggregate  𝄀
+              Group Key: t_8192.d  𝄀
+              Aggregate Functions: max(t_8192.k), max(t_8192.v)  𝄀
+              ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(k), sum(v), sum(d)  𝄀
+        ->  Union All  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8, Offset: 2  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+              ->  Project  𝄀
+                    ->  Sort  𝄀
+                          Sort Key: (c.k + 0) INTERNAL, c.k INTERNAL  𝄀
+                          Limit: 8, Offset: 2  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), sum(k), sum(v), sum(d) from ((select k, v, d from c order by k+0, k limit 8 offset 2) union all (select k, v, d from c order by k+0, k limit 8 offset 2)) u;
+➤ count(*)[-5,64,0]  ¦  sum(k)[3,38,0]  ¦  sum(v)[3,38,0]  ¦  sum(d)[3,38,0]  𝄀
+16  ¦  123928  ¦  123928  ¦  1082
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select b, count(*), sum(k%2) from ((select 1 as b, k from c order by k%2 limit 8) union all (select 2 as b, k from c order by k%2 limit 8)) u group by b order by b;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: (max(t_8192.k) % 2) INTERNAL  𝄀
+              Limit: 8  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    Aggregate Functions: max(t_8192.k)  𝄀
+                    ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: u.b INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: b  𝄀
+              Aggregate Functions: starcount(1), sum((k % 2))  𝄀
+              ->  Union All  𝄀
+                    ->  Project  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: (c.k % 2) INTERNAL  𝄀
+                                Limit: 8  𝄀
+                                ->  Sink Scan  𝄀
+                                      DataSource: Plan 0  𝄀
+                    ->  Project  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: (c.k % 2) INTERNAL  𝄀
+                                Limit: 8  𝄀
+                                ->  Sink Scan  𝄀
+                                      DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select b, count(*), sum(k%2) from ((select 1 as b, k from c order by k%2 limit 8) union all (select 2 as b, k from c order by k%2 limit 8)) u group by b order by b;
+➤ b[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  sum(k % 2)[3,38,0]  𝄀
+1  ¦  8  ¦  0  𝄀
+2  ¦  8  ¦  0
+explain with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), count(distinct k) from ((select k from c order by k%2 limit 8) union all (select k from c order by k%2 limit 8)) u;
+-- @regex("(?s)Plan 0:(?:(?!Plan 1:).)*Sort Key:(?:(?!Plan 1:).)*Limit: 8\b(?:(?!Plan 1:).)*Plan 1:", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: (max(t_8192.k) % 2) INTERNAL  𝄀
+              Limit: 8  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: t_8192.d  𝄀
+                    Aggregate Functions: max(t_8192.k)  𝄀
+                    ->  Table Scan on cte_common_topn.t_8192  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(count(*)), count(#[0,0])  𝄀
+        ->  Aggregate  𝄀
+              Group Key: k  𝄀
+              Aggregate Functions: starcount(1)  𝄀
+              ->  Union All  𝄀
+                    ->  Project  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: (c.k % 2) INTERNAL  𝄀
+                                Limit: 8  𝄀
+                                ->  Sink Scan  𝄀
+                                      DataSource: Plan 0  𝄀
+                    ->  Project  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: (c.k % 2) INTERNAL  𝄀
+                                Limit: 8  𝄀
+                                ->  Sink Scan  𝄀
+                                      DataSource: Plan 0
+with c as (select max(k) as k, max(v) as v, d from t_8192 group by d)
+select count(*), count(distinct k) from ((select k from c order by k%2 limit 8) union all (select k from c order by k%2 limit 8)) u;
+➤ count(*)[-5,64,0]  ¦  count(distinct k)[-5,64,0]  𝄀
+16  ¦  8
+drop database cte_common_topn;
