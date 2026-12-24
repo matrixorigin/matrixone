@@ -16,6 +16,7 @@ package bloomfilter
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -311,6 +312,52 @@ func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
 			checkProbeMatchesScalar(t, f.blocks, convertKeys[int16](keys))
 			checkProbeMatchesScalar(t, f.blocks, convertKeys[int8](keys))
 		}
+	}
+}
+
+// The one-pass loop gives the scalar loop's answers for every batch length
+// around its hand-over from the first chunk, and for the limits of each width.
+func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
+	lengths := []int{0, 1, 2, 7, 8, 9, 15, 16, 17, 33, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
+	require.Len(t, newTestBlockedFilter(t, 1).blocks, 1)
+	for _, size := range []int64{1, 20_000} {
+		f := newTestBlockedFilter(t, size)
+		blockedFilterAddScalar(f.blocks, []int64{math.MinInt64, math.MaxInt64, math.MinInt32, math.MaxInt32,
+			math.MinInt16, math.MaxInt16, math.MinInt8, math.MaxInt8, -1, 0}, nil)
+		for _, n := range lengths {
+			checkTestKeysMatchesScalar[int64](t, f, types.T_int64, n, math.MinInt64, math.MaxInt64)
+			checkTestKeysMatchesScalar[int32](t, f, types.T_int32, n, math.MinInt32, math.MaxInt32)
+			checkTestKeysMatchesScalar[int16](t, f, types.T_int16, n, math.MinInt16, math.MaxInt16)
+			checkTestKeysMatchesScalar[int8](t, f, types.T_int8, n, math.MinInt8, math.MaxInt8)
+		}
+	}
+}
+
+func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, f *BlockedFilter, oid types.T, n int, lowest, highest T) {
+	t.Helper()
+	present := []T{lowest, highest, 0}
+	mixed, all, null := make([]T, n), make([]T, n), func(i int) bool { return i%7 == 3 }
+	for i := range n {
+		mixed[i], all[i] = T(i*2654435761), present[i%len(present)]
+		if i%5 == 0 {
+			mixed[i] = all[i]
+		}
+	}
+	mp := mpool.MustNewZero()
+	for _, keys := range [][]T{mixed, all} {
+		want, got := make([]uint8, n), make([]uint8, n)
+		blockedFilterTestKeysScalar(f.blocks, keys, want)
+		blockedFilterTestKeys(f.blocks, keys, got)
+		require.Equal(t, want, got)
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, nil), got))
+		require.Equal(t, want, got)
+		for i := range want {
+			if null(i) {
+				want[i] = 0
+			}
+		}
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, keys, null), got))
+		require.Equal(t, want, got)
 	}
 }
 
