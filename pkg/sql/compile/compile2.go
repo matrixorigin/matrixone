@@ -489,13 +489,35 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 	var txnOperator = c.proc.GetTxnOperator()
 
+	// Keep one statement-scoped cancellable parent across RC auto-retries and
+	// Sirius reads. Retry compilation calls ResetQueryContext and rebuilds a
+	// fresh per-attempt query context under the current top context; pinning the
+	// txn tracker's cancel callback to this stable statement context ensures
+	// retries and Sirius executions still cancel promptly on CN fence.
+	var stmtCancel context.CancelCauseFunc
+	if c.runSqlToken == 0 && txnOperator != nil {
+		origTopCtx := c.proc.GetTopContext()
+		parentCtx := origTopCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		var stmtCtx context.Context
+		stmtCtx, stmtCancel = context.WithCancelCause(parentCtx)
+		c.proc.ReplaceTopCtx(stmtCtx)
+		defer func() {
+			c.proc.ReplaceTopCtx(origTopCtx)
+			c.proc.ResetQueryContext()
+			stmtCancel(nil)
+		}()
+	}
+
 	// init context for pipeline.
 	c.proc.ResetQueryContext()
 	c.InitPipelineContextToExecuteQuery()
 
 	// record this query to compile service.
 	if c.runSqlToken == 0 {
-		if err = TryMarkQueryRunning(c, txnOperator); err != nil {
+		if err = tryMarkQueryRunningWithCancel(c, txnOperator, stmtCancel); err != nil {
 			return nil, err
 		}
 		defer finishQuery(c, txnOperator, &err)

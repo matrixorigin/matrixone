@@ -234,14 +234,33 @@ func (l *lockTableAllocator) AddCannotCommit(values []pb.OrphanTxn) [][]byte {
 
 func (l *lockTableAllocator) addCannotCommitLocked(values []pb.OrphanTxn) [][]byte {
 	var committing [][]byte
+	var clockOffset int64
+	if l.clock != nil {
+		if offset := l.clock.MaxOffset(); offset > 0 {
+			clockOffset = int64(offset)
+		}
+	}
 	for _, v := range values {
 		c := l.getCtl(v.Service)
+		expiresAt := v.ExpireAtUnixNano
+		// TN admits a Commit while now < DeadlineUnixNano + TN.MaxOffset.
+		// Extending the CN-supplied persistent fence expiry by TN's own
+		// clock offset guarantees the allocator fence strictly outlives TN
+		// commit admission even when CN and TN configure different MaxOffset
+		// values.
+		if v.Persist && expiresAt > 0 && clockOffset > 0 {
+			if expiresAt <= math.MaxInt64-clockOffset {
+				expiresAt += clockOffset
+			} else {
+				expiresAt = math.MaxInt64
+			}
+		}
 		for _, txn := range v.Txn {
 			state := c.tryCannotCommit(
 				util.UnsafeBytesToString(txn),
 				commitFence{
 					persist:        v.Persist,
-					expiresAt:      v.ExpireAtUnixNano,
+					expiresAt:      expiresAt,
 					commitSequence: v.CommitSequence,
 				},
 			)
@@ -420,6 +439,9 @@ func (l *lockTableAllocator) Valid(
 	}
 	c := l.getCtl(serviceID)
 	state := c.beginCommitWithBinds(util.UnsafeBytesToString(txnID), commitMeta, binds)
+	if state == expiredCommitState {
+		return nil, moerr.NewTxnNotActiveNoCtx("commit request expired")
+	}
 	if state == cannotCommitState {
 		return nil, moerr.NewCannotCommitOrphanNoCtx()
 	}
@@ -1143,7 +1165,8 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		if snapshot.hasRejected {
 			// Probe only controllers that have orphan tombstones. Controllers
 			// without rejected state still reach applyCommitCleanup below.
-			didReset := false
+			resetSucceeded := false
+			resetUnsupported := false
 			for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
 				valid, actives, err := getActiveTxnFunc(ctx, sid)
 				if err == nil {
@@ -1151,16 +1174,23 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 						// A recovery endpoint can have been reassigned to another CN
 						// after a later hot recreate. That CN legitimately replies
 						// Valid=false for this incarnation, but the response came from
-						// the wrong process. Refresh the endpoint once before treating
-						// a successful negative response as authoritative.
-						if attempt == 1 {
-							if l.resetActiveTxnBackend(ctx, sid) == backendResetSucceeded {
-								didReset = true
-								continue
+						// the wrong process. Only treat a negative response as
+						// authoritative after an authoritative endpoint refresh has
+						// actually succeeded in this sweep.
+						if !resetSucceeded {
+							if !resetUnsupported && attempt < getActiveTxnMaxAttempts {
+								switch l.resetActiveTxnBackend(ctx, sid) {
+								case backendResetSucceeded:
+									resetSucceeded = true
+									continue
+								case backendResetUnsupported:
+									resetUnsupported = true
+								}
 							}
-							// Reset failure and unsupported reset both leave the
-							// observation tied to a potentially stale endpoint. Its
-							// negative reply is not evidence that the service is inactive.
+							// Reset failure, unsupported reset, or an unconfirmed final
+							// negative response leaves the observation tied to a
+							// potentially stale endpoint. Preserve unknown state instead
+							// of deleting cannot-commit tombstones.
 							break
 						}
 						activeTxnMap[sid] = nil
@@ -1207,9 +1237,13 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 				// getter attaches its context cause, and some MORPC failures are only
 				// recognizable through that wrapped error. Resetting inside the getter
 				// can therefore miss exactly the BackendClosed path we are recovering.
-				if !didReset {
-					l.resetActiveTxnBackend(ctx, sid)
-					didReset = true
+				if !resetSucceeded && !resetUnsupported {
+					switch l.resetActiveTxnBackend(ctx, sid) {
+					case backendResetSucceeded:
+						resetSucceeded = true
+					case backendResetUnsupported:
+						resetUnsupported = true
+					}
 				}
 
 				l.logger.Error("get active txn failed",
@@ -1957,8 +1991,9 @@ func validateServiceWithContext(
 type ctlState int
 
 var (
-	committingState   = ctlState(0)
-	cannotCommitState = ctlState(1)
+	committingState    = ctlState(0)
+	cannotCommitState  = ctlState(1)
+	expiredCommitState = ctlState(2)
 )
 
 // A frontier entry is retained only until its Commit admission deadline. A
@@ -2011,7 +2046,17 @@ func (c *commitCtl) beginCommitWithBinds(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.hasPersistentFenceLocked(time.Now().UnixNano(), commitMeta.Sequence) {
+	now := time.Now()
+	// Re-check the absolute commit deadline inside the admission critical
+	// section using the same clock-offset semantics as TN pre-checks. A Commit
+	// can pass TN's outer expiry check and pause before acquiring allocator
+	// locks while CN's unknown-commit fence expires and Resume runs.
+	if commitMeta.DeadlineUnixNano > 0 &&
+		!now.Before(time.Unix(0, commitMeta.DeadlineUnixNano).Add(commitMeta.ClockOffset)) {
+		return expiredCommitState
+	}
+
+	if c.hasPersistentFenceLocked(now.UnixNano(), commitMeta.Sequence) {
 		return cannotCommitState
 	}
 
@@ -2098,11 +2143,16 @@ func (c *commitCtl) tryCannotCommit(txnID string, fences ...commitFence) ctlStat
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Always record a persistent sequence fence even when txnID is currently
+	// in c.committing so any delayed or retried Commit at or below this
+	// sequence remains blocked after the in-flight commit settles.
+	if fence.persist {
+		c.addPersistentFenceLocked(time.Now().UnixNano(), fence)
+	}
 	if _, ok := c.committing[txnID]; ok {
 		return committingState
 	}
 	if fence.persist {
-		c.addPersistentFenceLocked(time.Now().UnixNano(), fence)
 		return cannotCommitState
 	}
 	c.rejectLocked(txnID)

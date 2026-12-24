@@ -39,13 +39,17 @@ func markQueryRunning(
 	c *Compile,
 	txn txnClient.TxnOperator,
 	rejectionAware bool,
+	cancelOverride context.CancelCauseFunc,
 ) error {
 	c.proc.SetBaseProcessRunningStatus(true)
 	if txn == nil {
 		c.runSqlToken = 0
 		return nil
 	}
-	_, cancel := process.GetQueryCtxCauseCancelFromProc(c.proc)
+	cancel := cancelOverride
+	if cancel == nil {
+		_, cancel = process.GetQueryCtxCauseCancelFromProc(c.proc)
+	}
 	sqlText := c.originSQL
 	if sqlText == "" {
 		sqlText = c.sql
@@ -78,13 +82,21 @@ func markQueryRunning(
 // MarkQueryRunning preserves the original, non-rejecting API contract. Callers
 // that need an admission error should use TryMarkQueryRunning.
 func MarkQueryRunning(c *Compile, txn txnClient.TxnOperator) {
-	_ = markQueryRunning(c, txn, false)
+	_ = markQueryRunning(c, txn, false, nil)
 }
 
 // TryMarkQueryRunning marks a query as running and reports SQL admission
 // rejection without publishing partial running state.
 func TryMarkQueryRunning(c *Compile, txn txnClient.TxnOperator) error {
-	return markQueryRunning(c, txn, true)
+	return markQueryRunning(c, txn, true, nil)
+}
+
+func tryMarkQueryRunningWithCancel(
+	c *Compile,
+	txn txnClient.TxnOperator,
+	cancel context.CancelCauseFunc,
+) error {
+	return markQueryRunning(c, txn, true, cancel)
 }
 
 func MarkQueryDone(c *Compile, txn txnClient.TxnOperator) {
