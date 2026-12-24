@@ -96,3 +96,63 @@ func TestGroupDirectIndexGivesHashTableResults(t *testing.T) {
 		})
 	}
 }
+
+// skippingChild leaves out the same number of groups before every batch.
+type skippingChild struct {
+	*colexec.MockOperator
+	skipped int64
+}
+
+func (c *skippingChild) TakeSkippedGroups() int64 { return c.skipped }
+
+// A scan that drops failing groups makes dense keys look sparse. With the
+// number of dropped groups the keys stay in the direct index, as without the
+// scan's help.
+func TestGroupDirectIndexCountsSkippedGroups(t *testing.T) {
+	const rows, batches, spread = aggBatchSize, 4, 512
+	for _, tc := range []struct {
+		name    string
+		skipped int64
+	}{
+		{"counted", rows * (spread - 1)},
+		{"not counted", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			inputs := make([]*batch.Batch, 0, batches+1)
+			for b := range batches {
+				values := make([]int64, rows)
+				for row := range values {
+					values[row] = int64(b*rows+row) * spread
+				}
+				input := batch.NewWithSize(1)
+				input.Vecs[0] = testutil.MakeInt64Vector(values, nil, proc.Mp())
+				input.SetRowCount(rows)
+				inputs = append(inputs, input)
+			}
+			key := colExpr(0, types.T_int64)
+			key.Typ.NotNullable = true
+			g := newGroupOp(proc, []*plan.Expr{key},
+				[]aggexec.AggFuncExecExpression{countStarAgg()})
+			g.AppendChild(&skippingChild{colexec.NewMockOperator().WithBatchs(
+				append(inputs, batch.EmptyBatch)), tc.skipped})
+			require.NoError(t, g.Prepare(proc))
+			groups := 0
+			for _, result := range collectBatches(t, g, proc) {
+				groups += result.RowCount()
+			}
+			require.Equal(t, rows*batches, groups)
+			direct := g.OpAnalyzer.GetOpStats().ExtraStats["GroupDirectIndexRows"]
+			if tc.skipped > 0 {
+				require.Equal(t, int64(rows*batches), direct)
+			} else {
+				require.Less(t, direct, int64(rows*batches))
+			}
+			g.Free(proc, false, nil)
+			for _, input := range inputs {
+				input.Clean(proc.Mp())
+			}
+		})
+	}
+}
