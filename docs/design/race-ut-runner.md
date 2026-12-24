@@ -114,11 +114,12 @@ existing engine-three cap.
 
 ## Package and runnable-root selection
 
-The runner resolves the existing complete Go package scope and exclusions.
-The runner uses `go list -find` for file and path lookups. One race test
-graph supplies both embedded owners and PR impact. It follows direct imports
-from the original packages, including internal and external test imports.
-This also finds `pkg/embed` when Go gives a recompiled copy a test suffix.
+The runner uses `go list -find` for the package inventory and file lookups.
+One race graph supplies both embedded owners and PR impact. Go reports
+internal and external test imports on the original packages. A second
+`go list -deps` resolves any missing imports together without adding test
+targets or following their tests. This avoids constructing a synthetic
+test main and recompiled variants for every package during discovery.
 Failure to resolve this required graph stops the run. Group precedence and
 the shard-stage map must form a
 complete, disjoint partition, including special HNSW, engine and plan owners.

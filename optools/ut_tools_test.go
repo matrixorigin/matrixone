@@ -949,6 +949,16 @@ func TestLight(t *testing.T) {}
 	if actual := strings.TrimSpace(string(output)); actual != "example.com/cluster-scope/pkg/owner" {
 		t.Fatalf("partial scope included an unrequested package: %s", actual)
 	}
+
+	// Resolving test imports is mandatory even when the first query
+	// successfully loads every production package in the scope.
+	writeScopeFixture(t, root, "pkg/helper/helper.go", "package helper\nimport _ \"example.com/cluster-scope/missing\"")
+	cmd = exec.Command("bash", "-c", `source "$1"; discover_ut_packages "" ./pkg/owner`, "bash", toolsPath)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	if output, err = cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "cluster-scope/missing") {
+		t.Fatalf("missing test dependency was not reported: %v\n%s", err, output)
+	}
 }
 
 func TestListEmbeddedClusterTestPackagesPreservesGoListFailure(t *testing.T) {

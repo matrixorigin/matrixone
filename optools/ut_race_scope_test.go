@@ -737,7 +737,11 @@ func TestUTImpact(t *testing.T) {
 	write("a/a_test.go", "package a")
 	write("b/b.go", "package b\nimport _ \"example.org/m/a\"")
 	write("c/c.go", "package c")
-	write("c/c_test.go", "package c_test\nimport _ \"example.org/m/b\"")
+	// An external test reaches b through a package outside the runner's
+	// inventory. Its own tests must never propagate to c.
+	write("helper/helper.go", "package helper\nimport _ \"example.org/m/b\"")
+	write("helper/helper_test.go", "package helper\nimport _ \"example.org/m/native\"")
+	write("c/c_test.go", "package c_test\nimport _ \"example.org/m/helper\"")
 	write("d/d.go", "package d\nimport _ \"example.org/m/c\"")
 	write("d/d_test.go", "package d")
 	write("native/n.go", "package native\nimport \"C\"")

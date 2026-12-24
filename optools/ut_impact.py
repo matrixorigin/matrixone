@@ -59,30 +59,46 @@ def read_packages(data):
             pos += 1
 
 
+def list_packages(tags, targets, race):
+    # Go already reports both sets of test imports on each original package.
+    # -test also builds a synthetic main and recompiled variants for every
+    # test binary. Only the imports absent from the production graph need a
+    # second lookup. Those dependencies are never additional test targets.
+    args = ["go", "list", "-mod=readonly", "-buildvcs=false", "-tags", tags, "-deps"]
+    if race:
+        args.append("-race")
+    fields = "-json=ImportPath,Standard,Dir,GoFiles,CgoFiles,Imports"
+    timeout = None if race else 90
+    data = output(*args, fields + ",Match,TestGoFiles,XTestGoFiles,TestImports,XTestImports",
+                  "--", *targets, timeout=timeout)
+    known, imports = set(), set()
+    for node in read_packages(data):
+        known.add(node["ImportPath"])
+        if node.get("Match"):
+            imports.update(node.get("TestImports", ()))
+            imports.update(node.get("XTestImports", ()))
+        yield node
+    missing = imports - known
+    if missing:
+        for node in read_packages(output(*args, fields, "--", *sorted(missing), timeout=timeout)):
+            pkg = node["ImportPath"]
+            if pkg not in known:
+                known.add(pkg)
+                yield node
+        if not imports.issubset(known):
+            raise ValueError(f"unresolved test imports: {sorted(imports - known)}")
+
+
 class PackageGraph:
     def __init__(self, tags, targets, race):
-        # Ask Go for direct edges only. Requesting .Deps materializes the
-        # transitive dependency list separately for every test variant.
-        args = ["go", "list", "-mod=readonly", "-buildvcs=false", "-tags", tags,
-                "-test", "-deps", "-json=ImportPath,Match,ForTest,Standard,Dir,GoFiles,CgoFiles,"
-                "TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports"]
-        if race:
-            args.append("-race")
         self.reverse = defaultdict(set)
         self.test_users = defaultdict(set)
         self.owners = {}
         self.native = set()
         self.tests = set()
         self.targets = set()
-        # Required discovery shares the job deadline. Only the optional
-        # plain graph has a short timeout before falling back to full UT.
-        data = output(*args, *targets, timeout=None if race else 90)
         root = os.getcwd() + os.sep
-        for node in read_packages(data):
-            # The original package carries both sets of test imports.
-            # Recompiled variants may rename even embed to "embed [p.test]".
-            if node.get("ForTest"):
-                continue
+        for node in list_packages(tags, targets, race):
             pkg = node["ImportPath"]
             # Standard packages such as net use system libraries. External
             # Cgo and runtime library loaders need the native environment.
