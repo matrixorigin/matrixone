@@ -15,6 +15,7 @@
 package preinsertunique
 
 import (
+	"bytes"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -33,10 +34,10 @@ func (preInsertUnique *PreInsertUnique) resolveODKUKey(proc *process.Process, sl
 	constraint := c.Constraints[slot]
 	tableID := uint64(constraint.LookupRef.Obj)
 	lookupKey, lookupRow := key, row
-	if constraint.LookupRef.Obj == c.PriorData.Ref.Obj {
+	if constraint.LookupRef.Obj == c.PriorData.Ref.Obj && len(constraint.Types) == 1 {
 		lookupKey, lookupRow = basePK, baseRow
 	}
-	prior, err := preInsertUnique.PriorDataView.Lookup(proc.Ctx, tableID, lookupKey, lookupRow)
+	prior, err := preInsertUnique.PriorDataView.Lookup(proc.Ctx, tableID, lookupKey, lookupRow, constraint.Types)
 	if err != nil || prior == nil {
 		return 0, false, err
 	}
@@ -48,7 +49,7 @@ func (preInsertUnique *PreInsertUnique) resolveODKUKey(proc *process.Process, sl
 			!odkuKeyTypeEqual(*a.old.Vecs[c.PkColumn].GetType(), *prior.Vecs[p].GetType()) {
 			return 0, false, moerr.NewInternalError(proc.Ctx, "invalid ODKU prior unique row")
 		}
-		original, err = preInsertUnique.PriorDataView.Lookup(proc.Ctx, uint64(c.PriorData.Ref.Obj), prior.Vecs[p], 0)
+		original, err = preInsertUnique.PriorDataView.Lookup(proc.Ctx, uint64(c.PriorData.Ref.Obj), prior.Vecs[p], 0, nil)
 		if err != nil {
 			return 0, false, err
 		}
@@ -78,8 +79,10 @@ func (preInsertUnique *PreInsertUnique) resolveODKUKey(proc *process.Process, sl
 	if found {
 		// The snapshot can still return an original key that an earlier action
 		// vacated. Its RowID remains known, but it is no longer a conflict claim.
-		matches := sameODKUKey(preInsertUnique.ctr.actionRows.keys.Vecs[slot], int(owner), key, row)
-		return owner, matches, nil
+		if !sameODKUKey(preInsertUnique.ctr.actionRows.keys.Vecs[slot], int(owner), key, row) {
+			return owner, false, nil
+		}
+		return owner, true, preInsertUnique.mutateODKUKeyVector(proc, slot, key, row, owner, true)
 	}
 	// Only a newly discovered original needs owned scratch. Known RowIDs,
 	// including vacated keys, already have immutable originals and current images.
@@ -111,7 +114,12 @@ func (preInsertUnique *PreInsertUnique) resolveODKUKey(proc *process.Process, sl
 	if err = preInsertUnique.retainODKULockKeys(proc, a.priorKeys, a.old.Vecs[c.PkColumn]); err != nil {
 		return 0, false, err
 	}
-	return owner, true, nil
+	// The lookup proved a single match for this constraint only. Cache it
+	// like any other owner so repeated inputs need no further snapshot I/O.
+	if preInsertUnique.ctr.acceptedKeys[slot].mayAliasZero(key, row) {
+		err = preInsertUnique.mutateODKUKeyVector(proc, slot, key, row, owner, true)
+	}
+	return owner, true, err
 }
 
 func (preInsertUnique *PreInsertUnique) snapshotODKUKeyGroups() {
@@ -123,16 +131,24 @@ func (preInsertUnique *PreInsertUnique) snapshotODKUKeyGroups() {
 
 // Existing key groups retain every old/new/transient claim. Only a fresh group
 // needs another typed lock value; cycles and repeated payload actions retain no
-// duplicate history. Base-table locks use the raw PK, not its comparison codec.
+// duplicate history. An existing row also needs its physical FOR UPDATE lock.
 func (preInsertUnique *PreInsertUnique) retainODKULockKeys(proc *process.Process, keys *batch.Batch, basePK *vector.Vector) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	for slot, keep := range a.touchedKeys {
-		if preInsertUnique.ctr.acceptedKeys[slot].index.GroupCount() == a.groupCounts[slot] {
+		index, source := &preInsertUnique.ctr.acceptedKeys[slot], keys.Vecs[slot]
+		// Deferred original claims still need their physical locks.
+		deferred := keys == a.priorKeys && index.mayAliasZero(source, 0)
+		if !deferred && index.index.GroupCount() == a.groupCounts[slot] {
 			continue
 		}
-		source := keys.Vecs[slot]
 		if c.Constraints[slot].LookupRef.Obj == c.PriorData.Ref.Obj {
-			source = basePK
+			if len(c.Constraints[slot].Types) == 1 {
+				source = basePK
+			} else if !bytes.Equal(source.GetBytesAt(0), basePK.GetBytesAt(0)) {
+				if err := keep.UnionOne(basePK, 0, proc.Mp()); err != nil {
+					return err
+				}
+			}
 		}
 		if !source.IsNull(0) {
 			if err := keep.UnionOne(source, 0, proc.Mp()); err != nil {

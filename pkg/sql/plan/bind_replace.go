@@ -170,7 +170,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	// a unique-key conflict (without a PK conflict) requires the LEFT JOIN to
 	// retrieve old-row columns for deletion. The merged-scan path only captures
 	// old columns on PK conflict, leaving them NULL when only a UK conflicts.
-	useMergedMainScan := !isFakePK && !hasMultiPartIdx && !hasUniqueIdx
+	// Merged capture reuses the incoming PK for secondary deletes. A zero
+	// conflict can have a different physical PK, so fetch the actual old key.
+	useMergedMainScan := !isFakePK && !hasMultiPartIdx && !hasUniqueIdx && !hasFloatPart(tableDef, tableDef.Pkey.Names)
 	if isFakePK && !hasUniqueIdx {
 		// No PK/UK: use NULL expressions for old columns so MULTI_UPDATE only inserts
 		for _, col := range tableDef.Cols {
@@ -420,6 +422,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 					},
 				},
 			}
+			leftExpr = constraintKey(tableDef, tableDef.Pkey.Names, leftExpr)
+			rightExpr = constraintKey(tableDef, tableDef.Pkey.Names, rightExpr)
 			pkCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{leftExpr, rightExpr})
 			joinConds = append(joinConds, pkCond)
 
@@ -516,6 +520,19 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 		buildParentFKActions = enabled
 	}
+	oldProject := builder.qry.Nodes[lastNodeID]
+	// A PK or earlier UNIQUE conflict can turn a row into a delete-only
+	// row. Keep each later UNIQUE comparison key alongside the physical
+	// key needed for index deletion, even when they occupy different slots.
+	oldUniqueKeys := make([][2]int32, len(tableDef.Indexes))
+	for i, idx := range tableDef.Indexes {
+		if !idx.Unique || skipUniqueIdx[i] {
+			continue
+		}
+		pos := oldColName2Idx[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName]
+		pos[1] = constraintPos(tableDef, idx.Parts, &oldProject.ProjectList, pos[1])
+		oldUniqueKeys[i] = pos
+	}
 	replaceDedupOldColList := func(first [2]int32) []plan.ColRef {
 		oldCols := make([]plan.ColRef, 0, 3+len(tableDef.Indexes))
 		seen := make(map[[2]int32]struct{}, 3+len(tableDef.Indexes))
@@ -548,6 +565,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			}
 			if pos, ok := oldColName2Idx[idxTableDefs[i].Name+"."+indexLookupColumnName(idxDef)]; ok {
 				appendOldCol(pos)
+			}
+			if idxDef.Unique && !skipUniqueIdx[i] {
+				appendOldCol(oldUniqueKeys[i])
 			}
 		}
 		return oldCols
@@ -590,8 +610,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 
 		joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			leftExpr,
-			rightExpr,
+			constraintKey(tableDef, tableDef.Pkey.Names, leftExpr), constraintKey(tableDef, tableDef.Pkey.Names, rightExpr),
 		})
 
 		var dedupColName string
@@ -652,6 +671,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		} else {
 			// Legacy DelRows path: used when merged-scan is disabled (e.g.
 			// tables with multi-part indexes).
+			oldPkPos[1] = constraintPos(tableDef, tableDef.Pkey.Names, &oldProject.ProjectList, oldPkPos[1])
 			dedupJoinCtx.OldColList = replaceDedupOldColList(oldPkPos)
 		}
 
@@ -713,8 +733,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		}
 
 		joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			leftExpr,
-			rightExpr,
+			constraintKey(tableDef, idxDef.Parts, leftExpr), constraintKey(tableDef, idxDef.Parts, rightExpr),
 		})
 
 		var dedupColName string
@@ -738,8 +757,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[catalog.ResolveAlias(part)]].Typ
 		}
 
-		oldPkPos := oldColName2Idx[idxTableDefs[i].Name+"."+catalog.IndexTableIndexColName]
-
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:          plan.Node_JOIN,
 			Children:          []int32{idxTableNodeID, lastNodeID},
@@ -750,7 +767,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			DedupColTypes:     dedupColTypes,
 			DedupJoinCtx: &plan.DedupJoinCtx{
 				DedupBuildKeepLast: true,
-				OldColList:         replaceDedupOldColList(oldPkPos),
+				OldColList:         replaceDedupOldColList(oldUniqueKeys[i]),
 			},
 		}, bindCtx)
 	}
@@ -801,10 +818,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			},
 		}
 
-		joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			leftExpr,
-			rightExpr,
-		})
+		// A pre-upgrade index can contain both signs. Delete only the stored key.
+		joinCond, err := bindStoredKeyEquality(builder, leftExpr, rightExpr, rightExpr.Typ)
+		if err != nil {
+			return 0, err
+		}
 
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
@@ -859,7 +877,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		lockTargets = append(lockTargets, &plan.LockTarget{
 			TableId:            tableDef.TblId,
 			ObjRef:             objRef,
-			PrimaryColIdxInBat: newPkIdx,
+			PrimaryColIdxInBat: constraintPos(tableDef, tableDef.Pkey.Names, &finalProjList, newPkIdx),
 			PrimaryColRelPos:   finalProjTag,
 			PrimaryColTyp:      finalProjList[newPkIdx].Typ,
 		})
@@ -1031,7 +1049,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 				lockTargets = append(lockTargets, &plan.LockTarget{
 					TableId:            idxTableDefs[i].TblId,
 					ObjRef:             idxObjRefs[i],
-					PrimaryColIdxInBat: int32(newIdxPos),
+					PrimaryColIdxInBat: constraintPos(tableDef, idxDef.Parts, &finalProjList, int32(newIdxPos)),
 					PrimaryColRelPos:   finalProjTag,
 					PrimaryColTyp:      finalProjList[newIdxPos].Typ,
 				})

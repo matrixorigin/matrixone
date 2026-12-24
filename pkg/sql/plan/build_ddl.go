@@ -411,14 +411,61 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 	for i, expr := range output {
 		// Preserve CTAS-only nullability (explicit DATETIME casts) even if
 		// optimization folds the expression into a non-NULL literal.
-		ctasNullable := cols[i].Typ.NotNullable && cols[i].Default.NullAbility
-		cols[i].Typ.NotNullable = expr.Typ.NotNullable
-		cols[i].Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+		col := cols[i]
+		ctasNullable := col.Typ.NotNullable && col.Default.NullAbility
+		col.Typ.NotNullable = expr.Typ.NotNullable
+		col.Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+
+		// CTAS infers a new table schema. Strip the source's AUTO_INCREMENT
+		// attribute and use the integer type's zero default for required
+		// columns. Nullable projections keep their NULL default. Explicit
+		// target definitions are applied later by buildTableDefs.
+		inheritedAutoIncr := col.Typ.AutoIncr
+		col.Typ.AutoIncr = false
+		if inheritedAutoIncr && !col.Default.NullAbility && col.Default.Expr == nil && col.Default.OriginString == "" {
+			if zero, ok := ctasAutoIncrZeroDefaultExpr(col.Typ); ok {
+				col.Default.Expr = zero
+				col.Default.OriginString = "0"
+			}
+		}
 	}
 	if prepareQuery != nil {
 		query = prepareQuery
 	}
 	return cols, query, nil
+}
+
+func ctasAutoIncrZeroDefaultExpr(typ plan.Type) (*plan.Expr, bool) {
+	var lit *plan.Expr_Lit
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit = makePlan2Int8ConstExpr(0)
+	case types.T_int16:
+		lit = makePlan2Int16ConstExpr(0)
+	case types.T_int32:
+		lit = makePlan2Int32ConstExpr(0)
+	case types.T_int64:
+		lit = makePlan2Int64ConstExpr(0)
+	case types.T_uint8:
+		lit = makePlan2Uint8ConstExpr(0)
+	case types.T_uint16:
+		lit = makePlan2Uint16ConstExpr(0)
+	case types.T_uint32:
+		lit = makePlan2Uint32ConstExpr(0)
+	case types.T_uint64:
+		if isSetPlanType(&typ) {
+			return nil, false
+		}
+		lit = makePlan2Uint64ConstExpr(0)
+	default:
+		return nil, false
+	}
+	typ.NotNullable = true
+	typ.AutoIncr = false
+	return &plan.Expr{
+		Expr: lit,
+		Typ:  typ,
+	}, true
 }
 
 func ctasExprCanBeNull(expr *Expr) bool {
@@ -2990,6 +3037,12 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 
 func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
+		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
+		for _, part := range indexInfo.KeyParts {
+			if part == nil || part.Expr != nil || part.ColName == nil {
+				return moerr.NewNotSupported(ctx.GetContext(), "unique expression indexes")
+			}
+		}
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
@@ -3746,6 +3799,13 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 	} else {
+		// Temporary tables shadow same-named permanent tables, but TRUNCATE is
+		// not supported for temporary tables. Reject the visible temporary table
+		// here so execution can never fall through to the hidden permanent table.
+		if tableDef.GetIsTemporary() {
+			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
+		}
+
 		if tableDef.TableType == catalog.SystemSourceRel {
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate source '%v' ", truncateTable.Table)
 		}

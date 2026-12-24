@@ -1261,6 +1261,9 @@ func TestRestartTimeoutDoesNotReuseActiveStartAttempt(t *testing.T) {
 func TestRestartTimeoutDoesNotPersistLateStartupCauseAcrossRetry(t *testing.T) {
 	catalog := &captureExecContextIE{}
 	releaseStart := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseStart) })
+	defer release()
+	timeout := make(chan time.Time, 1)
 	exec := &CDCTaskExecutor{
 		activeRoutine: cdc.NewCdcActiveRoutine(),
 		spec: &task.CreateCdcDetails{
@@ -1268,12 +1271,14 @@ func TestRestartTimeoutDoesNotPersistLateStartupCauseAcrossRetry(t *testing.T) {
 			TaskName: "restart-timeout-cause",
 			Accounts: []*task.Account{{Id: 1}},
 		},
-		ie:                    catalog,
-		stateMachine:          NewExecutorStateMachine(),
-		holdCh:                make(chan int, 1),
-		restartStartupTimeout: 25 * time.Millisecond,
-		taskService:           &ownedCatalogTestService{factory: func() ie.InternalExecutor { return catalog }},
+		ie:                          catalog,
+		stateMachine:                NewExecutorStateMachine(),
+		holdCh:                      make(chan int, 1),
+		restartStartupTimeoutSignal: timeout,
+		taskService:                 &ownedCatalogTestService{factory: func() ie.InternalExecutor { return catalog }},
 		startFunc: func(context.Context) error {
+			// Expire only the first attempt, after startup has actually begun.
+			timeout <- time.Now()
 			<-releaseStart
 			return errors.New("downstream authentication rejected")
 		},
@@ -1285,7 +1290,7 @@ func TestRestartTimeoutDoesNotPersistLateStartupCauseAcrossRetry(t *testing.T) {
 	persistErr, waitErr := waitForRestartPersistenceForTest(t, exec)
 	require.NoError(t, waitErr)
 	require.NoError(t, persistErr)
-	close(releaseStart)
+	release()
 	require.Eventually(t, func() bool { return exec.activeStart() == nil }, time.Second, time.Millisecond)
 	require.False(t, catalog.containsExecutedSQL("err_msg = 'downstream authentication rejected'"))
 	require.True(t, catalog.containsExecutedSQL("CDC restart startup timed out"))

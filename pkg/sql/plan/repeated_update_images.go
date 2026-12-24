@@ -32,6 +32,8 @@ func appendRepeatedImages(
 	markers []int,
 	values [][]int,
 	isIgnore bool,
+	countChanges bool,
+	ordinal int,
 ) (int32, error) {
 	if len(plans) == 0 || len(markers) != len(plans) || len(values) != len(plans) {
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE images")
@@ -51,7 +53,7 @@ func appendRepeatedImages(
 	updated := make(map[string]struct{})
 	last := appendSinkScanNode(builder, bindCtx, participantStep)
 	baseWidth := len(getProjectionByLastNode(builder, last))
-	countPos := -1
+	oldBase, countPos, changedPos := 0, -1, -1
 	for i, up := range plans {
 		if up.tableDef.TblId != table.TblId || len(up.tableDef.Cols) != oldWidth {
 			return -1, moerr.NewInternalErrorNoCtx("inconsistent repeated UPDATE target")
@@ -88,6 +90,11 @@ func appendRepeatedImages(
 			if err != nil {
 				return -1, err
 			}
+		}
+		if ordinal >= 0 && len(keys) > 0 {
+			project := getProjectionByLastNode(builder, last)
+			last = builder.restoreDMLOrder(bindCtx, last, project[ordinal])
+			builder.qry.Nodes[last].ProjectList = project
 		}
 		output := getProjectionByLastNode(builder, last)
 		base := len(output)
@@ -133,14 +140,39 @@ func appendRepeatedImages(
 				return -1, err
 			}
 		}
+		var changed *planpb.Expr
+		if countChanges {
+			// Count transitions per alias, even when a later alias restores the
+			// original row. UpdateUnique retains the previous values for absent
+			// or rejected roles, so those transitions have zero weight.
+			changed, err = builder.updateChangeWeight(table, output, 0, func(col int, _ string) (int32, int32, bool) {
+				return int32(oldBase + col), int32(current[col]), true
+			})
+			if err != nil {
+				return -1, err
+			}
+			if changed == nil {
+				changed = makePlan2Uint64ConstExprWithType(0)
+			}
+			if changedPos >= 0 {
+				changed, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "+", []*planpb.Expr{output[changedPos], changed})
+				if err != nil {
+					return -1, err
+				}
+			}
+		}
 		// Drop this role's key lookups and intermediate values before the next
-		// stage. Only the frozen inputs, current row and count remain live.
+		// stage. Only the frozen inputs, current row and counts remain live.
 		compact := append([]*planpb.Expr(nil), output[:baseWidth]...)
 		for _, pos := range current {
 			compact = append(compact, output[pos])
 		}
 		countPos = len(compact)
 		compact = append(compact, count)
+		if countChanges {
+			changedPos = len(compact)
+			compact = append(compact, changed)
+		}
 		nextEligible := make(map[string]int, len(asyncEligible))
 		for _, name := range asyncColumns {
 			previous, alreadyUpdated := asyncEligible[name]
@@ -175,8 +207,9 @@ func appendRepeatedImages(
 		last = builder.appendNode(&planpb.Node{
 			NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: compact,
 		}, bindCtx)
+		oldBase = baseWidth
 		for j := range current {
-			current[j] = baseWidth + j
+			current[j] = oldBase + j
 		}
 	}
 
@@ -213,6 +246,11 @@ func appendRepeatedImages(
 
 	projectCountPos := len(project)
 	project = append(project, output[countPos])
+	if countChanges && changedPos >= 0 {
+		first.hasRepeatedChangeCol = true
+		first.repeatedChangeCol = len(project)
+		project = append(project, output[changedPos])
+	}
 	for _, name := range asyncColumns {
 		if pos, ok := asyncEligible[name]; ok {
 			asyncEligible[name] = len(project)

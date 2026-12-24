@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -127,49 +126,14 @@ func (preInsertUnique *PreInsertUnique) Call(proc *process.Process) (vm.CallResu
 		return result, nil
 	}
 	inputBat := result.Batch
-	var bitMap *nulls.Nulls
 
 	uniqueColumnPos := preInsertUnique.PreInsertCtx.Columns
 	pkPos := int(preInsertUnique.PreInsertCtx.PkColumn)
 	isUpdate := inputBat.Vecs[len(inputBat.Vecs)-1].GetType().Oid == types.T_Rowid
 	preInsertUnique.initBuf(inputBat, uniqueColumnPos, pkPos, isUpdate)
 
-	colCount := len(uniqueColumnPos)
-
-	if colCount == 1 {
-		pos := uniqueColumnPos[indexColPos]
-		bitMap, err = util.CompactSingleIndexCol(inputBat.Vecs[pos], preInsertUnique.ctr.buf.Vecs[indexColPos], proc)
-		if err != nil {
-			return result, err
-		}
-	} else {
-		vs := make([]*vector.Vector, colCount)
-		for vIdx, pIdx := range uniqueColumnPos {
-			vs[vIdx] = inputBat.Vecs[pIdx]
-		}
-		bitMap, err = util.SerialWithCompacted(vs, preInsertUnique.ctr.buf.Vecs[indexColPos], proc, &preInsertUnique.packers, util.DefaultPackerSize)
-		if err != nil {
-			return result, err
-		}
-	}
-	preInsertUnique.ctr.buf.SetRowCount(preInsertUnique.ctr.buf.Vecs[0].Length())
-
-	if err = util.CompactPrimaryCol(inputBat.Vecs[pkPos], preInsertUnique.ctr.buf.Vecs[pkColPos], bitMap, proc); err != nil {
+	if err = util.BuildIndexBatch(inputBat, preInsertUnique.ctr.buf, uniqueColumnPos, pkPos, &preInsertUnique.packers, true, proc); err != nil {
 		return result, err
-	}
-
-	if isUpdate {
-		rowIdInBat := len(inputBat.Vecs) - 1
-		if bitMap.IsEmpty() {
-			err = preInsertUnique.ctr.buf.Vecs[rowIdColPos].UnionBatch(
-				inputBat.Vecs[rowIdInBat], 0, inputBat.Vecs[rowIdInBat].Length(), nil, proc.Mp())
-		} else {
-			err = util.CompactRowIdCol(
-				inputBat.Vecs[rowIdInBat], preInsertUnique.ctr.buf.Vecs[rowIdColPos], bitMap, proc)
-		}
-		if err != nil {
-			return result, err
-		}
 	}
 	result.Batch = preInsertUnique.ctr.buf
 	return result, nil

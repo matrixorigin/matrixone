@@ -49,6 +49,8 @@ func TestCompileSetMembershipOwnership(t *testing.T) {
 	}{
 		{name: "minus", nodeType: plan.Node_MINUS, opType: vm.Minus, leftScopes: 2, rightScopes: 2},
 		{name: "intersect", nodeType: plan.Node_INTERSECT, opType: vm.Intersect, leftScopes: 2, rightScopes: 2},
+		{name: "except_all", nodeType: plan.Node_MINUS_ALL, opType: vm.MinusAll, leftScopes: 2, rightScopes: 2, canonical: true},
+		{name: "except_all_single", nodeType: plan.Node_MINUS_ALL, opType: vm.MinusAll, leftScopes: 1, rightScopes: 1},
 		{name: "intersect_all", nodeType: plan.Node_INTERSECT_ALL, opType: vm.IntersectAll, leftScopes: 2, rightScopes: 2},
 		{name: "unrouted_shuffle_flag", nodeType: plan.Node_MINUS, opType: vm.Minus, leftScopes: 2, rightScopes: 2, shuffle: true},
 		{name: "canonical_key", nodeType: plan.Node_INTERSECT_ALL, opType: vm.IntersectAll, leftScopes: 2, rightScopes: 2, canonical: true},

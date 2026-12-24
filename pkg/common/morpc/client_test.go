@@ -1435,11 +1435,13 @@ func TestMaybeCreateLockedWithEmptyBackends(t *testing.T) {
 		newTestBackendFactory(),
 		WithClientMaxBackendPerHost(1),
 		WithClientEnableAutoCreateBackend())
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	c := rc.(*client)
 	defer func() {
 		assert.NoError(t, c.Close())
 	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	assert.True(t, c.maybeCreateLocked("b1"))
 }
@@ -1449,11 +1451,13 @@ func TestMaybeCreateLockedWithNotFullBackendsAndHasAnyBusy(t *testing.T) {
 		newTestBackendFactory(),
 		WithClientMaxBackendPerHost(3),
 		WithClientEnableAutoCreateBackend())
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	c := rc.(*client)
 	defer func() {
 		assert.NoError(t, c.Close())
 	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.mu.backends["b1"] = []Backend{
 		&testBackend{busy: false},
 		&testBackend{busy: true},
@@ -1463,11 +1467,13 @@ func TestMaybeCreateLockedWithNotFullBackendsAndHasAnyBusy(t *testing.T) {
 
 func TestMaybeCreateLockedWithNotFullBackendsAndNoBusy(t *testing.T) {
 	rc, err := NewClient("", newTestBackendFactory(), WithClientMaxBackendPerHost(3))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	c := rc.(*client)
 	defer func() {
 		assert.NoError(t, c.Close())
 	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.mu.backends["b1"] = []Backend{
 		&testBackend{busy: false},
 	}
@@ -1479,11 +1485,13 @@ func TestMaybeCreateLockedWithFullBackends(t *testing.T) {
 		newTestBackendFactory(),
 		WithClientMaxBackendPerHost(1),
 		WithClientEnableAutoCreateBackend())
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	c := rc.(*client)
 	defer func() {
 		assert.NoError(t, c.Close())
 	}()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.mu.backends["b1"] = []Backend{
 		&testBackend{busy: false},
 	}

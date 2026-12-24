@@ -205,16 +205,18 @@ func (sels *GroupSels) Get(k int32) []int32 {
 
 // JoinMap is used for join
 type JoinMap struct {
-	runtimeFilter_In  bool
-	valid             bool
-	hasNullKey        bool
-	rowCnt            int64 // for debug purpose
-	refCnt            int64
-	mpool             *mpool.MPool
-	shm               *hashmap.StrHashMap
-	ihm               *hashmap.IntHashMap
-	sels              GroupSels
-	delRows           *bitmap.Bitmap
+	runtimeFilter_In bool
+	valid            bool
+	hasNullKey       bool
+	rowCnt           int64 // for debug purpose
+	refCnt           int64
+	mpool            *mpool.MPool
+	shm              *hashmap.StrHashMap
+	ihm              *hashmap.IntHashMap
+	sels             GroupSels
+	delRows          *bitmap.Bitmap
+	// DeletedZeroKeys refines delRows for SQL-equal signed zero keys on UPDATE.
+	DeletedZeroKeys   *vector.Vector
 	batches           []*batch.Batch
 	batchRowEnds      []int64
 	memoryRelease     func()
@@ -608,6 +610,10 @@ func (jm *JoinMap) FreeMemory() {
 	jm.spillPayloadTaken = true
 	jm.spillMu.Unlock()
 	_ = payload.Close()
+	if jm.DeletedZeroKeys != nil {
+		jm.DeletedZeroKeys.Free(jm.mpool)
+		jm.DeletedZeroKeys = nil
+	}
 	jm.sels.Free(jm.mpool)
 	if jm.ihm != nil {
 		jm.ihm.Free()

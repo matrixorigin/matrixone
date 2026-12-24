@@ -161,6 +161,49 @@ func testSetTransactionIsolationTxnMeta(t *testing.T, defaultIsolation txn.TxnIs
 	require.False(t, handler.GetTxn().(interface{ RepeatableReads() bool }).RepeatableReads())
 }
 
+func TestStatementExportLoggerTxnModeOnOptimisticCN(t *testing.T) {
+	service := t.Name()
+	rt := moruntime.DefaultRuntime()
+	rt.SetGlobalVariables(moruntime.TxnMode, txn.TxnMode_Optimistic)
+	rt.SetGlobalVariables(moruntime.TxnIsolation, txn.TxnIsolation_SI)
+	rt.SetGlobalVariables(moruntime.TxnOptions, []client.TxnOption{client.WithSkipPushClientReady()})
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	txnClient := client.NewTxnClient(service, restoreTestTxnSender{})
+	t.Cleanup(func() { require.NoError(t, txnClient.Close()) })
+	txnClient.Resume()
+	InitServerLevelVars(service)
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	setPu(service, &config.ParameterUnit{SV: sv, TxnClient: txnClient})
+
+	for _, tc := range []struct {
+		name     string
+		user     string
+		explicit bool
+		mode     txn.TxnMode
+		level    txn.TxnIsolation
+	}{
+		{"logger explicit", "mo_logger", true, txn.TxnMode_Pessimistic, txn.TxnIsolation_RC},
+		{"logger implicit", "mo_logger", false, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
+		{"other user explicit", "root", true, txn.TxnMode_Optimistic, txn.TxnIsolation_SI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &TxnHandler{txnCtx: t.Context()}
+			back := &backSession{feSessionImpl: feSessionImpl{service: service}}
+			back.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: tc.user})
+			require.NoError(t, handler.createTxnOpUnsafe(&ExecCtx{
+				reqCtx: t.Context(), ses: back,
+				txnOpt: FeTxnOption{byBegin: tc.explicit},
+			}, nil))
+			t.Cleanup(func() { require.NoError(t, handler.txnOp.Rollback(context.Background())) })
+			meta := handler.txnOp.Txn()
+			require.Equal(t, tc.mode, meta.Mode)
+			require.Equal(t, tc.level, meta.Isolation)
+		})
+	}
+}
+
 type testWorkspace struct {
 	start               bool
 	incr                bool
