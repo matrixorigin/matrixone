@@ -183,7 +183,7 @@ func TestReadOnlyTransactionSQL(t *testing.T) {
 			defer exec(t, "set session transaction read write", "set global transaction read write")
 			exec(t,
 				"set transaction isolation level read committed",
-				"set global transaction isolation level read committed , read write , isolation level read committed , read only",
+				"set global transaction isolation level read committed , read write , isolation level serializable , read only",
 				"set session transaction isolation level read committed , read write , isolation level read committed , read only",
 				"set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
 				"set session transaction read write",

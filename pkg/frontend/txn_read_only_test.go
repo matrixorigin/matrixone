@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -147,6 +148,24 @@ func TestReadOnlyTransactionMigration(t *testing.T) {
 	require.True(t, active)
 	require.False(t, readOnly)
 	scalarSQL(t, dst, dstWire, "rollback")
+
+	// Pending one-shot isolation blocks migration through the same gate.
+	scalarSQL(t, ses, wire, "set transaction isolation level repeatable read")
+	_, err = exportMigrationSnapshot(ses, true)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	scalarSQL(t, ses, wire, "begin")
+	scalarSQL(t, ses, wire, "rollback")
+
+	// An explicit session level survives a transfer to a different default.
+	scalarSQL(t, ses, wire, "set session transaction isolation level read committed")
+	scalarSQL(t, dst, dstWire, "set session transaction isolation level repeatable read")
+	_, err = exportMigrationSnapshot(ses, false)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	isolationPayload, err := exportMigrationSnapshot(ses, true)
+	require.NoError(t, err)
+	migrateTo(isolationPayload)
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @@tx_isolation"), "READ-COMMITTED")
+	require.True(t, dst.isolationExplicit.Load())
 }
 
 type failChainedTxnEngine struct {
@@ -192,4 +211,119 @@ func TestExplicitSessionIsolation(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		}
 	}
+}
+
+func TestSetTransactionIsolationAliasScope(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 84)
+	th := ses.GetTxnHandler()
+	for _, alias := range []string{"transaction_isolation", "tx_isolation"} {
+		t.Run(alias, func(t *testing.T) {
+			scalarSQL(t, ses, wire, "set session transaction isolation level read committed")
+			scalarSQL(t, ses, wire, "set @@"+alias+"='REPEATABLE-READ'")
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.transaction_isolation"), "READ-COMMITTED")
+			require.True(t, th.hasPendingCharacteristics())
+			_, err := exportMigrationSnapshot(ses, true)
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+			scalarSQL(t, ses, wire, "begin")
+			defer scalarSQL(t, ses, wire, "rollback")
+			_, err = scalarSQLRequest(t, ses, wire, COM_QUERY, []byte("set @@"+alias+"='READ-COMMITTED'"))
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, uint16(1568), sqlErr.MySQLCode())
+			require.Equal(t, "25001", sqlErr.SqlState())
+			require.True(t, th.InActiveTxn())
+			require.False(t, th.hasPendingCharacteristics())
+			scalarSQL(t, ses, wire, "rollback")
+
+			stmt, err := mysql.ParseOne(t.Context(), "set @@"+alias+"='REPEATABLE-READ', session transaction_read_only=0", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			assignments, err := migrationSetAssignments(stmt.(*tree.SetVar))
+			require.NoError(t, err)
+			require.Len(t, assignments, 1)
+			require.Equal(t, "transaction_read_only", assignments[0].Name)
+		})
+	}
+}
+
+func TestSetTransactionIsolationImplicitMigration(t *testing.T) {
+	src, srcWire := newScalarSQLTestSession(t, 85)
+	dst, _ := newScalarSQLTestSession(t, 86)
+	require.False(t, src.isolationExplicit.Load())
+	requireScalarText(t, scalarSQL(t, src, srcWire, "select @@transaction_isolation"), "REPEATABLE-READ")
+	src.SetTenantInfo(getDefaultAccount())
+	role := migrationRoleState(src)
+	src.SetTenantInfo(nil)
+
+	for _, level := range []string{"REPEATABLE-READ", "READ-COMMITTED"} {
+		t.Run(level, func(t *testing.T) {
+			// Model a destination freshly authenticated with an explicit GLOBAL override.
+			account := dst.GetGlobalSysVars().Clone()
+			account.Set("transaction_isolation", level)
+			require.NoError(t, dst.initializeLoginVariables(t.Context(), account, account.Clone()))
+			require.True(t, dst.isolationExplicit.Load())
+			payload, err := exportMigrationSnapshot(src, true)
+			require.NoError(t, err)
+			dst.SetTenantInfo(getDefaultAccount())
+			defer dst.SetTenantInfo(nil)
+			require.NoError(t, Migrate(t.Context(), dst, &query.MigrateConnToRequest{
+				ConnID: 86, RoleState: role, UserDefinedVars: payload,
+			}))
+			require.False(t, dst.isolationExplicit.Load())
+			for _, alias := range []string{"transaction_isolation", "tx_isolation"} {
+				value, err := dst.GetSessionSysVar(alias)
+				require.NoError(t, err)
+				require.Equal(t, "REPEATABLE-READ", value)
+			}
+			value, err := dst.GetGlobalSysVar("transaction_isolation")
+			require.NoError(t, err)
+			require.Equal(t, level, value)
+		})
+	}
+}
+
+func TestSetTransactionGlobalEmptyCharacteristicsRequiresRole(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 87)
+	tenant := getDefaultAccount()
+	tenant.SetDefaultRole("public")
+	ses.SetTenantInfo(tenant)
+	defer ses.SetTenantInfo(nil)
+	stmt, err := mysql.ParseOne(t.Context(),
+		"set global transaction isolation level read committed, isolation level serializable", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	err = setTransactionCharacteristics(ses, &ExecCtx{reqCtx: t.Context(), ses: ses}, stmt.(*tree.SetTransaction))
+	require.ErrorContains(t, err, "do not have privilege")
+}
+
+func TestSetTransactionIsolationAliasOrdering(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 88)
+	th := ses.GetTxnHandler()
+	// A later session assignment supersedes the earlier next override.
+	scalarSQL(t, ses, wire, "set @@tx_isolation='READ-COMMITTED', session transaction_isolation='REPEATABLE-READ'")
+	require.False(t, th.hasPendingCharacteristics())
+
+	// DEFAULT for next scope reads the staged session setting, not the global one.
+	scalarSQL(t, ses, wire, "set session transaction_isolation='READ-COMMITTED', @@tx_isolation=default")
+	th.mu.Lock()
+	level := th.nextTxnIsolation
+	th.mu.Unlock()
+	require.Equal(t, tree.ISOLATION_LEVEL_READ_COMMITTED, level)
+	scalarSQL(t, ses, wire, "set @@tx_isolation='REPEATABLE-READ', @@tx_read_only=1")
+
+	// A later invalid assignment cannot publish a partial replacement.
+	_, err := scalarSQLRequest(t, ses, wire, COM_QUERY,
+		[]byte("set @@transaction_isolation='READ-COMMITTED', @@tx_read_only=9"))
+	require.Error(t, err)
+	th.mu.Lock()
+	level, mode := th.nextTxnIsolation, th.nextAccessMode
+	th.mu.Unlock()
+	require.Equal(t, tree.ISOLATION_LEVEL_REPEATABLE_READ, level)
+	require.Equal(t, tree.ACCESS_MODE_READ_ONLY, mode)
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.transaction_isolation"), "READ-COMMITTED")
+	scalarSQL(t, ses, wire, "begin")
+	defer scalarSQL(t, ses, wire, "rollback")
+	require.False(t, th.hasPendingCharacteristics())
+	_, readOnly := th.readOnlyMode()
+	require.True(t, readOnly)
 }
