@@ -222,7 +222,7 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		}
 		vec := testutil.MakeInt64Vector(keys, nil, tc.proc.Mp())
 		mask := make([]uint8, vec.Length())
-		for i := range int64(5) { // the fourth batch decides
+		for i := range int64(5) { // the counts of four batches decide before the fifth
 			require.Equal(t, runtimefilter.LocalDomainTested, probe.Test(waitContext(t), vec, mask, (i+1)*8192))
 		}
 		vec.Free(tc.proc.Mp())

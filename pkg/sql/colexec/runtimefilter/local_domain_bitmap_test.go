@@ -16,7 +16,6 @@ package runtimefilter
 import (
 	"context"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"reflect"
 	"runtime"
@@ -299,6 +298,9 @@ func TestLocalDomainDecidesAfterEnoughRows(t *testing.T) {
 	}
 	require.Zero(t, p.Stats().Decided)
 	p.Test(context.Background(), vec, mask, localDomainDecideRows)
+	require.Zero(t, p.Stats().Decided, "a scan that now stops testing must not have filled")
+	require.Equal(t, localDomainTrial, b.bitmap.state.Load())
+	p.Test(context.Background(), vec, mask, localDomainDecideRows+100)
 	require.EqualValues(t, 1, p.Stats().Decided)
 	b.free()
 }
@@ -355,7 +357,7 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 			filler, other := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
 			var wg sync.WaitGroup
 			wg.Go(func() {
-				for range localDomainDecideBatches {
+				for range localDomainDecideBatches + 1 {
 					b.check(t, filler, vec, make([]uint8, 8192))
 				}
 			})
@@ -398,9 +400,9 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		b := newBitmapDomain(t, [][]int64{sequence(1000, 2000)}, false)
-		b.bitmap.testYields, b.bitmap.wait = math.MaxInt, time.Millisecond
+		b.bitmap.testWait, b.bitmap.wait = time.Hour, time.Millisecond
 		if stuck {
-			b.bitmap.testYields = 10
+			b.bitmap.testWait = time.Microsecond
 		}
 		b.offer()
 		b.AddProbeRows(manyRows)
@@ -429,7 +431,7 @@ func TestLocalDomainFillWaitsForARunningTest(t *testing.T) {
 		wg.Go(func() { b.check(t, held, vec, make([]uint8, 8192)) })
 		<-inside
 		fill := func() {
-			for range localDomainDecideBatches {
+			for range localDomainDecideBatches + 1 {
 				b.check(t, filler, vec, make([]uint8, 8192))
 			}
 		}
@@ -483,7 +485,7 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 				mask := make([]uint8, 8192)
 				func() {
 					defer func() { require.Equal(t, panics, recover() != nil) }()
-					for range localDomainDecideBatches {
+					for range localDomainDecideBatches + 1 {
 						testBatch(ctx, p, vec, mask)
 					}
 				}()
@@ -518,13 +520,13 @@ func TestLocalDomainFillReturnsTheTableOnCancel(t *testing.T) {
 			close(announced)
 		}
 	})
-	b.bitmap.testYields = math.MaxInt
+	b.bitmap.testWait = time.Hour
 	stuck, p := b.NewProbe(b.bloom), b.NewProbe(b.bloom)
 	stuck.busy.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for range localDomainDecideBatches {
+		for range localDomainDecideBatches + 1 {
 			testBatch(ctx, p, vec, make([]uint8, 8192))
 		}
 	})
