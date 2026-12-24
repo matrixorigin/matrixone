@@ -32,7 +32,7 @@ fi
 
 shopt -s expand_aliases
 source ./utilities.sh
-source ./ut_tools.bash
+source "$PWD/ut_tools.bash"
 source ./ut_process.bash
 go version
 
@@ -235,6 +235,9 @@ UT_HEARTBEAT_PID=""
 UT_HEARTBEAT_STATE="${G_WKSP}/${G_TS}-active-ut-state.json"
 TAGS="matrixone_test"
 GO_MODULE_MODE="-mod=readonly"
+# Metadata-only queries need the active files and paths. The shared test
+# graph below owns dependency traversal and the compiler checks imports.
+GO_LIST_FLAGS=("${GO_MODULE_MODE}" -buildvcs=false -find)
 # Static analysis owns vet in the separate SCA job. Running it again for every
 # UT package duplicates work and increases race-test compile CPU/memory.
 GO_TEST_VET_FLAGS="-vet=off"
@@ -1939,7 +1942,7 @@ function run_engine_race_shards(){
         exit 143
     }
     trap cancel_engine_shards TERM
-    start_engine_child 0 go list ${GO_MODULE_MODE} \
+    start_engine_child 0 go list "${GO_LIST_FLAGS[@]}" \
         -f '{{.Dir}}{{"\t"}}{{.ImportPath}}' "${engine_package}" \
         > "${metadata_file}" 2>&1
     metadata_start_status=$?
@@ -2163,7 +2166,7 @@ function run_plan_race_shards(){
     term_pending=0
     trap 'term_pending=1' TERM
     set -m
-    go list ${GO_MODULE_MODE} \
+    go list "${GO_LIST_FLAGS[@]}" \
         -f '{{.Dir}}{{"\t"}}{{.ImportPath}}' "${plan_package}" \
         > "${metadata_file}" 2>&1 &
     plan_child_pid=$!
@@ -3342,7 +3345,7 @@ function append_pooled_package_jobs(){
     esac
     if (( status == 0 )) && [[ "${main_contract}" == independent ]]; then
         # A TestMain may own cross-root assertions or process-wide state.
-        if ! go list ${GO_MODULE_MODE} -race -tags "${TAGS}" \
+        if ! go list "${GO_LIST_FLAGS[@]}" -race -tags "${TAGS}" \
             -f '{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\n"}}{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}' \
             "${package}" > "${metadata}"; then
             status=1
@@ -3819,7 +3822,7 @@ function run_race_test_batches_impl(){
         *) status=1 ;;
     esac
     if (( status == 0 )); then
-        if ! go list ${GO_MODULE_MODE} -race -tags "${TAGS}" \
+        if ! go list "${GO_LIST_FLAGS[@]}" -race -tags "${TAGS}" \
             -f '{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\n"}}{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}' \
             "${package}" > "${metadata}" ||
             ! IFS=$'\t' read -r directory import_path < "${metadata}" ||
@@ -4044,6 +4047,12 @@ function batched_embedded_package(){
     esac
 }
 
+# Owners without a measured concurrency policy run alone. Keep their
+# whole-package rotation independent of admission to the shared pool.
+function serial_cluster_package(){
+    ! batched_embedded_package "$1" && prebuilt_race_package_is_high_footprint "$1"
+}
+
 function run_embedded_tests(){
     ut_drain_failed && return 125
     local package_scope=$1
@@ -4168,7 +4177,7 @@ function run_embedded_tests(){
                 prebuild_status=1
                 break
             fi
-            if ! go list ${GO_MODULE_MODE} -race -tags "${TAGS}" \
+            if ! go list "${GO_LIST_FLAGS[@]}" -race -tags "${TAGS}" \
                 -f '{{.Dir}}{{"\t"}}{{.ImportPath}}' "${package}" \
                 > "${report_base}.package.${package_index}.meta" ||
                 ! IFS=$'\t' read -r package_dir package_import \
@@ -4188,7 +4197,7 @@ function run_embedded_tests(){
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
         if (( pooled_ordinary )) && [[ -n "${full_cluster_scope:-}" ]]; then
             for package in ${full_cluster_scope}; do
-                if ! batched_embedded_package "${package}" && prebuilt_race_package_is_high_footprint "${package}"; then
+                if serial_cluster_package "${package}"; then
                     continue
                 fi
                 pool_rotation_dirs+="${pool_rotation_dirs:+$'\n'}${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}"
@@ -4241,10 +4250,15 @@ function run_embedded_tests(){
                 ordinary_scope="${upgrade_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${upgrade_package}")"
             fi
         fi
-        run_ut_command embedded "embedded-cluster race-test packages" \
-            env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" \
-            -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
+        if [[ "${ordinary_scope}" == "${serial_tail_scope}" ]]; then
+            run_ut_command embedded "embedded-cluster race-test packages" \
+                go_test_race_rotated "${ordinary_scope}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m"
+        else
+            run_ut_command embedded "embedded-cluster race-test packages" \
+                env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+                go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -count=1 -short -v -json -tags "${TAGS}" \
+                -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
+        fi
         package_status=$?
         if (( package_status == 125 )); then return 125; fi
         if (( package_status != 0 )); then test_status=${package_status}; fi
@@ -4383,9 +4397,7 @@ function prepare_ut_python(){
     return 0
 }
 
-# Restrict the already validated partition atomically, before any warmup.
-# Nothing in a failed or empty selection may replace the complete plan.
-function restrict_ut_packages(){
+function incremental_ut_base(){
     [[ "${UT_SHARD}" == all && "${UT_NIGHTLY}" == 0 && -n "${UT_MERGE_BASE}" ]] || return 0
     case "${UT_INCREMENTAL}" in
         auto) [[ -n "${GITHUB_EVENT_PATH:-}" && -z "${UT_RACE_TOUCHED_BASE}" &&
@@ -4393,14 +4405,15 @@ function restrict_ut_packages(){
         1) ;;
         *) return 0 ;;
     esac
-    local selected group i started=${SECONDS}
+    printf '%s\n' "${UT_MERGE_BASE}"
+}
+
+# Restrict the already validated partition atomically, before any warmup.
+function restrict_ut_packages(){
+    local selected=$1 group i
+    [[ -n "${selected}" ]] || return 0
     local -a groups=() names=(light_test_scope hnsw_package serial_test_scope cluster_test_scope
                               resource_heavy_test_scope engine_test_scope plan_package)
-    if ! selected=$(python3 optools/ut_impact.py "${UT_MERGE_BASE}" "${TAGS}" <<< "${test_scope}") ||
-        [[ -z "${selected}" ]]; then
-        logger "WRN" "No verified incremental scope; keep the full UT plan"
-        return 0
-    fi
     for group in "${names[@]}"; do
         groups+=("$(grep -Fxf <(printf '%s\n' "${selected}") <<< "${!group}")")
     done
@@ -4408,7 +4421,7 @@ function restrict_ut_packages(){
         logger "WRN" "Incremental scope mismatch; keep the full UT plan"
         return 0
     fi
-    logger "INF" "Incremental UT since ${UT_MERGE_BASE}: $(grep -c . <<< "${selected}") of $(grep -c . <<< "${test_scope}") packages (selection $((SECONDS - started))s)"
+    logger "INF" "Incremental UT since ${UT_MERGE_BASE}: $(grep -c . <<< "${selected}") of $(grep -c . <<< "${test_scope}") packages"
     printf '%s\n' "${selected}" > "${UT_DIAGNOSTIC_DIR}/ut-packages.txt"
     # Preserve root bucket membership even when pruning whole packages.
     full_cluster_scope=${cluster_test_scope}
@@ -4543,7 +4556,7 @@ function run_tests(){
 
     local test_scope
     mark_ut_stage "discovery" "resolve UT package scope" start
-    if ! test_scope=$(go list ${GO_MODULE_MODE} -buildvcs=false ./...); then
+    if ! test_scope=$(go list "${GO_LIST_FLAGS[@]}" ./...); then
         logger "ERR" "Failed to resolve the complete UT package scope"
         UT_TEST_STATUS=1
         mark_ut_stage "discovery" "resolve UT package scope" finish 1
@@ -4603,7 +4616,7 @@ function run_tests(){
         local hnsw_package
         local engine_test_scope
         local serial_test_scope
-        local cluster_test_scope full_cluster_scope=""
+        local cluster_test_scope affected_scope="" full_cluster_scope=""
         local resource_heavy_test_scope
         local light_test_scope
         local package
@@ -4665,17 +4678,17 @@ function run_tests(){
             engine_race_parallel=${HEAVY_RACE_PARALLEL}
         fi
         local HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-${heavy_race_default}}
-        if ! plan_package=$(go list ${GO_MODULE_MODE} ./pkg/sql/plan); then
+        if ! plan_package=$(go list "${GO_LIST_FLAGS[@]}" ./pkg/sql/plan); then
             logger "ERR" "Failed to resolve ./pkg/sql/plan"
             UT_TEST_STATUS=1
             return 0
         fi
-        if ! engine_package=$(go list ${GO_MODULE_MODE} ./pkg/vm/engine/test); then
+        if ! engine_package=$(go list "${GO_LIST_FLAGS[@]}" ./pkg/vm/engine/test); then
             logger "ERR" "Failed to resolve ./pkg/vm/engine/test"
             UT_TEST_STATUS=1
             return 0
         fi
-        if ! hnsw_package=$(go list ${GO_MODULE_MODE} ./pkg/vectorindex/hnsw); then
+        if ! hnsw_package=$(go list "${GO_LIST_FLAGS[@]}" ./pkg/vectorindex/hnsw); then
             logger "ERR" "Failed to resolve ./pkg/vectorindex/hnsw"
             UT_TEST_STATUS=1
             return 0
@@ -4687,7 +4700,7 @@ function run_tests(){
         # group: runner-wide admission still serializes each complete cluster
         # lifecycle. Former logservice/TAE members allocate independent ports
         # with collision retry and belong in the normal parallel scope.
-        if ! serial_test_scope=$(go list ${GO_MODULE_MODE} \
+        if ! serial_test_scope=$(go list "${GO_LIST_FLAGS[@]}" \
             ./pkg/tests/issues); then
             logger "ERR" "Failed to resolve serial race-test packages"
             UT_TEST_STATUS=1
@@ -4697,12 +4710,15 @@ function run_tests(){
         # Derive cluster owners from each race test binary's complete dependency
         # graph. This also catches packages that start a cluster through a test
         # helper, without relying on an incomplete directory allowlist.
-        if ! cluster_test_scope=$(list_embedded_cluster_test_packages ${test_scope}); then
+        mark_ut_stage discovery "resolve UT test dependencies" start
+        if ! discover_ut_packages "$(incremental_ut_base)" ${test_scope}; then
+            mark_ut_stage discovery "resolve UT test dependencies" finish 1
             logger "ERR" "Failed to discover embedded-cluster race-test packages"
             UT_TEST_STATUS=1
             return 0
         fi
 
+        mark_ut_stage discovery "resolve UT test dependencies" finish 0
         # Group precedence is exclusive > embedded cluster > resource heavy >
         # light. Keep every package in exactly one group even when its test
         # dependencies evolve.
@@ -4725,7 +4741,7 @@ function run_tests(){
         fi
 
         # TAE db tests have the longest tail in the two-slot heavy/plan overlap.
-        if ! resource_heavy_test_scope=$(go list ${GO_MODULE_MODE} \
+        if ! resource_heavy_test_scope=$(go list "${GO_LIST_FLAGS[@]}" \
             ./pkg/vm/engine/tae/db/test \
             ./pkg/fileservice \
             ./pkg/sql/plan/function \
@@ -4766,10 +4782,16 @@ function run_tests(){
             return 0
         fi
         light_test_scope=$(order_scope_by_cost "${light_test_scope}" "${UT_LIGHT_COST_PROFILE:-}")
-        # Packages that go test runs rotate as whole packages under -race.
-        select_race_rotation_packages ${light_test_scope} "${hnsw_package}" ${resource_heavy_test_scope}
+        # Admission and race selection are independent. Include serial
+        # cluster owners in the original whole-package rotation inventory.
+        local -a serial_owners=()
+        for package in ${cluster_test_scope}; do
+            if serial_cluster_package "${package}"; then serial_owners+=("${package}"); fi
+        done
+        select_race_rotation_packages ${light_test_scope} "${hnsw_package}" ${resource_heavy_test_scope} \
+            ${serial_owners[@]+"${serial_owners[@]}"}
 
-        restrict_ut_packages
+        restrict_ut_packages "${affected_scope}"
         prepare_ut_python || { UT_TEST_STATUS=1; return 0; }
 
         if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then

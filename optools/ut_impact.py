@@ -6,7 +6,7 @@
 # Unless required by applicable law or agreed to in writing, software is
 # distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
-"""List packages affected by a PR. Any uncertainty keeps the original UT plan."""
+"""Resolve embedded test owners and PR impact from the same Go package graph."""
 
 from collections import defaultdict
 import json
@@ -17,8 +17,8 @@ import subprocess
 import sys
 
 
-def output(*args):
-    return subprocess.check_output(args, text=True, timeout=90)
+def output(*args, timeout=90):
+    return subprocess.check_output(args, text=True, timeout=timeout)
 
 
 def changed_files(base):
@@ -48,49 +48,84 @@ def changed_files(base):
     return changed
 
 
-# Keep production and test edges separate. A test import can select its
-# owner, but cannot affect packages importing the owner's production code.
-def affected(changed, tags, race):
-    test_only = all(p.endswith("_test.go") for p in changed)
-    args = ["go", "list", "-mod=readonly", "-buildvcs=false", "-tags", tags]
-    if race:
-        args.append("-race")
-    targets = sorted({"./" + os.path.dirname(p) for p in changed}) if test_only else ["./..."]
-    fmt = ('{{.ImportPath}}\t{{.Dir}}\t{{join .GoFiles " "}} {{join .CgoFiles " "}} '
-           '{{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}\t'
-           '{{join .Imports " "}}\t{{join .TestImports " "}} {{join .XTestImports " "}}\t'
-           '{{len .TestGoFiles}} {{len .XTestGoFiles}}')
-    owners = {}
-    reverse = defaultdict(set)
-    test_users = defaultdict(set)
-    tests = set()
-    for row in output(*args, "-f", fmt, *targets).splitlines():
-        pkg, directory, files, imports, test_imports, counts = row.split("\t")
-        if counts != "0 0":
-            tests.add(pkg)
-        rel = os.path.relpath(directory)
-        for name in files.split():
-            path = os.path.normpath(os.path.join(rel, name))
-            if path in changed:
-                owners[path] = pkg
-        for dep in imports.split():
-            reverse[dep].add(pkg)
-        for dep in test_imports.split():
-            test_users[dep].add(pkg)
-    if changed - owners.keys():
-        raise ValueError(f"inactive or missing input {min(changed - owners.keys())!r}")
-    production = {pkg for path, pkg in owners.items() if not path.endswith("_test.go")}
-    pending = list(production)
-    selected = set(owners.values())
-    while pending:
-        pkg = pending.pop()
-        selected.update(test_users[pkg])
-        pending.extend(reverse[pkg] - production)
-        production.update(reverse[pkg])
-    return selected | production, tests
+def read_packages(data):
+    # go list emits a stream of JSON objects, not an array.
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(data):
+        pkg, pos = decoder.raw_decode(data, pos)
+        yield pkg
+        while pos < len(data) and data[pos].isspace():
+            pos += 1
 
 
-def main(base, tags):
+class PackageGraph:
+    def __init__(self, tags, targets, race):
+        # Ask Go for direct edges only. Requesting .Deps materializes the
+        # transitive dependency list separately for every test variant.
+        args = ["go", "list", "-mod=readonly", "-buildvcs=false", "-tags", tags,
+                "-test", "-deps", "-json=ImportPath,Match,ForTest,Dir,GoFiles,CgoFiles,"
+                "TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports"]
+        if race:
+            args.append("-race")
+        self.reverse = defaultdict(set)
+        self.test_users = defaultdict(set)
+        self.owners = {}
+        self.tests = set()
+        self.targets = set()
+        # Required discovery shares the job deadline. Only the optional
+        # plain graph has a short timeout before falling back to full UT.
+        data = output(*args, *targets, timeout=None if race else 90)
+        root = os.getcwd() + os.sep
+        for node in read_packages(data):
+            # The original package carries both sets of test imports.
+            # Recompiled variants may rename even embed to "embed [p.test]".
+            if node.get("ForTest"):
+                continue
+            pkg = node["ImportPath"]
+            for dep in node.get("Imports", ()):
+                self.reverse[dep].add(pkg)
+            # A local dependency can affect tests even when the runner
+            # excludes the dependency itself from the executable scope.
+            directory = node.get("Dir", "")
+            if directory.startswith(root):
+                rel = directory[len(root):]
+                for field in ("GoFiles", "CgoFiles", "TestGoFiles", "XTestGoFiles"):
+                    for name in node.get(field, ()):
+                        self.owners[os.path.join(rel, name)] = pkg
+            if not node.get("Match"):
+                continue
+            self.targets.add(pkg)
+            for field in ("TestImports", "XTestImports"):
+                for dep in node.get(field, ()):
+                    self.test_users[dep].add(pkg)
+            if node.get("TestGoFiles") or node.get("XTestGoFiles"):
+                self.tests.add(pkg)
+        if not self.targets:
+            raise ValueError("empty package graph")
+
+    def consumers(self, production):
+        # A test import selects its owner, never that owner's consumers.
+        seen = set(production)
+        pending = list(seen)
+        tests = set()
+        while pending:
+            pkg = pending.pop()
+            tests.update(self.test_users[pkg])
+            pending.extend(self.reverse[pkg] - seen)
+            seen.update(self.reverse[pkg])
+        return (seen | tests) & self.targets
+
+    def affected(self, changed):
+        missing = changed - self.owners.keys()
+        if missing:
+            raise ValueError(f"inactive or missing input {min(missing)!r}")
+        production = {self.owners[p] for p in changed if not p.endswith("_test.go")}
+        direct = {self.owners[p] for p in changed}
+        return (direct & self.targets) | self.consumers(production)
+
+
+def affected(base, tags, targets, race):
     event = os.environ.get("GITHUB_EVENT_PATH")
     if event:
         pr = json.loads(Path(event).read_text())["pull_request"]
@@ -102,18 +137,34 @@ def main(base, tags):
     if output("git", "status", "--porcelain", "--untracked-files=all", "--",
               "*.go", "go.mod", "go.sum"):
         raise ValueError("uncommitted Go inputs")
-    selected, tests = affected(changed, tags, True)
+    selected = race.affected(changed)
     if any(not p.endswith("_test.go") for p in changed):
-        plain, _ = affected(changed, tags, False)
-        selected.update(plain)
-    selected.intersection_update(sys.stdin.read().split())
-    if not selected.intersection(tests):
+        selected.update(PackageGraph(tags, targets, False).affected(changed))
+    if not selected.intersection(race.tests):
         raise ValueError("no affected test package")
-    print("\n".join(sorted(selected)))
+    return selected
+
+
+def main(tags, embed, base, *targets):
+    # Broken cluster discovery is fatal. A bad PR diff or an unavailable
+    # optional plain graph only disables pruning.
+    race = PackageGraph(tags, targets, True)
+    for pkg in sorted(race.consumers({embed}) & (race.tests | {embed})):
+        print("cluster", pkg, sep="\t")
+    if base:
+        try:
+            selected = affected(base, tags, targets, race)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"UT impact unavailable: {error}. Keeping full UT plan.", file=sys.stderr)
+            return
+        for pkg in sorted(selected):
+            print("affected", pkg, sep="\t")
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        sys.exit(f"UT impact unavailable: {error}")
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"UT package discovery failed: {error}")

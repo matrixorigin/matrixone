@@ -173,11 +173,13 @@ vendor-build: proto-vendor
 # code generation
 ###############################################################################
 
+# Only verify resolution. Listing selected fields skips the per-package
+# transitive dependency lists while still loading the test imports.
 .PHONY: config
 config:
 	$(info [Verify Go package graph])
 	@for i in 1 2 3; do \
-		GOPROXY="$(GOPROXY)" go list $(GO_MODULE_MODE) -buildvcs=false -test ./... >/dev/null && exit 0; \
+		GOPROXY="$(GOPROXY)" go list $(GO_MODULE_MODE) -buildvcs=false -test -json=ImportPath ./... >/dev/null && exit 0; \
 		echo "go package graph verification failed (attempt $$i/3), retrying..."; \
 		sleep $$((i * 5)); \
 	done; \

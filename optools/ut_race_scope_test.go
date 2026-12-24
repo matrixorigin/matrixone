@@ -42,6 +42,12 @@ case "$1" in
   printf '%s\t%s\nfixture_test.go\n' "$dir" "$package"
   exit 0 ;;
  test)
+  if [[ "$MODE" == serial ]]; then
+   [[ " $* " == *' -p 1 '* && " $* " != *' -c '* ]] || exit 107
+   race=0; [[ " $* " == *' -race '* ]] && race=1
+   printf '%s %s\n' "${!#}" "$race" >> "$CASE_DIR/executed"
+   exit 0
+  fi
   [[ " $* " == *' -c '* ]] || exit 90
   package=${!#}; leaf=${package##*/}
   race=0; [[ " $* " == *' -race '* ]] && race=1
@@ -90,7 +96,11 @@ UT_RACE_SCOPE=rotate
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
-if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
+if [[ "$MODE" == serial ]]; then
+ full_cluster_scope=$scope
+ scope="$root/first"$'\n'"$root/second"
+ RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second"
+elif [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
  shard_engine=0
  full_cluster_scope=$scope
  scope="$root/arrowload"
@@ -114,6 +124,10 @@ function list_racy_test_roots() {
 status=0
 run_embedded_tests "$scope" || status=$?
 [[ "$status" == 0 ]] || { cat "$CASE_DIR/messages" >&2; exit 95; }
+if [[ "$MODE" == serial ]]; then
+ [[ $(sort "$CASE_DIR/executed") == "$root/first 0"$'\n'"$root/second 1" ]] || exit 108
+ exit 0
+fi
 if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
  # Same six directories determine the rotation. Only affected binaries
  # are linked, and no upgrade or multicn job is added to enable the pool.
@@ -153,7 +167,7 @@ else
 fi
 [[ "$(grep ' 1$' "$CASE_DIR/executed" | sort)" == "$expected" ]] || { sort "$CASE_DIR/executed" >&2; exit 102; }
 `
-	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched"} {
+	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched", "serial"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
@@ -731,18 +745,21 @@ func TestUTImpact(t *testing.T) {
 	write("f/f_test.go", "//go:build race && matrixone_test\n\npackage f\nimport _ \"example.org/m/b\"")
 	write("f/f.go", "package f")
 	base := commit()
-	check := func(want string, head string) {
+	check := func(want, head string, targets ...string) {
 		t.Helper()
 		event := filepath.Join(root, ".git", "event.json")
 		write(".git/event.json", fmt.Sprintf(`{"pull_request":{"base":{"ref":"main"},"head":{"sha":"%s"}}}`, head))
-		cmd := exec.Command("python3", script, base, "matrixone_test")
+		if len(targets) == 0 {
+			targets = []string{"./..."}
+		}
+		args := append([]string{script, "matrixone_test", "example.org/m/embed", base}, targets...)
+		cmd := exec.Command("python3", args...)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "GOWORK=off", "GITHUB_EVENT_PATH="+event)
-		cmd.Stdin = strings.NewReader("example.org/m/a example.org/m/b example.org/m/c example.org/m/d example.org/m/e example.org/m/f")
 		out, err := cmd.CombinedOutput()
-		got := strings.ReplaceAll(strings.TrimSpace(string(out)), "example.org/m/", "")
-		if (want == "" && (err == nil || !strings.Contains(got, "UT impact unavailable"))) ||
-			(want != "" && (err != nil || got != want)) {
+		got := strings.ReplaceAll(strings.TrimSpace(string(out)), "affected\texample.org/m/", "")
+		if err != nil || (want == "" && !strings.HasPrefix(got, "UT impact unavailable:")) ||
+			(want != "" && got != want) {
 			t.Fatalf("impact %q (%v), want %q", got, err, want)
 		}
 	}
@@ -750,6 +767,7 @@ func TestUTImpact(t *testing.T) {
 	head := commit()
 	check("", base) // Stale event
 	check("a\nb\nc\ne\nf", head)
+	check("b\nc\nf", head, "./b", "./c", "./d", "./f") // a is an input but not a test target
 	base = head
 	write("a/a_test.go", "package a\n// test helper changed")
 	head = commit()
@@ -772,15 +790,11 @@ func TestIncrementalUTRouting(t *testing.T) {
 	script := `source ./run_ut.sh UT
 function logger() { :; }
 UT_RACE_SCOPE=rotate UT_MERGE_BASE=base GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH=event
-function python3() {
- [[ "$1" == optools/ut_impact.py ]] || exit 95
- printf '%s\n' "$selection"
-}
 function check() {
  local light_test_scope=$'a\nb' hnsw_package=h serial_test_scope=s cluster_test_scope=c
  local resource_heavy_test_scope=r engine_test_scope=e plan_package=p shard_engine=1 full_cluster_scope=""
  local test_scope=$'a\nb\nh\ns\nc\nr\ne\np'
- restrict_ut_packages
+ if [[ -n "$(incremental_ut_base)" ]]; then restrict_ut_packages "$selection"; fi
  local result="$light_test_scope$hnsw_package$serial_test_scope$cluster_test_scope$resource_heavy_test_scope$engine_test_scope$plan_package:$shard_engine"
  [[ "${result//$'\n'/}" == "$1" ]] || { echo "got $result, expected $1"; exit 90; }
 }

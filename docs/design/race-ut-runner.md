@@ -115,8 +115,12 @@ existing engine-three cap.
 ## Package and runnable-root selection
 
 The runner resolves the existing complete Go package scope and exclusions.
-Embedded owners are derived from transitive race-test dependencies on `pkg/embed`,
-not a directory allowlist. Group precedence and the shard-stage map must form a
+The runner uses `go list -find` for file and path lookups. One race test
+graph supplies both embedded owners and PR impact. It follows direct imports
+from the original packages, including internal and external test imports.
+This also finds `pkg/embed` when Go gives a recompiled copy a test suffix.
+Failure to resolve this required graph stops the run. Group precedence and
+the shard-stage map must form a
 complete, disjoint partition, including special HNSW, engine and plan owners.
 HNSW finishes its native-worker work before another race wave is admitted.
 
@@ -127,16 +131,16 @@ only affected packages. The runner verifies the checked-out PR head and
 reuses the touched-test merge base. The [selector](../../optools/ut_impact.py)
 maps the committed diff to active Go files under the runner's build tags.
 
-- Test-only changes select the owning packages with a targeted race build
-  query. Production changes also select transitive importers in both normal
+- Test-only changes select their owners without another dependency query.
+  Production changes also select transitive importers in both normal
   and race builds. Internal and external test imports select their owner
   and stop there. Its production consumers do not depend on its tests.
 - The runner intersects the complete stage partition with this set and
   validates the result before warming or compiling selected tests. The log
-  records selection time and counts. `ut-report/ut-packages.txt` lists the
+  records discovery checkpoints and counts. `ut-report/ut-packages.txt` lists the
   selected packages, including compile-only packages.
 - Missing history, dirty Go inputs, deleted files, build constraint changes,
-  unknown inputs, graph errors and empty or inconsistent plans keep the full
+  unknown inputs, unavailable plain graphs and empty or inconsistent plans keep the full
   suite. A failed test still fails the run. This models static imports.
   Nightly full runs also exercise runtime-only relationships.
 
@@ -191,7 +195,8 @@ For the Linux eight-task, four-process profile, the ordinary embedded wave can
 also prebuild its packages and share the existing dispatcher. An incremental
 pool needs neither upgrade nor multi-CN. An audited batched owner can supply
 the first inventory, and a pool of ordinary packages uses the existing
-prebuilt dispatcher. Unknown owners run separately. When neither a light
+prebuilt dispatcher. Unclassified owners run serially after the pool and
+keep whole-package rotation. When neither a light
 wave nor concurrent engine work is present, two concurrent builds each get
 two compiler slots to warm both caches. Unsupported flags or preparation
 failures fall back before tests start.
@@ -246,7 +251,7 @@ only the bucket races.
 
 | Stage | Unit | Without `-race` |
 | --- | --- | --- |
-| light, HNSW, resource-heavy (`go test` over packages) | package | a second `go test` over the other packages (`go_test_race_rotated`) |
+| light, HNSW, resource-heavy, serial cluster owners | package | a second `go test` over the other packages (`go_test_race_rotated`) |
 | engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
 | embedded-cluster pool, issues included | root | every pooled job runs the binary built without `-race` and skips the bucket; one more job per package runs it |
 

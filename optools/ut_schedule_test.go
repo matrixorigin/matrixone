@@ -608,12 +608,13 @@ function egrep() { echo fake.pb.go; }
 # Skip the unrelated native smoke, while retaining the real race scheduler.
 MO_CL_CUDA=1
 UT_SHARD=heavy-plan
-function list_embedded_cluster_test_packages() { echo example/embed; }
+function discover_ut_packages() { cluster_test_scope=example/embed; }
 function go() {
  if [[ "$1" == clean ]]; then return 0; fi
  if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
  shift 2
- if [[ "$1" == -buildvcs=false ]]; then shift; fi
+ [[ "$1 $2" == "-buildvcs=false -find" ]] || exit 97
+ shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
  else
@@ -2115,7 +2116,7 @@ function go() {
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
  fi
 }
-function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function discover_ut_packages() { cluster_test_scope=github.com/matrixorigin/matrixone/pkg/tests/embedded; }
 function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
 function run_plan_race_shards() { return 0; }
 trap handle_ut_termination TERM
@@ -2343,7 +2344,7 @@ function go() {
   printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
  fi
 }
-function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function discover_ut_packages() { cluster_test_scope=github.com/matrixorigin/matrixone/pkg/tests/embedded; }
 function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
 function run_plan_race_shards() { return 0; }
 function run_race_test_batches() { printf '%s\n' "$1" >> "$CASE_DIR/serial"; : > "$PREBUILT_RACE_REPORT"; return 0; }

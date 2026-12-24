@@ -324,36 +324,26 @@ function partition_race_test_inventory() {
     test_count=${#names[@]}
 }
 
-# list_embedded_cluster_test_packages prints every requested test package whose
-# race test binary transitively depends on pkg/embed. Keep this derived from the
-# Go test dependency graph: a hand-maintained directory list inevitably misses
-# new embedded-cluster owners and lets them compete with parallel race tests.
-function list_embedded_cluster_test_packages() {
-    if (( $# == 0 )); then
-        echo "Usage: list_embedded_cluster_test_packages PACKAGE [PACKAGE...]" >&2
-        return 2
-    fi
-
-    local embed_package
-    local discovered_packages
-    local template
-    local -a tags_args=()
-
-    if [[ -n "${TAGS:-}" ]]; then
-        tags_args=(-tags "${TAGS}")
-    fi
-    # Package discovery does not consume build metadata.  Disable VCS
-    # stamping so this also works from source archives and temporary module
-    # fixtures that do not have a .git directory (Go 1.24+ otherwise makes
-    # `go list -test` fail while trying to obtain VCS status).
-    local -a build_args=(-buildvcs=false)
-    embed_package=$(go list ${GO_MODULE_MODE:-} "${build_args[@]}" "${tags_args[@]}" ./pkg/embed) || return $?
-
-    template='{{ if eq .ImportPath "'"${embed_package}"'" }}{{ .ImportPath }}{{ "\n" }}{{ end }}{{ $owner := .ForTest }}{{ range .Deps }}{{ if eq . "'"${embed_package}"'" }}{{ $owner }}{{ "\n" }}{{ end }}{{ end }}'
-    discovered_packages=$(go list ${GO_MODULE_MODE:-} "${build_args[@]}" -race -test \
-        "${tags_args[@]}" -f "${template}" "$@") || return $?
-
-    printf '%s\n' "${discovered_packages}" | sed '/^$/d' | LC_ALL=C sort -u
+# Resolve both scopes from one race graph. Ignore PR pruning unless an
+# eligible merge base is supplied. Losing the cluster scope is always fatal.
+function discover_ut_packages() {
+    (( $# >= 2 )) || return 2
+    local base=$1 embed routing kind package
+    shift
+    embed=$(go list ${GO_MODULE_MODE:-} -buildvcs=false -find -tags "${TAGS:-}" ./pkg/embed) || return $?
+    [[ -n "${embed}" ]] || return 1
+    routing=$(python3 "${BASH_SOURCE[0]%/*}/ut_impact.py" "${TAGS:-}" "${embed}" "${base}" "$@") || return $?
+    cluster_test_scope=""
+    affected_scope=""
+    while IFS=$'\t' read -r kind package; do
+        [[ -n "${kind}" ]] || continue
+        [[ -n "${package}" ]] || return 1
+        case "${kind}" in
+            cluster) cluster_test_scope+="${cluster_test_scope:+$'\n'}${package}" ;;
+            affected) affected_scope+="${affected_scope:+$'\n'}${package}" ;;
+            *) return 1 ;;
+        esac
+    done <<< "${routing}"
 }
 
 # list_ut_shard_stages is the single source of truth for the race-UT shard
