@@ -779,6 +779,9 @@ func (s *Scope) RemoteRun(c *Compile) error {
 			sender.prepareForLocalCleanup()
 		}
 		sender.close()
+		if runErr == nil {
+			runErr = sender.drainErr
+		}
 	}
 	return runErr
 }

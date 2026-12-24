@@ -5712,44 +5712,80 @@ func ExportSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 }
 
 func formatCheck(overloads []overload, inputs []types.Type) checkResult {
-	if len(inputs) > 1 {
-		// if the first param's type is time type. return failed.
-		if inputs[0].Oid.IsDateRelate() {
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		}
-		return fixedTypeMatch(overloads, inputs)
+	if len(inputs) < 2 || len(inputs) > 3 || inputs[0].Oid.IsDateRelate() {
+		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
-	return newCheckResultWithFailure(failedFunctionParametersWrong)
+	// The wire arguments are identical. Choose the rounding semantics
+	// before the binder inserts VARCHAR casts. Never bind a new expression
+	// to 4.2.9 slots 0/1, including CHECK and generated columns.
+	result := fixedTypeMatch(overloads[:2], inputs)
+	if result.status == succeedMatched || result.status == succeedWithCast {
+		switch {
+		case inputs[0].IsIntOrUint() || inputs[0].IsDecimal():
+			result.idx += 2
+		case inputs[0].Oid == types.T_float32:
+			result.idx += 4
+		default:
+			result.idx += 6
+		}
+	}
+	return result
 }
 
-func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func formatLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormatLegacy)
+}
+
+func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormat)
+}
+
+func FormatWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormat)
+}
+
+func formatExact(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormatExact)
+}
+
+func formatFloat32(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormatFloat32)
+}
+
+func formatStrings(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, render func(string, string, string) (string, error)) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	vs1 := vector.GenerateFunctionStrParameter(ivecs[0])
-	vs2 := vector.GenerateFunctionStrParameter(ivecs[1])
-
+	numbers := vector.GenerateFunctionStrParameter(ivecs[0])
+	scales := vector.GenerateFunctionStrParameter(ivecs[1])
+	var locales vector.FunctionParameterWrapper[types.Varlena]
+	if len(ivecs) == 3 {
+		locales = vector.GenerateFunctionStrParameter(ivecs[2])
+	}
 	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := vs1.GetStrValue(i)
-		v2, null2 := vs2.GetStrValue(i)
-
-		if null1 || null2 {
-			if err = rs.AppendBytes(nil, true); err != nil {
+		number, n1 := numbers.GetStrValue(i)
+		scale, n2 := scales.GetStrValue(i)
+		if n1 || n2 {
+			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
-		} else {
-			val, err := format.GetNumberFormat(string(v1), string(v2), "en_US")
-			if err != nil {
-				return err
+			continue
+		}
+		locale := "en_US"
+		if locales != nil {
+			if value, null := locales.GetStrValue(i); !null {
+				locale = string(value)
 			}
-			if err = rs.AppendBytes([]byte(val), false); err != nil {
-				return err
-			}
+		}
+		value, err := render(string(number), string(scale), locale)
+		if err != nil {
+			return err
+		}
+		if err = rs.AppendBytes([]byte(value), false); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// GetFormat returns a format string based on the type and locale.
 // GET_FORMAT({DATE|TIME|DATETIME}, {'EUR'|'USA'|'JIS'|'ISO'|'INTERNAL'})
 func GetFormat(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) (err error) {
 	rs := vector.MustFunctionResult[types.Varlena](result)
@@ -5840,40 +5876,6 @@ func GetFormat(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *p
 
 		if err = rs.AppendBytes([]byte(formatStr), false); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-func FormatWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	vs1 := vector.GenerateFunctionStrParameter(ivecs[0])
-	vs2 := vector.GenerateFunctionStrParameter(ivecs[1])
-	vs3 := vector.GenerateFunctionStrParameter(ivecs[2])
-
-	val := ""
-	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := vs1.GetStrValue(i)
-		v2, null2 := vs2.GetStrValue(i)
-		v3, null3 := vs3.GetStrValue(i)
-
-		if null1 || null2 {
-			if err = rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		} else {
-			if null3 {
-				val, err = format.GetNumberFormat(string(v1), string(v2), "en_US")
-			} else {
-				val, err = format.GetNumberFormat(string(v1), string(v2), string(v3))
-			}
-			if err != nil {
-				return err
-			}
-			if err = rs.AppendBytes([]byte(val), false); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

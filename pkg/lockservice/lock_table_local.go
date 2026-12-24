@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -242,7 +244,12 @@ func (l *localLockTable) doLock(
 		}
 
 		c.w.resetWait(l.logger)
-		c.offset = c.idx
+		// Retry at the row or range that woke this waiter. idx is only a
+		// legacy diagnostic field and remains zero for multi-row requests.
+		// Re-entering from zero would consume the waiter's earlier rows and
+		// clear c.w before reaching the original conflict, leaving an obsolete
+		// queue entry behind when another reader joined in the meantime.
+		c.offset = oldOffset
 		c.result.Timestamp = v.ts
 		c.result.HasConflict = true
 		c.result.TableDefChanged = v.defChanged
@@ -370,7 +377,12 @@ func (l *localLockTable) releaseLocks(
 
 	var replacements map[string]*lockHandoffTarget
 	if mode == handoffLocalUnlock && len(mutations) != 0 && !l.mu.closed {
-		replacements = l.findHandoffTargetsLocked(txn, locks, mutations)
+		var err error
+		replacements, err = l.findHandoffTargetsLocked(txn, locks, mutations)
+		if err != nil {
+			l.mu.Unlock()
+			return err
+		}
 		if len(replacements) != 0 {
 			// A new replacement may reuse a transaction whose mutex is
 			// still held. Drop the table mutex before preparing the targets.
@@ -403,6 +415,18 @@ func (l *localLockTable) releaseLocks(
 	}
 
 	if len(replacements) != 0 {
+		// The set of direct holders can change while the table mutex is
+		// dropped. Retry before staging if any row now needs a different
+		// ledger update.
+		current, err := l.findHandoffTargetsLocked(txn, locks, mutations)
+		if err != nil {
+			return err
+		}
+		if !maps.EqualFunc(replacements, current, func(a, b *lockHandoffTarget) bool {
+			return slices.EqualFunc(a.rows, b.rows, bytes.Equal)
+		}) {
+			return ErrLockTimeout
+		}
 		if err := l.stageHandoffTargetsLocked(replacements); err != nil {
 			return err
 		}
@@ -434,6 +458,7 @@ func (l *localLockTable) releaseLocks(
 				// original proxy holder retries, in which case the conditional
 				// handoff is also a safe no-op.
 				if idx != -1 {
+					startKey = nil
 					return true
 				}
 				// 1. txn1 hold key1 on bind version 0
@@ -442,6 +467,7 @@ func (l *localLockTable) releaseLocks(
 				// 4. txn2 hold key1 on bind version 1
 				// 5. txn1 unlock.
 				if b.Changed(l.bind) {
+					startKey = nil
 					return true
 				}
 
@@ -459,16 +485,20 @@ func (l *localLockTable) releaseLocks(
 
 			if idx != -1 && len(mutations[idx].ReplaceTo) > 0 {
 				replaceTo := mutations[idx].ReplaceTo
-				lock.holders.replace(txn.txnID,
-					pb.WaitTxn{TxnID: replaceTo, CreatedOn: txn.remoteService})
-				// cannot dead lock here, the replaceTo txn was created on the same cn.
-				if mode != handoffLocalUnlock {
-					replaceToTxn := l.txnHolder.getActiveTxn(replaceTo, true, txn.remoteService)
-					replaceToTxn.Lock()
-					_ = replaceToTxn.lockAdded(l.bind.Group, l.bind, [][]byte{key}, l.logger)
-					replaceToTxn.Unlock()
+				if !lock.holders.contains(replaceTo) {
+					lock.holders.replace(txn.txnID,
+						pb.WaitTxn{TxnID: replaceTo, CreatedOn: txn.remoteService})
+					// cannot dead lock here, the replaceTo txn was created on the same cn.
+					if mode != handoffLocalUnlock {
+						replaceToTxn := l.txnHolder.getActiveTxn(replaceTo, true, txn.remoteService)
+						replaceToTxn.Lock()
+						_ = replaceToTxn.lockAdded(l.bind.Group, l.bind, [][]byte{key}, l.logger)
+						replaceToTxn.Unlock()
+					}
+					return true
 				}
-				return true
+				// The replacement already owns the row. Closing the source
+				// can wake the replacement's pending promotion.
 			}
 
 			lockCanRemoved := lock.closeTxn(
@@ -478,14 +508,22 @@ func (l *localLockTable) releaseLocks(
 			logLockUnlocked(l.logger, txn, key, lock)
 
 			if lockCanRemoved {
+				deleteStart := startKey
+				if len(deleteStart) == 0 && lock.isLockRangeEnd() {
+					if pairedKey, _, ok := l.findPairedRangeLock(key, lock); ok {
+						deleteStart = pairedKey
+					}
+				}
 				v2.TxnHoldLockDurationHistogram.Observe(time.Since(lock.createAt).Seconds())
 				l.mu.store.Delete(key)
-				if len(startKey) > 0 {
-					l.mu.store.Delete(startKey)
-					startKey = nil
+				if len(deleteStart) > 0 {
+					l.mu.store.Delete(deleteStart)
 				}
 				lock.release()
 			}
+			startKey = nil
+		} else {
+			startKey = nil
 		}
 		return true
 	})
@@ -505,30 +543,44 @@ type lockHandoffTarget struct {
 
 func (l *localLockTable) findHandoffTargetsLocked(
 	source *activeTxn, locks *fixedSlice, mutations []pb.ExtraMutation,
-) map[string]*lockHandoffTarget {
+) (map[string]*lockHandoffTarget, error) {
 	var targets map[string]*lockHandoffTarget
+	var stagedRows map[int]struct{}
+	var err error
 	locks.iter(func(row []byte) bool {
-		for _, mutation := range mutations {
+		for i, mutation := range mutations {
 			if !bytes.Equal(mutation.Key, row) {
 				continue
 			}
-			if !mutation.Skip && len(mutation.ReplaceTo) != 0 {
-				if lock, ok := l.mu.store.Get(row); ok && lock.holders.contains(source.txnID) {
-					if targets == nil {
-						targets = make(map[string]*lockHandoffTarget)
-					}
-					key := string(mutation.ReplaceTo)
-					if targets[key] == nil {
-						targets[key] = &lockHandoffTarget{}
-					}
-					targets[key].rows = append(targets[key].rows, row)
-				}
+			if _, seen := stagedRows[i]; seen || mutation.Skip || len(mutation.ReplaceTo) == 0 {
+				return true
 			}
-			break
+			lock, ok := l.mu.store.Get(row)
+			if !ok || !lock.holders.contains(source.txnID) {
+				return true
+			}
+			if bytes.Equal(source.txnID, mutation.ReplaceTo) {
+				err = ErrTxnNotFound
+				return false
+			}
+			if lock.holders.contains(mutation.ReplaceTo) || lock.isLockRangeStart() {
+				return true
+			}
+			if targets == nil {
+				targets = make(map[string]*lockHandoffTarget)
+				stagedRows = make(map[int]struct{})
+			}
+			key := string(mutation.ReplaceTo)
+			if targets[key] == nil {
+				targets[key] = &lockHandoffTarget{}
+			}
+			targets[key].rows = append(targets[key].rows, row)
+			stagedRows[i] = struct{}{}
+			return true
 		}
 		return true
 	})
-	return targets
+	return targets, err
 }
 
 func (l *localLockTable) stageHandoffTargetsLocked(targets map[string]*lockHandoffTarget) error {
@@ -584,9 +636,6 @@ func (l *localLockTable) lockHandoffTargets(source *activeTxn, targets map[strin
 	for _, key := range order {
 		target := targets[key]
 		id := []byte(key)
-		if bytes.Equal(source.txnID, id) {
-			return ErrTxnNotFound
-		}
 		entry, created := l.txnHolder.prepareHandoffTxn(id, source.remoteService)
 		replacement := entry.txn
 		if replacement == nil {
@@ -748,10 +797,11 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 				l.logger,
 				c,
 				func() error {
+					recordKey := l.recordKeyForLockLocked(key, lock)
 					return c.txn.addLocks(
 						l.bind.Group,
 						l.bind,
-						[][]byte{key}, nil,
+						[][]byte{recordKey}, nil,
 						l.logger, true, c.opts.ExactRows,
 					)
 				},
@@ -772,10 +822,12 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 					l.removeOwnerLocalWaitEdgeLocked(c.w)
 					c.w = nil
 				}
-				// Only an owner-routed exact request may promote on re-entry.
-				// A proxy representative can still stand for other shared holders.
-				if newHolder || (c.opts.ExactRows && c.opts.Mode == pb.LockMode_Exclusive) {
+				// tryHold admits an upgrade only for the sole remaining reader.
+				// Persist that change without charging a second grant. A read
+				// by an exclusive holder must never downgrade the stored mode.
+				if newHolder || c.opts.Mode == pb.LockMode_Exclusive {
 					if updated, changed := lock.setMode(c.opts.Mode); changed {
+						lock = updated
 						l.mu.store.Add(key, updated)
 						// Range lock is stored as two entries (start + end) with
 						// independent Lock.value bytes. When we update the mode on
@@ -788,6 +840,8 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 				if newHolder {
 					c.result.NewLockAdd = true
 				}
+				c.result.SharedRow = n == 1 && c.opts.Mode == pb.LockMode_Shared &&
+					lock.isShared() && lock.isLockRow() && bytes.Equal(key, row)
 				continue
 			}
 
@@ -804,6 +858,7 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 			return err
 		}
 
+		c.result.SharedRow = n == 1 && c.opts.Mode == pb.LockMode_Shared
 		// lock added, need create new waiter next time
 		c.w = nil
 	}
@@ -1156,6 +1211,7 @@ func (l *localLockTable) addRangeLockLocked(
 	var conflictKey []byte
 	var prevStartKey []byte
 	rangeStartEncountered := false
+	mergedExclusive := false
 	// TODO: remove mem allocate.
 	upperBounded := nextKey(end, nil)
 
@@ -1170,6 +1226,11 @@ func (l *localLockTable) addRangeLockLocked(
 						conflictWith = keyLock
 						conflictKey = key
 					}
+					return false
+				}
+
+				// Disjoint row or range-start strictly beyond end cannot overlap [start, end].
+				if !hasConflictWithLock(key, keyLock, end) {
 					return false
 				}
 
@@ -1189,12 +1250,16 @@ func (l *localLockTable) addRangeLockLocked(
 					panic("BUG, missing range end key")
 				}
 
-				start, end = l.mergeRangeLocked(
+				var merged bool
+				start, end, merged = l.mergeRangeLocked(
 					start, end,
 					prevStartKey,
 					key, keyLock,
 					mc,
 				)
+				if merged && !keyLock.isShared() {
+					mergedExclusive = true
+				}
 				prevStartKey = nil
 				rangeStartEncountered = false
 				return bytes.Compare(key, end) < 0
@@ -1205,18 +1270,26 @@ func (l *localLockTable) addRangeLockLocked(
 		}
 
 		if len(conflictKey) > 0 {
+			savedMode := c.opts.Mode
+			effectiveMode := savedMode
+			if mergedExclusive {
+				effectiveMode = pb.LockMode_Exclusive
+				c.opts.Mode = effectiveMode
+			}
 			hold, newHolder, holdErr := conflictWith.tryHold(
 				l.logger,
 				c,
 				func() error {
+					recordKey := l.recordKeyForLockLocked(conflictKey, conflictWith)
 					return c.txn.lockAdded(
 						l.bind.Group,
 						l.bind,
-						[][]byte{conflictKey},
+						[][]byte{recordKey},
 						l.logger,
 					)
 				},
 			)
+			c.opts.Mode = savedMode
 			if holdErr != nil {
 				if errors.Is(holdErr, errEmptyLock) {
 					// A stale empty range endpoint is not a real conflict. Clean
@@ -1232,6 +1305,7 @@ func (l *localLockTable) addRangeLockLocked(
 					end = originalEnd
 					prevStartKey = nil
 					rangeStartEncountered = false
+					mergedExclusive = false
 					continue
 				}
 				mc.rollback()
@@ -1245,12 +1319,12 @@ func (l *localLockTable) addRangeLockLocked(
 				// only new holder can added lock into txn.
 				// newHolder is false means prev op of txn has already added lock into txn
 				if newHolder {
-					if updated, changed := conflictWith.setMode(c.opts.Mode); changed {
+					if updated, changed := conflictWith.setMode(effectiveMode); changed {
 						l.mu.store.Add(conflictKey, updated)
 						// Range lock is stored as two entries (start + end) with
 						// independent Lock.value bytes. Update the paired entry
 						// so both ends reflect the correct mode.
-						l.setModePairedRangeLock(conflictKey, updated, c.opts.Mode)
+						l.setModePairedRangeLock(conflictKey, updated, effectiveMode)
 					}
 					c.result.NewLockAdd = true
 				}
@@ -1269,12 +1343,16 @@ func (l *localLockTable) addRangeLockLocked(
 			if !ok {
 				panic("BUG, missing range end key")
 			}
-			start, end = l.mergeRangeLocked(
+			var merged bool
+			start, end, merged = l.mergeRangeLocked(
 				start, end,
 				prevStartKey,
 				key, keyLock,
 				mc,
 			)
+			if merged && !keyLock.isShared() {
+				mergedExclusive = true
+			}
 		}
 		break
 	}
@@ -1289,6 +1367,10 @@ func (l *localLockTable) addRangeLockLocked(
 	}
 	mc.commit(l.mu.store, l.logger)
 	startLock, endLock := newRangeLock(l.logger, c)
+	if mergedExclusive {
+		startLock, _ = startLock.setMode(pb.LockMode_Exclusive)
+		endLock, _ = endLock.setMode(pb.LockMode_Exclusive)
+	}
 
 	wq.resetCommittedAt(l.mu.tableCommittedAt)
 	startLock.waiters = wq
@@ -1315,24 +1397,37 @@ func (l *localLockTable) addRangeLockLocked(
 	return nil, Lock{}, nil
 }
 
+// recordKeyForLockLocked returns the releasable key to store in a transaction's
+// lock ledger when joining an existing lock. Unlock skips range-start entries
+// while awaiting the paired range-end, so a point-on-range or shared-range
+// joiner must record the range-end key instead of the range-start key.
+func (l *localLockTable) recordKeyForLockLocked(key []byte, lock Lock) []byte {
+	if lock.isLockRangeStart() {
+		if pairedKey, _, ok := l.findPairedRangeLock(key, lock); ok {
+			return pairedKey
+		}
+	}
+	return key
+}
+
 func (l *localLockTable) mergeRangeLocked(
 	start, end []byte,
 	prevStartKey []byte,
 	seekKey []byte,
 	seekLock Lock,
 	mc *mergeContext,
-) ([]byte, []byte) {
+) ([]byte, []byte, bool) {
 	// range lock encountered a row lock
 	if seekLock.isLockRow() {
 		// 5 + [1, 4] => [1, 4] + [5]
 		if bytes.Compare(seekKey, end) > 0 {
-			return start, end
+			return start, end, false
 		}
 
 		// [1~4] + [1, 4] => [1, 4]
 		mc.mergeLocks([][]byte{seekKey})
 		mc.mergeWaiter(seekLock.waiters)
-		return start, end
+		return start, end, true
 	}
 
 	if len(prevStartKey) == 0 {
@@ -1344,7 +1439,7 @@ func (l *localLockTable) mergeRangeLocked(
 	// no overlap
 	if bytes.Compare(oldStart, end) > 0 ||
 		bytes.Compare(start, oldEnd) > 0 {
-		return start, end
+		return start, end, false
 	}
 
 	min, max := oldStart, oldEnd
@@ -1357,7 +1452,7 @@ func (l *localLockTable) mergeRangeLocked(
 
 	mc.mergeLocks([][]byte{oldStart, oldEnd})
 	mc.mergeWaiter(seekLock.waiters)
-	return min, max
+	return min, max, true
 }
 
 func (l *localLockTable) mustGetRangeStart(endKey []byte) []byte {

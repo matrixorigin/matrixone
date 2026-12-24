@@ -719,6 +719,7 @@ var predefinedFunids = map[int]int{
 	JSON_MERGE_PATCH:              547,
 	JSON_MERGE_PRESERVE:           548,
 	JSON_OVERLAPS:                 549,
+	INTERNAL_JSON_MEMBER_OF:       578,
 	JSON_DEPTH:                    584,
 	VECBF16_FROM_BASE64:           550,
 	VECF16_FROM_BASE64:            551,

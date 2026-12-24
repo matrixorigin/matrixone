@@ -404,6 +404,13 @@ func TestRefreshProcessStmtProfileForPreparedStmtUsesInnerInsert(t *testing.T) {
 	require.Equal(t, tree.QueryTypeDML, queryType)
 	require.True(t, ignore)
 
+	refreshProcessStmtProfileForPreparedStmt(proc, &tree.Delete{Ignore: true})
+	stmtType, queryType, ignore = proc.GetStmtProfile().GetStatementRuntimeProfile()
+	require.Equal(t, "Delete", stmtType)
+	require.Equal(t, tree.QueryTypeDML, queryType)
+	require.True(t, ignore)
+	require.True(t, proc.IsDataWrite())
+
 	refreshProcessStmtProfileForPreparedStmt(proc, &tree.Insert{})
 	_, _, ignore = proc.GetStmtProfile().GetStatementRuntimeProfile()
 	require.False(t, ignore)

@@ -2446,6 +2446,8 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		op = "reg_match"
 	case tree.NOT_REG_MATCH:
 		op = "not_reg_match"
+	case tree.MEMBER_OF:
+		op = "member of"
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "'%v'", astExpr)
 	}
@@ -2759,6 +2761,21 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
+	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
+	// would turn it into text before overload selection.
+	if strings.EqualFold(funcName, "format") {
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		case *ReplaceValueBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		}
+	}
 	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
 	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
@@ -2809,6 +2826,11 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	astArgs []tree.Expr,
 	depth int32,
 ) (*plan.Expr, error) {
+	// Only SELECT needs an expression-driven batch. For a write, even
+	// inside a scalar subquery, the executing statement controls collection.
+	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
+		b.builder.qry.WarningExpressionCount++
+	}
 	if b.builder == nil || !b.builder.isPrepareStatement || !isPreparedNumericAggregate(name, len(astArgs)) {
 		return b.bindFuncExprImplByAstExpr(name, astArgs, depth)
 	}
@@ -4715,6 +4737,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if name == "format" && ctx.Value(legacyFormatBindingKey{}) != nil && (len(argsType) == 2 || len(argsType) == 3) {
+		// ALTER may rebind an unchanged schema expression against new
+		// column types. Keep the evaluator that produced its stored keys.
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)-2))
 	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {

@@ -2279,6 +2279,126 @@ func TestExclusiveHolderMustBlockSharedRequests(t *testing.T) {
 	)
 }
 
+func TestSharedReaderUpgradeWaitsForPeer(t *testing.T) {
+	const table = uint64(10)
+	getRunner(false)(t, table, func(ctx context.Context, s *service, owner *localLockTable) {
+		for _, tc := range []struct {
+			name string
+			keys [][]byte
+			read pb.LockOptions
+		}{
+			{"row", [][]byte{{2}}, newTestRowSharedOptions()},
+			{"covering range", [][]byte{{1}, {3}}, newTestRangeSharedOptions()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(ctx)
+				reader, writer, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+				defer func() {
+					cancel()
+					for _, txn := range [][]byte{reader, writer, other} {
+						assert.NoError(t, s.Unlock(context.Background(), txn, timestamp.Timestamp{}))
+					}
+				}()
+				for _, id := range [][]byte{reader, writer} {
+					_, err := s.Lock(ctx, table, tc.keys, id, tc.read)
+					require.NoError(t, err)
+				}
+				point := [][]byte{{2}}
+				write := newTestRowExclusiveOptions()
+				write.Policy = pb.WaitPolicy_FastFail
+				_, err := s.Lock(ctx, table, point, writer, write)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "upgrade with a peer: %v", err)
+
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.Lock(ctx, table, point, writer, newTestRowExclusiveOptions())
+					done <- err
+				}()
+				require.NoError(t, waitLocalWaiters(owner, tc.keys[len(tc.keys)-1], 1))
+				_, err = s.Lock(ctx, table, point, reader, newTestRowExclusiveOptions())
+				require.ErrorIs(t, err, ErrDeadLockDetected)
+				require.NoError(t, s.Unlock(ctx, reader, timestamp.Timestamp{}))
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatal("sole reader did not upgrade")
+				}
+				read := newTestRowSharedOptions()
+				read.Policy = pb.WaitPolicy_FastFail
+				_, err = s.Lock(ctx, table, point, writer, read)
+				require.NoError(t, err)
+				_, err = s.Lock(ctx, table, point, other, read)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "shared re-entry lost exclusivity: %v", err)
+				require.NoError(t, s.Unlock(ctx, writer, timestamp.Timestamp{}))
+				_, err = s.Lock(ctx, table, point, other, read)
+				require.NoError(t, err)
+			})
+		}
+	})
+}
+
+func TestSharedReaderUpgradeRetryCancellation(t *testing.T) {
+	const table = uint64(10)
+	getRunner(false)(t, table, func(ctx context.Context, s *service, owner *localLockTable) {
+		waitCtx, cancel := context.WithCancel(ctx)
+		row := newTestRows(1, 2)
+		sharedRow := row[1:]
+		reader, writer, late := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		defer func() {
+			cancel()
+			for _, txn := range [][]byte{reader, writer, late} {
+				assert.NoError(t, s.Unlock(context.Background(), txn, timestamp.Timestamp{}))
+			}
+		}()
+		for _, id := range [][]byte{reader, writer} {
+			_, err := s.Lock(ctx, table, sharedRow, id, newTestRowSharedOptions())
+			require.NoError(t, err)
+		}
+		// Admit another reader while the upgrader has been notified but has
+		// not resumed. A second wait must not retain the first queue entry.
+		var once sync.Once
+		owner.options.afterWait = func(*lockContext) func() {
+			return func() {
+				once.Do(func() {
+					_, err := s.Lock(ctx, table, sharedRow, late, newTestRowSharedOptions())
+					assert.NoError(t, err)
+				})
+			}
+		}
+		blocked := make(chan struct{}, 2)
+		owner.options.beforeWait = func(*lockContext) func() {
+			return func() { blocked <- struct{}{} }
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Lock(waitCtx, table, row, writer, newTestRowExclusiveOptions())
+			done <- err
+		}()
+		wait := func() {
+			select {
+			case <-blocked:
+			case <-ctx.Done():
+				t.Fatal("upgrade did not block")
+			}
+		}
+		wait()
+		require.NoError(t, s.Unlock(ctx, reader, timestamp.Timestamp{}))
+		wait()
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal("upgrade did not cancel")
+		}
+		checkLock(t, owner, row[1], [][]byte{writer, late}, nil, nil)
+		require.NoError(t, s.Unlock(ctx, late, timestamp.Timestamp{}))
+		_, err := s.Lock(ctx, table, row, writer, newTestRowExclusiveOptions())
+		require.NoError(t, err)
+	})
+}
+
 func TestExactSharedRowLockPromotion(t *testing.T) {
 	const table = uint64(10)
 	getRunner(false)(t, table, func(ctx context.Context, s *service, _ *localLockTable) {

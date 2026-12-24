@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package setmembership
+package multicn
 
 import (
 	"context"
@@ -32,19 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMultiCNSetMembership(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(2),
-		embed.WithPreStart(func(s embed.ServiceOperator) {
-			if s.ServiceType() == metadata.ServiceType_CN {
-				s.Adjust(func(cfg *embed.ServiceConfig) {
-					cfg.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", cfg.CN.Frontend.Port)
-				})
-			}
-		}))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+func testMultiCNSetMembership(t *testing.T, cluster embed.Cluster) {
 	ingress, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	peer, err := cluster.GetCNService(1)
@@ -58,12 +46,6 @@ func TestMultiCNSetMembership(t *testing.T) {
 
 	_, err = db.ExecContext(setupCtx, "create database qa_except_small")
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, err := db.ExecContext(cleanCtx, "drop database qa_except_small")
-		require.NoError(t, err)
-	})
 	for _, statement := range []string{
 		"create table qa_except_small.d (d_w_id bigint primary key, d_id int, d_next_o_id bigint)",
 		"create table qa_except_small.o (o_w_id bigint primary key, o_d_id int, o_id bigint)",
