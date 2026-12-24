@@ -595,7 +595,14 @@ func TestCommitWithLockTables(t *testing.T) {
 
 		tc.mu.txn.Mode = txn.TxnMode_Pessimistic
 		tc.lockService = s
-		tc.AddLockTable(lock.LockTable{Table: 1})
+		bind := lock.LockTable{Table: 1, SourceEpoch: 42}
+		require.NoError(t, tc.AddLockTable(bind))
+		require.NoError(t, tc.AddLockTable(bind))
+		for _, epoch := range []uint64{0, 43} {
+			other := bind
+			other.SourceEpoch = epoch
+			require.True(t, moerr.IsMoErrCode(tc.AddLockTable(other), moerr.ErrLockTableBindChanged))
+		}
 		tc.mu.txn.TNShards = append(tc.mu.txn.TNShards, metadata.TNShard{TNShardRecord: metadata.TNShardRecord{ShardID: 1}})
 		err := tc.Commit(ctx)
 		assert.NoError(t, err)
@@ -603,7 +610,8 @@ func TestCommitWithLockTables(t *testing.T) {
 		requests := ts.getLastRequests()
 		assert.Equal(t, 1, len(requests))
 		assert.Equal(t, txn.TxnMethod_Commit, requests[0].Method)
-		assert.Equal(t, 1, len(requests[0].Txn.LockTables))
+		require.Len(t, requests[0].Txn.LockTables, 1)
+		require.Equal(t, bind, requests[0].Txn.LockTables[0])
 	})
 }
 
@@ -2755,4 +2763,40 @@ func TestRollbackTransferRetainsUserAdmissionUntilOwnerRelease(t *testing.T) {
 		require.Zero(t, active)
 		require.Zero(t, waiting)
 	}, WithLockService(resolver), WithMaxActiveTxn(1))
+}
+
+type recoveryTestService struct {
+	unknownCommitResolverLockService
+	stamp lockservice.RecoveryStamp
+}
+
+func (s *recoveryTestService) TxnRecoveryStamp(context.Context, context.Context) lockservice.RecoveryStamp {
+	return s.stamp
+}
+
+func TestRetiredSourceStampFrozenUntilRestart(t *testing.T) {
+	s := &recoveryTestService{}
+	RunTxnTests(func(c TxnClient, sender rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		op, err := c.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		for i := range 3 {
+			old := s.stamp
+			s.stamp = lockservice.RecoveryStamp{AllocatorID: "allocator", Epoch: uint64(i + 1)}
+			result, err := op.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+			require.NoError(t, err)
+			if result != nil {
+				result.Release()
+			}
+			requests := sender.(*testTxnSender).lastRequests
+			req := requests[len(requests)-1].CommitRequest
+			require.NotNil(t, req)
+			require.Equal(t, old.Epoch, req.RetiredEpoch)
+			require.Equal(t, old.AllocatorID, req.RecoveryAllocatorID)
+			op, err = c.(*txnClient).RestartTxn(ctx, op, timestamp.Timestamp{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, op.Rollback(ctx))
+	}, WithLockService(s))
 }
