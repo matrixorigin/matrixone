@@ -1,0 +1,48 @@
+set @issue32028_tz = @@time_zone;
+drop pitr if exists issue32028_pitr;
+drop database if exists issue32028_db;
+create database issue32028_db;
+use issue32028_db;
+create table src (id int primary key);
+create pitr issue32028_pitr for database issue32028_db range 1 'h';
+insert into src values (1);
+set time_zone = '+00:00';
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select date_format(date_add('{{issue32028_utc}}', interval 8 hour), '%Y-%m-%d %H:%i:%s.%f');
+insert into src values (2);
+set time_zone = '+08:00';
+data branch create table b_utc from src {timestamp = '{{issue32028_utc}}'};
+data branch create table b_z from src {timestamp = '{{issue32028_utc}}Z'};
+data branch create table b_offset from src {timestamp = '{{issue32028_plus8}}+08:00'};
+select id from b_utc order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from b_z order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from b_offset order by id;
+➤ id[4,32,0]  𝄀
+1
+drop table b_utc, b_z, b_offset;
+data branch create table b_invalid from src {timestamp = '2100-01-01 08:00:00+08:00'};
+invalid argument invalid timestamp value, no corresponding snapshot (interpreted as 2100-01-01T00:00:00Z, default UTC, valid window [now - 1h0m0s, now] or a matching snapshot), bad value 2100-01-01 08:00:00+08:00
+restore database issue32028_db table src from pitr issue32028_pitr '{{issue32028_utc}}Z';
+select id from src order by id;
+➤ id[4,32,0]  𝄀
+1
+insert into src values (3);
+restore database issue32028_db table src from pitr issue32028_pitr '{{issue32028_plus8}}';
+select id from src order by id;
+➤ id[4,32,0]  𝄀
+1
+insert into src values (4);
+set time_zone = '+00:00';
+restore database issue32028_db table src from pitr issue32028_pitr '{{issue32028_plus8}}+08:00';
+select id from src order by id;
+➤ id[4,32,0]  𝄀
+1
+restore database issue32028_db table src from pitr issue32028_pitr '2000-01-01 08:00:00+08:00';
+internal error: input timestamp 2000-01-01T00:00:00Z (default session time zone +00:00) outside PITR valid window (2026-01-01T00:00:00Z, 2026-01-01T00:01:00Z]
+set time_zone = @issue32028_tz;
+drop pitr issue32028_pitr;
+drop database issue32028_db;
