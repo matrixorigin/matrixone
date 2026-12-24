@@ -464,7 +464,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) && !(discarding && discardableGenerator(e.F)) {
+		if (function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) || function.MayWarnOnIntegerCast(e.F)) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args
@@ -1228,7 +1228,7 @@ func ExprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
 		f, exists := function.GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() {
+		if !exists || f.CannotFold() || function.MayWarnOnIntegerCast(exprImpl.F) {
 			return false
 		}
 		isConst := true
@@ -3544,8 +3544,8 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 		panic("ReplaceFoldVal: agg or window function")
 	}
 
-	// Volatile functions must be evaluated for each row, never as a scan bound.
-	if f.CannotFold() {
+	// Volatile and warning-producing expressions must run in the execution attempt.
+	if f.CannotFold() || function.MayWarnOnIntegerCast(fn) {
 		return false, nil
 	}
 

@@ -91,6 +91,34 @@ func TestPreparedConstantFoldKeepsSqlModeDependentTemporalCast(t *testing.T) {
 	}
 }
 
+func TestConstantFoldPreservesExplicitIntegerWarnings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	source := types.T_varchar.ToType()
+	for _, target := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
+		overload, err := function.GetFunctionByNameWithOverload(proc.Ctx, "cast", []types.Type{source, target}, 1)
+		require.NoError(t, err)
+		for _, prepared := range []bool{false, true} {
+			for _, value := range []string{"5x", "  5 ", "0x2a"} {
+				expr := makeConstantCastExpr(t, "cast", source, target, value)
+				expr.GetF().Func.Obj = overload.GetEncodedOverloadID()
+				expr.GetF().SyntaxExplicitCast = true
+				folded := NewConstantFold(prepared).constantFold(expr, proc)
+				if value == "5x" {
+					require.NotNil(t, folded.GetF())
+					require.False(t, IsConstant(expr, true))
+					nested := makeConstantCastExpr(t, "cast", target, types.T_float64.ToType(), "")
+					nested.GetF().Args[0] = expr
+					require.False(t, IsConstant(nested, false))
+					require.NotNil(t, NewConstantFold(prepared).constantFold(nested, proc).GetF())
+				} else {
+					require.NotNil(t, folded.GetLit())
+				}
+			}
+		}
+	}
+}
+
 func TestConstantFoldStillFoldsUnaffectedCasts(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	stringType := types.New(types.T_varchar, 32, 0)

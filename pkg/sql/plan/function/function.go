@@ -154,6 +154,24 @@ func GetFunctionById(ctx context.Context, overloadID int64) (f overload, err err
 	return overload{}, moerr.NewInvalidInput(ctx, "function overload id not found")
 }
 
+// GetBoundFunction resolves execution semantics that cannot be recovered
+// from a stored ordinal alone. Only the returned copy changes.
+func GetBoundFunction(ctx context.Context, fn *plan.Function) (overload, error) {
+	op, err := GetFunctionById(ctx, fn.GetFunc().GetObj())
+	if err == nil && MayWarnOnIntegerCast(fn) {
+		op.volatile = true
+		op.newOp = nil
+		op.newOpWithFree = diagnosticCastOperator
+	}
+	return op, err
+}
+
+// The evaluator keeps no state across vectors. An explicit reset preserves
+// this binding when a prepared executor is reused with another SQL mode.
+func diagnosticCastOperator() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+	return NewDiagnosticExplicitCast, func() error { return nil }, nil, nil
+}
+
 func GetLayoutById(ctx context.Context, overloadID int64) (FuncExplainLayout, error) {
 	fid, _ := DecodeOverloadID(overloadID)
 	if fid < 0 || int(fid) >= len(allSupportedFunctions) || int(fid) != allSupportedFunctions[fid].functionId {

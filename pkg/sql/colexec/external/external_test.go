@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -2623,4 +2624,106 @@ func TestMakeTypeParallelLoadKeepsVectorType(t *testing.T) {
 	require.Equal(t, types.T_array_float32, vectorType.Oid)
 	require.Equal(t, int32(3), vectorType.Width)
 	require.Equal(t, types.T_varchar, makeType(&plan.Type{Id: int32(types.T_int64)}, true).Oid)
+}
+
+func TestFilterFileListDiagnosticIntegerCast(t *testing.T) {
+	ctx := context.Background()
+	concatFn, err := function.GetFunctionByName(ctx, "concat", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	eqIntFn, err := function.GetFunctionByName(ctx, "=", []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
+	require.NoError(t, err)
+	eqStrFn, err := function.GetFunctionByName(ctx, "=", []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+
+	node := filePruningTestNode("id")
+	fileCol := filePruningColumn(1, catalog.ExternalFilePath)
+	concatExpr := filePruningFunction("concat", concatFn.GetEncodedOverloadID(), types.T_varchar,
+		filePruningStringLiteral("5x"), fileCol)
+	intType := plan.Type{Id: int32(types.T_int64)}
+	castExpr := &plan.Expr{
+		Typ: intType,
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func:               &plan.ObjectRef{ObjName: "cast", Obj: function.EncodeOverloadID(function.CAST, 1)},
+			SyntaxExplicitCast: true,
+			Args:               []*plan.Expr{concatExpr, {Typ: intType, Expr: &plan.Expr_T{T: &plan.TargetType{}}}},
+		}},
+	}
+	diagPred := filePruningFunction("=", eqIntFn.GetEncodedOverloadID(), types.T_bool, castExpr, &plan.Expr{
+		Typ:  intType,
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}},
+	})
+	purePred := filePruningFunction("=", eqStrFn.GetEncodedOverloadID(), types.T_bool, fileCol, filePruningStringLiteral("keep.csv"))
+	orPred := filePruningFunction("or", int64(function.OR)<<32, types.T_bool, purePred, diagPred)
+
+	// 1. Single candidate file with multiple rows vs empty file: FilterFileList
+	//    does not evaluate the diagnostic CAST before the attempt warning batch
+	//    exists, and leaves it in the row residual.
+	for _, rowCount := range []int{0, 2} {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		proc.SetStmtProfile(&process.StmtProfile{})
+		proc.Base.SessionInfo.SqlMode = "STRICT_ALL_TABLES"
+		proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+
+		node.FilterList = []*plan.Expr{diagPred}
+		require.False(t, isFileLevelFilter(node, diagPred))
+		files, sizes, residual, err := FilterFileList(proc.Ctx, node, proc, []string{"keep.csv"}, []int64{42})
+		require.NoError(t, err)
+		require.Equal(t, []string{"keep.csv"}, files)
+		require.Equal(t, []int64{42}, sizes)
+		require.Len(t, residual, 1)
+		require.Same(t, diagPred, residual[0])
+
+		proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+		warnings := process.NewWarningDiagnosticBatch(4, true, process.NewWarningDiagnosticBudget(4096))
+		defer warnings.Discard()
+		proc.SetWarningDiagnosticBatch(warnings)
+		if rowCount > 0 {
+			paths := make([]string, rowCount)
+			for i := range paths {
+				paths[i] = "keep.csv"
+			}
+			rows, err := makeFilepathBatch(node, proc, paths)
+			require.NoError(t, err)
+			defer rows.Clean(proc.Mp())
+			res, free, err := colexec.GetReadonlyResultFromExpression(proc, residual[0], []*batch.Batch{rows})
+			require.NoError(t, err)
+			defer free()
+			for i := 0; i < rowCount; i++ {
+				require.True(t, vector.GetFixedAtNoTypeCheck[bool](res, i))
+			}
+		}
+		count, records, budget, charge, _ := warnings.Take()
+		budget.Release(charge)
+		require.EqualValues(t, rowCount, count)
+		require.Len(t, records, rowCount)
+		for _, rec := range records {
+			require.EqualValues(t, 1292, rec.Code)
+		}
+		proc.SetWarningDiagnosticBatch(nil)
+	}
+
+	// 2. Pure conjunct prunes files while diagnostic CAST stays in residual.
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	node.FilterList = []*plan.Expr{purePred, diagPred}
+	files, sizes, residual, err := FilterFileList(proc.Ctx, node, proc, []string{"drop.csv", "keep.csv"}, []int64{10, 20})
+	require.NoError(t, err)
+	require.Equal(t, []string{"keep.csv"}, files)
+	require.Equal(t, []int64{20}, sizes)
+	require.Len(t, residual, 1)
+	require.Same(t, diagPred, residual[0])
+
+	// 3. OR combining a pure branch and a diagnostic CAST stays in residual.
+	node.FilterList = []*plan.Expr{orPred}
+	require.False(t, isFileLevelFilter(node, orPred))
+	files, _, residual, err = FilterFileList(proc.Ctx, node, proc, []string{"drop.csv", "keep.csv"}, []int64{10, 20})
+	require.NoError(t, err)
+	require.Equal(t, []string{"drop.csv", "keep.csv"}, files)
+	require.Len(t, residual, 1)
+	require.Same(t, orPred, residual[0])
+
+	// 4. Legacy CAST (SyntaxExplicitCast=false) stays eligible for file pruning.
+	castExpr.GetF().SyntaxExplicitCast = false
+	require.True(t, isFileLevelFilter(node, diagPred))
 }

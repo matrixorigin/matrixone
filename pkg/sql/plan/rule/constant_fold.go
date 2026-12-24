@@ -704,7 +704,7 @@ func IsConstant(e *plan.Expr, varAndParamIsConst bool) bool {
 		if !exists {
 			return false
 		}
-		if f.CannotFold() { // function cannot be fold
+		if f.CannotFold() || function.MayWarnOnIntegerCast(ef.F) {
 			return false
 		}
 		if f.IsRealTimeRelated() && !varAndParamIsConst {

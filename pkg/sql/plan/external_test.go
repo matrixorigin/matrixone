@@ -207,9 +207,9 @@ func TestExternalFileLevelFilterClassifiesSafeExpressions(t *testing.T) {
 
 	moLogDateFn, err := function.GetFunctionByName(context.Background(), "mo_log_date", []types.Type{types.T_varchar.ToType()})
 	require.NoError(t, err)
-	require.True(t, isSafeFileLevelFunction(&pbplan.ObjectRef{
+	require.True(t, isSafeFileLevelFunction(&pbplan.Function{Func: &pbplan.ObjectRef{
 		Obj: moLogDateFn.GetEncodedOverloadID(), ObjName: "mo_log_date",
-	}), "the deterministic filepath date extractor remains eligible for pruning")
+	}}), "the deterministic filepath date extractor remains eligible for pruning")
 }
 
 func TestExternalFileFilteringKeepsPhysicalColumnsAtRowLevel(t *testing.T) {
@@ -411,4 +411,42 @@ func TestExternalScanTolerates(t *testing.T) {
 		BindingTags: []int32{tag},
 	}
 	require.False(t, externalScanTolerates(lookalike, tag, map[[2]int32]int{{tag, 0}: 1}))
+}
+
+func TestPlannerFileCastResidual(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	node := plannerFilePruningNode()
+	fileCol := plannerFilePruningColumn(0, catalog.ExternalFilePath)
+	concatExpr, err := BindFuncExprImplByPlanExpr(t.Context(), "concat", []*Expr{
+		makePlan2StringConstExprWithType("5x"),
+		DeepCopyExpr(fileCol),
+	})
+	require.NoError(t, err)
+	cast, err := appendExplicitCastBeforeExpr(t.Context(), concatExpr, Type{Id: int32(types.T_int64)})
+	require.NoError(t, err)
+	diagPred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{cast, makePlan2Int64ConstExprWithType(5)})
+	require.NoError(t, err)
+	purePred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{DeepCopyExpr(fileCol), makePlan2StringConstExprWithType("keep.csv")})
+	require.NoError(t, err)
+
+	// Pure conjunct prunes files while diagnostic CAST conjunct remains in residual.
+	node.FilterList = []*Expr{purePred, diagPred}
+	require.True(t, isFileLevelFilter(node, purePred))
+	require.False(t, isFileLevelFilter(node, diagPred))
+	files, sizes, left, err := filterFileList(proc.Ctx, node, proc, []string{"drop.csv", "keep.csv"}, []int64{10, 20})
+	require.NoError(t, err)
+	require.Equal(t, []string{"keep.csv"}, files)
+	require.Equal(t, []int64{20}, sizes)
+	require.Len(t, left, 1)
+	require.Same(t, diagPred, left[0])
+
+	// OR combining a pure branch with a diagnostic CAST branch stays in residual.
+	orPred, err := BindFuncExprImplByPlanExpr(t.Context(), "or", []*Expr{purePred, diagPred})
+	require.NoError(t, err)
+	require.False(t, isFileLevelFilter(node, orPred))
+
+	// Legacy CAST (SyntaxExplicitCast=false) stays eligible for file pruning.
+	cast.GetF().SyntaxExplicitCast = false
+	require.True(t, isFileLevelFilter(node, diagPred))
 }
