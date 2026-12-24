@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -204,6 +205,67 @@ func TestInOnDictLeavesSmallBatches(t *testing.T) {
 }
 
 // BenchmarkInOnDict evaluates IN with a literal list over a DICT column.
+// TestOnDictSharesLongStrings: when the rows use some of the entries only, a
+// condition reads their strings in the dictionary instead of copying them.
+func TestOnDictSharesLongStrings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	mp := proc.Mp()
+	const rows, kept, size = 8192, 64, 32 << 10
+	typ := types.T_text.ToType()
+	long := strings.Repeat("x", size)
+	all := vector.NewVec(typ, mp)
+	defer all.Free(mp)
+	var keep bitmap.Bitmap
+	require.NoError(t, keep.InitWithSize(rows, mp))
+	defer keep.Free()
+	for i := range rows {
+		// The last value is in no kept row.
+		value := []string{"a", "b"}[i%2]
+		switch {
+		case i == 1:
+			value = long
+		case i == rows-1:
+			value = "unused"
+		}
+		require.NoError(t, vector.AppendBytes(all, []byte(value), false, mp))
+		if i < kept {
+			keep.Add(uint64(i))
+		}
+	}
+	dict, coded := vector.NewVec(typ, mp), batch.NewWithSize(1)
+	defer dict.Free(mp)
+	ok, err := vector.EncodeDict(dict, all, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	coded.Vecs[0] = vector.NewVec(typ, mp)
+	defer coded.Clean(mp)
+	ok, err = vector.CopyDictByMask(coded.Vecs[0], dict, &keep, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 4, coded.Vecs[0].DictLen())
+	coded.SetRowCount(kept)
+
+	for name, expr := range map[string]*plan.Expr{
+		"in":     bindTestFunction(t, proc, "in", dictEvalCol(0, typ), dictInList(t, proc, typ, "a", long)),
+		"not_in": bindTestFunction(t, proc, "not_in", dictEvalCol(0, typ), dictInList(t, proc, typ, "b", "unused")),
+	} {
+		x, err := NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		for range 2 {
+			before := mp.CurrNB()
+			got, err := x.Eval(proc, []*batch.Batch{coded}, nil)
+			require.NoError(t, err)
+			require.Less(t, mp.CurrNB()-before, int64(size), name)
+			require.Len(t, x.(*FunctionExpressionExecutor).dictEval.descriptors, 3, name)
+			for i, value := range vector.MustFixedColNoTypeCheck[bool](got) {
+				require.Equal(t, i%2 == 0 || i == 1, value, "%s: row %d", name, i)
+			}
+		}
+		x.Free()
+	}
+}
+
 func BenchmarkInOnDict(b *testing.B) {
 	proc := testutil.NewProcess(b)
 	defer proc.Free()

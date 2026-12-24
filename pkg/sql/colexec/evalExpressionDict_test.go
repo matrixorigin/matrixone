@@ -148,7 +148,8 @@ func TestEvalOnDictMatchesFlat(t *testing.T) {
 				require.NotNil(t, fn.dictEval.result, "%s is evaluated per entry", name)
 				// Column 2's dictionary holds an entry no kept row uses:
 				// only the used entries are evaluated.
-				require.Equal(t, name == "length of some", fn.dictEval.entries != nil, name)
+				require.Equal(t, name == "length of some", len(fn.dictEval.descriptors) > 0, name)
+				require.Nil(t, fn.dictEval.entries, name)
 			}
 			if !tc.perRow {
 				for col, v := range coded.Vecs {

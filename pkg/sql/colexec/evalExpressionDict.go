@@ -18,6 +18,7 @@ import (
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -33,8 +34,11 @@ const dictMembershipMinRows = 64
 // expression or at the next query.
 type dictEval struct {
 	// entries holds the dictionary entries the rows use, when they are not
-	// all of them.
+	// all of them, for a column of a fixed-size type.
 	entries *vector.Vector
+	// descriptors is the same for a column of strings: they point into the
+	// dictionary, so no string is copied, however long.
+	descriptors []types.Varlena
 	// view is the read-only view of the dictionary being evaluated.
 	view   vector.Vector
 	result vector.FunctionResultWrapper
@@ -51,7 +55,7 @@ func (d *dictEval) free(mp *mpool.MPool) {
 		d.result.Free()
 		d.result = nil
 	}
-	d.params, d.rows = nil, nil
+	d.params, d.rows, d.descriptors = nil, nil, nil
 	d.view = vector.Vector{}
 }
 
@@ -124,16 +128,25 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 				sels = append(sels, int64(c))
 			}
 		}
-		if d.entries == nil {
-			d.entries = vector.NewVec(*view.GetType(), expr.m)
-		}
-		d.entries.ResetWithSameType()
-		d.entries.SetType(*view.GetType())
-		if err := d.entries.Union(view, sels, expr.m); err != nil {
-			return nil, false, err
-		}
-		entries = d.entries
 		d.rows = sels
+		if view.GetType().IsVarlen() {
+			all, area := vector.DictVarlenaEntries(dict)
+			d.descriptors = d.descriptors[:0]
+			for _, c := range sels {
+				d.descriptors = append(d.descriptors, all[c])
+			}
+			*view = *vector.NewVecWithData(*view.GetType(), n, types.EncodeSlice(d.descriptors), area, nil)
+		} else {
+			if d.entries == nil {
+				d.entries = vector.NewVec(*view.GetType(), expr.m)
+			}
+			d.entries.ResetWithSameType()
+			d.entries.SetType(*view.GetType())
+			if err := d.entries.Union(view, sels, expr.m); err != nil {
+				return nil, false, err
+			}
+			entries = d.entries
+		}
 	} else {
 		for c := range slot[:view.Length()] {
 			slot[c] = int64(c)
