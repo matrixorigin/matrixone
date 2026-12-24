@@ -77,6 +77,11 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		if joinNode.NodeType != plan.Node_JOIN || builder.joinOwnsConstantDiagnostic(joinNode) {
 			break
 		}
+		// A MARK join outputs a column that neither of its inputs has. A
+		// condition that reads it can only be evaluated above that join.
+		if exprsReadTags(node.OnList, joinNode.BindingTags) {
+			break
+		}
 
 		leftTags := make(map[int32]bool)
 		for _, tag := range builder.enumerateTags(joinNode.Children[0]) {
@@ -133,6 +138,26 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 	}
 
 	return nodeID
+}
+
+// exprsReadTags reports whether any of exprs reads a column of one of tags.
+func exprsReadTags(exprs []*plan.Expr, tags []int32) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	var reads func(*plan.Expr) bool
+	reads = func(expr *plan.Expr) bool {
+		switch e := expr.Expr.(type) {
+		case *plan.Expr_Col:
+			return slices.Contains(tags, e.Col.RelPos)
+		case *plan.Expr_F:
+			return slices.ContainsFunc(e.F.Args, reads)
+		case *plan.Expr_List:
+			return slices.ContainsFunc(e.List.List, reads)
+		}
+		return false
+	}
+	return slices.ContainsFunc(exprs, reads)
 }
 
 // filtersCommuteWithLeftInput reports whether filtering the left input of a
