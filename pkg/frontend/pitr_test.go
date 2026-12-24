@@ -4456,3 +4456,12 @@ func TestPitrTimestampWindow(t *testing.T) {
 	require.ErrorContains(t, check(lower), "valid window (2026-01-01T11:59:00Z, 2026-01-01T12:00:00Z]")
 	require.NoError(t, check(record.createTime+1))
 }
+
+func TestPitrSelfRestoreChecksObjectIdentity(t *testing.T) {
+	tenant := &TenantInfo{Tenant: "acc", TenantID: 42}
+	stmt := &tree.RestorePitr{Level: tree.RESTORELEVELACCOUNT}
+	policy := &pitrRecord{level: tree.PITRLEVELACCOUNT.String(), accountId: 42, objId: 41}
+	require.ErrorContains(t, checkPitrValidOrNot(policy, stmt, tenant), "not allowed to restore account")
+	policy.objId = 42
+	require.NoError(t, checkPitrValidOrNot(policy, stmt, tenant))
+}
