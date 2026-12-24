@@ -14,7 +14,7 @@
   <a href="https://www.codefactor.io/repository/github/matrixorigin/matrixone">
     <img src="https://www.codefactor.io/repository/github/matrixorigin/matrixone/badge?s=7280f4312fca2f2e6938fb8de5b726c5252541f0" alt="codefactor"/>
   </a>
-  <a href="https://docs.matrixorigin.cn/en/latest/MatrixOne/Overview/whats-new/">
+  <a href="https://docs.matrixorigin.cn/mo/en/latest/MatrixOne/Overview/whats-new.html">
    <img src="https://img.shields.io/badge/Release-latest-green.svg" alt="release"/>
   </a>
   <br>
@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/AI-Native-FF6B6B.svg?logo=openai&logoColor=white" alt="ai-native"/>
   <img src="https://img.shields.io/badge/Cloud-Native-326CE5.svg?logo=kubernetes&logoColor=white" alt="cloud-native"/>
   <br>
-  <a href="https://docs.matrixorigin.cn/en/latest/">
+  <a href="https://docs.matrixorigin.cn/mo/en/latest/">
     <b>Docs</b>
   </a>
   <b>||</b>
@@ -325,7 +325,7 @@ MatrixOne's architecture is as below:
     <img alt="MatrixOne" height="420" src="https://github.com/matrixorigin/artwork/blob/main/docs/overview/architecture/archi-en-2.png?raw=true">
 </p>
 
-For more details, you can checkout [MatrixOne Architecture Design](https://docs.matrixorigin.cn/en/latest/MatrixOne/Overview/architecture/matrixone-architecture-design/).
+For more details, you can checkout [MatrixOne Architecture Design](https://docs.matrixorigin.cn/mo/en/latest/MatrixOne/Overview/architecture/matrixone-architecture-design.html).
 
 ## 🐍 <a id="python-sdk">Python SDK</a>
 
