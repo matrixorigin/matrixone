@@ -171,7 +171,10 @@ func BenchmarkScatterNullsByMask(b *testing.B) {
 						v.Free(mp)
 					})
 				}
+				w.Free(mp)
+				mask.Free()
 			}
 		}
 	}
+	require.Zero(b, mp.CurrNB(), "the benchmark frees its inputs")
 }
