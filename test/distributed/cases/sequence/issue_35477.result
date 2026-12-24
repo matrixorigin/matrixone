@@ -79,9 +79,59 @@ select v from t order by v limit cast(1 as signed);
 select v from t order by v limit 1+0;
 ➤ v[4,32,0]  𝄀
 1
+create table l(id int primary key);
+create table r(id int primary key,v int);
+insert into l values(1),(2),(3);
+insert into r values(1,10),(3,30);
+create sequence slj as bigint start with 1 no cycle;
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+select last_seq_num,is_called from slj;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  null
+select last_seq_num,is_called from slj;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create table tm(id int primary key,a varchar(20));
+create index idxm using master on tm(a);
+insert into tm values(1,'x'),(2,'x'),(3,'x'),(4,'y'),(5,'x');
+create sequence sm as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+➤ n[-5,64,0]  𝄀
+1
+select last_seq_num,is_called from sm;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num,is_called from sm;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+create sequence sm0 as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+➤ n[-5,64,0]  𝄀
+1
+select last_seq_num,is_called from sm0;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num,is_called from sm0;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
 select v from t order by v limit cast(nextval('missing_seq') as signed);
 -- @regex("no such table", true)
 no such table issue35477.missing_seq
+select v from t order by v limit 1;
+➤ v[4,32,0]  𝄀
+1
 drop database issue35477;
 select count(*) as remaining from mo_catalog.mo_tables where reldatabase = 'issue35477';
 ➤ remaining[-5,64,0]  𝄀

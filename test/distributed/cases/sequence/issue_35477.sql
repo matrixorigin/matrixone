@@ -35,8 +35,34 @@ select last_seq_num,is_called from so;
 
 select v from t order by v limit cast(1 as signed);
 select v from t order by v limit 1+0;
+
+create table l(id int primary key);
+create table r(id int primary key,v int);
+insert into l values(1),(2),(3);
+insert into r values(1,10),(3,30);
+create sequence slj as bigint start with 1 no cycle;
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+select last_seq_num,is_called from slj;
+select l.id,r.v from l left join r on l.id=r.id order by l.id limit cast(nextval('slj') as signed);
+select last_seq_num,is_called from slj;
+
+create table tm(id int primary key,a varchar(20));
+create index idxm using master on tm(a);
+insert into tm values(1,'x'),(2,'x'),(3,'x'),(4,'y'),(5,'x');
+create sequence sm as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+select last_seq_num,is_called from sm;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm') as signed)) d;
+select last_seq_num,is_called from sm;
+create sequence sm0 as bigint start with 1 no cycle;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+select last_seq_num,is_called from sm0;
+select count(*) as n from (select id from tm where a='x' limit cast(nextval('sm0') as signed) offset 0) d;
+select last_seq_num,is_called from sm0;
+
 -- @regex("no such table", true)
 select v from t order by v limit cast(nextval('missing_seq') as signed);
+select v from t order by v limit 1;
 
 drop database issue35477;
 select count(*) as remaining from mo_catalog.mo_tables where reldatabase = 'issue35477';
