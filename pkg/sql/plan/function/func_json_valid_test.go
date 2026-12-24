@@ -1787,6 +1787,47 @@ func TestJsonArrayAppendCheckFn(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestJsonArrayInsert(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, docType := range []types.Type{types.T_varchar.ToType(), types.T_json.ToType()} {
+		t.Run(docType.String(), func(t *testing.T) {
+			docs := []string{`[0]`, `[0]`, `[0]`, `{"a":[]}`, `null`, `[0]`}
+			if docType.Oid == types.T_json {
+				for i := range docs {
+					docs[i] = mustJsonBinaryString(t, docs[i])
+				}
+			}
+			result := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
+				NewFunctionTestInput(docType, docs, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{
+					"$[0]", "$[0]", "$[0]", "$[0].a[0]", "$[0]", "$[0]",
+				}, []bool{false, false, false, false, false, true}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 0, 2, 0, 0, 0},
+					[]bool{false, true, false, true, true, false}),
+			}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayInsert, nil)
+			for row, want := range []string{`[1, 0]`, `[null, 0]`, `[2, 0]`, `{"a": []}`, `null`} {
+				require.False(t, result.IsNull(uint64(row)))
+				require.Equal(t, want, jsonVectorRowString(t, result, uint64(row)))
+			}
+			require.True(t, result.IsNull(5))
+		})
+	}
+}
+
+func TestJsonArrayInsertCheckFn(t *testing.T) {
+	ctx := t.Context()
+	args := []types.Type{types.T_json.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()}
+	resolved, err := GetFunctionByName(ctx, "json_array_insert", args)
+	require.NoError(t, err)
+	require.Equal(t, int64(586)<<32, resolved.GetEncodedOverloadID())
+	require.Equal(t, types.T_json, resolved.retType.Oid)
+
+	for _, wrong := range [][]types.Type{nil, args[:1], args[:2], append(args, args[1])} {
+		_, err := GetFunctionByName(ctx, "json_array_insert", wrong)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongParamCountToNativeFct), "%v", err)
+	}
+}
+
 func TestJsonContainsCheckFn(t *testing.T) {
 	ctx := context.Background()
 

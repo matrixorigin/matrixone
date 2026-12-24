@@ -294,6 +294,41 @@ func TestArrayAppendRejectsTooDeepResult(t *testing.T) {
 	require.ErrorContains(t, err, "json document nesting depth exceeds 100")
 }
 
+func TestArrayInsert(t *testing.T) {
+	for _, tc := range []struct {
+		name, document, path, want string
+	}{
+		{"nested array", `[{"a":[1,2]}]`, "$[last].a[1]", `[{"a": [1, null, 2]}]`},
+		{"object member", `{"a":[1,2]}`, "$.a[1]", `{"a": [1, null, 2]}`},
+		{"object index zero", `{"a":[1,2]}`, "$[0].a[1]", `{"a": [1, 2]}`},
+		{"object index last", `{"a":[1,2]}`, "$[last].a[1]", `{"a": [1, 2]}`},
+		{"missing intermediate index", `[[1]]`, "$[last-1][0]", `[[1]]`},
+		{"empty array", `[]`, "$[last]", `[null]`},
+		{"forward overflow", `[1,2]`, "$[99]", `[1, 2, null]`},
+		{"reverse underflow", `[1,2]`, "$[last-99]", `[null, 1, 2]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document := mustParseByteJson(t, tc.document)
+			original := append([]byte(nil), document.Data...)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+			got, err := document.Modify([]*Path{&path}, []ByteJson{Null}, JsonModifyArrayInsert)
+			require.NoError(t, err)
+			require.Equal(t, original, document.Data)
+			require.Equal(t, tc.want, mustMarshalByteJson(t, got))
+		})
+	}
+}
+
+func TestArrayInsertRejectsTooDeepResult(t *testing.T) {
+	depth := JSONDocumentMaxNestingDepth
+	document := mustParseByteJson(t, nestedJSONArrayForLimit(depth, "1"))
+	path, err := ParseJsonPath("$" + strings.Repeat("[0]", depth))
+	require.NoError(t, err)
+	_, err = document.Modify([]*Path{&path}, []ByteJson{mustParseByteJson(t, "[]")}, JsonModifyArrayInsert)
+	require.ErrorContains(t, err, "json document nesting depth exceeds 100")
+}
+
 func TestAppendBinaryJSON(t *testing.T) {
 	tests := []struct {
 		name     string

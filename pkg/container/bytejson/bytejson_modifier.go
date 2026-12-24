@@ -107,6 +107,48 @@ func (bm *bytejsonModifier) arrayAppend(path *Path, newBj ByteJson) (ByteJson, e
 	return result, nil
 }
 
+func (bm *bytejsonModifier) arrayInsert(path *Path, newBj ByteJson) (ByteJson, error) {
+	if path.empty() {
+		return Null, moerr.NewInvalidJSONPath(moerr.Context())
+	}
+	parentPath, cell := path.popOneSubPath()
+	if cell.tp != subPathIdx {
+		return Null, moerr.NewInvalidJSONPath(moerr.Context())
+	}
+
+	// An intermediate index must traverse an actual array.
+	parent, exists := bm.bj.querySimpleExistWithWrapping(&parentPath, false, false)
+	if !exists || parent.Type != TpCodeArray {
+		return bm.bj, nil
+	}
+
+	count := parent.GetElemCnt()
+	index, _, _ := cell.idx.genIndex(count)
+	// Forward overflow appends and reverse underflow inserts at the head.
+	index = min(max(index, 0), count)
+	arraySize := arrayAppendSize(parent, newBj)
+	if arraySize > math.MaxUint32 || arrayAppendDocumentSize(bm.bj, parent, arraySize) > math.MaxUint32 {
+		return Null, moerr.NewInvalidInputNoCtx("json array insert result is too large")
+	}
+
+	elems := make([]ByteJson, count+1)
+	elems[index] = newBj
+	for i := 0; i < index; i++ {
+		elems[i] = parent.getArrayElem(i)
+	}
+	for i := index; i < count; i++ {
+		elems[i+1] = parent.getArrayElem(i)
+	}
+
+	bm.modifyPtr = &parent.Data[0]
+	bm.modifyVal = buildBinaryJSONArray(elems)
+	result := bm.rebuild()
+	if err := ValidateJSONDocumentDepth(result); err != nil {
+		return Null, err
+	}
+	return result, nil
+}
+
 func arrayAppendSize(selected, appended ByteJson) uint64 {
 	size := uint64(headerSize + 2*valEntrySize)
 	if selected.Type == TpCodeArray {

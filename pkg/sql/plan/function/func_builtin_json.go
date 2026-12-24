@@ -979,6 +979,21 @@ func computeStringJsonArrayAppend(json []byte, paths []*bytejson.Path, newVal []
 	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayAppend)
 }
 
+func computeJsonArrayInsert(json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
+	return types.DecodeJson(json).Modify(paths, newVal, bytejson.JsonModifyArrayInsert)
+}
+
+func computeStringJsonArrayInsert(ctx context.Context, json []byte, paths []*bytejson.Path, newVal []bytejson.ByteJson) (bytejson.ByteJson, error) {
+	bj, err := types.ParseSliceToByteJson(json)
+	if err != nil {
+		if bytejson.IsJSONDocumentDepthError(err) {
+			return bytejson.Null, err
+		}
+		return bytejson.Null, moerr.NewInvalidJSONTextInParam(ctx, 1, "json_array_insert")
+	}
+	return bj.Modify(paths, newVal, bytejson.JsonModifyArrayInsert)
+}
+
 func computeJsonRemove(json []byte, paths []*bytejson.Path) (bytejson.ByteJson, error) {
 	bj := types.DecodeJson(json)
 	return bj.Remove(paths)
@@ -1391,9 +1406,13 @@ func newOpBuiltInJsonRemove() *opBuiltInJsonRemove {
 	return &opBuiltInJsonRemove{}
 }
 
+func validJSONModifyArgumentCount(count int) bool {
+	return count >= 3 && count%2 == 1
+}
+
 // JSON_SET
 func jsonSetCheckFn(overloads []overload, inputs []types.Type) checkResult {
-	if len(inputs) >= 3 && len(inputs)%2 == 1 {
+	if validJSONModifyArgumentCount(len(inputs)) {
 		ts := make([]types.Type, len(inputs))
 		allMatch := true
 		for i, input := range inputs {
@@ -1510,6 +1529,10 @@ func (op *opBuiltInJsonSet) buildJsonReplace(parameters []*vector.Vector, result
 
 func (op *opBuiltInJsonSet) buildJsonArrayAppend(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return op.buildJsonFunction(parameters, result, proc, length, selectList, bytejson.JsonModifyArrayAppend)
+}
+
+func (op *opBuiltInJsonSet) buildJsonArrayInsert(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return op.buildJsonFunction(parameters, result, proc, length, selectList, bytejson.JsonModifyArrayInsert)
 }
 
 func (op *opBuiltInJsonRemove) buildJsonRemove(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -1790,9 +1813,19 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 		} else {
 			fn = computeStringJsonArrayAppend
 		}
+	case bytejson.JsonModifyArrayInsert:
+		if jsonVec.GetType().Oid == types.T_json {
+			fn = computeJsonArrayInsert
+		} else {
+			fn = func(document []byte, paths []*bytejson.Path, values []bytejson.ByteJson) (bytejson.ByteJson, error) {
+				return computeStringJsonArrayInsert(proc.Ctx, document, paths, values)
+			}
+		}
 	default:
 		return moerr.NewInvalidInput(proc.Ctx, "invalid json function type")
 	}
+
+	isArrayModifier := jsonFuncType == bytejson.JsonModifyArrayAppend || jsonFuncType == bytejson.JsonModifyArrayInsert
 
 rowLoop:
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1824,13 +1857,13 @@ rowLoop:
 			pathStr := string(pathBytes)
 			p, err := types.ParseStringToPath(pathStr)
 			if err != nil {
-				if jsonFuncType == bytejson.JsonModifyArrayAppend {
+				if isArrayModifier {
 					return moerr.NewInvalidJSONPath(proc.Ctx)
 				}
 				return err
 			}
 			if !p.IsSimple() {
-				if jsonFuncType == bytejson.JsonModifyArrayAppend {
+				if isArrayModifier {
 					return moerr.NewInvalidJSONPathWildcard(proc.Ctx)
 				}
 				return moerr.NewInvalidArg(proc.Ctx, jsonModifyFunctionName(jsonFuncType), "invalid path expression")
@@ -1842,7 +1875,7 @@ rowLoop:
 		// build all values
 		valExprs := make([]bytejson.ByteJson, 0, (len(parameters)-1)/2+1)
 		for j := 2; j < len(parameters); j += 2 {
-			val, err := op.buildJsonModifyValue(proc, parameters[j], int(i))
+			val, err := op.buildJsonModifyValue(proc, parameters[j], int(i), jsonFuncType)
 			if err != nil {
 				return err
 			}
@@ -1853,7 +1886,7 @@ rowLoop:
 		if err != nil {
 			return err
 		}
-		if out.IsNull() && jsonFuncType != bytejson.JsonModifyArrayAppend {
+		if out.IsNull() && !isArrayModifier {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
@@ -1876,17 +1909,63 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 		return "json_replace"
 	case bytejson.JsonModifyArrayAppend:
 		return "json_array_append"
+	case bytejson.JsonModifyArrayInsert:
+		return "json_array_insert"
 	default:
 		return "json_modify"
 	}
 }
 
-func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int) (bytejson.ByteJson, error) {
+func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int, mode bytejson.JsonModifyType) (bytejson.ByteJson, error) {
+	// 4.2 transports prepared scalars as text with a separate source kind.
+	// ARRAY_INSERT consumes that kind only at value positions.
+	if mode == bytejson.JsonModifyArrayInsert && v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
+		if value, handled, err := jsonPreparedScalar(proc, v, row, "json_array_insert"); handled {
+			return value, err
+		}
+	}
 	elem, err := (&opBuiltInJsonArray{}).convertToAny(proc, v, row)
 	if err != nil {
 		return bytejson.Null, err
 	}
 	return bytejson.CreateByteJSON(elem)
+}
+
+// jsonPreparedScalar converts a non-NULL text vector with prepared SQL type metadata.
+func jsonPreparedScalar(proc *process.Process, v *vector.Vector, row int, functionName string) (bytejson.ByteJson, bool, error) {
+	kind := v.GetPrepareParamKind()
+	switch kind {
+	case vector.PrepareParamDate:
+		return newTypedByteJson(bytejson.TpCodeDate, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamTime:
+		return newTypedByteJson(bytejson.TpCodeTime, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamDatetime:
+		return newTypedByteJson(bytejson.TpCodeDatetime, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamBinaryString:
+		return newTypedByteJson(bytejson.TpCodeOpaque, string(v.GetBytesAt(row))), true, nil
+	case vector.PrepareParamDecimal:
+		value := string(v.GetBytesAt(row))
+		if !validDecimalParameter(value) {
+			return bytejson.Null, true, moerr.NewInvalidInputf(proc.Ctx, "invalid decimal parameter for %s", functionName)
+		}
+		return newTypedByteJson(bytejson.TpCodeDecimal, value), true, nil
+	case vector.PrepareParamFloat32:
+		value, err := parsePreparedFloat(string(v.GetBytesAt(row)), kind)
+		if err != nil {
+			return bytejson.Null, true, err
+		}
+		out, err := bytejson.CreateByteJSON(value)
+		return out, true, err
+	case vector.PrepareParamBoolean:
+		value := string(v.GetBytesAt(row))
+		out, err := bytejson.CreateByteJSON(value == "1" || value == "true")
+		return out, true, err
+	}
+	if !kind.IsString() {
+		out, err := types.ParseSliceToByteJson(v.GetBytesAt(row))
+		return out, true, err
+	}
+	return bytejson.Null, false, nil
 }
 
 type opBuiltInJsonArray struct{}

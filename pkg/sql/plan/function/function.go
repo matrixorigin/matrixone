@@ -229,7 +229,9 @@ func getFunctionByName(ctx context.Context, name string, args []types.Type, lega
 		r.cannotRunInParallel = f.Overloads[r.overloadId].cannotParallel
 
 	case failedFunctionParametersWrong:
-		if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
+		if r.fid == JSON_ARRAY_INSERT && !validJSONModifyArgumentCount(len(args)) {
+			err = moerr.NewWrongParamCountToNativeFctNoCtx(name)
+		} else if r.fid == JSON_DEPTH && check.invalidJSONArgumentIndex != 0 {
 			err = jsonDepthArgumentError(ctx, args[0], false)
 		} else if check.invalidJSONArgumentIndex != 0 {
 			err = moerr.NewInvalidTypeForJSON(ctx, check.invalidJSONArgumentIndex, name)
