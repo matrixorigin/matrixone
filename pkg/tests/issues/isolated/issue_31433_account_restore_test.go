@@ -94,6 +94,14 @@ func TestIssue31433RestoreAccountIdentity(t *testing.T) {
 		require.Equal(t, newID, read(sys, id))
 		require.EqualValues(t, 2, read(current, "select n from d31433.t"))
 	}
+	// The retained sys snapshot must not consume the replacement tenant's quota.
+	exec(sys, `select mo_feature_registry_upsert('snapshot', 'Snapshot feature', '{"allowed_scope":["account","database","table"]}', true)`)
+	exec(sys, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'snapshot', 'account', 1)", newID))
+	exec(current, "create snapshot fresh31433 for account")
+	require.EqualValues(t, 1, read(current, "select count(*) from mo_catalog.mo_snapshots where sname='fresh31433'"))
+	_, err = current.ExecContext(ctx, "create snapshot extra31433 for account")
+	require.ErrorContains(t, err, "has reached the limit of 1")
+	exec(current, "drop snapshot fresh31433")
 	require.NoError(t, current.Close())
 	// Old objects must not prevent deleting a different incarnation.
 	exec(sys, "drop account a31433")
