@@ -114,7 +114,29 @@ from .version import FeatureRequirement, VersionInfo, VersionManager, requires_v
 from .sqlalchemy_select import select, compile_select_to_sql
 from .sqlalchemy_ext.snapshot import with_snapshot, enable_snapshot_method
 
-__version__ = "0.1.16"
+
+def _package_version():
+    from importlib.metadata import PackageNotFoundError, version
+    from pathlib import Path
+
+    # A source checkout can shadow a different installed wheel.
+    manifest = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if manifest.is_file():
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib
+        with manifest.open("rb") as source:
+            project = tomllib.load(source).get("project", {})
+        if project.get("name") == "matrixone-python-sdk":
+            return project["version"]
+    try:
+        return version("matrixone-python-sdk")
+    except PackageNotFoundError:
+        return "0+unknown"
+
+
+__version__ = _package_version()
 __all__ = [
     "with_snapshot",
     "enable_snapshot_method",

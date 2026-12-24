@@ -57,7 +57,7 @@ type sendBatchOutcome struct {
 
 var (
 	sendToAnyLocal  = sendToAnyLocalFunc
-	sendToAnyRemote = sendToAnyRemoteFunc
+	sendToAnyRemote = sendToAnyRemoteWithFallback
 )
 
 // dispatchSendPool holds the dispatch operators' send buffers.
@@ -355,6 +355,10 @@ func sendToAnyLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (
 // if the reg which you want to send to is closed
 // send it to next one.
 func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
+	return sendToAnyRemote(bat, ap, proc, false)
+}
+
+func sendToAnyRemoteWithFallback(bat *batch.Batch, ap *Dispatch, proc *process.Process, allowLocalFallback bool) (bool, error) {
 	if !ap.ctr.prepared {
 		end, err := ap.waitRemoteRegsReady(proc)
 		if err != nil {
@@ -395,17 +399,20 @@ func sendToAnyRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 		receiverID := fmt.Sprintf("%s(Idx=%d)", reg.Uid.String(), regIdx)
 
 		// SendToAny uses tolerant mode - can failover to other receivers
-		remove, err := sendBatchToClientSession(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
+		outcome, err := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
 		if err != nil {
 			// Network error or other critical error
 			return false, err
 		}
 
-		if remove {
-			// Receiver is done, try next one
+		if outcome.receiverDone {
 			ap.ctr.removeIdxReceiver(regIdx)
 			ap.ctr.sendCnt++
 			retriesLeft--
+			// Only an explicit stop of the last remote permits retrying this batch locally.
+			if allowLocalFallback && ap.ctr.remoteRegsCnt == 0 && outcome.explicitlyStopped {
+				return true, nil
+			}
 			continue
 		}
 
@@ -429,10 +436,10 @@ func sendToAnyFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 		}
 		if allclosed { // all local reg closed, change sendFunc to send remote only
 			ap.ctr.sendFunc = sendToAnyRemoteFunc
-			return sendToAnyRemote(bat, ap, proc)
+			return sendToAnyRemoteFunc(bat, ap, proc)
 		}
 	} else {
-		allclosed, err := sendToAnyRemote(bat, ap, proc)
+		allclosed, err := sendToAnyRemote(bat, ap, proc, true)
 		if err != nil {
 			return false, err
 		}
@@ -443,34 +450,6 @@ func sendToAnyFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 	}
 	return false, nil
 
-}
-
-// sendBatchToClientSession sends batch data to remote receiver
-//
-// Parameters:
-//   - ctx: context
-//   - encodeBatData: encoded batch data
-//   - wcs: wrapped client session
-//   - failureMode: how to handle receiver failures (strict or tolerant)
-//   - receiverID: receiver identifier for error messages
-//
-// Returns receiverDone for compatibility with existing callers. New dispatch
-// paths use sendBatchToClientSessionOutcome so they can distinguish a
-// certified consumer retirement from an unavailable receiver.
-//
-// When ReceiverDone=true, a live StopSending certificate is a normal
-// consumer-owned retirement. Without that certificate, failureMode controls
-// whether the receiver is a strict data-loss error or a tolerant failover.
-func sendBatchToClientSession(
-	ctx context.Context,
-	encodeBatData []byte,
-	wcs *process.WrapCs,
-	failureMode receiverFailureMode,
-	receiverID string,
-) (receiverDone bool, err error) {
-	outcome, err := sendBatchToClientSessionOutcome(
-		ctx, encodeBatData, wcs, failureMode, receiverID)
-	return outcome.receiverDone, err
 }
 
 func sendBatchToClientSessionOutcome(

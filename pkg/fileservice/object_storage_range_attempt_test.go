@@ -2130,7 +2130,7 @@ func TestBufferedRangeValidatesChunkedTailBeforePublishing(t *testing.T) {
 			p := fs.diskCache.newFill("object", 0, requested, fs.source("object"))
 			p.readStarted = true
 			p.setContext(ctx)
-			registered, err := fs.diskCache.registerFill(ctx, p, false)
+			registered, err := fs.diskCache.registerFill(ctx, p)
 			require.NoError(t, err)
 			require.Same(t, p, registered)
 			release := sync.OnceFunc(p.release)
