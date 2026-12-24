@@ -474,11 +474,18 @@ func andExactOrdered[T, C exactOrdered, U exactUnsigned](v *vector.Vector, step 
 		return
 	case step.isRange:
 		andExactRange(values, U(step.lo), U(step.span), words)
+		andNotNull(v, words)
 	default:
 		for i := range ps {
 			andExactCompare[T, C](values, C(ps[i].Value), ps[i].Op, words)
+			if i == 0 {
+				andNotNull(v, words) // now, so that the others need not test these rows
+			}
 		}
 	}
+}
+
+func andNotNull(v *vector.Vector, words []uint64) {
 	if nulls := v.GetNulls(); !nulls.IsEmpty() {
 		nb := nulls.GetBitmap()
 		for i := range words {
@@ -489,6 +496,7 @@ func andExactOrdered[T, C exactOrdered, U exactUnsigned](v *vector.Vector, step 
 
 // setRange looks for the range of values that pass all comparisons of the step.
 func (step *exactStep) setRange() {
+	// typeswitch:partial the filter admits no other types (NewExactScanFilter)
 	switch step.ps[0].Type.Oid {
 	case types.T_int8:
 		setExactRange[int8](step)

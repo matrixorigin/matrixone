@@ -17,6 +17,7 @@ package objectio
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -101,6 +102,11 @@ func testExactRange[T, C exactOrdered, U exactUnsigned](t *testing.T, oid types.
 			}
 			filter := NewExactScanFilter(ps)
 			require.Len(t, filter.steps, 1)
+			gap := slices.ContainsFunc(ps, func(p ExactScanPredicate) bool { return p.Op == ExactScanNE })
+			// A bound that no value passes, such as > 127, decides also with a gap.
+			if step := &filter.steps[0]; !step.none {
+				require.Equal(t, len(ps) > 1 && !gap, step.isRange, "%v", ps)
+			}
 			andExactOrdered[T, C, U](vec, &filter.steps[0], words, n)
 			require.Equal(t, want, words, "%v constant=%v", ps, constant)
 			vec.Free(mp)
@@ -200,4 +206,46 @@ func benchExactRange[T exactOrdered](b *testing.B, oid types.T, n int) {
 		}
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/row")
 	})
+}
+
+// BenchmarkExactScanNulls costs comparisons of a column that is NULL in seven of
+// eight rows, where the value stored for a NULL passes the first of them.
+func BenchmarkExactScanNulls(b *testing.B) {
+	const n = 8192
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.T_int32.ToType()
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	for i := range n {
+		value := int32(i) // a value, seldom below 100
+		if i%8 != 7 {
+			value = 0
+		}
+		if err := vector.AppendFixed(vec, value, i%8 != 7, mp); err != nil {
+			b.Fatal(err)
+		}
+	}
+	// AppendFixed leaves the slot of a NULL as it was.
+	for i, values := 0, vector.MustFixedColNoTypeCheck[int32](vec); i < n; i++ {
+		if i%8 != 7 {
+			values[i] = 0
+		}
+	}
+	for name, ps := range map[string][]ExactScanPredicate{
+		"range":  {{Type: typ, Op: ExactScanLT, Value: 100}, {Type: typ, Op: ExactScanGE, Value: 0}},
+		"gap":    {{Type: typ, Op: ExactScanLT, Value: 100}, {Type: typ, Op: ExactScanNE, Value: 5}},
+		"3 gaps": {{Type: typ, Op: ExactScanLT, Value: 100}, {Type: typ, Op: ExactScanNE, Value: 5}, {Type: typ, Op: ExactScanNE, Value: 7}, {Type: typ, Op: ExactScanNE, Value: 8}},
+	} {
+		b.Run(name, func(b *testing.B) {
+			state := NewExactScanState(NewExactScanFilter(ps))
+			defer state.Close()
+			state.views = []vector.Vector{*vec}
+			defer func() { state.views = nil }()
+			for b.Loop() {
+				state.selectRows(nil, n)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/n, "ns/row")
+		})
+	}
 }
