@@ -270,32 +270,79 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	}
 	stats.OutputRows = count
 
-	if stats.Applied && out != nil && out.Publish && count > 0 && (kept == nil || batch.KeepSelection(count, n)) {
-		for i := range destinations {
-			if out.skips(i) {
-				continue
-			}
-			if err = ctx.Err(); err != nil {
-				return stats, err
-			}
-			if err = publishExactColumn(destinations[i], &state.views[i], entries[i].CachedData, n, out, i, mp); err != nil {
-				return stats, err
+	publish := stats.Applied && out != nil && out.Publish && count > 0 && (kept == nil || batch.KeepSelection(count, n))
+	reusable := true
+	for _, dst := range destinations {
+		reusable = reusable && dst.Length() == 0
+	}
+	err = state.fillColumns(ctx, entries, destinations, kept, &stats, publish, false, out, mp)
+	if err != nil && reusable && mpool.IsRetryableAllocationCapacity(err) {
+		// The destinations keep their storage from block to block, and a
+		// longer one is allocated before the old one is freed. Free it all
+		// and try once more: the block may fit without it.
+		for _, dst := range destinations {
+			if !dst.IsReadOnly() {
+				typ, dm := *dst.GetType(), exactDestinationMP(dst, mp)
+				dst.Free(dm)
+				dst.InitVec(typ, dm)
 			}
 		}
+		err = state.fillColumns(ctx, entries, destinations, kept, &stats, publish, true, out, mp)
+	}
+	if err != nil {
+		return stats, err
+	}
+	if publish {
 		stats.Published = true
 		stats.Selection = kept
-		return stats, nil
 	}
+	return stats, nil
+}
+
+// fillColumns fills the destinations with the block's physical rows (publish)
+// or with its kept rows. again marks the second try.
+func (s *ExactScanState) fillColumns(ctx context.Context, entries []fileservice.IOEntry,
+	destinations []*vector.Vector, kept *bitmap.Bitmap, stats *ExactScanStats,
+	publish, again bool, out *ExactScanOutput, mp *mpool.MPool) error {
+	n := s.views[0].Length()
+	if publish {
+		return s.publishColumns(ctx, entries, destinations, n, out, again, mp)
+	}
+	return s.copyColumns(ctx, destinations, kept, n, stats.OutputRows, stats.Applied, out, mp)
+}
+
+// publishColumns fills the destinations with the block's n physical rows. The
+// second try (again) keeps the references to the cache that the first one made.
+func (s *ExactScanState) publishColumns(ctx context.Context, entries []fileservice.IOEntry,
+	destinations []*vector.Vector, n int, out *ExactScanOutput, again bool, mp *mpool.MPool) error {
+	for i, dst := range destinations {
+		if out.skips(i) || again && dst.IsReadOnly() && dst.Length() > 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := publishExactColumn(dst, &s.views[i], entries[i].CachedData, n, out, i, mp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyColumns appends the count rows of kept (nil: all n rows) to the
+// destinations.
+func (s *ExactScanState) copyColumns(ctx context.Context, destinations []*vector.Vector,
+	kept *bitmap.Bitmap, n, count int, applied bool, out *ExactScanOutput, mp *mpool.MPool) (err error) {
 	keepDict := DictOutput(ctx)
 	for i := range destinations {
-		if stats.Applied && out.skips(i) {
+		if applied && out.skips(i) {
 			continue
 		}
 		if err = ctx.Err(); err != nil {
-			return stats, err
+			return err
 		}
 		dm := exactDestinationMP(destinations[i], mp)
-		view := &state.views[i]
+		view := &s.views[i]
 		// Under WithDictOutput a DICT column keeps its codes: the 1-byte
 		// codes are compacted and the dictionary is copied.
 		coded := keepDict && count > 0 && view.IsDict() && destinations[i].Length() == 0
@@ -311,10 +358,10 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			err = destinations[i].UnionByMask(view, kept, dm)
 		}
 		if err != nil {
-			return stats, err
+			return err
 		}
 	}
-	return stats, nil
+	return nil
 }
 
 // publishExactColumn fills dst with all n rows of the column: a reference to
