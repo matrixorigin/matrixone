@@ -376,6 +376,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -1711,8 +1712,12 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
 				ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
 			}
-			c.updateChanged = &atomic.Uint64{}
-			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.updateChanged.Store}
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
+			}
+			// Multi-target UPDATE attaches one counter per distinct target table.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
 			count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 			ss[0].setRootOperator(count)
 			c.anal.isFirst = false

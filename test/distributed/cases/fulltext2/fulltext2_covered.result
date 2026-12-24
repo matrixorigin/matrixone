@@ -148,4 +148,114 @@ select id, tag from cs where match(body) against('fox') and tag like 'Act%' orde
 ➤ id[-5,64,0]  ¦  tag[12,10,0]  𝄀
 1  ¦  Active
 drop table cs;
+set ft2_relevancy_algorithm = 'BM25';
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808  𝄀
+2  ¦  20  ¦  0.022626122  𝄀
+3  ¦  30  ¦  0.01986363  𝄀
+6  ¦  60  ¦  0.01986363
+explain select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 2  𝄀
+        ->  Sort  𝄀
+              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+              ->  Table Function on fulltext2_search  𝄀
+                    Limit: 2
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 2;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808
+explain select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        Limit: 1, Offset: 1  𝄀
+        ->  Sort  𝄀
+              Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on fulltext2_covered.docs  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Table Function on fulltext2_search  𝄀
+                          Limit: 2
+select id, category, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc limit 1 offset 1;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+4  ¦  tech  ¦  0.031781808
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) order by score desc, id desc limit 4;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+1  ¦  10  ¦  0.77938443  𝄀
+4  ¦  40  ¦  0.031781808  𝄀
+2  ¦  20  ¦  0.022626122  𝄀
+6  ¦  60  ¦  0.01986363
+select id, category, match(body) against('fox') as score from docs where match(body) against('fox') and category = 'food' order by score desc limit 1;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+2  ¦  food  ¦  0.022626122
+select id, prio, match(body) against('fox quick' in boolean mode) as score from docs where match(body) against('fox quick' in boolean mode) and match(body) against('fox quick' in boolean mode) < 0.1 order by score desc limit 1;
+➤ id[-5,64,0]  ¦  prio[4,32,0]  ¦  score[7,5,0]  𝄀
+4  ¦  40  ¦  0.031781808
+select id, match(body) against('fox') as score from docs where match(body) against('fox') order by score desc limit 0;
+➤ id[-5,64,0]  ¦  score[7,5,0]
+prepare ft_page from 'select id, category, match(body) against(''fox quick'' in boolean mode) as score from docs where match(body) against(''fox quick'' in boolean mode) order by score desc limit ?';
+set @k = 1;
+execute ft_page using @k;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+1  ¦  tech  ¦  0.77938443
+set @k = 2;
+execute ft_page using @k;
+➤ id[-5,64,0]  ¦  category[12,20,0]  ¦  score[7,5,0]  𝄀
+1  ¦  tech  ¦  0.77938443  𝄀
+4  ¦  tech  ¦  0.031781808
+deallocate prepare ft_page;
+create table close_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into close_scores values (1,'fox red red red',11,11),(2,'cat dog fox fox',22,22),(3,'cat dog dog fox',33,33),(4,'cat dog red red',44,44);
+create fulltext2 index ft_close on close_scores(body) include(tag);
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc, id;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+3  ¦  33  ¦  0.053518932  𝄀
+2  ¦  22  ¦  0.05351893  𝄀
+4  ¦  44  ¦  0.031219376  𝄀
+1  ¦  11  ¦  0.015609688
+select id, tag, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+3  ¦  33  ¦  0.053518932
+select id, extra, match(body) against('cat dog fox' in boolean mode) as score from close_scores where match(body) against('cat dog fox' in boolean mode) order by score desc limit 1 offset 1;
+➤ id[-5,64,0]  ¦  extra[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.05351893
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc, id;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+3  ¦  33  ¦  0.053518932  𝄀
+2  ¦  22  ¦  0.05351893  𝄀
+4  ¦  44  ¦  0.031219376  𝄀
+1  ¦  11  ¦  0.015609688
+select id, tag, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1 offset 1;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.05351893
+select id, extra, match(body) against('cat dog fox' in bm25 mode) as score from close_scores where match(body) against('cat dog fox' in bm25 mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  extra[4,32,0]  ¦  score[7,5,0]  𝄀
+3  ¦  33  ¦  0.053518932
+prepare ft_terms from 'select id, extra, match(body) against(? in bm25 mode) as score from close_scores where match(body) against(? in bm25 mode) order by score desc limit 1';
+set @terms = 'cat dog fox';
+execute ft_terms using @terms, @terms;
+➤ id[-5,64,0]  ¦  extra[4,32,0]  ¦  score[7,5,0]  𝄀
+3  ¦  33  ¦  0.053518932
+deallocate prepare ft_terms;
+drop table close_scores;
+create table weighted_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into weighted_scores values (1,'dog red',11,11),(2,'cat dog',22,22),(3,'red red',33,33);
+create fulltext2 index ft_weight on weighted_scores(body) include(tag);
+select id, tag, match(body) against('<cat dog' in boolean mode) as score from weighted_scores where match(body) against('<cat dog' in boolean mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.23588836
+select id, extra, match(body) against('cat >dog' in boolean mode) as score from weighted_scores where match(body) against('cat >dog' in boolean mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  extra[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.26175365
+drop table weighted_scores;
 drop database fulltext2_covered;

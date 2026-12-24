@@ -88,13 +88,14 @@ func buildRepeatedUpdatePlan(
 		return nil, err
 	}
 
+	countChanges := shouldCountClientUpdateChanges(ctx, info.objRef)
 	for _, target := range targets {
 		up := plans[target.roles[0]]
 		rolePlans := make([]*dmlPlanCtx, len(target.roles))
 		for i, role := range target.roles {
 			rolePlans[i] = plans[role]
 		}
-		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore)
+		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore, countChanges)
 		if err != nil {
 			return nil, err
 		}

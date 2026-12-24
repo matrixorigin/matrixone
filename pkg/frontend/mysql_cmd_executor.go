@@ -183,7 +183,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
-	var text string
+	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
 		statement = cw.GetAst()
@@ -192,26 +192,19 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 		ses.ast = statement
 		binExec, prepareName := cw.BinaryExecute()
 		execSql := makeExecuteSql(ctx, ses, statement, binExec, prepareName)
+		text = envStmt
 		if len(execSql) != 0 {
-			bb := strings.Builder{}
-			bb.WriteString(envStmt)
-			bb.WriteString(" // ")
-			bb.WriteString(execSql)
-			text = commonutil.Abbreviate(bb.String(), int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
-		} else {
-			// ignore envStmt == ""
-			// case: exec `set @t = 2;` will trigger an internal query with the same session.
-			// If you need real sql, can try:
-			//	+ fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-			//	+ cw.GetAst().Format(fmtCtx)
-			//  + envStmt = fmtCtx.String()
-			text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
+			text += " // " + execSql
+		}
+		// Same-session derived SQL is implementation work of the client command.
+		if !ses.IsDerivedStmt() {
+			ses.setProcessListInfo(text)
 		}
 	} else {
 		u, _ := util.FastUuid()
 		stmID = uuid.UUID(u)
-		text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	}
+	text = commonutil.Abbreviate(text, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	ses.SetStmtId(stmID)
 	stmtTyp := getStatementType(statement).GetStatementType()
 	queryTyp := getStatementType(statement).GetQueryType()
@@ -6157,7 +6150,8 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
-	ses.SetCmd(req.GetCmd())
+	ses.beginProcessListCommand(req.GetCmd())
+	defer ses.finishProcessListCommand()
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()
