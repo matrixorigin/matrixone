@@ -1930,7 +1930,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		if remapping.preserveRowCount && len(newTableDef.Cols) == 0 {
-			carrier := chooseTableRowCarrier(node.NodeType, node.TableDef.Cols)
+			var carrier int
+			if node.NodeType == plan.Node_EXTERNAL_SCAN &&
+				node.ExternScan.GetType() == int32(plan.ExternType_EXTERNAL_TB) &&
+				node.ExternScan.GetFormat() == tree.MCAP {
+				// Keep row cardinality through the regular scan pipeline
+				// without forcing conversion of an unreferenced message field.
+				carrier = slices.IndexFunc(originalCols, func(col *plan.ColDef) bool {
+					return col.ColId == catalog.ExternalFilePathColId && col.Name == catalog.ExternalFilePath
+				})
+			} else {
+				carrier = chooseTableRowCarrier(node.NodeType, originalCols)
+			}
 			if carrier >= 0 {
 				internalRemapping.addColRef([2]int32{colTag, int32(carrier)})
 				newTableDef.Cols = append(newTableDef.Cols, node.TableDef.Cols[carrier])
@@ -4656,6 +4667,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		return query, nil
 	}
 	builder.rewriteGroupedExtremumHaving()
+	if standaloneSelect && len(builder.qry.Steps) == 1 {
+		builder.rewriteGroupedAnyValueHaving(builder.qry.Steps[0])
+	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4682,10 +4696,14 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
 			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
@@ -10697,6 +10715,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
+		}
+		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
+			ctx.recordGroupedAnyValueHaving(expandedSelectClause.GroupBy, astHaving)
 		}
 		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
 			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)
@@ -18397,7 +18418,18 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			// failing the query. Parquet/Iceberg/Mongo have their own typed
 			// readers and are excluded. For FOREIGN_TB they must come BEFORE
 			// __mo_query, which has to stay the last column.
-			if externType == plan.ExternType_EXTERNAL_TB ||
+			var isMCAP bool
+			if externType == plan.ExternType_EXTERNAL_TB {
+				var param tree.ExternParam
+				if json.Unmarshal([]byte(tableDef.Createsql), &param) == nil && param.HasMCAPOptions() {
+					if err := ValidateExternalMCAPOptions(builder.GetContext(), &param); err != nil {
+						return 0, "", err
+					}
+					isMCAP = true
+					externScan.Format = tree.MCAP
+				}
+			}
+			if (externType == plan.ExternType_EXTERNAL_TB && !isMCAP) ||
 				externType == plan.ExternType_KAFKA_TB ||
 				externType == plan.ExternType_DATASTREAM_TB ||
 				externType == plan.ExternType_FOREIGN_TB {

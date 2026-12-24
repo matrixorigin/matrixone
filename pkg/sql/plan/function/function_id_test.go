@@ -120,6 +120,30 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 	}
 }
 
+func TestJSONFunctionAliases(t *testing.T) {
+	integer := types.T_int64.ToType()
+	for _, tc := range []struct {
+		alias, canonical string
+		args             []types.Type
+	}{
+		{"json_member_of", JsonMemberOfFunctionName, []types.Type{integer, types.T_json.ToType()}},
+		{"json_group_array", "json_arrayagg", []types.Type{integer}},
+		{"json_group_object", "json_objectagg", []types.Type{types.T_varchar.ToType(), integer}},
+	} {
+		t.Run(tc.alias, func(t *testing.T) {
+			want, err := GetFunctionByName(t.Context(), tc.canonical, tc.args)
+			require.NoError(t, err)
+			got, err := GetFunctionByName(t.Context(), tc.alias, tc.args)
+			require.NoError(t, err)
+			require.Equal(t, want.GetEncodedOverloadID(), got.GetEncodedOverloadID())
+			require.Equal(t, want.GetReturnType(), got.GetReturnType())
+			require.Equal(t, GetFunctionIsAggregateByName(tc.canonical), GetFunctionIsAggregateByName(tc.alias))
+			_, err = GetFunctionByName(t.Context(), tc.alias, nil)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestMinMaxAcceptJSON(t *testing.T) {
 	for _, name := range []string{"min", "max"} {
 		fn, err := GetFunctionByName(
@@ -941,7 +965,8 @@ var predefinedFunids = map[int]int{
 	JQ_UDF:                   661,
 	UDA:                      662,
 	NATIVE_UDF:               663,
-	FUNCTION_END_NUMBER:      664,
+	MO_ENUM_IGNORE_FILL:      664,
+	FUNCTION_END_NUMBER:      665,
 }
 
 func Test_funids(t *testing.T) {
