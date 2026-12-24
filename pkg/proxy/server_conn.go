@@ -891,6 +891,21 @@ func (s *CNServer) connectContext(
 	if err != nil {
 		return nil, newConnectErr(err)
 	}
+	// Prepare the preface before dialing: the CN starts its probe on accept.
+	if len(s.salt) != 20 {
+		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
+	}
+	info := pb.ExtraInfo{
+		Salt:         s.salt,
+		InternalConn: s.internalConn,
+		ConnectionID: s.connID,
+		Label:        s.reqLabel.allLabels(),
+		ClientAddr:   s.clientAddr,
+	}
+	data, err := info.Encode()
+	if err != nil {
+		return nil, err
+	}
 	raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
 	if err != nil {
 		eventProxyBackendDialFailed.ErrorLazy(func() []zap.Field {
@@ -914,20 +929,6 @@ func (s *CNServer) connectContext(
 	}()
 	joinInterrupt := interruptConnectionOnDone(ctx, raw)
 	defer joinInterrupt()
-	if len(s.salt) != 20 {
-		return nil, moerr.NewInternalErrorNoCtx("salt is empty")
-	}
-	info := pb.ExtraInfo{
-		Salt:         s.salt,
-		InternalConn: s.internalConn,
-		ConnectionID: s.connID,
-		Label:        s.reqLabel.allLabels(),
-		ClientAddr:   s.clientAddr,
-	}
-	data, err := info.Encode()
-	if err != nil {
-		return nil, err
-	}
 	// When build connection with backend server, proxy send its salt, request
 	// labels and other information to the backend server.
 	writeStartedAt := time.Now()
