@@ -165,6 +165,76 @@ select count(*) as n from two where match(body) against('hello') > 0.015;    -- 
 select count(*) as n from two where match(body) against('hello') > 0.9;
 ➤ n[-5,64,0]  𝄀
 0
+select id, match(body) against('hello') as h from two order by id limit 5;
+➤ id[4,32,0]  ¦  h[7,23,31]  𝄀
+1  ¦  0.009391551  𝄀
+2  ¦  0.018783102  𝄀
+3  ¦  0.028174654  𝄀
+5  ¦  0.018783102
+select * from (select match(body) against('hello') as h from two) t order by h;
+➤ h[7,23,31]  𝄀
+0.009391551  𝄀
+0.018783102  𝄀
+0.018783102  𝄀
+0.028174654
+select match(body) against('hello') as h, count(*) as c from two group by 1 order by h;
+➤ h[7,23,31]  ¦  c[-5,64,0]  𝄀
+0.009391551  ¦  1  𝄀
+0.018783102  ¦  2  𝄀
+0.028174654  ¦  1
+select distinct match(body) against('hello') as h from two order by h;
+➤ h[7,23,31]  𝄀
+0.009391551  𝄀
+0.018783102  𝄀
+0.028174654
+select match(body) against('hello') as h, match(body) against('world') as w from two group by 1, 2;
+➤ h[7,23,31]  ¦  w[7,23,31]  𝄀
+0.018783102  ¦  0.15835625
+select id, match(body) against('hello') as h, match(body) against('hello') as h2 from two where match(body) against('hello') order by id;
+➤ id[4,32,0]  ¦  h[7,23,31]  ¦  h2[7,23,31]  𝄀
+1  ¦  0.009391551  ¦  0.009391551  𝄀
+2  ¦  0.018783102  ¦  0.018783102  𝄀
+3  ¦  0.028174654  ¦  0.028174654  𝄀
+5  ¦  0.018783102  ¦  0.018783102
+select match(body) against('hello') as h, count(*) as c from two where match(body) against('hello') >= 0 group by 1 order by h;
+➤ h[7,23,31]  ¦  c[-5,64,0]  𝄀
+0.0  ¦  1  𝄀
+0.009391551  ¦  1  𝄀
+0.018783102  ¦  2  𝄀
+0.028174654  ¦  1
+explain select match(body) against('hello') as h, count(*) as c from two group by 1 order by h;
+-- @regex("Fulltext Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: MATCH (body) AGAINST ('hello') INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: mo_fulltext_alias_0.score  𝄀
+              Aggregate Functions: starcount(1)  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (two.id = mo_fulltext_alias_0.doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ft_wrapped.two  𝄀
+                          Runtime Filter Probe: two.id  𝄀
+                    ->  Fulltext Index Scan on ft_two  𝄀
+                          Fulltext Index: ft_two
+explain select distinct match(body) against('hello') as h from two order by h;
+-- @regex("Fulltext Index Scan on", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: MATCH (body) AGAINST ('hello') INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: mo_fulltext_alias_0.score  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (two.id = mo_fulltext_alias_0.doc_id)  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ft_wrapped.two  𝄀
+                          Runtime Filter Probe: two.id  𝄀
+                    ->  Fulltext Index Scan on ft_two  𝄀
+                          Fulltext Index: ft_two
 select id from two where match(body) against('hello') > 0.005;
 ➤ id[4,32,0]  𝄀
 3  𝄀
@@ -197,6 +267,8 @@ Project  𝄀
 create table nodx(id int primary key, txt text);
 insert into nodx values (1,'hello');
 select id from nodx where match(txt) against('hello') > 0.1;
+not supported: MATCH() AGAINST() function cannot be replaced by FULLTEXT INDEX and full table scan with fulltext search is not supported yet.
+select match(txt) against('hello') as h from nodx group by 1;
 not supported: MATCH() AGAINST() function cannot be replaced by FULLTEXT INDEX and full table scan with fulltext search is not supported yet.
 select id from two where match(body) against('hello') > 0.5 or id = 4;
 ➤ id[4,32,0]  𝄀

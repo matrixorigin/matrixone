@@ -75,7 +75,8 @@ func newTemporalNativeFixture(t testing.TB) *temporalNativeFixture {
 	t.Cleanup(gs.Close)
 	stats := &pb.StatsInfo{TableCnt: 1000, BlockNumber: 10, ShuffleRangeMap: map[string]*pb.ShuffleRange{"d": {Overlap: .25}}, MinValMap: map[string]float64{"d": 100}, MaxValMap: map[string]float64{"d": 200}, NdvMap: map[string]float64{"d": 100}, NullCntMap: map[string]uint64{"d": 0}, DataTypeMap: map[string]uint64{"d": uint64(types.T_datetime)}}
 	key := pb.StatsInfoKey{AccId: 7, DatabaseID: 10, TableID: 98, DbName: "db", TableName: "base"}
-	gs.mu.statsInfoMap = map[pb.StatsInfoKey]*pb.StatsInfo{key: stats}
+	gs.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
+	gs.mu.statsInfoMap.set(key, stats)
 	gs.mu.tableDefVersions = map[pb.StatsInfoKey]uint32{key: 2}
 	return &temporalNativeFixture{ctx: ctx, read: read, base: base, hidden: hidden, full: full, hiddenFull: hiddenFull, stats: stats, key: key, gs: gs}
 }
@@ -169,7 +170,7 @@ func TestStatsGetDoesNotWaitForObservationLock(t *testing.T) {
 
 func TestIndexCostStatsFollowPublicationLifetime(t *testing.T) {
 	f := newTemporalNativeFixture(t)
-	f.gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
+	f.gs.updatingMu.updating = make(statsByTable[*updateRecord])
 	oldGeneration := f.gs.currentOrCreateUpdateRecord(f.key)
 	f.gs.RemoveTid(f.key.TableID)
 	_, ok, err := f.base.ReadIndexCostStats(f.ctx, f.read, f.stats, "d")
