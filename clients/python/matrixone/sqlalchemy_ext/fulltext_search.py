@@ -79,6 +79,7 @@ Both are optional (don't filter documents) but affect ranking differently.
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 
 from .._sql_literals import string_grammar_token
 from .._query_compilation import render_limit_clause
@@ -427,6 +428,8 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
+                item = deepcopy(item)
+                item.is_tilde = False
                 item.group_type = "and"  # Force group to be required
                 self.main_group.add_group(item)
             else:
@@ -470,6 +473,8 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
+                item = deepcopy(item)
+                item.is_tilde = False
                 item.group_type = "not"  # Force group to be excluded
                 self.main_group.add_group(item)
             else:
@@ -517,6 +522,8 @@ class FulltextQueryBuilder:
         for item in items:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
+                item = deepcopy(item)
+                item.is_tilde = False
                 item.group_type = "or"  # Force group to be optional
                 self.main_group.add_group(item)
             else:
@@ -573,7 +580,7 @@ class FulltextQueryBuilder:
             # Validate parameter types and provide friendly error messages
             if isinstance(item, FulltextGroup):
                 # Apply tilde to the entire group
-                self.main_group.add_tilde_group(item)
+                self.main_group.add_tilde_group(deepcopy(item))
             else:
                 # Apply tilde to individual term
                 self.main_group.elements.append(FulltextElement(item, "", "~"))
