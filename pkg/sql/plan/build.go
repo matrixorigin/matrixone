@@ -137,6 +137,9 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
+	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindInsert(stmt, bindCtx)
 	if err != nil {
 		if stmt.HasReturning() {
@@ -215,6 +218,9 @@ func bindAndOptimizeReplaceQuery(ctx CompilerContext, stmt *tree.Replace, isPrep
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "REPLACE with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindReplace(stmt, bindCtx)
 	if err != nil {
 		// REPLACE is the one DML entry point with no legacy-planner fallback:
@@ -369,6 +375,9 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	}
 	builder.returningRequested = stmt.HasReturning()
 
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
+	}
 	rootId, err := builder.bindDelete(ctx, stmt, bindCtx)
 	if err != nil {
 		if stmt.HasReturning() {
