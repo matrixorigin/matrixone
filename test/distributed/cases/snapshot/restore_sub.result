@@ -51,8 +51,8 @@ create database sub01 FROM sys PUBLICATION pub01;
 drop snapshot if exists sp01;
 create snapshot sp01 for account acc01;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
-sp01    2025-07-19 05:51:04.474624    account    acc01        
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
+sp01    2025-07-19 05:51:04.474624    account    acc01            acc01
 use sub01;
 show tables;
 Tables_in_sub01
@@ -150,8 +150,8 @@ pub02    sys    test02    rs02        2025-07-18 22:51:04    sub02    2025-07-18
 drop snapshot if exists sp02;
 create snapshot sp02 for account acc01;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
-sp02    2025-07-19 05:51:04.84971    account    acc01        
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
+sp02    2025-07-19 05:51:04.84971    account    acc01            acc01
 drop database sub02;
 drop PUBLICATION pub02;
 show subscriptions;

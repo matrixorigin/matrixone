@@ -520,10 +520,15 @@ type QueryBuilder struct {
 	validationPrivilegeCarriers    []*plan.Node
 	validationPrivilegeCarrierKeys map[string]struct{}
 	nameByColRef                   map[[2]int32]string
-	protectedScans                 map[int32]int
+	// Logical SQL bindings for scan projections, keyed by the scan's binding tag.
+	// Regular index scans keep their physical column names in nameByColRef.
+	scanTableAliasByTag map[int32]string
+	protectedScans      map[int32]int
 	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
 	// candidates; a secondary index on such a scan may only replace it (index-only).
 	vectorRowFetchScans map[int32]struct{}
+	// Vector PRE producers survive the reset of the early project guards.
+	vectorMembershipScans map[int32]struct{}
 	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
 	indexOnlyAccess      bool
 	updateTargetScans    map[int32]struct{}
@@ -1335,7 +1340,8 @@ type BindContext struct {
 
 	projectColByAst map[string]int32
 
-	projectByAst []SelectField
+	projectByAst          []SelectField
+	groupedAnyValueHaving bool
 	// graphOutputColumns keeps the natural name of a rewritten projection
 	// by position after star expansion. An empty entry denotes an expression
 	// that was anonymous before it was rewritten to a slot.
