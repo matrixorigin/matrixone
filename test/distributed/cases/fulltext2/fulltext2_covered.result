@@ -248,4 +248,14 @@ execute ft_terms using @terms, @terms;
 3  ¦  33  ¦  0.053518932
 deallocate prepare ft_terms;
 drop table close_scores;
+create table weighted_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into weighted_scores values (1,'dog red',11,11),(2,'cat dog',22,22),(3,'red red',33,33);
+create fulltext2 index ft_weight on weighted_scores(body) include(tag);
+select id, tag, match(body) against('<cat dog' in boolean mode) as score from weighted_scores where match(body) against('<cat dog' in boolean mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  tag[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.23588836
+select id, extra, match(body) against('cat >dog' in boolean mode) as score from weighted_scores where match(body) against('cat >dog' in boolean mode) order by score desc limit 1;
+➤ id[-5,64,0]  ¦  extra[4,32,0]  ¦  score[7,5,0]  𝄀
+2  ¦  22  ¦  0.26175365
+drop table weighted_scores;
 drop database fulltext2_covered;

@@ -145,4 +145,12 @@ execute ft_terms using @terms, @terms;
 deallocate prepare ft_terms;
 drop table close_scores;
 
+-- Reversing weighted operands can change the low bit on machines with fused multiply-add.
+create table weighted_scores (id bigint primary key, body text not null, tag int, extra int);
+insert into weighted_scores values (1,'dog red',11,11),(2,'cat dog',22,22),(3,'red red',33,33);
+create fulltext2 index ft_weight on weighted_scores(body) include(tag);
+select id, tag, match(body) against('<cat dog' in boolean mode) as score from weighted_scores where match(body) against('<cat dog' in boolean mode) order by score desc limit 1;
+select id, extra, match(body) against('cat >dog' in boolean mode) as score from weighted_scores where match(body) against('cat >dog' in boolean mode) order by score desc limit 1;
+drop table weighted_scores;
+
 drop database fulltext2_covered;

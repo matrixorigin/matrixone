@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -932,38 +931,53 @@ func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
 	search.Limit = bound
 }
 
-// searchWAND reorders cursors by document, while streamWAND sums in clause
-// order. With three or more contributions float32 rounding can swap the last
-// qualifying row. Only bound disjunctions we can prove have at most two terms.
+// searchWAND reorders cursors, whereas streamWAND scores in clause order.
+// Two unit-weight terms need only one float32 addition. A third term or a
+// fused multiply-add with a non-unit weight can change even the winning row.
 func fulltext2StableTopKScore(args []*plan.Expr) bool {
-	if len(args) < 3 || args[2].GetLit() == nil {
+	if len(args) < 3 {
 		return false
 	}
-	mode := tree.FullTextSearchType(args[2].GetLit().GetI64Val())
-	if mode != tree.FULLTEXT_BOOLEAN && mode != tree.FULLTEXT_BM25 {
-		return true // Both natural-language paths score one positional phrase.
+	mode, ok := args[2].GetLit().GetValue().(*plan.Literal_I64Val)
+	if !ok {
+		return false
 	}
-	pattern := args[1].GetLit().GetSval()
-	if pattern == "" || strings.Count(pattern, " ") > 1 {
-		return false // Includes parameters whose term count is unknown.
-	}
-	if mode == tree.FULLTEXT_BOOLEAN {
-		// Each ungrouped, unquoted space-delimited operand is one clause.
-		return !strings.ContainsAny(pattern, `()"`)
-	}
-	// BM25 tokenizes the entire pattern. Punctuation, CJK ngrams and
-	// dictionary segmentation can produce more terms than spaces suggest.
-	switch fulltext2ParserFromParams(args[0].GetLit().GetSval()) {
-	case "", fulltext2.ParserDefault, fulltext2.ParserNgram, fulltext2.ParserJSON, fulltext2.ParserJSONValue:
+	switch tree.FullTextSearchType(mode.I64Val) {
+	case tree.FULLTEXT_DEFAULT, tree.FULLTEXT_NL:
+		return true // Both paths score the same positional phrase.
+	case tree.FULLTEXT_BOOLEAN:
+		// Each plain word produces at most one unweighted SHOULD clause.
+	case tree.FULLTEXT_BM25:
+		// Dictionary segmentation can turn one word into many OR terms.
+		switch fulltext2ParserFromParams(args[0].GetLit().GetSval()) {
+		case "", fulltext2.ParserDefault, fulltext2.ParserNgram, fulltext2.ParserJSON, fulltext2.ParserJSONValue:
+		default:
+			return false
+		}
 	default:
 		return false
 	}
-	for _, r := range pattern {
-		if r != ' ' && (!tokenizer.IsNgramLatin(r) || tokenizer.IsNgramSeparator(r)) {
+
+	// Accept only one or two plain Latin runs. This excludes Boolean
+	// operators, punctuation, ngrams and patterns bound at execution.
+	words, inWord := 0, false
+	for _, r := range args[1].GetLit().GetSval() {
+		if r == ' ' {
+			inWord = false
+			continue
+		}
+		if !tokenizer.IsNgramLatin(r) || tokenizer.IsNgramSeparator(r) {
 			return false
 		}
+		if !inWord {
+			words++
+			if words > 2 {
+				return false
+			}
+			inWord = true
+		}
 	}
-	return true
+	return words != 0
 }
 
 func (builder *QueryBuilder) buildFullTextCandidateLimit(

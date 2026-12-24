@@ -757,6 +757,12 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 			}{
 				{"alias", query + page, 2},
 				{"two boolean terms", withPattern("'cat dog' in boolean mode") + page, 2},
+				{"less first", withPattern("'<cat dog' in boolean mode") + page, -1},
+				{"less second", withPattern("'cat <dog' in boolean mode") + page + " offset 1", -1},
+				{"greater first", withPattern("'>cat dog' in boolean mode") + page + " offset 1", -1},
+				{"greater second", withPattern("'cat >dog' in boolean mode") + page, -1},
+				{"both weighted", withPattern("'<cat >dog' in boolean mode") + page, -1},
+				{"grouped", withPattern("'(cat dog)' in boolean mode") + page, -1},
 				{"two bm25 terms", withPattern("'cat dog' in bm25 mode") + page, 2},
 				{"phrase", withPattern("'cat dog fox'") + page, 2},
 				{"boolean disjunction", withPattern("'cat dog fox' in boolean mode") + page, -1},
