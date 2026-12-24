@@ -1090,3 +1090,55 @@ func TestPartitionProvesReleasedUnixTime(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateTableLikeRecoversLegacyCheckIntegerCast(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		legacySQL string
+	}{
+		{
+			name:      "table check constraint",
+			legacySQL: "create table source_t(s varchar(8), constraint c check (cast(s as signed) > 0))",
+		},
+		{
+			name:      "inline column check constraint",
+			legacySQL: "create table source_t(s varchar(8) check (cast(s as signed) > 0))",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "create table source_t(s varchar(8))")
+			require.NoError(t, err)
+			require.Empty(t, source.Checks)
+			source.Createsql = tc.legacySQL
+			mock.ctxt.tables["source_t"] = source
+
+			likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
+			require.NoError(t, err)
+			defer likeStmt.Free()
+			clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+			require.NoError(t, err)
+			clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
+			require.Len(t, clone.Checks, 1)
+			require.False(t, exprHasFreshIntegerCast(clone.Checks[0].Check),
+				"SQL-only CHECK recovery must preserve legacy non-diagnostic CAST provenance")
+
+			// A freshly authored CHECK persists structured metadata with diagnostic CAST
+			// and keeps fresh provenance across CREATE TABLE ... LIKE.
+			freshSource, err := buildTestCreateTableStmt(mock, tc.legacySQL)
+			require.NoError(t, err)
+			require.Len(t, freshSource.Checks, 1)
+			require.True(t, exprHasFreshIntegerCast(freshSource.Checks[0].Check))
+			mock.ctxt.tables["fresh_source_t"] = freshSource
+
+			freshLikeStmt, err := mysql.ParseOne(t.Context(), "create table fresh_clone_t like fresh_source_t", 1)
+			require.NoError(t, err)
+			defer freshLikeStmt.Free()
+			freshClonePlan, err := BuildPlan(mock.CurrentContext(), freshLikeStmt, false)
+			require.NoError(t, err)
+			freshClone := freshClonePlan.GetDdl().GetCreateTable().GetTableDef()
+			require.Len(t, freshClone.Checks, 1)
+			require.True(t, exprHasFreshIntegerCast(freshClone.Checks[0].Check))
+		})
+	}
+}

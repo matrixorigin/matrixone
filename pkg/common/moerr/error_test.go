@@ -141,6 +141,22 @@ func TestWrongArgumentsMySQLError(t *testing.T) {
 	require.Equal(t, "Incorrect arguments to nth_value", err.Error())
 }
 
+func TestInvalidJSONPathArrayCellMySQLError(t *testing.T) {
+	err := NewInvalidJSONPathArrayCell(t.Context())
+	require.Equal(t, ErrInvalidJSONPathArrayCell, err.ErrorCode())
+	require.Equal(t, uint16(3165), err.MySQLCode())
+	require.Equal(t, "42000", err.SqlState())
+	require.Equal(t, "A path expression is not a path to a cell in an array.", err.Error())
+	encoded, marshalErr := err.MarshalBinary()
+	require.NoError(t, marshalErr)
+	var decoded Error
+	require.NoError(t, decoded.UnmarshalBinary(encoded))
+	require.Equal(t, err.ErrorCode(), decoded.ErrorCode())
+	require.Equal(t, err.MySQLCode(), decoded.MySQLCode())
+	require.Equal(t, err.SqlState(), decoded.SqlState())
+	require.Equal(t, err.Error(), decoded.Error())
+}
+
 func TestWindowInvalidUseMySQLError(t *testing.T) {
 	err := NewWindowInvalidUse(context.Background(), "row_number")
 	require.Equal(t, ErrWindowInvalidUse, err.ErrorCode())

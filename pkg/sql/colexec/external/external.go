@@ -458,8 +458,9 @@ func isFileLevelColumn(node *plan.Node, col *plan.ColRef) bool {
 	return false
 }
 
-func isSafeFileLevelFunction(ref *plan.ObjectRef) bool {
-	if ref == nil {
+func isSafeFileLevelFunction(fn *plan.Function) bool {
+	ref := fn.GetFunc()
+	if ref == nil || function.MayWarnOnIntegerCast(fn) {
 		return false
 	}
 	overload, exists := function.GetFunctionByIdWithoutError(ref.Obj)
@@ -478,7 +479,7 @@ func isSafeFileLevelFunction(ref *plan.ObjectRef) bool {
 	if overload.IsRealTimeRelated() {
 		return false
 	}
-	if !overload.CannotFold() {
+	if !overload.CannotFold() && !overload.HasRowScopedDiagnostics() {
 		return true
 	}
 
@@ -507,7 +508,7 @@ func classifyFileLevelColumns(node *plan.Node, expr *plan.Expr) (hasFileLevelCol
 		if typedExpr.F == nil || typedExpr.F.Func == nil {
 			return false, true
 		}
-		if !isSafeFileLevelFunction(typedExpr.F.Func) {
+		if !isSafeFileLevelFunction(typedExpr.F) {
 			return false, true
 		}
 		for _, arg := range typedExpr.F.Args {
@@ -543,7 +544,7 @@ func isFileLevelFilter(node *plan.Node, expr *plan.Expr) bool {
 	if !ok || functionExpr.F == nil || functionExpr.F.Func == nil {
 		return false
 	}
-	if !isSafeFileLevelFunction(functionExpr.F.Func) {
+	if !isSafeFileLevelFunction(functionExpr.F) {
 		return false
 	}
 	if functionExpr.F.Func.ObjName == "or" {
