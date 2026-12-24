@@ -1394,35 +1394,14 @@ func buildDefaultExprWithColumnsForceDomain(
 		lit.Src = DeepCopyExpr(defaultExpr)
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(originExpr, originExpr, false)
-	originString := fmtCtx.String()
-	if !isExpressionDefault && (bareSignedDecimalCharFamilyDefault(typ, semanticExpr) ||
-		bareExactPlainDecimalIntegerDefault(typ, semanticExpr)) {
-		// An authored bare signed plain-decimal into CHAR/VARCHAR or an exact
-		// integer destination must keep its bare origin. Every consumer — the catalog rebind that
-		// re-evaluates defaults on INSERT, the ALTER column round-trip and
-		// the table-dump analysis — reparses the origin string, and a
-		// formatter-inserted pair of parentheses there silently reclassifies
-		// this tree's literal default as an older era's expression default
-		// on every one of those paths (a leading-zero literal would be
-		// folded back to its truncated text '0' instead of the stored
-		// normalized value). Legacy catalogs keep their historical
-		// parenthesized origins; the persisted reading above keeps
-		// accepting both producer forms.
-		if unary, ok := semanticExpr.(*tree.UnaryExpr); ok {
-			if num, okNum := unary.Expr.(*tree.NumVal); okNum && num.String() != "" {
-				// Keep the actual authored unary operator: every persisted
-				// consumer reparses this text, so an unconditional minus
-				// would silently rebind the negative of the stored value
-				// for a unary plus default.
-				sign := "-"
-				if unary.Op == tree.UNARY_PLUS {
-					sign = "+"
-				}
-				originString = sign + num.String()
-			}
-		}
+	// PrintExpr treats the root unary operator as its own right operand,
+	// adding parentheses that would turn a literal into an expression
+	// default on replay. Only the original AST can tell the two apart.
+	originString := signedNumericDefaultOrigin(originExpr)
+	if originString == "" {
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx.PrintExpr(originExpr, originExpr, false)
+		originString = fmtCtx.String()
 	}
 	return &plan.Default{
 		NullAbility:  nullAbility,
@@ -1637,6 +1616,33 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
+	genExpr, err := bindGeneratedExprAST(bindCtx, genAttr.Expr, colNameOrigin, typ, existingCols, "", proc)
+	if err != nil {
+		return nil, err
+	}
+
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	if astContainsDefaultFunc(genAttr.Expr) {
+		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
+	}
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, fmtOpts...)
+	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+	return &plan.GeneratedCol{
+		Expr:         genExpr,
+		OriginString: fmtCtx.String(),
+		IsStored:     genAttr.Stored,
+	}, nil
+}
+
+func bindGeneratedExprAST(
+	bindCtx context.Context,
+	astExpr tree.Expr,
+	colNameOrigin string,
+	typ plan.Type,
+	existingCols []*ColDef,
+	ownerDb string,
+	proc *process.Process,
+) (*plan.Expr, error) {
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
@@ -1646,10 +1652,11 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	binder.setDefaultFuncContext(existingCols, colNameOrigin, ownerDb, proc)
 	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
 		binder.enableDisplayMySQLSpecialTypes()
 	}
-	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
+	planExpr, err := binder.bindPersistedExpr(astExpr, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1672,16 +1679,17 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	// stored reference too, so the bitmap passes through unmodified; string
 	// targets and differing ENUM/SET declarations keep the displayed label
 	// semantics of this repair.
-	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
-		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
-		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
-			planExpr = raw
-		}
+	if raw, ok := bareColumnDisplayRootToStorageRef(astExpr, planExpr, colNames, colTypes); ok &&
+		((!types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ)) || mysqlSpecialOrderTypesCompatible(&raw.Typ, &typ)) {
+		planExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
+		return nil, err
+	}
+	if planExpr, err = foldConstMySQLSpecialTypeDisplayWrappers(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 
@@ -1716,14 +1724,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, genExpr); err != nil {
 		return nil, err
 	}
-
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	return &plan.GeneratedCol{
-		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
-		IsStored:     genAttr.Stored,
-	}, nil
+	return genExpr, nil
 }
 
 func isTemporalBigIntAssignment(source, target plan.Type) bool {

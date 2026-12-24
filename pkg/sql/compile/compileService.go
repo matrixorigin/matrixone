@@ -15,6 +15,9 @@
 package compile
 
 import (
+	"context"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	txnClient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -44,13 +47,17 @@ func markQueryRunning(
 	c *Compile,
 	txn txnClient.TxnOperator,
 	rejectionAware bool,
+	cancelOverride context.CancelCauseFunc,
 ) error {
 	c.proc.SetBaseProcessRunningStatus(true)
 	if txn == nil {
 		c.runSqlToken = 0
 		return nil
 	}
-	_, cancel := process.GetQueryCtxFromProc(c.proc)
+	cancel := cancelOverride
+	if cancel == nil {
+		_, cancel = process.GetQueryCtxCauseCancelFromProc(c.proc)
+	}
 	sqlText := c.originSQL
 	if sqlText == "" {
 		sqlText = c.sql
@@ -60,13 +67,17 @@ func markQueryRunning(
 		err   error
 	)
 	if rejectionAware {
-		token, err = txnClient.TryEnterRunSqlWithTokenAndSQL(txn, cancel, sqlText)
+		token, err = txnClient.TryEnterRunSqlWithTokenAndSQLCause(txn, cancel, sqlText)
 	} else {
-		token = txn.EnterRunSqlWithTokenAndSQL(cancel, sqlText)
+		var legacyCancel context.CancelFunc
+		if cancel != nil {
+			legacyCancel = func() { cancel(nil) }
+		}
+		token = txn.EnterRunSqlWithTokenAndSQL(legacyCancel, sqlText)
 	}
 	if err != nil {
 		if cancel != nil {
-			cancel()
+			cancel(nil)
 		}
 		c.runSqlToken = 0
 		c.proc.SetBaseProcessRunningStatus(false)
@@ -79,16 +90,29 @@ func markQueryRunning(
 // MarkQueryRunning preserves the original, non-rejecting API contract. Callers
 // that need an admission error should use TryMarkQueryRunning.
 func MarkQueryRunning(c *Compile, txn txnClient.TxnOperator) {
-	_ = markQueryRunning(c, txn, false)
+	_ = markQueryRunning(c, txn, false, nil)
 }
 
 // TryMarkQueryRunning marks a query as running and reports SQL admission
 // rejection without publishing partial running state.
 func TryMarkQueryRunning(c *Compile, txn txnClient.TxnOperator) error {
-	return markQueryRunning(c, txn, true)
+	return markQueryRunning(c, txn, true, nil)
+}
+
+func tryMarkQueryRunningWithCancel(
+	c *Compile,
+	txn txnClient.TxnOperator,
+	cancel context.CancelCauseFunc,
+) error {
+	return markQueryRunning(c, txn, true, cancel)
 }
 
 func MarkQueryDone(c *Compile, txn txnClient.TxnOperator) {
+	var err error
+	finishQuery(c, txn, &err)
+}
+
+func finishQuery(c *Compile, txn txnClient.TxnOperator, err *error) {
 	c.proc.SetBaseProcessRunningStatus(false)
 	if txn == nil {
 		c.runSqlToken = 0
@@ -96,5 +120,9 @@ func MarkQueryDone(c *Compile, txn txnClient.TxnOperator) {
 	}
 	token := c.runSqlToken
 	c.runSqlToken = 0
-	txn.ExitRunSqlWithToken(token)
+	// The fence can arrive after the last pipeline context check.
+	cause := txnClient.ExitRunSQLWithCause(txn, token, false)
+	if moerr.MustRollbackTxn(cause) && !moerr.MustRollbackTxn(*err) && moerr.FindTxnUnknown(*err) == nil {
+		*err = cause
+	}
 }

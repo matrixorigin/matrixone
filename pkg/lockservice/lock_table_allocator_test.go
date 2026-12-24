@@ -798,6 +798,9 @@ func TestCleanCommitStatePreservesCannotCommitWhenServiceStateUnknown(t *testing
 
 func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 	ready := make(chan struct{})
+	firstSweepApplied := make(chan struct{})
+	var probeCalls atomic.Int32
+	var sweepOnce sync.Once
 	runLockTableAllocatorTest(
 		t,
 		time.Hour,
@@ -807,9 +810,13 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 			require.Equal(t, committingState, c.beginCommit("inflight"))
 			close(ready)
 
-			require.Eventually(t, func() bool {
-				return a.HasInvalidService("s1")
-			}, time.Second*3, time.Millisecond*10)
+			select {
+			case <-firstSweepApplied:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "background cleaner did not finish first probe sweep")
+			}
+
+			require.False(t, a.HasInvalidService("s1"))
 			state, exists := c.getCtlState("cannot")
 			require.True(t, exists)
 			require.Equal(t, cannotCommitState, state)
@@ -823,6 +830,9 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 			lta.keepBindTimeout = time.Millisecond * 20
 			lta.options.getActiveTxnFunc = func(context.Context, string) (bool, [][]byte, error) {
 				<-ready
+				if probeCalls.Add(1) > getActiveTxnMaxAttempts {
+					sweepOnce.Do(func() { close(firstSweepApplied) })
+				}
 				return false, nil, moerr.NewBackendClosedNoCtx()
 			}
 		})
