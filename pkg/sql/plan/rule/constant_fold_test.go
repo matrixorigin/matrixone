@@ -188,3 +188,97 @@ func TestConstantFoldPreservesCharResultCollation(t *testing.T) {
 	require.Equal(t, uint32(2), folded.Typ.CollationCoercibility)
 	require.True(t, folded.Typ.CollationCoercibilitySet)
 }
+
+func TestConstantFoldPreservesStrToDateWarningsAndFoldsValid(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	sLit := func(v string) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar), Width: int32(len(v))},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: v}}},
+		}
+	}
+	nullStr := func() *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+		}
+	}
+	makeStrToDate := func(val *plan.Expr, fmtStr string, overloadIdx int32, retT types.T) *plan.Expr {
+		var marker *plan.Expr
+		switch retT {
+		case types.T_date:
+			marker = &plan.Expr{Typ: plan.Type{Id: int32(retT)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}}
+		case types.T_datetime:
+			marker = &plan.Expr{Typ: plan.Type{Id: int32(retT)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: 0}}}}
+		case types.T_time:
+			marker = &plan.Expr{Typ: plan.Type{Id: int32(retT)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timeval{Timeval: 0}}}}
+		}
+		return &plan.Expr{
+			Typ: plan.Type{Id: int32(retT)},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STR_TO_DATE, overloadIdx), ObjName: "str_to_date"},
+				Args: []*plan.Expr{val, sLit(fmtStr), marker},
+			}},
+		}
+	}
+
+	// Warning-bearing constants (invalid or truncated) must remain unfolded for runtime warning emission.
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+	}{
+		{"invalid_date", makeStrToDate(sLit("2024-02-31"), "%Y-%m-%d", 1, types.T_date)},
+		{"trailing_date", makeStrToDate(sLit("2024-01-02xyz"), "%Y-%m-%d", 1, types.T_date)},
+		{"invalid_datetime", makeStrToDate(sLit("2024-02-30 10:30:45"), "%Y-%m-%d %H:%i:%s", 0, types.T_datetime)},
+		{"invalid_time", makeStrToDate(sLit("25:61:00"), "%H:%i:%s", 2, types.T_time)},
+	} {
+		t.Run("unfolded/"+tc.name, func(t *testing.T) {
+			overload, ok := function.GetFunctionByIdWithoutError(tc.expr.GetF().Func.Obj)
+			require.True(t, ok)
+			require.True(t, overload.HasRowScopedDiagnostics())
+			require.False(t, overload.InvalidInSchema())
+
+			qry := &plan.Query{}
+			node := &plan.Node{ProjectList: []*plan.Expr{tc.expr}}
+			NewConstantFold(false).Apply(node, qry, proc)
+			require.NotNil(t, node.ProjectList[0].GetF(), "warning-bearing str_to_date must not fold")
+			require.EqualValues(t, 1, qry.WarningExpressionCount)
+		})
+	}
+
+	// Wrapping a warning-bearing STR_TO_DATE in IS NULL must also stay unfolded.
+	t.Run("wrapped_is_null_unfolded", func(t *testing.T) {
+		isNullFn, err := function.GetFunctionByName(proc.Ctx, "isnull", []types.Type{types.T_date.ToType()})
+		require.NoError(t, err)
+		wrapped := &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_bool)},
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: isNullFn.GetEncodedOverloadID(), ObjName: "isnull"},
+				Args: []*plan.Expr{makeStrToDate(sLit("2024-02-31"), "%Y-%m-%d", 1, types.T_date)},
+			}},
+		}
+		folded := NewConstantFold(false).constantFold(wrapped, proc)
+		require.NotNil(t, folded.GetF())
+		require.NotNil(t, folded.GetF().Args[0].GetF())
+	})
+
+	// Safe valid and NULL STR_TO_DATE constants still fold cleanly.
+	for _, tc := range []struct {
+		name     string
+		expr     *plan.Expr
+		wantNull bool
+	}{
+		{"valid_date", makeStrToDate(sLit("2024-01-02"), "%Y-%m-%d", 1, types.T_date), false},
+		{"valid_datetime", makeStrToDate(sLit("2024-01-02 10:30:45"), "%Y-%m-%d %H:%i:%s", 0, types.T_datetime), false},
+		{"valid_time", makeStrToDate(sLit("10:30:45"), "%H:%i:%s", 2, types.T_time), false},
+		{"null_input", makeStrToDate(nullStr(), "%Y-%m-%d", 1, types.T_date), true},
+	} {
+		t.Run("folded/"+tc.name, func(t *testing.T) {
+			folded := NewConstantFold(false).constantFold(tc.expr, proc)
+			require.NotNil(t, folded.GetLit(), "safe str_to_date should fold")
+			require.Equal(t, tc.wantNull, folded.GetLit().Isnull)
+		})
+	}
+}

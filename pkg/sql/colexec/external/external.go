@@ -478,7 +478,7 @@ func isSafeFileLevelFunction(ref *plan.ObjectRef) bool {
 	if overload.IsRealTimeRelated() {
 		return false
 	}
-	if !overload.CannotFold() {
+	if !overload.CannotFold() && !overload.HasRowScopedDiagnostics() {
 		return true
 	}
 

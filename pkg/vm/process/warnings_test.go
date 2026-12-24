@@ -214,3 +214,20 @@ func TestGroupConcatAttemptConcurrentPublication(t *testing.T) {
 		require.Equal(t, cut, aborts == writers)
 	}
 }
+
+func TestWarningProbeTracksPresenceWithoutFormatting(t *testing.T) {
+	var nilBatch *WarningDiagnosticBatch
+	require.False(t, nilBatch.Warned())
+
+	probe := NewWarningProbe()
+	require.False(t, probe.Warned())
+	probe.AddWarning(1411, func() string {
+		t.Fatal("probe must not format warning messages")
+		return ""
+	})
+	require.True(t, probe.Warned())
+	total, records, _, charge, _ := probe.Take()
+	require.EqualValues(t, 1, total)
+	require.Empty(t, records)
+	require.Zero(t, charge)
+}
