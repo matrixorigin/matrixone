@@ -162,6 +162,61 @@ func countPatterns(rows int) map[string][]uint64 {
 	return p
 }
 
+// countGroupRowsLanesCopy is countGroupRowsLanes, copied: a benchmark control
+// that shows what code position alone does to the same loop.
+func countGroupRowsLanesCopy(counts *[RowCountSlots]int64, groups []uint64) bool {
+	var lanes [2][RowCountSlots]int64
+	var seen uint64
+	m := len(groups) &^ 1
+	for i := 0; i < m; i += 2 {
+		g := groups[i : i+2 : i+2]
+		seen |= g[0] | g[1]
+		lanes[0][g[0]&narrowDenseMask]++
+		lanes[1][g[1]&narrowDenseMask]++
+	}
+	if m < len(groups) {
+		seen |= groups[m]
+		lanes[0][groups[m]&narrowDenseMask]++
+	}
+	if seen >= RowCountSlots {
+		return false
+	}
+	for g := range counts {
+		counts[g] = lanes[0][g] + lanes[1][g]
+	}
+	return true
+}
+
+// BenchmarkCountGroupRowsMany times states of 8 to 31 groups, which keep the
+// lanes: the new call against main's loop and main's loop against its copy.
+func BenchmarkCountGroupRowsMany(b *testing.B) {
+	rng := rand.New(rand.NewSource(11))
+	for _, ngroups := range []int{8, 12, 16, 31} {
+		for _, rows := range []int{1, 8, 16, 48, 256} {
+			groups := make([]uint64, rows)
+			for i := range groups {
+				groups[i] = uint64(1 + rng.Intn(ngroups))
+			}
+			var counts [RowCountSlots]int64
+			b.Run(fmt.Sprintf("groups=%d/rows=%d/lanes", ngroups, rows), func(b *testing.B) {
+				for range b.N {
+					countGroupRowsLanes(&counts, groups)
+				}
+			})
+			b.Run(fmt.Sprintf("groups=%d/rows=%d/copy", ngroups, rows), func(b *testing.B) {
+				for range b.N {
+					countGroupRowsLanesCopy(&counts, groups)
+				}
+			})
+			b.Run(fmt.Sprintf("groups=%d/rows=%d/new", ngroups, rows), func(b *testing.B) {
+				for range b.N {
+					countRowsAsCaller(&counts, groups, ngroups)
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkCountGroupRows times the pass alone: the lanes in memory (main's
 // loop) against the register count, per fill of 256 rows and of short fills.
 func BenchmarkCountGroupRows(b *testing.B) {
@@ -182,9 +237,14 @@ func BenchmarkCountGroupRows(b *testing.B) {
 			})
 			b.Run(fmt.Sprintf("%s/rows=%d/new", name, rows), func(b *testing.B) {
 				for range b.N {
-					CountGroupRows(&counts, groups, ngroups)
+					countRowsAsCaller(&counts, groups, ngroups)
 				}
 			})
 		}
 	}
+}
+
+// countRowsAsCaller counts as Group.rowCounts does.
+func countRowsAsCaller(counts *[RowCountSlots]int64, groups []uint64, ngroups int) bool {
+	return CountGroupRows(counts, groups, ngroups)
 }
