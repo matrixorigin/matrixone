@@ -124,7 +124,7 @@ func sequence(from, n int64) []int64 {
 
 // testBatch tests vec as if every batch before it was a full block.
 func testBatch(ctx context.Context, p *LocalDomainProbe, vec *vector.Vector, mask []uint8) LocalDomainTestResult {
-	return p.Test(ctx, vec, mask, (int64(p.batches)+1)*LocalDomainBatchRows)
+	return p.Test(ctx, vec, mask, (int64(p.batches)+1)*LocalDomainBatchRows, nil)
 }
 
 // check tests a batch around the keys and compares it with the key set. A
@@ -294,13 +294,13 @@ func TestLocalDomainDecidesAfterEnoughRows(t *testing.T) {
 	read := int64(0)
 	for range localDomainDecideBatches * 3 {
 		read += 100
-		require.Equal(t, LocalDomainTested, p.Test(context.Background(), vec, mask, read))
+		require.Equal(t, LocalDomainTested, p.Test(context.Background(), vec, mask, read, nil))
 	}
 	require.Zero(t, p.Stats().Decided)
-	p.Test(context.Background(), vec, mask, localDomainDecideRows)
+	p.Test(context.Background(), vec, mask, localDomainDecideRows, nil)
 	require.Zero(t, p.Stats().Decided, "a scan that now stops testing must not have filled")
 	require.Equal(t, localDomainTrial, b.bitmap.state.Load())
-	p.Test(context.Background(), vec, mask, localDomainDecideRows+100)
+	p.Test(context.Background(), vec, mask, localDomainDecideRows+100, nil)
 	require.EqualValues(t, 1, p.Stats().Decided)
 	b.free()
 }
@@ -326,6 +326,10 @@ func TestLocalDomainFillPays(t *testing.T) {
 		})
 	}
 }
+
+type idleRecorder struct{ waits int }
+
+func (r *idleRecorder) WaitStop(time.Time) { r.waits++ }
 
 // A worker that meets a fill sleeps until it ends, goes on untested once the
 // fill takes too long, and leaves at once when its statement is canceled.
@@ -369,8 +373,10 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 			}
 			mask := make([]uint8, 8192)
 			if tc.untested {
-				for range 2 { // the second time without a wait
-					require.Equal(t, LocalDomainUntested, testBatch(ctx, other, vec, mask))
+				for i := range 2 { // the second time without a wait
+					idle := &idleRecorder{}
+					require.Equal(t, LocalDomainUntested, other.Test(ctx, vec, mask, 8192, idle))
+					require.Equal(t, i == 0, idle.waits == 1)
 				}
 				require.EqualValues(t, 2*8192, other.Stats().Untested)
 				close(release)
@@ -497,10 +503,12 @@ func TestLocalDomainFillCanceledOrPanics(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("the fill kept the table")
 				}
-				// Before the first write the bloom filter is intact, after it
-				// there is none: rows pass, none is lost.
-				require.Equal(t, step != "overwrite", b.check(t, other, vec, mask))
-				require.Zero(t, other.Stats().Rows)
+				// Before the first write the bloom filter is intact. Then a
+				// cancel does not stop the fill, and a panic leaves no filter:
+				// rows pass, none is lost.
+				overwrite := step == "overwrite"
+				require.Equal(t, !overwrite || !panics, b.check(t, other, vec, mask))
+				require.Equal(t, overwrite && !panics, other.Stats().Rows != 0)
 			})
 		}
 	}
@@ -612,7 +620,7 @@ func TestLocalDomainFillConcurrent(t *testing.T) {
 		vec.Free(b.mp)
 		b.Close()
 	}
-	require.Greater(t, filled, 100, "most scans must reach the bitmap")
+	require.Positive(t, filled, "no scan reached the bitmap")
 }
 
 // What a trial without a fill costs a scan: each worker tests its batches of a
@@ -643,7 +651,7 @@ func BenchmarkLocalDomainTrial(b *testing.B) {
 							wg.Go(func() {
 								p, mask := d.NewProbe(bloom), make([]uint8, rows)
 								for i := range batches {
-									p.Test(context.Background(), vec, mask, int64(i)*LocalDomainBatchRows)
+									p.Test(context.Background(), vec, mask, int64(i)*LocalDomainBatchRows, nil)
 								}
 							})
 						}

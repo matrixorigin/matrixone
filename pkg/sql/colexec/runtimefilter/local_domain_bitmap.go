@@ -57,7 +57,7 @@ import (
 // every row anyway and rejects theirs.
 //
 // After the first write there is no way back to the bloom filter. A fill that
-// ends there without a bitmap (a canceled statement, a panic) leaves
+// ends there without a bitmap (a panic; a cancel no longer stops it) leaves
 // localDomainUnfiltered: every row passes.
 const (
 	localDomainTrial int32 = iota
@@ -193,6 +193,9 @@ func (d *LocalDomain) AddProbeRows(rows int64) {
 	d.bitmap.listed.Add(rows)
 }
 
+// ProbeRows returns the sum of AddProbeRows.
+func (d *LocalDomain) ProbeRows() int64 { return d.bitmap.listed.Load() }
+
 // WantsProbeRows reports whether AddProbeRows is of use.
 func (d *LocalDomain) WantsProbeRows() bool { return d.bitmap.planned }
 
@@ -268,6 +271,9 @@ type LocalDomainBitmapStats struct {
 	Reason     LocalDomainFillReason
 }
 
+// LocalDomainIdle is the part of process.Analyzer that takes a wait's start.
+type LocalDomainIdle interface{ WaitStop(start time.Time) }
+
 // LocalDomainTestResult says what Test did with a batch.
 type LocalDomainTestResult int
 
@@ -321,8 +327,9 @@ func (p *LocalDomainProbe) WantsRowsRead() bool { return !p.bloomForGood }
 
 // Test writes to mask, for each row of vec, 1 if its key may be a build key
 // and 0 if it is not. read is the number of rows this worker's scan has read so
-// far, whether or not they reached a test. ctx ends a fill and the wait for one.
-func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []uint8, read int64) LocalDomainTestResult {
+// far, whether or not they reached a test. ctx ends the wait for a fill, and a
+// fill that has not begun to write. idle, if not nil, is told of the wait.
+func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []uint8, read int64, idle LocalDomainIdle) LocalDomainTestResult {
 	if p.bloomForGood {
 		return localDomainTested(p.bloom.TestFixedVectorInto(vec, mask))
 	}
@@ -349,7 +356,7 @@ func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []
 			p.bloomForGood = true
 			return localDomainTested(p.bloom.TestFixedVectorInto(vec, mask))
 		case localDomainFilling:
-			if !p.waitForFill(ctx) {
+			if !p.waitForFill(ctx, idle) {
 				p.untested += int64(vec.Length())
 				return LocalDomainUntested
 			}
@@ -367,10 +374,13 @@ func (p *LocalDomainProbe) Test(ctx context.Context, vec *vector.Vector, mask []
 
 // waitForFill sleeps until the fill has ended. It returns false if that takes
 // too long or ctx is canceled.
-func (p *LocalDomainProbe) waitForFill(ctx context.Context) bool {
+func (p *LocalDomainProbe) waitForFill(ctx context.Context, idle LocalDomainIdle) bool {
 	b := &p.domain.bitmap
 	if p.waited {
 		return false
+	}
+	if idle != nil {
+		defer idle.WaitStop(time.Now())
 	}
 	timer := time.NewTimer(b.wait)
 	defer timer.Stop()
@@ -531,11 +541,10 @@ func (p *LocalDomainProbe) fillFrom(ctx context.Context, tables []localDomainTab
 	if err != nil {
 		return LocalDomainFillWideRange
 	}
+	// Do not stop for a cancel now: this worker's may not be the others', and
+	// they would lose the filter.
 	for _, t := range tables {
 		for _, bat := range t.table.GetBatches() {
-			if ctx.Err() != nil {
-				return LocalDomainFillCanceled
-			}
 			filter.AddFixedVector(bat.Vecs[t.column])
 		}
 	}

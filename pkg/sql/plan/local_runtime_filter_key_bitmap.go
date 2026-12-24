@@ -91,18 +91,26 @@ func localDomainKeyBitmap(q *planpb.Query, d *planpb.LocalRuntimeFilterDomain, p
 	return StatsInfoUsableForCache(t) && t.TableCnt >= max(localDomainBitmapMinProbeRows, span)
 }
 
-// planParents returns each node's parent, -1 for a root.
+// planParents returns the parent of each node of the plan, -1 for a root. It
+// starts from the roots: q.Nodes may still hold nodes that were taken out of
+// the plan and name children that are in it.
 func planParents(q *planpb.Query) []int32 {
 	parents := make([]int32, len(q.Nodes))
 	for i := range parents {
 		parents[i] = -1
 	}
-	for id, n := range q.Nodes {
-		if n == nil {
+	seen := make([]bool, len(q.Nodes))
+	stack := append([]int32(nil), q.Steps...)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
 			continue
 		}
-		for _, child := range n.Children {
-			parents[child] = int32(id)
+		seen[id] = true
+		for _, child := range q.Nodes[id].Children {
+			parents[child] = id
+			stack = append(stack, child)
 		}
 	}
 	return parents

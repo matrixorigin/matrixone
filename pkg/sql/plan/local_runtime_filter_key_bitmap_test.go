@@ -63,6 +63,9 @@ func TestKeyBitmapAdmission(t *testing.T) {
 		}},
 		{name: "window above", want: true, change: above(planpb.Node_WINDOW)},
 		{name: "aggregate with limit above", change: func(q *planpb.Query, _ map[uint64]*pb.StatsInfo) { q.Nodes[3].Limit = limit }},
+		{name: "removed node left in the list", want: true, change: func(q *planpb.Query, _ map[uint64]*pb.StatsInfo) {
+			q.Nodes = append(q.Nodes, &planpb.Node{NodeId: 4, NodeType: planpb.Node_PROJECT, Children: []int32{2}, Stats: &planpb.Stats{}})
+		}},
 		{name: "nothing reads to the end", change: above(planpb.Node_PROJECT)},
 		{name: "unknown node above", change: above(planpb.Node_UNION_ALL)},
 		{name: "join with limit", change: func(q *planpb.Query, _ map[uint64]*pb.StatsInfo) { q.Nodes[2].Limit = limit }},

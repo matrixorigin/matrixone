@@ -242,7 +242,7 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 			if p.probe.WantsRowsRead() {
 				read = tableScan.OpAnalyzer.GetOpStats().InputRows
 			}
-			switch p.probe.Test(proc.Ctx, vec, p.mask, read) {
+			switch p.probe.Test(proc.Ctx, vec, p.mask, read, tableScan.OpAnalyzer) {
 			case runtimefilter.LocalDomainTested:
 				matched = true
 			case runtimefilter.LocalDomainUntested:
