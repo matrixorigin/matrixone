@@ -599,6 +599,15 @@ func unwrapParenExpr(astExpr tree.Expr) tree.Expr {
 	}
 }
 
+func isStatementDigestLiteralAST(astExpr tree.Expr) bool {
+	switch unwrapParenExpr(astExpr).(type) {
+	case *tree.NumVal, *tree.StrVal:
+		return true
+	default:
+		return false
+	}
+}
+
 // explicitCastTargetsNonBinaryText reports whether an explicit CAST target is
 // non-binary-charset char/varchar/text — the conversion domain guarded by
 // func_cast.go binarySourceToText and mirrored by function.go
@@ -5678,9 +5687,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if b.builder != nil && b.builder.integerPrecision != nil {
 		integerInputs = b.builder.integerPrecision.functionInputs(b.ctx, name, args)
 	}
+	callCtx := b.GetContext()
+	if name == "statement_digest_text" && len(astArgs) == 1 {
+		callCtx = function.WithStatementDigestLiteralArg(callCtx, isStatementDigestLiteralAST(astArgs[0]))
+	}
 	if b.builder != nil {
 		e, err := bindFuncExprAndConstFoldWithNumericInOperand(
-			b.GetContext(), b.builder.compCtx.GetProcess(), name, args,
+			callCtx, b.builder.compCtx.GetProcess(), name, args,
 			false, findInSetInternalArgs, b.observeExpressionProtocol, numericInLeft)
 		if err == nil {
 			markFoldedFloatArithmetic(name, args, e)
@@ -5757,7 +5770,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		// return bindFuncExprImplByPlanExpr(b.GetContext(), name, args)
 		// first look for builtin func
 		builtinExpr, err := bindFuncExprImplByPlanExpr(
-			b.GetContext(), nil, name, args, false, nil, nil, findInSetInternalArgs, numericInLeft)
+			callCtx, nil, name, args, false, nil, nil, findInSetInternalArgs, numericInLeft)
 		if err == nil {
 			if isNullIf {
 				b.rememberPreparedFieldNullIfDomain(builtinExpr, args)
@@ -10619,6 +10632,25 @@ func bindFuncExprImplByPlanExpr(
 					fGet, err = function.GetFunctionByNameWithOverload(ctx, name, lookupTypes, overload)
 				}
 			}
+		}
+	}
+	if err == nil && name == "statement_digest_text" && len(args) == 1 && args[0] != nil {
+		allowPublic := false
+		if args[0].GetLit() != nil {
+			if originalBoundExpr == nil {
+				allowPublic = function.IsStatementDigestLiteralArg(ctx)
+			} else if fn := originalBoundExpr.GetF(); fn != nil && fn.Func != nil {
+				fid, overload := function.DecodeOverloadID(fn.Func.Obj)
+				if fid == function.STATEMENT_DIGEST_TEXT &&
+					!function.IsStatementDigestUndisclosedOverload(overload) {
+					allowPublic = true
+				}
+			}
+		}
+		if !allowPublic {
+			_, overload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
+			fGet, err = function.GetFunctionByNameWithOverload(
+				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(overload))
 		}
 	}
 	if err != nil {
