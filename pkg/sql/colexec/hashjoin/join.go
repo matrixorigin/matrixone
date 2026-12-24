@@ -283,8 +283,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				hashJoin.Facts.Done()
 				ctr.naFactsDone = true
 			}
-			if ctr.naLeftList && ctr.mp != nil && ctr.buildHasNullKey && !hashJoin.recursiveProbe {
+			if ctr.naLeftList && ctr.buildHasNullKey && !hashJoin.recursiveProbe {
 				// x NOT IN (list) is never TRUE when the list has a NULL key.
+				// buildHasNullKey covers the whole build, also when it spilled
+				// and its in-memory map is already freed.
 				hashJoin.decideProbe(true)
 				ctr.state = End
 				continue
