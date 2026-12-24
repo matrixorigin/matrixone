@@ -322,7 +322,6 @@ pkg/sql/plan/function/func_cast.go	bitToOthers	temporal	1	T_date,T_datetime,T_ye
 pkg/sql/plan/function/func_cast.go	boolToOthers	decimal	1	T_decimal256
 pkg/sql/plan/function/func_cast.go	boolToOthers	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_cast.go	boolToOthers	temporal	1	T_date,T_datetime,T_time,T_timestamp
-pkg/sql/plan/function/func_cast.go	castToDecimal256	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_cast.go	castToJSON	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_cast.go	dateToOthers	decimal	1	T_decimal256
 pkg/sql/plan/function/func_cast.go	datetimeToOthers	decimal	1	T_decimal256
@@ -353,8 +352,6 @@ pkg/sql/plan/function/func_cast.go	int8ToOthers	temporal	1	T_date,T_datetime
 pkg/sql/plan/function/func_cast.go	jsonAppendDecimalText	decimal	1	T_decimal256
 pkg/sql/plan/function/func_cast.go	jsonAppendValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_cast.go	jsonToNumeric	decimal	1	T_decimal256
-pkg/sql/plan/function/func_cast.go	jsonToOthers	decimal	1	T_decimal256
-pkg/sql/plan/function/func_cast.go	jsonToOthers	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/func_cast.go	newCast	decimal chain	1	T_decimal256
 pkg/sql/plan/function/func_cast.go	newCast	temporal	2	T_time,T_timestamp,T_year
 pkg/sql/plan/function/func_cast.go	scalarNullToOthers	decimal	1	T_decimal256
