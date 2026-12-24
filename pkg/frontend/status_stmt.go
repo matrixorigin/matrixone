@@ -355,7 +355,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	default:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
-		res.SetData(dmlOKInfo(execCtx.stmt, execCtx.runResult, res.warnings))
+		res.SetData(dmlOKInfo(execCtx.stmt, execCtx.runResult, ses.warningTotal()))
 
 		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)
@@ -399,7 +399,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
-			res.data = loadDataInfo(st, res.affectedRows, res.warnings)
+			res.data = loadDataInfo(st, res.affectedRows, ses.warningTotal())
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
 				localFileName = st.Param.Filepath
@@ -426,7 +426,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 
 // Only ordinary server-side LOAD has one affected row per input record.
 // IGNORE and REPLACE need separate skipped and deleted counts.
-func loadDataInfo(stmt *tree.Load, records uint64, warnings uint16) string {
+func loadDataInfo(stmt *tree.Load, records, warnings uint64) string {
 	if _, plain := stmt.DuplicateHandling.(*tree.DuplicateKeyError); stmt.Local || !plain {
 		return ""
 	}

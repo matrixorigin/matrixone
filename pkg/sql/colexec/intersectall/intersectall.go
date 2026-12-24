@@ -34,11 +34,18 @@ const (
 const opName = "intersect_all"
 
 func (intersectAll *IntersectAll) String(buf *bytes.Buffer) {
+	if intersectAll.Except {
+		buf.WriteString("except_all: except all ")
+		return
+	}
 	buf.WriteString(opName)
 	buf.WriteString(": intersect all ")
 }
 
 func (intersectAll *IntersectAll) OpType() vm.OpType {
+	if intersectAll.Except {
+		return vm.MinusAll
+	}
 	return vm.IntersectAll
 }
 
@@ -46,7 +53,7 @@ func (intersectAll *IntersectAll) Prepare(proc *process.Process) error {
 	var err error
 
 	if intersectAll.OpAnalyzer == nil {
-		intersectAll.OpAnalyzer = process.NewAnalyzer(intersectAll.GetIdx(), intersectAll.IsFirst, intersectAll.IsLast, "intersectAll")
+		intersectAll.OpAnalyzer = process.NewAnalyzer(intersectAll.GetIdx(), intersectAll.IsFirst, intersectAll.IsLast, intersectAll.OpType().String())
 	} else {
 		intersectAll.OpAnalyzer.Reset()
 	}
@@ -61,12 +68,7 @@ func (intersectAll *IntersectAll) Prepare(proc *process.Process) error {
 	return nil
 }
 
-// Call is the execute method of `intersect all` operator
-// it built a hash table for right relation first.
-// and use an array to record how many times each key appears in right relation.
-// use values from left relation to probe and update the array.
-// throw away values that do not exist in the hash table.
-// preserve values that exist in the hash table (the minimum of the number of times that exist in either).
+// Call counts the right input once, then consumes at most one match per left row.
 func (intersectAll *IntersectAll) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := intersectAll.OpAnalyzer
 	var err error
@@ -134,9 +136,8 @@ func (intersectAll *IntersectAll) build(proc *process.Process, analyzer process.
 				if err != nil {
 					return err
 				}
-				if uint64(cap(ctr.counter)) < ctr.hashTable.GroupCount() {
-					gap := ctr.hashTable.GroupCount() - uint64(cap(ctr.counter))
-					ctr.counter = append(ctr.counter, make([]uint64, gap)...)
+				if groups := int(ctr.hashTable.GroupCount()); groups > len(ctr.counter) {
+					ctr.counter = append(ctr.counter, make([]uint64, groups-len(ctr.counter))...)
 				}
 				for _, v := range vs {
 					if v == 0 {
@@ -151,11 +152,7 @@ func (intersectAll *IntersectAll) build(proc *process.Process, analyzer process.
 	return nil
 }
 
-// probe uses a batch from proc.Reg.MergeReceivers[0](left relation) to probe the hash map and update the counter.
-// If a row of the batch doesn't appear in the hash table, continue.
-// If a row of the batch appears in the hash table and the value of it in the ctr.counter is greater than 0，
-// send it to the next operator and counter--; else, continue.
-// if batch is the last one, return true, else return false.
+// probe keeps matched rows for INTERSECT ALL and unmatched rows for EXCEPT ALL.
 func (intersectAll *IntersectAll) probe(proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) (bool, error) {
 	ctr := &intersectAll.ctr
 	for {
@@ -209,20 +206,14 @@ func (intersectAll *IntersectAll) probe(proc *process.Process, analyzer process.
 				}
 
 				for j, v := range vs {
-					// not found
-					if v == 0 {
-						continue
+					matched := v != 0 && ctr.counter[v-1] > 0
+					if matched {
+						ctr.counter[v-1]--
 					}
-
-					//  all common row has been added into output batch
-					if ctr.counter[v-1] == 0 {
-						continue
+					if matched != intersectAll.Except {
+						ctr.inserted[j] = 1
+						cnt++
 					}
-
-					ctr.inserted[j] = 1
-					ctr.counter[v-1]--
-					cnt++
-
 				}
 				ctr.buf.AddRowCount(cnt)
 

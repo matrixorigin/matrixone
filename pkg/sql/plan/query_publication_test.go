@@ -697,7 +697,7 @@ func TestQueryPublicationAuthorTableNameCaseInJoin(t *testing.T) {
 	require.Equal(t, []string{"id"}, p.GetQuery().GetHeadings())
 
 	_, err = build("select terms.id as id from terms join Rates on terms.id = rates.id")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError), "%v", err)
 	require.ErrorContains(t, err, "missing FROM-clause entry for table 'rates'")
 }
 
@@ -709,16 +709,17 @@ func TestQueryPublicationSubscriberDatabaseQualifiers(t *testing.T) {
 		sql          string
 		headings     []string
 		missingTable string
+		errorCode    uint16
 	}{
 		{name: "subscription wildcard", sql: "select sub.export.* from sub.export", headings: []string{"exposed_id", "exposed_amount"}},
 		{name: "subscription column", sql: "select sub.export.exposed_id from sub.export", headings: []string{"exposed_id"}},
-		{name: "wrong database wildcard", sql: "select wrong_db.export.* from sub.export", missingTable: "export"},
-		{name: "wrong database column", sql: "select wrong_db.export.exposed_id from sub.export", missingTable: "export"},
-		{name: "publisher database wildcard", sql: "select sales.export.* from sub.export", missingTable: "export"},
-		{name: "publisher database column", sql: "select sales.export.exposed_id from sub.export", missingTable: "export"},
+		{name: "wrong database wildcard", sql: "select wrong_db.export.* from sub.export", missingTable: "export", errorCode: moerr.ErrInvalidInput},
+		{name: "wrong database column", sql: "select wrong_db.export.exposed_id from sub.export", missingTable: "export", errorCode: moerr.ErrBadFieldError},
+		{name: "publisher database wildcard", sql: "select sales.export.* from sub.export", missingTable: "export", errorCode: moerr.ErrInvalidInput},
+		{name: "publisher database column", sql: "select sales.export.exposed_id from sub.export", missingTable: "export", errorCode: moerr.ErrBadFieldError},
 		{name: "alias wildcard", sql: "select e.* from sub.export as e", headings: []string{"exposed_id", "exposed_amount"}},
 		{name: "alias column", sql: "select e.exposed_id from sub.export as e", headings: []string{"exposed_id"}},
-		{name: "alias hides export name", sql: "select sub.export.exposed_id from sub.export as e", missingTable: "export"},
+		{name: "alias hides export name", sql: "select sub.export.exposed_id from sub.export as e", missingTable: "export", errorCode: moerr.ErrBadFieldError},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -728,7 +729,7 @@ func TestQueryPublicationSubscriberDatabaseQualifiers(t *testing.T) {
 
 			plan, err := BuildPlan(ctx, stmt, false)
 			if tc.missingTable != "" {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.True(t, moerr.IsMoErrCode(err, tc.errorCode), "%v", err)
 				require.ErrorContains(t, err, "missing FROM-clause entry for table '"+tc.missingTable+"'")
 				return
 			}

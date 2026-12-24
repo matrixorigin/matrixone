@@ -191,7 +191,7 @@ func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
 		return false
 	}
 	switch tcc.execCtx.stmt.(type) {
-	case *tree.ExplainStmt, *tree.ExplainAnalyze:
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 		return false
 	}
 	return true
