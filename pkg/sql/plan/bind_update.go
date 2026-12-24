@@ -572,13 +572,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// MySQL guarantees left-to-right evaluation only for single-table UPDATE.
 	// Keep the existing simultaneous projection path for multi-target and UPDATE
 	// FROM statements, whose assignment order is not guaranteed by MySQL.
+	// A limited UPDATE must also select its row image before evaluating any
+	// assignment: otherwise a volatile RHS runs for rows discarded by LIMIT.
 	hasOnUpdateColumn := len(dmlCtx.tableDefs) == 1 && len(dmlCtx.tableDefs[0].Cols) > 0 &&
 		slices.IndexFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
 			return col != nil && col.OnUpdate != nil && col.OnUpdate.Expr != nil
 		}) >= 0
 	sequentialAssignments := !updateHasMultipleSourceTables(stmt) && len(dmlCtx.tableDefs) == 1 &&
 		len(dmlCtx.updateAssignments) == 1 &&
-		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn) && stmt.From == nil
+		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn || stmt.Limit != nil) && stmt.From == nil
 	sequentialExprs := make([][]UpdateAssignment, len(dmlCtx.aliases))
 
 	for i, alias := range dmlCtx.aliases {
@@ -983,7 +985,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	}
 	appendAutomaticAssignments := func(guard bool) error {
 		changedPredicates := make(map[string]*plan.Expr)
-		needsAutomaticConsumer := false
+		// Sequential generated recomputation must consume the materialized
+		// assignment image rather than inline a second volatile RHS copy.
+		needsAutomaticConsumer := sequentialAssignments && slices.ContainsFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
+			return col.GeneratedCol != nil
+		})
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue
