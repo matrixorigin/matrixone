@@ -34,6 +34,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -922,14 +923,17 @@ func TestMongoDBLocalE2EHelpers(t *testing.T) {
 	})
 
 	t.Run("wait observes cancellation", func(t *testing.T) {
-		db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = db.Close() })
-		mock.ExpectPing().WillDelayFor(10 * time.Millisecond).WillReturnError(errors.New("not ready"))
-		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
-		defer cancel()
-		require.ErrorIs(t, waitForMO(ctx, db), context.DeadlineExceeded)
-		require.NoError(t, mock.ExpectationsWereMet())
+		// Advance the deadline only when Ping is blocked in the driver.
+		synctest.Test(t, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			mock.ExpectPing().WillDelayFor(10 * time.Millisecond).WillReturnError(errors.New("not ready"))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, waitForMO(ctx, db), context.DeadlineExceeded)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	})
 
 	t.Run("fixture manifest failures", func(t *testing.T) {

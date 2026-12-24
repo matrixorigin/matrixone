@@ -9211,11 +9211,7 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
 	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
 	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
-		utc := t.UTC()
-		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
-		}
-		return utc.UnixNano(), nil
+		return checkedUnixNano(t, timeStamp)
 	}
 	if loc == nil {
 		loc = time.Local
@@ -9227,12 +9223,39 @@ func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int6
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	utc := t.UTC()
-	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
-		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	return checkedUnixNano(t, timeStamp)
+}
+
+// ParseTimeTravelTimestamp parses TIMESTAMP hints and PITR restore literals.
+// Only unqualified inputs use the caller's default location. Recovery windows
+// also emit offsets separated by a space during a repeated DST hour.
+func ParseTimeTravelTimestamp(input string, loc *time.Location) (int64, error) {
+	if loc == nil {
+		loc = time.Local
 	}
-	ts = utc.UnixNano()
-	return ts, nil
+	layout := "2006-01-02 15:04:05"
+	if i := strings.LastIndexAny(input, "+-Z"); i > 10 {
+		if input[i-1] == ' ' {
+			layout += " "
+		}
+		layout += "Z07:00"
+		// time.Parse accepts hour 24 and minute 60, normalizing malformed offsets.
+		if zone := input[i:]; len(zone) == 6 && (zone[1:3] > "23" || zone[4:] > "59") {
+			return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp offset: %s", zone)
+		}
+	}
+	t, err := time.ParseInLocation(layout, input, loc)
+	if err != nil {
+		return 0, err
+	}
+	return checkedUnixNano(t, input)
+}
+
+func checkedUnixNano(t time.Time, input string) (int64, error) {
+	if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", input)
+	}
+	return t.UnixNano(), nil
 }
 
 func onlyHasHiddenPrimaryKey(tableDef *TableDef) bool {

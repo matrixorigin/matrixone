@@ -81,6 +81,7 @@ from __future__ import annotations
 import re
 
 from .._sql_literals import string_grammar_token
+from ._ordering import pagination, sort_direction
 from .._query_compilation import render_limit_clause
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -1563,7 +1564,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._order_by = f"{column} {direction}"
+        self._order_by = f"{column} {sort_direction(direction)}"
         return self
 
     def limit(self, count: int) -> "FulltextSearchBuilder":
@@ -1578,7 +1579,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._limit_value = count
+        self._limit_value = pagination(count)
         return self
 
     def offset(self, count: int) -> "FulltextSearchBuilder":
@@ -1593,7 +1594,7 @@ class FulltextSearchBuilder:
 
             FulltextSearchBuilder: Self for chaining
         """
-        self._offset_value = count
+        self._offset_value = pagination(count)
         return self
 
     def _build_sql(self) -> str:
