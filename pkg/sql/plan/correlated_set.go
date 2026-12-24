@@ -447,7 +447,7 @@ func (builder *QueryBuilder) smallSetCountDomain(key *Expr, budget int32) bool {
 	if !correlatedSetScan(scan) || scan.Stats == nil || scan.Stats.TableCnt <= 0 {
 		return false
 	}
-	if scan.Stats.TableCnt <= float64(budget) || singletonIntegerPKScan(scan) {
+	if scan.Stats.TableCnt <= float64(budget) || singletonPKScan(scan, scan.FilterList, false) {
 		return true
 	}
 	pk := scan.TableDef.Pkey
