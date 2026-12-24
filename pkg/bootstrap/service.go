@@ -147,6 +147,7 @@ type service struct {
 	}
 
 	upgrade struct {
+		repairReadyTenants         bool
 		upgradeTenantBatch         int
 		checkUpgradeDuration       time.Duration
 		checkUpgradeTenantDuration time.Duration
@@ -290,6 +291,10 @@ func (s *service) reconcileUncertainBootstrapTxn(ctx context.Context) error {
 func (s *service) checkAlreadyBootstrappedWithRetry(ctx context.Context) (bool, error) {
 	for {
 		ok, err := s.checkAlreadyBootstrapped(ctx)
+		if ok && err == nil {
+			err = s.checkStartupCatalog(ctx)
+			ok = err == nil
+		}
 		if err == nil || !isBootstrapRetryableError(err) {
 			return ok, err
 		}

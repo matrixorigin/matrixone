@@ -891,7 +891,7 @@ func (e *Engine) DiscoverQueryCandidates(ctx context.Context) (engine.QueryCandi
 			if ctx.Err() != nil {
 				return false
 			}
-			if c.CommitID == version.CommitID {
+			if c.CommitID == version.CNCompatibilityID() {
 				candidates = append(candidates, engine.QueryCandidate{
 					Service: c,
 					Mcpu:    normalizedQueryCandidateCPU(c.CPUTotal),

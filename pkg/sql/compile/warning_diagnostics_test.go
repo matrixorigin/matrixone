@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -151,4 +152,45 @@ func TestWarningBatchGenerationSurvivesCompileReuse(t *testing.T) {
 	require.Nil(t, <-result, "old batch cannot attach to a reused Compile")
 	require.Nil(t, next.warningBatch.Load())
 	require.Zero(t, sink.budget.Used())
+}
+
+func TestGroupConcatWritePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		stmt   tree.Statement
+		ignore bool
+	}{
+		{&tree.Insert{}, false},
+		{&tree.Insert{OnDuplicateUpdate: tree.UpdateExprs{nil}}, true},
+		{&tree.Update{}, false},
+		{&tree.Update{Ignore: true}, true},
+		{&tree.Replace{}, false},
+		{&tree.Delete{}, false},
+		{&tree.Delete{Ignore: true}, true},
+	} {
+		proc := testutil.NewProcess(t)
+		c := &Compile{stmt: tc.stmt, proc: proc}
+		BindStatementRuntimeProfile(proc, tc.stmt)
+		for _, mode := range []string{"", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "TRADITIONAL"} {
+			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return mode, nil })
+			wantStrict := mode != "" && !tc.ignore
+			require.Equal(t, wantStrict, proc.StrictDataWrite())
+			require.Equal(t, !wantStrict, c.needsWriteWarnings())
+		}
+		proc.Free()
+	}
+
+	// CTAS population enforces strict write policy without classifying as an
+	// ordinary INSERT/DML for legacy 4.2-dev division-by-zero checks.
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+	c := &Compile{stmt: &tree.Insert{}, proc: proc}
+	for _, mode := range []string{"", "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO"} {
+		proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return mode, nil })
+		wantStrict := mode != ""
+		require.True(t, proc.IsDataWrite())
+		require.Equal(t, wantStrict, proc.StrictDataWrite())
+		require.Equal(t, !wantStrict, c.needsWriteWarnings())
+	}
 }

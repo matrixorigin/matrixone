@@ -26,6 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar}[:arity],
+		retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+		newOp:      func() executeLogicOfOverload { return fn },
+	}
+}
+
 func jsonConstructorSupportsType(oid types.T) bool {
 	switch oid {
 	case types.T_any,
@@ -796,26 +805,16 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    formatCheck,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith2Args
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith3Args
-				},
-			},
+			// 0/1 must reproduce the values in released generated columns and
+			// indexes. The remaining pairs are selected by formatCheck.
+			formatOverload(0, 2, formatLegacy),
+			formatOverload(1, 3, formatLegacy),
+			formatOverload(2, 2, formatExact),
+			formatOverload(3, 3, formatExact),
+			formatOverload(4, 2, formatFloat32),
+			formatOverload(5, 3, formatFloat32),
+			formatOverload(6, 2, FormatWith2Args),
+			formatOverload(7, 3, FormatWith3Args),
 		},
 	},
 
@@ -1540,6 +1539,26 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return jsonOverlaps
+				},
+			},
+		},
+	},
+	// Internal implementation of the MySQL MEMBER [OF] JSON operator.
+	{
+		functionId: INTERNAL_JSON_MEMBER_OF,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonMemberOfCheckFn,
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return jsonMemberOf
 				},
 			},
 		},

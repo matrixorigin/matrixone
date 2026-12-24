@@ -396,7 +396,7 @@ func (exec *txnExecutor) Exec(
 			true)
 	}
 
-	if v := statementOption.InternalInsertOptions(); v != nil {
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose != executor.InternalInsertCTAS {
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.InternalInsertOptionsKey{}, v)
 	}
@@ -477,16 +477,21 @@ func (exec *txnExecutor) Exec(
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
+	// CTAS runs a user write on a fresh top process. Keep non-CTAS internal SQL
+	// unclassified and preserve 4.2-dev CTAS division-by-zero behavior while
+	// enforcing strict write policies for CTAS population.
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose == executor.InternalInsertCTAS {
+		if _, ok := stmts[0].(*tree.Insert); ok {
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+		}
+	}
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
 	// workspace snapshot write offset (the statement boundary).
 	proc.SetIncrStatementDisabled(exec.opts.DisableIncrStatement())
 	proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-
-	if exec.opts.ResolveVariableFunc() != nil {
-		proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-	}
 
 	// Propagate the "is this frontend?" signal onto the proc — same
 	// pattern as ResolveVariableFunc above. The Options default is
@@ -591,7 +596,7 @@ func (exec *txnExecutor) Exec(
 		})
 	}
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
-	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.keepAutoIncrement, c.keepAutoIncrementEpoch = statementOption.KeepAutoIncrement()
 	c.replacementTable = statementOption.ReplacementTable()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()

@@ -28,14 +28,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -1095,4 +1098,147 @@ func TestGenAutoIncrColDemandHistory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenAutoIncrColWarmPeerRenameRebuildsCache(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, primaryKey := range []bool{false, true} {
+			for _, aba := range []bool{false, true} {
+				name := fmt.Sprintf("pk=%t/aba=%t", primaryKey, aba)
+				t.Run(name, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(
+						defines.AttachAccountId(t.Context(), catalog.System_Account),
+						10*time.Second,
+					)
+					defer cancel()
+
+					store := incrservice.NewMemStore()
+					// Keep the initial range warm without an in-flight refill at rename.
+					cfg := incrservice.Config{CountPerAllocate: 3, LowCapacity: 1}
+					cn1 := incrservice.NewIncrService("", store, cfg)
+					defer cn1.Close()
+					cn2 := incrservice.NewIncrService("", store, cfg)
+					defer cn2.Close()
+
+					const tableID = uint64(42)
+					makeTableDef := func(colName string, epoch uint32) *plan.TableDef {
+						def := &plan.TableDef{
+							Name:          "t",
+							TblId:         tableID,
+							AutoIncrEpoch: epoch,
+							Cols:          []*plan.ColDef{{ColId: 1, Name: colName, Typ: i32typ, Primary: primaryKey}},
+						}
+						if primaryKey {
+							def.Pkey = &plan.PrimaryKeyDef{PkeyColName: colName, Cols: []uint64{1}, Names: []string{colName}}
+						} else {
+							def.Cols = append(def.Cols, &plan.ColDef{
+								ColId:   2,
+								Name:    catalog.FakePrimaryKeyColName,
+								Typ:     plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+								Primary: true,
+								Hidden:  true,
+							})
+							def.Pkey = &plan.PrimaryKeyDef{
+								PkeyColName: catalog.FakePrimaryKeyColName,
+								Cols:        []uint64{2},
+								Names:       []string{catalog.FakePrimaryKeyColName},
+							}
+						}
+						return def
+					}
+					initialDef := makeTableDef("id", 0)
+					require.NoError(t, store.Create(
+						ctx, tableID, incrservice.GetAutoColumnFromDef(initialDef), nil))
+
+					runInsert := func(colName string, epoch uint32, wantID int64) {
+						ctrl := gomock.NewController(t)
+						defer ctrl.Finish()
+
+						op := mock_frontend.NewMockTxnOperator(ctrl)
+						op.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte(fmt.Sprintf("txn-%s-%d", colName, wantID))}).AnyTimes()
+
+						proc := testutil.NewProc(t)
+						proc.Ctx = ctx
+						proc.Base.TxnOperator = op
+						proc.Base.IncrService = cn2
+
+						tableDef := makeTableDef(colName, epoch)
+						attrs := []string{colName}
+						if !primaryKey {
+							attrs = append(attrs, catalog.FakePrimaryKeyColName)
+						}
+						if primaryKey {
+							workspace := mock_frontend.NewMockWorkspace(ctrl)
+							op.EXPECT().GetWorkspace().Return(workspace)
+							snapshot := timestamp.Timestamp{PhysicalTime: 500}
+							op.EXPECT().SnapshotTS().Return(snapshot)
+							eng := mock_frontend.NewMockEngine(ctrl)
+							db := mock_frontend.NewMockDatabase(ctrl)
+							rel := mock_frontend.NewMockRelation(ctrl)
+							eng.EXPECT().Database(gomock.Any(), "db", op).Return(db, nil)
+							db.EXPECT().Relation(gomock.Any(), "t", nil).Return(rel, nil)
+							rel.EXPECT().PrimaryKeysMayBeUpserted(
+								gomock.Any(), gomock.Any(), types.TimestampToTS(snapshot), gomock.Any(), int32(0),
+							).Return(false, nil)
+							proc.Base.SessionInfo.StorageEngine = eng
+						}
+
+						bat := batch.NewWithSize(len(attrs))
+						defer bat.Clean(proc.Mp())
+						bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+						require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(0), true, proc.Mp()))
+						if !primaryKey {
+							bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
+							require.NoError(t, vector.AppendFixed(bat.Vecs[1], uint64(0), true, proc.Mp()))
+						}
+						bat.SetRowCount(1)
+
+						pre := &PreInsert{
+							SchemaName:        "db",
+							Attrs:             attrs,
+							EstimatedRowCount: 1,
+							TableDef:          tableDef,
+						}
+						pre.ctr.tblId = tableID
+
+						require.NoError(t, genAutoIncrCol(bat, proc, pre))
+						require.Equal(t, []int64{wantID}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+						if !primaryKey {
+							require.Equal(t, []uint64{uint64(wantID)}, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1]))
+						}
+					}
+
+					// Warm CN2 cache at epoch 7 with original column name "id".
+					runInsert("id", 7, 1)
+
+					// Peer CN1 renames the column and advances the catalog epoch without reloading CN2.
+					epoch := uint32(8)
+					rename := func(oldName, newName string) {
+						op, err := tc.New(ctx, timestamp.Timestamp{})
+						require.NoError(t, err)
+						defer op.Rollback(ctx)
+						require.NoError(t, incrservice.RenameColumn(
+							incrservice.WithAutoIncrementEpoch(ctx, epoch, op),
+							cn1, tableID, oldName, newName, 0, op,
+						))
+						require.NoError(t, op.Commit(ctx))
+						epoch++
+					}
+					rename("id", "id2")
+					target := "id2"
+					if aba {
+						rename("id2", "id")
+						target = "id"
+					}
+					epoch--
+
+					// The successor epoch must abandon IDs 2 and 3 in the warm range.
+					// Consume the rebuilt range and refill through the production preinsert path.
+					for id := int64(4); id <= 7; id++ {
+						runInsert(target, epoch, id)
+					}
+				})
+			}
+		}
+	})
 }

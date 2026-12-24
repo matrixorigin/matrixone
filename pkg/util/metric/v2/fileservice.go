@@ -19,6 +19,10 @@ import (
 )
 
 var (
+	FSSlowReadLogsSuppressed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "mo", Subsystem: "fs", Name: "slow_read_logs_suppressed_total",
+		Help: "Detailed slow S3 read events suppressed by the process log rate limit.",
+	}, []string{"class"})
 	sharedDecodeCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "mo", Subsystem: "fs", Name: "shared_decode_total", Help: "Scoped decompression sharing outcomes.",
 	}, []string{"type"})

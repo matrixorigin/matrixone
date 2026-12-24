@@ -252,4 +252,12 @@ select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t 
 -- A branch with an ancestor gate still needs a row of its own.
 select o.id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by o.id;
 select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and not exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by id;
+-- A NULL expression key must not shift the matching primary-key rows.
+create table expr_outer(id int primary key, a int);
+create table expr_values(k int, v int);
+insert into expr_outer values (10,null),(20,0),(30,0),(40,null),(50,7),(60,7);
+insert into expr_values values (0,1),(7,8),(7,100);
+select id from expr_outer o where o.a+1 in (select b from outer_t where id=o.a union select v from expr_values where k=o.a) order by id;
+delete from expr_outer where a+1 = any (select b from outer_t where id=expr_outer.a union all select v from expr_values where k=expr_outer.a);
+select id from expr_outer order by id;
 drop database correlated_union_semantics;

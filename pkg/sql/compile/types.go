@@ -418,6 +418,7 @@ type Compile struct {
 	alterCopyReplanner        func(*Compile, map[string]bool) (*plan.Plan, error)
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 
 	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error

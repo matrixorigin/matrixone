@@ -632,7 +632,72 @@ func (c *Compile) validateInplaceCheckEnforcement(
 	return nil
 }
 
-func (s *Scope) AlterTableInplace(c *Compile) error {
+type inplaceRenameColumnTracker struct {
+	cols  []*plan.ColDef
+	names []string
+}
+
+func newInplaceRenameColumnTracker(tableDef *plan.TableDef) *inplaceRenameColumnTracker {
+	if tableDef == nil {
+		return &inplaceRenameColumnTracker{}
+	}
+	names := make([]string, len(tableDef.Cols))
+	for i, col := range tableDef.Cols {
+		names[i] = sqlcompat.ToLower(col.Name)
+	}
+	return &inplaceRenameColumnTracker{
+		cols:  tableDef.Cols,
+		names: names,
+	}
+}
+
+// apply updates the working normalized column name for one INSTANT rename and
+// returns the logical table-definition slot (matching GetAutoColumnFromDef) if
+// the renamed column is AUTO_INCREMENT.
+func (t *inplaceRenameColumnTracker) apply(oldName, newName string) (int, bool) {
+	oldLower := sqlcompat.ToLower(oldName)
+	newLower := sqlcompat.ToLower(newName)
+	for i, name := range t.names {
+		if name == oldLower {
+			t.names[i] = newLower
+			return i, t.cols[i].Typ.AutoIncr
+		}
+	}
+	return -1, false
+}
+
+func renameColumnAdvancesAutoIncrEpoch(tableDef *plan.TableDef, req *api.AlterTableReq) bool {
+	if tableDef == nil || req.GetRenameCol() == nil {
+		return false
+	}
+	for _, col := range tableDef.Cols {
+		if col != nil && col.Seqnum == req.GetRenameCol().SequenceNum && col.Typ.AutoIncr {
+			return true
+		}
+	}
+	return false
+}
+
+func currentAlterAutoIncrEpoch(tableDef *plan.TableDef, reqs []*api.AlterTableReq) uint32 {
+	var epoch uint32
+	if tableDef != nil {
+		epoch = tableDef.AutoIncrEpoch
+	}
+	for _, req := range reqs {
+		if req.GetUpdateAutoIncrement() != nil || renameColumnAdvancesAutoIncrEpoch(tableDef, req) {
+			epoch++
+		}
+	}
+	return epoch
+}
+
+func (s *Scope) AlterTableInplace(c *Compile) (err error) {
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	defer cleanup.finish(&err)
+	return s.alterTableInplace(c, cleanup)
+}
+
+func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
 	if dbName == "" {
@@ -650,6 +715,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil)
 	if err != nil {
 		return err
+	}
+	// An ignored option still requires the target relation to exist.
+	if len(qry.Actions) == 0 && qry.AlterPartition == nil {
+		return nil
 	}
 	tblId := rel.GetTableID(c.proc.Ctx)
 	extra := rel.GetExtraInfo()
@@ -816,12 +885,12 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		return err
 	}
 
-	// ADD INDEX reads the base relation just like CREATE INDEX. Once the
-	// existing ALTER locks are held, advance an RC snapshot before any index
-	// backfill when the TN supports the ordered barrier.
+	// ADD INDEX and AUTO_INCREMENT reset read the base relation. Advance
+	// the RC snapshot after acquiring the ALTER locks, before backfill
+	// or the first MAX scan, when the TN supports the ordered barrier.
 	if !isTemp {
 		for _, action := range qry.Actions {
-			if action.GetAddIndex() != nil {
+			if action.GetAddIndex() != nil || action.GetAlterAutoIncrement() != nil {
 				if err = c.advanceIndexDDLSnapshot(); err != nil {
 					return err
 				}
@@ -854,6 +923,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	reqs := make([]*api.AlterTableReq, 0)
 	did := rel.GetDBID(c.proc.Ctx)
 	tid := rel.GetTableID(c.proc.Ctx)
+	renameTracker := newInplaceRenameColumnTracker(qry.GetTableDef())
 
 	for _, action := range qry.Actions {
 		if action == nil {
@@ -1268,6 +1338,23 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 				did, tid,
 				act.AlterComment.NewComment,
 			))
+		case *plan.AlterTable_Action_AlterAutoIncrement:
+			targetTableDef := qry.GetCopyTableDef()
+			if targetTableDef == nil {
+				targetTableDef = qry.GetTableDef()
+			}
+			if err := c.appendAlterAutoIncrementReqs(
+				dbName,
+				qry.GetTableDef(),
+				targetTableDef,
+				did,
+				tid,
+				act.AlterAutoIncrement.NewOffset,
+				cleanup,
+				&reqs,
+			); err != nil {
+				return err
+			}
 		case *plan.AlterTable_Action_AlterName:
 			reqs = append(reqs, api.NewRenameTableReq(
 				did, tid,
@@ -1276,6 +1363,32 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 			))
 		case *plan.AlterTable_Action_AlterRenameColumn:
 			hasDefReplace = true
+			// The allocator row is keyed by its logical column slot (the same
+			// index used by incrservice.GetAutoColumnFromDef), while TAE
+			// ApplyAlterTable validates the physical ColDef.Seqnum carried in
+			// AlterRenameColumn.SequenceNum. Track renames across clauses so
+			// chained renames in one ALTER TABLE update every step.
+			if colIndex, autoIncr := renameTracker.apply(
+				act.AlterRenameColumn.OldName,
+				act.AlterRenameColumn.NewName,
+			); autoIncr {
+				epoch := currentAlterAutoIncrEpoch(qry.GetTableDef(), reqs)
+				if epoch == math.MaxUint32 || epoch < qry.GetTableDef().AutoIncrEpoch {
+					return moerr.NewInternalErrorNoCtx("AUTO_INCREMENT epoch exhausted")
+				}
+				epoch++
+				if err = incrservice.RenameColumn(
+					incrservice.WithAutoIncrementRenameEpoch(c.proc.Ctx, epoch-1, epoch, c.proc.GetTxnOperator()),
+					incrservice.GetAutoIncrementService(c.proc.GetService()),
+					tid,
+					act.AlterRenameColumn.OldName,
+					act.AlterRenameColumn.NewName,
+					colIndex,
+					c.proc.GetTxnOperator(),
+				); err != nil {
+					return err
+				}
+			}
 			reqs = append(reqs, api.NewRenameColumnReq(
 				did, tid,
 				act.AlterRenameColumn.OldName, // origin name
@@ -2202,7 +2315,7 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 		)
 	} else {
 		err = maybeResetAutoIncrement(
-			c.proc.Ctx,
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, c.keepAutoIncrementEpoch, c.proc.GetTxnOperator()),
 			c.proc.GetService(),
 			dbSource,
 			qry.GetTableDef().GetName(),
@@ -2279,7 +2392,7 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 		// Mark current txn as DDL before compiling CTAS follow-up INSERT ... SELECT,
 		// so internal SQL stays on one CN and can see uncommitted table metadata.
 		c.setHaveDDL(true)
-		statementOption := executor.StatementOption{}.WithDisableLog()
+		statementOption := executor.StatementOption{}.WithDisableLog().WithCTASPopulation()
 		if params := c.proc.GetPrepareParams(); c.pn.IsPrepare && params != nil && params.Length() > 0 {
 			values := make([]string, params.Length())
 			nulls := make([]bool, params.Length())
@@ -3730,7 +3843,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 		c.addAffectedRows(rows)
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
-		createOpts = createOpts.WithKeepAutoIncrement(oldID)
+		createOpts = createOpts.WithKeepAutoIncrement(oldID, tableDef.AutoIncrEpoch)
 	}
 
 	// drop table
@@ -5268,6 +5381,127 @@ func maybeResetAutoIncrement(
 	return nil
 }
 
+func (c *Compile) getAlterAutoIncrementOffset(
+	dbName string,
+	tblName string,
+	colName string,
+	requestedOffset uint64,
+) (uint64, error) {
+	colIdent := quoteAlterCopyIdentifier(colName)
+	sql := fmt.Sprintf(
+		"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
+		colIdent,
+		colIdent,
+		quoteAlterCopyTableName(dbName, tblName),
+	)
+	res, err := c.runSqlWithResultAndOptions(
+		sql,
+		NoAccountId,
+		executor.StatementOption{}.WithDisableLog(),
+	)
+	if err != nil {
+		res.Close()
+		return 0, err
+	}
+	defer res.Close()
+
+	maxStored := uint64(0)
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 || len(cols) == 0 || cols[0].IsNull(0) {
+			return false
+		}
+		maxStored = executor.GetFixedRows[uint64](cols[0])[0]
+		return false
+	})
+	return max(requestedOffset, maxStored), nil
+}
+
+func (c *Compile) appendAlterAutoIncrementReqs(
+	dbName string,
+	tableDef *plan.TableDef,
+	targetTableDef *plan.TableDef,
+	did uint64,
+	tid uint64,
+	requestedOffset uint64,
+	cleanup *alterCopyAutoIncrementCleanup,
+	reqs *[]*api.AlterTableReq,
+) error {
+	if c.proc.Ctx != nil {
+		if err := c.proc.Ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !engine.TxnSupportsAutoIncrEpochFence(c.proc.GetTxnOperator()) {
+		return moerr.NewNotSupported(
+			c.proc.Ctx,
+			"AUTO_INCREMENT allocator reset requires epoch fencing on every TN service",
+		)
+	}
+
+	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
+	epoch := currentAlterAutoIncrEpoch(tableDef, *reqs)
+	updates := make([]incrservice.AutoColumnOffset, 0)
+	batchOffsets := incrservice.SupportsBatch(svc)
+	for _, col := range incrservice.GetUserAutoColumnFromDef(tableDef) {
+		targetCol := plan2.FindColumnByColId(
+			targetTableDef.Cols,
+			tableDef.Cols[col.ColIndex].ColId,
+		)
+		if targetCol == nil || !targetCol.Typ.AutoIncr {
+			return moerr.NewInternalErrorNoCtxf(
+				"AUTO_INCREMENT column %q is missing from final table definition",
+				col.ColName,
+			)
+		}
+		offset, err := c.getAlterAutoIncrementOffset(
+			dbName,
+			tableDef.Name,
+			col.ColName,
+			requestedOffset,
+		)
+		if err != nil {
+			return err
+		}
+		if err := incrservice.ValidateAutoColumnOffset(
+			c.proc.Ctx,
+			types.T(targetCol.Typ.Id),
+			offset,
+		); err != nil {
+			return err
+		}
+		epoch++
+		update := incrservice.AutoColumnOffset{ColName: targetCol.Name, Offset: offset}
+		if batchOffsets {
+			updates = append(updates, update)
+		} else {
+			if err = incrservice.SetOffsets(
+				incrservice.WithAutoIncrementEpoch(c.proc.Ctx, epoch, c.proc.GetTxnOperator()),
+				svc, tid, []incrservice.AutoColumnOffset{update}, c.proc.GetTxnOperator()); err != nil {
+				return err
+			}
+			cleanup.track(tid)
+		}
+		if c.proc.Ctx != nil {
+			if err := c.proc.Ctx.Err(); err != nil {
+				return err
+			}
+		}
+		// disttae assigns the next catalog epoch when applying this request.
+		// Do not refresh relation metadata after allocation and substitute a
+		// different allocator generation.
+		*reqs = append(*reqs, api.NewUpdateAutoIncrementReq(did, tid, offset, 0))
+	}
+	if batchOffsets && len(updates) > 0 {
+		if err := incrservice.SetOffsets(
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, epoch, c.proc.GetTxnOperator()),
+			svc, tid, updates, c.proc.GetTxnOperator()); err != nil {
+			return err
+		}
+		cleanup.track(tid)
+	}
+	return nil
+}
+
 func getRelFromMoCatalog(c *Compile, tblName string) (engine.Relation, error) {
 	dbSource, err := c.e.Database(c.proc.Ctx, catalog.MO_CATALOG, c.proc.GetTxnOperator())
 	if err != nil {
@@ -5351,7 +5585,9 @@ func lockCatalogRow(c *Compile, catalogTable string, names []string, lockMode lo
 
 	// DDL and metadata prelocks in a maintenance transaction share one
 	// lock-key ledger. Keep both as exact rows when the ledger grows.
-	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance()
+	// Shared table names must use the same owner route as DML prelocks.
+	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance() ||
+		(catalogTable == catalog.MO_TABLES && lockMode == lock.LockMode_Shared)
 	return lockop.LockRows(c.e, proc, rel, rel.GetTableID(proc.Ctx), keys, 0,
 		*key.GetType(), lockMode, lock.Sharding_None, accountID, exactRows)
 }

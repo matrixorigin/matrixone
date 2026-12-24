@@ -711,7 +711,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if stmt.Level != tree.RESTORELEVELCLUSTER {
 			owner = &restoreAccount
 		}
-		if err = loadPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName, false); err != nil {
+		if err = loadPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName, stmt.Level == tree.RESTORELEVELDATABASE); err != nil {
 			return stats, err
 		}
 	}
@@ -744,7 +744,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			return stats, err
 		}
 	} else if stmt.Level == tree.RESTORELEVELDATABASE {
-		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId); err != nil {
+		if restoreOriginalAccount {
+			ctx, err = pinRestorePublicationAccounts(ctx, bh, restoreAccount, toAccountId, snapshot.ts)
+		} else {
+			ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId)
+		}
+		if err != nil {
 			return stats, err
 		}
 	} else if stmt.Level == tree.RESTORELEVELTABLE && restoreAccount == toAccountId {
@@ -891,10 +896,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
-	if stmt.Level == tree.RESTORELEVELACCOUNT {
+	// Recreate physical grants only after all referenced tables and views
+	// exist. A failure rolls the restore back with its subscriber bindings.
+	if stmt.Level == tree.RESTORELEVELACCOUNT || (stmt.Level == tree.RESTORELEVELDATABASE && restoreOriginalAccount) {
 		if err = replayAccountPublications(ctx, ses.GetService(), bh); err != nil {
 			return stats, err
 		}
+	}
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = restoreAccountPrivileges(ctx, bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}

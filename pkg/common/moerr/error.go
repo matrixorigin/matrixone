@@ -97,6 +97,7 @@ const (
 	ErrTruncatedWrongValueForField uint16 = 20204
 	ErrTooBigPrecision             uint16 = 20205
 	ErrRegexpIllegalArgument       uint16 = 20206
+	ErrGroupConcatCut              uint16 = 20209
 	ErrEnumSetValueTruncated       uint16 = 20210
 
 	// Group 3: invalid input
@@ -131,7 +132,9 @@ const (
 	ErrInvalidJSONPathWildcard uint16 = 20340
 	ErrInvalidJSONPath         uint16 = 20359
 
-	ErrInvalidJSONTextInParam uint16 = 20366
+	ErrInvalidJSONCharset      uint16 = 20331
+	ErrInvalidJSONTextInParam  uint16 = 20366
+	ErrInvalidTypeForJSONParam uint16 = 20368
 
 	ErrDropNonExistsTable    uint16 = 20345
 	ErrBadNullError          uint16 = 20364
@@ -433,6 +436,8 @@ type moErrorMsgItem struct {
 	errorMsgOrFormat string
 }
 
+const invalidTypeForJSONMessage = "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."
+
 var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// OK code not in this table.  They do not have a mysql code, as
 	// they are OK -- should not leak back to client.
@@ -460,6 +465,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDivByZero:                   {ER_DIVISION_BY_ZERO, []string{"22012"}, "division by zero"},
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
+	ErrGroupConcatCut:              {ER_CUT_VALUE_GROUP_CONCAT, []string{"HY000"}, "Row %d was cut by GROUP_CONCAT()"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
 	ErrSelectIntoRows:              {ER_TOO_MANY_ROWS, []string{"42000"}, "Result consisted of more than one row"},
 	ErrSecureFilePriv:              {ER_OPTION_PREVENTS_STATEMENT, []string{MySQLDefaultSqlState}, "The server is running with the --secure-file-priv option so it cannot execute this statement"},
@@ -495,7 +501,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUnsupportedDML:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported DML: %s"},
 	ErrOperandColumns:       {ER_OPERAND_COLUMNS, []string{"21000"}, "Operand should contain %d column(s)"},
 	ErrSubqueryNo1Row:       {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
-	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."},
+	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, invalidTypeForJSONMessage},
 	ErrCannotConvertString:  {ER_CANNOT_CONVERT_STRING, []string{MySQLDefaultSqlState}, "Cannot convert string '%.64s' from %s to %s"},
 	ErrUnknownStmtHandler:   {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:        {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
@@ -514,6 +520,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
+	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
 	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
 	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
@@ -1173,6 +1181,10 @@ func NewAssignmentValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
 }
 
+func NewGroupConcatCut(ctx context.Context, row uint64) *Error {
+	return newError(ctx, ErrGroupConcatCut, row)
+}
+
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
 }
@@ -1247,6 +1259,16 @@ func NewUpdateTableUsed(ctx context.Context, table string) *Error {
 
 func NewWindowInvalidUse(ctx context.Context, function string) *Error {
 	return newError(ctx, ErrWindowInvalidUse, function)
+}
+
+func NewInvalidJSONCharset(ctx context.Context, charset string) *Error {
+	return newError(ctx, ErrInvalidJSONCharset, charset)
+}
+
+// NewInvalidTypeForJSONParam reports MySQL 3146 for functions that
+// distinguish binary strings from non-string arguments.
+func NewInvalidTypeForJSONParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidTypeForJSONParam, argument, function)
 }
 
 func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {

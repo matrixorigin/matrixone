@@ -382,6 +382,9 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			builder.canProjectEnumOrdinal(expr, domain) {
 			typ = domain
 		}
+		if types.T(typ.Id) == types.T_any {
+			return nil, nil, moerr.NewNotSupportedf(ctx.GetContext(), "unresolved type for CTAS column %s", bindCtx.headings[i])
+		}
 		defaultVal.NullAbility = ctasExprCanBeNull(expr)
 		cols[i] = &plan.ColDef{
 			Name:    sqlcompat.ToLower(bindCtx.headings[i]),
@@ -487,6 +490,11 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 		return nil, err
 	} else if sub != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot create view in subscription database")
+	}
+
+	if stmt.Replace && !stmt.IfNotExists {
+		ctx.SetBuildingAlterView(true, createView.Database, string(viewName))
+		defer ctx.SetBuildingAlterView(false, "", "")
 	}
 
 	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames)
@@ -1193,7 +1201,7 @@ func buildCreateTable(
 			})
 		case *tree.TableOptionAutoIncrement:
 			if opt.Value != 0 {
-				createTable.TableDef.AutoIncrOffset = opt.Value - 1
+				createTable.TableDef.AutoIncrOffset = autoIncrementValueToOffset(opt.Value)
 			}
 
 		// these table options is not support in plan
@@ -5107,6 +5115,13 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			}
 			alterTable.Actions[i] = &plan.AlterTable_Action{
 				Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: name},
+			}
+		case *tree.TableOptionAutoIncrement:
+			if tableHasAutoIncrementColumn(tableDef) {
+				if err := validateAlterAutoIncrementValue(ctx.GetContext(), tableDef, opt.Value); err != nil {
+					return nil, err
+				}
+				alterTable.Actions[i] = alterAutoIncrementAction(opt.Value)
 			}
 		case *tree.AlterOptionAlgorithm:
 			// algorithm hint already consumed by ResolveAlterTableAlgorithm

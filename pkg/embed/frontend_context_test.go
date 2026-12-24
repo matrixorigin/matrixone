@@ -170,6 +170,45 @@ func TestDatabaseContextAcrossStatements(t *testing.T) {
 	})
 }
 
+func TestMemberOfDocumentOverMySQLProtocol(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const wantErr = "Invalid data type for JSON data in argument 2 to function member of"
+		t.Run("NULL precedes document validation", func(t *testing.T) {
+			var got sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select null member of (1)").Scan(&got))
+			require.False(t, got.Valid)
+			var invalid *mysql.MySQLError
+			err := conn.QueryRowContext(ctx, "select 1 member of (1)").Scan(&got)
+			require.ErrorAs(t, err, &invalid)
+			require.Contains(t, invalid.Message, wantErr)
+		})
+
+		t.Run("parameter type follows each execute", func(t *testing.T) {
+			stmt, err := conn.PrepareContext(ctx, "select 1 member of (?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			var got int64
+			var invalid *mysql.MySQLError
+			err = stmt.QueryRowContext(ctx, int64(1)).Scan(&got)
+			require.ErrorAs(t, err, &invalid)
+			require.Contains(t, invalid.Message, wantErr)
+			require.NoError(t, stmt.QueryRowContext(ctx, "1").Scan(&got))
+			require.Equal(t, int64(1), got)
+		})
+	})
+}
+
 func TestPreparedDoStatementContext(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

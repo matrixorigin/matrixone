@@ -75,6 +75,7 @@ const (
 	InternalInsertCopy InternalInsertPurpose = iota + 1
 	InternalInsertIndexBackfill
 	InternalInsertRepartition
+	InternalInsertCTAS
 )
 
 type InternalInsertOptions struct {
@@ -163,6 +164,7 @@ type StatementOption struct {
 	internalInsertOptions     *InternalInsertOptions
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 	inheritedTableDefault     *tree.InheritedTableDefault
 	inheritedEnumSetTypes     map[string]plan.Type
