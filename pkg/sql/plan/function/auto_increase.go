@@ -52,11 +52,12 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		if err != nil {
 			return moerr.NewInvalidInputf(proc.Ctx, "Table '%s' does not exist in database '%s'", tableName, dbName)
 		}
-		autoIncrCol := getTableAutoIncrCol(relation.GetTableDef(proc.Ctx))
+		tableDef := relation.GetTableDef(proc.Ctx)
+		autoIncrCol := getTableAutoIncrCol(tableDef)
 		if autoIncrCol >= 0 {
 			tableID := relation.GetTableID(proc.Ctx)
 			autoIncrement, err := incrservice.GetAutoIncrementService(proc.GetService()).CurrentValueByIndex(
-				proc.Ctx,
+				incrservice.WithAutoIncrementEpoch(proc.Ctx, tableDef.AutoIncrEpoch, proc.GetTxnOperator()),
 				tableID,
 				autoIncrCol,
 			)

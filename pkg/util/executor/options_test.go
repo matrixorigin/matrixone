@@ -27,6 +27,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestKeepAutoIncrementSourceEpoch(t *testing.T) {
+	base := StatementOption{}
+	replacement := base.WithKeepAutoIncrement(42, 7)
+	id, epoch := replacement.KeepAutoIncrement()
+	require.Equal(t, uint64(42), id)
+	require.Equal(t, uint32(7), epoch)
+	id, epoch = base.KeepAutoIncrement()
+	require.Zero(t, id)
+	require.Zero(t, epoch)
+}
+
 func TestInternalInsertPurposeAndQualifiedTarget(t *testing.T) {
 	dedup := &plan.AlterCopyOpt{TargetTableName: "target", SkipPkDedup: true}
 	require.Nil(t, StatementOption{}.WithAlterTableCopy("db", nil, nil).InternalInsertOptions())

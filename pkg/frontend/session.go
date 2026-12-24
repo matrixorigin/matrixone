@@ -1428,6 +1428,12 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 func (ses *Session) resetDiagnostics() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
+	// Native drivers close the statement after fetching its result. The
+	// protocol-only close has no result of its own, even though it runs as
+	// a DEALLOCATE internally. Keep the execution's diagnostics available.
+	if ses.cmd == COM_STMT_CLOSE {
+		return
+	}
 	if ses.errInfo != nil {
 		ses.errInfo.reset()
 	}
@@ -1545,6 +1551,17 @@ func (ses *Session) capProcedureWarningCount() {
 	if ses.errInfo != nil && ses.errInfo.total > uint64(ses.errInfo.maxCnt) {
 		ses.errInfo.total = uint64(ses.errInfo.maxCnt)
 	}
+}
+
+// statementWarningCount includes conditions beyond max_error_count without
+// copying the retained messages into each result terminator.
+func (ses *Session) statementWarningCount() uint16 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.warningCount()
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {

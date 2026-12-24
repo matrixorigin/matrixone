@@ -244,6 +244,8 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 			unixTime:               time.Now().Unix(),
 			affectedRows:           42,
 			statementRuntimeIgnore: true,
+			statementRuntimeDML:    true,
+			sessionInfo:            process.SessionInfo{SqlMode: "STRICT_TRANS_TABLES"},
 			maxExecutionTimeActive: true,
 			txnClient:              txnClient,
 			txnOperator:            txnOperator,
@@ -274,6 +276,8 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 	require.Equal(t, vector.PrepareParamFloat, compile.proc.GetPrepareParamKind(1))
 	require.Equal(t, int64(42), compile.proc.GetAffectedRows())
 	require.True(t, compile.proc.GetStmtProfile().GetStatementIgnore())
+	require.True(t, compile.proc.IsDataWrite())
+	require.False(t, compile.proc.StrictDataWrite())
 	remoteContext := compile.proc.GetTopContext()
 	require.Equal(t, process.StatementTimeoutExecution, process.StatementTimeoutFromContext(remoteContext))
 	deadline, _ := ctx.Deadline()
@@ -361,6 +365,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 		UnixTime:               time.Now().Unix(),
 		AffectedRows:           42,
 		StatementRuntimeIgnore: true,
+		StatementRuntimeDml:    true,
 		MaxExecutionTimeActive: true,
 		Snapshot: txn.CNTxnSnapshot{
 			Txn: txn.TxnMeta{
@@ -388,6 +393,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 	require.Equal(t, procInfo.PrepareParams.Area, helper.prepareParams.Area)
 	require.Equal(t, int64(42), helper.affectedRows)
 	require.True(t, helper.statementRuntimeIgnore)
+	require.True(t, helper.statementRuntimeDML)
 	require.True(t, helper.maxExecutionTimeActive)
 	require.NotNil(t, helper.txnOperator, "txnOperator should be created from snapshot")
 	// Verify that rebuilt txnOperator has nil workspace (key point for remote run)

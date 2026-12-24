@@ -53,6 +53,10 @@ type container struct {
 	// extCounter is owned by extWriter's complete asynchronous lifetime. It is
 	// harvested only after Close or Abort has joined the writer goroutine.
 	extCounter *perfcounter.CounterSet
+	// extLifetime is canceled by a failed local pipeline while the writer is
+	// still operator-owned. It is disarmed before clean-EOF ownership transfer
+	// so normal pipeline teardown cannot cancel a staged writer.
+	extLifetime *externalWriterLifetime
 	// extCols are the ColDefs aligned with InsertCtx.Attrs, for the external
 	// path's NOT NULL check.
 	extCols []*plan.ColDef
