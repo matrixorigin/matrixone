@@ -1442,7 +1442,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 //
 // Only an uncorrelated join without an equality is marked. NOT IN, whose
 // equality makes a hash join, and correlated forms, whose correlation must
-// stay "UNKNOWN is no match", keep the plain ANTI join for now.
+// stay "UNKNOWN is no match", keep the plain ANTI join for now. A comparison
+// that reads only the list (a constant on the left) is pushed into the list
+// as a filter before the join runs and keeps main's answer (#35955).
 func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node) {
 	if len(node.OnList) != 1 {
 		return

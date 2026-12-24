@@ -230,7 +230,7 @@ func antiContainmentRelationWithTag(
 
 func plainLogicalAntiJoin(node *planpb.Node) bool {
 	return node != nil && node.NodeType == planpb.Node_JOIN &&
-		node.JoinType == planpb.Node_ANTI && !node.NullAwareOuter && !node.NullAwareList &&
+		node.JoinType == planpb.Node_ANTI &&
 		len(node.Children) == 2 && len(node.OnList) > 0 &&
 		len(node.FilterList) == 0 &&
 		len(node.OrderBy) == 0 && node.Limit == nil && node.Offset == nil &&

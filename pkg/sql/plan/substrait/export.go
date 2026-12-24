@@ -507,10 +507,6 @@ func (e *exporter) join(n *planpb.Node) (*spb.Rel, error) {
 			projectInputs = []int{leftWidth, 0}
 		}
 	case planpb.Node_ANTI:
-		if n.NullAwareOuter || n.NullAwareList {
-			// Substrait's ANTI join counts an UNKNOWN condition as no match.
-			return nil, notEligiblef(EligibilityOperator, "node %d is a null-aware ANTI join", n.NodeId)
-		}
 		if n.IsRightJoin {
 			joinType = spb.JoinRel_JOIN_TYPE_RIGHT_ANTI
 			joinWidth = rightWidth
