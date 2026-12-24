@@ -17,8 +17,8 @@ package colexec
 import (
 	"math/bits"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -36,9 +36,11 @@ type dictEval struct {
 	// entries holds the dictionary entries the rows use, when they are not
 	// all of them, for a column of a fixed-size type.
 	entries *vector.Vector
-	// descriptors is the same for a column of strings: they point into the
-	// dictionary, so no string is copied, however long.
-	descriptors []types.Varlena
+	// strings is the same for a column of strings, which stay in the
+	// dictionary: no string is copied, however long. used marks the entries.
+	strings vector.AreaBorrowingGather
+	used    [4]uint64
+	mask    bitmap.Bitmap
 	// view is the read-only view of the dictionary being evaluated.
 	view   vector.Vector
 	result vector.FunctionResultWrapper
@@ -55,7 +57,8 @@ func (d *dictEval) free(mp *mpool.MPool) {
 		d.result.Free()
 		d.result = nil
 	}
-	d.params, d.rows, d.descriptors = nil, nil, nil
+	d.strings.Free(mp)
+	d.params, d.rows = nil, nil
 	d.view = vector.Vector{}
 }
 
@@ -130,12 +133,12 @@ func (expr *FunctionExpressionExecutor) evalOnDict(proc *process.Process, rowCou
 		}
 		d.rows = sels
 		if view.GetType().IsVarlen() {
-			all, area := vector.DictVarlenaEntries(dict)
-			d.descriptors = d.descriptors[:0]
-			for _, c := range sels {
-				d.descriptors = append(d.descriptors, all[c])
+			d.used = used
+			d.mask.InitReadOnlyWords(d.used[:], int64(view.Length()))
+			var err error
+			if entries, err = d.strings.Gather(view, &d.mask, expr.m); err != nil {
+				return nil, false, err
 			}
-			*view = *vector.NewVecWithData(*view.GetType(), n, types.EncodeSlice(d.descriptors), area, nil)
 		} else {
 			if d.entries == nil {
 				d.entries = vector.NewVec(*view.GetType(), expr.m)
