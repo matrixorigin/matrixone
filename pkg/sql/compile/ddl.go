@@ -5691,8 +5691,9 @@ func (s *Scope) TableClone(c *Compile) error {
 //     seed with `DELETE … WHERE TRUE` (a content delete that keeps the table
 //     and its id — NOT truncate, which re-creates the table);
 //  3. s.Run(c): clone the main table + index hidden tables (append onto empty);
-//  4. re-register each index's CDC startFromNow=true with a PLUGIN-PROVIDED
-//     InitSQL. For a vector index that InitSQL is `ALTER … REINDEX … FORCE_SYNC`,
+//  4. re-register each index's CDC with the plugin's start policy and
+//     InitSQL. Classic fulltext clears copied postings and starts at zero.
+//     For a vector index that InitSQL is `ALTER … REINDEX … FORCE_SYNC`,
 //     so the CDC's first iteration runs the reindex in its own post-commit txn —
 //     rebuilding the model from the committed cloned rows and re-arming the CDC
 //     at the post-clone watermark. Running it as InitSQL (not inline in this
@@ -5767,9 +5768,10 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		return err
 	}
 
-	// 4. group plugin indexes, then re-register each index's CDC startFromNow=true
+	// 4. group plugin indexes, then re-register each index's CDC
 	//    with a plugin-provided InitSQL (vector: ALTER REINDEX … FORCE_SYNC;
-	//    fulltext: "" — none). tblId comes from CreateTable's tableDef.
+	//    classic fulltext: clear copied postings before the initial snapshot).
+	//    tblId comes from CreateTable's tableDef.
 	multiTableIndexes := make(map[string]*MultiTableIndex)
 	for _, idx := range tableDef.GetIndexes() {
 		valid, err := checkValidIndexCdcByIndexdef(idx)

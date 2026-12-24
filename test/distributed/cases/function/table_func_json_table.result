@@ -221,6 +221,26 @@ execute jt_charset_stmt using @jt_doc;
 ➤ v[12,4,0]  ¦  charset(jt.v)[12,65535,0]  𝄀
 😀  ¦  utf8mb4
 deallocate prepare jt_charset_stmt;
+select jt.n from json_table('[{"waste":"ab","number":1},{"waste":"中","number":2}]', '$[*]' columns(s varchar(2) path '$.waste',t text path '$.waste',i bigint path '$.number',f double path '$.number',n for ordinality)) jt order by jt.n;
+➤ n[4,32,0]  𝄀
+1  𝄀
+2
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+select jt.n from json_table('[1.25,2.75]', '$[*]' columns(v decimal(3,1) path '$',n for ordinality)) jt limit 1;
+➤ n[4,32,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for column 'v' at row 1
+select jt.n from json_table('["a","ab"]', '$[*]' columns(v varchar(1) path '$' null on error,n for ordinality)) jt;
+not supported: JSON_TABLE lossy character conversion requires the scalar compatibility gate
+select jt.n from json_table('[1,1.25]', '$[*]' columns(v bigint path '$' null on error,n for ordinality)) jt;
+not supported: JSON_TABLE fractional integer conversion requires the scalar compatibility gate
+select jt.n from json_table('[{}]', '$[*]' columns(v bigint path '$.v' error on empty,n for ordinality)) jt;
+invalid input: JSON_TABLE column 'v' has no value
+select jt.n from json_table('["bad"]', '$[*]' columns(v bigint path '$' error on error,n for ordinality)) jt;
+invalid input: cannot convert JSON value "bad" to BIGINT
 select jt.v from json_table('[1.25,2.75]', '$[*]' columns(v decimal(3,1) path '$')) jt limit 1;
 ➤ v[3,3,1]  𝄀
 1.3

@@ -463,22 +463,32 @@ func bindAndOptimizeLoadQuery(ctx CompilerContext, stmt *tree.Load, isPrepareStm
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	mcapParam, err := prepareMCAPLoadOptions(ctx.GetContext(), stmt)
+	if err != nil {
+		return nil, err
+	}
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
-	rootId, err := builder.bindLoad(stmt, bindCtx)
-	if err != nil {
-		if moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
-			return buildLoad(stmt, ctx, isPrepareStmt)
+	if mcapParam != nil {
+		if err = builder.bindMCAPLoad(stmt, mcapParam, bindCtx); err != nil {
+			return nil, err
 		}
-		return nil, err
+	} else {
+		rootId, err := builder.bindLoad(stmt, bindCtx)
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) {
+				return buildLoad(stmt, ctx, isPrepareStmt)
+			}
+			return nil, err
+		}
+		builder.qry.Steps = append(builder.qry.Steps, rootId)
 	}
 	ctx.SetViews(bindCtx.views)
 
-	builder.qry.Steps = append(builder.qry.Steps, rootId)
 	builder.skipStats = skipStats
 	query, err := builder.createQuery()
 	if err != nil {
@@ -1335,6 +1345,12 @@ func findResultColumnSourceAtNode(
 			}
 		}
 		return resultColumnSourceFromIndexSearchScan(node.IndexSearchScan, node.TableDef, vectorRef.ColPos)
+	}
+
+	if node.NodeType == plan.Node_TABLE_SCAN && node.LateGroupFetch {
+		// The columns of a late group fetch stand for group outputs, which
+		// have no source column (fetchGroupColumnsLate).
+		return nil
 	}
 
 	if node.TableDef != nil && isResultColumnSourceNode(node.NodeType) {

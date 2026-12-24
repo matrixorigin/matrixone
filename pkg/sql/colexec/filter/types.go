@@ -75,6 +75,7 @@ type container struct {
 	buf                       *batch.Batch
 	executors                 []colexec.ExpressionExecutor
 	picks                     *colexec.ValuePicks // the value picks executors share
+	retry                     colexec.FilterRetry
 	runtimeExecutors          []colexec.ExpressionExecutor
 	allExecutors              []colexec.ExpressionExecutor // = executors + runtimeExecutor, do not free this executors
 	subjectReuseAdmissionDone bool

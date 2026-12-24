@@ -2519,3 +2519,22 @@ func TestTableCreationViewExpiresWithStatementRollback(t *testing.T) {
 	txn.tableOps.rollbackLastStatement(1)
 	require.False(t, txn.IsTableCreatedInTxn(11))
 }
+
+func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
+	txn, _ := newIssue26796Txn(t)
+	issue26796InsertBatch(t, txn, 7, 3, 9, 12)
+	txn.Lock()
+	defer txn.Unlock()
+	txn.addBatchSelectionsLocked(txn.writes[0].bat, []int64{1, 3})
+	for _, name := range []string{"private", "published"} {
+		require.NoError(t, txn.transferWorkspaceWritesForAlterLocked(issue26796TblID, name, nil))
+	}
+	require.NoError(t, txn.mergeTxnWorkspaceLocked(t.Context()))
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	require.Len(t, txn.writes, 3)
+	require.Nil(t, txn.writes[0].bat)
+	require.Nil(t, txn.writes[1].bat)
+	bat := txn.writes[2].bat
+	require.NotNil(t, bat)
+	require.Equal(t, []int64{7, 9}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[1]))
+}

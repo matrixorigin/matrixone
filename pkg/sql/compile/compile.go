@@ -245,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
 		c.DiscardPreflight()
@@ -341,6 +342,8 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.releaseAdaptiveDOPSlot()
+	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
@@ -795,6 +798,9 @@ func (c *Compile) run(s *Scope) error {
 // isRetryErr if the error is ErrTxnNeedRetry and the transaction is RC isolation, we need to retry t
 // he statement
 func (c *Compile) isRetryErr(err error) bool {
+	if plan2.IsInstantAddCopyFallback(err) {
+		return false
+	}
 	return (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
 		moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) &&
 		c.proc.GetTxnOperator().Txn().IsRCIsolation()
@@ -1506,14 +1512,8 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
 		defer func() { c.sequencePublications = nil }()
 	}
-	c.execType = vectorQueryExecType(sequenceExecType(
-		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
-	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
-	if executor.RequiresLocalExecution(c.proc.Ctx) && c.execType == plan2.ExecTypeAP_MULTICN {
-		c.execType = plan2.ExecTypeAP_ONECN
-	}
+	c.execType = c.classifyQueryExecType(qry)
+	c.admitAdaptiveDOP(c.proc.GetTopContext(), qry, c.execType)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
@@ -1533,12 +1533,17 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, cantCompileForPrepareErr
 	}
 
-	ncpu := int32(c.ncpu)
+	ncpu := c.effectiveNCPU()
 	if qry.MaxDop > 0 {
 		ncpu = min(ncpu, int32(qry.MaxDop))
 	}
 
-	plan2.CalcQueryDOP(c.pn, ncpu, len(c.cnList), c.execType)
+	// SHOW dispatches its embedded query here while c.pn remains a DDL plan.
+	dopPlan := c.pn
+	if dopPlan.GetDdl() != nil {
+		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
+	}
+	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
 
 	c.initAnalyzeModule(qry)
 	firstStep := c.firstStepToCompile(qry)
@@ -1648,7 +1653,7 @@ func (c *Compile) compileSinkScan(qry *plan.Query, nodeId int32) error {
 		for _, s := range n.SourceStep {
 			var edge *process.PipelineEdge
 			if c.anal.qry.LoadTag {
-				edge = process.NewPipelineEdge(int(c.ncpu), 0)
+				edge = process.NewPipelineEdge(int(c.effectiveNCPU()), 0)
 			} else {
 				edge = process.NewPipelineEdge(1, 0)
 			}
@@ -2263,8 +2268,9 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		return ss, nil
 	case plan.Node_JOIN:
 		leftNode := nodes[node.Children[0]]
-		if node.JoinType == plan.Node_INNER &&
-			canPreserveParallelUnionAllBranches(leftNode) {
+		unionProbe := canPreserveParallelUnionAllBranches(leftNode)
+		membership := unionProbe && c.canPartitionMembershipBranches(node)
+		if membership || (unionProbe && node.JoinType == plan.Node_INNER) {
 			left, err = c.compileParallelUnionAllInput(step, node.Children[0], nodes)
 		} else {
 			left, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -2288,6 +2294,11 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
+		// Count physical feeders, not UNION ALL arms. The general shuffle
+		// merge leaves all inputs separate if any has multiple workers.
+		if membership && len(left) > int(node.Stats.Dop) {
+			left = []*Scope{c.newMergeScope(left)}
+		}
 		left = c.ensureCoordinatorOnlyFunctions(node, left)
 		right = c.ensureCoordinatorOnlyFunctions(node, right)
 		if node.JoinType == plan.Node_L2 {
@@ -2905,6 +2916,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 	}
 
 	if externScan.Type == int32(plan.ExternType_EXTERNAL_TB) || externScan.Type == int32(plan.ExternType_RESULT_SCAN) {
+		if err := plan2.ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+			return nil, err
+		}
 		switch param.ScanType {
 		case tree.INFILE:
 			if err := plan2.InitInfileOrStageParam(param, proc); err != nil {
@@ -2914,6 +2928,11 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 			if err := plan2.InitS3Param(param); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if param.Format == tree.MCAP {
+		if err := plan2.ValidateMCAPReaderOptions(param.Ctx, param); err != nil {
+			return nil, err
 		}
 	}
 	if err := plan2.AuthorizeExternalFileAccess(param, proc); err != nil {
@@ -3015,11 +3034,11 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 			return nil, nil, err
 		}
 	case int32(plan.ExternType_LOAD):
-		// Same predicate bind time used to resolve the source, so the file set
-		// here matches the one param.FileSize was summed over.  A pattern that
-		// matched a single file was already rewritten to that file's path.
+		// Use the same glob predicate as the binder. Ordinary LOAD formats
+		// collapse a single match to that file's path, while MCAP retains the
+		// original pattern to discover the complete file set at execution.
 		if plan2.LoadMayListFiles(param) {
-			fileList, fileSize, err = plan2.ReadDir(param)
+			fileList, fileSize, err = plan2.ReadLoadDir(param)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -3334,6 +3353,9 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 	}
 
 	if len(fileList) == 0 {
+		if param.Format == tree.MCAP && param.ExternType == int32(plan.ExternType_LOAD) {
+			return nil, moerr.NewInvalidInput(c.proc.Ctx, "the file does not exist in load flow")
+		}
 		ret := newScope(Merge)
 		ret.NodeInfo = getEngineNode(c)
 		ret.NodeInfo.Mcpu = 1
@@ -3351,6 +3373,9 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 
 		ret.Proc = c.proc.NewNoContextChildProc(0)
 		return []*Scope{ret}, nil
+	}
+	if param.Format == tree.MCAP {
+		return c.compileExternScanSerialReadWrite(node, param, fileList, fileSize, strictSqlMode)
 	}
 	var arrowRuntime *arrowCompileRuntime
 	if param.Format == tree.ARROW {
@@ -3897,7 +3922,7 @@ func (c *Compile) compileExternScanParallelWrite(node *plan.Node, param *tree.Ex
 }
 
 func (c *Compile) dispatchLoadSource(node *plan.Node, scope *Scope) ([]*Scope, error) {
-	mcpu := c.getLoadWriteS3ParallelSize(node, c.ncpu) // dop of insert scopes
+	mcpu := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU())) // dop of insert scopes
 	if mcpu == 1 {
 		return []*Scope{scope}, nil
 	}
@@ -4452,7 +4477,7 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 		var remoteCreateSql string
 		if remote {
 			var err error
-			if remoteCreateSql, err = resolvedExternParamJSON(shardParam); err != nil {
+			if remoteCreateSql, err = resolvedShardParamJSON(shardParam, shard.fileList); err != nil {
 				return nil, err
 			}
 		}
@@ -4485,6 +4510,35 @@ func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternP
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	scope.setRootOperator(op)
 	return scope
+}
+
+// Keep the wire payload proportional to the files assigned to this scope.
+func resolvedShardParamJSON(param *tree.ExternParam, paths []string) (string, error) {
+	if param.ScanType != tree.S3 || param.Format != tree.PARQUET || param.ExternType != int32(plan.ExternType_LOAD) {
+		return resolvedExternParamJSON(param)
+	}
+	shard := *param
+	if len(param.ParquetLoadIdentities) > 0 {
+		shard.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity, len(paths))
+		for _, path := range paths {
+			id, ok := param.ParquetLoadIdentities[path]
+			if !ok {
+				return "", moerr.NewInvalidInputNoCtx("missing Parquet LOAD file identity")
+			}
+			shard.ParquetLoadIdentities[path] = id
+		}
+	}
+	// Whole-file workers that bind at open also require a capable receiver.
+	shard.Format = tree.ParquetLoadWireFormat
+	// InitS3Param replays Option on the receiver. Do not let a format
+	// option overwrite the wire marker and silently enable an old worker.
+	shard.Option = nil
+	for i := 0; i+1 < len(param.Option); i += 2 {
+		if !strings.EqualFold(param.Option[i], "format") {
+			shard.Option = append(shard.Option, param.Option[i:i+2]...)
+		}
+	}
+	return resolvedExternParamJSON(&shard)
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param
@@ -4627,6 +4681,12 @@ func (c *Compile) compileExternScanParquetRowGroupFanout(
 			strictSqlMode,
 			c.arrowExecutionScope(node, shardParam),
 		)
+		if remote {
+			op.Es.CreateSql, err = resolvedShardParamJSON(shardParam, shard.fileList)
+			if err != nil {
+				return nil, err
+			}
+		}
 		op.Es.ParquetRowGroupShards = shard.rowGroupShards
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		scope.setRootOperator(op)
@@ -4671,17 +4731,33 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 				return nil, stats, err
 			}
 			openFS, openPath = fs, filePath
-			if size <= 0 {
+			footerReader = &compileParquetFooterReaderAt{fs: fs, readPath: readPath, ctx: ctx}
+			if s3, ok := fs.(*fileservice.S3FS); param.ScanType == tree.S3 && ok && s3.SupportsObjectIdentity() {
+				id, found := param.ParquetLoadIdentities[filePath]
+				if !found {
+					id, err = s3.StatFileIdentity(ctx, readPath)
+					if err != nil {
+						return nil, stats, err
+					}
+				}
+				if size > 0 && size != id.Size {
+					return nil, stats, fileservice.ErrObjectChanged
+				}
+				size = id.Size
+				footerReader.pinned, err = s3.ReaderAtWithIdentity(ctx, readPath, id)
+				if err != nil {
+					return nil, stats, err
+				}
+				if param.ParquetLoadIdentities == nil {
+					param.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity, len(fileList))
+				}
+				param.ParquetLoadIdentities[filePath] = id
+			} else if size <= 0 {
 				st, err := fs.StatFile(ctx, readPath)
 				if err != nil {
 					return nil, stats, err
 				}
 				size = st.Size
-			}
-			footerReader = &compileParquetFooterReaderAt{
-				fs:       fs,
-				readPath: readPath,
-				ctx:      ctx,
 			}
 			reader = footerReader
 		}
@@ -4779,6 +4855,7 @@ func compileParquetIsHivePartitionCol(param *tree.ExternParam, colName string) b
 }
 
 type compileParquetFooterReaderAt struct {
+	pinned    io.ReaderAt
 	fs        fileservice.ETLFileService
 	readPath  string
 	ctx       context.Context
@@ -4787,6 +4864,12 @@ type compileParquetFooterReaderAt struct {
 }
 
 func (r *compileParquetFooterReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
+	if r.pinned != nil {
+		n, err = r.pinned.ReadAt(p, off)
+		r.readCalls++
+		r.readBytes += int64(n)
+		return n, err
+	}
 	vec := fileservice.IOVector{
 		FilePath: r.readPath,
 		Policy:   fileservice.SkipFullFilePreloads,
@@ -4859,8 +4942,8 @@ func (c *Compile) parquetLoadFileFanoutDOP(node *plan.Node, param *tree.ExternPa
 			return dop
 		}
 	}
-	if c.ncpu > 0 {
-		return c.capFanoutByMaxDop(c.ncpu)
+	if c.effectiveNCPU() > 0 {
+		return c.capFanoutByMaxDop(int(c.effectiveNCPU()))
 	}
 	return 1
 }
@@ -4907,7 +4990,7 @@ func (c *Compile) getHiveFileFanoutNodes(node *plan.Node, param *tree.ExternPara
 		}
 	}
 
-	mcpu := c.ncpu
+	mcpu := int(c.effectiveNCPU())
 	if mcpu <= 0 {
 		mcpu = 1
 	}
@@ -5355,7 +5438,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
 	stageNodes := c.externalScanStageNodes(node, param)
 	if len(stageNodes) == 0 && loadTimeScanNeedsCoordinator(node, param) {
-		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(c.ncpu, 1))}}
+		stageNodes = engine.Nodes{{Addr: c.addr, Mcpu: c.capFanoutByMaxDop(max(int(c.effectiveNCPU()), 1))}}
 	}
 	if len(stageNodes) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("external scan stage has no query workers")
@@ -5365,7 +5448,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		// after admission. Keep the selected local CN, and size a private
 		// worker budget by the test threshold, actual CPUs, and query max_dop.
 		stageNodes = slices.Clone(stageNodes)
-		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], c.ncpu, testConfig.MinSize))
+		stageNodes[0].Mcpu = c.capFanoutByMaxDop(externParallelSize(fileSize[0], int(c.effectiveNCPU()), testConfig.MinSize))
 	}
 
 	if param.ScanType == tree.S3 {
@@ -5395,7 +5478,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		param.Strict && param.Parallel && param.ParallelLoadRequested &&
 		!param.Local && param.ScanType != tree.INLINE &&
 		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
-		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, c.ncpu)))
+		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, int(c.effectiveNCPU()))))
 		if param.ScanType == tree.S3 {
 			readers = min(readers, external.S3ParallelMaxnum)
 		}
@@ -5894,7 +5977,7 @@ func (c *Compile) indexSearchScanParallelism(node *plan.Node, capacity int) (int
 	if !ok || !plan2.VectorLocalDOPEnabled(hints) {
 		return 1, nil
 	}
-	return max(1, min(int(node.Stats.Dop), capacity, c.ncpu)), nil
+	return max(1, min(int(node.Stats.Dop), capacity, int(c.effectiveNCPU()))), nil
 }
 
 func (c *Compile) getCompileTableScanDataSourceTxn(s *Scope) (client.TxnOperator, context.Context, error) {
@@ -6608,11 +6691,19 @@ func (c *Compile) compileUnion(node *plan.Node, left, right []*Scope, preserveOw
 
 func (c *Compile) compileUnionInput(step, nodeID int32, nodes []*plan.Node, preserveOwners bool) ([]*Scope, error) {
 	node := nodes[nodeID]
-	left, err := c.compilePlanScope(step, node.Children[0], nodes)
+	compileSide := c.compilePlanScope
+	if node.SpillMem == 0 && node.Limit == nil && node.Offset == nil && len(node.OrderBy) == 0 && len(node.FilterList) == 0 && !node.FilterIsBarrier &&
+		(canPreserveParallelUnionAllBranches(nodes[node.Children[0]]) || canPreserveParallelUnionAllBranches(nodes[node.Children[1]])) &&
+		c.workersAreOnlyCoordinator() {
+		if _, dop := c.parallelUnionDistinct(node); dop > 2 {
+			compileSide = c.compileParallelUnionAllBranch
+		}
+	}
+	left, err := compileSide(step, node.Children[0], nodes)
 	if err != nil {
 		return nil, err
 	}
-	right, err := c.compilePlanScope(step, node.Children[1], nodes)
+	right, err := compileSide(step, node.Children[1], nodes)
 	if err != nil {
 		ReleaseScopes(left)
 		return nil, err
@@ -6821,6 +6912,20 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 		!node.FilterIsBarrier && !nodeHasUserLevelLockFunction(node)
 }
 
+// A fresh shuffle gives each key one final owner. A semi/anti join can
+// therefore partition the probe branches independently, even when it must
+// remember which build rows have a match until the last witness arrives.
+// The input branches themselves are not a previously partitioned stream.
+func (c *Compile) canPartitionMembershipBranches(node *plan.Node) bool {
+	if node.JoinType != plan.Node_SEMI && node.JoinType != plan.Node_ANTI {
+		return false
+	}
+	h := node.GetStats().GetHashmapStats()
+	return h != nil && h.Shuffle && h.ShuffleMethod != plan.ShuffleMethod_Reuse &&
+		c.workersAreOnlyCoordinator() && !hasODKUParentLookup(node) &&
+		!containsStatementInvariantDiagnosticInList(c.proc, node.OnList)
+}
+
 // canPreserveParallelUnionAllBuild reports whether the branches of a UNION ALL
 // on the build side of join may stay apart. Every branch then shuffles its own
 // rows. One merged stream would shuffle the whole build side on one thread. A
@@ -6847,7 +6952,7 @@ func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
 
 // compileParallelUnionAllInput preserves independent UNION ALL branches only
 // for consumers that explicitly request them (currently parallel aggregation,
-// the probe side of INNER JOIN and the build side of a shuffled INNER JOIN). Ordinary UNION ALL compilation keeps its
+// both sides of supported joins). Ordinary UNION ALL compilation keeps its
 // established one-stream contract for result, DML, and other consumers.
 func (c *Compile) compileParallelUnionAllInput(
 	step int32,
@@ -7066,7 +7171,8 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
+		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) ||
+			isNullAwareAnti(node) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
@@ -7498,7 +7604,7 @@ func (c *Compile) broadcastJoinUsesHash(node *plan.Node) bool {
 	if isMixedJSONNumericAsof(node) {
 		return true
 	}
-	isEq := plan2.IsEquiJoin2(node.OnList)
+	isEq := plan2.IsEquiJoin2(node.OnList) && !isNullAwareAnti(node)
 	if isEq && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT ||
 		node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_SEMI ||
 		node.JoinType == plan.Node_ANTI || node.JoinType == plan.Node_SINGLE ||
@@ -7564,8 +7670,8 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 				//product_l2 join is very time_consuming, increase the parallelism
 				rs[i].NodeInfo.Mcpu *= 8
 			}
-			if rs[i].NodeInfo.Mcpu > c.ncpu {
-				rs[i].NodeInfo.Mcpu = c.ncpu
+			if rs[i].NodeInfo.Mcpu > int(c.effectiveNCPU()) {
+				rs[i].NodeInfo.Mcpu = int(c.effectiveNCPU())
 			}
 		}
 		c.anal.isFirst = false
@@ -8690,6 +8796,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
+		c.applyHavingInScan(node, ns[node.Children[0]], ss[0], nil)
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
@@ -9051,6 +9158,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 		panic("wrong shuffle dop for shuffle group!")
 	}
 	shuffleArg := constructShuffleArgForGroup(node.Stats.Dop, node)
+	c.applyHavingInScan(node, nodes[node.Children[0]], inputSS[0], shuffleArg)
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
@@ -9331,7 +9439,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 				loadMergeReceiverChannelBufferSize,
 				dataScope.Proc.Reg.MergeReceivers[0].NilBatchCnt)
 		}
-		parallelSize := c.getLoadWriteS3ParallelSize(node, c.ncpu)
+		parallelSize := c.getLoadWriteS3ParallelSize(node, int(c.effectiveNCPU()))
 		scopes := make([]*Scope, 0, parallelSize)
 		c.hasMergeOp = true
 		for i := 0; i < parallelSize; i++ {
@@ -9431,7 +9539,7 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 	currentFirstFlag := c.anal.isFirst
 	if toWriteS3 {
 		if len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1 {
-			mcpu := c.getParallelSizeForExternalScan(node, c.ncpu)
+			mcpu := c.getParallelSizeForExternalScan(node, int(c.effectiveNCPU()))
 			if mcpu > 1 {
 				oldScope := ss[0]
 
@@ -9822,7 +9930,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
-		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
+		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -10819,7 +10927,7 @@ func logCatalogSnapshotScan(tag string, node *plan.Node, ctx context.Context, tx
 
 func (c *Compile) expandRanges(
 	node *plan.Node, rel engine.Relation, db engine.Database, ctx context.Context,
-	blockFilterList []*plan.Expr, policy engine.DataCollectPolicy, rsp *engine.RangesShuffleParam) (engine.RelData, error) {
+	blockFilterList []*plan.Expr, policy engine.DataCollectPolicy, rsp *engine.RangesShuffleParam, markKeyRuns bool) (engine.RelData, error) {
 
 	preAllocBlocks := 2
 	if policy&engine.Policy_CollectCommittedPersistedData != 0 {
@@ -10844,6 +10952,7 @@ func (c *Compile) expandRanges(
 		Policy:             policy,
 		Rsp:                rsp,
 		DontSupportRelData: false,
+		MarkKeyRuns:        markKeyRuns,
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
 	if err != nil {

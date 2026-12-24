@@ -130,6 +130,51 @@ def _projection_fields(sql, modes):
     return fields
 
 
+def entity_columns(target, inspected, fields=None):
+    """Include only descendant fields provided by the selected inheritance source."""
+    mapper = inspected.mapper
+    if fields is None:
+        fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
+    if mapper.polymorphic_on is not None:
+        fields = fields.copy()
+        for child in mapper.self_and_descendants:
+            if child is mapper or child.concrete:
+                continue
+            for prop in child.column_attrs:
+                if prop.key not in fields and prop not in fields and isinstance(prop.columns[0], Column):
+                    column = inspected.selectable.corresponding_column(prop.columns[0])
+                    if column is not None:
+                        # Siblings can map the same Python name to different columns.
+                        fields[prop] = column
+    return fields
+
+
+def _attribute(mapper, key):
+    if isinstance(key, str) or key is None:
+        return key
+    return key.key if mapper.column_attrs.get(key.key) is key else None
+
+
+def materialize(mapper, keys, row):
+    """Populate buffered ORM state without running application constructors."""
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    if mapper.polymorphic_on is not None:
+        key = mapper.get_property_by_column(mapper.polymorphic_on).key
+        if key in keys:
+            subtype = mapper.polymorphic_map.get(row[keys.index(key)])
+            if subtype is None or not subtype.isa(mapper):
+                raise ValueError(f"Invalid polymorphic identity for {mapper.class_.__name__}")
+            mapper = subtype
+    obj = mapper.class_manager.new_instance()
+    for key, value in zip(keys, row):
+        if not isinstance(key, str):
+            key = _attribute(mapper, key)
+        if key is not None and key in mapper.column_attrs:
+            set_committed_value(obj, key, value)
+    return obj
+
+
 class EntitySlot:
     """One ORM result occupying consecutive columns of the SQL cursor."""
 
@@ -137,7 +182,8 @@ class EntitySlot:
         self.target = target
         self.mapper = inspected.mapper
         self.name = inspected.name if inspected.is_aliased_class else self.mapper.class_.__name__
-        self.keys = tuple(prop.key for prop in self.mapper.column_attrs)
+        self.columns = entity_columns(target, inspected)
+        self.keys = tuple(self.columns)
         self.primary = tuple(
             self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
         )
@@ -157,16 +203,13 @@ class EntitySlot:
                 # Reassignment can leave the expiration marker in place.
                 # Only fill attributes that still have no local value.
                 state = inspect(existing)
-                if not state.expired_attributes:
-                    return existing
-                missing = state.expired_attributes & state.unloaded
+                missing = state.unloaded
                 for i, key in enumerate(self.keys):
-                    if key in missing:
+                    key = _attribute(state.mapper, key)
+                    if key in missing and key in state.mapper.column_attrs:
                         set_committed_value(existing, key, row[start + i])
                 return existing
-        obj = self.mapper.class_manager.new_instance()
-        for i, key in enumerate(self.keys):
-            set_committed_value(obj, key, row[start + i])
+        obj = materialize(self.mapper, self.keys, row[start : start + len(self.keys)])
         if session is None:
             return obj
         # Wildcards require the real cursor width before we can locate an
@@ -185,6 +228,18 @@ class _Field(NamedTuple):
     star: bool = False
     result_key: Optional[str] = None
     entity: Optional[EntitySlot] = None
+
+    def source_expression(self, table, joins):
+        """A raw alias names the destination, never the decoder."""
+        if table is None or not self.reference or hasattr(self.expression, 'type'):
+            return self.expression
+        if (self.qualifier or joins) and not _root_qualifier(self.qualifier, table.name, joins):
+            return None
+        name = _unquote(self.reference)
+        if self.reference.startswith('"') or name.isdigit():
+            return None
+        matches = [col for col in table.columns if col.name.lower() == name.lower()]
+        return matches[0] if len(matches) == 1 else None
 
     def storage_name(self, label, origin, reserved):
         """Verify a physical slot against this cursor, independently of alias mapping."""
@@ -217,11 +272,17 @@ class _Field(NamedTuple):
 def _raw_field(sql, expression):
     sql = _SELECT_OPTIONS.sub('', sql.strip())
     match = _COLUMN_REFERENCE.fullmatch(sql)
+    alias = None
+    if not match:
+        suffix = _ALIAS.search(sql)
+        if suffix:
+            alias = _unquote(suffix[1])
+            source = re.sub(r'(?i)\s+AS$', '', sql[:suffix.start()].rstrip())
+            match = _COLUMN_REFERENCE.fullmatch(source)
     if match and match['left'].count('(') == match['right'].count(')'):
         qualifier = tuple(_unquote(part) for part in (match['schema'], match['table']) if part)
-        return _Field(expression, reference=match['name'], qualifier=qualifier)
-    alias = _ALIAS.search(sql)
-    return _Field(expression, alias=_unquote(alias[1]) if alias else None)
+        return _Field(expression, reference=match['name'], qualifier=qualifier, alias=alias)
+    return _Field(expression, alias=alias)
 
 
 def _fields(column):
@@ -376,7 +437,7 @@ class Projection:
                 # Repeated entities share the first ORM mapping. Give the
                 # additional physical columns distinct positional identities.
                 for key in entity.keys:
-                    attr = getattr(entity.target, key)
+                    attr = entity.columns[key]
                     columns.append(attr.label(None) if entity.target in seen else attr)
                 seen.add(entity.target)
                 continue
@@ -444,16 +505,22 @@ class Projection:
             labels.append(name)
         return labels
 
-    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
+    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=(), slots=None):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
-        readable = model.__mapper__.column_attrs
+        mapper = model.__mapper__
+        if mapper.polymorphic_on is not None:
+            for key, column in entity_columns(model, mapper).items():
+                if not isinstance(key, str):
+                    physical[column.name] = key
+        readable = mapper.column_attrs
         declared = {col.name for col in table.columns}
         folded = {}
         for name in declared:
             folded.setdefault(name.lower(), []).append(name)
-        slots = self.bind(names, [table])
+        if slots is None:
+            slots = self.bind(names, [table])
         if sources is not None and len(sources) != len(names):
             raise ValueError('Column origin metadata does not match projection width')
         attributes = []

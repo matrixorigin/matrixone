@@ -188,6 +188,10 @@ const (
 	ErrDupValueInType         uint16 = 20354
 	ErrUnsupportedPS          uint16 = 20355
 
+	// Match the 4.2-dev codes without changing legacy ErrInvalidTypeForJSON callers.
+	ErrInvalidJSONTextInParam  uint16 = 20366
+	ErrInvalidTypeForJSONParam uint16 = 20368
+
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
 	ErrLogServiceNotReady                       uint16 = 20401
@@ -528,6 +532,8 @@ type moErrorMsgItem struct {
 	errorMsgOrFormat string
 }
 
+const invalidTypeForJSONMessage = "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."
+
 var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// OK code not in this table.  They do not have a mysql code, as
 	// they are OK -- should not leak back to client.
@@ -603,7 +609,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUnsupportedDML:          {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported DML: %s"},
 	ErrOperandColumns:          {ER_OPERAND_COLUMNS, []string{"21000"}, "Operand should contain %d column(s)"},
 	ErrSubqueryNo1Row:          {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
-	ErrInvalidTypeForJSON:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."},
+	ErrInvalidTypeForJSON:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, invalidTypeForJSONMessage},
+	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
 	ErrUnknownStmtHandler:      {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:           {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
@@ -1464,6 +1472,14 @@ func NewCannotConvertString(ctx context.Context, value, from, to string) *Error 
 
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
+}
+
+func NewInvalidTypeForJSONParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidTypeForJSONParam, argument, function)
+}
+
+func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidJSONTextInParam, argument, function)
 }
 
 func NewInvalidJSONCharset(ctx context.Context, charset string) *Error {

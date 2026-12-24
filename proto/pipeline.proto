@@ -332,6 +332,8 @@ message LoopJoin {
   repeated plan.Type left_types = 5 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 6 [(gogoproto.nullable) = false];
   int32 join_map_tag = 7;
+  // ANTI only: an UNKNOWN condition counts as a match (NOT IN, <op> ALL).
+  bool null_aware = 8;
 }
 
 message SetOp {

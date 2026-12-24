@@ -968,8 +968,13 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
-	// check snapshot
-	snapshot, err := getSnapshotByName(ctx, bh, snapshotName)
+	// Only an account restore may consume a snapshot held by sys on the
+	// tenant's behalf. Keep local names authoritative, including on errors.
+	var target *TenantInfo
+	if stmt.Level == tree.RESTORELEVELACCOUNT && !ses.GetTenantInfo().IsSysTenant() {
+		target = ses.GetTenantInfo()
+	}
+	snapshot, err := lookupSnapshotByName(ctx, bh, snapshotName, target)
 	if err != nil {
 		return stats, err
 	}
@@ -981,6 +986,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	// check restore priv
 	if err = checkRestorePriv(ctx, ses, snapshot, stmt); err != nil {
 		return stats, err
+	}
+	if target != nil && snapshot.level == tree.SNAPSHOTLEVELACCOUNT.String() {
+		// Nested SHOW, clone and view planning resolve the same name again.
+		// Pin the admitted record without changing the caller's account.
+		ctx = context.WithValue(ctx, restoreAccountSnapshotKey{}, snapshot)
 	}
 	// Validate every database identity before resolving the target account.
 	// Target resolution may create a dropped account, and account restore later
@@ -2698,6 +2708,10 @@ func getSnapshotRecords(ctx context.Context, bh BackgroundExec, sql string) ([]*
 }
 
 func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName string) (*snapshotRecord, error) {
+	return lookupSnapshotByName(ctx, bh, snapshotName, nil)
+}
+
+func lookupSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName string, target *TenantInfo) (*snapshotRecord, error) {
 	if err := inputNameIsInvalid(ctx, snapshotName); err != nil {
 		return nil, err
 	}
@@ -2706,6 +2720,16 @@ func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName stri
 	records, err := getSnapshotRecords(ctx, bh, sql)
 	if err != nil {
 		return nil, err
+	}
+	if len(records) == 0 && target != nil && target.GetTenantID() != sysAccountID {
+		// Match the physical owner checks used by snapshotQuotaUsage. A
+		// dropped and recreated account has the same name but a new ID.
+		sql = fmt.Sprintf("%s where sname = %s and level = 'account' and obj_id = %d and account_name = %s and kind != '%s' and sname not like 'ccpr_%%'",
+			getSnapshotFormat, sqlquote.String(snapshotName), target.GetTenantID(), sqlquote.String(target.GetTenant()), branchSnapshotKind)
+		records, err = getSnapshotRecords(defines.AttachAccountId(ctx, sysAccountID), bh, sql)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(records) != 1 {
 		return nil, moerr.NewInternalErrorf(ctx, "find %v snapshot records by name(%v), expect only 1", len(records), snapshotName)
@@ -2723,12 +2747,23 @@ func getSnapshotByName(ctx context.Context, bh BackgroundExec, snapshotName stri
 	return records[0], nil
 }
 
+type restoreAccountSnapshotKey struct{}
+
+func resolveSnapshotRecord(ctx context.Context, bh BackgroundExec, name string) (*snapshotRecord, error) {
+	if pinned, ok := ctx.Value(restoreAccountSnapshotKey{}).(*snapshotRecord); ok && pinned.snapshotName == name {
+		if id, err := defines.GetAccountId(ctx); err == nil && uint64(id) == pinned.objId {
+			return pinned, nil
+		}
+	}
+	return getSnapshotByName(ctx, bh, name)
+}
+
 func doResolveSnapshotWithSnapshotName(ctx context.Context, ses FeSession, snapshotName string) (snapshot *pbplan.Snapshot, err error) {
 	bh := ses.GetShareTxnBackgroundExec(ctx, false)
 	defer bh.Close()
 
 	var record *snapshotRecord
-	if record, err = getSnapshotByName(ctx, bh, snapshotName); err != nil {
+	if record, err = resolveSnapshotRecord(ctx, bh, snapshotName); err != nil {
 		return
 	}
 
@@ -4509,7 +4544,7 @@ func getPastExistsAccounts(
 
 func getSnapshotPlanWithSharedBh(ctx context.Context, bh BackgroundExec, fromAccountId uint32, snapshotName string) (snapshot *pbplan.Snapshot, err error) {
 	var record *snapshotRecord
-	if record, err = getSnapshotByName(ctx, bh, snapshotName); err != nil {
+	if record, err = resolveSnapshotRecord(ctx, bh, snapshotName); err != nil {
 		return
 	}
 

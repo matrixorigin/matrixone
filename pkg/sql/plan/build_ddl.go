@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/stage"
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
@@ -2915,7 +2916,24 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // NullMap this payload keeps, so the statement keeps its expressions and the
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
+	if err := ValidateExternalMCAPOptions(param.Ctx, param); err != nil {
+		return "", err
+	}
 	copied := *param
+	if param.HasMCAPOptions() {
+		// Persist the user source, never a resolved Stage or execution handle.
+		copied.Filepath = GetFilePathFromParam(param)
+		if strings.HasPrefix(copied.Filepath, stage.STAGE_PROTOCOL+"://") {
+			copied.ScanType = tree.INFILE
+		}
+		copied.StageFilepath = ""
+		copied.S3Param = nil
+		copied.FileService = nil
+		copied.Ctx = nil
+		copied.FileSize = 0
+		copied.FileStartOff = 0
+		copied.Format = tree.MCAP
+	}
 	if copied.HiveStageAccountID != nil {
 		// Old coordinators and readers reject the unknown option rather than
 		// rebinding a publisher's Stage in another account.
@@ -3430,9 +3448,23 @@ func buildCreateTable(
 			},
 		})
 	} else if stmt.Param != nil {
+		if err := ValidateExternalMCAPOptions(ctx.GetContext(), stmt.Param); err != nil {
+			return nil, err
+		}
+		if stmt.Param.HasMCAPOptions() {
+			stmt.Param.Format = tree.MCAP
+			for _, col := range createTable.TableDef.Cols {
+				if col.Hidden {
+					continue
+				}
+				if err := ValidateMCAPColumn(ctx.GetContext(), strings.ToLower(col.Name), col.Typ); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for i := 0; i < len(stmt.Param.Option); i += 2 {
 			switch strings.ToLower(stmt.Param.Option[i]) {
-			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
+			case "endpoint", "region", "access_key_id", "secret_access_key", "bucket", "filepath", "compression", "format", "jsondata", "provider", "role_arn", "external_id", "hive_partitioning", "hive_partition_columns", "arrow_container", "topic", JSONBinaryOptionKey, ExternalWriteFilePatternKey, CSVCommentKey:
 			default:
 				return nil, moerr.NewBadConfigf(ctx.GetContext(), "the keyword '%s' is not support", strings.ToLower(stmt.Param.Option[i]))
 			}
@@ -4899,10 +4931,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				"native Unicode unique indexes require ordinary persistent tables",
 			)
 		}
-		if len(secondaryIndexInfos) != 0 || len(fullTextIndexInfos) != 0 {
+		if len(fullTextIndexInfos) != 0 || hasUnsupportedNativeUnicodeSecondaryIndex(secondaryIndexInfos) {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
-				"native Unicode unique indexes cannot be combined with secondary or fulltext indexes yet",
+				"native Unicode unique indexes can only be combined with regular B-tree secondary indexes",
 			)
 		}
 		if err := RequirePersistedProtocolVersionForAuthoring(
@@ -5040,6 +5072,27 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	return nil
+}
+
+func hasUnsupportedNativeUnicodeSecondaryIndex(indexInfos []*tree.Index) bool {
+	for _, indexInfo := range indexInfos {
+		if indexInfo == nil {
+			return true
+		}
+		switch indexInfo.KeyType {
+		case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+		default:
+			return true
+		}
+		if indexInfo.IndexOption != nil {
+			switch indexInfo.IndexOption.IType {
+			case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trustedForeignKeyLayoutRebuild reports whether the current CREATE physically
@@ -5764,7 +5817,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			nameOrigin := keyPart.ColName.ColNameOrigin()
 			name := keyPart.ColName.ColName()
 			if _, ok := colMap[name]; !ok {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", nameOrigin)
+				return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), nameOrigin)
 			}
 			if err := checkIndexColumnSupportabilityWithKeyFormat(
 				ctx.GetContext(), colMap[name], keyPart, "unique", tableDef.KeyFormat,
@@ -6146,10 +6199,11 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexParts := make([]string, 0)
 
 	isPkAlreadyPresentInIndexParts := false
+	hasPrefixedPkInIndexParts := false
 	for _, keyPart := range indexInfo.KeyParts {
 		name := keyPart.ColName.ColName()
 		if _, ok := colMap[name]; !ok {
-			return nil, nil, moerr.NewInvalidInputf(ctx.GetContext(), "column '%s' is not exist", keyPart.ColName.ColNameOrigin())
+			return nil, nil, moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), keyPart.ColName.ColNameOrigin())
 		}
 		indexKind := "secondary"
 		if indexInfo.KeyType == tree.INDEX_TYPE_RTREE {
@@ -6160,12 +6214,21 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		}
 
 		if strings.Compare(name, pkeyName) == 0 || catalog.IsAlias(name) {
-			isPkAlreadyPresentInIndexParts = true
+			if keyFormat == collation.KeyFormatV1 && keyPart.Length > 0 && !catalog.IsAlias(name) {
+				hasPrefixedPkInIndexParts = true
+			} else {
+				isPkAlreadyPresentInIndexParts = true
+			}
 		}
 		indexParts = append(indexParts, name)
 	}
 
-	if !isPkAlreadyPresentInIndexParts {
+	// On V1 tables, a prefixed primary-key column truncates base-row identity,
+	// and prefix lengths in IndexAlgoParams apply by logical column name across
+	// non-alias parts. Append the unprefixed PK alias so hidden secondary rows
+	// remain uniquely keyed by the full primary key. Keep legacy KeyFormat == 0
+	// metadata unchanged for rolling-upgrade compatibility.
+	if !isPkAlreadyPresentInIndexParts || hasPrefixedPkInIndexParts {
 		indexParts = append(indexParts, catalog.CreateAlias(pkeyName))
 	}
 
@@ -8646,6 +8709,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 
@@ -9559,7 +9623,8 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// Only trusted reconstruction of an existing FK layout is exempt.
 	validateGenerated := fkHasSetNullAction(fkData.Def) && !trustedForeignKeyLayoutRebuild(ctx)
 	for i, fkDef := range fkDefs {
-		if colDef, has := name2ColDef[fkDef.Col]; has {
+		// Deferred catalog rows retain display spelling; table definitions use normalized column identity.
+		if colDef, has := name2ColDef[strings.ToLower(fkDef.Col)]; has {
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(ctx, "SET NULL")
 			}
@@ -9580,9 +9645,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under
