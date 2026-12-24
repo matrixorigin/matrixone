@@ -207,6 +207,17 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 			require.Equal(t, "1.0000", chained)
 			require.Equal(t, "0.0313", standalone)
 		})
+		t.Run("text scale in predicates", func(t *testing.T) {
+			exec(t, "set session div_precision_increment=4")
+			var text string
+			var size, same, explicit, equal, inRange, sum int
+			row := conn.QueryRowContext(ctx, `select concat('',1/3), length(concat('',1/3)),
+ length(concat('',1/3))=6, length(concat('',cast(1/3 as decimal(24,4))))=6,
+ 1/3=0.3333, 1/3 between 0.3333 and 0.3333, length(concat('',1/3+1/3))=6`)
+			require.NoError(t, row.Scan(&text, &size, &same, &explicit, &equal, &inRange, &sum))
+			require.Equal(t, "0.3333", text)
+			require.Equal(t, []int{6, 1, 1, 0, 0, 1}, []int{size, same, explicit, equal, inRange, sum})
+		})
 		t.Run("rounding consumes working precision", func(t *testing.T) {
 			exec(t, "set session div_precision_increment=4")
 			var floor, same, control, ceil, converted int
