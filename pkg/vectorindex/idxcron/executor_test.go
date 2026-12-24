@@ -818,3 +818,24 @@ func TestIndexUpdateDatabaseDeleteError(t *testing.T) {
 	require.Equal(t, 2, calls)
 	require.Zero(t, mp.CurrNB()+mp.OnHeapCurrNB())
 }
+
+func TestTickReportsStatusFailureAndContinuesSiblings(t *testing.T) {
+	defer stubIdxcronTxnRunner().Reset()
+	defer gostub.Stub(&getTasks, func(context.Context, engine.Engine, client.TxnClient, string) ([]*IndexUpdateTaskInfo, error) {
+		return []*IndexUpdateTaskInfo{{IndexName: "first", Action: "missing"}, {IndexName: "second", Action: "missing"}}, nil
+	}).Reset()
+	var writes []string
+	failure := errors.New("status write failed")
+	defer gostub.Stub(&runSaveStatusSql, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		writes = append(writes, sql)
+		if len(writes) == 1 {
+			return executor.Result{}, failure
+		}
+		return executor.Result{}, nil
+	}).Reset()
+	err := new(IndexUpdateTaskExecutor).run(t.Context())
+	require.ErrorIs(t, err, failure)
+	require.Len(t, writes, 2)
+	require.Contains(t, writes[0], "first")
+	require.Contains(t, writes[1], "second")
+}
