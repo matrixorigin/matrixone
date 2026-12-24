@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +30,12 @@ func TestAggPullupPreservesInputEvaluation(t *testing.T) {
 	}{
 		{"column", true},
 		{"literal", true},
+		{"safe aggregates", true},
+		{"decimal64 sum", true},
+		{"json null key", false},
+		{"mixed json", false},
+		{"decimal128 sum", false},
+		{"decimal128 avg", false},
 		{"non-unique join", false},
 		{"fallible", false},
 		{"nested", false},
@@ -55,6 +62,29 @@ func TestAggPullupPreservesInputEvaluation(t *testing.T) {
 			switch tc.name {
 			case "literal":
 				inputs[0] = bind("sum", makePlan2Int64ConstExprWithType(1))
+			case "safe aggregates":
+				inputs = append(inputs, bind("min", payload), bind("max", payload), bind("count", payload))
+			case "json null key", "mixed json":
+				key := pb.Type{Id: int32(types.T_varchar), Width: 10}
+				left.TableDef.Cols = append(left.TableDef.Cols, &pb.ColDef{Name: "object_key", Typ: key})
+				left.TableDef.Name2ColIndex["object_key"] = 2
+				obj := bind("json_objectagg", GetColExpr(key, 1, 2), payload)
+				if tc.name == "mixed json" {
+					inputs = append(inputs, obj)
+				} else {
+					inputs[0] = obj
+				}
+			case "decimal64 sum", "decimal128 sum", "decimal128 avg":
+				decimal := types.New(types.T_decimal128, 38, 0)
+				if tc.name == "decimal64 sum" {
+					decimal = types.New(types.T_decimal64, 18, 2)
+				}
+				left.TableDef.Cols[1].Typ = makePlan2Type(&decimal)
+				name := "sum"
+				if tc.name == "decimal128 avg" {
+					name = "avg"
+				}
+				inputs[0] = bind(name, GetColExpr(left.TableDef.Cols[1].Typ, 1, 1))
 			case "fallible":
 				inputs[0] = bind("sum", bind("abs", payload))
 			case "nested":

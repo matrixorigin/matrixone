@@ -599,20 +599,20 @@ func addAnyValueForNonPKInPlan(nodeID int32, exceptID int32, cols []*plan.Expr_C
 	}
 }
 
-// Aggregate pullup can remove every input row of a group before the aggregate
-// evaluates. Admit only inputs whose evaluation is total across that boundary.
-// Function metadata does not cover every execution-time error, so do not try to
-// whitelist individual scalar functions here.
-func aggPullupHasOnlyTotalInputs(agg *plan.Node) bool {
-	for _, aggregate := range agg.AggList {
-		fn := aggregate.GetF()
-		if fn == nil {
-			return false
+// A selective join can discard a whole group. Both evaluating each input
+// and accumulating it must be safe to skip. Even direct columns can raise
+// errors in JSON_OBJECTAGG (NULL keys) or SUM/AVG (decimal overflow).
+func aggPullupAggregatesSafe(agg *plan.Node) bool {
+	direct := func(arg *plan.Expr) bool {
+		return arg.GetCol() != nil || arg.GetLit() != nil
+	}
+	for _, expr := range agg.AggList {
+		if aggregateHasSafeInputs(expr, direct) {
+			continue
 		}
-		for _, input := range fn.Args {
-			if input.GetCol() == nil && input.GetLit() == nil {
-				return false
-			}
+		// Reuse the one-scan accumulator bound, not a row-count estimate.
+		if !sumPushdownSafe(expr) || !direct(sumPushdownInput(expr)) {
+			return false
 		}
 	}
 	return true
@@ -627,7 +627,7 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 		return false
 	}
 	// IsEquiJoin can swap operands in place. Reject unsafe inputs first.
-	if !aggPullupHasOnlyTotalInputs(agg) || !builder.IsEquiJoin(join) {
+	if !aggPullupAggregatesSafe(agg) || !builder.IsEquiJoin(join) {
 		return false
 	}
 

@@ -35,4 +35,37 @@ update a set minv = -9 where k = 2;
 select d.k, d.s
 from (select k, sum(abs(minv)) as s from a group by k) d
 join b on d.k = b.k where b.v = 1;
+-- Even direct inputs can fail inside an aggregate. Only group 1 survives.
+create table c(k int, object_key varchar(10), v bigint, amount decimal(38,0));
+insert into c values (1, 'a', 7, 7),
+                     (2, null, 9, 99999999999999999999999999999999999999),
+                     (2, 'b', 8, 99999999999999999999999999999999999999);
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'agg_pullup_input.c');
+analyze table c;
+select d.k, d.j
+from (select k, json_objectagg(object_key, v) as j from c group by k) d
+join b on d.k = b.k where b.v = 1;
+show warnings;
+-- A failed INSERT SELECT must leave the destination empty.
+create table dst(k int, j json);
+insert into dst
+select d.k, d.j
+from (select k, json_objectagg(object_key, v) as j from c group by k) d
+join b on d.k = b.k where b.v = 1;
+select count(*) from dst;
+select d.k, d.s
+from (select k, sum(amount) as s from c group by k) d
+join b on d.k = b.k where b.v = 1;
+select d.k, d.a
+from (select k, avg(amount) as a from c group by k) d
+join b on d.k = b.k where b.v = 1;
+
+-- Repair the filtered group and retry the same insert.
+update c set object_key = 'c', amount = 0 where object_key is null;
+insert into dst
+select d.k, d.j
+from (select k, json_objectagg(object_key, v) as j from c group by k) d
+join b on d.k = b.k where b.v = 1;
+select * from dst order by k;
 drop database agg_pullup_input;
