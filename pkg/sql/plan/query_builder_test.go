@@ -8168,3 +8168,32 @@ func TestHavingBareRowAlias(t *testing.T) {
 	_, err := buildSingleStmt(NewMockOptimizer(true), t, "select n_regionkey>0 as flag,count(*) from nation having flag")
 	require.Error(t, err)
 }
+
+func TestBindExistingViewCycle(t *testing.T) {
+	ctx := &viewDependencyCompilerContext{MockCompilerContext: NewMockCompilerContext(false)}
+	sources := map[string]string{"v1": "* from tpch.v2", "v2": "* from tpch.v1"}
+	ctx.resolve = func(db, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+		data, err := json.Marshal(ViewData{
+			Stmt:            "create view " + name + " as select " + sources[name],
+			DefaultDatabase: "tpch",
+		})
+		require.NoError(t, err)
+		return &plan.ObjectRef{SchemaName: "tpch", ObjName: name}, &plan.TableDef{
+			DbName: "tpch", Name: name, TableType: catalog.SystemViewRel, ViewSql: &plan.ViewDef{View: string(data)},
+		}, nil
+	}
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	name := &tree.TableName{}
+	name.SchemaName = "tpch"
+	name.ObjectName = "v1"
+	bind := func() error {
+		_, err := builder.buildTable(name, NewBindContext(builder, nil), nil)
+		return err
+	}
+	require.ErrorContains(t, bind(), "references itself")
+	require.Empty(t, builder.activeViews)
+	// A repeated reference after a failed expansion is not a cycle.
+	sources["v2"] = "1 as a"
+	require.NoError(t, bind())
+	require.NoError(t, bind())
+}
