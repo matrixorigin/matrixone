@@ -1596,6 +1596,7 @@ func TestLCAProbeColumnLayoutExcludesTargetOnlyColumns(t *testing.T) {
 		[]types.Type{types.T_int64.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()},
 		[]int{2},
 		nil,
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1612,6 +1613,7 @@ func TestLCAProbeColumnLayoutExcludesTargetOnlyColumnsWithoutLCAMetadata(t *test
 		[]types.Type{types.T_int64.ToType(), types.T_int32.ToType()},
 		[]int{1},
 		nil,
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1636,6 +1638,7 @@ func TestLCAProbeColumnLayoutUsesLineageResolvedRename(t *testing.T) {
 		[]types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
 		nil,
 		[]string{"a", "b"},
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1658,6 +1661,7 @@ func TestLCAProbeColumnLayoutKeepsHistoricalNameAfterEndpointRename(t *testing.T
 		[]types.Type{types.T_int64.ToType()},
 		nil,
 		[]string{"id"},
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1711,6 +1715,7 @@ func TestLCAProbeColumnLayoutExcludesIncompatibleTargetOnlyColumn(t *testing.T) 
 		[]types.Type{types.T_int64.ToType(), types.New(types.T_varchar, 20, 0)},
 		[]int{1},
 		nil,
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1735,6 +1740,7 @@ func TestLCAProbeColumnLayoutRejectsIncompatibleCommonColumn(t *testing.T) {
 		[]types.Type{types.T_int64.ToType(), types.New(types.T_varchar, 20, 0)},
 		nil,
 		nil,
+		false,
 	)
 
 	require.ErrorContains(t, err, "column b has a different type")
@@ -1757,6 +1763,7 @@ func TestLCAProbeColumnLayoutIgnoresTargetOnlyRowIDCollision(t *testing.T) {
 		[]types.Type{types.T_int64.ToType(), types.T_int32.ToType()},
 		[]int{1},
 		nil,
+		false,
 	)
 
 	require.NoError(t, err)
@@ -1781,6 +1788,7 @@ func TestLCAProbeColumnLayoutIgnoresUnrelatedIdentityCollision(t *testing.T) {
 		[]types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
 		nil,
 		nil,
+		false,
 	)
 
 	require.NoError(t, err)
@@ -2253,17 +2261,24 @@ func TestHandleDelsOnLCA_SQLPaths(t *testing.T) {
 
 		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOp.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
-		txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Return(txnOp).Times(1)
+		// One lookup reads the LCA definition at the probe snapshot for the
+		// SQL probe; the other opens the reader fallback.
+		txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Return(txnOp).Times(2)
 
 		eng := mock_frontend.NewMockEngine(ctrl)
 		rangeRel := mock_frontend.NewMockRelation(ctrl)
 		rangeRel.EXPECT().Ranges(gomock.Any(), gomock.Any()).
 			Return(readutil.NewBlockListRelationData(0), nil).
 			Times(1)
+		rangeRel.EXPECT().GetTableDef(gomock.Any()).
+			Return(newTestBranchTableDef("lca_tbl", "name")).AnyTimes()
 		eng.EXPECT().GetRelationById(gomock.Any(), txnOp, uint64(781)).
 			Return("db1", "lca_tbl", rangeRel, nil).
-			Times(1)
+			Times(2)
 
+		prevTxnHandler := ses.txnHandler
+		// Later subtests share ses; do not leak this mock transaction.
+		t.Cleanup(func() { ses.txnHandler = prevTxnHandler })
 		ses.txnHandler = &TxnHandler{
 			storage: eng,
 			txnOp:   txnOp,
@@ -3581,6 +3596,7 @@ func TestDataBranchSourceColToTargetIdxPreservesRebuiltCompositePrimaryKey(t *te
 		},
 		[]int{2},
 		nil,
+		false,
 	)
 	require.NoError(t, err)
 	require.Equal(t, []string{"select", "line item", catalog.CPrimaryKeyColName}, layout.attrs)
