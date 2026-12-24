@@ -556,6 +556,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeTrackBuildMatches = hashJoin.EmitUnmatchedBuild()
 	ctr.probeSingle = hashJoin.IsSingle()
 	ctr.probeLeftSingle = hashJoin.IsLeftSingle()
+	ctr.probeLeftUnique = leftUniqueJoin(hashJoin)
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
@@ -840,6 +841,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
 	batchMembership := hashJoin.ProbesBuildKeyOnly()
+	// A call with only a few probe rows left keeps the row path: the batch
+	// path's fixed cost per call would not pay off.
+	batchLeftUnique := ctr.probeLeftUnique && ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
+		len(areas) == 0 && !batchMembership && leftRowCnt-ctr.lastIdx >= leftUniqueGatherRows
+	ctr.leftUniqueFirst, ctr.leftUniqueRows = ctr.lastIdx, 0
+	// One test per row on the row path, as before the LEFT join path: the
+	// three chunk paths exclude one another.
+	batchChunks := batchUnique || batchMembership || batchLeftUnique
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -875,6 +884,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.vsIdx = 0
 				ctr.probeState = psBatchRow
 			} else {
+				if batchLeftUnique {
+					if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+						return err
+					}
+				}
 				ctr.resBat.AddRowCount(resRowCnt)
 				result.Batch = ctr.resBat
 				ctr.lastIdx = 0
@@ -891,7 +905,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.probeState = psNextBatch
 				continue
 			}
-			if batchUnique || batchMembership {
+			if batchChunks {
 				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
 				if len(areas) > 0 {
 					count, full = ctr.fitFindOutput(hashJoin, areas, count, resRowCnt, batchMembership)
@@ -899,11 +913,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				if count == 0 {
 					break
 				}
-				var matched int
+				matched := count
 				var err error
-				if batchMembership {
+				switch {
+				case batchLeftUnique:
+					err = ctr.appendLeftUniqueChunk(hashJoin, resMP, count)
+				case batchMembership:
 					matched, err = ctr.appendMembershipMatches(hashJoin, proc, count)
-				} else {
+				default:
 					matched, err = ctr.appendUniqueMatches(hashJoin, proc, count)
 				}
 				if err != nil {
@@ -1171,6 +1188,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			} else {
 				ctr.probeState = psNextBatch
 			}
+		}
+	}
+	if batchLeftUnique {
+		if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+			return err
 		}
 	}
 	ctr.resBat.AddRowCount(resRowCnt)

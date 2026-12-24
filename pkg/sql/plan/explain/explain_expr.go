@@ -214,6 +214,8 @@ func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions,
 			} else {
 				buf.WriteString("@@session." + exprImpl.V.Name)
 			}
+		} else if name, local := strings.CutPrefix(exprImpl.V.Name, plan2.StoredProcedureVariablePrefix); local {
+			buf.WriteString(name)
 		} else {
 			buf.WriteString("@" + exprImpl.V.Name)
 		}

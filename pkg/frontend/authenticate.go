@@ -1238,13 +1238,13 @@ var (
 		comment,
 		character_set_client,
 		collation_connection,
-		database_collation) values ('%s','%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
+		database_collation) values ('%s','%s','%s',%s,'%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
 
 	updateMoStoredProcedureFormat = `update mo_catalog.mo_stored_procedure
 			set 
 			    args = '%s',
 				lang = '%s',
-			    body = '%s',
+			    body = %s,
 				sql_mode = '%s',
 				db = '%s',
 			    definer = %s,
@@ -4215,6 +4215,15 @@ type dropAccount struct {
 	Name     string
 }
 
+// System-held snapshots live in the sys catalog. PITR is shared and
+// identifies the creator separately. Tenant-owned objects are removed by
+// the account drop itself, even when the tenant is suspended.
+func getSqlForAccountRecoveryObjects(accountID int64) string {
+	return fmt.Sprintf("select 1 from mo_catalog.mo_snapshots where level = 'account' and obj_id = %d and kind != '%s' "+
+		"union all select 1 from mo_catalog.mo_pitr where level = 'account' and obj_id = %d and create_account = %d limit 1",
+		accountID, branchSnapshotKind, accountID, sysAccountID)
+}
+
 // doDropAccount accomplishes the DropAccount statement
 func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dropAccount, inTransaction ...bool) (err error) {
 	// Check if already in a transaction (for restore scenarios to avoid breaking outer transaction)
@@ -4347,6 +4356,18 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			return moerr.NewInternalErrorf(ctx, "account %s was replaced during DROP ACCOUNT", da.Name)
 		}
 		targetAccountID, targetResolved = accountId, true
+
+		// The existing lifecycle gate serializes this check with publication
+		// of account snapshots and PITR. Restore owns its own drop/rebuild plan.
+		if !inTxn {
+			erArray, rtnErr = executeSQLInBackgroundSession(defines.AttachAccountId(ctx, sysAccountID), bh, getSqlForAccountRecoveryObjects(accountId))
+			if rtnErr != nil {
+				return rtnErr
+			}
+			if execResultArrayHasData(erArray) {
+				return moerr.NewInternalErrorf(ctx, "cannot drop account %s: drop account-level snapshots and PITR policies first", da.Name)
+			}
+		}
 
 		// Retire SQL tasks before dropping tenant-owned catalog objects. This is
 		// part of the account-drop transaction, so a later failure restores the
@@ -14087,14 +14108,14 @@ func persistStoredProcedure(
 		}
 		persistSQL = fmt.Sprintf(updateMoStoredProcedureFormat,
 			definition.args,
-			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
+			definition.lang, quoteSQLStringLiteral(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
 			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci",
 			int32(id))
 	} else {
 		persistSQL = fmt.Sprintf(initMoStoredProcedureFormat,
 			definition.name,
 			definition.args,
-			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
+			definition.lang, quoteSQLStringLiteral(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
 			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
 	}
 	return bh.Exec(ctx, persistSQL)
@@ -14538,6 +14559,7 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
+	interpreter.bodySQLMode = spSQLMode
 
 	switch spLang {
 	case "sql":

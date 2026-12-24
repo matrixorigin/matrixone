@@ -111,6 +111,9 @@ drop snapshot if exists sn1;
 drop account if exists acc01;
 
 drop account if exists acc02;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_fulltext_owner;
+create snapshot before_fulltext_owner for cluster;
 create account acc02 admin_name = 'test_account' identified by '111';
 -- @session:id=4&user=acc02:test_account&password=111
 drop database if exists test01;
@@ -205,7 +208,8 @@ show create table v01;
 
 drop snapshot if exists spsp02;
 create snapshot spsp02 for account acc02;
-drop account acc02;
+restore cluster{snapshot='before_fulltext_owner'};
+drop snapshot before_fulltext_owner;
 restore account acc02{snapshot="spsp02"};
 
 -- The restored fulltext table's allocator update recreates its metadata. Its
