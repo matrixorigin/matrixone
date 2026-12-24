@@ -40,8 +40,8 @@ db2
 drop snapshot if exists snap1;
 create snapshot snap1 for account acc01;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
-snap1    2025-07-19 05:49:26.873258    account    acc01        
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
+snap1    2025-07-19 05:49:26.873258    account    acc01            acc01
 drop database if exists sub_db1;
 show databases like 'sub_db1';
 Database
@@ -72,7 +72,7 @@ publication    database    tables    sub_account    subscribed_accounts    creat
 pubname2    db2    *    sys        2025-07-18 22:49:26    null    publish db2 database
 drop snapshot if exists snap1;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
 drop publication if exists pubname2;
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
