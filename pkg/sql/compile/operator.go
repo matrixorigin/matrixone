@@ -136,6 +136,7 @@ func mergeReceiverChannelBufferSize(s *Scope) int {
 type operatorDupContext struct {
 	shufflePools       map[*shuffle.Shuffle]*shuffle.ShufflePool
 	hashJoinMailboxes  map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox
+	hashJoinFacts      map[*hashjoin.HashJoin]*hashjoin.ListFacts
 	loopJoinMailboxes  map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox
 	dedupJoinMailboxes map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox
 	windowTotals       map[*window.Window]*window.TotalExchange
@@ -145,6 +146,7 @@ func newOperatorDupContext() *operatorDupContext {
 	return &operatorDupContext{
 		shufflePools:       make(map[*shuffle.Shuffle]*shuffle.ShufflePool),
 		hashJoinMailboxes:  make(map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox),
+		hashJoinFacts:      make(map[*hashjoin.HashJoin]*hashjoin.ListFacts),
 		loopJoinMailboxes:  make(map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox),
 		dedupJoinMailboxes: make(map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox),
 		windowTotals:       make(map[*window.Window]*window.TotalExchange),
@@ -192,6 +194,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.JoinDiagnostic = t.JoinDiagnostic
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinMapRefCnt = t.JoinMapRefCnt
+		op.NullAwareOuter = t.NullAwareOuter
 		if t.IsShuffle && t.ShuffleIdx == -1 {
 			op.ShuffleIdx = int32(index)
 		} else {
@@ -243,6 +246,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ExistenceOnly = t.ExistenceOnly
 		op.JoinType = t.JoinType
 		op.IsRightJoin = t.IsRightJoin
+		op.NullAwareOuter = t.NullAwareOuter
+		op.NullAwareList = t.NullAwareList
 		op.NonEqCond = t.NonEqCond
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinDiagnostic = t.JoinDiagnostic
@@ -271,6 +276,18 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		if t.ShuffleIdx == -1 {
 			op.ShuffleIdx = int32(index)
 		}
+		if t.IsShuffle && t.NullAwareOuter && t.ShuffleIdx == -1 {
+			// The copies are the buckets of one local shuffle join: they share
+			// "the list has a row".
+			facts := dupCtx.hashJoinFacts[t]
+			if facts == nil {
+				facts = hashjoin.NewListFacts(maxParallel)
+				dupCtx.hashJoinFacts[t] = facts
+			}
+			op.Facts = facts
+		} else if t.Facts != nil {
+			op.Facts = t.Facts // a bucket of the layout that crosses pipelines
+		}
 		op.SpillThreshold = t.SpillThreshold
 		op.SetInfo(&info)
 		return op
@@ -285,6 +302,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		op.NullAware = t.NullAware
 		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
 			mailbox := dupCtx.loopJoinMailboxes[t]
 			if mailbox == nil {
@@ -561,6 +579,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(sourceArg.RuntimeFilterSpec)
 		op.CurrentShuffleIdx = int32(index)
 		op.DrainAllBuckets = sourceArg.DrainAllBuckets
+		op.CopyNullKey = sourceArg.CopyNullKey
+		op.SendRowMark = sourceArg.SendRowMark
 		op.OwnedOutput = sourceArg.OwnedOutput
 		op.OwnedColumnCount = sourceArg.OwnedColumnCount
 		op.StringHashKey = sourceArg.StringHashKey
@@ -1674,6 +1694,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg := hashjoin.NewArgument()
 	arg.JoinType = node.JoinType
 	arg.IsRightJoin = node.IsRightJoin
+	if isNullAwareAnti(node) {
+		arg.NullAwareOuter, arg.NullAwareList = node.NullAwareOuter, node.NullAwareList
+	}
 	arg.LeftTypes = left_types
 	arg.RightTypes = right_types
 	arg.ResultCols = result
@@ -3047,8 +3070,16 @@ func constructDispatchLocalAndRemote(idx int, target []*Scope, source *Scope) (b
 	return hasRemote, arg
 }
 
+// isNullAwareListShuffle reports whether the shuffle of one input of a join
+// carries the list of a null-aware ANTI join: the right input, or the left
+// one after the planner made the join a RIGHT ANTI join.
+func isNullAwareListShuffle(node *plan.Node, left bool) bool {
+	return isNullAwareAnti(node) && left == node.IsRightJoin
+}
+
 func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool) *shuffle.Shuffle {
 	arg := shuffle.NewArgument()
+	arg.CopyNullKey = node.NullAwareList && isNullAwareListShuffle(node, left)
 	var expr *plan.Expr
 	cond := node.OnList[node.Stats.HashmapStats.ShuffleColIdx]
 	switch condImpl := cond.Expr.(type) {
@@ -3252,6 +3283,7 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.OwnsConstantFilterDiagnostics = containsStatementInvariantDiagnosticInList(proc, node.OnList)
 	arg.JoinType = node.JoinType
+	arg.NullAware = isNullAwareAnti(node)
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
@@ -3261,6 +3293,12 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 		panic("wrong joinmap tag!")
 	}
 	return arg
+}
+
+// isNullAwareAnti reports an ANTI join that counts an UNKNOWN condition as a
+// match. Only LoopJoin implements it, so such a join never takes a hash path.
+func isNullAwareAnti(node *plan.Node) bool {
+	return node.JoinType == plan.Node_ANTI && (node.NullAwareOuter || node.NullAwareList)
 }
 
 func constructJoinBuildOperator(
@@ -3342,7 +3380,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
 			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
 			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
-		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
+		// A null-aware ANTI join tracks NULL keys of its list build.
+		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly || arg.NullAwareList && !arg.IsRightJoin
+		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
 		}
@@ -3433,7 +3473,8 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
-		ret.TrackNullKeys = arg.IsMark()
+		ret.TrackNullKeys = arg.IsMark() || arg.NullAwareList && !arg.IsRightJoin
+		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])
 		}

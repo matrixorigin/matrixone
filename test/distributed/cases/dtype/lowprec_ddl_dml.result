@@ -11,11 +11,11 @@ v vecf8(4) comment 'vecf8 col',
 w vecf4(4) not null
 );
 show create table t;
-➤ Table[12,1,0]  ¦  Create Table[12,269,0]  𝄀
+➤ Table[12,1,0]  ¦  Create Table[12,267,0]  𝄀
 t  ¦  CREATE TABLE `t` (
   `id` int NOT NULL,
   `b` bf16 DEFAULT 1.5 COMMENT 'bf16 col',
-  `h` float16 NOT NULL DEFAULT (-2),
+  `h` float16 NOT NULL DEFAULT -2,
   `e` float8 DEFAULT 448,
   `f` float4 DEFAULT NULL,
   `v` vecf8(4) DEFAULT NULL COMMENT 'vecf8 col',
@@ -26,7 +26,7 @@ desc t;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
 id  ¦  int  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
 b  ¦  bf16  ¦  YES  ¦    ¦  1.5  ¦    ¦  bf16 col  𝄀
-h  ¦  float16  ¦  NO  ¦    ¦  (-2)  ¦    ¦    𝄀
+h  ¦  float16  ¦  NO  ¦    ¦  -2  ¦    ¦    𝄀
 e  ¦  float8  ¦  YES  ¦    ¦  448  ¦    ¦    𝄀
 f  ¦  float4  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 v  ¦  VECF8(4)  ¦  YES  ¦    ¦  null  ¦    ¦  vecf8 col  𝄀
@@ -100,13 +100,13 @@ alter table t add column g bf16 default 0.25 after id;
 alter table t add column u vecf8(2) default '[1,2]';
 alter table t add column z float8 first;
 show create table t;
-➤ Table[12,1,0]  ¦  Create Table[12,353,0]  𝄀
+➤ Table[12,1,0]  ¦  Create Table[12,351,0]  𝄀
 t  ¦  CREATE TABLE `t` (
   `z` float8 DEFAULT NULL,
   `id` int NOT NULL,
   `g` bf16 DEFAULT 0.25,
   `b` bf16 DEFAULT 1.5 COMMENT 'bf16 col',
-  `h` float16 NOT NULL DEFAULT (-2),
+  `h` float16 NOT NULL DEFAULT -2,
   `e` float8 DEFAULT 448,
   `f` float4 DEFAULT NULL,
   `v` vecf8(4) DEFAULT NULL COMMENT 'vecf8 col',

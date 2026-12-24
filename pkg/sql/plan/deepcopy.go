@@ -367,6 +367,8 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		Children:            slices.Clone(node.Children),
 		JoinType:            node.JoinType,
 		MarkExistenceOnly:   node.MarkExistenceOnly,
+		NullAwareOuter:      node.NullAwareOuter,
+		NullAwareList:       node.NullAwareList,
 		StatementSharedCte:  node.StatementSharedCte,
 		InvocationSharedCte: node.InvocationSharedCte,
 		IsRightJoin:         node.IsRightJoin,

@@ -439,6 +439,9 @@ const blockedFilterProbeChunk = 1024
 // per row against a 32 MiB filter, on 10 threads). Keys that seldom repeat
 // (an unsorted column) do not repay the extra passes, so once a chunk finds
 // more than half of its keys distinct, the rest are tested in one pass.
+//
+// After an edit, check with go tool objdump that the first pass's loop still
+// starts at a multiple of 8 bytes: Apple cores run it 12 to 18% slower if not.
 func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
 	var hashes [blockedFilterProbeChunk]uint64
 	var run [blockedFilterProbeChunk]uint16

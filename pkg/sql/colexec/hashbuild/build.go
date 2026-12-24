@@ -116,6 +116,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.hashmapBuilder.DedupKeyExprs = hashBuild.DedupKeyExprs
 	hashBuild.ctr.hashmapBuilder.AuxiliaryRowIdColIdx = hashBuild.AuxiliaryRowIdColIdx
 	hashBuild.ctr.hashmapBuilder.TrackNullKeys = hashBuild.TrackNullKeys
+	hashBuild.ctr.hashmapBuilder.RecordNullKeyRows = hashBuild.NullAwareOuter
 	hashBuild.ctr.hashmapBuilder.joinDiagnostic = hashBuild.JoinDiagnostic
 	if hashBuild.JoinDiagnostic != nil {
 		hashBuild.JoinDiagnostic.Prepare(proc)
@@ -208,6 +209,10 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			defer builder.FreeExecutors()
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
 			return err == nil, err
+		}
+		if input.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
+			continue
 		}
 		if input.Batch.IsEmpty() {
 			continue
@@ -521,6 +526,9 @@ func (hashBuild *HashBuild) build(
 		}
 		if result.Batch == nil {
 			break
+		}
+		if result.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
 		}
 		if result.Batch.IsEmpty() {
 			continue

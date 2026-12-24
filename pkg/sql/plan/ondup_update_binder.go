@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // insertRowAliasBinding is the planner-local mapping from the names exposed by
@@ -297,6 +298,14 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 }
 
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
+	expr, err := b.bindAssignmentSource(astExpr, target)
+	if err != nil {
+		return nil, err
+	}
+	return mysqlSpecialAssignmentValue(astExpr, expr, target), nil
+}
+
+func (b *OndupUpdateBinder) bindAssignmentSource(astExpr tree.Expr, target Type) (*plan.Expr, error) {
 	if !useNumericAssignmentContext(target, b.builder.isInsertIgnore) {
 		return b.BindExpr(astExpr, 0, true)
 	}
@@ -469,6 +478,33 @@ func (b *OndupUpdateBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*
 	return b.baseBindSubquery(astExpr, isRoot)
 }
 
+func (b *OndupUpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	if err := validateInsertColumnQualifiers(b.GetContext(), []*tree.UnresolvedName{astExpr},
+		b.targetDBName, b.targetTableName, b.lowerCaseTableNames); err != nil {
+		return nil, err
+	}
+	colName := astExpr.ColName()
+	idx, ok := b.tableDef.Name2ColIndex[colName]
+	if !ok || b.tableDef.Cols[idx].Hidden {
+		return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+	}
+	var proc *process.Process
+	if b.builder != nil && b.builder.compCtx != nil {
+		proc = b.builder.compCtx.GetProcess()
+	}
+	return resolveColumnDefaultFuncExpr(
+		b.GetContext(),
+		b.tableDef.Cols[idx],
+		astExpr.ColNameOrigin(),
+		b.tableDef.DbName,
+		proc,
+	)
+}
+
 func (b *OndupUpdateBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot bind time window functions '%s'", funcName)
+}
+
+func (b *OndupUpdateBinder) defaultFuncTableDef() *TableDef {
+	return b.tableDef
 }

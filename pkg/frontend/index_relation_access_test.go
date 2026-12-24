@@ -242,6 +242,42 @@ func TestIndexRelationPitrTimestampOutsideUnixNanoRangeBeforeCatalog(t *testing.
 	require.Zero(t, lookupCalls)
 }
 
+func TestTenantTablePitrTimestampAdmissionMatchesRestore(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Ctx = defines.AttachAccountId(context.Background(), 42)
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	txnOp.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+	storage := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	// Use a system database to skip subscription SQL for this ordinary relation.
+	storage.EXPECT().Database(gomock.Any(), "mo_catalog", txnOp).Return(db, nil).AnyTimes()
+	db.EXPECT().Relation(gomock.Any(), "t", nil).Return(rel, nil).AnyTimes()
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Name: "t", TableType: catalog.SystemOrdinaryRel}).AnyTimes()
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
+	ses, _ := newObservedProtocolSession()
+	ses.SetFromRealUser(true)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "tenant", User: "admin", DefaultRole: "accountadmin", TenantID: 42})
+	ses.txnHandler = InitTxnHandler("", storage, proc.Ctx, txnOp)
+	execCtx := &ExecCtx{reqCtx: proc.Ctx, ses: ses, proc: proc, input: &UserInput{}}
+	ses.txnCompileCtx = &TxnCompilerContext{execCtx: execCtx}
+
+	restoreSes, bh, ctx := newPitrLifecycleTestSession(t)
+	for _, ts := range []string{"2999-01-01 00:00:00Z", "2026-02-30 00:00:00", "2026-01-01 00:00:00 +25:00"} {
+		stmt := &tree.RestorePitr{Level: tree.RESTORELEVELTABLE, DatabaseName: "mo_catalog", TableName: "t", Name: "pitr01", TimeStamp: ts}
+		err := checkFrontendIndexTargetWithCatalog(execCtx, stmt)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%s: %v", ts, err)
+		require.ErrorContains(t, err, "PITR timestamp")
+		_, restoreErr := doRestorePitr(ctx, restoreSes, stmt)
+		require.True(t, moerr.IsMoErrCode(restoreErr, moerr.ErrInvalidInput))
+		require.EqualError(t, restoreErr, err.Error())
+	}
+	require.Empty(t, bh.executedSQLs)
+}
+
 func TestCloneIndexAdmissionRestoresSourceScopeOnError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
@@ -769,4 +805,26 @@ func TestIndexRelationCatalogAdmissionWithTemporaryShadow(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 		}
 	}
+}
+
+func TestMCAPIndexPreflightChecksLaterTarget(t *testing.T) {
+	ctx := context.Background()
+	ses := &Session{}
+	ses.SetFromRealUser(true)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "tenant", DefaultRole: "accountadmin"})
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, input: &UserInput{isBinaryProtExecute: true}}
+	stmt, err := mysql.ParseOne(ctx, "load data infile {'filepath'='r.mcap','format'='mcap'} into table normal from '/a', into table db.renamed_index from '/b'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	var seen []string
+	resolve := func(target explicitIndexTarget) error {
+		seen = append(seen, target.table)
+		if target.table == "renamed_index" {
+			require.Equal(t, "db", target.database)
+			return checkResolvedIndexRelation(execCtx, target.table, target.table, catalog.SystemIndexRel, 0)
+		}
+		return nil
+	}
+	require.ErrorContains(t, checkFrontendIndexTargetWithResolver(execCtx, stmt, resolve), "privilege")
+	require.Equal(t, []string{"normal", "renamed_index"}, seen)
 }

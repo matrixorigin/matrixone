@@ -425,19 +425,10 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
 		case *tree.Insert:
-			isODKU := len(st.OnDuplicateUpdate) > 0 &&
-				!(len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil)
-			if isODKU && execCtx.cw != nil && execCtx.cw.Plan().GetQuery().HasODKUResultTracking() {
-				lastInsertID, generated := execCtx.proc.GetODKUProtocolIDForSource(st.IsValuesSource())
-				res.lastInsertId = lastInsertID
-				if generated {
-					ses.SetLastInsertID(res.lastInsertId)
-				}
-			} else {
-				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-				if res.lastInsertId != 0 {
-					ses.SetLastInsertID(res.lastInsertId)
-				}
+			var generated bool
+			res.lastInsertId, generated = insertStatementLastInsertID(execCtx, st)
+			if generated {
+				ses.SetLastInsertID(res.lastInsertId)
 			}
 		case *tree.Replace:
 			// REPLACE uses the same PRE_INSERT auto-increment pipeline as INSERT,
@@ -493,9 +484,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			if len(st.MCAPMappings) <= 1 || multiInsertHasUniqueAutoIncrTarget(execCtx) {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+				if res.lastInsertId != 0 {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				execCtx.proc.SetLastInsertID(ses.GetLastInsertID())
 			}
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
@@ -556,4 +551,16 @@ func multiInsertHasUniqueAutoIncrTarget(execCtx *ExecCtx) bool {
 		}
 	}
 	return targets == 1
+}
+
+// insertStatementLastInsertID distinguishes the value sent in an INSERT OK
+// packet from a newly generated key that updates the client's session state.
+func insertStatementLastInsertID(execCtx *ExecCtx, stmt *tree.Insert) (uint64, bool) {
+	isODKU := len(stmt.OnDuplicateUpdate) > 0 &&
+		!(len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil)
+	if isODKU && execCtx.cw != nil && execCtx.cw.Plan().GetQuery().HasODKUResultTracking() {
+		return execCtx.proc.GetODKUProtocolIDForSource(stmt.IsValuesSource())
+	}
+	id := execCtx.proc.GetStatementLastInsertID()
+	return id, id != 0
 }

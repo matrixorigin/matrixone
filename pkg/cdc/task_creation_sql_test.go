@@ -21,6 +21,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -38,6 +40,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			types.T_uint32.ToType(),
 			types.T_blob.ToType(),
 			types.T_bool.ToType(),
+			types.T_varchar.ToType(),
 		}, mpool.MustNewZero())
 		res.NewBatchWithRowCount(1)
 		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{tableID}))
@@ -48,6 +51,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 		require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{7}))
 		require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
 		require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+		require.NoError(t, executor.AppendBytesRows(res, 8, [][]byte{nil}))
 		return res.GetResult()
 	}
 
@@ -220,4 +224,224 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, malformedPtsJSON, "", ""))
 		require.True(t, sawUnfilteredDBQuery)
 	})
+}
+
+func TestValidateTaskSourceEligibilityRejectsSchemaEvolvedTables(t *testing.T) {
+	ctx := context.Background()
+	evolvedExtra := api.MustMarshalTblExtra(&api.SchemaExtra{FeatureFlag: features.SchemaEvolved})
+	plainExtra := api.MustMarshalTblExtra(&api.SchemaExtra{})
+
+	type tableRow struct {
+		dbID      uint64
+		tableID   uint64
+		dbName    string
+		tableName string
+		hasFK     bool
+		hasPK     bool
+		extra     []byte
+	}
+	makeTableRows := func(rows ...tableRow) executor.Result {
+		res := executor.NewMemResult([]types.Type{
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint32.ToType(),
+			types.T_blob.ToType(),
+			types.T_bool.ToType(),
+			types.T_varchar.ToType(),
+		}, mpool.MustNewZero())
+		res.NewBatchWithRowCount(len(rows))
+		tableIDs := make([]uint64, len(rows))
+		tableNames := make([]string, len(rows))
+		dbIDs := make([]uint64, len(rows))
+		dbNames := make([]string, len(rows))
+		createSQLs := make([]string, len(rows))
+		accIDs := make([]uint32, len(rows))
+		constraints := make([][]byte, len(rows))
+		hasPKs := make([]bool, len(rows))
+		extras := make([][]byte, len(rows))
+		for i, r := range rows {
+			tableIDs[i] = r.tableID
+			tableNames[i] = r.tableName
+			dbIDs[i] = r.dbID
+			dbNames[i] = r.dbName
+			accIDs[i] = 7
+			if r.hasFK {
+				// Non-empty valid constraint bytes are not required to test
+				// pre-FK rejection; use a real empty/FK constraint only when needed.
+				constraints[i] = nil
+			}
+			hasPKs[i] = r.hasPK
+			extras[i] = r.extra
+		}
+		require.NoError(t, executor.AppendFixedRows(res, 0, tableIDs))
+		require.NoError(t, executor.AppendStringRows(res, 1, tableNames))
+		require.NoError(t, executor.AppendFixedRows(res, 2, dbIDs))
+		require.NoError(t, executor.AppendStringRows(res, 3, dbNames))
+		require.NoError(t, executor.AppendStringRows(res, 4, createSQLs))
+		require.NoError(t, executor.AppendFixedRows(res, 5, accIDs))
+		require.NoError(t, executor.AppendBytesRows(res, 6, constraints))
+		require.NoError(t, executor.AppendFixedRows(res, 7, hasPKs))
+		require.NoError(t, executor.AppendBytesRows(res, 8, extras))
+		return res.GetResult()
+	}
+
+	makePitrResult := func(hours uint8) executor.Result {
+		res := executor.NewMemResult([]types.Type{
+			types.T_uint8.ToType(),
+			types.T_varchar.ToType(),
+		}, mpool.MustNewZero())
+		res.NewBatchWithRowCount(1)
+		require.NoError(t, executor.AppendFixedRows(res, 0, []uint8{hours}))
+		require.NoError(t, executor.AppendStringRows(res, 1, []string{"h"}))
+		return res.GetResult()
+	}
+
+	makeTx := func(rows ...tableRow) executor.TxnExecutor {
+		return executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			if strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") {
+				return makeTableRows(rows...), nil
+			}
+			if strings.Contains(sql, "FROM mo_catalog.mo_pitr") {
+				return makePitrResult(3), nil
+			}
+			return executor.Result{}, nil
+		}, nil)
+	}
+
+	encodePts := func(caseMode int64, db, tbl string) string {
+		raw, err := JsonEncode(&PatternTuples{
+			SourceCaseMode: caseMode,
+			Pts: []*PatternTuple{{
+				Source: PatternTable{Database: db, Table: tbl},
+				Sink:   PatternTable{Database: "dst", Table: tbl},
+			}},
+		})
+		require.NoError(t, err)
+		return raw
+	}
+
+	t.Run("concrete pattern rejects evolved table", func(t *testing.T) {
+		tx := makeTx(tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "t1", hasPK: true, extra: evolvedExtra})
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, encodePts(0, "db1", "t1"), "", "")
+		require.ErrorContains(t, err, "CDC does not support schema-evolved source table db1.t1")
+	})
+
+	t.Run("concrete pattern allows excluded evolved table", func(t *testing.T) {
+		tx := makeTx(tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "t1", hasPK: true, extra: evolvedExtra})
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, encodePts(0, "db1", "t1"), `^db1\.t1$`, "")
+		require.NoError(t, err)
+	})
+
+	t.Run("db wildcard rejects evolved table and allows when excluded", func(t *testing.T) {
+		tx := makeTx(
+			tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "ok_t", hasPK: true, extra: plainExtra},
+			tableRow{dbID: 10, tableID: 101, dbName: "db1", tableName: "evo_t", hasPK: true, extra: evolvedExtra},
+		)
+		pts := encodePts(0, "db1", CDCPitrGranularity_All)
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, pts, "", "")
+		require.ErrorContains(t, err, "CDC does not support schema-evolved source table db1.evo_t")
+
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, pts, `^db1\.evo_t$`, ""))
+	})
+
+	t.Run("account wildcard *.* rejects evolved table and allows when excluded", func(t *testing.T) {
+		tx := makeTx(
+			tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "ok_t", hasPK: true, extra: plainExtra},
+			tableRow{dbID: 20, tableID: 200, dbName: "db2", tableName: "evo_t", hasPK: true, extra: evolvedExtra},
+		)
+		pts := encodePts(0, CDCPitrGranularity_All, CDCPitrGranularity_All)
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, pts, "", "")
+		require.ErrorContains(t, err, "CDC does not support schema-evolved source table db2.evo_t")
+
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, pts, `^db2\.evo_t$`, ""))
+	})
+
+	t.Run("table wildcard *.tbl rejects evolved table and allows when excluded", func(t *testing.T) {
+		tx := makeTx(
+			tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "orders", hasPK: true, extra: evolvedExtra},
+			tableRow{dbID: 20, tableID: 200, dbName: "db2", tableName: "other", hasPK: true, extra: evolvedExtra},
+		)
+		pts := encodePts(0, CDCPitrGranularity_All, "orders")
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, pts, "", "")
+		require.ErrorContains(t, err, "CDC does not support schema-evolved source table db1.orders")
+
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, pts, `^db1\.orders$`, ""))
+	})
+
+	t.Run("mode 2 case-insensitive rejects evolved table and respects exclude", func(t *testing.T) {
+		tx := makeTx(tableRow{dbID: 10, tableID: 100, dbName: "MixedDB", tableName: "EvoTbl", hasPK: true, extra: evolvedExtra})
+		pts := encodePts(2, "mixeddb", "evotbl")
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, pts, "", "")
+		require.ErrorContains(t, err, "CDC does not support schema-evolved source table MixedDB.EvoTbl")
+
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, pts, `^MixedDB\.EvoTbl$`, ""))
+	})
+
+	t.Run("corrupted extra_info fails closed", func(t *testing.T) {
+		tx := makeTx(tableRow{dbID: 10, tableID: 100, dbName: "db1", tableName: "t1", hasPK: true, extra: []byte{0xff, 0xff, 0xff}})
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, encodePts(0, "db1", "t1"), "", "")
+		require.Error(t, err)
+	})
+
+	t.Run("missing extra_info column fails closed", func(t *testing.T) {
+		tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			if strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") {
+				res := executor.NewMemResult([]types.Type{
+					types.T_uint64.ToType(),
+					types.T_varchar.ToType(),
+					types.T_uint64.ToType(),
+					types.T_varchar.ToType(),
+					types.T_varchar.ToType(),
+					types.T_uint32.ToType(),
+					types.T_blob.ToType(),
+					types.T_bool.ToType(),
+				}, mpool.MustNewZero())
+				res.NewBatchWithRowCount(1)
+				require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{100}))
+				require.NoError(t, executor.AppendStringRows(res, 1, []string{"t1"}))
+				require.NoError(t, executor.AppendFixedRows(res, 2, []uint64{10}))
+				require.NoError(t, executor.AppendStringRows(res, 3, []string{"db1"}))
+				require.NoError(t, executor.AppendStringRows(res, 4, []string{""}))
+				require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{7}))
+				require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
+				require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+				return res.GetResult(), nil
+			}
+			return executor.Result{}, nil
+		}, nil)
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, encodePts(0, "db1", "t1"), "", "")
+		require.ErrorContains(t, err, "missing extra_info column")
+	})
+}
+
+func TestPatternTuplesCoversSource(t *testing.T) {
+	pts := &PatternTuples{
+		SourceCaseMode: 2,
+		Pts: []*PatternTuple{
+			{Source: PatternTable{Database: "SalesDB", Table: CDCPitrGranularity_All}},
+			{Source: PatternTable{Database: CDCPitrGranularity_All, Table: "AuditLog"}},
+		},
+	}
+
+	covered, err := pts.CoversSource("salesdb", "orders", "")
+	require.NoError(t, err)
+	require.True(t, covered)
+
+	covered, err = pts.CoversSource("salesdb", "tmp_orders", `^salesdb\.tmp_`)
+	require.NoError(t, err)
+	require.False(t, covered)
+
+	covered, err = pts.CoversSource("otherdb", "auditlog", "")
+	require.NoError(t, err)
+	require.True(t, covered)
+
+	covered, err = pts.CoversSource("otherdb", "unrelated", "")
+	require.NoError(t, err)
+	require.False(t, covered)
+
+	_, err = pts.CoversSource("salesdb", "orders", "[invalid")
+	require.Error(t, err)
 }

@@ -69,6 +69,6 @@ select * from Tt;
 select * from tT;
 -- @session
 
-drop account if exists a1;
 drop snapshot if exists sp_lower_case_table_names;
 drop snapshot if exists sp_lower_case_table_a1;
+drop account if exists a1;
