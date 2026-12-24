@@ -16,8 +16,6 @@ package colexec
 
 import (
 	"fmt"
-	"math/rand"
-	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -26,72 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
-
-// dictBenchString is value v of a string column of typ: "" or one or two
-// bytes for a column of width 2, "Brand#v" otherwise.
-func dictBenchString(typ types.Type, v int) string {
-	switch {
-	case typ.Width != 2:
-		return fmt.Sprintf("Brand#%d", v)
-	case v == 0:
-		return ""
-	}
-	return strconv.FormatInt(int64(v), 36)
-}
-
-// dictBenchBatch returns rows rows of ndv values as a FLAT and as a DICT
-// column of typ, a string type or BIGINT; every value is used.
-func dictBenchBatch(t testing.TB, proc *process.Process, typ types.Type, rows, ndv int) (flat, coded *batch.Batch) {
-	t.Helper()
-	mp := proc.Mp()
-	r := rand.New(rand.NewSource(int64(rows*1000 + ndv)))
-	flat, coded = batch.NewWithSize(1), batch.NewWithSize(1)
-	flat.Vecs[0], coded.Vecs[0] = vector.NewVec(typ, mp), vector.NewVec(typ, mp)
-	for i := 0; i < rows; i++ {
-		v := i
-		if i >= ndv {
-			v = r.Intn(ndv)
-		}
-		if typ.IsVarlen() {
-			require.NoError(t, vector.AppendBytes(flat.Vecs[0], []byte(dictBenchString(typ, v)), false, mp))
-		} else {
-			require.NoError(t, vector.AppendFixed(flat.Vecs[0], int64(v), false, mp))
-		}
-	}
-	ok, err := vector.EncodeDict(coded.Vecs[0], flat.Vecs[0], mp)
-	require.NoError(t, err)
-	require.True(t, ok)
-	flat.SetRowCount(rows)
-	coded.SetRowCount(rows)
-	return flat, coded
-}
-
-// dictBenchFewRows keeps rows of the 8192 rows of ndv values as a scan that
-// drops the others does: their codes and the whole dictionary.
-func dictBenchFewRows(t testing.TB, proc *process.Process, typ types.Type, rows, ndv int) (flat, coded *batch.Batch) {
-	t.Helper()
-	mp := proc.Mp()
-	allFlat, allCoded := dictBenchBatch(t, proc, typ, 8192, ndv)
-	defer func() { allFlat.Clean(mp); allCoded.Clean(mp) }()
-	var keep bitmap.Bitmap
-	require.NoError(t, keep.InitWithSize(8192, mp))
-	defer keep.Free()
-	for i := range rows {
-		keep.Add(uint64(i * (8192 / rows)))
-	}
-	flat, coded = batch.NewWithSize(1), batch.NewWithSize(1)
-	flat.Vecs[0], coded.Vecs[0] = vector.NewVec(typ, mp), vector.NewVec(typ, mp)
-	require.NoError(t, flat.Vecs[0].UnionByMask(allFlat.Vecs[0], &keep, mp))
-	ok, err := vector.CopyDictByMask(coded.Vecs[0], allCoded.Vecs[0], &keep, mp)
-	require.NoError(t, err)
-	require.True(t, ok)
-	flat.SetRowCount(rows)
-	coded.SetRowCount(rows)
-	return flat, coded
-}
 
 // TestBoolOnDictMatchesFlat: a condition on a DICT column gives each row the
 // result of its entry, for one to many entries, when some entries are not
@@ -193,6 +127,56 @@ func TestBoolOnDictSizesAndShortStrings(t *testing.T) {
 
 // BenchmarkEvalOnDict evaluates conditions and value expressions over a DICT
 // column.
+// TestBoolOnDictWithNullResults: a comparison that is NULL for some entries
+// (a JSON null) gives NULL to their rows, and a later batch without them reuses
+// the result without keeping a NULL.
+func TestBoolOnDictWithNullResults(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	mp := proc.Mp()
+	const rows = 8192
+	typ := types.T_json.ToType()
+	column := func(docs ...string) (flat, coded *batch.Batch) {
+		values := make([][]byte, len(docs))
+		for i, doc := range docs {
+			parsed, err := types.ParseStringToByteJson(doc)
+			require.NoError(t, err)
+			values[i], err = types.EncodeJson(parsed)
+			require.NoError(t, err)
+		}
+		flat, coded = batch.NewWithSize(1), batch.NewWithSize(1)
+		flat.Vecs[0], coded.Vecs[0] = vector.NewVec(typ, mp), vector.NewVec(typ, mp)
+		for i := range rows {
+			require.NoError(t, vector.AppendBytes(flat.Vecs[0], values[i%len(values)], false, mp))
+		}
+		ok, err := vector.EncodeDict(coded.Vecs[0], flat.Vecs[0], mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		flat.SetRowCount(rows)
+		coded.SetRowCount(rows)
+		return flat, coded
+	}
+	expr := bindTestFunction(t, proc, "=", dictEvalCol(0, typ), dictEvalI64(1))
+	fx, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer fx.Free()
+	dx, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer dx.Free()
+	for _, docs := range [][]string{{"1", "2"}, {"1", "2", "null"}, {"2", "1"}} {
+		flat, coded := column(docs...)
+		want, err := fx.Eval(proc, []*batch.Batch{flat}, nil)
+		require.NoError(t, err)
+		got, err := dx.Eval(proc, []*batch.Batch{coded}, nil)
+		require.NoError(t, err)
+		require.Equal(t, len(docs) == 3, got.HasNull(), docs)
+		requireSameRows(t, want, got, fmt.Sprint(docs))
+		require.NotNil(t, dx.(*FunctionExpressionExecutor).dictEval.result, "evaluated per entry")
+		flat.Clean(mp)
+		coded.Clean(mp)
+	}
+}
+
 func BenchmarkEvalOnDict(b *testing.B) {
 	proc := testutil.NewProcess(b)
 	defer proc.Free()
