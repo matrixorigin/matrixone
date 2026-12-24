@@ -24,6 +24,7 @@ import (
 	"github.com/fagongzi/goetty/v2/buf"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/assert"
@@ -454,6 +455,36 @@ func TestUnlockLiveBindRemoteTxnWithFenceWhenCannotCommit(t *testing.T) {
 	)
 }
 
+func finishTimeoutHolder(t *testing.T, hold *mapBasedTxnHolder, id []byte) {
+	t.Helper()
+	sweep := func() [][]byte {
+		return hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, make(map[string]timestamp.Timestamp), 2*time.Second)
+	}
+	require.Contains(t, sweep(), id, "discovery must not consume the retry")
+	txn := hold.deleteActiveTxn(id)
+	require.NotNil(t, txn)
+	reuse.Free(txn, nil)
+	require.NotContains(t, sweep(), id)
+}
+
+func TestRemotePublicationCancelsTimeoutPruning(t *testing.T) {
+	h := newMapBasedTxnHandler("owner", getLogger(""), newFixedSlicePool(16), nil, nil, nil).(*mapBasedTxnHolder)
+	defer h.close()
+	id := []byte("existing")
+	h.getActiveTxn(id, true, "source")
+	txn := h.deleteActiveTxn(id)
+	require.NotNil(t, txn)
+	// The worker has scanned this shard and is about to prune an empty source.
+	e := h.mu.remoteServices["source"]
+	require.NotNil(t, e)
+	e.Value.prune = true
+	require.True(t, h.restoreActiveTxn(txn))
+	require.False(t, e.Value.prune)
+	e.Value.prune = true
+	h.getActiveTxn([]byte("new"), true, "source")
+	require.False(t, e.Value.prune)
+}
+
 func TestGetTimeoutRemoveTxn(t *testing.T) {
 	hold := newMapBasedTxnHandler(
 		"s1",
@@ -484,6 +515,7 @@ func TestGetTimeoutRemoveTxn(t *testing.T) {
 	txns = hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*8)
 	assert.Equal(t, 1, len(txns))
 	assert.Contains(t, fenceTSByTxn, string(txnID1))
+	finishTimeoutHolder(t, hold, txnID1)
 	hold.mu.RLock()
 	assert.Equal(t, 1, hold.mu.dequeue.Len())
 	assert.Equal(t, 1, len(hold.mu.remoteServices))
@@ -493,6 +525,7 @@ func TestGetTimeoutRemoveTxn(t *testing.T) {
 	txns = hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*2)
 	assert.Equal(t, 1, len(txns))
 	assert.Contains(t, fenceTSByTxn, string(txnID2))
+	finishTimeoutHolder(t, hold, txnID2)
 	hold.mu.RLock()
 	assert.Equal(t, 0, hold.mu.dequeue.Len())
 	assert.Equal(t, 0, len(hold.mu.remoteServices))
@@ -541,6 +574,7 @@ func TestGetTimeoutRemoveTxnWithValid(t *testing.T) {
 	txns = hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*2)
 	assert.Equal(t, 1, len(txns))
 	assert.Contains(t, fenceTSByTxn, string(txnID2))
+	finishTimeoutHolder(t, hold, txnID2)
 	hold.mu.RLock()
 	assert.Equal(t, 1, hold.mu.dequeue.Len())
 	assert.Equal(t, 1, len(hold.mu.remoteServices))
@@ -571,6 +605,7 @@ func TestGetTimeoutRemoveTxnWithValidErrorAndNotifyOK(t *testing.T) {
 	txns := hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*8)
 	assert.Equal(t, 1, len(txns))
 	assert.Contains(t, fenceTSByTxn, string(txnID1))
+	finishTimeoutHolder(t, hold, txnID1)
 	hold.mu.RLock()
 	assert.Equal(t, 0, hold.mu.dequeue.Len())
 	assert.Equal(t, 0, len(hold.mu.remoteServices))

@@ -49,6 +49,7 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
+	proxyShared  bool   // the owner holds one shared row for multiple source transactions
 	attempts     uint32 // remote attempts not known to have been rejected
 	ownerChanged bool   // settle pending requests before deciding whether to fence
 	bind         pb.LockTable
@@ -391,6 +392,46 @@ func (txn *activeTxn) fenceReplacedLockTableLocked(bind pb.LockTable, table lock
 		}
 	}
 	return false
+}
+
+// markProxyShared is called while txn is locked, before another goroutine can
+// authorize cleanup of the owner-side row.
+func (txn *activeTxn) markProxyShared(bind pb.LockTable) {
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	if intent.proxyShared {
+		return
+	}
+	intent.proxyShared = true
+	h.tableBindIntents[bind.Table] = intent
+}
+
+func (txn *activeTxn) representsReaders() bool {
+	for _, h := range txn.lockHolders {
+		for _, intent := range h.tableBindIntents {
+			if intent.proxyShared {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (txn *activeTxn) proxySharedBinds() []pb.LockTable {
+	var binds []pb.LockTable
+	for _, h := range txn.lockHolders {
+		for table, intent := range h.tableBindIntents {
+			if !intent.proxyShared {
+				continue
+			}
+			if bind, ok := h.tableBinds[table]; ok {
+				binds = append(binds, bind)
+			} else {
+				binds = append(binds, intent.bind)
+			}
+		}
+	}
+	return binds
 }
 
 func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable, table lockTable) bool {

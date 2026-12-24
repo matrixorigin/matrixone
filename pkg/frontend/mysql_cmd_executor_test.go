@@ -171,6 +171,103 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().records[0].Code)
 }
 
+func TestCreateTableNoteWarningCountSessionVariable(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{}}
+	batch := ses.NewWarningDiagnosticBatch()
+	batch.AddNote(1050, func() string { return "Table 't' already exists" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err := ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	require.Zero(t, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	// The SQL variable reports the full total, unlike the saturated wire count.
+	ses.errInfo.total = 65536
+	require.EqualValues(t, 65535, ses.statementWarningCount())
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+	count, err = ses.GetSessionSysVar("WARNING_COUNT")
+	require.NoError(t, err)
+	require.EqualValues(t, 65536, count)
+	_, err = ses.GetGlobalSysVar("warning_count")
+	require.Error(t, err)
+	require.Error(t, ses.SetSessionSysVar(t.Context(), "warning_count", uint64(0)))
+}
+
+func TestWarningCountIncludesErrorDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		warnings uint64
+		errors   int
+		sealed   bool
+		overflow bool
+		retained int
+		want     uint64
+	}{
+		{name: "error_only", limit: 1024, errors: 1, retained: 1, want: 1},
+		{name: "warnings_and_error", limit: 1024, warnings: 2, errors: 1, retained: 3, want: 3},
+		{name: "max_error_count_zero", errors: 1, want: 1},
+		{name: "sealed_error", limit: 1024, warnings: 1, errors: 1, sealed: true, retained: 1, want: 2},
+		{name: "saturated_total", limit: 1024, errors: 2, overflow: true, retained: 2, want: math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{}}
+			ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": tc.limit}}
+			if tc.warnings != 0 {
+				batch := ses.NewWarningDiagnosticBatch()
+				for i := uint64(0); i < tc.warnings; i++ {
+					batch.AddWarning(1265, func() string { return "truncated" })
+				}
+				ses.PublishWarningDiagnosticBatch(batch)
+			}
+			ses.errInfo.sealed = tc.sealed
+			if tc.overflow {
+				ses.errInfo.total = math.MaxUint64 - 1
+			}
+			for i := 0; i < tc.errors; i++ {
+				ses.appendErrorDiagnostic(1050, "table t already exists")
+			}
+			// Only non-error conditions contribute to OK/EOF warning counts.
+			wireCount := tc.warnings
+			if tc.overflow {
+				wireCount = math.MaxUint16
+			}
+			require.EqualValues(t, wireCount, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.ShowWarnings{})
+			require.Len(t, ses.diagnosticsSnapshot().records, tc.retained)
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err := ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, count)
+			require.Empty(t, ses.diagnosticsSnapshot().records)
+			require.Zero(t, ses.statementWarningCount())
+			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
+			count, err = ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			require.Zero(t, count)
+		})
+	}
+	t.Run("saturated_error_counter", func(t *testing.T) {
+		ses := &Session{errInfo: &errInfo{errorTotal: math.MaxUint64}}
+		ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": int64(0)}}
+		ses.appendErrorDiagnostic(1050, "table t already exists")
+		require.Equal(t, uint64(math.MaxUint64), ses.errInfo.errorTotal)
+		require.Zero(t, ses.statementWarningCount())
+		ses.resetDiagnostics()
+		count, err := ses.GetSessionSysVar("warning_count")
+		require.NoError(t, err)
+		require.Equal(t, uint64(math.MaxUint64), count)
+		require.Zero(t, ses.errInfo.errorTotal)
+	})
+}
+
 func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
 	budget := process.NewWarningDiagnosticBudget(2*process.WarningDiagnosticRecordOverhead + 1)
 	ses := &Session{errInfo: &errInfo{maxCnt: 1024, budget: budget}}
@@ -7620,6 +7717,9 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 
 func TestClientDDLCommitBoundary(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 80)
+	if !requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("default TRUNCATE must commit")
+	}
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("default CREATE must stay transactional")
 	}
@@ -7643,5 +7743,8 @@ func TestClientDDLCommitBoundary(t *testing.T) {
 	scalarSQL(t, ses, wire, "set sql_mode='MATRIXONE_NATIVE'")
 	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
 		t.Fatal("native CREATE must stay transactional")
+	}
+	if requiresClientDDLCommit(ses, &tree.TruncateTable{}) {
+		t.Fatal("native TRUNCATE must stay transactional even with mo_mysql_ddl_compat enabled")
 	}
 }

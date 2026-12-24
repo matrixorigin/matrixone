@@ -66,7 +66,8 @@ type lockTableAllocator struct {
 	// commit. A positive bind/heartbeat or a resumed owner clears the marker.
 	ownerAbsentSince sync.Map // lock service id -> first observed absence time
 	inactiveMu       sync.RWMutex
-	ctl              sync.Map // lock service id -> *commitCtl
+	retiredEpoch     map[string]retiredRegistration // protected by inactiveMu
+	ctl              sync.Map                       // lock service id -> *commitCtl
 	ctlMu            sync.RWMutex
 	allocatorID      string
 	closeOnce        sync.Once
@@ -76,8 +77,9 @@ type lockTableAllocator struct {
 	version uint64
 	mu      struct {
 		sync.RWMutex
-		services   map[string]*serviceBinds
-		lockTables map[uint32]map[uint64]pb.LockTable
+		lastSourceEpoch uint64
+		services        map[string]*serviceBinds
+		lockTables      map[uint32]map[uint64]pb.LockTable
 	}
 
 	// for test
@@ -85,6 +87,12 @@ type lockTableAllocator struct {
 		getActiveTxnFunc         func(context.Context, string) (bool, [][]byte, error)
 		removeDisconnectDuration time.Duration
 	}
+}
+
+type retiredRegistration struct {
+	epoch            uint64
+	since            time.Time
+	bindRetiredEpoch uint64
 }
 
 type AllocatorOption func(*lockTableAllocator)
@@ -150,12 +158,24 @@ func (l *lockTableAllocator) Get(
 	tableID uint64,
 	originTableID uint64,
 	sharding pb.Sharding) pb.LockTable {
+	return l.getBind(serviceID, group, tableID, originTableID, sharding, false)
+}
+
+func (l *lockTableAllocator) getBind(serviceID string, group uint32, tableID, originTableID uint64, sharding pb.Sharding, withSourceEpoch bool) pb.LockTable {
 	binds := l.getServiceBinds(serviceID)
 	if binds == nil {
 		binds = l.registerService(serviceID)
 	}
 	l.markServicePresent(serviceID)
-	return l.registerBind(binds, group, tableID, originTableID, sharding)
+	bind := l.registerBind(binds, group, tableID, originTableID, sharding)
+	// Only the requester's copy carries its registration. Never publish it
+	// in the canonical table map or as another CN's owner identity.
+	if withSourceEpoch {
+		l.mu.RLock()
+		bind.SourceEpoch = binds.sourceEpoch
+		l.mu.RUnlock()
+	}
+	return bind
 }
 
 func (l *lockTableAllocator) KeepLockTableBind(serviceID string) bool {
@@ -166,6 +186,14 @@ func (l *lockTableAllocator) KeepLockTableBind(serviceID string) bool {
 	active := b.active()
 	if active {
 		l.markServicePresent(serviceID)
+		// A successful keepalive is positive evidence that the registration is
+		// live. If an earlier active-transaction probe failed, retire that
+		// uncertain incarnation here so the CN can obtain a fresh recovery stamp
+		// before it attempts another lock. Without this, all lock attempts can be
+		// rejected before a commit reaches the path that calls Resume.
+		if l.HasInvalidService(serviceID) {
+			l.resumeInactiveService(serviceID)
+		}
 	}
 	return active
 }
@@ -180,6 +208,21 @@ func (l *lockTableAllocator) addCannotCommitLocked(values []pb.OrphanTxn) [][]by
 	var committing [][]byte
 	for _, v := range values {
 		c := l.getCtl(v.Service)
+		// A timeout sweep names representatives, not all the transactions
+		// sharing their grants. It cannot authorize a whole-transaction
+		// unlock until admitted remote commits from the retired registration
+		// drain. Waiters can still request an exact bind via CheckOrphan.
+		// A persistent fence is requested by the source itself, which owns
+		// the proxy ledger and performs the handoff.
+		if !v.Persist {
+			l.inactiveMu.RLock()
+			retired := l.retiredEpoch[v.Service].epoch
+			l.inactiveMu.RUnlock()
+			if retired != 0 && c.hasRetiredCommit(retired, nil) {
+				committing = append(committing, v.Txn...)
+				continue
+			}
+		}
 		for _, txn := range v.Txn {
 			state := c.tryCannotCommit(
 				util.UnsafeBytesToString(txn),
@@ -231,6 +274,8 @@ func (l *lockTableAllocator) markServiceInactive(
 	expectedEpoch uint64,
 	conditional bool,
 ) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.inactiveMu.Lock()
 	defer l.inactiveMu.Unlock()
 	if conditional {
@@ -240,9 +285,33 @@ func (l *lockTableAllocator) markServiceInactive(
 			return false
 		}
 	}
-	// Repeated failures belong to the same disconnect epoch. Refreshing this
-	// timestamp would prevent its retained cannot-commit state from expiring.
-	l.inactiveService.LoadOrStore(serviceID, time.Now())
+	// A failed active-txn probe on a live registration records the current
+	// source epoch. Resume advances the marker and registration separately so
+	// transactions born before that recovery cannot borrow the renewed identity.
+	newFailure := !conditional || l.mu.services[serviceID] != nil
+	if newFailure {
+		if binds := l.mu.services[serviceID]; binds != nil {
+			if l.retiredEpoch == nil {
+				l.retiredEpoch = make(map[string]retiredRegistration)
+			}
+			retired := l.retiredEpoch[serviceID]
+			if retired.epoch != binds.sourceEpoch {
+				// A probe failure advances the source fence only. The CN
+				// may still need to observe an earlier owner retirement.
+				retired.epoch, retired.since = binds.sourceEpoch, time.Now()
+				l.retiredEpoch[serviceID] = retired
+			}
+		} else if l.retiredEpoch[serviceID].epoch == 0 && l.mu.lastSourceEpoch < math.MaxUint64 {
+			if l.retiredEpoch == nil {
+				l.retiredEpoch = make(map[string]retiredRegistration)
+			}
+			l.mu.lastSourceEpoch++
+			l.retiredEpoch[serviceID] = retiredRegistration{epoch: l.mu.lastSourceEpoch, since: time.Now()}
+		}
+		l.inactiveService.Store(serviceID, time.Now())
+	} else {
+		l.inactiveService.LoadOrStore(serviceID, time.Now())
+	}
 	return true
 }
 
@@ -276,7 +345,15 @@ func (l *lockTableAllocator) markServiceInactiveAtGenerationLocked(
 	}
 	l.inactiveMu.Lock()
 	defer l.inactiveMu.Unlock()
-	l.inactiveService.LoadOrStore(serviceID, time.Now())
+	// A second retirement must invalidate cleanup snapshots of the first.
+	l.inactiveService.Store(serviceID, time.Now())
+	if l.retiredEpoch == nil {
+		l.retiredEpoch = make(map[string]retiredRegistration)
+	}
+	l.retiredEpoch[serviceID] = retiredRegistration{
+		epoch: l.mu.services[serviceID].sourceEpoch, since: time.Now(),
+		bindRetiredEpoch: l.mu.services[serviceID].sourceEpoch,
+	}
 	return true
 }
 
@@ -292,14 +369,66 @@ func (l *lockTableAllocator) markServicePresent(serviceID string) {
 }
 
 func (l *lockTableAllocator) resumeService(serviceID string) {
+	l.resumeServiceState(serviceID, false)
+}
+
+// resumeInactiveService resumes serviceID only when an inactive marker is
+// still present. Positive keepalives can race, so the marker check and the
+// registration epoch update must happen in the same critical section. This
+// avoids advancing the recovery epoch once per concurrent heartbeat.
+func (l *lockTableAllocator) resumeInactiveService(serviceID string) bool {
+	return l.resumeServiceState(serviceID, true)
+}
+
+func (l *lockTableAllocator) resumeServiceState(serviceID string, onlyIfInactive bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.ctlMu.RLock()
 	defer l.ctlMu.RUnlock()
 	ctl := l.getCtl(serviceID)
 	l.inactiveMu.Lock()
 	defer l.inactiveMu.Unlock()
+	_, inactive := l.inactiveService.Load(serviceID)
+	if onlyIfInactive && !inactive {
+		return false
+	}
+	if inactive {
+		if retired := l.retiredEpoch[serviceID]; retired.epoch != 0 {
+			binds := l.mu.services[serviceID]
+			// A registration created after retirement already carries a fresh
+			// source epoch. A later positive heartbeat should clear the stale
+			// inactive marker without invalidating binds from that registration.
+			if binds == nil || binds.sourceEpoch <= retired.epoch {
+				needed := uint64(1)
+				if binds != nil {
+					needed++
+				}
+				if l.mu.lastSourceEpoch > math.MaxUint64-needed {
+					return false
+				}
+				l.mu.lastSourceEpoch++
+				retired.epoch, retired.since = l.mu.lastSourceEpoch, time.Now()
+				l.retiredEpoch[serviceID] = retired
+				if binds != nil {
+					l.mu.lastSourceEpoch++
+					binds.sourceEpoch = l.mu.lastSourceEpoch
+				} else {
+					l.mu.lastSourceEpoch++
+					binds = newServiceBinds(
+						serviceID,
+						l.logger.With(zap.String("lockservice", serviceID)),
+						l.logger,
+					)
+					binds.sourceEpoch = l.mu.lastSourceEpoch
+					l.mu.services[serviceID] = binds
+				}
+			}
+		}
+	}
 	ctl.advanceRecoveryEpoch()
 	l.inactiveService.Delete(serviceID)
 	l.ownerAbsentSince.Delete(serviceID)
+	return true
 }
 
 func (l *lockTableAllocator) Valid(
@@ -308,18 +437,30 @@ func (l *lockTableAllocator) Valid(
 	binds []pb.LockTable,
 	commitMetas ...CommitRequestMeta,
 ) ([]uint64, error) {
+	commitBinds := commitBindKeysForService(serviceID, binds)
+	var commitMeta CommitRequestMeta
+	if len(commitMetas) > 0 {
+		commitMeta = commitMetas[0]
+	}
+	// Keep validation and admission atomic with retirement. Serialize even
+	// bindless admissions here to avoid contending on both shared locks below.
 	var invalid []uint64
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	for _, b := range binds {
+	var source *serviceBinds
+	for i := range binds {
+		b := &binds[i]
 		if !b.Valid {
 			panic("BUG")
 		}
 
 		current, ok := l.getLockTablesLocked(b.Group)[b.Table]
-		if !ok ||
-			current.Changed(b) {
+		if b.SourceEpoch != 0 && source == nil {
+			source = l.mu.services[serviceID]
+		}
+		if !ok || !current.Valid || current.Changed(*b) || (b.SourceEpoch != 0 &&
+			(source == nil || source.sourceEpoch != b.SourceEpoch || b.AllocatorID != l.allocatorID)) {
 			l.logger.Info("table and service bind changed",
 				zap.String("current", current.DebugString()),
 				zap.String("received", b.DebugString()))
@@ -330,31 +471,28 @@ func (l *lockTableAllocator) Valid(
 	if len(invalid) > 0 {
 		return invalid, nil
 	}
-	// Admission and commit registration must be atomic with respect to fencing.
-	// Otherwise cleanup can mark the service inactive after this check but
-	// before beginCommit, allowing one commit to start after the fence.
 	l.ctlMu.RLock()
 	defer l.ctlMu.RUnlock()
 	l.inactiveMu.RLock()
 	defer l.inactiveMu.RUnlock()
-	if _, ok := l.inactiveService.Load(serviceID); ok {
-		l.logger.Info("inactive service",
-			zap.String("serviceID", serviceID),
-		)
-		return nil, moerr.NewCannotCommitOnInvalidCNNoCtx()
+	_, inactive := l.inactiveService.Load(serviceID)
+	var retired retiredRegistration
+	if l.retiredEpoch != nil {
+		retired = l.retiredEpoch[serviceID]
 	}
-
-	var commitMeta CommitRequestMeta
-	if len(commitMetas) > 0 {
-		commitMeta = commitMetas[0]
+	if inactive {
+		source := l.mu.services[serviceID]
+		if retired.epoch == 0 || source == nil || source.sourceEpoch <= retired.epoch {
+			return nil, moerr.NewCannotCommitOnInvalidCNNoCtx()
+		}
 	}
-	c := l.getCtl(serviceID)
-	state := c.beginCommit(util.UnsafeBytesToString(txnID), commitMeta)
-	if state == cannotCommitState {
+	if retired.epoch != 0 && !l.validAfterRetirement(serviceID, binds, retired.epoch, commitMeta.Recovery) {
 		return nil, moerr.NewCannotCommitOrphanNoCtx()
 	}
-	// Admission is positive evidence for a controller not yet in inventory.
-	// The read locks keep cleanup from installing a marker during admission.
+	c := l.getCtl(serviceID)
+	if c.beginCommitWithBindKeys(util.UnsafeBytesToString(txnID), commitBinds, commitMeta) == cannotCommitState {
+		return nil, moerr.NewCannotCommitOrphanNoCtx()
+	}
 	l.ownerAbsentSince.Delete(serviceID)
 	return nil, nil
 }
@@ -626,6 +764,11 @@ func (l *lockTableAllocator) registerService(
 		l.logger.With(zap.String("lockservice", serviceID)),
 		l.logger,
 	)
+	// Never reuse a retired registration, even after Resume or cleanup.
+	if l.mu.lastSourceEpoch < math.MaxUint64 {
+		l.mu.lastSourceEpoch++
+		b.sourceEpoch = l.mu.lastSourceEpoch
+	}
 	l.mu.services[serviceID] = b
 	return b
 }
@@ -894,6 +1037,12 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		snapshots[sid] = snapshot
 		return true
 	})
+	for sid, retired := range l.retiredEpoch {
+		snapshot := snapshots[sid]
+		snapshot.retiredEpoch = retired.epoch
+		snapshot.retiredAt = retired.since
+		snapshots[sid] = snapshot
+	}
 	l.inactiveMu.RUnlock()
 	l.ctlMu.RUnlock()
 
@@ -901,10 +1050,12 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		if ctx.Err() != nil {
 			return
 		}
+		// A retired registration without commit state only needs its local
+		// retention timer. Probing a CN here adds no safety: there is no
+		// controller state to reconcile, and the fence expires by retiredAt.
 		if snapshot.ctl == nil {
 			continue
 		}
-
 		for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
 			valid, actives, err := getActiveTxnFunc(ctx, sid)
 			if err == nil {
@@ -1005,6 +1156,8 @@ type commitCleanupSnapshot struct {
 	inactiveAt     time.Time
 	ownerAbsentAt  time.Time
 	observedAbsent bool
+	retiredEpoch   uint64
+	retiredAt      time.Time
 }
 
 // applyCommitCleanup requires ctlMu exclusively. Expiry and state cleanup are
@@ -1041,6 +1194,10 @@ func (l *lockTableAllocator) applyCommitCleanup(
 		(isOwnerAbsent && ownerAbsent.(time.Time) != snapshot.ownerAbsentAt) {
 		return
 	}
+	retired := l.retiredEpoch[sid]
+	if retired.epoch != snapshot.retiredEpoch || retired.since != snapshot.retiredAt {
+		return
+	}
 	// Apply the probe only after checking its controller and recovery epoch.
 	// Resume can race with discovery even when the UUID stays the same.
 	if snapshot.observedAbsent && !isOwnerAbsent {
@@ -1056,7 +1213,13 @@ func (l *lockTableAllocator) applyCommitCleanup(
 	// protecting this controller has expired.
 	inactiveExpired := !isInactive || time.Since(snapshot.inactiveAt) > retention
 	ownerAbsentExpired := !isOwnerAbsent || time.Since(snapshot.ownerAbsentAt) > retention
-	expired := (isInactive || isOwnerAbsent) && inactiveExpired && ownerAbsentExpired
+	retiredExpired := retired.epoch != 0 && time.Since(retired.since) > retention
+	expired := ((isInactive || isOwnerAbsent) && inactiveExpired && ownerAbsentExpired) || retiredExpired
+	if expired && retired.epoch != 0 && c != nil && c.hasRetiredCommit(retired.epoch, nil) {
+		// A retention timer cannot end a commit's protection. Leave the
+		// registration watermark for unscoped orphan checks until it drains.
+		expired = false
+	}
 	if c != nil {
 		// In-flight commits and persistent unknown-commit fences retain their
 		// independent lifetime protections in clean, even after disconnect expiry.
@@ -1067,6 +1230,9 @@ func (l *lockTableAllocator) applyCommitCleanup(
 	}
 	if expired {
 		l.inactiveService.Delete(sid)
+		if retiredExpired {
+			delete(l.retiredEpoch, sid)
+		}
 		l.ownerAbsentSince.Delete(sid)
 		l.logger.Info("remove inactive service", zap.String("serviceID", sid))
 	}
@@ -1102,6 +1268,7 @@ func (l *lockTableAllocator) resetActiveTxnBackend(
 // serviceBinds an instance of serviceBinds, recording the bindings of a lockservice
 // and the locktable it manages
 type serviceBinds struct {
+	sourceEpoch uint64 // immutable after registration
 	sync.RWMutex
 	logger            *log.MOLogger
 	skipLogger        *log.MOLogger
@@ -1290,12 +1457,12 @@ func (l *lockTableAllocator) handleGetBind(
 		writeResponse(l.logger, cancel, resp, moerr.NewNewTxnInCNRollingRestart(), cs)
 		return
 	}
-	resp.GetBind.LockTable = l.Get(
+	resp.GetBind.LockTable = l.getBind(
 		req.GetBind.ServiceID,
 		req.GetBind.Group,
 		req.GetBind.Table,
 		req.GetBind.OriginTable,
-		req.GetBind.Sharding)
+		req.GetBind.Sharding, req.GetBind.WithSourceEpoch)
 	writeResponse(l.logger, cancel, resp, nil, cs)
 }
 
@@ -1307,9 +1474,15 @@ func (l *lockTableAllocator) handleKeepLockTableBind(
 	cs morpc.ClientSession) {
 	resp.KeepLockTableBind.AllocatorID = l.allocatorID
 	resp.KeepLockTableBind.AllocatorVersion = l.version
-	resp.KeepLockTableBind.OK = l.KeepLockTableBind(req.KeepLockTableBind.ServiceID)
-	if !resp.KeepLockTableBind.OK {
-		// resp.KeepLockTableBind.Status = pb.Status_ServiceCanRestart
+	sid := req.KeepLockTableBind.ServiceID
+	resp.KeepLockTableBind.OK = l.KeepLockTableBind(sid)
+	l.inactiveMu.RLock()
+	retired := l.retiredEpoch[sid]
+	resp.KeepLockTableBind.RetiredEpoch = retired.epoch
+	resp.KeepLockTableBind.BindRetired = retired.bindRetiredEpoch != 0
+	resp.KeepLockTableBind.BindRetiredEpoch = retired.bindRetiredEpoch
+	l.inactiveMu.RUnlock()
+	if req.KeepLockTableBind.RenewOnly || !resp.KeepLockTableBind.OK {
 		writeResponse(l.logger, cancel, resp, nil, cs)
 		return
 	}
@@ -1420,6 +1593,11 @@ func (l *lockTableAllocator) handleCheckOrphan(
 	req *pb.Request,
 	resp *pb.Response,
 	cs morpc.ClientSession) {
+	if req.CheckOrphan.RecoveryBind != nil {
+		resp.CheckOrphan = l.fenceRetiredSource(ctx, req.CheckOrphan)
+		writeResponse(l.logger, cancel, resp, nil, cs)
+		return
+	}
 	l.ctlMu.RLock()
 	defer l.ctlMu.RUnlock()
 	c := l.getCtl(req.CheckOrphan.ServiceID)
@@ -1552,12 +1730,33 @@ type commitCtl struct {
 	recoveryEpoch    uint64
 	persistentFences []persistentCommitFence
 	states           map[string]commitState
+	// Materialized only when orphan recovery needs this registration.
+	indexedThrough uint64
+	retiredBinds   map[commitBindKey]uint64
 }
 
 type commitState struct {
 	state      ctlState
 	inflight   uint32
 	generation uint64
+	// binds records every remote bind covered by admitted Commit requests.
+	// Retain the references until all requests for this transaction finish
+	// because FinishCommit does not identify the bind set for each request.
+	binds []commitBindKey
+}
+
+// Each controller belongs to one allocator and source. Within an allocator,
+// (group, table, version) identifies the grant: a rebind always increments
+// version, even for the same owner. Do not retain RPC strings in this index.
+type commitBindKey struct {
+	group       uint32
+	table       uint64
+	version     uint64
+	sourceEpoch uint64
+}
+
+func commitKey(b pb.LockTable) commitBindKey {
+	return commitBindKey{b.Group, b.Table, b.Version, b.SourceEpoch}
 }
 
 type commitFence struct {
@@ -1580,6 +1779,14 @@ func (c *commitCtl) beginCommit(
 	txnID string,
 	commitMetas ...CommitRequestMeta,
 ) ctlState {
+	return c.beginCommitWithBindKeys(txnID, nil, commitMetas...)
+}
+
+func (c *commitCtl) beginCommitWithBindKeys(
+	txnID string,
+	binds []commitBindKey,
+	commitMetas ...CommitRequestMeta,
+) ctlState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureStatesLocked()
@@ -1588,7 +1795,7 @@ func (c *commitCtl) beginCommit(
 	if len(commitMetas) > 0 {
 		commitMeta = commitMetas[0]
 	}
-	if c.hasPersistentFenceLocked(time.Now().UnixNano(), commitMeta.Sequence) {
+	if len(c.persistentFences) != 0 && c.hasPersistentFenceLocked(time.Now().UnixNano(), commitMeta.Sequence) {
 		return cannotCommitState
 	}
 
@@ -1602,9 +1809,72 @@ func (c *commitCtl) beginCommit(
 	if state.inflight < math.MaxUint32 {
 		state.inflight++
 	}
+	if len(binds) > 0 {
+		// Only a still-live registration whose disconnect marker expired
+		// can admit the same epoch again. Valid checks every remote bind
+		// against the same registration.
+		if binds[0].sourceEpoch <= c.indexedThrough {
+			c.indexedThrough = 0
+			c.retiredBinds = nil
+		}
+		if len(state.binds) == 0 {
+			state.binds = binds
+		} else {
+			state.binds = append(state.binds, binds...)
+		}
+	}
 	state.generation = c.nextGenerationLocked()
 	c.states[txnID] = state
 	return committingState
+}
+
+func commitBindKeysForService(serviceID string, binds []pb.LockTable) []commitBindKey {
+	remoteCount := 0
+	for i := range binds {
+		if binds[i].ServiceID != serviceID && binds[i].SourceEpoch != 0 && binds[i].AllocatorID != "" {
+			remoteCount++
+		}
+	}
+	if remoteCount == 0 {
+		return nil
+	}
+	keys := make([]commitBindKey, 0, remoteCount)
+	for i := range binds {
+		bind := binds[i]
+		if bind.ServiceID == serviceID || bind.SourceEpoch == 0 || bind.AllocatorID == "" {
+			continue
+		}
+		keys = append(keys, commitKey(bind))
+	}
+	return keys
+}
+
+// Retirement and Valid are serialized. While a retirement is in force,
+// no subsequent admission can add a bind at or below its epoch.
+// Build the reverse index once on demand, then only FinishCommit can shrink
+// it. A nil bind asks whether a whole-holder release must wait.
+func (c *commitCtl) hasRetiredCommit(retired uint64, bind *pb.LockTable) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.indexedThrough != retired {
+		c.indexedThrough = retired
+		c.retiredBinds = nil
+		for _, state := range c.states {
+			for _, key := range state.binds {
+				if key.sourceEpoch > retired {
+					continue
+				}
+				if c.retiredBinds == nil {
+					c.retiredBinds = make(map[commitBindKey]uint64)
+				}
+				c.retiredBinds[key]++
+			}
+		}
+	}
+	if bind == nil {
+		return len(c.retiredBinds) != 0
+	}
+	return c.retiredBinds[commitKey(*bind)] != 0
 }
 
 func (c *commitCtl) finishCommit(txnID string) bool {
@@ -1617,6 +1887,7 @@ func (c *commitCtl) finishCommit(txnID string) bool {
 	}
 	state.inflight--
 	if state.inflight == 0 {
+		c.releaseCommitBindsLocked(state)
 		delete(c.states, txnID)
 		return true
 	}
@@ -1697,7 +1968,27 @@ func (c *commitCtl) clean(
 		if state.state == cannotCommitState {
 			logCleanCannotCommitTxn(logger, txnID, int(state.state))
 		}
+		c.releaseCommitBindsLocked(state)
 		delete(c.states, txnID)
+	}
+}
+
+func (c *commitCtl) releaseCommitBindsLocked(state commitState) {
+	if len(c.retiredBinds) == 0 {
+		return
+	}
+	for _, key := range state.binds {
+		switch n := c.retiredBinds[key]; n {
+		case 0:
+			continue
+		case 1:
+			delete(c.retiredBinds, key)
+		default:
+			c.retiredBinds[key] = n - 1
+		}
+	}
+	if len(c.retiredBinds) == 0 {
+		c.retiredBinds = nil
 	}
 }
 

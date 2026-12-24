@@ -2350,7 +2350,7 @@ func TestRemoteLockTransactionRejectionsReachCaller(t *testing.T) {
 		t,
 		[]string{"source", "owner"},
 		10*time.Second,
-		func(_ *lockTableAllocator, services []*service) {
+		func(alloc *lockTableAllocator, services []*service) {
 			source, owner := services[0], services[1]
 			ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
 			defer cancel()
@@ -2379,7 +2379,10 @@ func TestRemoteLockTransactionRejectionsReachCaller(t *testing.T) {
 
 			remote := mustAddTestLockWithBackendRetry(t, ctx, source, tableID, remoteTxn, [][]byte{remoteRow}, pb.Granularity_Row)
 			defer unlock(source, remoteTxn, remoteRow)
-			require.Equal(t, bound.LockedOn, remote.LockedOn)
+			expected := bound.LockedOn
+			expected.SourceEpoch = alloc.getServiceBinds(source.serviceID).sourceEpoch
+			require.NotZero(t, expected.SourceEpoch)
+			require.Equal(t, expected, remote.LockedOn)
 
 			// Deliver the same abort notification sent by the deadlock detector
 			// before each victim's next lock request reaches the owner.
