@@ -3180,10 +3180,11 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	// ordinary type is propagated separately, before folding can erase the
 	// operands. Comparisons and explicit decimal casts own their conversion.
 	// FLOOR, CEIL, ROUND and TRUNCATE apply their own rounding, so they also
-	// consume the working quotient and only cap the displayed scale.
+	// consume the working quotient and only cap the displayed scale. SIGN maps
+	// the working value to an integer and must not see a displayed zero.
 	switch name {
 	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs",
-		"floor", "ceil", "ceiling", "round", "truncate":
+		"floor", "ceil", "ceiling", "round", "truncate", "sign":
 		if !b.division.consume && !b.division.project {
 			b.division.project = true
 			defer func() { b.division = divisionContext{} }()
