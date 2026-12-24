@@ -2994,7 +2994,8 @@ func TestBlockDataReadWithFilterPublishesSelection(t *testing.T) {
 // An exact-filter read publishes the block's physical rows with a selection
 // only when its consumer accepts one and the kept rows are dense; deleted
 // rows are simply not selected. Otherwise it compacts the kept rows. A column
-// the consumer does not read is left empty either way.
+// the consumer does not read is left empty either way. A filter for whole blocks
+// leaves a block with deleted rows to the ordinary read.
 func TestBlockDataReadExactFilterKeepsDenseSelection(t *testing.T) {
 	ctx := context.Background()
 	fs := testutil.NewSharedFS()
@@ -3026,12 +3027,16 @@ func TestBlockDataReadExactFilterKeepsDenseSelection(t *testing.T) {
 		publish bool
 		deleted []uint64
 		keep    bool
+		whole   bool
 	}{
-		{"dense", objectio.ExactScanNE, true, nil, true},
-		{"sparse", objectio.ExactScanLT, true, nil, false},
-		{"dense without a selecting consumer", objectio.ExactScanNE, false, nil, false},
-		{"dense with deletes", objectio.ExactScanNE, true, []uint64{3}, true},
-		{"every row", objectio.ExactScanNE, true, nil, true},
+		{"dense", objectio.ExactScanNE, true, nil, true, false},
+		{"sparse", objectio.ExactScanLT, true, nil, false, false},
+		{"dense without a selecting consumer", objectio.ExactScanNE, false, nil, false, false},
+		{"dense with deletes", objectio.ExactScanNE, true, []uint64{3}, true, false},
+		{"every row", objectio.ExactScanNE, true, nil, true, false},
+		{"whole blocks", objectio.ExactScanNE, true, nil, true, true},
+		{"whole blocks, sparse", objectio.ExactScanLT, true, nil, false, true},
+		{"whole blocks with deletes", objectio.ExactScanNE, true, []uint64{3}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bound := uint64(5)
@@ -3067,14 +3072,32 @@ func TestBlockDataReadExactFilterKeepsDenseSelection(t *testing.T) {
 					t.Fatal("an exact read must not call Apply")
 					return engine.ReaderFilterResult{}, nil
 				},
+				ExactWholeBlocks: tc.whole,
+			}
+			ordinary := tc.whole && tc.deleted != nil
+			selected := false
+			if tc.whole {
+				request.Select = func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
+					selected = true
+					var res engine.ReaderFilterResult
+					for i, v := range vector.MustFixedColNoTypeCheck[int32](bat.Vecs[0]) {
+						if uint64(v) != bound {
+							res.Sels = append(res.Sels, int64(i))
+						}
+					}
+					return res, nil
+				}
 			}
 			_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: tc.deleted}, []uint16{0, 1, 2}, colTypes, -1,
 				timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-keep-selection",
 				output, cacheBat, queryMP, fs, []int{0, 1, 2}, request)
 			require.NoError(t, err)
+			require.Equal(t, ordinary, selected, "the ordinary read runs the selection callback")
 			require.Equal(t, len(want), output.RowCount())
 			require.Equal(t, tc.keep && len(want) < rows, output.HasSelection())
-			require.Zero(t, output.Vecs[2].Length(), "an unused column is not materialized")
+			if !ordinary {
+				require.Zero(t, output.Vecs[2].Length(), "an unused column is not materialized")
+			}
 			var got []int32
 			var gotWide []int64
 			if tc.keep {

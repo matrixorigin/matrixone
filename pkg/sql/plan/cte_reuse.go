@@ -1369,7 +1369,7 @@ func (builder *QueryBuilder) proveCTEConsumerDrainRequirements(
 					if node.IsRightJoin || len(node.Children) != 2 ||
 						path.childID != node.Children[1] ||
 						builder.joinInputContainsCTEHashBuildScan(node.Children[0], make(map[int32]bool)) ||
-						!builder.cteMarkJoinBecomesHashSemi(path.nodeID, parents) {
+						!builder.cteMarkJoinBuildsRight(path.nodeID, parents) {
 						continue
 					}
 					if requiredChild, exists := requiredBuildChildByJoin[path.nodeID]; exists && requiredChild != path.childID {
@@ -1526,6 +1526,75 @@ func cteLimitIsPositive(limit *planpb.Expr) bool {
 	}
 	value, ok := literal.Value.(*planpb.Literal_U64Val)
 	return ok && value.U64Val > 0
+}
+
+// cteMarkJoinBuildsRight proves that a MARK join reads its whole right input
+// before its first probe row, so a CTE reader there is drained as a hash build.
+// A positive marker filter that turns it into a hash SEMI join qualifies. So
+// does a MARK join that no filter can turn into a SEMI or ANTI join, such as
+// EXISTS used as a value (CASE WHEN EXISTS (...)): hash MARK and loop joins both
+// build on their whole right input first. The rewrite that plans such an EXISTS
+// as a LEFT join instead needs a table scan on the right, which a shared CTE
+// reader is not.
+func (builder *QueryBuilder) cteMarkJoinBuildsRight(
+	nodeID int32,
+	parents map[int32][]int32,
+) bool {
+	if builder.cteMarkJoinBecomesHashSemi(nodeID, parents) {
+		return true
+	}
+	node := builder.qry.Nodes[nodeID]
+	if node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_MARK ||
+		len(node.Children) != 2 || len(node.BindingTags) != 1 {
+		return false
+	}
+	return !builder.cteMarkMayBecomeFilterJoin(nodeID, parents)
+}
+
+// cteMarkMayBecomeFilterJoin reports whether a filter or join condition above
+// the MARK join reads its marker, directly or through a projection or grouping
+// key of it:
+// filter pushdown may then turn the MARK join into a SEMI or ANTI join, whose
+// build side and plan shape this proof does not cover. Aggregates and other
+// value uses keep it a MARK join.
+func (builder *QueryBuilder) cteMarkMayBecomeFilterJoin(
+	nodeID int32,
+	parents map[int32][]int32,
+) bool {
+	tracked := map[int32]bool{builder.qry.Nodes[nodeID].BindingTags[0]: true}
+	reads := func(exprs []*planpb.Expr) bool {
+		for _, expr := range exprs {
+			for tag := range tracked {
+				if containsTag(expr, tag) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	seen := make(map[int32]bool)
+	queue := append([]int32(nil), parents[nodeID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		node := builder.qry.Nodes[id]
+		if reads(node.FilterList) || reads(node.OnList) {
+			return true
+		}
+		// A projection or grouping key of the marker can carry a later filter
+		// down to it again.
+		if reads(node.ProjectList) || reads(node.GroupBy) {
+			for _, tag := range node.BindingTags {
+				tracked[tag] = true
+			}
+		}
+		queue = append(queue, parents[id]...)
+	}
+	return false
 }
 
 // cteMarkJoinBecomesHashSemi recognizes the binder shape for a positive
@@ -1969,7 +2038,7 @@ func (builder *QueryBuilder) cteMarkedHashBuildBoundary(
 		return !node.IsRightJoin && childID == node.Children[1] && builder.IsEquiJoin(node)
 	case planpb.Node_MARK:
 		return !node.IsRightJoin && childID == node.Children[1] &&
-			builder.cteMarkJoinBecomesHashSemi(nodeID, parents)
+			builder.cteMarkJoinBuildsRight(nodeID, parents)
 	default:
 		return false
 	}

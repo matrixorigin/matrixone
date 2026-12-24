@@ -190,6 +190,9 @@ const (
 	ErrNoDefaultForField      uint16 = 20356
 	ErrDefaultAsValGenerated  uint16 = 20358
 
+	ErrParseErrorInDigestFn            uint16 = 20372
+	ErrUndisclosedParseErrorInDigestFn uint16 = 20373
+
 	// Match the 4.2-dev codes without changing legacy ErrInvalidTypeForJSON callers.
 	ErrInvalidJSONTextInParam  uint16 = 20366
 	ErrInvalidTypeForJSONParam uint16 = 20368
@@ -643,6 +646,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUserLockWrongName:                   {ER_USER_LOCK_WRONG_NAME, []string{"42000"}, "Incorrect user-level lock name '%-.192s'."},
 	ErrNoDefaultForField:                   {ER_NO_DEFAULT_FOR_FIELD, []string{MySQLDefaultSqlState}, "Field '%-.192s' doesn't have a default value"},
 	ErrDefaultAsValGenerated:               {ER_DEFAULT_AS_VAL_GENERATED, []string{MySQLDefaultSqlState}, "DEFAULT function cannot be used with default value expressions"},
+	ErrParseErrorInDigestFn:                {ER_PARSE_ERROR_IN_DIGEST_FN, []string{MySQLDefaultSqlState}, "Could not parse argument to digest function: \"%s\"."},
+	ErrUndisclosedParseErrorInDigestFn:     {ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN, []string{MySQLDefaultSqlState}, "Could not parse argument to digest function."},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -2248,6 +2253,14 @@ func NewNoDefaultForField(ctx context.Context, field string) *Error {
 
 func NewDefaultAsValGenerated(ctx context.Context) *Error {
 	return newError(ctx, ErrDefaultAsValGenerated)
+}
+
+func NewParseErrorInDigestFn(ctx context.Context, msg string) *Error {
+	return newError(ctx, ErrParseErrorInDigestFn, msg)
+}
+
+func NewUndisclosedParseErrorInDigestFn(ctx context.Context) *Error {
+	return newError(ctx, ErrUndisclosedParseErrorInDigestFn)
 }
 
 var contextFunc atomic.Value
