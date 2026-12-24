@@ -1438,7 +1438,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 		}, nil
 	}
 
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return nil, err
 	}

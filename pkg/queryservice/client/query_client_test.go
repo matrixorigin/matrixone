@@ -40,6 +40,11 @@ func TestMongoDBClientRetireRequiresProtocolVersion5(t *testing.T) {
 	assert.Equal(t, defines.MORPCVersion5, methodVersions[query.CmdMethod_MongoDBClientRetire])
 }
 
+func TestVectorIndexFreshnessControlUsesCurrentProtocol(t *testing.T) {
+	assert.Equal(t, defines.MORPCVersion14, defines.MORPCLatestVersion)
+	assert.Equal(t, defines.MORPCMinVersion, methodVersions[query.CmdMethod_SetVectorIndexFreshnessInterval])
+}
+
 func TestNewCacheClient(t *testing.T) {
 	ct := testCreateQueryClient(t)
 	assert.NotNil(t, ct)

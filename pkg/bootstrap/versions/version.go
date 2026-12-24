@@ -73,6 +73,40 @@ func AddVersion(
 	return nil
 }
 
+// GetStartupVersions reads the latest attempt and the highest completed
+// catalog from one snapshot. A newer Created row can survive an interrupted
+// upgrade. Creation time orders attempts, not compatibility.
+func GetStartupVersions(txn executor.TxnExecutor) (latest, ready Version, err error) {
+	sql := fmt.Sprintf("select version, version_offset, state from %s order by create_at desc", catalog.MOVersionTable)
+	res, err := txn.Exec(sql, executor.StatementOption{})
+	if err != nil {
+		return Version{}, Version{}, err
+	}
+	defer res.Close()
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			v := versionAt(cols, i)
+			if latest.Version == "" {
+				latest = v
+			}
+			if v.IsReady() && (!ready.IsReady() || Compare(v.Version, ready.Version) > 0 ||
+				(v.Version == ready.Version && v.VersionOffset > ready.VersionOffset)) {
+				ready = v
+			}
+		}
+		return true
+	})
+	return latest, ready, nil
+}
+
+func versionAt(cols []*vector.Vector, row int) Version {
+	return Version{
+		Version:       cols[0].GetStringAt(row),
+		VersionOffset: vector.GetFixedAtWithTypeCheck[uint32](cols[1], row),
+		State:         vector.GetFixedAtWithTypeCheck[int32](cols[2], row),
+	}
+}
+
 func GetLatestVersion(txn executor.TxnExecutor) (Version, error) {
 	sql := fmt.Sprintf(`select version, version_offset, state from %s order by create_at desc limit 1`, catalog.MOVersionTable)
 	res, err := txn.Exec(sql, executor.StatementOption{})
@@ -83,9 +117,7 @@ func GetLatestVersion(txn executor.TxnExecutor) (Version, error) {
 
 	var version Version
 	loaded, rows := readSingleRow(res, func(cols []*vector.Vector) {
-		version.Version = cols[0].GetStringAt(0)
-		version.VersionOffset = vector.GetFixedAtWithTypeCheck[uint32](cols[1], 0)
-		version.State = vector.GetFixedAtWithTypeCheck[int32](cols[2], 0)
+		version = versionAt(cols, 0)
 	})
 	if rows > 1 {
 		return Version{}, moerr.NewInternalErrorNoCtx(fmt.Sprintf("unexpected rows count: %d", rows))

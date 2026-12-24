@@ -733,6 +733,7 @@ func preserveChecksForCreateLike(ctx context.Context, target, source *TableDef) 
 		target.Checks = append(target.Checks, &plan.CheckDef{
 			Name: check.Name, Check: bound, OriginSql: check.OriginSql,
 		})
+		target.SetCheckEnforced(check.Name, source.CheckEnforced(check.Name))
 	}
 	return nil
 }
@@ -741,7 +742,7 @@ func bindLegacyChecks(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
 	sqlMode string,
-) ([]*plan.CheckDef, bool, error) {
+) (*plan.TableDef, bool, error) {
 	stmt, err := parsers.ParseOneWithSQLMode(
 		ctx.GetContext(),
 		dialect.MYSQL,
@@ -774,13 +775,7 @@ func bindLegacyChecks(
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if !typedDef.Enforced {
-				return nil, true, moerr.NewNotSupported(
-					ctx.GetContext(),
-					"NOT ENFORCED CHECK constraints",
-				)
-			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -800,19 +795,13 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if !check.Enforced {
-					return nil, true, moerr.NewNotSupported(
-						ctx.GetContext(),
-						"NOT ENFORCED CHECK constraints",
-					)
-				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, nil); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
 					return nil, true, err
 				}
 			}
 		}
 	}
-	return scratch.Checks, true, nil
+	return scratch, true, nil
 }
 
 // A CHECK clause starts with a keyword followed by a parenthesized
@@ -875,6 +864,7 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 	}
 
 	var canonicalChecks []*plan.CheckDef
+	var notEnforced []string
 	var firstParseErr error
 	var firstBindErr error
 	parsedModes := 0
@@ -894,9 +884,16 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 			}
 			continue
 		}
+		var currentChecks []*plan.CheckDef
+		var currentNotEnforced []string
+		if checks != nil {
+			currentChecks = checks.GetChecks()
+			currentNotEnforced = checks.NotEnforcedChecks()
+		}
 		if successfulModes == 0 {
-			canonicalChecks = checks
-		} else if !equalCheckDefs(canonicalChecks, checks) {
+			canonicalChecks = currentChecks
+			notEnforced = currentNotEnforced
+		} else if !equalCheckDefs(canonicalChecks, currentChecks) || !slices.Equal(notEnforced, currentNotEnforced) {
 			return moerr.NewInvalidInput(
 				ctx.GetContext(),
 				"cannot recover legacy CHECK constraints with ambiguous SQL mode",
@@ -913,6 +910,9 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 		)
 	case successfulModes > 0:
 		tableDef.Checks = canonicalChecks
+		for _, name := range notEnforced {
+			tableDef.SetCheckEnforced(name, false)
+		}
 	case parsedModes > 0:
 		return firstBindErr
 	default:
@@ -934,6 +934,13 @@ func tableDefForSchemaReplay(ctx CompilerContext, tableDef *plan.TableDef) (*pla
 		return nil, err
 	}
 	return &source, nil
+}
+
+func validateTableComment(ctx context.Context, tableName, comment string) error {
+	if getNumOfCharacters(comment) > maxLengthOfTableComment {
+		return moerr.NewInvalidInputf(ctx, "comment for field '%s' is too long", tableName)
+	}
+	return nil
 }
 
 func buildCreateTable(
@@ -1008,12 +1015,21 @@ func buildCreateTable(
 		// CLONE also drives snapshot restore and must retain the original names.
 		if cloneStmt == nil && len(tableDef.Checks) > 0 {
 			cloned := *tableDef
+			// CHECK names are regenerated for a LIKE target. Re-key the
+			// enforcement exceptions with the regenerated names so the state
+			// follows the constraint instead of the source spelling.
+			cloned.Props = slices.DeleteFunc(slices.Clone(tableDef.Props), func(prop *plan.PropertyDef) bool {
+				return prop != nil && prop.GetKey() == "mo_check_not_enforced"
+			})
 			cloned.Checks = make([]*plan.CheckDef, len(tableDef.Checks))
 			for i, check := range tableDef.Checks {
 				if check != nil {
 					copyCheck := *check
 					copyCheck.Name = fmt.Sprintf("%s_chk_%d", newTable.ObjectName, i+1)
 					cloned.Checks[i] = &copyCheck
+					if !tableDef.CheckEnforced(check.Name) {
+						cloned.SetCheckEnforced(copyCheck.Name, false)
+					}
 				}
 			}
 			tableDef = &cloned
@@ -1158,8 +1174,8 @@ func buildCreateTable(
 			})
 		// todo confirm: option data store like this?
 		case *tree.TableOptionComment:
-			if getNumOfCharacters(opt.Comment) > maxLengthOfTableComment {
-				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "comment for field '%s' is too long", createTable.TableDef.Name)
+			if err := validateTableComment(ctx.GetContext(), createTable.TableDef.Name, opt.Comment); err != nil {
+				return nil, err
 			}
 
 			properties := []*plan.Property{
@@ -1177,7 +1193,7 @@ func buildCreateTable(
 			})
 		case *tree.TableOptionAutoIncrement:
 			if opt.Value != 0 {
-				createTable.TableDef.AutoIncrOffset = opt.Value - 1
+				createTable.TableDef.AutoIncrOffset = autoIncrementValueToOffset(opt.Value)
 			}
 
 		// these table options is not support in plan
@@ -1487,6 +1503,39 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding, EnumCollation: source.EnumCollation}, nil
 }
 
+// MySQL BOOL and BOOLEAN declarations are signed TINYINT(1) aliases.
+// Resolve at the column DDL boundary only. Boolean expressions and existing
+// catalog types must keep their native representation.
+func mysqlBooleanColumn(ctx CompilerContext, col *tree.ColumnTableDef) (Type, bool) {
+	decl, ok := col.Type.(*tree.T)
+	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_BOOL) {
+		return Type{}, false
+	}
+	name := decl.InternalType.FamilyString
+	if !strings.EqualFold(name, "bool") && !strings.EqualFold(name, "boolean") {
+		return Type{}, false
+	}
+	mode, ok := ctx.(interface{ MySQLDDLCompat() bool })
+	if !ok || !mode.MySQLDDLCompat() {
+		return Type{}, false
+	}
+	// Generated expressions retain their native output type so that SHOW
+	// replay and ALTER COPY can rebind inherited boolean predicates.
+	for _, attr := range col.Attributes {
+		if _, generated := attr.(*tree.AttributeGeneratedAlways); generated {
+			return Type{}, false
+		}
+	}
+	if defines.IsInternalExecutor(ctx.GetContext()) {
+		return Type{}, false
+	}
+	proc := ctx.GetProcess()
+	if proc == nil || proc.Base == nil || proc.GetSessionInfo().MatrixOneNativeMode {
+		return Type{}, false
+	}
+	return Type{Id: int32(types.T_int8), Width: 1, Scale: -1}, true
+}
+
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
@@ -1523,6 +1572,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	for _, item := range stmt.Defs {
 		if def, ok := item.(*tree.ColumnTableDef); ok {
 			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
+			if alias, ok := mysqlBooleanColumn(ctx, def); ok {
+				cType = alias
+			}
 			if err != nil {
 				return err
 			}
@@ -1994,12 +2046,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	for _, check := range pendingChecks {
-		if !check.enforced {
-			return moerr.NewNotSupported(
-				ctx.GetContext(),
-				"NOT ENFORCED CHECK constraints",
-			)
-		}
 		columnPos := -1
 		if check.columnName != "" {
 			columnPos = slices.IndexFunc(
@@ -2014,7 +2060,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				)
 			}
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced); err != nil {
 			return err
 		}
 	}
@@ -2203,6 +2249,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
 		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, ctx)
+		if err == nil {
+			err = markUnicodeCIIndexes(stmt, createTable)
+		}
 		if err != nil {
 			return err
 		}
@@ -2272,6 +2321,7 @@ func appendCheckDef(
 	astExpr tree.Expr,
 	columnPos int,
 	inherited map[string]tree.InheritedSchemaExpr,
+	enforced bool,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -2312,6 +2362,9 @@ func appendCheckDef(
 		Check:     checkExpr,
 		OriginSql: originSQL,
 	})
+	if !enforced {
+		tableDef.SetCheckEnforced(name, false)
+	}
 	return nil
 }
 
@@ -4496,6 +4549,17 @@ func formatTreeNode(opt tree.NodeFormatter) string {
 	return ft.String()
 }
 
+func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name string) bool {
+	final := false
+	for _, option := range options[start:] {
+		check, ok := option.(*tree.AlterOptionAlterCheck)
+		if ok && sqlcompat.EqualFold(string(check.Name), name) {
+			final = check.Enforce
+		}
+	}
+	return final
+}
+
 func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
@@ -4984,12 +5048,8 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			}
 
 		case *tree.TableOptionComment:
-			if getNumOfCharacters(opt.Comment) > maxLengthOfTableComment {
-				return nil, moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"comment for field '%s' is too long",
-					alterTable.TableDef.Name,
-				)
+			if err := validateTableComment(ctx.GetContext(), alterTable.TableDef.Name, opt.Comment); err != nil {
+				return nil, err
 			}
 			alterTable.Actions[i] = &plan.AlterTable_Action{
 				Action: &plan.AlterTable_Action_AlterComment{
@@ -5027,6 +5087,34 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			if !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls, getSqlForRenameTable(databaseName, oldName, newName)...)
 			}
+		case *tree.AlterOptionAlterCheck:
+			name, err := resolveCheckName(ctx.GetContext(), tableDef, opt)
+			if err != nil {
+				return nil, err
+			}
+			if finalAlterCheckEnforcement(stmt.Options, i, string(opt.Name)) {
+				// An already-enforced CHECK is a metadata no-op. A genuine
+				// NOT ENFORCED -> ENFORCED transition stays INPLACE and is
+				// validated by the executor before its metadata is published.
+				if tableDef.CheckEnforced(name) {
+					continue
+				}
+				if alterTable.CopyTableDef == nil {
+					alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
+				}
+				alterTable.CopyTableDef.SetCheckEnforced(name, true)
+				continue
+			}
+			alterTable.Actions[i] = &plan.AlterTable_Action{
+				Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: name},
+			}
+		case *tree.TableOptionAutoIncrement:
+			if tableHasAutoIncrementColumn(tableDef) {
+				if err := validateAlterAutoIncrementValue(ctx.GetContext(), tableDef, opt.Value); err != nil {
+					return nil, err
+				}
+				alterTable.Actions[i] = alterAutoIncrementAction(opt.Value)
+			}
 		case *tree.AlterOptionAlgorithm:
 			// algorithm hint already consumed by ResolveAlterTableAlgorithm
 			alterTable.Actions[i] = nil
@@ -5034,7 +5122,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			// lock already validated by resolveAndValidateLock
 			alterTable.Actions[i] = nil
 
-		case *tree.AlterOptionAlterCheck, *tree.TableOptionCharset:
+		case *tree.TableOptionCharset:
 			continue
 
 		case *tree.AlterTableModifyColumnClause:
@@ -5153,6 +5241,13 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 	}
 
 	if alterTable.CopyTableDef != nil {
+		// Disable actions also belong to the final replacement definition,
+		// including those preceding the clause that created it.
+		for _, action := range alterTable.Actions {
+			if name := action.GetDisableCheck(); name != "" {
+				alterTable.CopyTableDef.SetCheckEnforced(name, false)
+			}
+		}
 		if refreshCreateSQL {
 			if err := refreshInplaceCreateSQL(ctx, ref, alterTable, columnCollations, tableDefault); err != nil {
 				return nil, err
@@ -5208,6 +5303,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		return nil, err
 	}
 
+	// Hints have no executable action. A nil element in the repeated
+	// protobuf field would make a plan with ALGORITHM=INPLACE unmarshalable.
+	alterTable.Actions = slices.DeleteFunc(alterTable.Actions, func(action *plan.AlterTable_Action) bool {
+		return action == nil
+	})
 	alterTable.DetectSqls = detectSqls
 	alterTable.UpdateFkSqls = updateSqls
 	return &Plan{

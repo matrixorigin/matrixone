@@ -953,9 +953,38 @@ func isBitwiseBinaryOp(op tree.BinaryOp) bool {
 	}
 }
 
+// Emulated prepared statements send quoted parameters as SQL literals.
+// Only consume complete decimal strings here. Prefix conversions need warning
+// handling and nonliteral VARCHAR operands retain their existing overload.
+func quotedDecimalOperand(expr tree.Expr) (*Expr, bool) {
+	n, ok := expr.(*tree.NumVal)
+	if !ok || n.ValType != tree.P_char {
+		return nil, false
+	}
+	value := strings.TrimSpace(n.String())
+	for _, c := range value {
+		if (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' {
+			return nil, false
+		}
+	}
+	f, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return nil, false
+	}
+	return makePlan2Float64ConstExprWithType(f), true
+}
+
 func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
+		if left, ok := quotedDecimalOperand(astExpr.Left); ok {
+			if right, ok := quotedDecimalOperand(astExpr.Right); ok && b.builder != nil && b.builder.queryPublication == nil {
+				proc := b.builder.compCtx.GetProcess()
+				if proc != nil && proc.Base != nil && !proc.GetSessionInfo().MatrixOneNativeMode {
+					return b.bindFunction("+", []*Expr{left, right})
+				}
+			}
+		}
 		return b.bindFuncExprImplByAstExpr("+", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.MINUS:
 		return b.bindFuncExprImplByAstExpr("-", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
@@ -2732,6 +2761,21 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
+	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
+	// would turn it into text before overload selection.
+	if strings.EqualFold(funcName, "format") {
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		case *ReplaceValueBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		}
+	}
 	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
 	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
@@ -2794,6 +2838,21 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	if len(args) == 2 && (name == "=" || name == "<>" || name == "like") && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) && (b.unicodeCIColumn(args[0]) || b.unicodeCIColumn(args[1])) {
+		if name == "like" {
+			name = "_unicode_ci_like"
+		} else {
+			left, err := unicodeWeight(b.GetContext(), args[0])
+			if err != nil {
+				return nil, err
+			}
+			right, err := unicodeWeight(b.GetContext(), args[1])
+			if err != nil {
+				return nil, err
+			}
+			args = []*Expr{left, right}
+		}
+	}
 	var expression *plan.Expr
 	var domain queryPublicationIntegerDomain
 	var err error
@@ -4673,6 +4732,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}
 	if legacyEpoch {
 		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if name == "format" && ctx.Value(legacyFormatBindingKey{}) != nil && (len(argsType) == 2 || len(argsType) == 3) {
+		// ALTER may rebind an unchanged schema expression against new
+		// column types. Keep the evaluator that produced its stored keys.
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, int32(len(argsType)-2))
 	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {

@@ -28,15 +28,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -859,7 +864,6 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			bat.SetRowCount(2)
 			oldest := timestamp.Timestamp{PhysicalTime: 10}
 			gomock.InOrder(
-				incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(0), op, "id").Return(oldest, nil),
 				incr.EXPECT().InsertValues(gomock.Any(), uint64(42), uint32(0), op, gomock.Any(), 2, int64(2)).
 					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
 						// The batch uses the last ID of the old range and the first
@@ -867,7 +871,7 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 						cols[0].CleanOnlyData()
 						require.NoError(t, vector.AppendFixed(cols[0], int64(99), false, proc.Mp()))
 						require.NoError(t, vector.AppendFixed(cols[0], int64(100), false, proc.Mp()))
-						return incrservice.GeneratedIDs{First: 99, Last: 100}, nil
+						return incrservice.GeneratedIDs{First: 99, Last: 100, AllocationTimestamps: map[int]timestamp.Timestamp{0: oldest}}, nil
 					}),
 				rel.EXPECT().PrimaryKeysMayBeUpserted(gomock.Any(), types.TimestampToTS(oldest), types.TimestampToTS(snapshot), bat, int32(0)).
 					DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, _ int32) (bool, error) {
@@ -975,13 +979,12 @@ func TestGenAutoIncrColHistoryProbes(t *testing.T) {
 				// After the first candidate the cache exposes a newer range.
 				allocated := timestamp.Timestamp{PhysicalTime: int64(10 + min(i, 1))}
 				gomock.InOrder(
-					incr.EXPECT().GetLastAllocateTS(ctx, uint64(42), uint32(3), op, "id").Return(allocated, nil),
 					incr.EXPECT().InsertValues(ctx, uint64(42), uint32(3), op, bat.Vecs[1:], 1, int64(1)).
 						DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
 							require.True(t, cols[0].AllNull())
 							vector.MustFixedColWithTypeCheck[int64](cols[0])[0] = candidate
 							cols[0].SetNulls(nil)
-							return incrservice.GeneratedIDs{First: uint64(candidate), Last: uint64(candidate)}, nil
+							return incrservice.GeneratedIDs{First: uint64(candidate), Last: uint64(candidate), AllocationTimestamps: map[int]timestamp.Timestamp{0: allocated}}, nil
 						}),
 					rel.EXPECT().PrimaryKeysMayBeUpserted(ctx, types.TimestampToTS(allocated), types.TimestampToTS(snapshot), bat, int32(1)).
 						DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, idx int32) (bool, error) {
@@ -1019,4 +1022,223 @@ func TestGenAutoIncrColHistoryProbes(t *testing.T) {
 			require.Equal(t, wantStatementID, proc.GetStatementLastInsertID())
 		})
 	}
+}
+
+// Retain the real logtail partition object timeline that triggers the
+// composite-key persisted-history bailout. A reservation after the last flush
+// excludes both the 64-object boundary and the 65-object retry case.
+func TestGenAutoIncrColDemandHistory(t *testing.T) {
+	for _, count := range []int{64, 65} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			workspace := mock_frontend.NewMockWorkspace(ctrl)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			incr := mock_frontend.NewMockAutoIncrementService(ctrl)
+			proc := testutil.NewProc(t)
+			proc.Base.TxnOperator = op
+			proc.Base.IncrService = incr
+			proc.Base.SessionInfo.StorageEngine = eng
+			state := logtailreplay.NewPartitionState("", false, 42, false)
+			for i := 1; i <= count; i++ {
+				var stats objectio.ObjectStats
+				require.NoError(t, objectio.SetObjectStatsObjectName(&stats, objectio.MockObjectName()))
+				require.NoError(t, objectio.SetObjectStatsSize(&stats, 1))
+				require.NoError(t, state.HandleObjectEntry(proc.Ctx, nil, objectio.ObjectEntry{ObjectStats: stats, CreateTime: types.BuildTS(int64(i), 0)}, false))
+			}
+			_, created := state.GetChangedObjsBetween(types.TS{}, types.MaxTs())
+			require.Len(t, created, count)
+			_, flushed := state.PKExistInMemBetween(types.TS{}, types.MaxTs(), nil)
+			require.True(t, flushed)
+
+			pre := &PreInsert{
+				SchemaName: "db", Attrs: []string{"id", "k"},
+				TableDef: &plan.TableDef{
+					Name: "t", TblId: 42,
+					Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_uint16), AutoIncr: true}}, {Name: "k", Typ: i64typ}},
+					Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"id", "k"}},
+				},
+			}
+			pre.ctr.tblId = 42
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(types.T_uint16.ToType())
+			bat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+			defer bat.Clean(proc.Mp())
+			snapshot := timestamp.Timestamp{PhysicalTime: 100}
+			op.EXPECT().GetWorkspace().Return(workspace).Times(2)
+			op.EXPECT().SnapshotTS().Return(snapshot).Times(2)
+			eng.EXPECT().Database(proc.Ctx, "db", op).Return(db, nil).Times(2)
+			db.EXPECT().Relation(proc.Ctx, "t", nil).Return(rel, nil).Times(2)
+			for i := 0; i < 2; i++ {
+				allocated := timestamp.Timestamp{PhysicalTime: int64(80 + i)}
+				candidate := uint16(count + 1 + i)
+				incr.EXPECT().InsertValues(proc.Ctx, uint64(42), uint32(0), op, bat.Vecs, 1, int64(0)).
+					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, vecs []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
+						vector.MustFixedColWithTypeCheck[uint16](vecs[0])[0] = candidate
+						vecs[0].SetNulls(nil)
+						return incrservice.GeneratedIDs{First: uint64(candidate), Last: uint64(candidate), AllocationTimestamps: map[int]timestamp.Timestamp{0: allocated}}, nil
+					})
+				rel.EXPECT().PrimaryKeysMayBeUpserted(proc.Ctx, types.TimestampToTS(allocated), types.TimestampToTS(snapshot), bat, int32(0)).
+					DoAndReturn(func(_ context.Context, from, to types.TS, _ *batch.Batch, _ int32) (bool, error) {
+						_, flushed := state.PKExistInMemBetween(from, to, nil)
+						require.False(t, flushed)
+						_, changes := state.GetChangedObjsBetween(from, types.MaxTs())
+						require.Empty(t, changes)
+						return false, nil
+					})
+				bat.Vecs[0].CleanOnlyData()
+				bat.Vecs[1].CleanOnlyData()
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], uint16(0), true, proc.Mp()))
+				require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(90001+i), false, proc.Mp()))
+				bat.SetRowCount(1)
+				require.NoError(t, genAutoIncrCol(bat, proc, pre))
+				require.Equal(t, candidate, vector.MustFixedColWithTypeCheck[uint16](bat.Vecs[0])[0])
+			}
+		})
+	}
+}
+
+func TestGenAutoIncrColWarmPeerRenameRebuildsCache(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, primaryKey := range []bool{false, true} {
+			for _, aba := range []bool{false, true} {
+				name := fmt.Sprintf("pk=%t/aba=%t", primaryKey, aba)
+				t.Run(name, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(
+						defines.AttachAccountId(t.Context(), catalog.System_Account),
+						10*time.Second,
+					)
+					defer cancel()
+
+					store := incrservice.NewMemStore()
+					// Keep the initial range warm without an in-flight refill at rename.
+					cfg := incrservice.Config{CountPerAllocate: 3, LowCapacity: 1}
+					cn1 := incrservice.NewIncrService("", store, cfg)
+					defer cn1.Close()
+					cn2 := incrservice.NewIncrService("", store, cfg)
+					defer cn2.Close()
+
+					const tableID = uint64(42)
+					makeTableDef := func(colName string, epoch uint32) *plan.TableDef {
+						def := &plan.TableDef{
+							Name:          "t",
+							TblId:         tableID,
+							AutoIncrEpoch: epoch,
+							Cols:          []*plan.ColDef{{ColId: 1, Name: colName, Typ: i32typ, Primary: primaryKey}},
+						}
+						if primaryKey {
+							def.Pkey = &plan.PrimaryKeyDef{PkeyColName: colName, Cols: []uint64{1}, Names: []string{colName}}
+						} else {
+							def.Cols = append(def.Cols, &plan.ColDef{
+								ColId:   2,
+								Name:    catalog.FakePrimaryKeyColName,
+								Typ:     plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+								Primary: true,
+								Hidden:  true,
+							})
+							def.Pkey = &plan.PrimaryKeyDef{
+								PkeyColName: catalog.FakePrimaryKeyColName,
+								Cols:        []uint64{2},
+								Names:       []string{catalog.FakePrimaryKeyColName},
+							}
+						}
+						return def
+					}
+					initialDef := makeTableDef("id", 0)
+					require.NoError(t, store.Create(
+						ctx, tableID, incrservice.GetAutoColumnFromDef(initialDef), nil))
+
+					runInsert := func(colName string, epoch uint32, wantID int64) {
+						ctrl := gomock.NewController(t)
+						defer ctrl.Finish()
+
+						op := mock_frontend.NewMockTxnOperator(ctrl)
+						op.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte(fmt.Sprintf("txn-%s-%d", colName, wantID))}).AnyTimes()
+
+						proc := testutil.NewProc(t)
+						proc.Ctx = ctx
+						proc.Base.TxnOperator = op
+						proc.Base.IncrService = cn2
+
+						tableDef := makeTableDef(colName, epoch)
+						attrs := []string{colName}
+						if !primaryKey {
+							attrs = append(attrs, catalog.FakePrimaryKeyColName)
+						}
+						if primaryKey {
+							workspace := mock_frontend.NewMockWorkspace(ctrl)
+							op.EXPECT().GetWorkspace().Return(workspace)
+							snapshot := timestamp.Timestamp{PhysicalTime: 500}
+							op.EXPECT().SnapshotTS().Return(snapshot)
+							eng := mock_frontend.NewMockEngine(ctrl)
+							db := mock_frontend.NewMockDatabase(ctrl)
+							rel := mock_frontend.NewMockRelation(ctrl)
+							eng.EXPECT().Database(gomock.Any(), "db", op).Return(db, nil)
+							db.EXPECT().Relation(gomock.Any(), "t", nil).Return(rel, nil)
+							rel.EXPECT().PrimaryKeysMayBeUpserted(
+								gomock.Any(), gomock.Any(), types.TimestampToTS(snapshot), gomock.Any(), int32(0),
+							).Return(false, nil)
+							proc.Base.SessionInfo.StorageEngine = eng
+						}
+
+						bat := batch.NewWithSize(len(attrs))
+						defer bat.Clean(proc.Mp())
+						bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+						require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(0), true, proc.Mp()))
+						if !primaryKey {
+							bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
+							require.NoError(t, vector.AppendFixed(bat.Vecs[1], uint64(0), true, proc.Mp()))
+						}
+						bat.SetRowCount(1)
+
+						pre := &PreInsert{
+							SchemaName:        "db",
+							Attrs:             attrs,
+							EstimatedRowCount: 1,
+							TableDef:          tableDef,
+						}
+						pre.ctr.tblId = tableID
+
+						require.NoError(t, genAutoIncrCol(bat, proc, pre))
+						require.Equal(t, []int64{wantID}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+						if !primaryKey {
+							require.Equal(t, []uint64{uint64(wantID)}, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[1]))
+						}
+					}
+
+					// Warm CN2 cache at epoch 7 with original column name "id".
+					runInsert("id", 7, 1)
+
+					// Peer CN1 renames the column and advances the catalog epoch without reloading CN2.
+					epoch := uint32(8)
+					rename := func(oldName, newName string) {
+						op, err := tc.New(ctx, timestamp.Timestamp{})
+						require.NoError(t, err)
+						defer op.Rollback(ctx)
+						require.NoError(t, incrservice.RenameColumn(
+							incrservice.WithAutoIncrementEpoch(ctx, epoch, op),
+							cn1, tableID, oldName, newName, 0, op,
+						))
+						require.NoError(t, op.Commit(ctx))
+						epoch++
+					}
+					rename("id", "id2")
+					target := "id2"
+					if aba {
+						rename("id2", "id")
+						target = "id"
+					}
+					epoch--
+
+					// The successor epoch must abandon IDs 2 and 3 in the warm range.
+					// Consume the rebuilt range and refill through the production preinsert path.
+					for id := int64(4); id <= 7; id++ {
+						runInsert(target, epoch, id)
+					}
+				})
+			}
+		}
+	})
 }

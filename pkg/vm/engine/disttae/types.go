@@ -448,8 +448,14 @@ type Transaction struct {
 	rollbackCount int
 	//current statement id
 	statementID int
+	// Statement-owned non-workspace state. Independent of txn.Lock so
+	// registrations and undo never acquire cache locks under txn.Lock.
+	statementRollbackMu   sync.Mutex
+	statementRollbackKeys map[any]struct{}
+	statementRollback     []func()
 	//offsets of the txn.writes for statements in a txn.
-	offsets []int
+	offsets    []int
+	savepoints []workspaceSavepoint
 
 	transfer struct {
 		lastTransferred types.TS
@@ -907,6 +913,30 @@ func (txn *Transaction) PPString() string {
 		stringifySlice(txn.transfer.statements, func(a any) string { return fmt.Sprintf("%+v", a) }))
 }
 
+// Capture under a separate lock to deduplicate concurrent operators without
+// nesting the workspace write lock with any of their cache locks.
+func (txn *Transaction) RegisterStatementRollback(key any, capture func() func()) {
+	txn.statementRollbackMu.Lock()
+	defer txn.statementRollbackMu.Unlock()
+	if txn.statementRollbackKeys == nil {
+		txn.statementRollbackKeys = make(map[any]struct{})
+	}
+	if _, exists := txn.statementRollbackKeys[key]; !exists {
+		undo := capture()
+		txn.statementRollbackKeys[key] = struct{}{}
+		txn.statementRollback = append(txn.statementRollback, undo)
+	}
+}
+
+func (txn *Transaction) takeStatementRollback() []func() {
+	txn.statementRollbackMu.Lock()
+	defer txn.statementRollbackMu.Unlock()
+	callbacks := txn.statementRollback
+	txn.statementRollback = nil
+	txn.statementRollbackKeys = nil
+	return callbacks
+}
+
 func (txn *Transaction) StartStatement() {
 	if txn.startStatementCalled {
 		logutil.Fatal("BUG: StartStatement called twice")
@@ -927,6 +957,14 @@ func (txn *Transaction) EndStatement() {
 func (txn *Transaction) IncrStatementID(ctx context.Context, commit bool) error {
 	txn.op.EnterIncrStmt()
 	defer txn.op.ExitIncrStmt()
+	// Only a successfully established boundary supersedes the preceding
+	// statement checkpoint. Release it outside the workspace lock.
+	advanced := false
+	defer func() {
+		if advanced {
+			txn.takeStatementRollback()
+		}
+	}()
 	if !commit {
 		if !txn.startStatementCalled {
 			logutil.Fatal("BUG: StartStatement not called")
@@ -950,6 +988,7 @@ func (txn *Transaction) IncrStatementID(ctx context.Context, commit bool) error 
 	txn.offsets = append(txn.offsets, len(txn.writes))
 
 	txn.statementID++
+	advanced = true
 
 	if txn.op.Txn().IsRCIsolation() {
 		if txn.transfer.lastTransferred.IsEmpty() {
@@ -1323,6 +1362,18 @@ func (txn *Transaction) rolledBackWorkspaceObjectNames(start, end int) []string 
 func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	txn.op.EnterRollbackStmt()
 	defer txn.op.ExitRollbackStmt()
+	// Restore allocator state only after workspace rollback and after
+	// releasing txn.Lock. Callbacks cannot invert workspace/cache locks.
+	rolledBack := false
+	defer func() {
+		if rolledBack {
+			for _, undo := range slices.Backward(txn.takeStatementRollback()) {
+				if undo != nil {
+					undo()
+				}
+			}
+		}
+	}()
 	v2.TxnRollbackLastStatementCounter.Inc()
 	txn.Lock()
 	txn.invalidateStatementKeyViewsLocked()
@@ -1412,6 +1463,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	// current statement has been rolled back, make can call IncrStatementID again.
 	txn.incrStatementCalled = false
 	txn.removeLoadFileProtectionsLocked(deletedLoadFiles)
+	rolledBack = true
 	return loadCleanupErr
 }
 
@@ -1443,6 +1495,11 @@ func (txn *Transaction) advanceSnapshot(
 // RC should observe the latest committed schema/data at statement start,
 // including the first statement in an explicit transaction.
 func (txn *Transaction) handleRCSnapshot(ctx context.Context, commit bool) (bool, error) {
+	// Skip only automatic refreshes between statements. Lock conflict
+	// retries and commit-time tombstone transfers advance independently.
+	if rr, ok := txn.op.(interface{ RepeatableReads() bool }); ok && rr.RepeatableReads() && txn.statementID > 1 {
+		return false, nil
+	}
 	if !commit {
 		trace.GetService(txn.proc.GetService()).TxnUpdateSnapshot(
 			txn.op, 0, "before execute")

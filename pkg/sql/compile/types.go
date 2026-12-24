@@ -312,6 +312,7 @@ type Compile struct {
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
 	affectRows                *atomic.Uint64
+	updateChanged             *atomic.Uint64
 	odkuResult                *odkuAttemptResult
 	clientFoundRows           bool
 	preparedGroupConcatMaxLen uint64
@@ -417,6 +418,7 @@ type Compile struct {
 	alterCopyReplanner        func(*Compile, map[string]bool) (*plan.Plan, error)
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 
 	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error

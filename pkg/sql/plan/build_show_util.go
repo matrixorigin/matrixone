@@ -168,6 +168,42 @@ func constructCreateTableSQLWithFormat(
 	parse bool,
 	invisibleIndexes ...string,
 ) (string, tree.Statement, error) {
+	return constructCreateTableSQLWithAutoIncrement(
+		ctx,
+		tableDef,
+		snapshot,
+		useDbName,
+		cloneStmt,
+		includeChecks,
+		legacySchemaHash,
+		sqlMode,
+		columnCollations,
+		savedTableDefault,
+		showCreate,
+		inheritGenerated,
+		parse,
+		0,
+		invisibleIndexes...,
+	)
+}
+
+func constructCreateTableSQLWithAutoIncrement(
+	ctx CompilerContext,
+	tableDef *plan.TableDef,
+	snapshot *Snapshot,
+	useDbName bool,
+	cloneStmt *tree.CloneTable,
+	includeChecks bool,
+	legacySchemaHash bool,
+	sqlMode string,
+	columnCollations map[string]string,
+	savedTableDefault *enumDDLDefault,
+	showCreate bool,
+	inheritGenerated bool,
+	parse bool,
+	autoIncrementNext uint64,
+	invisibleIndexes ...string,
+) (string, tree.Statement, error) {
 	var err error
 	var createStr string
 	var unrecoveredGenerated bool
@@ -826,6 +862,9 @@ func constructCreateTableSQLWithFormat(
 	}
 
 	createStr += comment
+	if autoIncrementNext > 0 && tableDef.TableType != catalog.SystemExternalRel {
+		createStr += fmt.Sprintf(" AUTO_INCREMENT=%d", autoIncrementNext)
+	}
 
 	if tableDef.Partition != nil {
 		ps := ctx.GetProcess().GetPartitionService()
@@ -1138,7 +1177,11 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		if legacySchemaHash {
 			name = "`" + formatStr(check.Name) + "`"
 		}
-		checks = append(checks, fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql))
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql)
+		if !tableDef.CheckEnforced(check.Name) {
+			clause += " NOT ENFORCED"
+		}
+		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)

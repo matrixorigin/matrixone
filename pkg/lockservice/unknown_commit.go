@@ -169,7 +169,7 @@ func (s *service) ResolveRollbackCleanup(txnID []byte, onResolved func()) (bool,
 // Remote cleanup can wait on a proxy mutex or a transport writer. Transfer
 // that work before synchronously entering either on a frontend rollback.
 func (s *service) canCloseRollbackLocallyLocked(txn *activeTxn) bool {
-	if txn.remoteInFlight != 0 || len(txn.remoteCutoffs) != 0 || len(txn.blockedWaiters) != 0 {
+	if txn.hasPendingRemoteWork() || len(txn.remoteCutoffs) != 0 || len(txn.blockedWaiters) != 0 {
 		return false
 	}
 	local := true

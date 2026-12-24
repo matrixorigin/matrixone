@@ -131,7 +131,9 @@ const (
 	ErrInvalidJSONPathWildcard uint16 = 20340
 	ErrInvalidJSONPath         uint16 = 20359
 
-	ErrInvalidJSONTextInParam uint16 = 20366
+	ErrInvalidJSONCharset      uint16 = 20331
+	ErrInvalidJSONTextInParam  uint16 = 20366
+	ErrInvalidTypeForJSONParam uint16 = 20368
 
 	ErrDropNonExistsTable    uint16 = 20345
 	ErrBadNullError          uint16 = 20364
@@ -220,6 +222,8 @@ const (
 	ErrKeyDoesNotExist                          uint16 = 20475
 	ErrMaxPreparedStmtCountReached              uint16 = 20476
 	ErrTruncateIllegalFK                        uint16 = 20477
+	// 20478 through 20490 are reserved by both 4.2-dev and main.
+	ErrCheckConstraintNotFound uint16 = 20491
 
 	// Group 5: rpc errors
 	//
@@ -431,6 +435,8 @@ type moErrorMsgItem struct {
 	errorMsgOrFormat string
 }
 
+const invalidTypeForJSONMessage = "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."
+
 var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// OK code not in this table.  They do not have a mysql code, as
 	// they are OK -- should not leak back to client.
@@ -493,7 +499,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUnsupportedDML:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported DML: %s"},
 	ErrOperandColumns:       {ER_OPERAND_COLUMNS, []string{"21000"}, "Operand should contain %d column(s)"},
 	ErrSubqueryNo1Row:       {ER_SUBQUERY_NO_1_ROW, []string{"21000"}, "Subquery returns more than 1 row"},
-	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required."},
+	ErrInvalidTypeForJSON:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, invalidTypeForJSONMessage},
 	ErrCannotConvertString:  {ER_CANNOT_CONVERT_STRING, []string{MySQLDefaultSqlState}, "Cannot convert string '%.64s' from %s to %s"},
 	ErrUnknownStmtHandler:   {ER_UNKNOWN_STMT_HANDLER, []string{MySQLDefaultSqlState}, "Unknown prepared statement handler (%s) given to %s"},
 	ErrViewWrongList:        {ER_VIEW_WRONG_LIST, []string{MySQLDefaultSqlState}, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"},
@@ -512,6 +518,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
+	ErrInvalidTypeForJSONParam: {ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, invalidTypeForJSONMessage},
+	ErrInvalidJSONCharset:      {ER_INVALID_JSON_CHARSET, []string{"22032"}, "Cannot create a JSON value from a string with CHARACTER SET '%s'."},
 	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
 	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
 	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
@@ -595,6 +603,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
 	ErrTableMustHaveAVisibleColumn:              {ER_TABLE_MUST_HAVE_A_VISIBLE_COLUMN, []string{MySQLDefaultSqlState}, "A table must have at least one visible column."},
 	ErrMaxPreparedStmtCountReached:              {ER_MAX_PREPARED_STMT_COUNT_REACHED, []string{"42000"}, "Can't create more than max_prepared_stmt_count statements (current value: %d)"},
+	ErrCheckConstraintNotFound:                  {ER_CHECK_CONSTRAINT_NOT_FOUND, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' is not found in the table."},
 
 	// Group 5: rpc errors
 	ErrRPCTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "rpc timeout"},
@@ -1244,6 +1253,16 @@ func NewUpdateTableUsed(ctx context.Context, table string) *Error {
 
 func NewWindowInvalidUse(ctx context.Context, function string) *Error {
 	return newError(ctx, ErrWindowInvalidUse, function)
+}
+
+func NewInvalidJSONCharset(ctx context.Context, charset string) *Error {
+	return newError(ctx, ErrInvalidJSONCharset, charset)
+}
+
+// NewInvalidTypeForJSONParam reports MySQL 3146 for functions that
+// distinguish binary strings from non-string arguments.
+func NewInvalidTypeForJSONParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidTypeForJSONParam, argument, function)
 }
 
 func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {
@@ -2151,6 +2170,10 @@ func NewCantCompileForPrepare(ctx context.Context) *Error {
 
 func NewTableMustHaveVisibleColumn(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveAVisibleColumn)
+}
+
+func NewCheckConstraintNotFound(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrCheckConstraintNotFound, name)
 }
 
 func NewMaxPreparedStmtCountReached(ctx context.Context, limit uint64) *Error {

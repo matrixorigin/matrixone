@@ -204,6 +204,19 @@ func WithTxnMode(value txn.TxnMode) TxnOption {
 }
 
 // WithTxnIsolation set txn isolation
+// WithRepeatableReads retains the statement snapshot while keeping RC lock
+// conflict retries available for current reads.
+func WithRepeatableReads() TxnOption {
+	return func(tc *txnOperator) {
+		// Preserve SI on clusters already configured with a fixed snapshot.
+		tc.reset.repeatableReads = tc.mu.txn.IsRCIsolation()
+	}
+}
+
+func (tc *txnOperator) RepeatableReads() bool {
+	return tc.reset.repeatableReads
+}
+
 func WithTxnIsolation(value txn.TxnIsolation) TxnOption {
 	return func(tc *txnOperator) {
 		tc.mu.txn.Isolation = value
@@ -307,6 +320,7 @@ type txnOperator struct {
 
 	reset struct {
 		fixedSnapshot                      bool
+		repeatableReads                    bool
 		txnID                              []byte
 		parent                             atomic.Pointer[txnOperator]
 		waiter                             *activeTxnWaiter
@@ -751,6 +765,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 
 func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.fixedSnapshot = false
+	tc.reset.repeatableReads = false
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil

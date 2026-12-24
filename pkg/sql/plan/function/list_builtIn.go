@@ -26,6 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar}[:arity],
+		retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+		newOp:      func() executeLogicOfOverload { return fn },
+	}
+}
+
 func jsonConstructorSupportsType(oid types.T) bool {
 	switch oid {
 	case types.T_any,
@@ -796,26 +805,16 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    formatCheck,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith2Args
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith3Args
-				},
-			},
+			// 0/1 must reproduce the values in released generated columns and
+			// indexes. The remaining pairs are selected by formatCheck.
+			formatOverload(0, 2, formatLegacy),
+			formatOverload(1, 3, formatLegacy),
+			formatOverload(2, 2, formatExact),
+			formatOverload(3, 3, formatExact),
+			formatOverload(4, 2, formatFloat32),
+			formatOverload(5, 3, formatFloat32),
+			formatOverload(6, 2, FormatWith2Args),
+			formatOverload(7, 3, FormatWith3Args),
 		},
 	},
 
@@ -13807,6 +13806,16 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: UNICODE_CI_KEY,
+		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCIKey }}},
+	},
+	{
+		functionId: UNICODE_CI_LIKE,
+		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }}},
+	},
 	{
 		functionId: ENUM_GENERAL_CI_KEY,
 		class:      plan.Function_STRICT,

@@ -95,6 +95,39 @@ func prepareAccountPublicationRestore(
 	}
 	state.ts = ts
 	state.publications = pubs
+	for _, pub := range pubs {
+		if pub.IsQuery() {
+			if err := trackRestoredQueryPublicationSources(state, pub); err != nil {
+				return ctx, err
+			}
+		}
+	}
+	ctx, err = pinRestorePublicationAccounts(ctx, bh, sourceID, targetID, ts)
+	if err != nil {
+		return ctx, err
+	}
+
+	// Keep existing subscriber databases while replacing the publisher grants,
+	// including DATABASE * publications which survive dropping a database.
+	publisherCtx := defines.AttachAccountId(ctx, targetID)
+	current, err := getPubInfos(publisherCtx, bh, "")
+	if err != nil {
+		return ctx, err
+	}
+	for _, pub := range current {
+		if err := dropPublication(publisherCtx, bh, true, pub.PubAccountName, pub.PubName); err != nil {
+			return ctx, err
+		}
+	}
+	return ctx, nil
+}
+
+// Database and account restore both replay snapshot grants. Validate the
+// original principals and reserve their account rows before any DROP.
+// Database restore must leave publications on other databases untouched.
+func pinRestorePublicationAccounts(ctx context.Context, bh BackgroundExec, sourceID, targetID uint32, ts int64) (context.Context, error) {
+	state := queryPublicationRestoreState(ctx)
+	pubs := state.publications
 	publisherCtx := defines.AttachAccountId(ctx, targetID)
 	recipients := make(map[int32]*pubsub.AccountInfo)
 	if len(pubs) != 0 {
@@ -121,11 +154,6 @@ func prepareAccountPublicationRestore(
 				}
 				if len(rows) != 1 {
 					return ctx, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: historical database is outside the account restore", pub.PubName)
-				}
-			}
-			if pub.IsQuery() {
-				if err := trackRestoredQueryPublicationSources(state, pub); err != nil {
-					return ctx, err
 				}
 			}
 			if strings.EqualFold(pub.SubAccountsStr, pubsub.AccountAll) {
@@ -163,23 +191,11 @@ func prepareAccountPublicationRestore(
 	ctx = defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{targetID: {}})
 	state.accountRecipients = recipients
 
-	// Keep existing subscriber databases while replacing the publisher grants,
-	// including DATABASE * publications which survive dropping a database.
-	publisherCtx = defines.AttachAccountId(ctx, targetID)
-	current, err := getPubInfos(publisherCtx, bh, "")
-	if err != nil {
-		return ctx, err
-	}
-	for _, pub := range current {
-		if err := dropPublication(publisherCtx, bh, true, pub.PubAccountName, pub.PubName); err != nil {
-			return ctx, err
-		}
-	}
 	return ctx, nil
 }
 
 // Physical grants may include restored views. Replay these after the views,
-// filtering only tables whose data the account restore deliberately omits.
+// filtering only tables whose data the bulk restore deliberately omits.
 func replayAccountPublications(ctx context.Context, sid string, bh BackgroundExec) error {
 	state := queryPublicationRestoreState(ctx)
 	if state == nil {

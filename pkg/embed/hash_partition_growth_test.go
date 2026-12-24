@@ -22,6 +22,10 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -222,6 +226,49 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 	})
 }
 
+func testHashKeyPartitionGrowthWarmTinyIntLimit(t *testing.T, cn ServiceOperator) {
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	const dbName = "hash_auto_incr_limit_test"
+	_, err = conn.ExecContext(ctx, "create database "+dbName)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "use "+dbName)
+	require.NoError(t, err)
+
+	// The warm demand cache must certify a deleted, locally generated
+	// type-limit value, and the replacement must retain that high-water mark.
+	_, err = conn.ExecContext(ctx,
+		"create table t_tiny_limit (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "insert into t_tiny_limit (id, v) values (126, 1)")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "insert into t_tiny_limit (v) values (2)")
+	require.NoError(t, err)
+	var limitID int
+	require.NoError(t, conn.QueryRowContext(ctx, "select id from t_tiny_limit where v = 2").Scan(&limitID))
+	require.Equal(t, 127, limitID)
+	_, err = conn.ExecContext(ctx, "delete from t_tiny_limit where id = 127")
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "alter table t_tiny_limit add partition partitions 2")
+	require.NoError(t, err)
+	var parts, retained, rows int
+	require.NoError(t, conn.QueryRowContext(ctx,
+		"select count(*) from information_schema.partitions where table_schema = ? and table_name = 't_tiny_limit'",
+		dbName).Scan(&parts))
+	require.Equal(t, 4, parts)
+	require.NoError(t, conn.QueryRowContext(ctx, "select count(*), max(id) from t_tiny_limit").Scan(&rows, &retained))
+	require.Equal(t, 1, rows)
+	require.Equal(t, 126, retained)
+	_, err = conn.ExecContext(ctx, "insert into t_tiny_limit (v) values (3)")
+	require.ErrorContains(t, err, "out of range")
+}
+
 func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	cluster, err := startBasicCluster(t.Context(), WithCNCount(2), WithDataPath(t.TempDir()))
 	if cluster != nil {
@@ -263,23 +310,50 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 		require.NoError(t, rows.Err())
 	}
 
-	// 1. Empty signed TINYINT created on CN A; resize on CN B must fail before
-	// replacing the source table so CN A can still allocate id = 1.
+	const offsetSQL = "select offset from mo_catalog.mo_increment_columns where table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname=?) and col_name='id'"
+	const partitionCountSQL = "select count(*) from information_schema.partitions where table_schema = ? and table_name = ?"
+	const tableIDSQL = "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname=?"
+	requireOffset := func(db *sql.DB, table string, expected uint64) {
+		t.Helper()
+		var offset uint64
+		require.NoError(t, db.QueryRowContext(ctx, offsetSQL, dbName, table).Scan(&offset))
+		require.Equal(t, expected, offset, "durable offset for %s", table)
+	}
+	waitOffsetVisible := func(db *sql.DB, table string, expected uint64) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var offset uint64
+			return db.QueryRowContext(ctx, offsetSQL, dbName, table).Scan(&offset) == nil && offset == expected
+		}, 15*time.Second, 50*time.Millisecond, "durable offset %d for %s not visible on peer CN", expected, table)
+	}
+	requirePartitionCount := func(db *sql.DB, table string, expected int) {
+		t.Helper()
+		var parts int
+		require.NoError(t, db.QueryRowContext(ctx, partitionCountSQL, dbName, table).Scan(&parts))
+		require.Equal(t, expected, parts, "partition count for %s", table)
+	}
+	requireResized := func(table string) {
+		t.Helper()
+		requirePartitionCount(cnB, table, 4)
+		// Observe the replacement on CN A before inserting through it.
+		require.Eventually(t, func() bool {
+			var parts int
+			return cnA.QueryRowContext(ctx, partitionCountSQL, dbName, table).Scan(&parts) == nil && parts == 4
+		}, 15*time.Second, 50*time.Millisecond, "resized table %s not visible on CN A", table)
+	}
+
+	// An empty on-demand TINYINT table has no speculative reservation.
+	// Cross-CN growth keeps its first generated ID at 1.
 	_, err = cnA.ExecContext(ctx,
 		"create table "+dbName+".tiny_empty (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
 	require.NoError(t, err)
+	requireOffset(cnA, "tiny_empty", 0)
 	waitTableVisible(cnB, "tiny_empty")
+	requireOffset(cnB, "tiny_empty", 0)
 
 	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_empty add partition partitions 2")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
-
-	var parts int
-	require.NoError(t, cnA.QueryRowContext(ctx,
-		"select count(*) from information_schema.partitions where table_schema = ? and table_name = ?",
-		dbName, "tiny_empty",
-	).Scan(&parts))
-	require.Equal(t, 2, parts)
+	require.NoError(t, err)
+	requireResized("tiny_empty")
 
 	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_empty (v) values (10)")
 	require.NoError(t, err)
@@ -287,25 +361,26 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_empty where v = 10").Scan(&firstID))
 	require.EqualValues(t, 1, firstID)
 
-	// SHOW TABLE STATUS warms CN B's allocator without issuing an ID. The
-	// resize must still reject the unresolved reservation and leave CN A able
-	// to issue the first value.
+	// SHOW TABLE STATUS warms CN B's cache without advancing the durable
+	// offset or reserving speculative narrow IDs.
 	_, err = cnA.ExecContext(ctx,
 		"create table "+dbName+".tiny_show (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
 	require.NoError(t, err)
+	requireOffset(cnA, "tiny_show", 0)
 	waitTableVisible(cnB, "tiny_show")
 	showTableStatus(cnB, "tiny_show")
+	requireOffset(cnB, "tiny_show", 0)
+	requireOffset(cnA, "tiny_show", 0)
 	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_show add partition partitions 2")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+	require.NoError(t, err)
+	requireResized("tiny_show")
 	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_show (v) values (10)")
 	require.NoError(t, err)
 	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_show where v = 10").Scan(&firstID))
 	require.EqualValues(t, 1, firstID)
 
-	// 2. Deleted-highest TINYINT control: insert 1..3 on CN A, delete 3;
-	// cross-CN resize on CN B rejects without replacing source, and next insert
-	// on CN A allocates 4 (never reusing 3).
+	// Deleting the highest issued TINYINT ID leaves durable offset 3.
+	// Cross-CN growth must preserve that high-water mark.
 	_, err = cnA.ExecContext(ctx,
 		"create table "+dbName+".tiny_del (id tinyint auto_increment primary key, v int) partition by key(id) partitions 2")
 	require.NoError(t, err)
@@ -313,18 +388,64 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = cnA.ExecContext(ctx, "delete from "+dbName+".tiny_del where id = 3")
 	require.NoError(t, err)
+	requireOffset(cnA, "tiny_del", 3)
 	waitTableVisible(cnB, "tiny_del")
+	waitOffsetVisible(cnB, "tiny_del", 3)
 	showTableStatus(cnB, "tiny_del")
+	requireOffset(cnB, "tiny_del", 3)
+	requireOffset(cnA, "tiny_del", 3)
 
 	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_del add partition partitions 2")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+	require.NoError(t, err)
+	requireResized("tiny_del")
 
 	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_del (v) values (40)")
 	require.NoError(t, err)
 	var nextTiny int64
 	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_del where v = 40").Scan(&nextTiny))
 	require.EqualValues(t, 4, nextTiny)
+
+	// Simulate a legacy eager reservation that exceeds the TINYINT limit.
+	// Growth must reject it before replacing the source table or its counter.
+	_, err = cnA.ExecContext(ctx,
+		"create table "+dbName+".tiny_legacy_inflated (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+	require.NoError(t, err)
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_legacy_inflated (id,v) values (7,70)")
+	require.NoError(t, err)
+	var legacyTableID uint64
+	require.NoError(t, cnA.QueryRowContext(ctx, tableIDSQL, dbName, "tiny_legacy_inflated").Scan(&legacyTableID))
+	// Inject the pre-upgrade catalog state through the embedded CN's
+	// internal executor, the same boundary used for allocator writes.
+	sourceCN, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	internal := sourceCN.RawService().(cnservice.Service).GetSQLExecutor()
+	res, err := internal.Exec(
+		defines.AttachAccountId(ctx, catalog.System_Account),
+		fmt.Sprintf("update mo_catalog.mo_increment_columns set offset=10000 where table_id=%d and col_name='id'", legacyTableID),
+		executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied(),
+	)
+	require.NoError(t, err)
+	affected := res.AffectedRows
+	res.Close()
+	require.EqualValues(t, 1, affected)
+	requireOffset(cnA, "tiny_legacy_inflated", 10000)
+	waitTableVisible(cnB, "tiny_legacy_inflated")
+	waitOffsetVisible(cnB, "tiny_legacy_inflated", 10000)
+
+	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_legacy_inflated add partition partitions 2")
+	require.ErrorContains(t, err, "unresolved AUTO_INCREMENT reservation")
+	for _, db := range []*sql.DB{cnA, cnB} {
+		requirePartitionCount(db, "tiny_legacy_inflated", 2)
+		var tableID uint64
+		require.NoError(t, db.QueryRowContext(ctx, tableIDSQL, dbName, "tiny_legacy_inflated").Scan(&tableID))
+		require.Equal(t, legacyTableID, tableID)
+		requireOffset(db, "tiny_legacy_inflated", 10000)
+		var count, id, value int64
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*), max(id), max(v) from "+dbName+".tiny_legacy_inflated").Scan(&count, &id, &value))
+		require.EqualValues(t, 1, count)
+		require.EqualValues(t, 7, id)
+		require.EqualValues(t, 70, value)
+	}
 
 	// 3. Cross-CN INT deleted-highest control: unresolved reservation (10000)
 	// does not exhaust INT, so CN B resize succeeds and preserves > 3 continuity.

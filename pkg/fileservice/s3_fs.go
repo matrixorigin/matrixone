@@ -62,6 +62,7 @@ type S3FS struct {
 	decodedReads *decodedReadRegistry
 
 	parallelMode ParallelMode
+	sparseReads  sparseReadBudget
 }
 
 // key mapping scheme:
@@ -179,10 +180,10 @@ func NewS3FS(
 	if concurrency == 0 {
 		concurrency = 1024
 	}
-	fs.storage = newObjectStorageSemaphore(
-		fs.storage,
-		concurrency,
-	)
+	fs.sparseReads = newSparseReadBudget(backend, args.MaxConnsPerHost, concurrency)
+	limited := newObjectStorageSemaphore(fs.storage, concurrency)
+	limited.active = &fs.sparseReads.pool.active
+	fs.storage = limited
 
 	// metrics
 	fs.storage = newObjectStorageMetrics(
@@ -749,18 +750,6 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			decodeScope.finish()
 		}
 	}()
-	// A merge leader must not wake its waiters until caller-visible cache work
-	// has completed. Cache updates are deferred below, so register this defer
-	// first and let their later defers run before the merge is marked done.
-	// Async disk finalization is intentionally outside this generation: the
-	// foreground read only admits that bounded work, and subsequent disk-cache
-	// readers use their own bounded wait before falling back to object storage.
-	var finishMerge func()
-	defer func() {
-		if finishMerge != nil {
-			finishMerge()
-		}
-	}()
 
 	// Record S3 IO and netwokIO(un memory IO) time Consumption
 	stats := statistic.StatsInfoFromContext(ctx)
@@ -778,7 +767,17 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	LogEvent(ctx, str_s3fs_read, vector)
 	defer func() {
 		LogEvent(ctx, str_read_return)
-		LogSlowEvent(ctx, time.Millisecond*500)
+		logSlowEvent(ctx, 500*time.Millisecond, slowS3Reads, err)
+	}()
+
+	// Defers run in reverse order. Wake merge waiters after the cache updates
+	// registered below, but before formatting or writing a slow trace. Async
+	// disk finalization remains outside the merge generation.
+	var finishMerge func()
+	defer func() {
+		if finishMerge != nil {
+			finishMerge()
+		}
 	}()
 
 	if len(vector.Entries) == 0 {
@@ -1357,17 +1356,23 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		return entry.sliceExtent(*content, dataOffset, file)
 	}
 	if bufferedOnly && len(plan.cuts) > 0 {
-		// Sparse windows have disjoint spans. Fetch them together so object-store
-		// latency is paid once per batch instead of once per window. The planner
-		// caps each batch at eight windows, and entry callbacks remain serial.
+		// Even when the pool is busy, finish the entire batch before callbacks.
+		// A stalled window must never mix bytes from different attempts.
 		if err := retryStalledRead(ctx, func() error {
 			// Retry all windows together. A previous attempt may have filled
 			// some of them before another stalled.
 			for i := range plan.spans {
 				plan.spans[i].data = nil
 			}
-			group, groupCtx := errgroup.WithContext(ctx)
-			group.SetLimit(maxSparseRangeReads)
+			// Recheck headroom on retry. Return the reservation only after
+			// all readers from this attempt have closed.
+			windows := len(plan.cuts) + 1
+			var group *errgroup.Group
+			readCtx := ctx
+			if s.sparseReads.tryReserve(windows) {
+				defer s.sparseReads.release(windows)
+				group, readCtx = errgroup.WithContext(ctx)
+			}
 			start := 0
 			for i := 0; i <= len(plan.cuts); i++ {
 				end := len(plan.spans)
@@ -1375,12 +1380,20 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 					end = plan.cuts[i]
 				}
 				window := plan.spans[start:end]
-				group.Go(func() error {
-					return load(groupCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
-				})
+				read := func() error {
+					return load(readCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
+				}
+				if group != nil {
+					group.Go(read)
+				} else if err := read(); err != nil {
+					return err
+				}
 				start = end
 			}
-			return group.Wait()
+			if group != nil {
+				return group.Wait()
+			}
+			return nil
 		}); err != nil {
 			return err
 		}

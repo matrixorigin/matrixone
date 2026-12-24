@@ -270,6 +270,56 @@ func TestUpdateStats(t *testing.T) {
 			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
 			require.NoError(t, err)
 			require.Equal(t, owned, borrowed)
+
+			// A TN commit can be ahead of the CN wall clock. At its logical
+			// timestamp the new object must count, and a later drop must not.
+			created := types.BuildTS(time.Now().Add(time.Hour).UnixNano(), 7)
+			ahead := logtailreplay.NewPartitionState("", true, tid, false)
+			ahead.UpdateDuration(types.TS{}, types.MaxTs())
+			obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(), CreateTime: created}
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(created)
+			current := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, current)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), current.TableCnt)
+			require.EqualValues(t, 1, current.AccurateObjectNumber)
+
+			obj.DeleteTime = created.Next()
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(obj.DeleteTime)
+			empty := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, empty)
+			require.True(t, updated)
+			require.Zero(t, empty.TableCnt)
+			require.Zero(t, empty.AccurateObjectNumber)
+			require.Equal(t, "events", empty.TableName)
+
+			// Explicit snapshots still see the object before the drop.
+			historical := plan2.NewStatsInfo()
+			req = newUpdateStatsRequest(item.ReadPlanTableDef(), ahead, fs, created, 1, historical)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, owned, historical)
+
+			// A drop ahead of the CN clock must also hide an older object
+			// that the wall clock alone would still consider visible.
+			older := logtailreplay.NewPartitionState("", true, tid, false)
+			older.UpdateDuration(types.TS{}, types.MaxTs())
+			obj.CreateTime = types.BuildTS(1, 0)
+			obj.DeleteTime = types.TS{}
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			beforeDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, beforeDrop)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), beforeDrop.TableCnt)
+			obj.DeleteTime = created
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			older.UpdateAppliedTo(obj.DeleteTime)
+			afterDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, afterDrop)
+			require.True(t, updated)
+			require.Zero(t, afterDrop.TableCnt)
 		})
 	})
 }
@@ -1672,7 +1722,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 			// Insert a stats entry for the same table
 			k := statsinfo.StatsInfoKey{DatabaseID: dbId, TableID: tblId, TableName: "t"}
 			e.globalStats.mu.Lock()
-			e.globalStats.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			e.globalStats.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			e.globalStats.mu.Unlock()
 
 			// Call cleanMemoryTableWithTable
@@ -1686,7 +1736,7 @@ func TestCleanMemoryTableWithTable(t *testing.T) {
 
 			// Verify stats entry removed via RemoveTid
 			e.globalStats.mu.Lock()
-			_, statsOk := e.globalStats.mu.statsInfoMap[k]
+			_, statsOk := e.globalStats.mu.statsInfoMap.lookup(k)
 			e.globalStats.mu.Unlock()
 			assert.False(t, statsOk, "stats entry should be removed")
 		})
@@ -1711,9 +1761,9 @@ func TestRemoveTid(t *testing.T) {
 			k3 := statsinfo.StatsInfoKey{DatabaseID: 200, TableID: 2001, TableName: "t2"}
 
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k1] = plan2.NewStatsInfo()
-			gs.mu.statsInfoMap[k2] = nil // simulate failed update
-			gs.mu.statsInfoMap[k3] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k1, plan2.NewStatsInfo())
+			gs.mu.statsInfoMap.set(k2, nil) // simulate failed update
+			gs.mu.statsInfoMap.set(k3, plan2.NewStatsInfo())
 			gs.mu.Unlock()
 
 			// Remove table 1001 entries
@@ -1721,9 +1771,9 @@ func TestRemoveTid(t *testing.T) {
 
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
-			_, ok1 := gs.mu.statsInfoMap[k1]
-			_, ok2 := gs.mu.statsInfoMap[k2]
-			_, ok3 := gs.mu.statsInfoMap[k3]
+			_, ok1 := gs.mu.statsInfoMap.lookup(k1)
+			_, ok2 := gs.mu.statsInfoMap.lookup(k2)
+			_, ok3 := gs.mu.statsInfoMap.lookup(k3)
 			assert.False(t, ok1, "k1 should be removed")
 			assert.False(t, ok2, "k2 should be removed")
 			assert.True(t, ok3, "k3 should not be removed")
@@ -1736,7 +1786,7 @@ func TestRemoveTid(t *testing.T) {
 
 			k := statsinfo.StatsInfoKey{DatabaseID: 100, TableID: 1001}
 			gs.mu.Lock()
-			gs.mu.statsInfoMap[k] = plan2.NewStatsInfo()
+			gs.mu.statsInfoMap.set(k, plan2.NewStatsInfo())
 			gs.mu.Unlock()
 
 			// Remove a non-existent table — should not panic
@@ -1744,7 +1794,7 @@ func TestRemoveTid(t *testing.T) {
 
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
-			_, ok := gs.mu.statsInfoMap[k]
+			_, ok := gs.mu.statsInfoMap.lookup(k)
 			assert.True(t, ok, "existing entry should remain")
 		})
 	})
@@ -1763,7 +1813,7 @@ func TestRemoveTid(t *testing.T) {
 				defer gs.mu.Unlock()
 				// Block on cond.Wait() like production GlobalStats.Get does
 				for {
-					if _, ok := gs.mu.statsInfoMap[targetKey]; ok {
+					if _, ok := gs.mu.statsInfoMap.lookup(targetKey); ok {
 						break
 					}
 					// cond.Wait releases the lock and waits for Broadcast
@@ -1941,7 +1991,7 @@ func TestGlobalStatsGetReturnsWhenContextCanceledWhileWaiting(t *testing.T) {
 			updateC:      make(chan statsinfo.StatsInfoKeyWithContext, 1),
 			queueWatcher: newQueueWatcher(),
 		}
-		gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+		gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
 		waiting := make(chan struct{})
 		gs.mu.cond = sync.NewCond(&statsWaitLocker{Locker: &gs.mu, waiting: waiting})
 
@@ -2104,7 +2154,7 @@ func TestCacheRemoteInfoIfSubscribedBroadcastsWaiters(t *testing.T) {
 			gs.mu.Lock()
 			defer gs.mu.Unlock()
 			for {
-				if _, ok := gs.mu.statsInfoMap[key]; ok {
+				if _, ok := gs.mu.statsInfoMap.lookup(key); ok {
 					break
 				}
 				waitOnce.Do(func() { close(waitEntered) })
@@ -2236,7 +2286,7 @@ func TestGlobalStatsGetDoesNotCacheRemoteInfoAfterUnsubscribe(t *testing.T) {
 		}
 
 		gs.mu.Lock()
-		_, ok := gs.mu.statsInfoMap[key]
+		_, ok := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		assert.False(t, ok)
 	})

@@ -23,6 +23,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// A previous scalar join preserves the outer rows. Its result is not
+// needed when all parameter references still bind to the left input.
+func (builder *QueryBuilder) beforeScalarJoins(root int32) int32 {
+	for {
+		node := builder.qry.Nodes[root]
+		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_SINGLE || node.IsRightJoin ||
+			len(node.Children) != 2 || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
+			node.NotCacheable || node.IsEnd || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 ||
+			len(node.ProjectList) != 0 || len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+			return root
+		}
+		root = node.Children[0]
+	}
+}
+
 // repeatableCorrelatedSetPage admits a small, primary-key-ordered page only
 // when each read selects the same rows and can use an ordered scan.
 func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.Node, columns []*Expr) *plan.Node {
@@ -30,21 +45,9 @@ func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.
 		len(scan.BindingTags) != 1 {
 		return nil
 	}
-	var page *plan.Node
-	for {
-		node := builder.qry.Nodes[root]
-		if _, ok := correlatedSetInputBeforePage(node); ok {
-			page = node
-			break
-		}
-		// A previous scalar join preserves the already-selected outer rows.
-		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_SINGLE || node.IsRightJoin ||
-			len(node.Children) != 2 || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
-			node.NotCacheable || node.IsEnd || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 ||
-			len(node.ProjectList) != 0 || len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
-			return nil
-		}
-		root = node.Children[0]
+	page := builder.qry.Nodes[builder.beforeScalarJoins(root)]
+	if _, ok := correlatedSetInputBeforePage(page); !ok {
+		return nil
 	}
 	if page.Children[0] != scan.NodeId || len(page.BindingTags) != 0 || len(page.OrderBy) != 1 ||
 		!staticIntegerLiteral(page.Limit) || page.Offset != nil && !staticIntegerLiteral(page.Offset) ||
@@ -166,10 +169,19 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 // are total and repeatable. The regular single-scan domain remains the cheap
 // path for the common case.
 func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []*Expr) bool {
-	return builder.correlatedSetValueDomainInputSafe(root, columns, false, nil)
+	return builder.correlatedSetValueDomainInputSafe(root, columns, ordinarySetDomain, nil)
 }
 
-func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, columns []*Expr, forAggregate bool, filters []*Expr) bool {
+type setDomainMode uint8
+
+const (
+	ordinarySetDomain setDomainMode = iota
+	scalarSetDomain
+	aggregateSetDomain
+)
+
+func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, columns []*Expr, mode setDomainMode, filters []*Expr) bool {
+	forAggregate := mode == aggregateSetDomain
 	for _, expr := range columns {
 		if expr.GetCorr() == nil || !function.SerialTypeSupported(types.T(expr.Typ.Id)) {
 			return false
@@ -238,6 +250,10 @@ func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, colum
 				}
 				// Parameters are fixed for this execution, including in the
 				// original WHERE below an outer grouping.
+				if mode == scalarSetDomain && id == root && node.NodeType == plan.Node_FILTER &&
+					correlatedScalarDomainPredicateSafe(expr) {
+					continue
+				}
 				if forAggregate && node.NodeType == plan.Node_FILTER {
 					if !correlatedScalarDomainPredicateSafe(expr) {
 						return false

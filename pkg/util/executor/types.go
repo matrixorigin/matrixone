@@ -163,6 +163,7 @@ type StatementOption struct {
 	internalInsertOptions     *InternalInsertOptions
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 	inheritedTableDefault     *tree.InheritedTableDefault
 	inheritedEnumSetTypes     map[string]plan.Type
@@ -170,7 +171,7 @@ type StatementOption struct {
 	inheritedChecks           map[string]tree.InheritedSchemaExpr
 	inheritedGenerated        map[string]tree.InheritedSchemaExpr
 	generatedDecimalReconcile []string
-	generatedDecimalCheck     *GeneratedDecimalCheck
+	catalogCheck              *CatalogCheck
 	lowerCaseTableNames       *int64
 	indexBackfillSourceID     uint64
 	disableLock               bool
@@ -180,9 +181,8 @@ type StatementOption struct {
 	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error
 }
 
-// GeneratedDecimalCheck supplies position-bound predicates for the aggregate
-// projection of an internal consistency scan.
-type GeneratedDecimalCheck struct {
+// CatalogCheck supplies position-bound predicates for an internal consistency scan.
+type CatalogCheck struct {
 	Columns    []*plan.ColDef
 	Predicates []*plan.Expr
 }

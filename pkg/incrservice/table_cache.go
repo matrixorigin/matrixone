@@ -16,20 +16,65 @@ package incrservice
 
 import (
 	"context"
-	"go.uber.org/zap"
+	"errors"
 	"sync"
 
+	"go.uber.org/zap"
+
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
+// A build publishes one outcome to all callers waiting for the same
+// reservation. Its owner writes the result before closing ready.
+type tableCacheBuild struct {
+	ready chan struct{}
+	cache incrTableCache
+	err   error
+	// Public admission owns this metadata read until a reservation starts.
+	readCancel        context.CancelFunc
+	waiters           int
+	allocationWaiters int
+	allocating        bool
+}
+
+func (b *tableCacheBuild) wait(ctx context.Context, shutdown <-chan struct{}) error {
+	select {
+	case <-b.ready:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return b.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-shutdown:
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+}
+
+// The caller holds the lock protecting the current cache. A successful
+// build can be invalidated before a waiter resumes.
+func (b *tableCacheBuild) acquireLocked(ctx context.Context, current incrTableCache) (incrTableCache, error) {
+	if current == nil || current != b.cache {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	current.acquire()
+	return current, nil
+}
+
 type tableCache struct {
-	logger  *log.MOLogger
-	tableID uint64
-	epochID uint32
-	cols    []AutoColumn
+	logger             *log.MOLogger
+	tableID            uint64
+	epochID            uint32
+	metadataEpochFloor uint32
+	cols               []AutoColumn
+	// Number of columns with usable grants. After publication writers hold
+	// both service.mu (admission) and c.mu (metadata). Readers hold either.
+	reserved int
 
 	lifecycle struct {
 		sync.Mutex
@@ -56,36 +101,53 @@ func newTableCache(
 	allocator valueAllocator,
 	txnOp client.TxnOperator,
 	committed bool) (incrTableCache, error) {
-	c := &tableCache{
-		logger:  getLogger(sid).Named("incrservice"),
-		tableID: tableID,
-		epochID: epoch,
-		cols:    cols,
+	normalized := append([]AutoColumn(nil), cols...)
+	for i := range normalized {
+		normalized[i].ColName = sqlcompat.ToLower(normalized[i].ColName)
+		normalized[i].catalogName = sqlcompat.ToLower(normalized[i].catalogName)
+		normalized[i].epoch = epoch
 	}
-	c.mu.cols = make(map[string]*columnCache, 1)
+	c := &tableCache{
+		logger:             getLogger(sid).Named("incrservice"),
+		tableID:            tableID,
+		epochID:            epoch,
+		metadataEpochFloor: epoch,
+		cols:               normalized,
+	}
+	c.mu.cols = make(map[string]*columnCache, len(cols))
 	c.mu.txnOp = txnOp
 	c.mu.committed = committed
-	for _, col := range cols {
-		cc, err := newColumnCache(
-			ctx,
-			sid,
-			tableID,
-			col,
-			cfg,
-			committed,
-			allocator,
-			txnOp,
-		)
-		if err != nil {
-			for _, created := range c.mu.cols {
-				created.retire()
-				_ = created.close()
-			}
-			return nil, err
+	for _, col := range normalized {
+		if _, exists := c.mu.cols[col.ColName]; exists {
+			c.retire()
+			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
+		cc := newColumnCache(sid, col, cfg, committed, allocator)
+		cc.epochKnown = true
 		c.mu.cols[col.ColName] = cc
 	}
-	return c, nil
+	var err error
+	c.reserved, err = c.reserveColumns(ctx, txnOp)
+	if err != nil {
+		_, pending := errors.AsType[*pendingAllocation](err)
+		if !committed || (c.reserved == 0 && !pending) {
+			c.retire()
+			return nil, err
+		}
+	}
+	return c, err
+}
+
+// Each public column commits independently. On failure, retry only the
+// missing suffix before allowing a single row to consume any of the grants.
+func (c *tableCache) reserveColumns(ctx context.Context, txnOp client.TxnOperator) (int, error) {
+	for i := c.reserved; i < len(c.cols); i++ {
+		col := c.mu.cols[c.cols[i].ColName]
+		if err := col.reserve(ctx, c.tableID, txnOp); err != nil {
+			return i, err
+		}
+	}
+	return len(c.cols), nil
 }
 
 func (c *tableCache) commit() {
@@ -109,14 +171,165 @@ func (c *tableCache) getTxn() client.TxnOperator {
 	return c.mu.txnOp
 }
 
-func (c *tableCache) getLastAllocateTS(_ context.Context, colName string) (timestamp.Timestamp, error) {
+func (c *tableCache) applyRenamesToCols(ops []renameColumnOp) (updated []AutoColumn, alreadyApplied bool, matched bool) {
+	finalByIndex := make(map[int]string, len(ops))
+	for _, op := range ops {
+		finalByIndex[op.colIndex] = op.newName
+	}
+	allFinal := true
+	for colIndex, finalName := range finalByIndex {
+		found := false
+		for _, col := range c.cols {
+			if (colIndex < 0 || col.ColIndex == colIndex) && sameColumnName(col.ColName, finalName) && sameColumnName(col.sqlName(), finalName) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			allFinal = false
+			break
+		}
+	}
+	updated = append([]AutoColumn(nil), c.cols...)
+	matched = true
+	for _, op := range ops {
+		if !op.resolveKeys(updated, true) {
+			matched = false
+			break
+		}
+	}
+	if allFinal && (!matched || equalAutoColumnNames(c.cols, updated)) {
+		return nil, true, true
+	}
+	return updated, false, matched
+}
+
+func equalAutoColumnNames(a, b []AutoColumn) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameColumnName(a[i].ColName, b[i].ColName) || !sameColumnName(a[i].sqlName(), b[i].sqlName()) {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneWithRenames builds a brand-new immutable tableCache with updated column
+// names and transfers unused cached ranges out of the old columnCaches while
+// marking them retired and transferred. Neither c.cols, c.mu.cols, nor any
+// columnCache.col.ColName is mutated in-place.
+//
+// Returns (cloned, keepExisting):
+//   - keepExisting == true: c already reflects the final column names; caller keeps c.
+//   - cloned != nil: caller replaces c with cloned and retires c.
+//   - cloned == nil && !keepExisting: c cannot be safely cloned (partial/in-flight
+//     reservation or mismatched columns); caller evicts and retires c to force reload.
+func (c *tableCache) cloneWithRenames(ops []renameColumnOp) (*tableCache, bool) {
+	if len(ops) == 0 {
+		return nil, true
+	}
+	newAutoCols, alreadyApplied, matched := c.applyRenamesToCols(ops)
+	epoch := c.epochID
+	for _, op := range ops {
+		if op.epoch != nil {
+			epoch = *op.epoch
+		}
+	}
+	if alreadyApplied {
+		if epoch == c.epochID {
+			return nil, true
+		}
+		newAutoCols = append([]AutoColumn(nil), c.cols...)
+	}
+	if !matched {
+		return nil, false
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.reserved < len(c.cols) {
+		return nil, false
+	}
+	oldCols := make([]*columnCache, len(c.cols))
+	seen := make(map[*columnCache]struct{}, len(c.cols))
+	names := make(map[string]struct{}, len(c.cols))
+	for i, col := range c.cols {
+		cc := c.mu.cols[col.ColName]
+		if cc == nil || cc.col.ColIndex != col.ColIndex {
+			return nil, false
+		}
+		if _, duplicate := seen[cc]; duplicate {
+			return nil, false
+		}
+		if _, duplicate := names[newAutoCols[i].ColName]; duplicate {
+			return nil, false
+		}
+		seen[cc] = struct{}{}
+		names[newAutoCols[i].ColName] = struct{}{}
+		oldCols[i] = cc
+	}
+	for i, cc := range oldCols {
+		cc.Lock()
+		if cc.retired || cc.allocation != nil || cc.pending != nil {
+			for j := i; j >= 0; j-- {
+				oldCols[j].Unlock()
+			}
+			return nil, false
+		}
+	}
+
+	cloned := &tableCache{
+		logger:             c.logger,
+		tableID:            c.tableID,
+		epochID:            epoch,
+		metadataEpochFloor: c.metadataEpochFloor,
+		cols:               newAutoCols,
+		reserved:           c.reserved,
+	}
+	cloned.mu.committed = c.mu.committed
+	cloned.mu.txnOp = c.mu.txnOp
+	cloned.mu.cols = make(map[string]*columnCache, len(newAutoCols))
+	for i, oldCC := range oldCols {
+		newCol := oldCC.col
+		newCol.ColName = newAutoCols[i].ColName
+		newCol.catalogName = newAutoCols[i].catalogName
+		newCol.epoch = epoch
+		newAutoCols[i].epoch = epoch
+		newCC := oldCC.copyWithRangesLocked(newCol, oldCC.ranges)
+		oldCC.ranges = &ranges{step: oldCC.col.Step}
+		oldCC.terminal = false
+		oldCC.terminalValue = 0
+		oldCC.terminalTS = timestamp.Timestamp{}
+		oldCC.retired = true
+		oldCC.transferred = true
+		oldCC.Unlock()
+		cloned.mu.cols[newCol.ColName] = newCC
+	}
+	return cloned, false
+}
+
+func (c *tableCache) getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error) {
+	// DML supplies the catalog name, which may differ from the durable
+	// allocator key in rows created before ordinal-based renaming.
+	for _, col := range c.cols {
+		if sameColumnName(col.sqlName(), colName) {
+			colName = col.ColName
+			break
+		}
+	}
 	cc := c.getColumnCache(colName)
 	if cc == nil {
-		panic("column cache should not be nil, " + colName)
+		return timestamp.Timestamp{}, moerr.NewInternalErrorf(ctx, "missing auto-increment column cache %q", colName)
 	}
 	cc.RLock()
+	transferred := cc.transferred
 	ts := cc.oldestAllocateAtLocked()
 	cc.RUnlock()
+	if transferred {
+		return timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	// Log a warning if the allocation timestamp is empty, which may cause PrimaryKeysMayBeUpserted
 	// to scan a very large time range and impact performance.
 	if ts.IsEmpty() && c.logger.Enabled(zap.DebugLevel) {
@@ -147,14 +360,19 @@ func (c *tableCache) insertAutoValues(
 		}
 
 		vec := vecs[col.ColIndex]
-		if ids, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp); err != nil {
+		ids, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp)
+		if err != nil {
 			return GeneratedIDs{}, err
-		} else if generated.First == 0 && !col.isInternal {
+		}
+		for index, ts := range ids.AllocationTimestamps {
+			generated.recordAllocation(index, ts)
+		}
+		if generated.First == 0 && !col.isInternal {
 			// Keep the generated IDs from the first visible auto-increment
 			// column that generates values. isInternal comes from table
 			// metadata so a visible column named __mo_fake_pk_col can still
 			// publish its IDs, and allocator-owned fake keys never do (#29903).
-			generated = ids
+			generated.First, generated.Last = ids.First, ids.Last
 		}
 	}
 	return generated, nil
@@ -164,9 +382,18 @@ func (c *tableCache) currentValue(
 	ctx context.Context,
 	tableID uint64,
 	targetCol string) (uint64, error) {
-	for _, col := range c.cols {
-		if col.ColName == targetCol {
-			cc := c.getColumnCache(col.ColName)
+	for i, col := range c.cols {
+		if sameColumnName(col.ColName, targetCol) {
+			c.mu.RLock()
+			reserved := i < c.reserved
+			cc := c.mu.cols[col.ColName]
+			c.mu.RUnlock()
+			if !reserved {
+				if col.Offset == ^uint64(0) {
+					return 0, nil
+				}
+				return getNext(col.Offset, 1, int(col.Step)), nil
+			}
 			if cc == nil {
 				panic("column cache should not be nil, " + col.ColName)
 			}
@@ -188,6 +415,21 @@ func (c *tableCache) acquire() {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	c.lifecycle.users++
+}
+
+// acquireForReclaim pins a live cache matching epoch without starting a build.
+// Callers may hold service.mu; lifecycle never acquires service.mu.
+func (c *tableCache) acquireForReclaim(epoch uint32) bool {
+	if c == nil || c.epoch() != epoch {
+		return false
+	}
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.lifecycle.retired || c.lifecycle.closed {
+		return false
+	}
+	c.lifecycle.users++
+	return true
 }
 
 func (c *tableCache) release() {
@@ -229,7 +471,15 @@ func (c *tableCache) columns() []AutoColumn {
 func (c *tableCache) getColumnCache(col string) *columnCache {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.mu.cols[col]
+	if cc := c.mu.cols[sqlcompat.ToLower(col)]; cc != nil {
+		return cc
+	}
+	for name, cc := range c.mu.cols {
+		if sameColumnName(name, col) {
+			return cc
+		}
+	}
+	return nil
 }
 
 func (c *tableCache) close() error {
@@ -248,7 +498,11 @@ func (c *tableCache) adjust(
 	cols []AutoColumn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for idx := range c.cols {
+	for idx := range c.cols[:c.reserved] {
+		if c.cols[idx].onDemand {
+			// No speculative range to carry across a reset. Preserve the durable offset.
+			continue
+		}
 		v, err := c.mu.cols[c.cols[idx].ColName].current(ctx)
 		if err != nil {
 			return err
