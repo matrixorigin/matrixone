@@ -432,7 +432,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			if warnings := runCompile.proc.GetWarningDiagnosticBatch(); warnings != nil {
 				warnings.CloseForWrites()
 				receiver.warningTotal, receiver.warningRecords, receiver.warningExpressions,
-					receiver.warningBudget, receiver.warningCharge, _ = warnings.TakeRemote()
+					receiver.warningBudget, receiver.warningCharge, _, receiver.warningGroupConcatCuts = warnings.TakeRemoteWithCuts()
 				runCompile.proc.SetWarningDiagnosticBatch(nil)
 			}
 			if allocationAttempt != nil {
@@ -574,6 +574,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			return runErr
 		}
 		runCompile.InitPipelineContextToExecuteQuery()
+		runCompile.proc.BeginRemoteGroupConcatAttempt()
 		// The connection may close while a shared role loader is inside catalog
 		// I/O. Pipeline cancellation alone does not cancel its query context.
 		if cache := runCompile.currentRolesCache; cache != nil {
@@ -603,6 +604,10 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		}()
 
 		runErr = s.MergeRun(runCompile)
+		// A local early stop can still have delivered a truncated batch.
+		// Report the fact even on cancellation. Only the coordinator may
+		// promote it, once destination validation and all drains have ended.
+		receiver.groupConcatCut, receiver.groupConcatComplete = runCompile.proc.GroupConcatAttempt().Status()
 		if runErr == nil {
 			receiver.firstGeneratedInsertID = runCompile.proc.GetStatementFirstGeneratedID()
 			receiver.writtenInsertIDs = runCompile.proc.GetWrittenInsertIDs()
@@ -817,6 +822,7 @@ type processHelper struct {
 	//analysisNodeList []int32
 	StmtId                 uuid.UUID
 	statementRuntimeIgnore bool
+	statementRuntimeDML    bool
 	maxExecutionTimeActive bool
 	collectWarnings        bool
 	warningRetentionLimit  uint32
@@ -865,6 +871,9 @@ type messageReceiverOnServer struct {
 	resourceMissingMemoryDomains      uint64
 	resourcePendingAllocationGroups   []remoteAllocationGroupPending
 	resourceCompletedAllocationGroups []string
+	warningGroupConcatCuts            uint64
+	groupConcatCut                    uint64
+	groupConcatComplete               bool
 	warningTotal                      uint64
 	warningRecords                    []process.WarningDiagnostic
 	warningExpressions                []uint64
@@ -1033,7 +1042,7 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		txn := proc.GetTxnOperator().Txn()
 		txnId := txn.GetID()
 		stmtProfile := process.NewStmtProfile(uuid.UUID(txnId), pHelper.StmtId)
-		stmtProfile.SetStatementRuntimeProfile("", "", pHelper.statementRuntimeIgnore)
+		stmtProfile.SetRemoteStatementProfile(pHelper.statementRuntimeDML, pHelper.statementRuntimeIgnore)
 		proc.Base.StmtProfile = stmtProfile
 	}
 
@@ -1225,6 +1234,9 @@ func (receiver *messageReceiverOnServer) setTerminalAnalysis(message *pipeline.M
 		MissingMemoryDomainCount:  receiver.resourceMissingMemoryDomains,
 		PendingAllocationGroups:   receiver.resourcePendingAllocationGroups,
 		CompletedAllocationGroups: receiver.resourceCompletedAllocationGroups,
+		WarningGroupConcatCuts:    receiver.warningGroupConcatCuts,
+		GroupConcatCut:            receiver.groupConcatCut,
+		GroupConcatComplete:       receiver.groupConcatComplete,
 		WarningTotal:              receiver.warningTotal,
 		WarningRecords:            receiver.warningRecords,
 		WarningExpressions:        receiver.warningExpressions,
@@ -1264,6 +1276,7 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 		txnClient:              cli,
 		affectedRows:           procInfo.AffectedRows,
 		statementRuntimeIgnore: procInfo.StatementRuntimeIgnore,
+		statementRuntimeDML:    procInfo.StatementRuntimeDml,
 		maxExecutionTimeActive: procInfo.MaxExecutionTimeActive,
 		collectWarnings:        procInfo.CollectWarningDiagnostics,
 		warningRetentionLimit:  procInfo.WarningRetentionLimit,

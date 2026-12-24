@@ -206,6 +206,12 @@ func (opts StatementOption) WithIndexBackfillOpt(database string, opt *plan.Alte
 	return opts
 }
 
+// WithCTASPopulation marks the internal INSERT that populates a CREATE TABLE ... AS SELECT target.
+func (opts StatementOption) WithCTASPopulation() StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{Purpose: InternalInsertCTAS}
+	return opts
+}
+
 func (opts StatementOption) InternalInsertOptions() *InternalInsertOptions {
 	return opts.internalInsertOptions
 }

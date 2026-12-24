@@ -183,7 +183,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
-	var text string
+	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
 		statement = cw.GetAst()
@@ -192,26 +192,19 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 		ses.ast = statement
 		binExec, prepareName := cw.BinaryExecute()
 		execSql := makeExecuteSql(ctx, ses, statement, binExec, prepareName)
+		text = envStmt
 		if len(execSql) != 0 {
-			bb := strings.Builder{}
-			bb.WriteString(envStmt)
-			bb.WriteString(" // ")
-			bb.WriteString(execSql)
-			text = commonutil.Abbreviate(bb.String(), int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
-		} else {
-			// ignore envStmt == ""
-			// case: exec `set @t = 2;` will trigger an internal query with the same session.
-			// If you need real sql, can try:
-			//	+ fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-			//	+ cw.GetAst().Format(fmtCtx)
-			//  + envStmt = fmtCtx.String()
-			text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
+			text += " // " + execSql
+		}
+		// Same-session derived SQL is implementation work of the client command.
+		if !ses.IsDerivedStmt() {
+			ses.setProcessListInfo(text)
 		}
 	} else {
 		u, _ := util.FastUuid()
 		stmID = uuid.UUID(u)
-		text = commonutil.Abbreviate(envStmt, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	}
+	text = commonutil.Abbreviate(text, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))
 	ses.SetStmtId(stmID)
 	stmtTyp := getStatementType(statement).GetStatementType()
 	queryTyp := getStatementType(statement).GetQueryType()
@@ -356,37 +349,11 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 }
 
 func isIgnoreStatement(statement tree.Statement) bool {
-	switch stmt := statement.(type) {
-	case *tree.Insert:
-		return len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil
-	case *tree.Update:
-		return stmt.Ignore
-	case *tree.Load:
-		return isLoadDataIgnore(stmt)
-	default:
-		return false
-	}
-}
-
-func isLoadDataIgnore(stmt *tree.Load) bool {
-	if stmt == nil {
-		return false
-	}
-	_, ok := stmt.DuplicateHandling.(*tree.DuplicateKeyIgnore)
-	return ok
+	return compile.StatementIgnoresErrors(statement)
 }
 
 func refreshProcessStmtProfileForPreparedStmt(proc *process.Process, statement tree.Statement) {
-	if proc == nil || statement == nil {
-		return
-	}
-
-	stmtProfile := proc.GetStmtProfile()
-	stmtProfile.SetStatementRuntimeProfile(
-		getStatementType(statement).GetStatementType(),
-		getStatementType(statement).GetQueryType(),
-		isIgnoreStatement(statement),
-	)
+	compile.BindStatementRuntimeProfile(proc, statement)
 }
 
 var RecordParseErrorStatement = func(ctx context.Context, ses *Session, proc *process.Process, envBegin time.Time,
@@ -1562,7 +1529,9 @@ func (ses *Session) mysqlDDLCompat() bool {
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
 	case *tree.TruncateTable:
-		return true
+		// Preserve MySQL's default boundary, but let native clients roll
+		// back a reload and any preceding writes in the same transaction.
+		return !ses.sqlModeHasMatrixOneNative()
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
 			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&
@@ -3187,6 +3156,14 @@ func handleShowRecoveryWindow(ses FeSession, execCtx *ExecCtx, srw *tree.ShowRec
 		return err
 	}
 	return err
+}
+
+// A prepared SHOW COLLATION has a compiled catalog query. Stream its rows
+// using the prepared column types instead of sending a text-protocol result.
+type preparedShowCollation struct{ *tree.ShowCollation }
+
+func (*preparedShowCollation) StmtKind() tree.StmtKind {
+	return tree.MakeStmtKind(tree.OUTPUT_RESULT_ROW, tree.RESP_STREAM_RESULT_ROW, tree.EXEC_IN_ENGINE)
 }
 
 // handleShowCollation lists the info of collation
@@ -5441,6 +5418,9 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if sc, ok := execCtx.stmt.(*tree.ShowCollation); ok && ret != nil {
+		execCtx.stmt = &preparedShowCollation{sc}
+	}
 	if execCtx.input.isBinaryProtExecute {
 		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
 			return err
@@ -6167,7 +6147,8 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
-	ses.SetCmd(req.GetCmd())
+	ses.beginProcessListCommand(req.GetCmd())
+	defer ses.finishProcessListCommand()
 	switch req.GetCmd() {
 	case COM_QUIT:
 		return resp, moerr.GetMysqlClientQuit()

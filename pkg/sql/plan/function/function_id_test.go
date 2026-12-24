@@ -719,6 +719,7 @@ var predefinedFunids = map[int]int{
 	JSON_MERGE_PATCH:              547,
 	JSON_MERGE_PRESERVE:           548,
 	JSON_OVERLAPS:                 549,
+	INTERNAL_JSON_MEMBER_OF:       578,
 	JSON_DEPTH:                    584,
 	VECBF16_FROM_BASE64:           550,
 	VECF16_FROM_BASE64:            551,
@@ -759,7 +760,9 @@ var predefinedFunids = map[int]int{
 	MO_INDEX_SUB_PART:           623,
 	UNICODE_CI_KEY:              660,
 	UNICODE_CI_LIKE:             661,
-	FUNCTION_END_NUMBER:         662,
+	MO_VIEW_SQL:                 662,
+	CONSTRAINT_KEY:              664,
+	FUNCTION_END_NUMBER:         665,
 }
 
 func Test_funids(t *testing.T) {

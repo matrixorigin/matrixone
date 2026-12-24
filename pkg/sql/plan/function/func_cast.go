@@ -1071,7 +1071,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	}
 	strictStringWidth := mode.strictStringWidth()
 	if toType.Oid == types.T_json {
-		return castToJSON(from, result, proc, length, selectList)
+		return castToJSON(from, result, proc, length, selectList, mode == castModeExplicit)
 	}
 	reportDataTooLong := allowTrailingSpaceTrim &&
 		(proc == nil || executor.InternalInsertFromContext(proc.Ctx) == nil)
@@ -7132,7 +7132,7 @@ func ConvertJsonBytes(inBytes []byte) ([]byte, error) {
 // castToJSON preserves the source type while producing MatrixOne's encoded
 // ByteJson representation. In particular, text is a JSON document, while the
 // binary family is an opaque JSON BLOB.
-func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, explicit bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	if selectList != nil && selectList.IgnoreAllRow() {
 		rs.SetNullResult(uint64(length))
@@ -7178,6 +7178,10 @@ func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *
 			identity = true
 		case types.T_char, types.T_varchar, types.T_text:
 			value, err = types.ParseSliceToByteJson(from.GetBytesAt(row))
+			// Column assignments use the normal overload and retain the parser error.
+			if err != nil && explicit {
+				return moerr.NewInvalidJSONTextInParam(ctx, 1, "cast_as_json")
+			}
 		case types.T_binary, types.T_varbinary, types.T_blob:
 			value = newTypedByteJson(bytejson.TpCodeOpaque, string(from.GetBytesAt(row)))
 		case types.T_bool:
@@ -7636,7 +7640,7 @@ func strToBit(
 	for i := 0; i < length; i++ {
 		v, null := from.GetStrValue(uint64(i))
 		if null {
-			if err := to.AppendBytes(nil, true); err != nil {
+			if err := to.Append(0, true); err != nil {
 				return err
 			}
 		} else {
@@ -9092,7 +9096,7 @@ func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.Functi
 func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[types.Varlena],
 	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
 	kind := source.GetSourceVector().GetPrepareParamKind()
-	if kind > vector.PrepareParamTemporal {
+	if kind > vector.PrepareParamTemporal && !kind.IsTemporal() {
 		return moerr.NewInternalErrorNoCtxf("unsupported prepared YEAR input kind %d", kind)
 	}
 	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())

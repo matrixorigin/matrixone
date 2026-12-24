@@ -134,7 +134,7 @@ func jsonOverlaps(
 			continue
 		}
 
-		leftDocument, leftNull, err := left.documentAt(row, proc)
+		leftDocument, leftNull, err := left.documentAt(row, proc, 1, "json_overlaps")
 		if err != nil {
 			return err
 		}
@@ -145,7 +145,7 @@ func jsonOverlaps(
 			continue
 		}
 
-		rightDocument, rightNull, err := right.documentAt(row, proc)
+		rightDocument, rightNull, err := right.documentAt(row, proc, 2, "json_overlaps")
 		if err != nil {
 			return err
 		}
@@ -204,6 +204,8 @@ func jsonOverlapEvaluableRows(left, right *jsonOverlapOperand, length int, selec
 func (operand *jsonOverlapOperand) documentAt(
 	row uint64,
 	proc *process.Process,
+	argument int,
+	function string,
 ) (bytejson.ByteJson, bool, error) {
 	if operand.parameter.IsConst() && operand.cached {
 		return operand.document, operand.isNull, operand.err
@@ -223,7 +225,7 @@ func (operand *jsonOverlapOperand) documentAt(
 			)
 		}
 		if err != nil && !bytejson.IsJSONDocumentDepthError(err) {
-			err = moerr.NewInvalidArg(proc.Ctx, "json_overlaps", "invalid JSON document")
+			err = moerr.NewInvalidJSONTextInParam(proc.Ctx, argument, function)
 		}
 	}
 

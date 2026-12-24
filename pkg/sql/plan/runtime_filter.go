@@ -553,6 +553,20 @@ func (builder *QueryBuilder) indexOwnerProbeKeySlot(node, scan *plan.Node) (int,
 	return keySlot, keySlot >= 0 && ownerSlot >= 0 && keySlot != ownerSlot
 }
 
+// A single key can probe the original storage column without changing join
+// equality. HashBuild closes the exact filter over both signs of zero.
+// Float PK readers skip sorted point searches because of NaNs. Request a
+// row filter as well as block pruning before serializing the probe rows.
+func storageFilterInputs(probe, build *plan.Expr) (*plan.Expr, *plan.Expr, bool) {
+	if raw := function.ConstraintKeyInput(probe); raw != nil && function.ConstraintKeyInput(build) != nil {
+		return raw, build, types.T(raw.Typ.Id).IsFloat()
+	}
+	if col, src := function.SerializedFloatColumn(probe), function.SerializedFloatColumn(build); col != nil && src != nil {
+		return col, src, true
+	}
+	return probe, build, false
+}
+
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	if builder.qry.Nodes[nodeID].QueryPublicationBarrier || builder.hasPartialQueryPublication(nodeID) {
 		return
@@ -639,7 +653,7 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	}
 
 	var probeExprs, buildExprs []*plan.Expr
-
+	var filterRows bool
 	publicationScope := builder.queryPublicationBoundaryBelow(nodeID)
 	for _, expr := range node.OnList {
 		if publicationScope && !builder.queryPublicationExprIsTotal(expr) {
@@ -647,12 +661,16 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 		}
 		if isEquiCond(expr, leftTags, rightTags) {
 			args := expr.GetF().Args
-			if !ExprIsZonemappable(builder.GetContext(), args[0]) &&
-				serializedRuntimeFilterComponentCol(args[0]) == nil {
+			probe, build := args[0], args[1]
+			if len(node.OnList) == 1 && (node.JoinType == plan.Node_DEDUP || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_ANTI && node.IsRightJoin) {
+				probe, build, filterRows = storageFilterInputs(probe, build)
+			}
+			if !ExprIsZonemappable(builder.GetContext(), probe) &&
+				serializedRuntimeFilterComponentCol(probe) == nil {
 				return
 			}
-			probeExprs = append(probeExprs, args[0])
-			buildExprs = append(buildExprs, args[1])
+			probeExprs = append(probeExprs, probe)
+			buildExprs = append(buildExprs, build)
 
 		}
 	}
@@ -832,7 +850,7 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 			//}
 		}
 
-		notOnPk := probeCol.Name != tableDef.Pkey.PkeyColName
+		notOnPk := filterRows || probeCol.Name != tableDef.Pkey.PkeyColName
 		inLimit := GetInFilterCardLimit(sid)
 		if sortOrder == 0 {
 			inLimit = GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt)

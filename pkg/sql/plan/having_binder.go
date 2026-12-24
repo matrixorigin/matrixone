@@ -40,6 +40,25 @@ func NewHavingBinder(builder *QueryBuilder, ctx *BindContext) *HavingBinder {
 	return b
 }
 
+// Independent GROUP_CONCAT calls have independently observable warnings.
+// Alias expansion reuses the original syntax node and its aggregate.
+func groupConcatCall(expr tree.Expr) (*tree.FuncExpr, bool) {
+	fn, ok := expr.(*tree.FuncExpr)
+	return fn, ok && fn.WindowSpec == nil && fn.FuncName != nil && strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat)
+}
+
+func (bc *BindContext) aggregatePosition(expr tree.Expr, key string) (int32, bool) {
+	if fn, ok := groupConcatCall(expr); ok {
+		// Projection binding preserves independent SELECT calls by pointer. The
+		// ORDER BY binder supplies a separate structural match only after it has
+		// narrowed the candidate set to selected projections.
+		pos, found := bc.groupConcatByExpr[fn]
+		return pos, found
+	}
+	pos, found := bc.aggregateByAst[key]
+	return pos, found
+}
+
 func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	astStr := windowExprAstKey(astExpr)
 
@@ -52,7 +71,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 		}
 	}
 
-	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
+	if colPos, ok := b.ctx.aggregatePosition(astExpr, astStr); ok {
 		if b.insideAgg {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "nested aggregate function")
 		}
@@ -262,6 +281,12 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 	colPos := int32(len(b.ctx.aggregates))
 	astStr := semanticAstKey(astExpr)
 	b.ctx.aggregateByAst[astStr] = colPos
+	if funcName == NameGroupConcat {
+		if b.ctx.groupConcatByExpr == nil {
+			b.ctx.groupConcatByExpr = make(map[*tree.FuncExpr]int32)
+		}
+		b.ctx.groupConcatByExpr[astExpr] = colPos
+	}
 	b.ctx.aggregates = append(b.ctx.aggregates, expr)
 
 	return &plan.Expr{

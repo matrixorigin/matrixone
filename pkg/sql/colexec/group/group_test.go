@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1121,6 +1122,118 @@ func TestH0NeverRequestsGenericGroupSpill(t *testing.T) {
 			wantMem := ctr.memUsed()
 			require.False(t, ctr.needSpill(analyzer))
 			require.Equal(t, wantMem, analyzer.GetOpStats().MemorySize)
+		})
+	}
+}
+
+func TestGroupedConcatWarnsOncePerTruncatedGroup(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(1, true, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	input := batch.NewWithSize(2)
+	input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 1, 2, 2}, nil, proc.Mp())
+	input.Vecs[1] = testutil.MakeVarcharVector([]string{"abc", "de", "abc", "de"}, nil, proc.Mp())
+	input.SetRowCount(4)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	agg := aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, false, []*plan.Expr{colExpr(1, types.T_varchar)}, aggexec.EncodeGroupConcatConfig("", 4))
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int32)}, []aggexec.AggFuncExecExpression{agg})
+	g.AppendChild(child)
+	t.Cleanup(func() {
+		g.Free(proc, false, nil)
+		g.Release()
+		child.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, g.Prepare(proc))
+	outputs := collectBatches(t, g, proc)
+	require.Len(t, outputs, 1)
+	require.Equal(t, 2, outputs[0].RowCount())
+	total, records, owner, charge, _ := warnings.Take()
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+	require.EqualValues(t, 2, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1260, Message: "Row 2 was cut by GROUP_CONCAT()"}}, records)
+}
+
+func TestGroupConcatStatementDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, stmt, mode string
+		ignore           bool
+		limit            int
+		wantError        bool
+	}{
+		{"strict delete", "Delete", "TRADITIONAL", false, 0, true},
+		{"delete ignore", "Delete", "STRICT_TRANS_TABLES", true, 1, false},
+		{"strict replace", "Replace", "STRICT_TRANS_TABLES", false, 0, true},
+		{"strict without batch", "Insert", "STRICT_TRANS_TABLES", false, -1, true},
+		{"strict zero retention", "Insert", "STRICT_ALL_TABLES", false, 0, true},
+		{"strict populated batch", "Update", "STRICT_TRANS_TABLES", false, 1, true},
+		{"select", "Select", "STRICT_TRANS_TABLES", false, 1, false},
+		{"ignore", "Insert", "STRICT_ALL_TABLES", true, 1, false},
+		{"ignore zero retention", "Insert", "STRICT_TRANS_TABLES", true, 0, false},
+		{"permissive", "Insert", "", false, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer func() {
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			}()
+			proc.SetStmtProfile(&process.StmtProfile{})
+			query := "DML"
+			if tc.stmt == "Select" {
+				query = "DQL"
+			}
+			proc.GetStmtProfile().SetStatementRuntimeProfile(tc.stmt, query, tc.ignore)
+			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.mode, nil })
+			if tc.limit >= 0 {
+				warnings := process.NewWarningDiagnosticBatch(tc.limit, true, process.NewWarningDiagnosticBudget(4096))
+				proc.SetWarningDiagnosticBatch(warnings)
+				defer warnings.Discard()
+			}
+			proc.BeginGroupConcatAttempt()
+			// Use the group operator's own pool and a child pipeline, as in
+			// INSERT ... SELECT. The coordinator sees the cut after flush.
+			worker := proc.NewContextChildProc(0)
+			defer worker.Cancel(nil)
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = testutil.MakeVarcharVector([]string{"abc", "de"}, nil, proc.Mp())
+			input.SetRowCount(2)
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+			defer child.Free(worker, false, nil)
+			agg := aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, false,
+				[]*plan.Expr{colExpr(0, types.T_varchar)}, aggexec.EncodeGroupConcatConfig("", 4))
+			g := newGroupOp(worker, nil, []aggexec.AggFuncExecExpression{agg})
+			g.AppendChild(child)
+			defer g.Release()
+			defer g.Free(worker, false, nil)
+			require.NoError(t, g.Prepare(worker))
+			outputs := collectBatches(t, g, worker)
+			require.Len(t, outputs, 1)
+			require.Equal(t, "abcd", string(outputs[0].Vecs[0].GetBytesAt(0)))
+			err := proc.GroupConcatCutError()
+			if tc.wantError {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.EqualValues(t, 1260, sqlErr.MySQLCode())
+				require.Equal(t, "HY000", sqlErr.SqlState())
+				require.EqualError(t, err, "Row 2 was cut by GROUP_CONCAT()")
+				proc.Base.GetContextBase().BuildQueryCtx(proc.Ctx)
+				defer proc.ResetQueryContext()
+				require.NoError(t, proc.GroupConcatCutError())
+				return
+			}
+			require.NoError(t, err)
+			total, records, budget, charge, _ := proc.GetWarningDiagnosticBatch().Take()
+			budget.Release(charge)
+			require.EqualValues(t, 1, total)
+			require.Len(t, records, tc.limit)
+			if tc.limit > 0 {
+				require.EqualValues(t, 1260, records[0].Code)
+			}
 		})
 	}
 }

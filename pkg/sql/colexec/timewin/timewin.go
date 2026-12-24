@@ -801,7 +801,7 @@ func (ctr *container) calRes(ap *TimeWin, proc *process.Process) (err error) {
 	ctr.bat = batch.NewWithSize(ctr.colCnt)
 	i := 0
 	for _, agg := range ctr.aggs {
-		vecs, err := agg.Flush()
+		vecs, err := colexec.FlushAggregate(proc, agg)
 		if err != nil {
 			return err
 		}

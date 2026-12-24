@@ -321,6 +321,7 @@ type txnOperator struct {
 	reset struct {
 		fixedSnapshot                      bool
 		repeatableReads                    bool
+		recovery                           lockservice.RecoveryStamp
 		txnID                              []byte
 		parent                             atomic.Pointer[txnOperator]
 		waiter                             *activeTxnWaiter
@@ -766,6 +767,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.fixedSnapshot = false
 	tc.reset.repeatableReads = false
+	tc.reset.recovery = lockservice.RecoveryStamp{}
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -1437,7 +1439,7 @@ func (tc *txnOperator) CheckLockTableBinds(ctx context.Context) error {
 		invalid,
 		func(bind lock.LockTable) bool {
 			for _, hold := range lockTables {
-				if hold.Table == bind.Table && !hold.Changed(bind) {
+				if hold.Table == bind.Table && !hold.Changed(bind) && hold.SourceEpoch == bind.SourceEpoch {
 					return true
 				}
 			}
@@ -1462,7 +1464,7 @@ func (tc *txnOperator) doAddLockTableLocked(value lock.LockTable) error {
 	for _, l := range tc.mu.lockTables {
 		if l.Group == value.Group &&
 			l.Table == value.Table {
-			if l.Changed(value) {
+			if l.Changed(value) || l.SourceEpoch != value.SourceEpoch {
 				return moerr.NewLockTableBindChangedNoCtx()
 			}
 			return nil
@@ -1642,9 +1644,11 @@ func (tc *txnOperator) doWrite(
 			Method: commitMethod,
 			Flag:   txn.SkipResponseFlag,
 			CommitRequest: &txn.TxnCommitRequest{
-				Payload:          txnReqs,
-				DeadlineUnixNano: commitDeadline.UnixNano(),
-				CommitSequence:   commitSequence,
+				Payload:             txnReqs,
+				DeadlineUnixNano:    commitDeadline.UnixNano(),
+				CommitSequence:      commitSequence,
+				RetiredEpoch:        tc.reset.recovery.Epoch,
+				RecoveryAllocatorID: tc.reset.recovery.AllocatorID,
 			}})
 	}
 	if commit && tc.markAbortedLocked() {
@@ -1893,7 +1897,7 @@ func (tc *txnOperator) handleErrorResponse(ctx context.Context, resp txn.TxnResp
 				resp.CommitResponse.InvalidLockTables,
 				func(bind lock.LockTable) bool {
 					for _, hold := range tc.mu.lockTables {
-						if hold.Table == bind.Table && !hold.Changed(bind) {
+						if hold.Table == bind.Table && !hold.Changed(bind) && hold.SourceEpoch == bind.SourceEpoch {
 							return true
 						}
 					}

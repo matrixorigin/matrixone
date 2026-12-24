@@ -15,6 +15,7 @@
 package process
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -157,4 +158,59 @@ func TestExpressionWarningsMergeByOccurrenceWithoutRetainedMessages(t *testing.T
 	require.EqualValues(t, 3, total)
 	require.Empty(t, records)
 	require.Zero(t, budget.Used())
+}
+
+func TestGroupConcatFailureKeepsConversionWarnings(t *testing.T) {
+	for _, limit := range []int{0, 4} {
+		budget := NewWarningDiagnosticBudget(4096)
+		parent := NewWarningDiagnosticBatch(limit, true, budget)
+		child := parent.NewWarningDiagnosticBatch()
+		child.AddWarning(1260, func() string { return "cut" })
+		child.AddWarning(1265, func() string { return "conversion" })
+		require.True(t, child.AppendRemoteWarnings(2, nil, nil, 2))
+		parent.PublishWarningDiagnosticBatch(child)
+		require.True(t, parent.SealFailure())
+		total, records, owner, charge, _ := parent.Take()
+		require.EqualValues(t, 1, total)
+		if limit == 0 {
+			require.Empty(t, records)
+		} else {
+			require.Equal(t, []WarningDiagnostic{{Level: "Warning", Code: 1265, Message: "conversion"}}, records)
+		}
+		owner.Release(charge)
+		require.Zero(t, budget.Used())
+	}
+}
+
+func TestGroupConcatAttemptConcurrentPublication(t *testing.T) {
+	for _, cut := range []bool{true, false} {
+		a := &GroupConcatAttempt{}
+		var wg sync.WaitGroup
+		const writers = 8
+		var commits, aborts int
+		start := make(chan struct{})
+		for i := range writers {
+			wg.Go(func() {
+				<-start
+				a.StageWrite(func(context.Context) error { commits++; return nil },
+					func(context.Context, error) error { aborts++; return nil })
+				if i == writers-1 && cut {
+					a.Report(7, true)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		row, complete := a.Status()
+		require.True(t, complete)
+		var cause error
+		if cut {
+			require.EqualValues(t, 7, row)
+			cause = context.Canceled
+		}
+		require.ErrorIs(t, a.FinishWrites(t.Context(), cause), cause)
+		require.NoError(t, a.FinishWrites(t.Context(), nil))
+		require.Equal(t, writers, commits+aborts)
+		require.Equal(t, cut, aborts == writers)
+	}
 }

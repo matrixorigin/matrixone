@@ -764,7 +764,7 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 		task.createdMergedObjectName = name.String()
 	}
 	for _, bat := range writtenBatches {
-		_, err = writer.WriteBatch(bat)
+		err = writeFlushBatch(writer, bat, schema, seqnums)
 		if err != nil {
 			return err
 		}

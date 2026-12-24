@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -59,11 +58,26 @@ const (
 	backupProtectionRemoveCmd = "remove_checker.backup."
 )
 
-func getFileNames(ctx context.Context, retBytes [][][]byte) ([]string, error) {
-	var err error
-	cr := ctl.Result{}
-	err = json.Unmarshal(retBytes[0][0], &cr)
+// execBackupControl decodes mo_ctl while the result still owns the vector bytes.
+func execBackupControl(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string, out any) error {
+	res, err := exec.Exec(ctx, sql, opts)
 	if err != nil {
+		return err
+	}
+	defer res.Close()
+	if len(res.Batches) != 1 || res.Batches[0] == nil || res.Batches[0].RowCount() != 1 || len(res.Batches[0].Vecs) != 1 {
+		return moerr.NewInternalError(ctx, "invalid backup control result")
+	}
+	v := res.Batches[0].Vecs[0]
+	if v == nil || v.GetType().Oid != types.T_varchar || v.Length() != 1 || v.IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid backup control value")
+	}
+	return json.Unmarshal(v.GetBytesAt(0), out)
+}
+
+func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
+	var cr ctl.Result
+	if err := execBackupControl(ctx, exec, opts, "select mo_ctl('dn','Backup','')", &cr); err != nil {
 		return nil, err
 	}
 	rsSlice, ok := cr.Data.([]interface{})
@@ -84,7 +98,7 @@ func getFileNames(ctx context.Context, retBytes [][][]byte) ([]string, error) {
 			fileName = append(fileName, x)
 		}
 	}
-	return fileName, err
+	return fileName, nil
 }
 
 func BackupData(
@@ -101,31 +115,13 @@ func BackupData(
 	}
 	exec := v.(executor.SQLExecutor)
 	opts := executor.Options{}
-	sql := "select mo_ctl('dn','Backup','')"
-	res, err := exec.Exec(ctx, sql, opts)
-	if err != nil {
-		return err
-	}
-
-	var retByts [][][]byte
-	res.ReadRows(func(_ int, cols []*vector.Vector) bool {
-		retByts = append(retByts, executor.GetBytesRows(cols[0]))
-		return true
+	return withBackupProtection(ctx, exec, opts, func(ctx context.Context) error {
+		fileName, err := getBackupFileNames(ctx, exec, opts)
+		if err != nil {
+			return err
+		}
+		return execBackup(ctx, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
 	})
-	res.Close()
-
-	fileName, err := getFileNames(ctx, retByts)
-	if err != nil {
-		return err
-	}
-
-	// Setup backup protection manager
-	//exec, opts = getSQLExecutor(sid)
-	protectionMgr := newBackupProtectionManager(ctx, exec, opts)
-	defer protectionMgr.cleanup()
-
-	count := config.Parallelism
-	return execBackup(ctx, sid, srcFs, dstFs, fileName, int(count), config.BackupTs, config.BackupType, nil, protectionMgr, globalIndex, config.copyFiles)
 }
 
 func getParallelCount(count int) int {
@@ -303,7 +299,6 @@ func execBackup(
 	ts types.TS,
 	typ string,
 	filesList *[]*taeFile,
-	protectionMgr *backupProtectionManager, // Optional: nil for tests, non-nil for production
 	globalIndex *GlobalFileIndex, // Optional: global file index for checking if file already backed up
 	copyFiles backupFileCopier,
 ) error {
@@ -430,21 +425,6 @@ func execBackup(
 	}
 	startTime = time.Now()
 
-	// Set protectedTS to the backup time point
-	// This is the timestamp that should be protected from GC
-	// Use start if available (from trimString), otherwise use baseTS
-	var protectedTS types.TS
-	if !start.IsEmpty() {
-		protectedTS = start
-	} else if !baseTS.IsEmpty() {
-		protectedTS = baseTS
-	}
-
-	// Start backup protection if we have a valid timestamp and protection manager
-	// protectionMgr can be nil in test environments
-	if !protectedTS.IsEmpty() && protectionMgr != nil {
-		protectionMgr.start(protectedTS)
-	}
 	retention, err := loadBackupObjectRetention(ctx, sid, srcFs, start, checkpointObjects)
 	if err != nil {
 		return err
@@ -1296,104 +1276,78 @@ func buildRemoveBackupProtectionSQL() string {
 	return fmt.Sprintf("select mo_ctl('dn','DiskCleaner','%s')", backupProtectionRemoveCmd)
 }
 
-// backupProtectionManager manages backup protection lifecycle
-type backupProtectionManager struct {
-	ctx            context.Context
-	exec           executor.SQLExecutor
-	opts           executor.Options
-	protectedTS    types.TS
-	updateTicker   *time.Ticker
-	updateStopChan chan struct{}
-	protectionSet  bool
-}
-
-// newBackupProtectionManager creates a new backup protection manager
-func newBackupProtectionManager(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) *backupProtectionManager {
-	return &backupProtectionManager{
-		ctx:            ctx,
-		exec:           exec,
-		opts:           opts,
-		updateStopChan: make(chan struct{}),
+// execProtectionSQL requires a positive acknowledgement from every TN.
+// mo_ctl can succeed with an empty result when no TN shard was found.
+func execProtectionSQL(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, sql string) error {
+	var response struct {
+		Result []struct {
+			ReturnStr string `json:"returnStr"`
+		} `json:"result"`
 	}
-}
-
-// start starts backup protection with the given timestamp
-func (mgr *backupProtectionManager) start(protectedTS types.TS) {
-	mgr.protectedTS = protectedTS
-
-	if mgr.exec == nil {
-		logutil.Warn("backup: SQL executor not available, backup protection will not be set")
-		return
+	if err := execBackupControl(ctx, exec, opts, sql, &response); err != nil {
+		return err
 	}
-
-	// Set backup protection via mo_ctl
-	sql := buildBackupProtectionSQL(protectedTS)
-	_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
-	if err != nil {
-		logutil.Errorf("backup: failed to set backup protection: %v", err)
-		// Continue backup even if protection setup fails, but log the error
-		return
+	if len(response.Result) == 0 {
+		return moerr.NewInternalError(ctx, "no TN acknowledged backup protection")
 	}
-
-	mgr.protectionSet = true
-	logutil.Info("backup: backup protection set",
-		common.AnyField("protected-ts", protectedTS.ToString()))
-
-	// Start a ticker to update backup protection periodically
-	mgr.updateTicker = time.NewTicker(backupProtectionUpdateInterval)
-	go mgr.updateLoop()
-}
-
-// updateLoop runs in a goroutine to periodically update backup protection
-func (mgr *backupProtectionManager) updateLoop() {
-	for {
-		select {
-		case <-mgr.updateTicker.C:
-			mgr.updateProtection()
-		case <-mgr.updateStopChan:
-			return
-		case <-mgr.ctx.Done():
-			return
+	for _, ack := range response.Result {
+		if ack.ReturnStr != "OK" {
+			return moerr.NewInternalErrorf(ctx, "backup protection rejected: %s", ack.ReturnStr)
 		}
 	}
+	return nil
 }
 
-// updateProtection updates the backup protection timestamp
-func (mgr *backupProtectionManager) updateProtection() {
-	if mgr.exec == nil {
-		return
+// withBackupProtection covers checkpoint selection, resume validation and copy.
+// Process skips the entire GC cycle while active. This nonzero marker identifies
+// the protection time, not the restore timestamp (which comes from the checkpoint).
+func withBackupProtection(ctx context.Context, exec executor.SQLExecutor, opts executor.Options, backup func(context.Context) error) error {
+	sql := buildBackupProtectionSQL(types.BuildTS(time.Now().UnixNano(), 0))
+	// Bound both initial admission and refresh well within the 20-minute
+	// lease. A late OK may describe protection that has already expired.
+	register := func(parent context.Context) error {
+		request, stop := context.WithTimeout(parent, backupProtectionUpdateInterval)
+		defer stop()
+		if err := execProtectionSQL(request, exec, opts, sql); err != nil {
+			return err
+		}
+		return context.Cause(request)
 	}
-	sql := buildBackupProtectionSQL(mgr.protectedTS)
-	_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
-	if err != nil {
-		logutil.Errorf("backup: failed to update backup protection: %v", err)
-	} else {
-		logutil.Info("backup: backup protection updated")
-	}
-}
-
-// cleanup stops the update ticker and removes backup protection
-// IMPORTANT: Close the channel first to signal the goroutine to exit,
-// then stop the ticker. This prevents deadlock if exec.Exec is blocking
-// in the goroutine. If we stop the ticker first, the goroutine might be
-// stuck in exec.Exec and unable to check updateStopChan channel.
-func (mgr *backupProtectionManager) cleanup() {
-	// Stop the update ticker
-	if mgr.updateTicker != nil {
-		// Close channel first to signal goroutine to exit
-		close(mgr.updateStopChan)
-		// Then stop the ticker (this is safe even if goroutine is still running)
-		mgr.updateTicker.Stop()
+	if err := register(ctx); err != nil {
+		return err
 	}
 
-	// Remove backup protection if it was set
-	if mgr.protectionSet && mgr.exec != nil {
-		sql := buildRemoveBackupProtectionSQL()
-		_, err := mgr.exec.Exec(mgr.ctx, sql, mgr.opts)
-		if err != nil {
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	defer func() {
+		cancel(nil)
+		<-done
+		// Removal must follow the last renewal, even on caller cancellation.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer stop()
+		if err := execProtectionSQL(cleanup, exec, opts, buildRemoveBackupProtectionSQL()); err != nil {
 			logutil.Errorf("backup: failed to remove backup protection: %v", err)
-		} else {
-			logutil.Info("backup: backup protection removed")
 		}
+	}()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(backupProtectionUpdateInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := register(ctx); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	err := backup(ctx)
+	if cause := context.Cause(ctx); cause != nil && (err == nil || errors.Is(err, context.Canceled)) {
+		return cause
 	}
+	return err
 }

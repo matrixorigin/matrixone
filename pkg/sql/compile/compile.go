@@ -144,6 +144,11 @@ func NewCompile(
 	c.sql = sql
 	c.proc.SetMessageBoard(c.MessageBoard)
 	c.stmt = stmt
+	// Non-frontend callers can supply a bare process. Establish the same
+	// policy as prepared and internal execution before binding pipelines.
+	if name, query, _ := proc.GetStmtProfile().GetStatementRuntimeProfile(); name == "" && query == "" {
+		BindStatementRuntimeProfile(proc, stmt)
+	}
 	c.addr = addr
 	c.isInternal = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
@@ -371,6 +376,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -1544,7 +1550,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
-	case plan.Node_MINUS, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 		left, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
@@ -1706,8 +1712,12 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
 				ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
 			}
-			c.updateChanged = &atomic.Uint64{}
-			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.updateChanged.Store}
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
+			}
+			// Multi-target UPDATE attaches one counter per distinct target table.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
 			count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 			ss[0].setRootOperator(count)
 			c.anal.isFirst = false
@@ -4667,8 +4677,9 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 		arg := intersect.NewArgument()
 		arg.HashKey = hashKey
 		op = arg
-	case plan.Node_INTERSECT_ALL:
+	case plan.Node_INTERSECT_ALL, plan.Node_MINUS_ALL:
 		arg := intersectall.NewArgument()
+		arg.Except = nodeType == plan.Node_MINUS_ALL
 		arg.HashKey = hashKey
 		op = arg
 	default:
@@ -5909,6 +5920,20 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	return ss, nil
 }
 
+// Cacheable plans can run under different SQL modes. Keep non-transactional
+// writers on the coordinator whenever their input can cut, even if the
+// initial execution is permissive. Source pipelines may still run remotely.
+func hasGroupConcat(nodes []*plan.Node) bool {
+	// DecodeOverloadID retains the DISTINCT flag in the upper bit.
+	matches := func(id int32) bool { return id&int32(function.DistinctMask>>32) == function.GROUP_CONCAT }
+	for _, n := range nodes {
+		if exprsHaveFunction(n.GetAggList(), matches) || exprsHaveFunction(n.GetWinSpecList(), matches) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
 	if ok, err := isIcebergAppendInsert(c.proc.Ctx, node); err != nil {
@@ -5948,7 +5973,7 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 		if err != nil {
 			return nil, err
 		}
-		if localFileStage {
+		if localFileStage || hasGroupConcat(nodes) {
 			// Only merge scopes on remote CNs onto the current CN.
 			// Same-CN parallel writers share the same filesystem and
 			// use unique filename directives (%U / %<n>N), so they are safe

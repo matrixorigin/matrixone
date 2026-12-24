@@ -333,12 +333,13 @@ func (resper *MysqlResp) respDeferredResultRow(ses *Session, execCtx *ExecCtx) e
 		return err
 	}
 	status := checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt)
+	warnings := ses.statementWarningCount()
 	if writer, ok := resper.mysqlRrWr.(interface {
 		WriteEOFOrOKWithAffectedRows(uint64, uint16, uint16) error
 	}); ok {
-		return writer.WriteEOFOrOKWithAffectedRows(state.affectedRows, 0, status)
+		return writer.WriteEOFOrOKWithAffectedRows(state.affectedRows, warnings, status)
 	}
-	return resper.mysqlRrWr.WriteEOFOrOK(0, status)
+	return resper.mysqlRrWr.WriteEOFOrOK(warnings, status)
 }
 
 type queryResultFinalizer interface {
