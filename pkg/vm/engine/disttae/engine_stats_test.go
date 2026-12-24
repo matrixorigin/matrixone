@@ -322,7 +322,7 @@ func TestVersionedStatsPublicationLinearizesWithCatalogChange(t *testing.T) {
 		require.ErrorContains(t, err, "current version 1")
 		require.False(t, published)
 		e.globalStats.mu.Lock()
-		require.Same(t, firstStats, e.globalStats.mu.statsInfoMap[key])
+		require.Same(t, firstStats, e.globalStats.mu.statsInfoMap.get(key))
 		require.Equal(t, uint32(0), e.globalStats.mu.tableDefVersions[key])
 		e.globalStats.mu.Unlock()
 		require.Same(t, firstStats,
@@ -407,7 +407,7 @@ func TestVersionedStatsPublicationLinearizesWithCatalogChange(t *testing.T) {
 			require.False(t, canceledResult.published)
 			e.globalStats.beforeVersionedStatsPublish = nil
 			e.globalStats.mu.Lock()
-			require.Same(t, secondStats, e.globalStats.mu.statsInfoMap[key],
+			require.Same(t, secondStats, e.globalStats.mu.statsInfoMap.get(key),
 				"cancellation before the final cache swap must preserve last-good statistics")
 			require.Equal(t, uint32(1), e.globalStats.mu.tableDefVersions[key],
 				"cancellation before the final cache swap must preserve the schema binding")
@@ -493,7 +493,7 @@ func TestStatsRefreshContextClosesOwnerWatcherRegistrationRace(t *testing.T) {
 func TestCoordinateStatsUpdateCancellationReleasesUpdateGeneration(t *testing.T) {
 	gs := &GlobalStats{}
 	gs.initStatsRefreshAdmission()
-	gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
 	key := pb.StatsInfoKey{AccId: 1, TableID: 42}
 
 	release, err := gs.acquireStatsRefresh(context.Background(), key)
@@ -509,7 +509,7 @@ func TestCoordinateStatsUpdateCancellationReleasesUpdateGeneration(t *testing.T)
 	})
 
 	gs.updatingMu.Lock()
-	record := gs.updatingMu.updating[key]
+	record := gs.updatingMu.updating.get(key)
 	gs.updatingMu.Unlock()
 	require.NotNil(t, record)
 	require.False(t, record.inProgress,
@@ -519,13 +519,13 @@ func TestCoordinateStatsUpdateCancellationReleasesUpdateGeneration(t *testing.T)
 func TestCompleteAutomaticStatsRefreshKeepsMetadataInsideAdmission(t *testing.T) {
 	gs := &GlobalStats{}
 	gs.initStatsRefreshAdmission()
-	gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
-	gs.mu.statsInfoMap = make(map[pb.StatsInfoKey]*pb.StatsInfo)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
 	gs.mu.cond = sync.NewCond(&gs.mu)
 	key := pb.StatsInfoKey{AccId: 1, TableID: 42}
 
 	generation := &updateRecord{inProgress: true}
-	gs.updatingMu.updating[key] = generation
+	gs.updatingMu.updating.set(key, generation)
 	oldRelease, err := gs.acquireStatsRefresh(context.Background(), key)
 	require.NoError(t, err)
 
@@ -552,7 +552,7 @@ func TestCompleteAutomaticStatsRefreshKeepsMetadataInsideAdmission(t *testing.T)
 	require.NoError(t, newerErr)
 
 	gs.updatingMu.Lock()
-	record := *gs.updatingMu.updating[key]
+	record := *gs.updatingMu.updating.get(key)
 	gs.updatingMu.Unlock()
 	require.False(t, record.inProgress)
 	require.Equal(t, int64(100), record.baseObjectCount)
@@ -569,8 +569,8 @@ func TestCoordinateStatsUpdateSubscribeFailurePreservesLastPublishedStats(t *tes
 	newGlobalStats := func() *GlobalStats {
 		gs := &GlobalStats{engine: &Engine{}}
 		gs.initStatsRefreshAdmission()
-		gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
-		gs.mu.statsInfoMap = make(map[pb.StatsInfoKey]*pb.StatsInfo)
+		gs.updatingMu.updating = make(statsByTable[*updateRecord])
+		gs.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
 		gs.mu.cond = sync.NewCond(&gs.mu)
 		return gs
 	}
@@ -586,7 +586,7 @@ func TestCoordinateStatsUpdateSubscribeFailurePreservesLastPublishedStats(t *tes
 	t.Run("retain last successful publication", func(t *testing.T) {
 		gs := newGlobalStats()
 		lastGood := newStats()
-		gs.mu.statsInfoMap[key] = lastGood
+		gs.mu.statsInfoMap.set(key, lastGood)
 
 		generation := gs.currentOrCreateUpdateRecord(key)
 		gs.coordinateStatsUpdateJob(statsUpdateJob{
@@ -595,7 +595,7 @@ func TestCoordinateStatsUpdateSubscribeFailurePreservesLastPublishedStats(t *tes
 		})
 
 		gs.mu.Lock()
-		got, exists := gs.mu.statsInfoMap[key]
+		got, exists := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		require.True(t, exists)
 		require.Same(t, lastGood, got,
@@ -612,7 +612,7 @@ func TestCoordinateStatsUpdateSubscribeFailurePreservesLastPublishedStats(t *tes
 		})
 
 		gs.mu.Lock()
-		got, exists := gs.mu.statsInfoMap[key]
+		got, exists := gs.mu.statsInfoMap.lookup(key)
 		gs.mu.Unlock()
 		require.True(t, exists,
 			"the first failed automatic generation must still wake synchronous waiters")
@@ -626,7 +626,7 @@ func TestExplicitStatsRefreshSubscribeFailureDoesNotRetainGeneration(t *testing.
 	}
 	gs := &GlobalStats{engine: &Engine{}}
 	gs.initStatsRefreshAdmission()
-	gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
 
 	fault.Enable()
 	t.Cleanup(func() { fault.Disable() })
@@ -641,7 +641,7 @@ func TestExplicitStatsRefreshSubscribeFailureDoesNotRetainGeneration(t *testing.
 	require.Nil(t, stats)
 
 	gs.updatingMu.Lock()
-	_, retained := gs.updatingMu.updating[key]
+	_, retained := gs.updatingMu.updating.lookup(key)
 	gs.updatingMu.Unlock()
 	require.False(t, retained,
 		"a failed subscription has no cleanup owner and must not create a generation")
@@ -656,8 +656,8 @@ func TestInitialStatsGetSubscribeFailureDoesNotQueueOwnerlessGeneration(t *testi
 		updateC:      make(chan statsUpdateJob, 1),
 		queueWatcher: newQueueWatcher(),
 	}
-	gs.updatingMu.updating = make(map[pb.StatsInfoKey]*updateRecord)
-	gs.mu.statsInfoMap = make(map[pb.StatsInfoKey]*pb.StatsInfo)
+	gs.updatingMu.updating = make(statsByTable[*updateRecord])
+	gs.mu.statsInfoMap = make(statsByTable[*pb.StatsInfo])
 	gs.mu.cond = sync.NewCond(&gs.mu)
 
 	fault.Enable()
@@ -686,7 +686,7 @@ func TestInitialStatsGetSubscribeFailureDoesNotQueueOwnerlessGeneration(t *testi
 	}
 
 	gs.updatingMu.Lock()
-	_, retained := gs.updatingMu.updating[key]
+	_, retained := gs.updatingMu.updating.lookup(key)
 	gs.updatingMu.Unlock()
 	require.False(t, retained)
 	require.Empty(t, gs.updateC)

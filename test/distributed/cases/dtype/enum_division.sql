@@ -1,0 +1,125 @@
+-- /, DIV and ~ read an ENUM as the number of its member, as +, - and * do
+drop database if exists enum_division;
+create database enum_division;
+use enum_division;
+create table t (id int primary key, e enum('3','1','2'), n enum('1','2','3') not null, i int, b bigint, u bigint unsigned, d decimal(10,2), f float, g double, v varchar(10), bt bit(8), bo bool, y year);
+insert into t values (1, '3', '3', 10, 10, 10, 2.50, 0.5, 0.25, '4', 7, true, 2024), (2, '1', '1', -7, -7, 7, 1.00, 2, 4, '2.5', 2, true, 2000), (3, '2', '2', 0, 0, 0, 0, 0, 0, '0', 0, false, 1999), (4, null, '1', 5, null, 5, null, 1, null, null, 3, null, null);
+select id, e / 2, 2 / e, e div 2, 7 div e, ~e, e / n, e div n from t order by id;
+select id, e / i, i / e, e div i, i div e from t order by id;
+select id, e / b, b / e, e div b, b div e from t order by id;
+select id, e / u, u / e, e div u, u div e from t order by id;
+select id, e / d, d / e, e div d, d div e from t order by id;
+select id, e / f, f / e, e / g, g / e, e / v, v / e from t order by id;
+select id, e / bt, bt / e, e div bt, bt div e from t order by id;
+select id, e / bo, bo / e, e div bo, bo div e from t order by id;
+select id, e / y, y / e, e div y, y div e from t order by id;
+select e / 0, e div 0, e / null, e div null from t where id = 1;
+-- in filters, groups, aggregates and other expressions
+select id from t where e / 2 > 0.5 order by id;
+select id from t where e div 2 = 1 order by id;
+select id from t where ~e = 18446744073709551614 order by id;
+select n div 2 as h, count(*), sum(e / 2) from t group by n div 2 order by h;
+select id, (e + 1) / 2, -(e / 2), round(e / 3, 2), if(id < 3, e, n) / 2 from t order by id;
+prepare p from 'select id, e / ?, e div ?, ? / e from t order by id';
+set @a = 2;
+execute p using @a, @a, @a;
+deallocate prepare p;
+-- a DECIMAL parameter of DIV stays exact
+create table w (id int primary key, e enum('a','b','c','d','e','f','g','h','i','j','k','l','m','n'));
+insert into w values (7, 'g'), (14, 'n');
+select id, e div 0.07, id div 0.07 from w order by id;
+prepare p from 'select id, e div ?, id div ?, (e div ?) + 1, ? div e from w order by id';
+set @a = 0.07;
+execute p using @a, @a, @a, @a;
+set @a = 3;
+execute p using @a, @a, @a, @a;
+deallocate prepare p;
+-- DIV next to an unsigned operand is unsigned and has the whole range of BIGINT UNSIGNED
+create table x (id int primary key, e enum('a','b','c'), u bigint unsigned, u4 int unsigned, bt bit(64));
+insert into x values (1, 'a', 9223372036854775807, 4294967295, 9223372036854775807), (2, 'a', 9223372036854775808, 0, 9223372036854775808), (3, 'a', 18446744073709551615, 1, 18446744073709551615), (4, 'b', 18446744073709551615, 2, 18446744073709551615), (5, 'c', 1, 3, 1), (6, null, 1, 1, 1), (7, 'c', null, null, null), (8, 'c', 0, 0, 0);
+select id, u div e, e div u, u4 div e, e div u4, bt div e, e div bt from x order by id;
+select id from x where u div e > 9223372036854775807 order by id;
+-- member number 0 and other zero divisors: NULL in a query, an error in a strict INSERT
+set @old_mode = @@sql_mode;
+set sql_mode = '';
+insert into x values (9, 'no member', 5, 5, 5);
+set sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+select id, e + 0, u div e, e div u, bt div e, e div bt from x where id > 5 order by id;
+create table xz (q bigint unsigned);
+insert into xz select e div u from x where id = 8;
+insert into xz select u div e from x where id = 9;
+select count(*) from xz;
+set sql_mode = @old_mode;
+create table xd as select u div e as q from x where id < 6;
+show columns from xd;
+select (u div e) - 5 from x where id = 5;
+prepare p from 'select id, ? div e from x where id < 3 order by id';
+set @a = 18446744073709551615;
+execute p using @a;
+deallocate prepare p;
+-- DIV does not accept an operand that it would divide as DOUBLE: 7 div '0.07' is 100, not 99
+create table y (e enum('a','b','c','d','e','f','g'), v varchar(10), c char(10), tx text, f float, g double, j json, d decimal(5,2));
+insert into y values ('g', '0.07', '0.07', '0.07', 0.07, 0.07, '0.07', 0.07);
+select e div d, d div e from y;
+select e div v from y;
+select v div e from y;
+select e div c from y;
+select e div tx from y;
+select e div f from y;
+select e div g from y;
+select g div e from y;
+select e div j from y;
+select e div '0.07' from y;
+select e div 0.07e0 from y;
+prepare p from 'select e div ? from y';
+set @a = '0.07';
+execute p using @a;
+set @a = 0.07e0;
+execute p using @a;
+set @a = 0.07;
+execute p using @a;
+deallocate prepare p;
+prepare p from 'select ? div e, (e div ?) + 1 from y';
+set @a = '7';
+execute p using @a, @a;
+set @a = '7x';
+execute p using @a, @a;
+set @a = null;
+execute p using @a, @a;
+set @a = 7;
+execute p using @a, @a;
+deallocate prepare p;
+set @a = 0.07;
+select e div @a from y;
+set @a = '0.07';
+select e div @a from y;
+-- a prepared plan keeps the type of a user variable, so DIV does not accept one there
+prepare p from 'select e div @a from y';
+prepare p from 'select @unassigned div e from y';
+-- DIV of two ENUM columns is a number for the expression around it
+create table z (e enum('a','b','c','d','e','f','g'), n enum('x','y'));
+insert into z values ('g', 'x');
+prepare p from 'select e div n div ?, e div n + ?, (e div n) * ? from z';
+set @a = '0.07';
+execute p using @a, @a, @a;
+deallocate prepare p;
+select e div n + @a, (e div n) * @a from z;
+-- temporal operands, generated columns and CHECK
+create table m (id int primary key, e enum('3','1','2'), dt date, tm time, q double as (e / 2) stored, w bigint as (e div 2) stored, z bigint unsigned as (~e) stored, check (e div 3 = 0));
+insert into m (id, e, dt, tm) values (1, '3', '2024-01-02', '10:20:30'), (2, '1', '2000-10-20', '00:00:09');
+insert into m (id, e) values (3, '2');
+select id, q, w, z, dt div e, tm div e, e div tm from m order by id;
+select e div cast('00:00:00.07' as time(2)), e div cast('2024-01-02 00:00:00.07' as datetime(2)) from y;
+create table c as select id, e / 2 as q, e div 2 as w, ~e as z from t;
+show columns from c;
+select * from c order by id;
+-- filters and sums over blocks in storage
+create table s (id int primary key, e enum('3','1','2'));
+insert into s select result, 1 + result % 3 from generate_series(1, 20000) g;
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'enum_division.s');
+select count(*) from s where e / 2 > 1;
+select count(*) from s where e div 2 = 0;
+select count(*) from s where ~e < 18446744073709551613;
+select sum(e / 2), sum(e div 2) from s;
+drop database enum_division;

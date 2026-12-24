@@ -69,8 +69,8 @@ a
 2
 create snapshot sn1 for account acc1;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
-sn1    2025-07-19 05:52:11.006501    account    acc1        
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
+sn1    2025-07-19 05:52:11.006501    account    acc1            acc1
 drop database fk_test;
 restore account acc1{snapshot="sn1"};
 show databases;
@@ -165,8 +165,8 @@ a    b
 1    1
 create snapshot sn1 for account acc1;
 show snapshots;
-SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME
-sn1    2025-07-19 05:52:11.871511    account    acc1        
+SNAPSHOT_NAME    TIMESTAMP    SNAPSHOT_LEVEL    ACCOUNT_NAME    DATABASE_NAME    TABLE_NAME    CREATOR_ACCOUNT
+sn1    2025-07-19 05:52:11.871511    account    acc1            acc1
 delete from fk_test1.t2;
 select * from fk_test1.t2;
 a    b
