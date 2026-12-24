@@ -982,6 +982,10 @@ func (bj ByteJson) QuerySimpleContainPath(path *Path) (ByteJson, bool) {
 }
 
 func (bj ByteJson) querySimpleExist(path *Path, autowrapScalarIndex bool) (ByteJson, bool) {
+	return bj.querySimpleExistWithWrapping(path, autowrapScalarIndex, true)
+}
+
+func (bj ByteJson) querySimpleExistWithWrapping(path *Path, autowrapScalarIndex, autowrapObjectIndex bool) (ByteJson, bool) {
 	cur := bj
 	// don't go through th step(), recursive call route.  We know
 	// we have a simple path, each step will bring us to ONE SINGLE next value.
@@ -990,6 +994,9 @@ func (bj ByteJson) querySimpleExist(path *Path, autowrapScalarIndex bool) (ByteJ
 		if cur.Type == TpCodeObject {
 			switch sub.tp {
 			case subPathIdx:
+				if !autowrapObjectIndex {
+					return Null, false
+				}
 				// obj[0] is itself, continue
 				start, _, _ := sub.idx.genIndex(1)
 				if start != 0 {
@@ -1061,6 +1068,13 @@ func (bj ByteJson) QuerySimpleWithExists(paths []*Path) (ByteJson, bool) {
 	}
 }
 
+// ArrayInsert inserts into a single array cell. The value is evaluated only
+// after the path has been validated and its parent is an existing array.
+func (bj ByteJson) ArrayInsert(path *Path, value func() (ByteJson, error)) (ByteJson, error) {
+	modifier := bytejsonModifier{bj: bj}
+	return modifier.arrayInsert(path, value)
+}
+
 func (bj ByteJson) Modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType) (ByteJson, error) {
 	var (
 		err error
@@ -1074,9 +1088,11 @@ func (bj ByteJson) Modify(pathList []*Path, valList []ByteJson, modifyType JsonM
 		return bj, nil
 	}
 
-	for _, path := range pathList {
-		if path == nil || !path.IsSimple() {
-			return Null, moerr.NewInvalidInputNoCtx("path expression is not simple")
+	if modifyType != JsonModifyArrayInsert {
+		for _, path := range pathList {
+			if path == nil || !path.IsSimple() {
+				return Null, moerr.NewInvalidInputNoCtx("path expression is not simple")
+			}
 		}
 	}
 
@@ -1095,6 +1111,8 @@ func (bj ByteJson) Modify(pathList []*Path, valList []ByteJson, modifyType JsonM
 			bj, err = modifier.replace(path, val)
 		case JsonModifyArrayAppend:
 			bj, err = modifier.arrayAppend(path, val)
+		case JsonModifyArrayInsert:
+			bj, err = modifier.arrayInsert(path, func() (ByteJson, error) { return val, nil })
 		default:
 			return Null, moerr.NewInvalidInputNoCtx("invalid modify type")
 		}

@@ -464,7 +464,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) && !(discarding && discardableGenerator(e.F)) {
+		if (function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) || function.MayWarnOnIntegerCast(e.F)) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args
@@ -1237,7 +1237,7 @@ func ExprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 			return false
 		}
 		f, exists := function.GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() {
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() || function.MayWarnOnIntegerCast(exprImpl.F) {
 			return false
 		}
 		isConst := true
@@ -3558,7 +3558,7 @@ func canFoldExprTree(expr *Expr) bool {
 			return false
 		}
 		f, exists := function.GetFunctionByIdWithoutError(e.F.Func.GetObj())
-		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() {
+		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() || function.MayWarnOnIntegerCast(e.F) {
 			return false
 		}
 		for _, arg := range e.F.Args {
@@ -3602,8 +3602,8 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 		panic("ReplaceFoldVal: agg or window function")
 	}
 
-	// Volatile or diagnostic-bearing functions must be evaluated for each row, never as a scan bound.
-	if f.CannotFold() || f.HasRowScopedDiagnostics() {
+	// Volatile or diagnostic-bearing functions must run in the execution attempt, never as a scan bound.
+	if f.CannotFold() || f.HasRowScopedDiagnostics() || function.MayWarnOnIntegerCast(fn) {
 		return false, nil
 	}
 

@@ -1,0 +1,16 @@
+drop database if exists ft2_stale_plan;
+create database ft2_stale_plan;
+use ft2_stale_plan;
+set experimental_fulltext2_index = 1;
+create table docs (id bigint primary key, body text);
+insert into docs values (1,'haystack'), (2,'needle');
+select id from docs where match(body) against('needle');
+not supported: MATCH() AGAINST() function cannot be replaced by FULLTEXT INDEX and full table scan with fulltext search is not supported yet.
+create fulltext2 index ft on docs(body);
+select id from docs where match(body) against('needle');
+id
+2
+select id from docs order by match(body) against('needle') desc, id limit 1;
+id
+2
+drop database ft2_stale_plan;

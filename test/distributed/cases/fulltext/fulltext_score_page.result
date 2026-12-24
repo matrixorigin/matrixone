@@ -1,0 +1,27 @@
+drop database if exists ft_score_page;
+create database ft_score_page;
+use ft_score_page;
+set ft_relevancy_algorithm='BM25';
+create table docs(md5_id varchar(64) primary key, question text, delete_flag int);
+insert into docs values ('A', 'alpha alpha alpha alpha alpha alpha beta beta beta beta beta beta', 1), ('B', 'alpha alpha alpha alpha alpha beta beta beta beta beta', null), ('C', concat('alpha alpha alpha alpha beta beta beta beta',repeat(' filler',12)),null), ('D',concat('alpha alpha alpha beta beta beta',repeat(' filler',30)),null), ('E',concat('alpha beta',repeat(' filler',70)),null), ('F',concat('alpha beta',repeat(' filler',70)),null), ('G','beta beta beta beta beta beta',null), ('H','alpha alpha alpha alpha alpha beta beta beta beta gamma',null), ('I','other',null),('J','other',null),('K','other',null);
+create fulltext index ft_docs on docs(question) with parser ngram;
+delete from docs where md5_id='B';
+set fulltext_bloom_filter_pushdown=0;
+select count(*) as n, sum(md5_id='D') as d, sum(md5_id in ('E','F')) as tied from (select md5_id, match(question) against('+alpha beta -gamma' in boolean mode) as score from docs where match(question) against('+alpha beta -gamma' in boolean mode) and delete_flag is null order by score desc limit 2 offset 1) p;
+n    d    tied
+2    1    1
+select md5_id from (select md5_id, match(question) against('+alpha beta -gamma' in boolean mode) as score from docs where match(question) against('+alpha beta -gamma' in boolean mode) and delete_flag is null order by score desc, md5_id asc limit 2 offset 1) p order by md5_id;
+md5_id
+D
+E
+set fulltext_bloom_filter_pushdown=1;
+select count(*) as n, sum(md5_id='D') as d, sum(md5_id in ('E','F')) as tied from (select md5_id, match(question) against('+alpha beta -gamma' in boolean mode) as score from docs where match(question) against('+alpha beta -gamma' in boolean mode) and delete_flag is null order by score desc limit 2 offset 1) p;
+n    d    tied
+2    1    1
+select md5_id from (select md5_id, match(question) against('+alpha beta -gamma' in boolean mode) as score from docs where match(question) against('+alpha beta -gamma' in boolean mode) and delete_flag is null order by score desc, md5_id asc limit 2 offset 1) p order by md5_id;
+md5_id
+D
+E
+set fulltext_bloom_filter_pushdown=default;
+set ft_relevancy_algorithm=default;
+drop database ft_score_page;
