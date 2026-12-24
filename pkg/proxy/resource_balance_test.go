@@ -150,6 +150,7 @@ func TestResourceRouting(t *testing.T) {
 	for _, h := range []LabelHash{"1", "2"} {
 		tu := &tunnel{}
 		tu.mu.started = true
+		tu.mu.csp, tu.mu.scp = &pipe{}, &pipe{}
 		cn := &CNServer{uuid: "a", hash: h}
 		tu.mu.sc = &mockServerConn{cn: cn}
 		m.connect(cn, tu)

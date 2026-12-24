@@ -69,6 +69,7 @@ func TestLoadAwareRegistration(t *testing.T) {
 	source := &CNServer{uuid: "a", hash: "g"}
 	tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
 	tu.mu.sc = &mockServerConn{cn: source}
+	tu.mu.csp, tu.mu.scp = &pipe{}, &pipe{}
 	tu.mu.started = true
 	m.connect(source, tu)
 	cutoff := m.rebalanceCutoff()
@@ -189,8 +190,11 @@ func testLoadAwareHotSessions(t *testing.T, total, active []int, target, idleTar
 func addLoadAwareTestSession(t *testing.T, r *rebalancer, node string, hash LabelHash, requests uint64) *tunnel {
 	cn := &CNServer{uuid: node, hash: hash}
 	tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+	tu.logger = runtime.DefaultRuntime().Logger()
+	tu.counterSet = newCounterSet()
 	tu.mu.started = true
 	tu.mu.sc = &mockServerConn{cn: cn}
+	tu.mu.csp, tu.mu.scp = &pipe{}, &pipe{}
 	tu.completed.Store(requests)
 	r.connManager.connect(cn, tu)
 	return tu
@@ -335,6 +339,104 @@ func TestLoadAwareDeferredSources(t *testing.T) {
 			}, groups)
 		})
 	}
+}
+
+func TestLoadAwareTransactionSources(t *testing.T) {
+	m := newConnManager()
+	q := make(chan transferRequest, 8)
+	r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
+	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+	withLoadBalancing(nil)(r)
+	a := addLoadAwareTestSession(t, r, "a", "g", 0)
+	probes := []*tunnel{
+		addLoadAwareTestSession(t, r, "a", "g", 1),
+		addLoadAwareTestSession(t, r, "a", "g", 1),
+	}
+	addLoadAwareTestSession(t, r, "b", "g", 0)
+	addLoadAwareTestSession(t, r, "b", "g", 0)
+	ids := []string{"a", "b", "c"}
+	id := poolKey(ids)
+	balance := func(source string) transferRequest {
+		for _, probe := range probes {
+			probe.completed.Store(1)
+		}
+		p := newPoolLoad(ids)
+		for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+			p.add(s, 2)
+		}
+		require.Equal(t, map[string]int{"a": 3, "b": 2, "c": 0}, p.total)
+		require.Empty(t, r.balancePool(id, p, poolHistory{}, 2))
+		require.Len(t, q, 1)
+		request := <-q
+		require.Equal(t, source, request.source)
+		require.Equal(t, "c", request.move.target)
+		return request
+	}
+
+	// The transaction starts after planning. Only the worker can make the
+	// final decision, and its refusal must not stall the next balancing pass.
+	request := balance("a")
+	require.Same(t, a, request.tunnel)
+	selected := loadSession{t: a, hash: request.move.hash, source: request.source, sequence: request.sequence}
+	a.mu.scp.mu.inTxn = true
+	err := a.transfer(context.WithValue(t.Context(), moveKey{}, request.move), request.typ)
+	require.Equal(t, moerr.GetOkExpectedNotSafeToStartTransfer(), err)
+	require.False(t, a.mu.inTransfer)
+	require.False(t, a.hasTransferIntent())
+
+	request = balance("b")
+	request.tunnel.finishTransferAttempt(noTransferIntent, false)
+	// The original source is still ineligible after both cooldowns expire.
+	request.tunnel.nextMove = time.Time{}
+	a.nextMove = time.Time{}
+	require.False(t, r.scheduleMove(selected, id, "c", time.Now(), false))
+	require.Empty(t, q)
+	request = balance("b")
+	request.tunnel.finishTransferAttempt(noTransferIntent, false)
+	a.mu.scp.mu.inTxn = false
+	balance("a")
+}
+
+func TestLoadAwareUnavailableSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, unavailable string
+		active                    bool
+		setState                  func(*tunnel)
+	}{
+		{name: "idle transaction", source: "b", setState: func(tu *tunnel) { tu.mu.scp.mu.inTxn = true }},
+		{name: "idle transaction and unavailable destination", unavailable: "c", setState: func(tu *tunnel) { tu.mu.scp.mu.inTxn = true }},
+		{name: "idle cooldown", source: "b", setState: func(tu *tunnel) { tu.nextMove = time.Now().Add(time.Minute) }},
+		{name: "idle inflight request", source: "b", setState: func(tu *tunnel) { tu.requestBoundary.inFlight = true }},
+		{name: "idle client packet outstanding", source: "b", setState: func(tu *tunnel) { tu.mu.csp.mu.lastCmdTime = time.Now() }},
+		{name: "active transaction", active: true, source: "b", setState: func(tu *tunnel) { tu.mu.scp.mu.inTxn = true }},
+		{name: "active inflight request", active: true, source: "a", setState: func(tu *tunnel) { tu.requestBoundary.inFlight = true }},
+		{name: "active transaction inflight request", active: true, source: "b", setState: func(tu *tunnel) {
+			tu.mu.scp.mu.inTxn = true
+			tu.requestBoundary.inFlight = true
+		}},
+		{name: "active ambiguous request", active: true, source: "b", setState: func(tu *tunnel) { tu.requestBoundary.ambiguous = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groups := []loadAwareTestGroup{{"a", "g", 2, 1}, {"a", "g", 1, 0}, {"b", "g", 2, 0}}
+			if tc.active {
+				groups = []loadAwareTestGroup{{"a", "g", 3, 10}, {"b", "g", 2, 10}}
+			}
+			testLoadAwareSources(t, tc.active, tc.source, tc.unavailable, func(tu *tunnel, g loadAwareTestGroup) {
+				if g.node == "a" && (tc.active || g.requests == 0) {
+					tc.setState(tu)
+				}
+			}, groups)
+		})
+	}
+}
+
+func TestLoadAwareBusySource(t *testing.T) {
+	testLoadAwareSources(t, false, "b", "", func(tu *tunnel, g loadAwareTestGroup) {
+		if g.node == "a" {
+			tu.mu.scp.mu.Lock()
+			t.Cleanup(tu.mu.scp.mu.Unlock)
+		}
+	}, []loadAwareTestGroup{{"a", "g", 3, 0}, {"b", "g", 2, 0}})
 }
 
 func testLoadAwareSources(t *testing.T, active bool, source, unavailable string, configure func(*tunnel, loadAwareTestGroup), groups []loadAwareTestGroup) {

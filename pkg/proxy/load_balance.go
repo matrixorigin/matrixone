@@ -210,7 +210,7 @@ func (r *rebalancer) loadPair(p *poolLoad, limits map[LabelHash]int, minRequests
 	var sources []string
 	for _, s := range p.sessions {
 		if counts[s.source]-floor < 2 || (active && s.requests < minRequests) || (!active && s.requests != 0) ||
-			s.t.migrationDeferred(now) || s.t.hasTransferIntent() {
+			!s.t.loadMoveEligible(now, active) {
 			continue
 		}
 		groups := groupsBySource[s.source]
@@ -318,6 +318,46 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 func (r *rebalancer) scheduleMove(s loadSession, id, target string, now time.Time, active bool) bool {
 	plan := &loadMove{hash: s.hash, sequence: s.sequence, active: active, pool: id, source: s.source, target: target, until: now.Add(r.interval), cooldown: now.Add(2 * r.interval)}
 	return r.tunnelDeliver.deliver(transferRequest{tunnel: s.t, source: s.source, sequence: s.sequence, typ: transferByRebalance, move: plan})
+}
+
+// Exclude sessions that cannot accept a load move from candidate ranking,
+// while retaining their contribution to all load and capacity counts.
+func (t *tunnel) loadMoveEligible(now time.Time, active bool) bool {
+	if t.migrationDeferred(now) || t.hasTransferIntent() || !t.mu.TryLock() {
+		return false
+	}
+	defer t.mu.Unlock()
+	return !t.mu.closed && t.mu.started && !t.mu.inTransfer && t.mu.sc != nil &&
+		t.loadMoveReadyLocked(now, active)
+}
+
+// Called with t.mu held, both during planning and before delivery. Use the
+// same lock order as canStartTransfer, without waiting for the data path.
+// The worker still checks the actual transfer boundary before migration.
+func (t *tunnel) loadMoveReadyLocked(now time.Time, active bool) bool {
+	if t.migrationDeferred(now) || t.hasTransferIntent() || now.Before(t.nextMove) {
+		return false
+	}
+	csp, scp := t.mu.csp, t.mu.scp
+	if csp == nil || scp == nil || !csp.mu.TryLock() {
+		return false
+	}
+	defer csp.mu.Unlock()
+	if !scp.mu.TryLock() {
+		return false
+	}
+	defer scp.mu.Unlock()
+	if !t.requestBoundary.TryLock() {
+		return false
+	}
+	defer t.requestBoundary.Unlock()
+	if t.requestBoundary.ambiguous || !scp.safeToTransferLocked() {
+		return false
+	}
+	// Active hints can wait for an in-flight response to reach a safe
+	// synchronous transfer boundary. Idle moves require a quiescent session.
+	return active || !t.requestBoundary.inFlight &&
+		!scp.mu.lastCmdTime.Before(csp.mu.lastCmdTime) && t.completed.Load() == 0
 }
 
 // Use the normal sync gate and migration reservation. A load hint never

@@ -85,7 +85,7 @@ func (d *tunnelDeliver) deliver(request transferRequest) bool {
 	}
 
 	if plan := request.move; plan != nil {
-		if t.hasTransferIntent() || time.Now().Before(t.nextMove) {
+		if !t.loadMoveReadyLocked(time.Now(), plan.active) {
 			return false
 		}
 		if plan.active {
