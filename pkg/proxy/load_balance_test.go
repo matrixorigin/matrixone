@@ -163,7 +163,11 @@ func testLoadAwareHotSessions(t *testing.T, total, active []int, target, idleTar
 		}
 		return
 	}
-	require.Equal(t, target, h.destinations["a"])
+	if target != "" {
+		require.Contains(t, h.destinations["a"], target)
+	} else {
+		require.Empty(t, h.destinations)
+	}
 	h = r.balancePool(id, p, h, 2)
 	r.balancePool(id, p, h, 2)
 	moved := 0
@@ -436,6 +440,58 @@ func TestLoadAwareBusySource(t *testing.T) {
 	}, []loadAwareTestGroup{{"a", "g", 3, 0}, {"b", "g", 2, 0}})
 }
 
+func TestLoadAwareAlternatingDestinations(t *testing.T) {
+	for _, first := range []string{"b", "c"} {
+		for _, down := range []bool{false, true} {
+			t.Run(fmt.Sprintf("first=%s/down=%t", first, down), func(t *testing.T) {
+				m := newConnManager()
+				q := make(chan transferRequest, 8)
+				r := &rebalancer{connManager: m, interval: 10 * time.Second, tolerance: .3}
+				r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+				withLoadBalancing(nil)(r)
+				rt := newRouter(nil, r, m, true, withCNHealthCheckFailThreshold(1), withCNHealthCheckCooldown(time.Minute, time.Minute)).(*router)
+				ids := []string{"a", "b", "c", "d"}
+				id := poolKey(ids)
+				var history poolHistory
+				sessions := make([]*tunnel, 0, 5)
+				for _, node := range []string{"a", "a", "b", "c", "d"} {
+					sessions = append(sessions, addLoadAwareTestSession(t, r, node, "g", 0))
+				}
+				for tick := range 2 {
+					if down && tick == 1 {
+						rt.health.fail("d")
+					}
+					for j, tu := range sessions {
+						busy := j < 2 || (j == 2 || j == 3) && ((ids[j-1] != first) == (tick == 0))
+						if busy {
+							tu.completed.Store(20)
+						}
+					}
+					p := newPoolLoad(ids)
+					for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+						p.add(s, 10)
+					}
+					history = r.balancePool(id, p, history, 10)
+					var moves []string
+					for _, tu := range sessions {
+						if plan := tu.activeMove.Load(); plan != nil {
+							require.True(t, tu.validMove(plan))
+							moves = append(moves, plan.source+">"+plan.target)
+						}
+					}
+					require.Empty(t, q)
+					if tick == 0 || down {
+						require.Empty(t, moves)
+						continue
+					}
+					require.Equal(t, []string{"a>d"}, moves)
+					require.False(t, history.cooldown.IsZero())
+				}
+			})
+		}
+	}
+}
+
 func TestLoadAwareActiveConfirmation(t *testing.T) {
 	type observation struct {
 		aInTxn, bInTxn, dInTxn bool
@@ -560,9 +616,9 @@ func TestLoadAwareActiveConfirmation(t *testing.T) {
 				require.Empty(t, scheduled, "observation %d", i+1)
 				wantHistory := poolHistory{}
 				if len(obs.observed) != 0 {
-					wantHistory.destinations = make(map[string]string, len(obs.observed))
+					wantHistory.destinations = make(map[string]moveTargets, len(obs.observed))
 					for _, source := range obs.observed {
-						wantHistory.destinations[source] = "c"
+						wantHistory.destinations[source] = moveTargets{"c": {}}
 					}
 				}
 				require.Equal(t, wantHistory, history, "observation %d", i+1)
@@ -612,7 +668,7 @@ func testLoadAwareSources(t *testing.T, active bool, source, unavailable string,
 		require.Nil(t, s.t.activeMove.Load(), "active moves require two observations")
 	}
 	if active && source != "" {
-		require.Equal(t, "c", history.destinations[source])
+		require.Contains(t, history.destinations[source], "c")
 		require.Empty(t, q)
 		history = r.balancePool(id, p, history, 2)
 		require.False(t, history.cooldown.IsZero())
@@ -732,7 +788,7 @@ func testLoadAwareDestination(t *testing.T, blocked, eligible string, active, us
 
 	history := r.balancePool(id, p, poolHistory{}, 2)
 	if active {
-		require.Equal(t, map[string]string{"a": eligible}, history.destinations)
+		require.Equal(t, map[string]moveTargets{"a": {eligible: {}}}, history.destinations)
 		r.balancePool(id, p, history, 2)
 		var targets []string
 		for _, s := range p.sessions {

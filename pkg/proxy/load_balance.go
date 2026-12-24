@@ -33,9 +33,11 @@ type loadBalancer struct {
 	history map[string]poolHistory
 }
 
+type moveTargets map[string]struct{}
+
 type poolHistory struct {
-	// At most one feasible destination per source from the preceding tick.
-	destinations map[string]string
+	// Only feasible source-target pairs from the preceding tick, never sessions.
+	destinations map[string]moveTargets
 	cooldown     time.Time
 }
 
@@ -242,9 +244,11 @@ func rankLoadDestinations(counts map[string]int) []string {
 	return destinations
 }
 
-// Check a previously observed destination or select the first feasible one
-// from a list ordered by increasing load and UUID.
-func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool, destinations []string) string {
+// Idle moves take the first feasible target. Active moves record every
+// feasible target and select the highest ranked one also seen last tick.
+func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, counts map[string]int, source string, groups map[LabelHash]struct{}, active bool, destinations []string, previous moveTargets) (string, moveTargets) {
+	var observed moveTargets
+	var confirmed string
 	health := r.health.Load()
 	for _, target := range destinations {
 		n, ok := counts[target]
@@ -260,22 +264,32 @@ func (r *rebalancer) loadDestination(p *poolLoad, limits map[LabelHash]int, coun
 		for h := range groups {
 			g := p.groups[h]
 			if g[target] < limits[h] && (active || g[source] > g[target]) {
-				return target
+				if !active {
+					return target, nil
+				}
+				if observed == nil {
+					observed = make(moveTargets)
+				}
+				observed[target] = struct{}{}
+				if _, ok := previous[target]; ok && confirmed == "" {
+					confirmed = target
+				}
+				break
 			}
 		}
 	}
-	return ""
+	return confirmed, observed
 }
 
 func (r *rebalancer) balanceActivePool(id string, p *poolLoad, limits map[LabelHash]int, prev poolHistory, minRequests uint64, now time.Time) poolHistory {
 	sources, groups := loadSources(p, p.active, minRequests, now, true)
 	var next poolHistory
-	var rankedDestinations []string
+	if len(sources) == 0 {
+		return next
+	}
+	ranked := rankLoadDestinations(p.active)
 	for _, source := range sources {
-		var target string
-		if previous := prev.destinations[source]; previous != "" {
-			target = r.loadDestination(p, limits, p.active, source, groups[source], true, []string{previous})
-		}
+		target, observed := r.loadDestination(p, limits, p.active, source, groups[source], true, ranked, prev.destinations[source])
 		if target != "" {
 			for _, s := range p.sessions {
 				if s.source == source && s.requests >= minRequests && p.groups[s.hash][target] < limits[s.hash] &&
@@ -283,17 +297,12 @@ func (r *rebalancer) balanceActivePool(id string, p *poolLoad, limits map[LabelH
 					return poolHistory{cooldown: now.Add(2 * r.interval)}
 				}
 			}
-		} else {
-			if rankedDestinations == nil {
-				rankedDestinations = rankLoadDestinations(p.active)
-			}
-			target = r.loadDestination(p, limits, p.active, source, groups[source], true, rankedDestinations)
 		}
-		if target != "" {
+		if len(observed) != 0 {
 			if next.destinations == nil {
-				next.destinations = make(map[string]string)
+				next.destinations = make(map[string]moveTargets)
 			}
-			next.destinations[source] = target
+			next.destinations[source] = observed
 		}
 	}
 	return next
@@ -329,7 +338,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	}
 	destinations := rankLoadDestinations(p.total)
 	for _, hot := range sources {
-		cold := r.loadDestination(p, limits, p.total, hot, groups[hot], false, destinations)
+		cold, _ := r.loadDestination(p, limits, p.total, hot, groups[hot], false, destinations, nil)
 		if cold == "" {
 			continue
 		}
