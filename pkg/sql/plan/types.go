@@ -1220,6 +1220,7 @@ type BindContext struct {
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
+	hasLimitOrOffset             bool
 	hasHaving                    bool // query-block ownership survives constant HAVING elimination
 	normalizeGroupingSetDistinct bool
 	// groupingSetOrderHiddenCount marks the generated ORDER BY projections at
@@ -1361,7 +1362,10 @@ type BindContext struct {
 	// boundaries that must preserve output AST categories and bound identity.
 	orderResolution *orderResolutionMetadata
 
-	numericProjectionTypes          []Type
+	numericProjectionTypes []Type
+	// Only the SELECT writing the row owns its assignment targets. Numeric
+	// inference may propagate into a subquery or set arm independently.
+	assignmentTargets               []*Type
 	numericTableProjectionTypes     map[*tree.Select][]Type
 	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
@@ -1506,6 +1510,7 @@ type Binder interface {
 	BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
+	BindDefaultFunc(*tree.UnresolvedName, int32) (*plan.Expr, error)
 	GetContext() context.Context
 }
 
@@ -1529,7 +1534,6 @@ type baseBinder struct {
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
-	mysqlSpecialTargetType           *Type
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
 	// suppressDefaultValueBindType prevents a destination column type from
@@ -1563,6 +1567,7 @@ type DefaultBinder struct {
 	typ           Type
 	cols          []string // Name-only SHOW scope; mutually exclusive with columns.
 	columns       []*ColDef
+	tableDef      *plan.TableDef
 	allowSubquery bool
 }
 

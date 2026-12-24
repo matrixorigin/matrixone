@@ -5085,6 +5085,81 @@ func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.
 	return builder.buildUnionWithResultLen(stmt, astOrderBy, astLimit, astRankOption, ctx, isRoot, 0, nil, false, stmt.GeneratedByGroupingSet)
 }
 
+// Preserve the source declaration through transparent projections. For UNION
+// ALL every non-NULL arm must provide storage from that same declaration.
+func (builder *QueryBuilder) projectedAssignmentStorage(expr *Expr, source, target *Type) (*Expr, bool) {
+	if expr.GetCol() == nil || !canAssignMySQLSpecialStorage(source, target) {
+		return nil, false
+	}
+	raw, ok := builder.materializeTransparentMySQLSpecialValue(expr)
+	if !ok {
+		matches := func(value *Expr) bool {
+			fn := value.GetF()
+			return validMySQLSpecialDisplayCall(fn) && mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, source)
+		}
+		if !builder.isProjectedDisplayValueExpr(expr, matches, projectedStorageAssignment, nil) {
+			return nil, false
+		}
+		raw, ok = builder.materializeProjectedStorage(expr, *source, nil)
+		if !ok {
+			return nil, false
+		}
+	}
+	raw.Typ = *source
+	raw.Typ.NotNullable = expr.Typ.NotNullable
+	return raw, true
+}
+
+func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bool, declarations [][]*Type, column int, target *Type) bool {
+	if !isEnumOrSetPlanType(target) {
+		return false
+	}
+	// Check all arms before changing any. A UINT64 with no declaration
+	// is an integer even though SET uses the same physical representation.
+	values := make([]*Expr, len(nodes))
+	var source *Type
+	for i, nodeID := range nodes {
+		if pureNull[i][column] {
+			continue
+		}
+		value := builder.qry.Nodes[nodeID].ProjectList[column]
+		if fn := value.GetF(); validMySQLSpecialDisplayCall(fn) {
+			value = fn.Args[1]
+		}
+		typ := &value.Typ
+		if !isEnumOrSetPlanType(typ) && value.GetCol() != nil {
+			typ = declarations[i][column]
+		}
+		if !canAssignMySQLSpecialStorage(typ, target) || (source != nil && !mysqlSpecialOrderTypesCompatible(source, typ)) {
+			return false
+		}
+		source = typ
+		values[i] = value
+	}
+	if source == nil {
+		return false
+	}
+	for i, value := range values {
+		if value != nil && !isEnumOrSetPlanType(&value.Typ) {
+			raw, ok := builder.projectedAssignmentStorage(value, source, target)
+			if !ok {
+				return false
+			}
+			values[i] = raw
+		}
+	}
+	for i, nodeID := range nodes {
+		fields := builder.qry.Nodes[nodeID].ProjectList
+		if pureNull[i][column] {
+			fields[column].Typ = *DeepCopyType(source)
+			fields[column].Typ.NotNullable = false
+		} else {
+			fields[column] = values[i]
+		}
+	}
+	return true
+}
+
 func (builder *QueryBuilder) buildUnionWithResultLen(
 	stmt *tree.UnionClause,
 	astOrderBy tree.OrderBy,
@@ -5126,14 +5201,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	selectStmtLength := len(selectStmts)
 	setProjectionTypes := builder.numericSetProjectionTypes(ctx, selectStmts)
 	allUnionAll := !slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool { return op != plan.Node_UNION_ALL })
-	if !allUnionAll {
-		setProjectionTypes = slices.Clone(setProjectionTypes)
-		for i := range setProjectionTypes {
-			if isEnumPlanType(&setProjectionTypes[i]) {
-				setProjectionTypes[i] = Type{}
-			}
-		}
-	}
 	nodes := make([]int32, selectStmtLength)
 	subCtxList := make([]*BindContext, selectStmtLength)
 	var projectLength int
@@ -5213,49 +5280,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
-		// An INSERT target can carry a same-domain ENUM through UNION ALL
-		// without turning its ordinal into an ordinary integer. Coalescing
-		// those ordinals as SMALLINT would lose both the domain and ordinal 0
-		// before the final assignment. Mixed domains and other set operations
-		// keep the ordinary common-type rules.
-		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) && allUnionAll {
-			target := &setProjectionTypes[columnIdx]
-			matching, hasValue := true, false
-			for i, nodeID := range nodes {
-				if setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				hasValue = true
-				if !mysqlSpecialOrderTypesCompatible(&builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ, target) {
-					matching = false
-					break
-				}
-			}
-			if matching && hasValue {
-				for i, nodeID := range nodes {
-					if setBranchPureNull[i][columnIdx] {
-						typ := *DeepCopyType(target)
-						typ.NotNullable = false
-						builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ = typ
-					}
-				}
-				continue
-			}
-			// A mixed-domain set operation is a text value. Undo the target
-			// hint on ENUM arms before selecting the common type.
-			for i, nodeID := range nodes {
-				node := builder.qry.Nodes[nodeID]
-				source := node.ProjectList[columnIdx]
-				if !isEnumPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), source)
-				if displayErr != nil {
-					return 0, displayErr
-				}
-				node.ProjectList[columnIdx] = display
-				argsType[i] = makeTypeByPlan2Expr(display)
-			}
+		// Bind every arm with its own input semantics first. Preserve storage
+		// only for a lossless UNION ALL with a single source declaration.
+		if allUnionAll && !distinct && columnIdx < len(ctx.assignmentTargets) &&
+			builder.preserveUnionStorage(nodes, setBranchPureNull, setBranchOrderTypes, columnIdx, ctx.assignmentTargets[columnIdx]) {
+			continue
 		}
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -5723,7 +5752,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		var candidate *plan.Type
 		compatible := true
+		valueCount, valueBranch := 0, 0
 		for branchIdx := range subCtxList {
+			if !setBranchPureNull[branchIdx][colIdx] {
+				valueCount++
+				valueBranch = branchIdx
+			}
 			branchType := setBranchOrderTypes[branchIdx][colIdx]
 			if branchType == nil {
 				if colIdx >= len(setBranchPureNull[branchIdx]) || !setBranchPureNull[branchIdx][colIdx] {
@@ -5743,6 +5777,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		if compatible && candidate != nil {
 			ctx.setMySQLSpecialOrderType(int32(colIdx), candidate)
+			// A single field with only bare NULL peers retains its domain.
+			// Two fields or a computed value such as DEFAULT(e) produce text,
+			// even if every arm shares the same definition order.
+			if valueCount == 1 {
+				field := mysqlSpecialTypeFromProvenance(subCtxList[valueBranch].outputColumnProvenanceForProject(int32(colIdx)))
+				if field != nil {
+					field.NotNullable = false
+					ctx.setOutputColumnProvenance(int32(colIdx), OutputColumnProvenance{State: ProvenanceNone, EnumSetResultType: field})
+				}
+			}
 		}
 	}
 	havingBinder := NewHavingBinder(builder, ctx)
@@ -6003,6 +6047,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		return 0, err
 	}
 	if boundLimit != nil || boundOffset != nil || unionRankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[lastNodeID]
 		node.Limit = boundLimit
 		node.Offset = boundOffset
@@ -6161,7 +6206,9 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 	}
 	resolved := append([]Type(nil), ctx.numericProjectionTypes...)
 	for i := 0; i < len(resolved) && i < len(merged); i++ {
-		if !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
+		// SET uses UINT64 storage. Numeric inference would erase its member
+		// declaration before UNION can check the domains of the bound arms.
+		if isSetPlanType(&resolved[i]) || !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
 			continue
 		}
 		if typ, ok := numericTypeFromAstScan(merged[i], &resolved[i]); ok {
@@ -6607,6 +6654,11 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	ctx.sinkTag = initCtx.sinkTag
 	//5.0 add initial statement as table binding into the ctx of main query
 	initCtx.clearOutputColumnProvenance()
+	// Recursive result fields are nullable for DEFAULT, even when the
+	// executor can prove that the seed and recursive steps never emit NULL.
+	for i := range initCtx.outputColumnProvenance {
+		initCtx.outputColumnProvenance[i] = OutputColumnProvenance{State: ProvenanceNone, DefaultFuncField: defaultFuncNullableField}
+	}
 	err = builder.addBinding(initLastNodeID, *cteRef.ast.Name, ctx, "")
 	if err != nil {
 		return
@@ -7858,7 +7910,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// outer or physical relations (the CI regression: the physical
 		// k147x(v) lost its v to the k147x(a) CTE). Such stages keep their
 		// authored outer page, so their subqueries retain the outer scope.
-		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
+		ownLimitCompose := !slices.Contains(pages, subject) &&
+			limit == nil && len(orderBy) > 0 &&
 			subject.Limit != nil && len(subject.OrderBy) == 0 &&
 			!ordersSubqueryShadowCTE(false)
 		chk := subject
@@ -9451,6 +9504,174 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	return inner, pages, clauseMemo, true
 }
 
+func cloneOrderByAndLimit(
+	orderBy tree.OrderBy,
+	limit *tree.Limit,
+	captureOrigins bool,
+	clauseMemo *map[*tree.SelectClause]*tree.SelectClause,
+) (tree.OrderBy, *tree.Limit) {
+	var originsPtr *map[*tree.SelectClause]*tree.SelectClause
+	if captureOrigins {
+		if *clauseMemo == nil {
+			*clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause)
+		}
+		originsPtr = clauseMemo
+	}
+	var clonedOrderBy tree.OrderBy
+	if len(orderBy) > 0 {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedOrderBy = cloneTreeValueCapture(reflect.ValueOf(orderBy), visited, originsPtr).Interface().(tree.OrderBy)
+	}
+	var clonedLimit *tree.Limit
+	if limit != nil {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedLimit = cloneTreeValueCapture(reflect.ValueOf(limit), visited, originsPtr).Interface().(*tree.Limit)
+	}
+	return clonedOrderBy, clonedLimit
+}
+
+// wrapParenthesizedPagination rewrites a WITH-free parenthesized SELECT chain
+// that carries multiple ORDER BY or LIMIT clauses across distinct parenthesized
+// scopes into an inside-out chain of derived pages (__mo_paren_page_<i>),
+// aligning with MySQL 8.0.31+ (WL#11350) while leaving single-stage queries
+// and invalid nested clauses on the existing binder path.
+func wrapParenthesizedPagination(
+	stmt *tree.Select,
+	captureOrigins bool,
+	exportOwner *tree.Select,
+	root *tree.Select,
+	activeRemap *tree.RewriteOption,
+) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+	if stmt == nil {
+		return nil, nil, nil, false
+	}
+
+	type parenPageStage struct {
+		limit   *tree.Limit
+		orderBy tree.OrderBy
+	}
+
+	var stages []parenPageStage
+	var terminal *tree.Select
+	orderByCount := 0
+	limitCount := 0
+
+	cur := stmt
+	for {
+		if cur.With != nil ||
+			cur.DeprecatedInto || cur.IsPerform ||
+			cur.RankOption != nil || cur.TimeWindow != nil || cur.SelectLockInfo != nil {
+			return nil, nil, nil, false
+		}
+		if cur != stmt && cur.RewriteOption != nil && cur.RewriteOption != activeRemap {
+			return nil, nil, nil, false
+		}
+		if len(cur.OrderBy) > 0 {
+			orderByCount++
+		}
+		if cur.Limit != nil {
+			limitCount++
+		}
+
+		paren, isParen := cur.Select.(*tree.ParenSelect)
+		if isParen {
+			if paren.Select == nil {
+				return nil, nil, nil, false
+			}
+			rootAuthored := cur == root
+			if cur.Ep != nil {
+				ownerMatches := exportOwner != nil && exportOwner.Ep == cur.Ep
+				if rootAuthored {
+					if exportOwner != nil && !ownerMatches {
+						return nil, nil, nil, false
+					}
+				} else if !ownerMatches {
+					return nil, nil, nil, false
+				}
+			}
+			if !rootAuthored && len(cur.IntoVars) > 0 {
+				return nil, nil, nil, false
+			}
+			stages = append(stages, parenPageStage{
+				limit:   cur.Limit,
+				orderBy: cur.OrderBy,
+			})
+			cur = paren.Select
+			continue
+		}
+
+		// Terminal node: never exempt nested INTO OUTFILE / INTO @var even when
+		// the parser propagated Ep onto the enclosing root statement.
+		if cur != root && (cur.Ep != nil || len(cur.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		if sc, ok := cur.Select.(*tree.SelectClause); ok && cur != root && (sc.IntoExport != nil || len(sc.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		terminal = cur
+		break
+	}
+
+	if terminal == nil || (orderByCount <= 1 && limitCount <= 1) {
+		return nil, nil, nil, false
+	}
+
+	inner, clauseMemo := cloneTreeSelectCorrespondence(terminal, captureOrigins)
+	if inner == nil {
+		return nil, nil, nil, false
+	}
+
+	startIdx := len(stages) - 1
+	// Transparently attach the innermost non-empty stage directly onto the
+	// cloned terminal when the terminal has no ORDER BY / LIMIT of its own,
+	// preserving unprojected-column ORDER BY visibility (e.g.
+	// ((SELECT a FROM s) ORDER BY b LIMIT 2) ORDER BY a DESC).
+	if len(inner.OrderBy) == 0 && inner.Limit == nil {
+		for i := len(stages) - 1; i >= 0; i-- {
+			if len(stages[i].orderBy) == 0 && stages[i].limit == nil {
+				continue
+			}
+			inner.OrderBy, inner.Limit = cloneOrderByAndLimit(
+				stages[i].orderBy, stages[i].limit, captureOrigins, &clauseMemo,
+			)
+			startIdx = i - 1
+			break
+		}
+	}
+
+	var pages []*tree.Select
+	pageIdx := 0
+	for i := startIdx; i >= 0; i-- {
+		st := stages[i]
+		if len(st.orderBy) == 0 && st.limit == nil {
+			continue
+		}
+		clonedOrderBy, clonedLimit := cloneOrderByAndLimit(
+			st.orderBy, st.limit, captureOrigins, &clauseMemo,
+		)
+		page := &tree.Select{
+			Select: &tree.SelectClause{
+				Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
+				From: &tree.From{
+					Tables: tree.TableExprs{
+						&tree.AliasedTableExpr{
+							Expr: &tree.ParenTableExpr{Expr: inner},
+							As:   tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("__mo_paren_page_%d", pageIdx))},
+						},
+					},
+				},
+			},
+			Limit:   clonedLimit,
+			OrderBy: clonedOrderBy,
+		}
+		pages = append(pages, page)
+		inner = page
+		pageIdx++
+	}
+
+	return inner, pages, clauseMemo, true
+}
+
 func (builder *QueryBuilder) bindCte(
 	ctx *BindContext,
 	stmt tree.NodeFormatter,
@@ -9907,9 +10128,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		// executable statement's INTO OUTFILE Ep is a planner-level
 		// exemption only: the frontend executor keeps the unique authored
 		// Ep, path authorization and deferred cleanup on the original
-		// statement. An ordinary no-WITH statement keeps the
-		// flatten-and-reject contract, so duplicate ORDER BY/LIMIT clause
-		// sets stay the documented syntax error. A marker-free persisted
+		// statement. An ordinary no-WITH parenthesized chain with multiple
+		// ORDER BY/LIMIT scopes composes inside out via
+		// wrapParenthesizedPagination, while single-scope queries peel
+		// natively and unparenthesized same-level duplicates stay rejected
+		// by the parser. A marker-free persisted
 		// definition keeps the released bindSelect unwrap instead: its
 		// legacy route never reaches the generated pagination tree.
 		var enclosing []*tree.Select
@@ -9950,6 +10173,48 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			enclosing = append(enclosing, withStmt)
 			withStmt = paren.Select
 		}
+		applyPaginationWrap := func(wrapped *tree.Select, pages []*tree.Select, clauseMemo map[*tree.SelectClause]*tree.SelectClause) (int32, error) {
+			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
+			defer unregisterSyntheticPages()
+			if len(clauseMemo) > 0 {
+				previous := builder.clauseCorrespondence
+				composed := clauseMemo
+				if previous != nil {
+					composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
+					for k, v := range previous {
+						composed[k] = v
+					}
+					for k, v := range clauseMemo {
+						composed[k] = v
+					}
+					// Canonicalize per-entered origin: an inner wrap can clone
+					// an intermediate clause whose recorded counterpart is
+					// itself a clone of an enclosing wrap's authored clause.
+					// The capture boundary records one key, so resolve every
+					// entry to its final authored pointer here, bounded by the
+					// map size with a seen set.
+					for k, v := range composed {
+						final := v
+						seen := map[*tree.SelectClause]struct{}{final: {}}
+						for {
+							next, ok := composed[final]
+							if !ok || final == next {
+								break
+							}
+							if _, circular := seen[next]; circular {
+								break
+							}
+							seen[next] = struct{}{}
+							final = next
+						}
+						composed[k] = final
+					}
+				}
+				builder.clauseCorrespondence = composed
+				defer func() { builder.clauseCorrespondence = previous }()
+			}
+			return builder.bindSelect(wrapped, ctx, isRoot)
+		}
 		if withStmt != nil {
 			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
 				// The syntactic walk covers this expression's own WITH
@@ -9962,47 +10227,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				}
 				return builder.catalogRelationColumns(ctx, tn)
 			}, enclosing...); rewritten {
-				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
-				defer unregisterSyntheticPages()
-				if len(clauseMemo) > 0 {
-					previous := builder.clauseCorrespondence
-					composed := clauseMemo
-					if previous != nil {
-						composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
-						for k, v := range previous {
-							composed[k] = v
-						}
-						for k, v := range clauseMemo {
-							composed[k] = v
-						}
-						// Canonicalize per-entered origin: an inner wrap can clone
-						// an intermediate clause whose recorded counterpart is
-						// itself a clone of an enclosing wrap's authored clause.
-						// The capture boundary records one key, so resolve every
-						// entry to its final authored pointer here, bounded by the
-						// map size with a seen set.
-						for k, v := range composed {
-							final := v
-							seen := map[*tree.SelectClause]struct{}{final: {}}
-							for {
-								next, ok := composed[final]
-								if !ok || final == next {
-									break
-								}
-								if _, circular := seen[next]; circular {
-									break
-								}
-								seen[next] = struct{}{}
-								final = next
-							}
-							composed[k] = final
-						}
-					}
-					builder.clauseCorrespondence = composed
-					defer func() { builder.clauseCorrespondence = previous }()
-				}
-				return builder.bindSelect(wrapped, ctx, isRoot)
+				return applyPaginationWrap(wrapped, pages, clauseMemo)
 			}
+		} else if wrapped, pages, clauseMemo, rewritten := wrapParenthesizedPagination(stmt, ctx.captureViewStarExpansion, owner, rootSelect, ctx.remapOption); rewritten {
+			return applyPaginationWrap(wrapped, pages, clauseMemo)
 		}
 	}
 
@@ -10854,6 +11082,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// attach limit/offset to last node
 	if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
+		ctx.hasLimitOrOffset = true
 		node := builder.qry.Nodes[nodeID]
 
 		node.Limit = boundCountExpr
@@ -12833,15 +13062,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		}
 		return &next, true
 	case *tree.DefaultVal:
-		next := *e
 		if e.Expr != nil {
-			child, ok := rewriteRollupWindowExpr(e.Expr, state)
+			alias, ok := state.ensureInnerExpr(expr)
 			if !ok {
 				return nil, false
 			}
-			next.Expr = child
+			return tree.NewUnresolvedColName(alias), true
 		}
-		return &next, true
+		return e, true
 	case *tree.VarExpr:
 		next := *e
 		if e.Expr != nil {
@@ -17035,7 +17263,20 @@ func bindProjectionExprWithNumericTarget(
 			defer func() { projectionBinder.numericTargetType = nil }()
 		}
 	}
-	return projectionBinder.BindExpr(astExpr, 0, true)
+	expr, err := projectionBinder.BindExpr(astExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	if !ctx.isDistinct && projectIdx < len(ctx.assignmentTargets) && ctx.assignmentTargets[projectIdx] != nil {
+		target := ctx.assignmentTargets[projectIdx]
+		expr = mysqlSpecialAssignmentValue(astExpr, expr, *target)
+		if isEnumOrSetPlanType(target) {
+			if raw, ok := projectionBinder.builder.projectedAssignmentStorage(expr, ctx.mysqlSpecialOrderTypeForExpr(expr), target); ok {
+				expr = raw
+			}
+		}
+	}
+	return expr, nil
 }
 
 func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
@@ -18990,6 +19231,8 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 		for i, col := range node.TableDef.Cols {
+			meta := snapshotSourceColumnMetadata(col)
+			meta.OwnerDb = node.TableDef.DbName
 			binding.outputColumnProvenance[i] = OutputColumnProvenance{
 				State:             ProvenanceSingleSource,
 				CTASDefaultPolicy: CTASDefaultInheritSource,
@@ -18997,8 +19240,19 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 					RelPos:   tag,
 					ColPos:   int32(i),
 					TableID:  node.TableDef.TblId,
-					Metadata: snapshotSourceColumnMetadata(col),
+					Metadata: meta,
 				},
+			}
+			// A single source need not be a catalog field. Record eligibility
+			// here so aliases retain it without changing schema or CTAS lineage.
+			catalogColumn := node.NodeType == plan.Node_TABLE_SCAN
+			if node.NodeType == plan.Node_EXTERNAL_SCAN && node.TableDef.TableType == catalog.SystemExternalRel {
+				// The catalog index predates scan-only fields such as __mo_filepath.
+				pos, declared := node.TableDef.Name2ColIndex[col.Name]
+				catalogColumn = declared && pos == int32(i)
+			}
+			if !catalogColumn {
+				binding.outputColumnProvenance[i].DefaultFuncField = defaultFuncMissingDefault
 			}
 		}
 	} else {
@@ -19038,6 +19292,7 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
 		defaultVals = make([]string, colLength)
+		materialized := !isMergeableDerivedSubquery(node, subCtx)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -19068,6 +19323,9 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 				outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 			}
 			outputColumnProvenance[i] = subCtx.outputColumnProvenanceForProject(int32(i))
+			if materialized && outputColumnProvenance[i].DefaultFuncField == defaultFuncNoField {
+				outputColumnProvenance[i].DefaultFuncField = materializedDefaultFuncField(projects[i])
+			}
 			if id := outputColumnProvenance[i].IntegerPrecisionID; id != 0 && builder.integerPrecision != nil {
 				if subCtx.integerPrecision != nil && subCtx.integerPrecision != builder.integerPrecision {
 					id = builder.integerPrecision.importID(subCtx.integerPrecision.graph, id)
@@ -20248,4 +20506,36 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	return targets, nil
+}
+
+func isMergeableDerivedSubquery(node *plan.Node, subCtx *BindContext) bool {
+	if node == nil || subCtx == nil || len(subCtx.bindings) == 0 {
+		return false
+	}
+	if len(subCtx.groups) > 0 || subCtx.isGroupingSet {
+		return false
+	}
+	if len(subCtx.aggregates) > 0 || subCtx.pendingAggregateQuery {
+		return false
+	}
+	if len(subCtx.windows) > 0 {
+		return false
+	}
+	if subCtx.isDistinct || subCtx.hasLimitOrOffset || subCtx.hasHaving {
+		return false
+	}
+	if node.Limit != nil || node.Offset != nil || node.RankOption != nil {
+		return false
+	}
+	if subCtx.sinkTag > 0 || subCtx.cteState.recScanNodeId > 0 || subCtx.cteState.recursiveRefQueryBlock != nil {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_UNION, plan.Node_UNION_ALL,
+		plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
+		plan.Node_MINUS, plan.Node_MINUS_ALL,
+		plan.Node_RECURSIVE_SCAN, plan.Node_SINK_SCAN, plan.Node_VALUE_SCAN:
+		return false
+	}
+	return true
 }

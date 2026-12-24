@@ -72,6 +72,19 @@ func RenameColumn(
 	return nil
 }
 
+// CHANGE and RENAME must check the old name before altering the schema.
+// DEFAULT(col) was folded at bind time, so ordinary column references alone
+// cannot reveal all generated-column dependencies.
+func prepareColumnRenameDependencies(ctx context.Context, table *TableDef, oldName, newName string) error {
+	if err := renameFunctionalColumnDependencies(ctx, table, oldName, newName); err != nil {
+		return err
+	}
+	if err := checkColumnWithDefaultDependency(ctx, table, oldName); err != nil {
+		return err
+	}
+	return checkColumnWithGeneratedDefaultDependency(ctx, table, oldName)
+}
+
 func updateRenameColumnInTableDef(
 	ctx CompilerContext,
 	oldCol *ColDef,
@@ -91,12 +104,7 @@ func updateRenameColumnInTableDef(
 		return nil, nil
 	}
 
-	// COPY replays owned functional expressions with the renamed source.
-	// Ordinary generated dependencies are still rejected.
-	if err := renameFunctionalColumnDependencies(ctx.GetContext(), tableDef, oldColName, newColNameOrigin); err != nil {
-		return nil, err
-	}
-	if err := checkColumnWithDefaultDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
+	if err := prepareColumnRenameDependencies(ctx.GetContext(), tableDef, oldColName, newColNameOrigin); err != nil {
 		return nil, err
 	}
 

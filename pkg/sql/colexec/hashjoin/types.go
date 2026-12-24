@@ -196,6 +196,17 @@ type container struct {
 
 	skipProbe bool
 
+	// probeLeftUnique: a LEFT or left SINGLE join whose result columns all
+	// come from the probe or the build side (left_unique.go). With distinct
+	// build keys and no other condition, each probe row gives one output row.
+	probeLeftUnique bool
+	// The probe rows of the current result batch in left_unique.go's path:
+	// leftUniqueRows rows from leftUniqueFirst on.
+	leftUniqueFirst, leftUniqueRows int
+	// One-row NULL vectors per result column, the source of the rows
+	// without a match in left_unique.go's gathers; freed with the result batch.
+	leftUniqueNulls []*vector.Vector
+
 	mp *message.JoinMap
 
 	rightRowsMatched *bitmap.Bitmap
@@ -604,6 +615,12 @@ func (ctr *container) cleanNonEqCondExecutor() {
 
 func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.rightBats = nil
+	for i, null := range ctr.leftUniqueNulls {
+		if null != nil {
+			null.Free(ctr.resBatMP)
+			ctr.leftUniqueNulls[i] = nil
+		}
+	}
 	if ctr.resBat != nil {
 		ctr.resBat.Clean(ctr.resBatMP)
 		ctr.resBat = nil

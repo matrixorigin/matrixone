@@ -18,10 +18,6 @@ set -o nounset
 
 ## const
 ###############
-pid=$$
-ts=`date +%s`
-out_log_count="/tmp/log_count.pid${pid}.ts${ts}"
-
 max_try_conn=3
 mod='mysql -h 127.0.0.1 -P 6001 -udump -p111 system -A'
 metric_interval=60
@@ -85,12 +81,11 @@ select * from
  order by collecttime
 EOF`
     echo_proxy "Query: $sql"
-    $mod -e "$sql" > $out_log_count
+    $mod -e "$sql" > "$out_log_count"
 }
 
 check_log_count() {
-    local rows=`wc -l $out_log_count | awk '{print $1}'`
-    if [ "$rows" == "0" ]; then
+    if [[ ! -s "$out_log_count" ]]; then
         echo_proxy "log messages spitting out per second < threshold(val: $count_threshold): OK!"
         return 0
     fi
@@ -98,14 +93,14 @@ check_log_count() {
     echo_proxy "log messages spitting out per second threshold(val: $count_threshold)"
     echo_proxy "each rows show last $metric_interval secs status"
     echo_proxy
-    cat $out_log_count
+    cat "$out_log_count"
     echo
     return 1
 }
 
 show_log_info() {
     top_n=20
-    cat $out_log_count | grep -v "collecttime" | while read _date _time _val _node _role _level; do
+    cat "$out_log_count" | grep -v "collecttime" | while read _date _time _val _node _role _level; do
         echo_proxy "top $top_n log caller info, time-range [ (? - $metric_interval sec) ~ $_date $_time]"
         local sql="select cast(count(1) / $metric_interval as decimal(15,2)) cnt_per_sec, level, caller from system.log_info where timestamp between date_sub('$_date $_time', interval 60 second) and '$_date $_time' group by level, caller order by cnt_per_sec desc limit $top_n;"
         echo_proxy "Query: $sql"
@@ -144,13 +139,19 @@ elif [ $# -eq 2 ]; then
     metric_interval=$2
 fi
 
+out_log_count=$(mktemp "${TMPDIR:-/tmp}/log_count.XXXXXX") || exit 1
+trap 'rm -f -- "$out_log_count"' EXIT
 show_env
 check_mo_service_alive
-get_log_count
-check_log_count
-show_log_info
-ret=$?
-if [ "$ret" != "0" ]; then
-    echo_proxy "log messages spitting out per second > threshold(val: $count_threshold): NOT ok!!!"
+if ! get_log_count; then
+    echo_proxy "failed to query log message counts" >&2
     exit 1
 fi
+if check_log_count; then
+    exit 0
+fi
+
+# Caller details are diagnostic; they must not overwrite the failed check.
+show_log_info
+echo_proxy "log messages spitting out per second > threshold(val: $count_threshold): NOT ok!!!"
+exit 1

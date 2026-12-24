@@ -1523,6 +1523,8 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 
 	op := &operator{state: started}
 	op.reset.svc = svc
+	cnCtx, cancelCN := context.WithCancel(t.Context())
+	op.reset.cancelCN = cancelCN
 	op.reset.stopper = stop
 	op.reset.fs = fs
 
@@ -1530,6 +1532,7 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 	require.Equal(t, int32(1), svc.closeCount.Load())
 	require.Equal(t, int32(0), fs.closeCount.Load())
 	require.True(t, op.needsCleanup())
+	require.NoError(t, cnCtx.Err(), "an incomplete drain still needs logtail")
 	select {
 	case <-taskStopped:
 		t.Fatal("operator stopper closed after service drain failure")
@@ -1540,6 +1543,7 @@ func TestOperatorClosePreservesDependenciesAfterServiceDrainFailure(t *testing.T
 	require.NoError(t, op.Close())
 	require.Equal(t, int32(1), fs.closeCount.Load())
 	require.False(t, op.needsCleanup())
+	require.ErrorIs(t, cnCtx.Err(), context.Canceled)
 	select {
 	case <-taskStopped:
 	case <-time.After(time.Second):

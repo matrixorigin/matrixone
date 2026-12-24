@@ -115,6 +115,6 @@ b1
 select * from tT;
 d1
 4
-drop account if exists a1;
 drop snapshot if exists sp_lower_case_table_names;
 drop snapshot if exists sp_lower_case_table_a1;
+drop account if exists a1;
