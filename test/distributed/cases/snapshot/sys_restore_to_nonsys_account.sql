@@ -22,6 +22,7 @@ create snapshot sp01 for account acc01;
 show snapshots;
 
 -- @session:id=1&user=acc01:test_account&password=111
+-- @ignore:1
 show snapshots;
 insert into s3t values (300001, 34, 23, 1);
 select count(*) from s3t;

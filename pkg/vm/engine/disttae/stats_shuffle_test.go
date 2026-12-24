@@ -28,13 +28,12 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	legacy := []float64{1, 2}
 	gs := &GlobalStats{}
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
-	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{
-		key: {NdvMap: map[string]float64{"replace": 2}, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
-			"replace": {IsStrType: true, StringResult: exact},
-			"clear":   {IsStrType: true, StringResult: exact},
-			"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
-		}},
-	}
+	gs.mu.statsInfoMap = make(statsByTable[*statsinfo.StatsInfo])
+	gs.mu.statsInfoMap.set(key, &statsinfo.StatsInfo{NdvMap: map[string]float64{"replace": 2}, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+		"replace": {IsStrType: true, StringResult: exact},
+		"clear":   {IsStrType: true, StringResult: exact},
+		"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
+	}})
 	before := gs.Get(t.Context(), key, false)
 	replaced := before.ShuffleRangeMap["replace"]
 	uniform := 0.25
@@ -57,8 +56,8 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	require.Equal(t, exact, replaced.StringResult)
 	require.Zero(t, before.ShuffleRangeMap["keep"].Uniform)
 	require.EqualValues(t, 2, before.NdvMap["replace"])
-	require.EqualValues(t, 3, gs.mu.statsInfoMap[key].NdvMap["replace"])
-	got := gs.mu.statsInfoMap[key].ShuffleRangeMap
+	require.EqualValues(t, 3, gs.mu.statsInfoMap.get(key).NdvMap["replace"])
+	got := gs.mu.statsInfoMap.get(key).ShuffleRangeMap
 	require.Equal(t, []float64{7, 8}, got["replace"].Result)
 	require.Nil(t, got["replace"].StringResult)
 	require.Equal(t, []float64{}, got["clear"].Result)

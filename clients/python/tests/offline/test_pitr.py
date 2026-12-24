@@ -400,6 +400,32 @@ class TestSyncVsAsyncSQLConsistency(unittest.IsolatedAsyncioTestCase):
         self.async_client._escape_string = lambda x: f"'{x}'"
         self.async_manager = AsyncPitrManager(self.async_client)
 
+    async def test_alter_reads_back_tenant_policy_in_either_creation_order(self):
+        now = datetime.now()
+        policy = ('test', now, now, 'account', 'tenant', '*', '*')
+        local = policy + (3, 'h', 'tenant')
+        managed = policy + (2, 'h', 'sys')
+        for rows in ([managed, local], [local, managed], [local[:9]]):
+            result = Mock(rows=rows)
+            self.sync_client.execute = Mock(return_value=result)
+            self.async_client.execute = AsyncMock(return_value=result)
+            with self.subTest(mode='sync', first=rows[0][-1]):
+                self.assertEqual(self.sync_manager.alter('test', 3, 'h').range_value, 3)
+            with self.subTest(mode='async', first=rows[0][-1]):
+                self.assertEqual((await self.async_manager.alter('test', 3, 'h')).range_value, 3)
+
+    async def test_managed_policy_is_listed_but_cannot_replace_missing_owned_policy(self):
+        now = datetime.now()
+        result = Mock(rows=[('test', now, now, 'account', 'tenant', '*', '*', 2, 'h', 'sys')])
+        self.sync_client.execute = Mock(return_value=result)
+        self.async_client.execute = AsyncMock(return_value=result)
+        self.assertEqual(self.sync_manager.list()[0].range_value, 2)
+        self.assertEqual((await self.async_manager.list())[0].range_value, 2)
+        with self.assertRaisesRegex(PitrError, 'not found'):
+            self.sync_manager.get('test')
+        with self.assertRaisesRegex(PitrError, 'not found'):
+            await self.async_manager.get('test')
+
     async def test_all_create_operations_sql_consistency(self):
         """Test that all create operations generate identical SQL in sync/async"""
         mock_result = Mock()
