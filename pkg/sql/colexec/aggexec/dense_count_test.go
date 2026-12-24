@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The register count gives exactly what the lanes in memory give: every slot,
+// The register count gives exactly what main's lanes in memory give: every slot,
 // zero where no row is, for any length and any mix of ids 0 to 7.
 func TestCountGroupRowsPackedMatchesLanes(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
@@ -31,10 +31,10 @@ func TestCountGroupRowsPackedMatchesLanes(t *testing.T) {
 		for g := range got {
 			got[g] = -1 // every slot must be written
 		}
-		require.True(t, countGroupRowsLanes(&want, groups), name)
+		require.True(t, CountGroupRows(&want, groups), name)
 		require.True(t, countGroupRowsPacked(&got, groups), name)
 		require.Equal(t, want, got, name)
-		require.True(t, CountGroupRows(&got, groups, packedCountGroups), name)
+		require.True(t, CountFewGroupRows(&got, groups), name)
 		require.Equal(t, want, got, name)
 	}
 	for n := 0; n <= 600; n++ {
@@ -80,23 +80,21 @@ func TestCountGroupRowsPackedFallsBack(t *testing.T) {
 			}
 			groups[pos] = id
 			var want, got [RowCountSlots]int64
-			require.True(t, countGroupRowsLanes(&want, groups))
+			require.True(t, CountGroupRows(&want, groups))
 			require.False(t, countGroupRowsPacked(&got, groups))
-			require.True(t, CountGroupRows(&got, groups, packedCountGroups), "id %d at %d", id, pos)
+			require.True(t, CountFewGroupRows(&got, groups), "id %d at %d", id, pos)
 			require.Equal(t, want, got, "id %d at %d", id, pos)
 		}
 	}
 	var counts [RowCountSlots]int64
-	require.False(t, CountGroupRows(&counts, []uint64{1, 2, RowCountSlots}, packedCountGroups))
-	require.False(t, CountGroupRows(&counts, []uint64{1, 2, RowCountSlots}, RowCountGroups))
+	require.False(t, CountFewGroupRows(&counts, []uint64{1, 2, RowCountSlots}))
+	require.False(t, CountGroupRows(&counts, []uint64{1, 2, RowCountSlots}))
 }
 
-func TestCountsInRegisters(t *testing.T) {
-	require.True(t, countsInRegisters(0))
-	require.True(t, countsInRegisters(1))
-	require.True(t, countsInRegisters(7))
-	require.False(t, countsInRegisters(8))
-	require.False(t, countsInRegisters(RowCountGroups))
+// Ids 0 to FewCountGroups fit the eight 8-bit fields of one register.
+func TestFewCountGroupsFitsARegister(t *testing.T) {
+	require.Equal(t, 7, FewCountGroups)
+	require.Less(t, FewCountGroups, 8)
 }
 
 // countPatterns are fills of group ids like those of a group operator's state
@@ -162,7 +160,7 @@ func countPatterns(rows int) map[string][]uint64 {
 	return p
 }
 
-// countGroupRowsLanesCopy is countGroupRowsLanes, copied: a benchmark control
+// countGroupRowsLanesCopy is CountGroupRows, copied: a benchmark control
 // that shows what code position alone does to the same loop.
 func countGroupRowsLanesCopy(counts *[RowCountSlots]int64, groups []uint64) bool {
 	var lanes [2][RowCountSlots]int64
@@ -200,7 +198,7 @@ func BenchmarkCountGroupRowsMany(b *testing.B) {
 			var counts [RowCountSlots]int64
 			b.Run(fmt.Sprintf("groups=%d/rows=%d/lanes", ngroups, rows), func(b *testing.B) {
 				for range b.N {
-					countGroupRowsLanes(&counts, groups)
+					CountGroupRows(&counts, groups)
 				}
 			})
 			b.Run(fmt.Sprintf("groups=%d/rows=%d/copy", ngroups, rows), func(b *testing.B) {
@@ -232,7 +230,7 @@ func BenchmarkCountGroupRows(b *testing.B) {
 			var counts [RowCountSlots]int64
 			b.Run(fmt.Sprintf("%s/rows=%d/lanes", name, rows), func(b *testing.B) {
 				for range b.N {
-					countGroupRowsLanes(&counts, groups)
+					CountGroupRows(&counts, groups)
 				}
 			})
 			b.Run(fmt.Sprintf("%s/rows=%d/new", name, rows), func(b *testing.B) {
@@ -246,5 +244,8 @@ func BenchmarkCountGroupRows(b *testing.B) {
 
 // countRowsAsCaller counts as Group.rowCounts does.
 func countRowsAsCaller(counts *[RowCountSlots]int64, groups []uint64, ngroups int) bool {
-	return CountGroupRows(counts, groups, ngroups)
+	if ngroups <= FewCountGroups {
+		return CountFewGroupRows(counts, groups)
+	}
+	return CountGroupRows(counts, groups)
 }

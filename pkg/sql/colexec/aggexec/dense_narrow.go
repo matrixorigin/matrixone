@@ -93,29 +93,22 @@ func TakesRowCounts(agg AggFuncExec) bool {
 	return ok
 }
 
-// CountGroupRows sets counts[g] to the number of i with groups[i] == g, for
-// every g below RowCountSlots, for a state of ngroups groups. It returns
-// false, and counts is not to be used, when a group id is not below
-// RowCountSlots.
-func CountGroupRows(counts *[RowCountSlots]int64, groups []uint64, ngroups int) bool {
-	if countsInRegisters(ngroups) && countGroupRowsPacked(counts, groups) {
-		return true
-	}
-	return countGroupRowsLanes(counts, groups)
+// CountFewGroupRows is CountGroupRows for a state of at most FewCountGroups
+// groups: it counts in registers, and falls back to CountGroupRows when an id
+// is 8 or more.
+func CountFewGroupRows(counts *[RowCountSlots]int64, groups []uint64) bool {
+	return countGroupRowsPacked(counts, groups) || CountGroupRows(counts, groups)
 }
 
-// packedCountGroups is the most groups countGroupRowsPacked counts: ids 0
-// (no group) to 7 fit the eight 8-bit fields of a uint64.
-const packedCountGroups = 7
+// FewCountGroups is the most groups CountFewGroupRows counts in registers:
+// ids 0 (no group) to 7 fit the eight 8-bit fields of a uint64. A caller
+// with more groups calls CountGroupRows.
+const FewCountGroups = 7
 
-// packedCountPart is the most rows counted between two unpacks: 126 four-row
-// steps add at most 252 to a field, and the up to 3 rows after the last step
-// add to one register: 255, the most a field holds.
+// packedCountPart is the most rows counted between two unpacks: a part of 504
+// rows adds at most 252 to a field (126 four-row steps), a shorter part at
+// most 253 (125 steps and 3 rows after them); a field holds 255.
 const packedCountPart = 504
-
-func countsInRegisters(ngroups int) bool {
-	return ngroups <= packedCountGroups
-}
 
 // countGroupRowsPacked counts in registers instead of in memory: with few
 // groups consecutive rows hit the same counter, and counters in memory make
@@ -141,16 +134,17 @@ func countGroupRowsPacked(counts *[RowCountSlots]int64, groups []uint64) bool {
 			seen |= part[i]
 			a += 1 << ((part[i] & 7) * 8)
 		}
-		for g := 0; g <= packedCountGroups; g++ {
+		for g := 0; g <= FewCountGroups; g++ {
 			counts[g] += int64(a>>(8*g)&0xff) + int64(b>>(8*g)&0xff)
 		}
 	}
-	return seen <= packedCountGroups
+	return seen <= FewCountGroups
 }
 
-// countGroupRowsLanes counts in two lanes of counters in memory, for any id
-// below RowCountSlots.
-func countGroupRowsLanes(counts *[RowCountSlots]int64, groups []uint64) bool {
+// CountGroupRows sets counts[g] to the number of i with groups[i] == g. It
+// returns false, and counts is not to be used, when a group id is not below
+// RowCountSlots.
+func CountGroupRows(counts *[RowCountSlots]int64, groups []uint64) bool {
 	var lanes [2][RowCountSlots]int64
 	var seen uint64
 	m := len(groups) &^ 1

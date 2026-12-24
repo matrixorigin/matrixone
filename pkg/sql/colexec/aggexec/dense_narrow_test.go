@@ -307,7 +307,7 @@ func testNarrowDenseMatchesFill(
 	// The same call given its rows' counts, as the group operator gives them
 	// to the aggregates of a few groups.
 	var counts [RowCountSlots]int64
-	counted := CountGroupRows(&counts, groups, RowCountGroups)
+	counted := CountGroupRows(&counts, groups)
 	if counted {
 		// A Decimal128 SUM sums its vector in Decimal128 and takes no counts.
 		countedExec := newExec()
@@ -376,7 +376,7 @@ func TestNarrowDenseCountStar(t *testing.T) {
 		}
 		require.NoError(t, batch.BatchFill(0, groups, nil))
 		var counts [RowCountSlots]int64
-		require.True(t, CountGroupRows(&counts, groups, RowCountGroups))
+		require.True(t, CountGroupRows(&counts, groups))
 		require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, nil, &counts))
 		want := partialBytes(t, scalar, 0, mp)
 		for _, exec := range []AggFuncExec{batch, counted} {
@@ -437,7 +437,7 @@ func TestCountColumnCounted(t *testing.T) {
 				vecs := []*vector.Vector{vec}
 				require.NoError(t, batch.BatchFill(0, groups, vecs))
 				var counts [RowCountSlots]int64
-				require.True(t, CountGroupRows(&counts, groups, RowCountGroups))
+				require.True(t, CountGroupRows(&counts, groups))
 				require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, vecs, &counts))
 				require.Equal(t, partialBytes(t, batch, 0, mp), partialBytes(t, counted, 0, mp),
 					"agg=%d groups=%d %s", aggID, groupCount, mode)
@@ -481,7 +481,7 @@ func TestNarrowDenseSumOnly(t *testing.T) {
 						groups[i] = uint64(r.Intn(groupCount + 1))
 					}
 					var counts [RowCountSlots]int64
-					require.True(t, CountGroupRows(&counts, groups, RowCountGroups))
+					require.True(t, CountGroupRows(&counts, groups))
 					var d narrowDense
 					if !d.fillDecimal64(groups, vals, offset, constMask, &counts) {
 						continue
@@ -516,11 +516,11 @@ func TestNarrowDenseSumOnly(t *testing.T) {
 
 func TestCountGroupRows(t *testing.T) {
 	var counts [RowCountSlots]int64
-	require.True(t, CountGroupRows(&counts, []uint64{0, 1, 1, 31, 2, 1, 0}, RowCountGroups))
+	require.True(t, CountGroupRows(&counts, []uint64{0, 1, 1, 31, 2, 1, 0}))
 	want := [RowCountSlots]int64{0: 2, 1: 3, 2: 1, 31: 1}
 	require.Equal(t, want, counts)
-	require.True(t, CountGroupRows(&counts, nil, RowCountGroups))
+	require.True(t, CountGroupRows(&counts, nil))
 	require.Equal(t, [RowCountSlots]int64{}, counts)
-	require.False(t, CountGroupRows(&counts, []uint64{1, RowCountSlots}, RowCountGroups))
-	require.False(t, CountGroupRows(&counts, []uint64{1, 2, 3, 1 << 40}, RowCountGroups))
+	require.False(t, CountGroupRows(&counts, []uint64{1, RowCountSlots}))
+	require.False(t, CountGroupRows(&counts, []uint64{1, 2, 3, 1 << 40}))
 }
