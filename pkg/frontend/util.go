@@ -214,7 +214,7 @@ func getExprValue(e tree.Expr, ses *Session, execCtx *ExecCtx, isBin ...*bool) (
 // Capture the binary-literal flag from the SELECT generation that produced the
 // value. The result batches do not carry it, and the PREPARE binding may be stale.
 type setReplayResponder struct {
-	NullResp
+	scalarExpressionResponder
 	isBin *bool
 }
 
@@ -246,6 +246,18 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), plan.Type{Id: int32(types.T_text)}, nil
 	}
 
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, runtimeDomain, leafIsBin)
+}
+
+// DO uses SELECT semantics, without SET's special treatment of bare names.
+func evalScalarExpression(
+	e tree.Expr,
+	ses *Session,
+	execCtx *ExecCtx,
+	preparedExpression, discard bool,
+	runtimeDomain *types.RuntimeStringDomain,
+	leafIsBin *bool,
+) (interface{}, plan.Type, error) {
 	var err error
 
 	table := &tree.TableName{}
@@ -274,42 +286,70 @@ func getExprValueWithPrepareMeta(
 
 	//2.run the select
 
-	//run the statement in the same session
-	ses.ClearResultBatches()
-	//!!!different ExecCtx
-	tempExecCtx := ExecCtx{
-		reqCtx: execCtx.reqCtx,
-		ses:    ses,
+	// CALL owns the transaction and process. Session variables and connection
+	// properties come from the upstream client.
+	var execution FeSession = ses
+	state, proc := &ses.feSessionImpl, ses.proc
+	if back, ok := execCtx.ses.(*backSession); ok {
+		execution, state, proc = back, &back.feSessionImpl, execCtx.proc
 	}
-	defer func() {
-		// The synthetic SELECT is executed through doComQuery, which points the
-		// session compiler context at tempExecCtx.  Restore the caller's context
-		// before the next statement in a multi-statement packet is planned;
-		// tempExecCtx.Close clears its request context and would otherwise leave
-		// a nil context/process behind.
-		tempExecCtx.Close()
-		if tcc := ses.GetTxnCompileCtx(); tcc != nil {
-			tcc.SetExecCtx(execCtx)
+	output := discardExpressionResult
+	if !discard {
+		state.ClearResultBatches()
+		defer state.ClearResultBatches()
+		output = batchFetcher
+	}
+	compiler := execution.GetTxnCompileCtx()
+	previousDB, previousCW := compiler.GetDatabase(), compiler.tcw
+	database, remap := previousDB, execCtx.remapDb
+	if preparedExpression {
+		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil {
+			database, remap = cw.preparedStmt.defaultDatabase, cw.preparedStmt.remapDb
 		}
+	}
+	// Bind both planning and DATABASE() for the lifetime of this expression,
+	// including the type rebind below. Never change the client's selected DB.
+	previousProcDB := proc.Base.SessionInfo.Database
+	// The derived SELECT disables the session limit. A following statement
+	// in the same COM_QUERY reuses this process without rebuilding SessionInfo.
+	previousSelectLimit := proc.Base.SessionInfo.ApplySQLSelectLimit
+	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
+	defer func() {
+		compiler.SetDatabase(previousDB)
+		compiler.SetExecCtx(execCtx)
+		compiler.tcw = previousCW
+		proc.Base.SessionInfo.Database = previousProcDB
+		proc.Base.SessionInfo.ApplySQLSelectLimit = previousSelectLimit
+		tempExecCtx.Close()
 	}()
-	var preparedParamVals []any
-	var preparedBinaryExecute bool
+	compiler.SetDatabase(database)
+	proc.Base.SessionInfo.Database = database
+	input := &UserInput{
+		stmt:                       compositedSelect,
+		isInternalInput:            true,
+		sameStatementAuthorization: true,
+		isSetExpression:            true,
+		isPreparedExpression:       preparedExpression,
+		remapDb:                    remap,
+	}
 	if preparedExpression && execCtx.cw != nil {
-		preparedParamVals = execCtx.cw.ParamVals()
-		preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
+		input.preparedParamVals = execCtx.cw.ParamVals()
+		input.preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
 	}
-	var resper Responser = &NullResp{}
+	live := ses.GetResponser()
+	if live == nil {
+		live = &NullResp{}
+	}
+	var resper Responser = &scalarExpressionResponder{live: live, database: database}
 	if leafIsBin != nil {
-		resper = &setReplayResponder{isBin: leafIsBin}
+		resper = &setReplayResponder{scalarExpressionResponder: scalarExpressionResponder{live: live, database: database}, isBin: leafIsBin}
 	}
-	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper,
-		preparedExpression, preparedParamVals, preparedBinaryExecute)
-	if err != nil {
+	err = executeStmtInSameSession(state, &tempExecCtx, input, resper, output)
+	if err != nil || discard {
 		return nil, plan.Type{}, err
 	}
 
-	batches := ses.GetResultBatches()
+	batches := state.GetResultBatches()
 	if len(batches) == 0 {
 		return nil, plan.Type{}, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
 	}
@@ -344,7 +384,7 @@ func getExprValueWithPrepareMeta(
 	oid := resultVec.GetType().Oid
 	if oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256 || resultVec.IsNull(0) {
 		planExpr, err = plan2.BindSetVariableResultType(
-			e, ses.GetTxnCompileCtx(), preparedExpression)
+			e, compiler, preparedExpression)
 		if err != nil {
 			return nil, plan.Type{}, err
 		}
@@ -392,7 +432,7 @@ func getExprValueWithPrepareMeta(
 // copy is too: SET @lim = @@autocommit makes @lim the integer 1, which a
 // prepared LIMIT accepts. Every other assignment is returned unchanged.
 func systemVariableNumericCopy(
-	ses *Session, e tree.Expr, value any, valueType plan.Type,
+	ses FeSession, e tree.Expr, value any, valueType plan.Type,
 ) (any, plan.Type, error) {
 	for {
 		paren, ok := e.(*tree.ParenExpr)
@@ -2485,6 +2525,8 @@ type UserInput struct {
 	// replace old logic: (stmt != nil)
 	// cc isInternal()
 	isInternalInput bool
+	// A user-authored procedure statement publishes generated IDs to its caller.
+	procedureStatement bool
 	// operator account, the account executes restoration
 	// e.g. sys takes a snapshot sn1 for acc1, then restores acc1 from snapshot sn1. In this scenario, sys is the operator account
 	isRestoreByTs bool

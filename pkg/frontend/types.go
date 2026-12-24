@@ -439,6 +439,8 @@ type PrepareStmt struct {
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode
 	// changes.
 	schedulingSQLMode string
+	// A procedure's PREPARE also uses its creation mode when rebinding.
+	storedSQLMode bool
 }
 
 // preparedStmtCursor is the server-side result retained between
@@ -1339,6 +1341,29 @@ func (execCtx *ExecCtx) diagnosticCountSnapshot(name string) (uint64, bool) {
 		return execCtx.diagnosticErrorCountSnapshot, true
 	default:
 		return 0, false
+	}
+}
+
+func (execCtx *ExecCtx) bindPreparedSQLMode(mode string) func() {
+	previous := execCtx.reqCtx
+	execCtx.reqCtx = context.WithValue(previous, preparedSQLModeKey{}, mode)
+	proc := execCtx.proc
+	if proc == nil || proc.Base == nil {
+		return func() { execCtx.reqCtx = previous }
+	}
+	previousTop := proc.GetTopContext()
+	info := proc.GetSessionInfo()
+	sqlMode, nativeMode := info.SqlMode, info.MatrixOneNativeMode
+	top := previousTop
+	if top == nil {
+		top = previous
+	}
+	proc.ReplaceTopCtx(context.WithValue(top, preparedSQLModeKey{}, mode))
+	refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
+	return func() {
+		execCtx.reqCtx = previous
+		proc.ReplaceTopCtx(previousTop)
+		info.SqlMode, info.MatrixOneNativeMode = sqlMode, nativeMode
 	}
 }
 
