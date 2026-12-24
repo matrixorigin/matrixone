@@ -5,13 +5,13 @@ invalid argument function json_contains_path, bad value [VARCHAR]
 select json_contains_path('{"a":true}', 'all');
 invalid argument function json_contains_path, bad value [VARCHAR VARCHAR]
 select json_contains_path('{"a":tru}', 'all', '$');
-invalid argument json_contains_path, bad value invalid JSON document
+Data truncation: Invalid JSON text in argument 1 to function json_contains_path: invalid JSON document.
 select json_contains_path('{"a":true}', 'all', '$[');
-invalid argument json_contains_path, bad value invalid path expression
+Invalid JSON path expression.
 select json_contains_path('{"a":true}', 'all', '$a.***[3]');
-invalid argument json_contains_path, bad value invalid path expression
+Invalid JSON path expression.
 select json_contains_path('{"a":true}', 'invalid', '$.a');
-invalid argument json_contains_path, bad value one_or_all must be one or all
+The oneOrAll argument to json_contains_path may take these values: 'one' or 'all'.
 select json_contains_path(null, 'all', '$.a');
 ➤ json_contains_path(null, all, $.a)[-5,64,0]  𝄀
 null

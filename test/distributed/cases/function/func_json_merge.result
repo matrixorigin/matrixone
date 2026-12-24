@@ -120,9 +120,9 @@ invalid argument function json_merge_preserve, bad value [VARCHAR]
 select json_merge_patch(1, '2');
 invalid argument function json_merge_patch, bad value [BIGINT VARCHAR]
 select json_merge_preserve('{', '{}');
-invalid input: json text {
+Data truncation: Invalid JSON text in argument 1 to function json_merge_preserve: invalid JSON document.
 select json_merge_patch('{"a":"b"}', '[1,');
-invalid input: json text [1,
+Data truncation: Invalid JSON text in argument 2 to function json_merge_patch: invalid JSON document.
 select json_length(json_merge_patch(
 concat(repeat('{"a":', 100), '1', repeat('}', 100)),
 '{}'
