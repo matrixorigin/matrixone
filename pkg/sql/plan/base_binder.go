@@ -3120,6 +3120,12 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	// ordinary type is propagated separately, before folding can erase the
 	// operands. Comparisons and explicit decimal casts own their conversion.
 	switch name {
+	case "floor", "ceil", "ceiling", "round", "truncate":
+		// These functions perform their own rounding. Rounding a quotient
+		// to its display scale first can move it across an integer boundary.
+		outer := b.division
+		b.division = divisionContext{consume: true}
+		defer func() { b.division = outer }()
 	case "+", "-", "*", "/", "%", "mod", "unary_minus", "unary_plus", "abs":
 		if !b.division.consume && !b.division.project {
 			b.division.project = true
