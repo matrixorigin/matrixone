@@ -13,10 +13,19 @@ def test_quoted_index_text_is_not_an_index():
         `other` VARCHAR(100) DEFAULT 'KEY fake USING hnsw (v)',
         `misleading, v vecf32(99)` INT
     )"""
-    assert handle._parse_index_info(sql) == dict(algorithm=None, metric='l2', dimensions=2, parameters={})
+    assert handle._parse_index_info(sql) == dict(
+        algorithm=None, metric='l2', dimensions=2, precision='f32', parameters={}
+    )
     sql = sql.rsplit(')', 1)[0] + ", KEY `real` USING ivfflat (`v`) LISTS 1 op_type 'vector_l2_ops')"
     info = handle._parse_index_info(sql)
     assert (info['algorithm'], info['metric'], info['dimensions']) == ('ivfflat', 'l2', 2)
+
+
+@pytest.mark.parametrize('declaration', ['vecf32', 'vecf16(0)', 'vecf32(2,3)', 'vecf64(abc)', 'vecfuture(2)', 'INT'])
+def test_unresolved_vector_dimension_is_not_silently_ignored(declaration):
+    handle = PineconeCompatibleIndex(None, 't', 'v')
+    with pytest.raises(ValueError, match="dimension"):
+        handle._parse_index_info(f"CREATE TABLE t (v {declaration}, other vecf32(2))")
 
 
 def test_distinct_vector_columns_have_distinct_algorithms():
