@@ -436,6 +436,11 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	typ := types.T_text.ToType()
+	// Diagnostic counts have a fixed unsigned type, including in prepared
+	// expressions. Their values are resolved at statement execution.
+	if astExpr.System && (strings.EqualFold(astExpr.Name, "warning_count") || strings.EqualFold(astExpr.Name, "error_count")) {
+		typ = types.T_uint64.ToType()
+	}
 	var boundKind vector.PrepareParamKind
 	var frozen bool
 	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {

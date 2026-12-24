@@ -246,6 +246,9 @@ func TestWarningCountIncludesErrorDiagnostics(t *testing.T) {
 			count, err := ses.GetSessionSysVar("warning_count")
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, count)
+			errorCount, err := ses.GetSessionSysVar("error_count")
+			require.NoError(t, err)
+			require.EqualValues(t, tc.errors, errorCount)
 			require.Empty(t, ses.diagnosticsSnapshot().records)
 			require.Zero(t, ses.statementWarningCount())
 			resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Select{})
@@ -265,7 +268,186 @@ func TestWarningCountIncludesErrorDiagnostics(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(math.MaxUint64), count)
 		require.Zero(t, ses.errInfo.errorTotal)
+		errorCount, err := ses.GetSessionSysVar("error_count")
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(math.MaxUint64), errorCount)
 	})
+}
+
+func TestShowDiagnosticCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		info             *errInfo
+		warnings, errors uint64
+	}{
+		{"no area", nil, 0, 0},
+		{"mixed", &errInfo{total: 3, errorTotal: 2}, 5, 2},
+		{"saturation", &errInfo{total: math.MaxUint64, errorTotal: math.MaxUint64}, math.MaxUint64, math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: tc.info}
+			for _, show := range []struct {
+				stmt       tree.Statement
+				errorsOnly bool
+				header     string
+				want       uint64
+			}{
+				{&tree.ShowWarnings{Count: true}, false, "@@session.warning_count", tc.warnings},
+				{&tree.ShowErrors{Count: true}, true, "@@session.error_count", tc.errors},
+			} {
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				execCtx := &ExecCtx{reqCtx: t.Context(), stmt: show.stmt}
+				resetDiagnosticsForStatement(ses, execCtx, &UserInput{}, show.stmt)
+				require.NoError(t, doShowErrors(ses, execCtx, show.errorsOnly))
+				mrs := ses.GetMysqlResultSet()
+				require.Len(t, mrs.Columns, 1)
+				col := mrs.Columns[0].(*MysqlColumn)
+				require.Equal(t, show.header, col.Name())
+				require.Equal(t, defines.MYSQL_TYPE_LONGLONG, col.ColumnType())
+				require.False(t, col.IsSigned())
+				require.Equal(t, [][]interface{}{{show.want}}, mrs.Data)
+			}
+			ses.resetDiagnostics()
+			warningCount, err := ses.GetSessionSysVar("warning_count")
+			require.NoError(t, err)
+			require.Equal(t, tc.warnings, warningCount)
+			errorCount, err := ses.GetSessionSysVar("ERROR_COUNT")
+			require.NoError(t, err)
+			require.Equal(t, tc.errors, errorCount)
+			ses.resetDiagnostics()
+			errorCount, err = ses.GetSessionSysVar("error_count")
+			require.NoError(t, err)
+			require.Zero(t, errorCount)
+		})
+	}
+}
+
+func TestShowDiagnosticCountRetentionAndLimit(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{}}
+	ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"max_error_count": int64(3)}}
+	ses.appendErrorDiagnostic(1001, "first")
+	batch := ses.NewWarningDiagnosticBatch()
+	batch.AddWarning(1265, func() string { return "warning" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	ses.appendErrorDiagnostic(1002, "second")
+	ses.appendErrorDiagnostic(1003, "omitted")
+	require.Len(t, ses.diagnosticsSnapshot().records, 3)
+	warnings, errors := ses.diagnosticCounts()
+	require.EqualValues(t, 4, warnings)
+	require.EqualValues(t, 3, errors)
+
+	for _, tc := range []struct {
+		sql     string
+		want    [][]interface{}
+		invalid bool
+	}{
+		{"show errors limit 1, 1", [][]interface{}{{"Error", int16(1002), "second"}}, false},
+		{"show warnings limit 1 offset 1", [][]interface{}{{"Warning", int16(1265), "warning"}}, false},
+		{"show errors limit 0", nil, false},
+		{"show errors limit 99,1", nil, false},
+		{"show warnings limit ( +1 )", [][]interface{}{{"Error", int16(1001), "first"}}, false},
+		{"show errors limit 18446744073709551615", [][]interface{}{{"Error", int16(1001), "first"}, {"Error", int16(1002), "second"}}, false},
+		{"show errors limit -1", nil, true},
+		{"show errors limit 1.5", nil, true},
+		{"show errors limit -1, 2", nil, true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, errorsOnly := stmt.(*tree.ShowErrors)
+			ses.SetMysqlResultSet(&MysqlResultSet{})
+			err = doShowErrors(ses, &ExecCtx{reqCtx: t.Context(), stmt: stmt}, errorsOnly)
+			if tc.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ses.GetMysqlResultSet().Data)
+		})
+	}
+	_, _, err := parseDiagnosticLimit(t.Context(), &tree.Limit{})
+	require.Error(t, err)
+	ses.resetDiagnostics()
+	count, err := ses.GetSessionSysVar("error_count")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, count)
+	require.Error(t, ses.SetSessionSysVar(t.Context(), "error_count", uint64(1)))
+	_, err = ses.GetGlobalSysVar("error_count")
+	require.Error(t, err)
+}
+
+func TestShowDiagnosticCountSavedBatch(t *testing.T) {
+	for _, stmt := range []tree.Statement{&tree.ShowWarnings{Count: true}, &tree.ShowErrors{Count: true}} {
+		t.Run(stmt.GetStatementType(), func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{total: math.MaxUint64 - 1, errorTotal: 1}}
+			ses.SetMysqlResultSet(&MysqlResultSet{})
+			_, errorsOnly := stmt.(*tree.ShowErrors)
+			require.NoError(t, doShowErrors(ses, &ExecCtx{reqCtx: t.Context(), stmt: stmt}, errorsOnly))
+			mrs := ses.GetMysqlResultSet()
+			pool := mpool.MustNewZero()
+			defer mpool.DeleteMPool(pool)
+			require.NotPanics(t, func() {
+				data, defs, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+				require.NoError(t, err)
+				defer data.Clean(pool)
+				require.EqualValues(t, types.T_uint64, defs.ResultCols[0].Typ.Id)
+				want := uint64(math.MaxUint64)
+				if errorsOnly {
+					want = 1
+				}
+				require.Equal(t, []uint64{want}, vector.MustFixedColNoTypeCheck[uint64](data.Vecs[0]))
+			})
+			require.Zero(t, pool.CurrNB())
+		})
+	}
+}
+
+func TestFailedDiagnosticStatementReplacesArea(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		internal, migration, derived bool
+	}{
+		{name: "client"},
+		{name: "internal", internal: true},
+		{name: "migration", migration: true},
+		{name: "derived", derived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := &Session{errInfo: &errInfo{}}
+			ses.ReplaceDerivedStmt(tc.derived)
+			batch := ses.NewWarningDiagnosticBatch()
+			batch.AddNote(1050, func() string { return "old note" })
+			batch.AddWarning(1265, func() string { return "old warning" })
+			ses.PublishWarningDiagnosticBatch(batch)
+			ses.appendErrorDiagnostic(1050, "old error")
+			execCtx := &ExecCtx{reqCtx: t.Context(), input: &UserInput{isInternalInput: tc.internal}, inMigration: tc.migration}
+			for _, sql := range []string{"show warnings limit -1", "show errors limit 1.5", "show errors limit -1, 2"} {
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				execCtx.stmt = stmt
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				_, errorsOnly := stmt.(*tree.ShowErrors)
+				err = handleShowErrors(ses, execCtx, errorsOnly)
+				stmt.Free()
+				require.ErrorContains(t, err, "SHOW diagnostics LIMIT")
+				if tc.internal || tc.migration || tc.derived {
+					warnings, errors := ses.diagnosticCounts()
+					require.EqualValues(t, 3, warnings)
+					require.EqualValues(t, 1, errors)
+					require.Len(t, ses.diagnosticsSnapshot().records, 3)
+					continue
+				}
+				// The client ERR packet records the failure after the handler.
+				ses.appendErrorDiagnostic(20101, err.Error())
+				warnings, errors := ses.diagnosticCounts()
+				require.EqualValues(t, 1, warnings)
+				require.EqualValues(t, 1, errors)
+				require.Equal(t, []process.WarningDiagnostic{{Level: "Error", Code: 20101, Message: err.Error()}}, ses.diagnosticsSnapshot().records)
+			}
+			ses.resetDiagnostics()
+		})
+	}
 }
 
 func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
