@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -41,16 +42,21 @@ func (w *jsonTableTestWarnings) AppendWarningBatch(total uint64, codes []uint16,
 
 func newJSONTableTestFunction(t *testing.T, source string, typ types.Type, onError string) (*TableFunction, *process.Process, *jsonTableTestWarnings) {
 	t.Helper()
+	return prepareJSONTableTest(t, source, []jsonvalue.TableColumn{{
+		Name: "v", Kind: "path", Path: "$", Type: typ,
+		OnEmpty: jsonvalue.TableResponse{Action: "null"}, OnError: jsonvalue.TableResponse{Action: onError},
+	}}, "v", typ)
+}
+
+func prepareJSONTableTest(t *testing.T, source string, columns []jsonvalue.TableColumn, attr string, typ types.Type) (*TableFunction, *process.Process, *jsonTableTestWarnings) {
+	t.Helper()
 	proc := testutil.NewProcess(t)
 	sink := &jsonTableTestWarnings{}
 	proc.WarningSink = sink
-	params, err := json.Marshal(jsonvalue.TableSpec{Version: 1, RootPath: "$[*]", Columns: []jsonvalue.TableColumn{{
-		Name: "v", Kind: "path", Path: "$", Type: typ,
-		OnEmpty: jsonvalue.TableResponse{Action: "null"}, OnError: jsonvalue.TableResponse{Action: onError},
-	}}})
+	params, err := json.Marshal(jsonvalue.TableSpec{Version: 1, RootPath: "$[*]", Columns: columns})
 	require.NoError(t, err)
-	tf := &TableFunction{FuncName: "json_table", Params: params, Attrs: []string{"v"},
-		Rets: []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}}},
+	tf := &TableFunction{FuncName: "json_table", Params: params, Attrs: []string{attr},
+		Rets: []*plan.ColDef{{Name: attr, Typ: plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}}},
 		Args: []*plan.Expr{plan2.MakePlan2StringConstExprWithType(source)}}
 	t.Cleanup(func() {
 		tf.Free(proc, false, nil)
@@ -134,4 +140,60 @@ func TestJSONTableWarningAndResourceLifecycle(t *testing.T) {
 			require.Zero(t, sink.total)
 		}
 	})
+}
+
+func TestJSONTablePrunedColumns(t *testing.T) {
+	columns := []jsonvalue.TableColumn{
+		{Name: "s", Kind: "path", Path: "$.waste", Type: types.New(types.T_varchar, 2048, 0)},
+		{Name: "t", Kind: "path", Path: "$.waste", Type: types.T_text.ToType()},
+		{Name: "i", Kind: "path", Path: "$.number", Type: types.T_int64.ToType()},
+		{Name: "f", Kind: "path", Path: "$.number", Type: types.T_float64.ToType()},
+		{Name: "n", Kind: "ordinality"},
+	}
+	for i := range columns[:4] {
+		columns[i].OnEmpty.Action, columns[i].OnError.Action = "null", "null"
+	}
+	obj := `{"waste":"` + strings.Repeat("x", 2048) + `","number":1}`
+	source := "[" + obj + "," + obj + "]"
+	tf, proc, sink := prepareJSONTableTest(t, source, columns, "n", types.T_uint32.ToType())
+	st := tf.ctr.state.(*jsonTableState)
+	require.Equal(t, []int{4}, st.output)
+	require.NoError(t, tf.ApplyArgsEval(batch.EmptyForConstFoldBatch, proc))
+	require.NoError(t, tf.ApplyStart(0, proc, tf.OpAnalyzer))
+	materialized := 0
+	for n := uint32(1); n <= 2; n++ {
+		row, err := st.nextRow(proc)
+		require.NoError(t, err)
+		require.Len(t, row, 5)
+		require.Equal(t, n, row[4].Value)
+		for _, result := range row[:4] {
+			if result.Value != nil {
+				materialized++
+			}
+		}
+	}
+	require.Zero(t, materialized)
+	require.Zero(t, sink.total)
+}
+
+func TestJSONTablePrunedWarningRetry(t *testing.T) {
+	columns := []jsonvalue.TableColumn{
+		{Name: "v", Kind: "path", Path: "$", Type: types.New(types.T_decimal64, 3, 1), OnError: jsonvalue.TableResponse{Action: "error"}},
+		{Name: "n", Kind: "ordinality"},
+	}
+	tf, proc, sink := prepareJSONTableTest(t, "[1.25,2.75]", columns, "n", types.T_uint32.ToType())
+	old := proc.Ctx
+	ctx, cancel := context.WithCancel(old)
+	proc.Ctx = ctx
+	cancel()
+	_, err := tf.Call(proc)
+	require.Error(t, err)
+	require.Zero(t, sink.total)
+	tf.Reset(proc, true, err)
+	proc.Ctx = old
+	out, err := tf.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{1, 2}, vector.MustFixedColWithTypeCheck[uint32](out.Batch.Vecs[0]))
+	require.Equal(t, []uint16{1265}, sink.codes)
+	require.Equal(t, []string{"Data truncated for column 'v' at row 1"}, sink.messages)
 }

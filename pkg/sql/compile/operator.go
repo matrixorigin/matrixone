@@ -1635,6 +1635,33 @@ func constructTop(node *plan.Node, topN *plan.Expr) *top.Top {
 	return arg
 }
 
+// For a matched INNER row, both sides of a direct same-type integer
+// equality have the same representation. Project it from the probe batch
+// so the build need not retain or gather a key-only payload. Never apply
+// this to matched strings (collation, padding) or an unmatched row.
+func projectMatchedIntegerKeys(arg *hashjoin.HashJoin) {
+	if !arg.IsInner() || !arg.HashOnPK || arg.NonEqCond != nil || arg.OwnsConstantFilterDiagnostics || arg.JoinDiagnostic != nil || arg.IsRightJoin || len(arg.EqConds) != 2 {
+		return
+	}
+	for i, l := range arg.EqConds[0] {
+		r := arg.EqConds[1][i]
+		lc, rc := l.GetCol(), r.GetCol()
+		if lc == nil || rc == nil || lc.RelPos != 0 || rc.RelPos != 1 || l.Typ.Id != r.Typ.Id || !types.T(l.Typ.Id).IsInteger() || lc.ColPos < 0 || rc.ColPos < 0 ||
+			int(lc.ColPos) >= len(arg.LeftTypes) || int(rc.ColPos) >= len(arg.RightTypes) {
+			continue
+		}
+		left, right := arg.LeftTypes[lc.ColPos], arg.RightTypes[rc.ColPos]
+		if left.Oid != types.T(l.Typ.Id) || !left.Eq(right) {
+			continue
+		}
+		for j, col := range arg.ResultCols {
+			if col.Rel == 1 && col.Pos == rc.ColPos {
+				arg.ResultCols[j] = colexec.NewResultPos(0, lc.ColPos)
+			}
+		}
+	}
+}
+
 func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Type, proc *process.Process) *hashjoin.HashJoin {
 	result := make([]colexec.ResultPos, len(node.ProjectList))
 	for i, expr := range node.ProjectList {
@@ -1660,13 +1687,15 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
+	projectMatchedIntegerKeys(arg)
 	// ASOF groups rows by equality keys only.  A table primary key may also
 	// contain the temporal column, so it does not prove that an equality-key
 	// group contains a single row.
 	if node.JoinType == plan.Node_ASOF || node.JoinType == plan.Node_ASOF_LEFT {
 		arg.HashOnPK = false
 	}
-	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
+	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN &&
+		runtimeFiltersCoverJoinKeys(node.RuntimeFilterBuildList, len(eqConds))
 	arg.EmitCompressedRowCount = node.EmitCompressedRowCount
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
 	arg.SpillThreshold = node.SpillMem
@@ -3628,6 +3657,27 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 	op.RowsetData = rowsetData
 
 	return op, nil
+}
+
+// runtimeFiltersCoverJoinKeys reports whether a join's runtime filters test
+// all of its keyCount equality keys, so that a probe row an exact filter keeps
+// has a match on the build side. A SEMI join skips its probe only then: a
+// filter on one key of several keeps rows that match that key alone. A filter
+// on a serialized multi-column key is built only over every key of the join.
+func runtimeFiltersCoverJoinKeys(specs []*plan.RuntimeFilterSpec, keyCount int) bool {
+	if keyCount <= 1 {
+		return true
+	}
+	for _, spec := range specs {
+		key := spec.GetBuildExpr()
+		if key == nil {
+			key = spec.GetExpr()
+		}
+		if key == nil || key.GetF() == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func extraJoinConditions(exprs []*plan.Expr) (*plan.Expr, []*plan.Expr) {

@@ -117,6 +117,17 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATEDATABASE)
 }
 
+// mysqldump emits ordinary INSERTs for sequence storage rows, which cannot
+// restore allocation state. It requests SHOW FIELDS even with --no-create-info.
+func checkSequenceDump(ctx CompilerContext, def *TableDef) error {
+	if def.TableType == catalog.SystemSequenceRel {
+		if client, ok := ctx.(interface{ ClientProgramName() string }); ok && client.ClientProgramName() == "mysqldump" {
+			return moerr.NewNotSupported(ctx.GetContext(), "mysqldump cannot preserve sequence state; use mo-dump instead")
+		}
+	}
+	return nil
+}
+
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
 	var err error
 	tblName := stmt.Name.GetTableName()
@@ -167,6 +178,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		snapshot == nil && sub == nil && obj.GetPubInfo() == nil); err != nil {
 		return nil, err
 	}
+	if err = checkSequenceDump(ctx, tableDef); err != nil {
+		return nil, err
+	}
 	if IsPropertyGraph(tableDef) {
 		// Like a view, a graph answers SHOW CREATE TABLE with its own statement.
 		name := tree.NewTableName(tree.Identifier(tblName), tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}, nil)
@@ -211,9 +225,19 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// captures those identities from the same successful catalog lookups
 	// that supplied the REFERENCES clauses, so the captured set can never
 	// diverge from the rendered spellings and no second resolution runs.
-	ddlStr, _, fkParentRefs, dbDefaultRef, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
-	if err != nil {
-		return nil, err
+	var ddlStr string
+	var fkParentRefs []*ObjectRef
+	var dbDefaultRef *ObjectRef
+	if tableDef.TableType == catalog.SystemSequenceRel {
+		if tableDef.Createsql == "" {
+			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "sequence %s.%s has no create statement", dbName, tblName)
+		}
+		ddlStr = tableDef.Createsql
+	} else {
+		ddlStr, _, fkParentRefs, dbDefaultRef, err = ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	sql := "SELECT %s AS `Table`, %s AS `Create Table`"
@@ -490,9 +514,10 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	}
 
 	sql += showSubscriptionTablePredicate(sub)
-
-	// Do not show sequences.
-	sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemSequenceRel)
+	if sub != nil {
+		// mo-dump treats every SHOW TABLES row in a subscription as an ordinary table.
+		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemSequenceRel)
+	}
 
 	// Order by relname
 	sql += fmt.Sprintf(" ORDER BY %s", catalog.SystemRelAttr_Name)
@@ -774,6 +799,9 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext, isPrepareStmt
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 	}
 	if err = checkShowRewriteMetadata(ctx, stmt.RewriteOption, dbName, tblName, tableDef, obj.GetPubInfo() == nil); err != nil {
+		return nil, err
+	}
+	if err = checkSequenceDump(ctx, tableDef); err != nil {
 		return nil, err
 	}
 	catalogTblName := tblName

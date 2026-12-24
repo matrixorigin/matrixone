@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -233,17 +234,111 @@ func TestStageCyclicReference(t *testing.T) {
 	}
 }
 
-// TestStageChainNoFalseCycle: a legal multi-hop chain that revisits no stage must still resolve —
-// the cycle check must not reject repeated path segments or a long acyclic chain.
-func TestStageChainNoFalseCycle(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	setStage(t, proc, "chaina", "stage://chainb/one")
-	setStage(t, proc, "chainb", "stage://chainc/one")
-	setStage(t, proc, "chainc", "file:///tmp")
+func TestJoinStagePath(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		base        string
+		suffix      string
+		want        string
+		outsideRoot bool
+	}{
+		{name: "empty prefix and suffix"},
+		{name: "empty bucket prefix", suffix: "/file.csv", want: "file.csv"},
+		{name: "explicit bucket root", base: "/", suffix: "/file.csv", want: "/file.csv"},
+		{name: "explicit bucket root without suffix", base: "/", want: "/"},
+		{name: "relative prefix", base: "root", suffix: "/file.csv", want: "root/file.csv"},
+		{name: "empty suffix", base: "/root/", want: "/root"},
+		{name: "root directory", base: "/root", suffix: "/", want: "/root/"},
+		{name: "nested directory", base: "/root", suffix: "/child//./", want: "/root/child/"},
+		{name: "normalize within root", base: "/root", suffix: "/child/../file.csv", want: "/root/file.csv"},
+		{name: "normalize to root", base: "/root", suffix: "/child/..", want: "/root"},
+		{name: "glob", base: "/root", suffix: "/reports/part_[ab]*.csv", want: "/root/reports/part_[ab]*.csv"},
+		{name: "write filename", base: "/root", suffix: "/reports/part-20260101.csv", want: "/root/reports/part-20260101.csv"},
+		{name: "outside root", base: "/root", suffix: "../shared/file.csv", outsideRoot: true},
+		{name: "similar directory name", base: "/root", suffix: "../root-other/file.csv", outsideRoot: true},
+		{name: "write filename outside root", base: "/root", suffix: "../reports/part-20260101.csv", outsideRoot: true},
+		{name: "within backing root", base: "/root", suffix: "shared/part*.csv", want: "/root/shared/part*.csv"},
+		{name: "outside nested root", base: "/root/child", suffix: "../shared/part*.csv", outsideRoot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := joinStagePath(tc.base, tc.suffix)
+			if tc.outsideRoot {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadConfig))
+				require.EqualError(t, err, "invalid configuration: stage path is outside the stage root")
+				require.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
 
-	s, err := UrlToStageDef("stage://chaina/a.csv", proc)
-	require.NoError(t, err)
-	require.Equal(t, "file:///tmp/one/one/a.csv", s.Url.String())
+// A legal multi-hop chain can repeat directory segments. Resolution must
+// preserve the concrete Stage, and each use must start from its cached path.
+func TestStageChainNoFalseCycle(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base string
+	}{
+		{name: "file", base: "file:///tmp/%62ase?base=1"},
+		{name: "s3", base: "s3://bucket/tmp/%62ase?base=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			setStage(t, proc, "chaina", "stage:///chainb/one?outer=2")
+			setStage(t, proc, "chainb", "stage://chainc/one?inner=3")
+			backingURL, err := url.Parse(tc.base)
+			require.NoError(t, err)
+			backing := stage.StageDef{
+				Id: 3, Name: "chainc", Url: backingURL, Status: "enabled",
+				Credentials: map[string]string{"aws_region": "region"},
+			}
+			cache := proc.GetStageCache()
+			cache.Set("chainc", backing)
+
+			pattern, err := url.Parse("stage:///chaina/part%2520[ab]*.csv?offset=1")
+			require.NoError(t, err)
+			patternSnapshot := *pattern
+			first, err := UrlToStageDefFromURL(pattern, proc)
+			require.NoError(t, err)
+			require.Equal(t, "/tmp/base/one/one/part%20[ab]*.csv", first.Url.Path)
+			require.Empty(t, first.Url.RawPath)
+			matched, err := path.Match(first.Url.Path, "/tmp/base/one/one/part%20a1.csv")
+			require.NoError(t, err)
+			require.True(t, matched)
+			require.Equal(t, "offset=1", first.Url.RawQuery)
+			require.Equal(t, backingURL.Scheme, first.Url.Scheme)
+			require.Equal(t, backingURL.Host, first.Url.Host)
+			require.Equal(t, backing.Id, first.Id)
+			require.Equal(t, backing.Name, first.Name)
+			require.Equal(t, backing.Status, first.Status)
+			require.Equal(t, backing.Credentials, first.Credentials)
+
+			second, err := UrlToStageDef("stage://chaina/child/../dir/", proc)
+			require.NoError(t, err)
+			require.Equal(t, "/tmp/base/one/one/dir/", second.Url.Path)
+			require.Empty(t, second.Url.RawQuery)
+			require.Equal(t, patternSnapshot, *pattern)
+			require.Equal(t, "/tmp/base/one/one/part%20[ab]*.csv", first.Url.Path)
+			require.Equal(t, "offset=1", first.Url.RawQuery)
+
+			outer, ok := cache.Get("chaina")
+			require.True(t, ok)
+			resolved, err := ExpandSubStage(outer, proc)
+			require.NoError(t, err)
+			require.Equal(t, "/tmp/base/one/one", resolved.Url.Path)
+			require.Equal(t, "outer=2", resolved.Url.RawQuery)
+			require.Equal(t, "stage:///chainb/one?outer=2", outer.Url.String())
+			inner, ok := cache.Get("chainb")
+			require.True(t, ok)
+			require.Equal(t, "stage://chainc/one?inner=3", inner.Url.String())
+			cached, ok := cache.Get("chainc")
+			require.True(t, ok)
+			require.Equal(t, tc.base, cached.Url.String())
+			require.Equal(t, map[string]string{"aws_region": "region"}, cached.Credentials)
+		})
+	}
 }
 
 func TestUrlToStageDefForExportDoesNotMutateCachedURL(t *testing.T) {
@@ -442,6 +537,12 @@ func TestLegacyStageExportPreservesEncodedQuery(t *testing.T) {
 	result, err := UrlToStageDefForExport("stage://plain/part-%05d.csv?q=%2F", proc)
 	require.NoError(t, err)
 	require.Equal(t, "/tmp/base/part-%05d.csv", result.Url.Path)
+	require.Equal(t, "q=%2F", result.Url.RawQuery)
+
+	setStage(t, proc, "nested", "stage://plain/export?prior=1")
+	result, err = UrlToStageDefForExport("stage://nested/part-%05d.csv?q=%2F", proc)
+	require.NoError(t, err)
+	require.Equal(t, "/tmp/base/export/part-%05d.csv", result.Url.Path)
 	require.Equal(t, "q=%2F", result.Url.RawQuery)
 }
 

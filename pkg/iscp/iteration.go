@@ -617,7 +617,9 @@ func ExecuteIterationWithRuntime(
 	for i, status := range statuses {
 		// Consumer handles have drained. The terminal CAS can wait for
 		// the retiring DDL: rollback allows settlement, commit rejects it.
-		if status.ErrorCode != 0 || typ == ISCPDataType_Snapshot {
+		// Atomic snapshots have already committed their watermark. A second
+		// status write could race the next iteration.
+		if status.ErrorCode != 0 || (typ == ISCPDataType_Snapshot && !commitsSnapshot(consumers[i])) {
 			state := ISCPJobState_Completed
 			if status.PermanentlyFailed() {
 				state = ISCPJobState_Error
@@ -811,7 +813,7 @@ func runISCPTaskIterationConsumers(
 		if consumers[i] == nil {
 			continue
 		}
-		dataRetrievers[i] = NewDataRetriever(
+		retriever := NewDataRetriever(
 			ctxWithCancel,
 			iterCtx.accountID,
 			iterCtx.tableID,
@@ -821,7 +823,9 @@ func runISCPTaskIterationConsumers(
 			iterCtx.lsn[i],
 			typ,
 		)
-		defer dataRetrievers[i].Close()
+		retriever.atomicSnapshot = typ == ISCPDataType_Snapshot && commitsSnapshot(consumers[i])
+		dataRetrievers[i] = retriever
+		defer retriever.Close()
 	}
 
 	allocateAtomicBatchIfNeed := func(atomicBatch *AtomicBatch) *AtomicBatch {

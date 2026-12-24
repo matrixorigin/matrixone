@@ -16,6 +16,7 @@ package function
 
 import (
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
@@ -231,6 +232,75 @@ func widenArithmeticDecimalIntegerTargets(s1, s2, left, right types.Type) (types
 func temporalArithmeticUsesFloat(left, right types.Type) bool {
 	return (left.Oid.IsDateRelate() && (right.Oid.IsFloat() || right.Oid.IsMySQLString())) ||
 		(right.Oid.IsDateRelate() && (left.Oid.IsFloat() || left.Oid.IsMySQLString()))
+}
+
+// enumAsDouble makes check read an ENUM operand as its member number of type
+// DOUBLE. If check cannot pair the other operand with DOUBLE, it is read as
+// BIGINT UNSIGNED if it is BIT and as DOUBLE if it is FLOAT.
+func enumAsDouble(
+	check func([]overload, []types.Type) checkResult,
+) func([]overload, []types.Type) checkResult {
+	return func(overloads []overload, inputs []types.Type) checkResult {
+		if !hasOperandType(inputs, types.T_enum) {
+			return check(overloads, inputs)
+		}
+		inputs = replaceOperandType(inputs, types.T_enum, types.T_float64.ToType())
+		result := check(overloads, inputs)
+		if result.status == failedFunctionParametersWrong {
+			inputs = replaceOperandType(inputs, types.T_bit, types.T_uint64.ToType())
+			inputs = replaceOperandType(inputs, types.T_float32, types.T_float64.ToType())
+			result = check(overloads, inputs)
+		}
+		if result.status == succeedMatched {
+			return newCheckResultWithCast(result.idx, inputs)
+		}
+		return result
+	}
+}
+
+// enumAsExactInteger makes the check of DIV read an ENUM operand as its member
+// number, in exact arithmetic only. Next to an unsigned operand the number is a
+// DECIMAL, which selects the overload with a BIGINT UNSIGNED result; otherwise
+// it is a BIGINT. An operand that DIV would divide as DOUBLE is refused, since
+// the truncated quotient can be wrong: 7 DIV '0.07' would be 99.
+func enumAsExactInteger(
+	check func([]overload, []types.Type) checkResult,
+) func([]overload, []types.Type) checkResult {
+	return func(overloads []overload, inputs []types.Type) checkResult {
+		if !hasOperandType(inputs, types.T_enum) {
+			return check(overloads, inputs)
+		}
+		inputs = replaceOperandType(inputs, types.T_bit, types.T_uint64.ToType())
+		inputs = replaceOperandType(inputs, types.T_year, types.T_int64.ToType())
+		number := types.T_int64.ToType()
+		if slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid.IsUnsignedInt() }) {
+			number = types.New(types.T_decimal64, 5, 0) // at most 65535
+		}
+		inputs = replaceOperandType(inputs, types.T_enum, number)
+		result := check(overloads, inputs)
+		if result.status == succeedMatched {
+			result = newCheckResultWithCast(result.idx, inputs)
+		}
+		if slices.ContainsFunc(result.finalType, func(t types.Type) bool { return t.Oid.IsFloat() }) {
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		}
+		return result
+	}
+}
+
+func hasOperandType(inputs []types.Type, oid types.T) bool {
+	return slices.ContainsFunc(inputs, func(t types.Type) bool { return t.Oid == oid })
+}
+
+// replaceOperandType returns a copy of inputs with each type from replaced by to.
+func replaceOperandType(inputs []types.Type, from types.T, to types.Type) []types.Type {
+	inputs = slices.Clone(inputs)
+	for i := range inputs {
+		if inputs[i].Oid == from {
+			inputs[i] = to
+		}
+	}
+	return inputs
 }
 
 // a fixed type cast rule for
@@ -801,6 +871,17 @@ func logicalContextTypeMatch(overloads []overload, inputs []types.Type, acceptBi
 	return newCheckResultWithCast(matched.idx, finalTypes)
 }
 
+// binaryTypeMatch keeps encoded overload 0 for persisted release expressions.
+// Fresh name binding selects overload 1 and retains each source string's byte
+// domain instead of coercing wide BLOB values through VARCHAR first.
+func binaryTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	matched := stringDomainFixedTypeMatch(overloads[1:], inputs)
+	if matched.status == succeedMatched || matched.status == succeedWithCast {
+		matched.idx++
+	}
+	return matched
+}
+
 // stringDomainFixedTypeMatch keeps every MySQL string input in its original
 // OID/width/charset while applying the ordinary fixed matcher to control
 // arguments. Varlena string executors can consume every string family; casting
@@ -1084,7 +1165,7 @@ func fixedDirectlyTypeMatch(overload []overload, inputs []types.Type) checkResul
 func unaryTildeTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
 		switch inputs[0].Oid {
-		case types.T_char, types.T_varchar, types.T_text:
+		case types.T_char, types.T_varchar, types.T_text, types.T_enum:
 			for i, overload := range overloads {
 				if len(overload.args) == 1 && overload.args[0] == types.T_int64 {
 					return newCheckResultWithCast(i, []types.Type{types.T_int64.ToType()})
@@ -1786,6 +1867,7 @@ func initFixed1() {
 		{types.T_float64, types.T_uint32, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_uint64, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_float32, types.T_float64, types.T_float64},
+		{types.T_float64, types.T_time, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal64, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal128, types.T_float64, types.T_float64},
 		{types.T_float64, types.T_decimal256, types.T_float64, types.T_float64},
@@ -1897,6 +1979,7 @@ func initFixed1() {
 		{types.T_time, types.T_uint16, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_uint32, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_uint64, types.T_decimal64, types.T_decimal64},
+		{types.T_time, types.T_float64, types.T_float64, types.T_float64},
 		{types.T_time, types.T_decimal64, types.T_decimal64, types.T_decimal64},
 		{types.T_time, types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		{types.T_time, types.T_char, types.T_time, types.T_time},

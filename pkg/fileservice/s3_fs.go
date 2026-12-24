@@ -50,8 +50,10 @@ type S3FS struct {
 	server     *objectStorageServer
 	rawStorage ObjectStorage
 	// streams is the object storage streams read through, outside the server.
-	streams   ObjectStorage
-	keyPrefix string
+	streams         ObjectStorage
+	keyPrefix       string
+	objectNamespace string
+	lastRange       atomic.Pointer[rangeProbe]
 
 	memCache *MemCache
 	// memCachePostSet is set when the memory cache runs PostSet callbacks in its updates.
@@ -139,6 +141,7 @@ func NewS3FS(
 	fs := &S3FS{
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
+		objectNamespace: args.Endpoint + "\x00" + args.Bucket,
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
 		parallelMode:    args.ParallelMode,
@@ -436,6 +439,7 @@ func (s *S3FS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, er
 					Name:  name,
 					IsDir: false,
 					Size:  entry.Size,
+					etag:  entry.etag,
 				}, nil) {
 					break
 				}
@@ -1050,21 +1054,36 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}()
 	path, pathErr := parseFilePathAtService(vector.FilePath, s.name)
 	var key string
+	rawRanges := s.diskCache != nil && vector.plainRanges()
+	disk, local := s.rawStorage.(*diskObjectStorage)
 	if pathErr == nil {
 		key = cleanObjectPath(path.File)
-		if s.ghosts.exist(key) || s.cacheRetired(path.File) {
+		retired := s.ghosts.exist(key) || s.cacheRetired(path.File)
+		if retired || (rawRanges && !local) {
+			defer recordReadTime(ctx, time.Now())
+			if !retired && s.repeatedRange(key, vector) {
+				var handled bool
+				handled, err = s.readRepeatedRange(ctx, vector, path)
+				if handled {
+					returned = true
+					return err
+				}
+			}
 			err = s.readUncached(ctx, vector)
 			returned = true
 			return err
 		}
 	}
 	err = s.readEntries(ctx, vector, key, pathErr, &count)
+	if err == nil && rawRanges && local {
+		err = disk.checkRawRanges(ctx, vector, s.pathToKey(path.File), s.diskCache)
+	}
 	returned = true
 	return err
 }
 
 // readUncached reads the entries of vector from object storage alone, for an object being
-// deleted: it reads no cache, joins and starts no fill, and caches nothing.
+// deleted or a range without a verifiable source. It joins and starts no fill.
 func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1084,7 +1103,7 @@ func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
 		s.memCache.prepareDecodeAllocation(vector)
 	}
 	apart := vector.Policy.Any(ColumnPrefetch, ExactRead) && vector.sparse()
-	return s.readStorage(ctx, vector, true, apart, false)
+	return s.readStorageWithStats(ctx, vector, true, apart, false)
 }
 
 // streamEntries returns the entries of vector not done that stream.
@@ -1177,8 +1196,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 		if memoryHit {
 			return
 		}
-		stats.AddIOAccessTimeConsumption(time.Since(ioStart))
-		metric.FSReadDurationTotal.Observe(time.Since(ioStart).Seconds())
+		recordReadTime(ctx, ioStart)
 	}()
 
 	if err := ctx.Err(); err != nil {
@@ -1540,26 +1558,42 @@ read_disk_cache:
 	}
 
 read_s3:
-	// Count bytes that will be read from S3 (entries that are not done yet)
-	var s3ReadBytes int64
-	for _, entry := range vector.Entries {
-		if !entry.done {
-			s3ReadBytes += entry.Size
-		}
-	}
-	s3ReadStart := time.Now()
-	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
+	if err = s.readStorageWithStats(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
 		return err
 	}
-	metric.FSReadDurationS3Read.Observe(time.Since(s3ReadStart).Seconds())
-	// Record S3 read size (all bytes read from S3)
-	if s3ReadBytes > 0 {
+	return finishCacheUpdates()
+}
+
+func recordReadTime(ctx context.Context, start time.Time) {
+	elapsed := time.Since(start)
+	statistic.StatsInfoFromContext(ctx).AddIOAccessTimeConsumption(elapsed)
+	metric.FSReadDurationTotal.Observe(elapsed.Seconds())
+}
+
+// Count each logical source read once, including uncached reads. readStorage
+// may split sparse requests or retry them internally.
+func (s *S3FS) readStorageWithStats(ctx context.Context, vector *IOVector, minimal, apart, short416 bool) error {
+	var size int64
+	for i := range vector.Entries {
+		if !vector.Entries[i].done {
+			size += vector.Entries[i].Size
+		}
+	}
+	start := time.Now()
+	if err := s.readStorage(ctx, vector, minimal, apart, short416); err != nil {
+		return err
+	}
+	recordSourceRead(ctx, start, size)
+	return nil
+}
+
+func recordSourceRead(ctx context.Context, start time.Time, size int64) {
+	metric.FSReadDurationS3Read.Observe(time.Since(start).Seconds())
+	if size > 0 {
 		perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-			counter.FileService.S3ReadSize.Add(s3ReadBytes)
+			counter.FileService.S3ReadSize.Add(size)
 		})
 	}
-
-	return finishCacheUpdates()
 }
 
 // recheckPublished reads the entries of vector not done from what a source the read
@@ -1593,10 +1627,10 @@ var errReadApart = moerr.NewInternalErrorNoCtx("fileservice: read entries apart"
 // planStorage returns the groups the entries of vector not done read object storage in,
 // in order: with apart, each entry alone, by offset; with a streamed entry beside other
 // entries, the entries that do not stream, if any, then each streamed entry alone;
-// otherwise all of them.
+// otherwise keep contiguous entries together except where a column tile expands.
 // minimal is set on every group but the entries read alone, which read only their own
 // range.
-func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup {
+func (s *S3FS) planStorage(ctx context.Context, vector *IOVector, minimal, apart bool) []storageGroup {
 	var undone []int
 	for i := range vector.Entries {
 		if !vector.Entries[i].done {
@@ -1616,6 +1650,12 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 		})
 		return alone(undone)
 	}
+	if len(undone) > 1 && vector.Policy.Any(BoundedColumnPrefetch) &&
+		vector.hasDistinctPrefetchBounds() && s.sourcesFor(ctx, vector).window {
+		if unit := s.diskCache.boundedPrefetchUnit(vector); unit > 0 {
+			return planBoundedColumns(vector.Entries, undone, unit)
+		}
+	}
 	var joined, streamed []int
 	for _, i := range undone {
 		if vector.Entries[i].streams() {
@@ -1633,15 +1673,45 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 	return []storageGroup{{entries: undone, minimal: minimal}}
 }
 
+// planBoundedColumns isolates only entries whose column-relative tile adds bytes.
+// Adjacent complete columns can share one exact GET even next to a partial column.
+func planBoundedColumns(entries []IOEntry, indices []int, unit int64) []storageGroup {
+	slices.SortStableFunc(indices, func(a, b int) int {
+		return cmp.Compare(entries[a].Offset, entries[b].Offset)
+	})
+	var groups []storageGroup
+	start := 0
+	for j, i := range indices {
+		e := &entries[i]
+		b := e.PrefetchBounds
+		if e.Size >= unit || !validPrefetchBounds(b, e.Offset, e.Size) {
+			continue
+		}
+		end := e.Offset + e.Size
+		if (e.Offset-b.Offset)%unit == 0 && end == b.Offset+b.Size {
+			continue
+		}
+		if j > start {
+			groups = append(groups, storageGroup{entries: indices[start:j], minimal: true})
+		}
+		groups = append(groups, storageGroup{entries: indices[j : j+1], minimal: true, alone: true})
+		start = j + 1
+	}
+	if start < len(indices) {
+		groups = append(groups, storageGroup{entries: indices[start:], minimal: true})
+	}
+	return groups
+}
+
 // readStorage reads the entries of vector not done from object storage, the groups of
 // planStorage in order, a streamed entry by readStream, the others by read; a group read
 // finds to read entry by entry is planned again so. Once a group proved the object
-// readable, a 416 for an entry read alone past its first byte is a short object: a group
+// readable, a 416 for a later group past its first byte is a short object: a group
 // of several entries proves it from the least offset of its entries, an entry read alone
 // that does not stream from its offset. With short416, a 416 for any read is a short
 // object.
 func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart, short416 bool) error {
-	groups := s.planStorage(vector, minimal, apart)
+	groups := s.planStorage(ctx, vector, minimal, apart)
 	// The groups that do not stream are read first; the streamed entries then take their
 	// slots at once, so caller code those groups run may open streams of its own.
 	streams := func(g storageGroup) bool { return vector.Entries[g.entries[0]].streams() }
@@ -1685,7 +1755,7 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}
-		later := short416 || g.alone && sub.Entries[0].Offset > validated
+		later := short416 || sub.Entries[0].Offset > validated
 		var err error
 		if sub.streams() {
 			i := g.entries[0]
@@ -1929,7 +1999,17 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	if !readFullObject && min != nil && max != nil && (sources.window || sources.fetch) {
 		fills := fillRead{filePath: path.File, policy: vector.Policy, index: vector.indexTier, src: src, joined: vector.joined}
 		if sources.window {
-			if unit, ok := s.diskCache.prefetchUnit(vector); ok {
+			if unit, bounds, ok := s.diskCache.boundedPrefetchWindow(vector, *min, *max); ok {
+				fills.unit, fills.bounded, fills.bounds, fills.caches = unit, true, bounds, true
+				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+				if err != nil {
+					return sparseErr(err)
+				}
+				prefetchReads = reads
+				if ok {
+					prefetchContent = content
+				}
+			} else if unit, ok := s.diskCache.prefetchUnit(vector); ok {
 				fills.unit, fills.caches = unit, true
 				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
 				if err != nil {
@@ -1943,7 +2023,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		}
 		if prefetchContent == nil && sources.fetch {
 			// The read caches its entries unless the fills cache their bytes.
-			fills.unit = 0
+			fills.unit, fills.bounded, fills.bounds = 0, false, PrefetchRange{}
 			if sources.tier != diskTier {
 				fills.policy |= SkipDiskCacheWrites
 			}

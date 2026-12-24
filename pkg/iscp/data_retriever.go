@@ -16,6 +16,7 @@ package iscp
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -117,11 +118,12 @@ type DataRetrieverImpl struct {
 	jobID     uint64
 	lsn       uint64
 
-	typ          int8
-	insertDataCh chan *ISCPData
-	ctx          context.Context
-	cancel       context.CancelFunc
-	err          error
+	typ            int8
+	atomicSnapshot bool
+	insertDataCh   chan *ISCPData
+	ctx            context.Context
+	cancel         context.CancelFunc
+	err            error
 
 	mu sync.Mutex
 }
@@ -183,7 +185,7 @@ func (r *DataRetrieverImpl) UpdateWatermark(ctx context.Context,
 	ctxWithSysAccount, cancel := context.WithTimeout(ctxWithSysAccount, time.Minute*5)
 	defer cancel()
 
-	if r.typ == ISCPDataType_Snapshot {
+	if r.typ == ISCPDataType_Snapshot && !r.atomicSnapshot {
 		return nil
 	}
 	statusJson, err := MarshalJobStatus(r.status)
@@ -203,6 +205,11 @@ func (r *DataRetrieverImpl) UpdateWatermark(ctx context.Context,
 		ISCPJobState_Completed,
 		r.status.LSN,
 	)
+	if r.atomicSnapshot {
+		// Abandoned-job repair can clear Running before the next owner
+		// advances the LSN. Neither a repaired nor a retired job may commit.
+		updateWatermarkSQL += fmt.Sprintf(" AND drop_at IS NULL AND job_state = %d", ISCPJobState_Running)
+	}
 	res, err := ExecWithResult(ctxWithSysAccount, updateWatermarkSQL, cnUUID, txn)
 	if err != nil {
 		return err

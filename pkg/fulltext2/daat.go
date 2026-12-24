@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"math"
 	"slices"
+	"sync"
 )
 
 func isDAATBoolean(q BoolQuery) bool {
@@ -72,20 +73,40 @@ type daatPostingIter struct {
 	phraseTF int // -1 until scoring needs this document's position count
 }
 
+type daatPostingStorage struct {
+	iter   daatPostingIter
+	loaded loadedPhraseCursor
+}
+
 func (s *Segment) newDAATPostingIter(term string, scratch *daatPositionScratch) *daatPostingIter {
+	return s.newDAATPostingIterIn(term, scratch, nil)
+}
+
+func (s *Segment) newDAATPostingIterIn(term string, scratch *daatPositionScratch, dst *daatPostingStorage) *daatPostingIter {
+	it := daatPostingIter{ord: -1}
 	if s.dict == nil {
 		p := s.terms[term]
 		if p == nil || p.df() == 0 {
 			return nil
 		}
-		return &daatPostingIter{flat: p, ord: -1}
+		it.flat = p
+	} else {
+		// LookupLoaded would allocate metadata for every block in the term.
+		var loaded *loadedPhraseCursor
+		if dst != nil {
+			loaded = &dst.loaded
+		}
+		c := s.newPhraseCursorIn(term, loaded)
+		if c == nil {
+			return nil
+		}
+		it.loaded, it.scratch, it.phraseTF = c, scratch, -1
 	}
-	// LookupLoaded would allocate metadata for every block in the term.
-	c := s.newPhraseCursor(term)
-	if c == nil {
-		return nil
+	if dst != nil {
+		dst.iter = it
+		return &dst.iter
 	}
-	return &daatPostingIter{loaded: c, scratch: scratch, ord: -1, phraseTF: -1}
+	return &daatPostingIter{flat: it.flat, loaded: it.loaded, scratch: it.scratch, ord: it.ord, phraseTF: it.phraseTF}
 }
 
 func (it *daatPostingIter) doc() int64 { return it.ord }
@@ -104,10 +125,24 @@ func (it *daatPostingIter) skipTo(target int64) {
 	if it.flat != nil {
 		i, _ := slices.BinarySearch(it.flat.docIDs[it.idx:], target)
 		it.idx += i
-	} else {
-		it.loaded.skipTo(target)
+		it.refresh()
+		return
 	}
-	it.refresh()
+	it.seekLoaded(target)
+}
+
+// seekLoaded starts after the current hit when its ordinal is below target.
+func (it *daatPostingIter) seekLoaded(target int64) int64 {
+	if it.ord >= target {
+		return it.ord
+	}
+	c := it.loaded
+	if it.ord >= 0 {
+		c.idx++
+	}
+	it.ord = seekDAATSlot(c, target)
+	it.phraseTF = -1
+	return it.ord
 }
 
 func (it *daatPostingIter) advance() {
@@ -258,6 +293,7 @@ func (s *daatPositionScratch) close() {
 	for _, b := range s.slots {
 		releasePhrasePositionBuf(b)
 	}
+	clear(s.slots)
 }
 
 // daatPhraseIter intersects the slots of a multi-slot phrase before decoding
@@ -266,6 +302,7 @@ type daatPhraseIter struct {
 	cursors []*phraseCursor
 	scratch *daatPositionScratch
 	allow   Membership
+	stop    func() bool
 	ord     int64
 	missDoc int64 // last aligned document whose positions failed to match
 	count   int
@@ -341,8 +378,21 @@ func (it *daatPhraseIter) probeDoc(target int64) (bool, int64) {
 func (it *daatPhraseIter) find() {
 	it.ord = daatEOF
 	anchor := it.cursors[0]
+	if it.stop == nil {
+		it.findBefore(anchor, anchor.df)
+		return
+	}
+	for !anchor.atEnd() && !it.stop() {
+		it.findBefore(anchor, anchor.idx+1)
+		if it.ord != daatEOF {
+			return
+		}
+	}
+}
+
+func (it *daatPhraseIter) findBefore(anchor *phraseCursor, end int) {
 nextDoc:
-	for !anchor.atEnd() {
+	for anchor.idx < end {
 		d := anchor.doc()
 		if d == daatEOF {
 			anchor.idx++
@@ -351,6 +401,7 @@ nextDoc:
 		for _, c := range it.cursors[1:] {
 			pd := seekDAATSlot(c, d)
 			if pd == daatEOF {
+				anchor.idx = anchor.df
 				return
 			}
 			if pd != d {
@@ -373,22 +424,30 @@ nextDoc:
 // Adjacent and small-stride hits advance directly inside the decoded block.
 // For larger jumps or block crossings, let skipTo seek before decoding doc IDs.
 func seekDAATSlot(c *phraseCursor, target int64) int64 {
-	if c.idx < c.df && c.idx/BlockSize == c.curDocBlk {
-		slot := c.idx % BlockSize
-		limit := min(c.blen, slot+5)
-		for slot < limit {
-			d := c.buf.docs[slot]
-			if c.loaded != nil && (d < 0 || d >= c.loaded.docLimit) {
-				break
+	if uint(c.idx)/BlockSize == uint(c.curDocBlk) {
+		slot := c.idx & (BlockSize - 1)
+		end := min(c.blen, slot+5)
+		if slot < end {
+			docLimit := uint64(daatEOF)
+			if c.loaded != nil {
+				docLimit = uint64(c.loaded.docLimit)
 			}
-			if d >= target {
-				c.idx = c.curDocBlk*BlockSize + slot
-				return d
+			for i, d := range c.buf.docs[slot:end] {
+				if uint64(d) >= docLimit {
+					c.idx = c.curDocBlk*BlockSize + slot + i
+					goto slow
+				}
+				if d >= target {
+					c.idx = c.curDocBlk*BlockSize + slot + i
+					return d
+				}
 			}
-			slot++
+			slot = end
 		}
 		c.idx = c.curDocBlk*BlockSize + slot
 	}
+slow:
+
 	for {
 		c.skipTo(target)
 		doc := c.doc()
@@ -443,32 +502,31 @@ type daatScoreClause struct {
 	next  int // one-based index of the next contribution for the same cursor
 }
 
-func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlgo, d int64, avg float64) float32 {
+func (c *daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlgo, d int64, avg float64, stop func() bool, scratch *daatPositionScratch) (float32, bool) {
 	state, kind := c.state, c.kind
 	if !state.hasIDF[kind] {
-		var idf float64
+		n := s.N
+		if gs != nil {
+			n = gs.n
+		}
+		var df int
+		var ok bool
 		if kind == clauseTerm {
 			if gs == nil {
-				idf = idfSquared(s.N, state.it.df())
+				df, ok = state.it.df(), true
 			} else {
-				idf = gs.idfFor(s, c.terms[0], nil)
+				df, ok = gs.dfUntil(c.terms[0], stop)
 			}
+		} else if gs == nil {
+			s.visitPhraseUntil(c.phrase, stop, func(int64, int) { df++ })
+			ok = stop == nil || !stop()
 		} else {
-			localDF := 0
-			if gs == nil {
-				if it, ok := state.it.(*daatPrefixPresenceIter); ok {
-					if it.wide != nil {
-						localDF = it.wide.df
-					} else {
-						localDF = s.singlePrefixPhraseDF(c.phrase[0].term, nil)
-					}
-				} else {
-					s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
-				}
-			}
-			idf = gs.phraseIdfFor(s, c.phrase, localDF)
+			df, ok = gs.phraseDfWithScratch(c.phrase, stop, scratch)
 		}
-		state.idf[kind], state.hasIDF[kind] = idf, true
+		if !ok {
+			return 0, false
+		}
+		state.idf[kind], state.hasIDF[kind] = idfSquared(n, df), true
 	}
 	var tf int
 	if kind == clauseTerm {
@@ -476,7 +534,7 @@ func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlg
 	} else {
 		tf = state.it.tf()
 	}
-	return c.weight * s.scoreTerm(algo, float64(tf), state.idf[kind], d, avg)
+	return c.weight * s.scoreTerm(algo, float64(tf), state.idf[kind], d, avg), true
 }
 
 func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
@@ -487,10 +545,32 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	return top.results([]*Segment{s})
 }
 
-// scanBooleanDAAT owns the iterators and position buffers for one segment.
-// Probe order is independent of score order. Only admitted hits request scoring
-// statistics, so an exclusion-only clause never triggers a global DF scan.
 func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, offer func(int64, float32)) {
+	s.scanBooleanDAATUntil(q, algo, allow, gs, nil, offer)
+}
+
+func (s *Segment) scanBooleanDAATUntil(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, stop func() bool, offer func(int64, float32)) {
+	s.scanBooleanDAATIn(q, algo, allow, gs, stop, nil, offer)
+}
+
+// daatScanScratch reuses a worker's clause and cursor storage across segments.
+// Clear references to the old segment before assigning the next one.
+type daatScanScratch struct {
+	states   []daatClauseState
+	postings []daatPostingStorage
+	prefixes []daatPrefixPresenceIter
+	scorers  []daatScoreClause
+	must     []daatIter
+	should   daatUnionHeap
+	mustNot  daatUnionHeap
+}
+
+// scanBooleanDAATIn owns one segment's cursors and position buffers. Only
+// admitted hits request scores and populate the query's lazy DF caches.
+func (s *Segment) scanBooleanDAATIn(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, stop func() bool, work *daatScanScratch, offer func(int64, float32)) {
+	if stop != nil && stop() {
+		return
+	}
 	const (
 		required = iota
 		optional
@@ -507,6 +587,21 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 		states = make([]*daatClauseState, 0, n)
 	}
 	var positions daatPositionScratch
+	var must []daatIter
+	var should, mustNot daatUnion
+	var scorers []daatScoreClause
+	var mustScorers int
+	scorerCount := len(q.must) + len(q.should)
+	if work == nil {
+		scorers = make([]daatScoreClause, 0, scorerCount)
+	} else {
+		work.states = slices.Grow(work.states[:0], n)[:n]
+		work.postings = slices.Grow(work.postings[:0], n)[:n]
+		work.prefixes = slices.Grow(work.prefixes[:0], n)[:n]
+		scorers = slices.Grow(work.scorers[:0], scorerCount)
+		must = work.must[:0]
+		should.entries, mustNot.entries = work.should[:0], work.mustNot[:0]
+	}
 	defer func() {
 		positions.close()
 		for _, state := range states {
@@ -514,13 +609,19 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 				state.it.close()
 			}
 		}
+		if work != nil {
+			clear(work.states)
+			clear(work.postings)
+			clear(work.prefixes)
+			clear(scorers[:cap(scorers)])
+			clear(must[:cap(must)])
+			clear(should.entries[:cap(should.entries)])
+			clear(mustNot.entries[:cap(mustNot.entries)])
+			work.scorers, work.must = scorers[:0], must[:0]
+			work.should, work.mustNot = should.entries[:0], mustNot.entries[:0]
+		}
 	}()
 
-	var must []daatIter
-	var should, mustNot daatUnion
-	var mustScorers int
-	// Keep a scorer per contribution, in MUST then SHOULD query order.
-	scorers := make([]daatScoreClause, 0, len(q.must)+len(q.should))
 	for role, clauses := range [...][]clause{q.must, q.should, q.mustNot} {
 		for _, c := range clauses {
 			key := daatClauseKey(c)
@@ -531,7 +632,13 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 				state = states[i]
 			}
 			if state == nil {
-				state = &daatClauseState{}
+				var posting *daatPostingStorage
+				if work == nil {
+					state = &daatClauseState{}
+				} else {
+					state = &work.states[len(states)]
+					posting = &work.postings[len(states)]
+				}
 				states = append(states, state)
 				if wide != nil {
 					wide[key] = state
@@ -540,15 +647,22 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 				}
 				switch key.kind {
 				case daatKeyPosting:
-					if it := s.newDAATPostingIter(key.text, &positions); it != nil {
+					if it := s.newDAATPostingIterIn(key.text, &positions, posting); it != nil {
 						state.it = it
 					}
 				case daatKeyPrefixPresence:
-					if it := s.newDAATPrefixPresenceIter(key.text); it.df() != 0 {
-						state.it = &it
+					it := s.newDAATPrefixPresenceIter(key.text)
+					if it.df() != 0 {
+						if work != nil {
+							work.prefixes[len(states)-1] = it
+							state.it = &work.prefixes[len(states)-1]
+						} else {
+							state.it = &it
+						}
 					}
 				case daatKeyPhrase:
 					if it := s.newDAATPhraseIter(c.phrase, &positions, allow); it != nil {
+						it.stop = stop
 						state.it = it
 					}
 				}
@@ -592,15 +706,19 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 	var matchingScorers []int
 	avg := gs.avgdl(s)
 	emit := func(d int64) {
-		if mustNot.contains(d) {
+		if (stop != nil && stop()) || (len(mustNot.entries) != 0 && mustNot.contains(d)) {
 			return
 		}
 		var score float32
-		for _, c := range scorers[:mustScorers] {
-			score += c.contribution(s, gs, algo, d, avg)
+		for i := range scorers[:mustScorers] {
+			sc, ok := scorers[i].contribution(s, gs, algo, d, avg, stop, &positions)
+			if !ok {
+				return
+			}
+			score += sc
 		}
 		// For a SHOULD-driven candidate, seek already positioned this union.
-		if !hasRequired || should.probe(d, false) {
+		if len(should.entries) != 0 && (!hasRequired || should.probe(d, false)) {
 			matches = should.collectMatches(d, matches[:0])
 			matchingScorers = matchingScorers[:0]
 			for _, state := range matches {
@@ -611,10 +729,16 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 			// Duplicates still add separately, in their original query order.
 			slices.Sort(matchingScorers)
 			for _, i := range matchingScorers {
-				score += scorers[i].contribution(s, gs, algo, d, avg)
+				sc, ok := scorers[i].contribution(s, gs, algo, d, avg, stop, &positions)
+				if !ok {
+					return
+				}
+				score += sc
 			}
 		}
-		offer(d, score)
+		if stop == nil || !stop() {
+			offer(d, score)
+		}
 	}
 
 	if hasRequired {
@@ -622,12 +746,25 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 		if _, phraseDriver := must[0].(*daatPhraseIter); phraseDriver {
 			allow = nil
 		}
-		intersectDAAT(must, allow, emit)
+		if stop != nil && len(must) == 2 {
+			a, aPosting := must[0].(*daatPostingIter)
+			b, bPosting := must[1].(*daatPostingIter)
+			if aPosting && bPosting && a.loaded != nil && b.loaded != nil {
+				intersectLoadedPair(a, b, allow, stop, emit)
+				return
+			}
+		}
+		intersectDAAT(must, allow, stop, emit)
 	} else {
-		for d := should.seek(0); d != daatEOF; d = should.seek(d + 1) {
+		for target := int64(0); stop == nil || !stop(); {
+			d := should.seek(target)
+			if d == daatEOF {
+				break
+			}
 			if allowed(allow, d) {
 				emit(d)
 			}
+			target = d + 1
 		}
 	}
 }
@@ -654,8 +791,42 @@ func primeDAATMust(iters []daatIter) bool {
 	return driver.doc() != daatEOF
 }
 
-func intersectDAAT(iters []daatIter, allow Membership, emit func(int64)) {
+// intersectLoadedPair keeps the two loaded cursor seeks concrete for streaming
+// conjunctions. The same filters, score order, and exclusion walk power emit.
+func intersectLoadedPair(a, b *daatPostingIter, allow Membership, stop func() bool, emit func(int64)) {
+	for a.ord != daatEOF && !stop() {
+		d := a.ord
+		if next := b.seekLoaded(d); next != d {
+			if next == daatEOF {
+				return
+			}
+			a.seekLoaded(next)
+			continue
+		}
+		if allowed(allow, d) {
+			emit(d)
+		}
+		a.advance()
+	}
+}
+
+type daatStoppingIter struct {
+	daatIter
+	stop func() bool
+}
+
+func (it daatStoppingIter) doc() int64 {
+	if it.stop() {
+		return daatEOF
+	}
+	return it.daatIter.doc()
+}
+
+func intersectDAAT(iters []daatIter, allow Membership, stop func() bool, emit func(int64)) {
 	driver := iters[0]
+	if stop != nil {
+		driver = daatStoppingIter{driver, stop}
+	}
 	var postingBuf [8]*daatPostingIter
 	var prefixBuf [8]*daatPrefixPresenceIter
 	var phraseBuf [8]*daatPhraseIter
@@ -886,8 +1057,18 @@ type daatHit struct {
 
 type daatTopK []daatHit
 
+func (hit daatHit) better(other daatHit) bool {
+	if hit.score != other.score {
+		return hit.score > other.score
+	}
+	if hit.si != other.si {
+		return hit.si < other.si
+	}
+	return hit.ord < other.ord
+}
+
 func (h daatTopK) Len() int           { return len(h) }
-func (h daatTopK) Less(i, j int) bool { return h[i].score < h[j].score }
+func (h daatTopK) Less(i, j int) bool { return h[j].better(h[i]) }
 func (h daatTopK) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *daatTopK) Push(x any)        { *h = append(*h, x.(daatHit)) }
 func (h *daatTopK) Pop() any {
@@ -898,12 +1079,12 @@ func (h *daatTopK) Pop() any {
 }
 
 // Grow only on admitted matches, even when LIMIT is larger than the segment.
-// Scores tied at the cutoff need no PK tie-break, as in topKResults.
+// Break ties by segment and ordinal, independent of worker scheduling.
 func (h *daatTopK) add(k int, hit daatHit) {
 	if len(*h) < k {
 		*h = append(*h, hit)
 		heap.Fix(h, len(*h)-1)
-	} else if hit.score > (*h)[0].score {
+	} else if hit.better((*h)[0]) {
 		(*h)[0] = hit
 		heap.Fix(h, 0)
 	}
@@ -926,4 +1107,78 @@ func (h *daatTopK) results(segments []*Segment) []Result {
 		results[i] = Result{Pk: s.pk(hit.ord), Score: hit.score, Include: s.decodeInclude(hit.ord)}
 	}
 	return results
+}
+
+func (idx *Index) daatAllow(si int, filter *prefilter) Membership {
+	allow := mkAllow(idx.segments[si], filter)
+	if idx.liveOrd[si] != nil {
+		return andAllow(allow, &livenessMembership{idx: idx, si: si})
+	}
+	return allow
+}
+
+func (idx *Index) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter, gs *globalStats) []Result {
+	var top daatTopK
+	workers := idx.daatWorkers(q)
+	gs.parallelPhraseDF = true
+	if workers == 1 {
+		for si, seg := range idx.segments {
+			seg.scanBooleanDAAT(q, algo, idx.daatAllow(si, filter), gs, func(ord int64, score float32) {
+				top.add(k, daatHit{si: si, ord: ord, score: score})
+			})
+		}
+		return top.results(idx.segments)
+	}
+
+	gs.phraseDFReserved = workers - 1
+	gs.phraseDFSlots = daatPhraseSlots(q)
+	const maxBatchSize = 64
+	batchSize := min(maxBatchSize, max(1, k/workers))
+	var mu sync.Mutex
+	merge := func(batch []daatHit) daatHit {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, hit := range batch {
+			top.add(k, hit)
+		}
+		if len(top) == k {
+			return top[0]
+		}
+		return daatHit{score: float32(math.Inf(-1)), si: math.MaxInt}
+	}
+	type workerState struct {
+		batch []daatHit
+		floor daatHit
+	}
+	states := make([]workerState, workers)
+	batches := make([]daatHit, workers*batchSize)
+	for w := range states {
+		start, end := w*batchSize, (w+1)*batchSize
+		states[w] = workerState{
+			batch: batches[start:start:end],
+			floor: daatHit{score: float32(math.Inf(-1)), si: math.MaxInt},
+		}
+	}
+	fanOutSegments(len(idx.segments), workers, func(w, si int) {
+		state := &states[w]
+		idx.segments[si].scanBooleanDAAT(q, algo, idx.daatAllow(si, filter), gs, func(ord int64, score float32) {
+			hit := daatHit{si: si, ord: ord, score: score}
+			// The root can only improve after the heap fills. An equal score
+			// can still compete if it precedes the cached root's ordinal.
+			if !hit.better(state.floor) {
+				return
+			}
+			state.batch = append(state.batch, hit)
+			if len(state.batch) == cap(state.batch) {
+				state.floor = merge(state.batch)
+				state.batch = state.batch[:0]
+			}
+		})
+	})
+	for _, state := range states {
+		if len(state.batch) != 0 {
+			merge(state.batch)
+		}
+	}
+	return top.results(idx.segments)
 }

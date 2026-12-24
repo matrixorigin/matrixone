@@ -67,3 +67,26 @@ func ConvertTableScalarWithContext(ctx context.Context, value bytejson.ByteJson,
 	}
 	return result
 }
+
+// canDiscardTableScalar proves success for a single match before formatting
+// or copying its value. Leave all other cases to ConvertTableScalarWithContext,
+// including fractional integers and potentially lossy character conversions.
+func canDiscardTableScalar(value bytejson.ByteJson, target types.Type) bool {
+	switch value.Type {
+	case bytejson.TpCodeString:
+		if target.Oid != types.T_varchar && target.Oid != types.T_text {
+			return false
+		}
+		// Byte length bounds rune count, even for multibyte strings.
+		payload, ok := bytejson.ValidUvarintPayload(value.Data)
+		return ok && (target.Width <= 0 || len(payload) <= int(target.Width))
+	case bytejson.TpCodeInt64, bytejson.TpCodeUint64:
+		if target.Oid == types.T_int64 {
+			_, ok := bytejson.NumericToInt64(value)
+			return ok
+		}
+		// Every 64-bit integer converts to a finite DOUBLE without warnings.
+		return target.Oid == types.T_float64 && validJSONValue(value)
+	}
+	return false
+}

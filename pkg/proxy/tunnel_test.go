@@ -1428,16 +1428,18 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 		splitRow         bool
 		delayPublication bool
 		failPublication  bool
+		loadMove         bool
 	}{
-		{"legacy EOF", false, makeLegacyEOFPacket, false, false, false},
-		{"deprecated EOF", true, makeDeprecatedEOFPacket, false, false, false},
-		{"legacy EOF split row", false, makeLegacyEOFPacket, true, false, false},
-		{"deprecated EOF split row", true, makeDeprecatedEOFPacket, true, false, false},
-		{"legacy EOF delayed publication", false, makeLegacyEOFPacket, false, true, false},
-		{"deprecated EOF delayed publication", true, makeDeprecatedEOFPacket, false, true, false},
-		{"legacy EOF split row delayed publication", false, makeLegacyEOFPacket, true, true, false},
-		{"deprecated EOF split row delayed publication", true, makeDeprecatedEOFPacket, true, true, false},
-		{"legacy EOF failed publication", false, makeLegacyEOFPacket, false, true, true},
+		{"legacy EOF", false, makeLegacyEOFPacket, false, false, false, false},
+		{"deprecated EOF", true, makeDeprecatedEOFPacket, false, false, false, false},
+		{"legacy EOF split row", false, makeLegacyEOFPacket, true, false, false, false},
+		{"deprecated EOF split row", true, makeDeprecatedEOFPacket, true, false, false, false},
+		{"legacy EOF delayed publication", false, makeLegacyEOFPacket, false, true, false, false},
+		{"deprecated EOF delayed publication", true, makeDeprecatedEOFPacket, false, true, false, false},
+		{"legacy EOF split row delayed publication", false, makeLegacyEOFPacket, true, true, false, false},
+		{"deprecated EOF split row delayed publication", true, makeDeprecatedEOFPacket, true, true, false, false},
+		{"legacy EOF failed publication", false, makeLegacyEOFPacket, false, true, true, false},
+		{"load-aware FETCH", false, makeLegacyEOFPacket, false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1472,6 +1474,15 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 			}
 			tun.cc = cc
 			tun.mu.sc = newMockServerConn(oldProxy)
+			var plan *loadMove
+			if tc.loadMove {
+				m := newConnManager()
+				tun.rebalancer = &rebalancer{connManager: m}
+				source := &CNServer{uuid: "source", hash: "fetch"}
+				tun.mu.sc.(*mockServerConn).setCN(source)
+				m.connect(source, tun)
+				plan = &loadMove{hash: source.hash, source: source.uuid, sequence: m.rebalanceCutoff(), active: true, until: time.Now().Add(time.Minute)}
+			}
 			tun.mu.clientConn = newMySQLConn(connClientName, clientProxy, 0, tun.reqC, tun.respC, false, 1)
 			tun.mu.serverConn = newMySQLConn(connServerName, backendProxy, 0, tun.reqC, tun.respC, false, 2)
 			tun.mu.csp = tun.newPipe(pipeClientToServer, tun.mu.clientConn, tun.mu.serverConn)
@@ -1534,8 +1545,12 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 				}
 				require.True(t, tun.mu.csp.clientMessageActive.Load())
 			}
-			setTestTransferIntent(tun, transferByRebalance)
-			defer setTestTransferIntent(tun, noTransferIntent)
+			if tc.loadMove {
+				tun.activeMove.Store(plan)
+			} else {
+				setTestTransferIntent(tun, transferByRebalance)
+				defer setTestTransferIntent(tun, noTransferIntent)
+			}
 			firstRow := makeBinaryBigIntRow(528384)
 			secondRow := makeBinaryBigIntRow(1)
 			secondRow[3] = 2
@@ -1549,6 +1564,9 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 				t.Fatal("the first row did not reach pending-transfer admission")
 			}
 			require.Zero(t, cc.buildCalls.Load(), "binary rows must not replace the backend")
+			if tc.loadMove {
+				require.Same(t, plan, tun.activeMove.Load())
+			}
 			if tc.splitRow {
 				// Keep an in-transaction status until the real EOF. The fake EOF
 				// continuation must not clear it or admit the pending transfer.

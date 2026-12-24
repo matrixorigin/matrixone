@@ -73,7 +73,11 @@ func TestQ10GroupShuffleKeepsTheDeterminingKey(t *testing.T) {
 		{"exact key, dependent listed first", nameFirst, exact},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			agg, key := groupShuffle(t, optimizeTPCHWithStats(t, test.sql, test.ndv), 7)
+			// The customer columns are read after the top 20 (late group
+			// fetch), which leaves c_custkey and n_name in the group. That
+			// rule keeps the distribution chosen for the whole group and does
+			// not apply when it is on a customer column other than the key.
+			agg, key := groupShuffle(t, optimizeTPCHWithStats(t, test.sql, test.ndv), 2)
 			require.Equal(t, "customer.c_custkey", key)
 			require.Equal(t, planpb.ShuffleMethod_Reuse, agg.Stats.HashmapStats.ShuffleMethod,
 				"the join below is already partitioned on c_custkey")

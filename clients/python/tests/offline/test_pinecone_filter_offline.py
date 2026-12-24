@@ -58,7 +58,7 @@ class TestPineconeFilterOffline:
         """Test filter parsing with basic equality"""
         filter_dict = {"genre": "action"}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["genre = ?"]
+        assert where_conditions == ["`genre` = ?"]
         assert where_params == ["action"]
 
     def test_filter_parsing_operators(self, mock_index):
@@ -66,51 +66,51 @@ class TestPineconeFilterOffline:
         # Test $eq
         filter_dict = {"rating": {"$eq": 8.5}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["rating = ?"]
+        assert where_conditions == ["`rating` = ?"]
         assert where_params == [8.5]
 
         # Test $ne
         filter_dict = {"genre": {"$ne": "horror"}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["genre != ?"]
+        assert where_conditions == ["`genre` != ?"]
         assert where_params == ["horror"]
 
         # Test $gt
         filter_dict = {"year": {"$gt": 2000}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["year > ?"]
+        assert where_conditions == ["`year` > ?"]
         assert where_params == [2000]
 
         # Test $gte
         filter_dict = {"rating": {"$gte": 8.0}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["rating >= ?"]
+        assert where_conditions == ["`rating` >= ?"]
         assert where_params == [8.0]
 
         # Test $lt
         filter_dict = {"year": {"$lt": 2010}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["year < ?"]
+        assert where_conditions == ["`year` < ?"]
         assert where_params == [2010]
 
         # Test $lte
         filter_dict = {"rating": {"$lte": 9.0}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["rating <= ?"]
+        assert where_conditions == ["`rating` <= ?"]
         assert where_params == [9.0]
 
     def test_filter_parsing_in_operator(self, mock_index):
         """Test filter parsing with $in operator"""
         filter_dict = {"genre": {"$in": ["action", "sci-fi", "drama"]}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["genre IN (?,?,?)"]
+        assert where_conditions == ["`genre` IN (?,?,?)"]
         assert where_params == ["action", "sci-fi", "drama"]
 
     def test_filter_parsing_nin_operator(self, mock_index):
         """Test filter parsing with $nin operator"""
         filter_dict = {"genre": {"$nin": ["horror", "thriller"]}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["genre NOT IN (?,?)"]
+        assert where_conditions == ["`genre` NOT IN (?,?)"]
         assert where_params == ["horror", "thriller"]
 
     def test_filter_parsing_empty_in_list(self, mock_index):
@@ -131,14 +131,14 @@ class TestPineconeFilterOffline:
         """Test filter parsing with $and operator"""
         filter_dict = {"$and": [{"genre": "action"}, {"year": {"$gte": 2000}}]}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["(genre = ? AND year >= ?)"]
+        assert where_conditions == ["(`genre` = ? AND `year` >= ?)"]
         assert where_params == ["action", 2000]
 
     def test_filter_parsing_or_operator(self, mock_index):
         """Test filter parsing with $or operator"""
         filter_dict = {"$or": [{"genre": "action"}, {"genre": "sci-fi"}]}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["(genre = ? OR genre = ?)"]
+        assert where_conditions == ["(`genre` = ? OR `genre` = ?)"]
         assert where_params == ["action", "sci-fi"]
 
     def test_filter_parsing_nested_conditions(self, mock_index):
@@ -150,7 +150,7 @@ class TestPineconeFilterOffline:
             ]
         }
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        expected_condition = "((genre = ? OR genre = ?) AND (year >= ? AND rating >= ?))"
+        expected_condition = "((`genre` = ? OR `genre` = ?) AND (`year` >= ? AND `rating` >= ?))"
         assert where_conditions == [expected_condition]
         assert where_params == ["action", "sci-fi", 2000, 8.0]
 
@@ -158,14 +158,14 @@ class TestPineconeFilterOffline:
         """Test filter parsing with special characters"""
         filter_dict = {"director": "Director with apostrophe's name"}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["director = ?"]
+        assert where_conditions == ["`director` = ?"]
         assert where_params == ["Director with apostrophe's name"]
 
     def test_filter_parsing_mixed_data_types(self, mock_index):
         """Test filter parsing with mixed data types"""
         filter_dict = {"year": {"$in": [1999, "2010", 2008]}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["year IN (?,?,?)"]
+        assert where_conditions == ["`year` IN (?,?,?)"]
         assert where_params == [1999, "2010", 2008]
 
     def test_filter_parsing_large_in_list(self, mock_index):
@@ -177,7 +177,7 @@ class TestPineconeFilterOffline:
 
         # Check that placeholders are created correctly
         expected_placeholders = ",".join(["?" for _ in range(1002)])
-        assert where_conditions == [f"genre IN ({expected_placeholders})"]
+        assert where_conditions == [f"`genre` IN ({expected_placeholders})"]
         assert len(where_params) == 1002
 
     def test_vector_dimension_validation(self, mock_index):
@@ -186,7 +186,7 @@ class TestPineconeFilterOffline:
         valid_vector = [0.1] * 64
         # This should not raise an exception during parsing
         where_conditions, where_params = mock_index._parse_pinecone_filter({"genre": "action"})
-        assert where_conditions == ["genre = ?"]
+        assert where_conditions == ["`genre` = ?"]
         assert where_params == ["action"]
 
     def test_top_k_validation_logic(self, mock_index):
@@ -362,14 +362,14 @@ class TestPineconeFilterOffline:
         large_number = 999999999
         filter_dict = {"id": {"$eq": large_number}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["id = ?"]
+        assert where_conditions == ["`id` = ?"]
         assert where_params == [large_number]
 
         # Test with very small numbers
         small_number = 0.000001
         filter_dict = {"rating": {"$eq": small_number}}
         where_conditions, where_params = mock_index._parse_pinecone_filter(filter_dict)
-        assert where_conditions == ["rating = ?"]
+        assert where_conditions == ["`rating` = ?"]
         assert where_params == [small_number]
 
 

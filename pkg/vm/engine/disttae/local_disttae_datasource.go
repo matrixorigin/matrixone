@@ -128,7 +128,10 @@ type LocalDisttaeDataSource struct {
 	rc struct {
 		prefetchDisabled bool
 		// fewBlocks disables the whole-object prefetch of a scan of fewer than 4 blocks.
-		fewBlocks           bool
+		fewBlocks bool
+		// singleBlockScan disables object-level column prefetch when the full scan
+		// reliably selects only one persisted block.
+		singleBlockScan     bool
 		batchPrefetchCursor int
 		prefetch            readutil.ScanPrefetch
 		WorkspaceLocked     bool
@@ -213,6 +216,18 @@ func (ls *LocalDisttaeDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
 	// original block order can read whole objects that the scan will skip.
 	ls.rc.fewBlocks = ls.rangeSlice.Len() < 4
 	ls.rc.prefetchDisabled = len(orderby) > 0 && ls.Limit == 0
+}
+
+func (ls *LocalDisttaeDataSource) SetSingleBlockScan(single bool) {
+	ls.rc.singleBlockScan = single
+}
+
+func (ls *LocalDisttaeDataSource) BoundedColumnPrefetch(ctx context.Context) bool {
+	return ls.rc.singleBlockScan && len(ls.OrderBy) == 0 && !ls.rc.prefetchDisabled && !readutil.IsPartialScanScope(ctx)
+}
+
+func (ls *LocalDisttaeDataSource) PrefetchInitializedForTest() bool {
+	return ls.rc.prefetch.InitializedForTest()
 }
 
 func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
@@ -525,7 +540,7 @@ func (ls *LocalDisttaeDataSource) Next(
 			}
 
 			info = ls.rangeSlice.Get(ls.rangesCursor)
-			if !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+			if ls.columnPrefetchAllowed(ctx) {
 				ls.rc.prefetch.Reach(ctx, ls.fs, info, seqNums)
 			}
 			ls.rangesCursor++
@@ -748,7 +763,6 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	var (
 		skipMask       objectio.Bitmap
 		packer         *types.Packer
-		hasOffsets     bool // the entry's rows are already set in entryRows
 		entryRows      bitmap.Bitmap
 		retainedRowIds []objectio.Rowid
 	)
@@ -760,8 +774,11 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 		pkPos = ls.workspaceColumnPosition(uint16(pkSeqNum))
 	}
 	enableBF := ls.memPKFilter.HasMemberFilter()
+	var pointKeys [][]byte
 	if enableBF {
 		bfPos = ls.workspaceColumnPosition(uint16(ls.memPKFilter.BFSeqNum))
+	} else {
+		pointKeys = ls.memPKFilter.PointKeys()
 	}
 
 	for {
@@ -827,48 +844,37 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 			continue
 		}
 
-		// Exact single-key probes answer through the per-batch key index: the
-		// definitive hit/miss avoids re-encoding the whole batch's primary
-		// keys, which kept growing single-row UPDATE statement cost with the
-		// transaction's size (issue 26796). The answer stays equivalent to
-		// the FilterVector path only while both provisos hold:
-		//
-		//   - no independent membership filter is attached to this scan: a
-		//     membership filter binds its own column (e.g. __mo_index_pri_col)
-		//     and its set can be exact, so a primary-key hit alone never
-		//     proves the row may surface;
-		//   - the filter's bound column matches the column the index was
-		//     built on, so index and filter encode the same key domain.
-		//
-		// Both fail closed to the FilterVector plus membership path below.
-		if exactKey, isExact := ls.memPKFilter.ExactPointKey(); isExact &&
-			entry.pkRange.inited &&
-			!enableBF &&
-			entry.pkCheckPos == pkPos {
-			index, built := ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
-			if built {
-				readutil.RecordIndexProbeForTest()
-				rowOffs := index.offsets[string(exactKey)]
-				if len(rowOffs) == 0 {
-					ls.wsCursor++
+		// Probe all physical keys for one SQL point through the batch index
+		// (issue 26796). A separate membership filter or a different indexed
+		// column still requires the vector path below.
+		var index *insertKeyOffsets
+		var indexed bool
+		if len(pointKeys) > 0 && entry.pkRange.inited && entry.pkCheckPos == pkPos {
+			index, indexed = ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
+		}
+		if indexed {
+			readutil.RecordIndexProbeForTest()
+			found := false
+			for _, key := range pointKeys {
+				offsets := index.offsets[string(key)]
+				if len(offsets) == 0 {
 					continue
 				}
-				if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
-					return err
+				if !found {
+					if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
+						return err
+					}
+					found = true
 				}
-				for _, off := range rowOffs {
+				for _, off := range offsets {
 					entryRows.Add(uint64(off))
 				}
-				hasOffsets = true
-				// shared tail below consumes entryRows and applies tombstones
-			} else {
-				hasOffsets = false
+			}
+			if !found {
+				ls.wsCursor++
+				continue
 			}
 		} else {
-			hasOffsets = false
-		}
-
-		if !hasOffsets {
 			if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
 				return err
 			}
@@ -1883,13 +1889,21 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []u
 		ctx, policy, seqNums, ls.rangeSlice, n, ls.rangesCursor, ls.rangesCursor, begin, end)
 }
 
+func (ls *LocalDisttaeDataSource) columnPrefetchAllowed(ctx context.Context) bool {
+	return !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && !ls.rc.singleBlockScan &&
+		fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch)
+}
+
 // prefetchPolicy returns the scan's file service policy, and false when the
 // scan prefetches nothing.
 func (ls *LocalDisttaeDataSource) prefetchPolicy(ctx context.Context) (fileservice.Policy, bool) {
+	if ls.rc.prefetchDisabled {
+		return 0, false
+	}
 	policy := fileservice.GetFileServicePolicy(ctx)
 	columns := policy.Any(fileservice.ColumnPrefetch)
-	// An ordered scan prefetches no columns.
-	if ls.rc.prefetchDisabled || columns && len(ls.OrderBy) > 0 || ls.rc.fewBlocks && !columns {
+	// An ordered scan or confirmed single-block point scan prefetches no object columns.
+	if columns && (len(ls.OrderBy) > 0 || ls.rc.singleBlockScan) || ls.rc.fewBlocks && !columns {
 		return policy, false
 	}
 	return policy, true

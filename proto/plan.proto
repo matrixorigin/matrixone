@@ -649,6 +649,7 @@ message ColDef {
   // Result publication only: the declared ENUM/SET domain of a label field.
   // typ remains the executable string type; this is not a schema attribute.
   Type enum_set_result_type = 25;
+  bool multiple_key = 26;
 }
 
 message Default {
@@ -1590,6 +1591,11 @@ message Node {
   // row of a key is kept and later rows of it are dropped, whatever their
   // other columns hold. Empty compares the whole row.
   repeated int32 recursive_dedup_key = 101;
+
+  // TABLE_SCAN only: the second scan of a late group fetch. It reads the
+  // columns of the top N groups after ORDER BY ... LIMIT; they stand for group
+  // outputs, so result metadata does not trace them to the table.
+  bool late_group_fetch = 102;
 
   reserved "query_publication_output";
 
@@ -3016,6 +3022,10 @@ message LocalRuntimeFilterDomain {
   string source_column_name = 2;
   int32 key_type = 3;
   repeated LocalRuntimeFilterTarget targets = 4;
+  // For a join-build domain, the build rows its filter is sized for when
+  // larger than the join's hashmap size: an estimate the planner keeps for
+  // capacity. Zero means the hashmap size.
+  double build_rows = 5;
 }
 
 // A table default that the 4.2 ENUM implementation could not inherit.

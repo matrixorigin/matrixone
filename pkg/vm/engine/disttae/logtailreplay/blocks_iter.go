@@ -72,6 +72,25 @@ func (p *PartitionState) ApproxDataObjectsNum() int {
 	return p.dataObjectsNameIndex.Len()
 }
 
+// VisibleDataObjectsAtMost reports whether at most limit data objects are
+// visible at snapshot. Unlike ApproxDataObjectsNum, it does not count the
+// objects a merge has already replaced. It reads no object metadata and stops
+// at the first visible object past limit.
+func (p *PartitionState) VisibleDataObjectsAtMost(snapshot types.TS, limit int) (bool, error) {
+	iter, err := p.NewObjectsIter(snapshot, true, false)
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	visible := 0
+	for iter.Next() {
+		if visible++; visible > limit {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (p *PartitionState) ApproxTombstoneObjectsNum() int {
 	return p.tombstoneObjectsNameIndex.Len()
 }
