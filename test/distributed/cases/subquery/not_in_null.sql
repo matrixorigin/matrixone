@@ -229,6 +229,15 @@ set @b = 0;
 execute pparam using @a, @b;
 set @b = 5;
 execute pparam using @a, @b;
+-- A statement that depends on the setting, run with each: its list here has
+-- no NULL, so both compiles give the same rows.
+prepare pdep from 'select id from px where id not in (select max(k) from py where k < 9)';
+execute pdep;
+set sql_select_limit = 1;
+execute pdep;
+set sql_select_limit = default;
+execute pdep;
+deallocate prepare pdep;
 deallocate prepare pnull;
 deallocate prepare pnonull;
 deallocate prepare pparam;

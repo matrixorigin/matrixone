@@ -79,16 +79,15 @@ func (c *Compile) clearNullAwareWithoutFullConsumer(qry *plan.Query) func() {
 	}
 	c.nullAwareLimit = nullAwareLimitIgnored
 	if dynamicLimit {
-		limited := c.sessionLimitFinite()
+		// The session's setting is read only when it decides a join.
 		unlimitedCleared := run(true)
 		if len(run(false)) != len(unlimitedCleared) {
 			c.nullAwareLimit = nullAwareLimitUnlimited
-			if limited {
+			if c.sessionLimitFinite() {
 				c.nullAwareLimit = nullAwareLimitFinite
+			} else {
+				cleared = unlimitedCleared
 			}
-		}
-		if !limited {
-			cleared = unlimitedCleared
 		}
 	} else {
 		run(true)

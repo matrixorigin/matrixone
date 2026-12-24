@@ -2045,7 +2045,7 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.preparedSchedulingSQL = originSQL
 	// The cached compile for this execution's sql_select_limit setting; a
 	// statement whose NOT IN join depends on it caches one per setting.
-	retComp, buildOther := prepareStmt.compiles.get(sessionSelectLimitFinite(executionSes))
+	retComp, buildOther := prepareStmt.compiles.get(func() bool { return sessionSelectLimitFinite(executionSes) })
 	if cachedRuntimeCompile != nil {
 		retComp, buildOther = cachedRuntimeCompile, false
 	} else if runtimePlanApplied || prepareStmt.hasPaginationParams {

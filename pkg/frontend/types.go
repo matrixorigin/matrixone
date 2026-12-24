@@ -983,13 +983,14 @@ type preparedCompiles struct {
 }
 
 // get returns the compile for an execution whose sql_select_limit is finite
-// (limited) or not, and true when a compile for that setting must be built
-// first (then setOther).
-func (p *preparedCompiles) get(limited bool) (*compile.Compile, bool) {
+// (limited() reports it) or not, and true when a compile for that setting must
+// be built first (then setOther). limited is asked only for a compile that
+// depends on the setting, so other statements pay nothing.
+func (p *preparedCompiles) get(limited func() bool) (*compile.Compile, bool) {
 	if p.first == nil {
 		return nil, false
 	}
-	if sensitive, built := p.first.NullAwareSessionLimit(); !sensitive || built == limited {
+	if sensitive, built := p.first.NullAwareSessionLimit(); !sensitive || built == limited() {
 		return p.first, false
 	}
 	return p.other, p.other == nil

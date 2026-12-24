@@ -34,40 +34,45 @@ func TestPreparedCompilesPerLimitSetting(t *testing.T) {
 	}
 
 	var p preparedCompiles
-	c, build := p.get(false)
+	asked := false
+	c, build := p.get(func() bool { asked = true; return false })
+	require.False(t, asked, "no cached compile: the session is not asked")
 	require.Nil(t, c)
 	require.False(t, build, "no cached compile: nothing to build here")
 
 	p.first = newCompile()
 	for _, limited := range []bool{false, true} {
-		c, build = p.get(limited)
+		c, build = p.get(func() bool { asked = true; return limited })
 		require.Same(t, p.first, c, "a compile that ignores the limit serves both")
 		require.False(t, build)
 	}
+	require.False(t, asked, "a compile that ignores the limit does not ask the session")
 	require.True(t, p.releaseAll())
 
 	p.first = newCompile()
 	p.first.SetNullAwareSessionLimitForTest(false)
-	c, build = p.get(false)
+	c, build = p.get(func() bool { return false })
 	require.Same(t, p.first, c)
 	require.False(t, build)
-	c, build = p.get(true)
+	c, build = p.get(func() bool { return true })
 	require.Nil(t, c)
 	require.True(t, build, "the other setting needs a compile of its own")
 	other := newCompile()
 	other.SetNullAwareSessionLimitForTest(true)
 	p.setOther(other)
 	for i := 0; i < 2; i++ { // off, on, off, on: two compiles, no rebuild
-		c, build = p.get(false)
+		c, build = p.get(func() bool { return false })
 		require.Same(t, p.first, c)
 		require.False(t, build)
-		c, build = p.get(true)
+		c, build = p.get(func() bool { return true })
 		require.Same(t, other, c)
 		require.False(t, build)
 	}
 	require.True(t, p.owns(p.first))
 	require.True(t, p.owns(other))
-	require.False(t, p.owns(newCompile()))
+	stranger := newCompile()
+	require.False(t, p.owns(stranger))
+	stranger.Release()
 	require.False(t, p.owns(nil))
 
 	detached := p.detach()
