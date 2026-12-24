@@ -146,9 +146,13 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		}
 	}
 
+	pkPage := sortNode == nil && paginationLimit == nil && paginationOffset == nil &&
+		len(filterids) == 1 && len(scanNode.FilterList) > 1 && len(projids) == 1 && len(eqmap) == 1 &&
+		len(wrappedExprs) == 0 && !catalog.IsFullText2IndexAlgo(filterIndexDefs[0].IndexAlgo) &&
+		builder.classicFulltextPKPage(projNode, scanNode, projids[0])
 	idxID, filter_node_ids, proj_node_ids, served, err := builder.applyJoinFullTextIndicesWithWrapped(nodeID, projNode, scanNode,
 		internalLimit, internalOffset, filterids, filterIndexDefs, projids, projIndexDef,
-		wrappedExprs, wrappedIndexDefs, eqmap, colRefCnt, idxColMap)
+		wrappedExprs, wrappedIndexDefs, eqmap, pkPage, colRefCnt, idxColMap)
 	if err != nil {
 		return -1, err
 	}
@@ -162,7 +166,8 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 		sortNode.Children[0] = idxID
 		sortNode.Limit = DeepCopyExpr(paginationLimit)
 		sortNode.Offset = DeepCopyExpr(paginationOffset)
-
+	} else if pkPage {
+		projNode.Children[0] = idxID
 	} else {
 
 		// create sort node with order by score DESC
@@ -265,6 +270,36 @@ func (builder *QueryBuilder) applyIndicesForProjectionUsingFullTextIndex(nodeID 
 	return nodeID, nil
 }
 
+// classicFulltextPKPage recognizes a direct projection of the base PK and
+// one classic MATCH shared by SELECT and WHERE. Only the outer score sort
+// may paginate: even a high-scoring doc_id can be stale or filtered out.
+func (builder *QueryBuilder) classicFulltextPKPage(project, scan *plan.Node, scorePos int32) bool {
+	guard := builder.projectSpecialGuards[project.NodeId]
+	if guard == nil || guard.fulltextPage == nil || builder.sqlCalcFoundRows ||
+		builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
+		len(project.ProjectList) != 2 || len(project.BindingTags) != 1 || len(project.FilterList) != 0 ||
+		project.RankOption != nil || scan.RankOption != nil || len(scan.BindingTags) != 1 {
+		return false
+	}
+	page := guard.fulltextPage
+	if page.RankOption != nil || len(page.FilterList) != 0 || len(page.OrderBy) != 1 ||
+		page.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
+		return false
+	}
+	key := page.OrderBy[0].GetExpr().GetCol()
+	if key == nil || key.RelPos != project.BindingTags[0] || key.ColPos != scorePos {
+		return false
+	}
+	pk := project.ProjectList[1-scorePos].GetCol()
+	pos, ok := scan.TableDef.Name2ColIndex[scan.TableDef.Pkey.PkeyColName]
+	if !ok || pk == nil || pk.RelPos != scan.BindingTags[0] || pk.ColPos != pos {
+		return false
+	}
+	bound, ok := buildCandidateLimit(page.Limit, page.Offset)
+	k, literal := getLiteralUint64(bound)
+	return ok && literal && k <= math.MaxInt32
+}
+
 // mysql> explain select count(*) from src where match(title, body) against('d');
 // +----------------------------------------------------------------+
 // | TP QURERY PLAN                                                 |
@@ -292,7 +327,7 @@ func (builder *QueryBuilder) applyIndicesForAggUsingFullTextIndex(nodeID int32, 
 
 	idxID, _, _, _, err := builder.applyJoinFullTextIndicesWithWrapped(nodeID, projNode, scanNode,
 		scanNode.Limit, scanNode.Offset, filterids, filterIndexDefs, projids, projIndexDefs,
-		wrappedExprs, wrappedIndexDefs, eqmap, colRefCnt, idxColMap)
+		wrappedExprs, wrappedIndexDefs, eqmap, false, colRefCnt, idxColMap)
 	if err != nil {
 		return -1, err
 	}
@@ -311,7 +346,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	paginationLimit, paginationOffset *plan.Expr,
 	filterids []int32, filter_indexDefs []*plan.IndexDef,
 	projids []int32, proj_indexDefs []*plan.IndexDef,
-	wrappedExprs []*plan.Expr, wrapped_indexDefs []*plan.IndexDef, eqmap map[int32]int32,
+	wrappedExprs []*plan.Expr, wrapped_indexDefs []*plan.IndexDef, eqmap map[int32]int32, pkPage bool,
 	colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, []int32, []int32, []fulltextServedMatch, error) {
 
 	ctx := builder.ctxByNode[nodeID]
@@ -727,6 +762,14 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			pSpec := MakeRuntimeFilter(tag, false, 0, pExpr, false)
 			pSpec.UseMembershipFilter = true
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
+		}
+
+		if pkPage && secondScanNode == baseSecondScan && len(wrappedMatchFilters) == 0 {
+			// Keep the exact join. A membership filter can return false positives.
+			// Its filtered base PK is the only base column the page needs.
+			projNode.ProjectList[1-projids[0]] = GetColExpr(pkType, secondProjectTag, 0)
+			err := builder.recordPreparedPluginDependencies(scanNode)
+			return innerJoinNodeID, ret_filter_node_ids, ret_proj_node_ids, served, err
 		}
 
 		// The inner join already checked membership, including when the
@@ -1322,6 +1365,7 @@ func (builder *QueryBuilder) applyFullTextFiltersForScanInJoin(nodeID int32, sca
 		wrappedExprs,
 		wrappedIndexDefs,
 		map[int32]int32{},
+		false,
 		colRefCnt,
 		idxColMap,
 	)

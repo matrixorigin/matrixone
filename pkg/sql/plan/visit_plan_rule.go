@@ -449,6 +449,10 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 
 		// reset function
 		if needResetFunction {
+			// Generic rebinding would turn an explicit CAST into overload 0.
+			if exprImpl.F.SyntaxExplicitCast {
+				return appendExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)
+			}
 			rewritten, err := BindFuncExprImplByPlanExpr(
 				rule.ctx,
 				exprImpl.F.Func.GetObjName(),

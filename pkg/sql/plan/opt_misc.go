@@ -1597,7 +1597,10 @@ func (builder *QueryBuilder) forceJoinOnOneCN(nodeID int32, force bool) {
 
 		if len(node.RuntimeFilterBuildList) > 0 {
 			policy := analyzeRuntimeFilterJoinPolicy(node)
-			if policy.requiresLocalDelivery &&
+			// A merge aggregate can move the probe off the scan's CN.
+			// Keep a runtime filter crossing that boundary local.
+			_, groupedProbe := builder.setProbeGroups[node.Children[0]]
+			if (policy.requiresLocalDelivery || groupedProbe) &&
 				(node.JoinType == plan.Node_INDEX || !node.Stats.HashmapStats.Shuffle) {
 				force = true
 			}

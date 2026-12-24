@@ -386,7 +386,8 @@ func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *
 	}
 	ses.mu.Lock()
 	ses.gSysVars, ses.sesSysVars = sv, snapshot
-	ses.isolationExplicit.Store(false)
+	level := snapshot.Get("transaction_isolation")
+	ses.isolationExplicit.Store(level == "READ-COMMITTED" || level == "REPEATABLE-READ")
 	handler := ses.txnHandler
 	ses.mu.Unlock()
 	if handler != nil {
@@ -843,14 +844,15 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records       []process.WarningDiagnostic
-	maxCnt        int
-	budget        *process.WarningDiagnosticBudget
-	charge        uint64
-	total         uint64 // Warnings and notes reported in OK/EOF packets.
-	errorTotal    uint64 // Errors also contribute to @@warning_count.
-	previousTotal uint64
-	sealed        bool
+	records            []process.WarningDiagnostic
+	maxCnt             int
+	budget             *process.WarningDiagnosticBudget
+	charge             uint64
+	total              uint64 // Warnings and notes reported in OK/EOF packets.
+	errorTotal         uint64 // Errors also contribute to @@warning_count.
+	previousTotal      uint64
+	previousErrorTotal uint64
+	sealed             bool
 }
 
 func (e *errInfo) reset() {
@@ -864,9 +866,10 @@ func (e *errInfo) reset() {
 		e.records = e.records[:0]
 	}
 	e.charge = 0
-	// The next statement can read @@warning_count after its own
+	// The next statement can read the previous counts after its own
 	// diagnostics area has been cleared.
-	e.previousTotal = e.total + min(e.errorTotal, ^uint64(0)-e.total)
+	e.previousTotal = e.conditionCount()
+	e.previousErrorTotal = e.errorTotal
 	e.total = 0
 	e.errorTotal = 0
 	e.sealed = false
@@ -883,6 +886,10 @@ func (e *errInfo) snapshot() errInfo {
 
 func (e errInfo) length() int {
 	return len(e.records)
+}
+
+func (e *errInfo) conditionCount() uint64 {
+	return e.total + min(e.errorTotal, ^uint64(0)-e.total)
 }
 
 func (e *errInfo) warningCount() uint16 {
@@ -1577,6 +1584,16 @@ func (ses *Session) statementWarningCount() uint16 {
 		return 0
 	}
 	return ses.errInfo.warningCount()
+}
+
+// diagnosticCounts reports the current totals without copying retained messages.
+func (ses *Session) diagnosticCounts() (warnings, errors uint64) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0, 0
+	}
+	return ses.errInfo.conditionCount(), ses.errInfo.errorTotal
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {
@@ -2397,7 +2414,10 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
-	var legacyReadOnly any
+	// Presence of the canonical value records an account override. Getters
+	// supply the compatibility default when the catalog has no override.
+	delete(gSysVars, "transaction_isolation")
+	var legacyReadOnly, legacyIsolation any
 	var hasReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
@@ -2416,6 +2436,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 					return
 				}
 				switch varName {
+				case "tx_isolation":
+					legacyIsolation = val
 				case "tx_read_only":
 					legacyReadOnly = val
 				case "transaction_read_only":
@@ -2426,6 +2448,9 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		}
 	}
 
+	if _, exists := gSysVars["transaction_isolation"]; !exists && legacyIsolation != nil {
+		gSysVars["transaction_isolation"] = legacyIsolation
+	}
 	if !hasReadOnly && legacyReadOnly != nil {
 		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
@@ -2454,7 +2479,10 @@ func (ses *Session) sessionSysVarDefault(ctx context.Context, name string) (any,
 	if err != nil {
 		return nil, err
 	}
-	return vars[name], nil
+	if value, ok := vars[name]; ok {
+		return value, nil
+	}
+	return gSysVarsDefs[name].Default, nil
 }
 
 func (ses *Session) refreshGlobalSysVars(ctx context.Context, bh BackgroundExec) (err error) {
@@ -2965,6 +2993,17 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY); err != nil {
 			return err
 		}
+	}
+	isolationLevel := snapshot.SessionIsolation
+	explicitIsolation := isolationLevel != ""
+	if !explicitIsolation {
+		isolationLevel = snapshot.ImplicitSessionIsolation
+	}
+	if isolationLevel != "" {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_isolation", isolationLevel); err != nil {
+			return err
+		}
+		ses.isolationExplicit.Store(explicitIsolation)
 	}
 	if snapshot.UserVars != nil {
 		ses.mu.Lock()

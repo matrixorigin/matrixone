@@ -213,7 +213,7 @@ func NewExpressionExecutorWithAllocation(
 
 	case *plan.Expr_F:
 		overloadID := t.F.GetFunc().GetObj()
-		overload, err := function.GetFunctionById(proc.Ctx, overloadID)
+		overload, err := function.GetBoundFunction(proc.Ctx, t.F)
 		if err != nil {
 			return nil, err
 		}
