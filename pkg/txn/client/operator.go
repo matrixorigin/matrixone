@@ -308,6 +308,7 @@ type txnOperator struct {
 		txn                    txn.TxnMeta
 		cachedWrites           map[uint64][]txn.TxnRequest
 		lockTables             []lock.LockTable
+		lockServiceTouched     bool
 		callbacks              *txnEventCallbacks
 		retry                  bool
 		lockSeq                uint64
@@ -813,6 +814,7 @@ func (tc *txnOperator) initProtectedFields(sealTerminalCall bool) {
 	tc.mu.lastLockTableBindCheck = time.Time{}
 	tc.mu.lockTableBindChanged = false
 	tc.mu.lockTables = tc.mu.lockTables[:0]
+	tc.mu.lockServiceTouched = false
 	if tc.mu.cachedWrites != nil {
 		for k := range tc.mu.cachedWrites {
 			delete(tc.mu.cachedWrites, k)
@@ -2044,7 +2046,7 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 			}
 			return err
 		}
-		if readOnlyWithoutLocks {
+		if readOnlyWithoutLocks && !tc.mu.lockServiceTouched {
 			return nil
 		}
 	}
@@ -2264,6 +2266,10 @@ func (tc *txnOperator) publishTerminalOutcome(err error, completedNormally bool)
 func (tc *txnOperator) AddWaitLock(tableID uint64, rows [][]byte, opt lock.LockOptions) uint64 {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
+	// A failed first lock can still register this transaction in LockService.
+	// Keep rollback responsible for cleaning that registration after the waiter
+	// is removed, even if no lock table binding was returned.
+	tc.mu.lockServiceTouched = true
 	if tc.mu.waitLocks == nil {
 		tc.mu.waitLocks = make(map[uint64]Lock)
 	}
