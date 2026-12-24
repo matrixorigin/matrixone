@@ -21,10 +21,10 @@ from docs order by l2_distance(v,'[0,0]') limit 5;
 select id, case when id > 2 then l2_distance(v,'[0,0]') else -1 end as score
 from docs order by l2_distance(v,'[0,0]') limit 5;
 
--- Both signed-zero keys are stored. Tags distinguish their source rows.
+-- Negative zero and the smallest positive DOUBLE are distinct keys.
 create table signed_docs(id double primary key, v vecf32(2) not null, tag int);
 insert into signed_docs values
-(cast('0.0' as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
+(bit_cast(unhex('0100000000000000') as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
 create index signed_docs_ivf using ivfflat on signed_docs(v) lists=1 op_type 'vector_l2_ops';
 -- @regex("Table Function on ivf_search",true)
 explain select tag, round(l2_distance(v,'[0,0]'),6) as score

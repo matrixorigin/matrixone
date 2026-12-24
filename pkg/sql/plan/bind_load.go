@@ -55,12 +55,32 @@ func (builder *QueryBuilder) bindExternalScan(
 	bindCtx *BindContext,
 	dmlCtx *DMLContext) (int32, map[string]*plan.Expr, error) {
 	externalScanTag := builder.genNewBindTag()
-	err := dmlCtx.ResolveTables(builder.compCtx, tree.TableExprs{stmt.Table}, nil, nil, true)
+	ctx := builder.compCtx
+	err := dmlCtx.resolveTables(ctx, tree.TableExprs{stmt.Table}, nil, nil, foreignKeyResolveDeferred)
 	if err != nil {
 		return -1, nil, err
 	}
 
-	ctx := builder.compCtx
+	// Physical LOAD dedup cannot enforce floating key equality. Use INSERT's
+	// admission and child-parent checks for these targets. Keep the existing
+	// FK route for other tables and the post-write check for self-references.
+	target := dmlCtx.tableDefs[0]
+	if len(target.Fkeys) > 0 || len(target.RefChildTbls) > 0 {
+		enabled, err := IsForeignKeyChecksEnabled(ctx)
+		if err != nil {
+			return -1, nil, err
+		}
+		if enabled {
+			if !hasFloatingConstraint(target) {
+				return -1, nil, moerr.NewUnsupportedDML(ctx.GetContext(), foreignKeyUnsupportedDMLCause)
+			}
+			builder.qry.DetectSqls, err = genSqlsForCheckFKSelfRefer(ctx.GetContext(),
+				dmlCtx.objRefs[0].SchemaName, target.Name, target.Cols, target.Fkeys)
+			if err != nil {
+				return -1, nil, err
+			}
+		}
+	}
 	stmt.Param.Local = stmt.Local
 	fileName, err := checkFileExist(stmt.Param, ctx)
 	if err != nil {

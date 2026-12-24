@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -476,22 +477,17 @@ func TestPrimaryKeysMayBeModifiedRequiresReadySubscription(t *testing.T) {
 	require.False(t, changed, "a complete subscribed state with no matching key should keep the fast path")
 }
 
-func TestPrimaryKeysMayBeModifiedWaitsForSubscriptionData(t *testing.T) {
-	tbl, eng := newPrimaryKeyCheckTableForTest(t)
-	mp := tbl.proc.Load().Mp()
-	bat := makeBatchForTest(mp, 7)
-	defer bat.Clean(mp)
-
+func pkVersionAt15(t *testing.T, mp *mpool.MPool, pkVec *vector.Vector) *api.Batch {
+	t.Helper()
 	rowIDVec := vector.NewVec(types.T_Rowid.ToType())
 	tsVec := vector.NewVec(types.T_TS.ToType())
-	pkVec := vector.NewVec(types.T_int64.ToType())
-	defer rowIDVec.Free(mp)
-	defer tsVec.Free(mp)
-	defer pkVec.Free(mp)
+
+	t.Cleanup(func() { rowIDVec.Free(mp); tsVec.Free(mp) })
+
 	require.NoError(t, vector.AppendFixed(rowIDVec, types.RandomRowid(), false, mp))
 	require.NoError(t, vector.AppendFixed(tsVec, types.BuildTS(15, 0), false, mp))
-	require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
-	insert := &api.Batch{
+
+	return &api.Batch{
 		Attrs: []string{"rowid", "time", "pk"},
 		Vecs: []api.Vector{
 			mustVectorToProtoForMaterializedSnapshotTest(t, rowIDVec),
@@ -499,6 +495,68 @@ func TestPrimaryKeysMayBeModifiedWaitsForSubscriptionData(t *testing.T) {
 			mustVectorToProtoForMaterializedSnapshotTest(t, pkVec),
 		},
 	}
+}
+
+// An uncontended lock can be acquired after another owner committed at
+// TS 15. The snapshot at TS 10 must still see that version during the check.
+func TestPrimaryKeysMayBeModifiedSignedZero(t *testing.T) {
+	for _, packed := range []bool{false, true} {
+		tbl, eng := newPrimaryKeyCheckTableForTest(t)
+		mp := tbl.proc.Load().Mp()
+		eng.pClient.SetSubscribeState(10, 42, Subscribed)
+		packer := types.NewPacker()
+		defer packer.Close()
+		key := func(v float64, g int32) *vector.Vector {
+			if !packed {
+				col := vector.NewVec(types.T_float64.ToType())
+				require.NoError(t, vector.AppendFixed(col, v, false, mp))
+				return col
+			}
+			packer.Reset()
+			packer.EncodeInt32(g)
+			packer.EncodeFloat64(v)
+			col := vector.NewVec(types.T_varchar.ToType())
+			require.NoError(t, vector.AppendBytes(col, packer.GetBuf(), false, mp))
+			return col
+		}
+		if packed {
+			tbl.tableName = catalog.UniqueIndexTableNamePrefix + "01a2a2e0-9669-77d0-adf9-b981e8b98d6a"
+		}
+		stored := key(math.Copysign(0, -1), 7)
+		defer stored.Free(mp)
+		insert := pkVersionAt15(t, mp, stored)
+		state, done := eng.GetOrCreateLatestPart(context.Background(), 1, 10, 42).MutateState()
+		state.HandleRowsInsert(context.Background(), insert, 0, packer, mp)
+		done()
+		check := func(v float64, g int32, want bool) {
+			t.Helper()
+			b := batch.New([]string{"key"})
+			b.Vecs[0] = key(v, g)
+			b.SetRowCount(1)
+			defer b.Clean(mp)
+			changed, err := tbl.PrimaryKeysMayBeModified(context.Background(), types.BuildTS(10, 0), types.BuildTS(20, 0), b, 0, -1)
+			require.NoError(t, err)
+			require.Equal(t, want, changed)
+			require.Equal(t, 1, b.Vecs[0].Length())
+		}
+		check(0, 7, true)
+		check(1, 7, false)
+		if packed {
+			check(0, 8, false)
+		}
+	}
+}
+
+func TestPrimaryKeysMayBeModifiedWaitsForSubscriptionData(t *testing.T) {
+	tbl, eng := newPrimaryKeyCheckTableForTest(t)
+	mp := tbl.proc.Load().Mp()
+	bat := makeBatchForTest(mp, 7)
+	defer bat.Clean(mp)
+
+	pkVec := vector.NewVec(types.T_int64.ToType())
+	defer pkVec.Free(mp)
+	require.NoError(t, vector.AppendFixed(pkVec, int64(7), false, mp))
+	insert := pkVersionAt15(t, mp, pkVec)
 
 	eng.pClient.SetSubscribeState(10, 42, Subscribing)
 	part := eng.GetOrCreateLatestPart(context.Background(), 1, 10, 42)

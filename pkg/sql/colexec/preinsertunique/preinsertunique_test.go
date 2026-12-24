@@ -156,7 +156,7 @@ func TestPreInsertUniqueSingleVarcharUsesSizedUkType(t *testing.T) {
 	defer arg.Free(proc, false, nil)
 
 	require.NotZero(t, arg.ctr.buf.Vecs[indexColPos].GetType().TypeSize())
-	_, err := util.CompactSingleIndexCol(bat.Vecs[1], arg.ctr.buf.Vecs[indexColPos], proc)
+	err := util.BuildIndexBatch(bat, arg.ctr.buf, arg.PreInsertCtx.Columns, 0, &arg.packers, true, proc)
 	require.NoError(t, err)
 	require.Equal(t, 1, arg.ctr.buf.Vecs[indexColPos].Length())
 }

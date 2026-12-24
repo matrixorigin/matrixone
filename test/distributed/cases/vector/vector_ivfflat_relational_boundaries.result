@@ -30,7 +30,7 @@ id    score
 1    -1
 create table signed_docs(id double primary key, v vecf32(2) not null, tag int);
 insert into signed_docs values
-(cast('0.0' as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
+(bit_cast(unhex('0100000000000000') as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
 create index signed_docs_ivf using ivfflat on signed_docs(v) lists=1 op_type 'vector_l2_ops';
 explain select tag, round(l2_distance(v,'[0,0]'),6) as score
 from signed_docs order by l2_distance(v,'[0,0]') limit 1;
