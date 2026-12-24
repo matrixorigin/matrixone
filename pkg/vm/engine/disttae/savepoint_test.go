@@ -15,8 +15,10 @@
 package disttae
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWorkspaceSavepointMarkers(t *testing.T) {
@@ -36,6 +38,7 @@ func TestWorkspaceSavepointMarkers(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	require.False(t, abort)
+	require.False(t, txn.savepointRollbackFailed.Load())
 }
 
 func TestWorkspaceSavepointRejectsUnsafeOffsets(t *testing.T) {
@@ -58,5 +61,11 @@ func TestWorkspaceSavepointRejectsUnsafeOffsets(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, txn.writes, 1)
 		require.Equal(t, 1, txn.statementID)
+
+		// Releasing the failed marker cannot make its writes committable.
+		require.True(t, txn.ReleaseSavepoint("s"))
+		reqs, err := txn.Commit(t.Context())
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+		require.Empty(t, reqs)
 	}
 }

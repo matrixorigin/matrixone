@@ -208,6 +208,35 @@ func TestDetermineHashOnPKRequiresNonNullableJoinKeys(t *testing.T) {
 	}
 }
 
+func TestDetermineHashOnPKWithAdditionalExpression(t *testing.T) {
+	for _, buildExpr := range []bool{true, false} {
+		b := buildHashOnPKTestBuilder(true, true)
+		join := b.qry.Nodes[2]
+		determineHashOnPK(2, b)
+		require.True(t, join.Stats.HashmapStats.HashOnPK)
+
+		// A later rewrite adds another equality. A NULL build key can
+		// remove a row from the hash map without removing its payload.
+		side := 0
+		if buildExpr {
+			side = 1
+		}
+		typ := plan.Type{Id: int32(types.T_int64)}
+		table := b.qry.Nodes[side].TableDef
+		table.Cols = append(table.Cols, &plan.ColDef{Name: "v", Typ: typ})
+		table.Name2ColIndex["v"] = 1
+		key, err := BindFuncExprImplByPlanExpr(t.Context(), "+", []*plan.Expr{
+			GetColExpr(typ, int32(side+1), 1), makePlan2Int64ConstExprWithType(1),
+		})
+		require.NoError(t, err)
+		extra := DeepCopyExpr(join.OnList[0])
+		extra.GetF().Args[side] = key
+		join.OnList = append(join.OnList, extra)
+		determineHashOnPK(2, b)
+		require.Equal(t, !buildExpr, join.Stats.HashmapStats.HashOnPK)
+	}
+}
+
 func buildHashOnPKTestBuilder(leftNotNullable bool, rightNotNullable bool) *QueryBuilder {
 	leftType := plan.Type{Id: int32(types.T_int64), NotNullable: leftNotNullable}
 	rightType := plan.Type{Id: int32(types.T_int64), NotNullable: rightNotNullable}
