@@ -22,18 +22,40 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 )
 
-// A rename preserves identity, but the policy retains its original name.
-// Older policies can reference the logical ID instead of the physical one.
-func (c *Compile) rebindTablePitr(account uint32, db string, oldID, logicalID, newID uint64) error {
-	if needSkipDbs[db] {
+// Resolve the successor after the new catalog row has been published in this transaction.
+func (c *Compile) rebindReplacedPitr(db, table string, oldID, logicalID uint64) error {
+	ctx := c.proc.Ctx
+	rel, err := colexec.GetNewRelation(c.e, db, table, c.proc.GetTxnOperator(), ctx)
+	if err != nil {
+		return err
+	}
+	return c.rebindTablePitr(pitrDrop{oldID, logicalID, db, table}, rel.GetTableID(ctx))
+}
+
+// The old physical ID and legacy logical ID identify the same policy even
+// across a temporary rename. A zero successor denotes a DROP.
+func (c *Compile) rebindTablePitr(old pitrDrop, newID uint64) error {
+	if needSkipDbs[old.db] {
 		return nil
 	}
+	account, err := defines.GetAccountId(c.proc.Ctx)
+	if err != nil {
+		return err
+	}
+	assignment := fmt.Sprintf("obj_id = %d", newID)
+	if newID == 0 {
+		if (old.logical != 0 && c.replacementTable.LogicalID == old.logical) || deferPitrDrop(c.proc.Ctx, account, old) {
+			return nil
+		}
+		assignment = fmt.Sprintf("pitr_status = 0, pitr_status_changed_time = %d", c.proc.GetTxnOperator().SnapshotTS().PhysicalTime)
+	}
 	return c.runSqlWithSystemTenant(fmt.Sprintf(
-		"update mo_catalog.mo_pitr set obj_id = %d where account_id = %d and level = 'table' "+
-			"and obj_id in (%d,%d) and pitr_status = 1",
-		newID, account, oldID, logicalID))
+		"update mo_catalog.mo_pitr set %s where account_id = %d and level = 'table' and pitr_status = 1 and obj_id in (%d,%d)",
+		assignment, account, old.id, old.logical))
 }
 
 type pitrRestoreKey struct{}

@@ -2048,6 +2048,8 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOp(gomock.NewController(t))
+	proc.Base.TxnOperator.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 123})
 	var sqls []string
 	moruntime.ServiceRuntime(proc.GetService()).SetGlobalVariables(
 		moruntime.InternalSQLExecutor,
@@ -2075,8 +2077,11 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	c.pn = s.Plan
 
 	require.NoError(t, s.DropSequence(c))
-	require.Equal(t, []string{"delete from mo_catalog.mo_role_privs where obj_id = 77;"}, sqls)
-	require.Equal(t, []uint64{77}, proc.GetSessionInfo().SeqDeleteKeys)
+	require.Len(t, sqls, 2)
+	require.Contains(t, sqls[0], "pitr_status = 0")
+	require.Contains(t, sqls[0], "obj_id in (101,77)")
+	require.Equal(t, "delete from mo_catalog.mo_role_privs where obj_id = 77;", sqls[1])
+	require.Equal(t, []uint64{101}, proc.GetSessionInfo().SeqDeleteKeys)
 	_, exists := db.rels["s"]
 	require.False(t, exists)
 }

@@ -2459,7 +2459,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	if isTemp {
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
-	} else if err = c.rebindTablePitr(accountId, dbName, oldId, sourceLogicalID, newId); err != nil {
+	} else if err = c.rebindTablePitr(pitrDrop{oldId, sourceLogicalID, dbName, tblName}, newId); err != nil {
 		return err
 	}
 
@@ -3241,25 +3241,15 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		)
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
-		// Redefine drops the partitioned parent and renames a staged
-		// table into its place. Resolve that successor in the same txn.
-		ctx, txn := c.proc.Ctx, c.proc.GetTxnOperator()
-		accountID, err := defines.GetAccountId(ctx)
-		if err != nil {
+		if err := ps.Redefine(
+			c.proc.Ctx,
+			qry.TableDef.TblId,
+			newOptions,
+			c.proc.GetTxnOperator(),
+		); err != nil {
 			return err
 		}
-		if err := ps.Redefine(ctx, qry.TableDef.TblId, newOptions, txn); err != nil {
-			return err
-		}
-		db, err := c.e.Database(ctx, qry.Database, txn)
-		if err != nil {
-			return err
-		}
-		rel, err := db.Relation(ctx, qry.TableDef.Name, nil)
-		if err != nil {
-			return err
-		}
-		return c.rebindTablePitr(accountID, qry.Database, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef), rel.GetTableID(ctx))
+		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
 }

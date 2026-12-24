@@ -288,3 +288,51 @@ drop pitr pt31918;
 drop pitr ps31918;
 drop pitr pd31918;
 drop database back31918;
+
+-- Create policies between physical replacements, then restore an intermediate version.
+drop pitr if exists ps31918;
+drop pitr if exists pv31918;
+drop database if exists sr31918;
+create database sr31918;
+use sr31918;
+create sequence s start with 1;
+alter sequence s start with 10;
+create view v as select 1 as x;
+alter view v as select 10 as x;
+create pitr ps31918 for table sr31918 s range 1 'h';
+create pitr pv31918 for table sr31918 v range 1 'h' internal;
+alter sequence s start with 20;
+alter view v as select 20 as x;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='sr31918' and p.pitr_status=1;
+-- @sleep:1
+-- @capture:i31918_intermediate
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+alter sequence s start with 30;
+create or replace view v as select 30 as x;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='sr31918' and p.pitr_status=1;
+-- @regex("table +¦ +sys +¦ +sr31918 +¦ +s +¦ +.*'source_name':'ps31918'.*'source_name':'ps31918'.*'source_name':'ps31918'.*",true)
+show recovery_window for table sr31918 s;
+restore database sr31918 table s from pitr ps31918 '{{i31918_intermediate}}';
+-- @regex("table +¦ +sys +¦ +sr31918 +¦ +v +¦ +.*'source_name':'pv31918'.*'source_name':'pv31918'.*'source_name':'pv31918'.*",true)
+show recovery_window for table sr31918 v;
+restore database sr31918 table v from pitr pv31918 '{{i31918_intermediate}}';
+select nextval('s') as n;
+select x from v;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='sr31918' and p.pitr_status=1;
+drop sequence s;
+drop view v;
+create sequence s start with 42;
+create view v as select 42 as x;
+select count(*) as retired from mo_catalog.mo_pitr where database_name='sr31918' and pitr_status=0;
+-- @sleep:1
+-- @capture:i31918_unrelated
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+restore database sr31918 table s from pitr ps31918 '{{i31918_unrelated}}';
+restore database sr31918 table v from pitr pv31918 '{{i31918_unrelated}}';
+select nextval('s') as n;
+select x from v;
+drop pitr ps31918;
+drop pitr pv31918;
+drop database sr31918;
