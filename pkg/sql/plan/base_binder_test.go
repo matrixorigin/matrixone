@@ -326,6 +326,28 @@ func TestOctDecimalColumnBinding(t *testing.T) {
 	}
 }
 
+func TestJSONTemporalCastNullability(t *testing.T) {
+	for _, target := range []types.T{types.T_date, types.T_time, types.T_datetime, types.T_timestamp} {
+		t.Run(target.String(), func(t *testing.T) {
+			src := &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_json), NotNullable: true},
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{}},
+			}
+			cast, err := appendExplicitCastBeforeExpr(t.Context(), src, target.ToType().PlanType())
+			require.NoError(t, err)
+			require.False(t, cast.Typ.NotNullable)
+			require.False(t, cast.GetF().Args[1].Typ.NotNullable)
+
+			// Recompute from non-null inputs without relying on the bound target flag.
+			cast.Typ.NotNullable = true
+			cast.GetF().Args[1].Typ.NotNullable = true
+			refreshExprNullabilityFromInputs(cast, []*plan.Expr{src})
+			require.True(t, src.Typ.NotNullable)
+			require.False(t, cast.Typ.NotNullable)
+		})
+	}
+}
+
 func TestIsPositiveIntegerLiteral(t *testing.T) {
 	tests := []struct {
 		name string

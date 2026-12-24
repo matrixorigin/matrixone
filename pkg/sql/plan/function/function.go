@@ -1126,6 +1126,11 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 			return false
 		}
 	case CAST:
+		// JSON null becomes SQL NULL in every temporal cast mode, even
+		// for a NOT NULL JSON column. GROUP BY must retain that NULL key.
+		if len(args) == 2 && types.T(args[0].Typ.Id) == types.T_json && isTemporalContextSource(types.T(args[1].Typ.Id)) {
+			return false
+		}
 		if (oid == 0 || oid == 1) && len(args) == 2 &&
 			types.T(args[0].Typ.Id).IsMySQLString() && types.T(args[1].Typ.Id) == types.T_datetime && !LegacyTemporalNullability(ctx) {
 			return false
