@@ -32,7 +32,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -424,21 +423,49 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 		inheritedAutoIncr := col.Typ.AutoIncr
 		col.Typ.AutoIncr = false
 		if inheritedAutoIncr && !col.Default.NullAbility && col.Default.Expr == nil && col.Default.OriginString == "" {
-			zero, err := makePlan2AssignmentCastExpr(ctx.GetContext(), makePlan2Int64ConstExprWithType(0), col.Typ)
-			if err != nil {
-				return nil, nil, err
+			if zero, ok := ctasAutoIncrZeroDefaultExpr(col.Typ); ok {
+				col.Default.Expr = zero
+				col.Default.OriginString = "0"
 			}
-			col.Default.Expr, err = ConstantFold(batch.EmptyForConstFoldBatch, zero, ctx.GetProcess(), false, true)
-			if err != nil {
-				return nil, nil, err
-			}
-			col.Default.OriginString = "0"
 		}
 	}
 	if prepareQuery != nil {
 		query = prepareQuery
 	}
 	return cols, query, nil
+}
+
+func ctasAutoIncrZeroDefaultExpr(typ plan.Type) (*plan.Expr, bool) {
+	var lit *plan.Expr_Lit
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		lit = makePlan2Int8ConstExpr(0)
+	case types.T_int16:
+		lit = makePlan2Int16ConstExpr(0)
+	case types.T_int32:
+		lit = makePlan2Int32ConstExpr(0)
+	case types.T_int64:
+		lit = makePlan2Int64ConstExpr(0)
+	case types.T_uint8:
+		lit = makePlan2Uint8ConstExpr(0)
+	case types.T_uint16:
+		lit = makePlan2Uint16ConstExpr(0)
+	case types.T_uint32:
+		lit = makePlan2Uint32ConstExpr(0)
+	case types.T_uint64:
+		if isSetPlanType(&typ) {
+			return nil, false
+		}
+		lit = makePlan2Uint64ConstExpr(0)
+	default:
+		return nil, false
+	}
+	typ.NotNullable = true
+	typ.AutoIncr = false
+	return &plan.Expr{
+		Expr: lit,
+		Typ:  typ,
+	}, true
 }
 
 func ctasExprCanBeNull(expr *Expr) bool {

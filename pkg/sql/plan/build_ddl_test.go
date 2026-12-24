@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/golang/mock/gomock"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1576,6 +1578,62 @@ func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
 			assert.True(t, source.Typ.AutoIncr)
 			assert.Nil(t, source.Default.Expr)
 			assert.Empty(t, source.Default.OriginString)
+		})
+	}
+}
+
+func TestCTASAutoIncrZeroDefaultExpr(t *testing.T) {
+	ctx := NewMockCompilerContext(false)
+
+	for _, tc := range []struct {
+		name  string
+		typ   plan.Type
+		value any
+	}{
+		{name: "int8", typ: plan.Type{Id: int32(types.T_int8), Width: 8, AutoIncr: true}, value: &plan.Literal_I8Val{I8Val: 0}},
+		{name: "int16", typ: plan.Type{Id: int32(types.T_int16), Width: 16, AutoIncr: true}, value: &plan.Literal_I16Val{I16Val: 0}},
+		{name: "int32", typ: plan.Type{Id: int32(types.T_int32), Width: 32, AutoIncr: true}, value: &plan.Literal_I32Val{I32Val: 0}},
+		{name: "int64", typ: plan.Type{Id: int32(types.T_int64), Width: 64, AutoIncr: true}, value: &plan.Literal_I64Val{I64Val: 0}},
+		{name: "uint8", typ: plan.Type{Id: int32(types.T_uint8), Width: 8, AutoIncr: true}, value: &plan.Literal_U8Val{U8Val: 0}},
+		{name: "uint16", typ: plan.Type{Id: int32(types.T_uint16), Width: 16, AutoIncr: true}, value: &plan.Literal_U16Val{U16Val: 0}},
+		{name: "uint32", typ: plan.Type{Id: int32(types.T_uint32), Width: 32, AutoIncr: true}, value: &plan.Literal_U32Val{U32Val: 0}},
+		{name: "uint64", typ: plan.Type{Id: int32(types.T_uint64), Width: 64, AutoIncr: true}, value: &plan.Literal_U64Val{U64Val: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ctasAutoIncrZeroDefaultExpr(tc.typ)
+			require.True(t, ok)
+			require.NotNil(t, got)
+			require.NotNil(t, got.GetLit())
+			assert.Equal(t, tc.value, got.GetLit().Value)
+			assert.False(t, got.GetLit().Isnull)
+			assert.Equal(t, tc.typ.Id, got.Typ.Id)
+			assert.Equal(t, tc.typ.Width, got.Typ.Width)
+			assert.True(t, got.Typ.NotNullable)
+			assert.False(t, got.Typ.AutoIncr)
+
+			targetTyp := tc.typ
+			targetTyp.AutoIncr = false
+			targetTyp.NotNullable = true
+			castExpr, err := makePlan2AssignmentCastExpr(ctx.GetContext(), makePlan2Int64ConstExprWithType(0), targetTyp)
+			require.NoError(t, err)
+			want, err := ConstantFold(batch.EmptyForConstFoldBatch, castExpr, ctx.GetProcess(), false, true)
+			require.NoError(t, err)
+			assert.True(t, proto.Equal(want, got))
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		typ  plan.Type
+	}{
+		{name: "set", typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b", AutoIncr: true}},
+		{name: "varchar", typ: plan.Type{Id: int32(types.T_varchar), Width: 20, AutoIncr: true}},
+		{name: "any", typ: plan.Type{Id: int32(types.T_any), AutoIncr: true}},
+	} {
+		t.Run("unsupported_"+tc.name, func(t *testing.T) {
+			got, ok := ctasAutoIncrZeroDefaultExpr(tc.typ)
+			assert.False(t, ok)
+			assert.Nil(t, got)
 		})
 	}
 }
