@@ -67,7 +67,7 @@ type ExactScanFilter struct {
 	steps      []exactStep
 }
 
-// exactStep is what runs in one pass over the rows: one predicate, or neighbors
+// exactStep is what runs in one pass over the rows: one predicate, or several
 // that compare the same column with constants.
 type exactStep struct {
 	ps []ExactScanPredicate
@@ -104,7 +104,7 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 	f := &ExactScanFilter{predicates: predicates}
 	for rest := predicates; len(rest) > 0; {
 		step := exactStep{ps: exactConstRun(rest)}
-		rest = rest[len(step.ps):]
+		step.ps, rest = joinExactBounds(step.ps, rest[len(step.ps):])
 		if len(step.ps) > 1 {
 			step.setRange()
 		}
@@ -434,6 +434,40 @@ func exactConstRun(ps []ExactScanPredicate) []ExactScanPredicate {
 		n++
 	}
 	return ps[:n]
+}
+
+// isBound reports whether the values that pass p have no gap, so that p joins
+// others of its column to one range.
+func (p *ExactScanPredicate) isBound() bool {
+	return !p.Compare && p.Op != ExactScanIn && p.Op != ExactScanNE
+}
+
+// joinExactBounds adds to run, bounds of one column, those of the same column
+// among rest, the predicates after it: they are tested in the pass that run
+// takes anyway. It returns the longer run and the others of rest in order. A run
+// with a gap takes a pass per predicate and is left as it is.
+func joinExactBounds(run, rest []ExactScanPredicate) (joined, others []ExactScanPredicate) {
+	for i := range run {
+		if !run[i].isBound() {
+			return run, rest
+		}
+	}
+	joins := func(p ExactScanPredicate) bool {
+		return p.Column == run[0].Column && p.Type.Oid == run[0].Type.Oid && p.isBound()
+	}
+	if !slices.ContainsFunc(rest, joins) {
+		return run, rest
+	}
+	joined = slices.Clone(run)
+	others = make([]ExactScanPredicate, 0, len(rest))
+	for _, p := range rest {
+		if joins(p) {
+			joined = append(joined, p)
+		} else {
+			others = append(others, p)
+		}
+	}
+	return joined, others
 }
 
 type exactOrdered interface {
