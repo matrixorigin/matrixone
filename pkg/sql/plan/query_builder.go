@@ -10271,6 +10271,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 			selectClause.GroupBy.GroupByExprsList = groupByExprsList
 			if len(groupByExprsList) > 1 && !selectClause.GroupBy.Apart && !useSortRollup {
+				recordSelectHeadings(selectClause.Exprs)
 				if rewrittenSelect, hasWindow, rewriteErr := rewriteRollupWindowSelectWithHeadingProvenance(ctx, selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
 					if rewriteErr != nil {
 						return 0, rewriteErr
@@ -12400,6 +12401,9 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 	}
 	if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
 		return tree.NewCStr(colName, 1), headingProvenance{}
+	}
+	if output, ok := selectExpr.ImplicitOutput.(*selectOutputHeading); ok {
+		return tree.NewCStr(output.heading, 1), output.provenance
 	}
 	expr := selectExpr.Expr
 	for {
@@ -16694,7 +16698,7 @@ func appendSelectListWithGroupingOrder(
 				provenance := ctx.generatedHeadingProvenance[int32(exprIdx)]
 				ctx.appendHeading(selectExpr.As.Origin(), provenance)
 			} else {
-				heading, provenance := implicitSelectHeading(expr)
+				heading, provenance := stableSelectHeading(&exprs[exprIdx], expr)
 				ctx.appendHeading(heading, provenance)
 				for {
 					paren, ok := expr.(*tree.ParenExpr)
@@ -16847,6 +16851,37 @@ func SelectOutputColumnName(expr tree.SelectExpr) string {
 	}
 	heading, _ := implicitSelectHeading(expr.Expr)
 	return strings.ToLower(heading)
+}
+
+type selectOutputHeading struct {
+	heading    string
+	provenance headingProvenance
+}
+
+func (o *selectOutputHeading) ImplicitHeading() string { return o.heading }
+
+func stableSelectHeading(item *tree.SelectExpr, expr tree.Expr) (string, headingProvenance) {
+	if recorded, ok := item.ImplicitOutput.(*selectOutputHeading); ok {
+		return recorded.heading, recorded.provenance
+	}
+	heading, provenance := implicitSelectHeading(expr)
+	if item.ImplicitOutput == nil {
+		item.ImplicitOutput = &selectOutputHeading{heading: heading, provenance: provenance}
+	}
+	return heading, provenance
+}
+
+func recordSelectHeadings(exprs tree.SelectExprs) {
+	for i := range exprs {
+		if exprs[i].As != nil && !exprs[i].As.Empty() {
+			continue
+		}
+		switch exprs[i].Expr.(type) {
+		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal:
+			continue
+		}
+		stableSelectHeading(&exprs[i], exprs[i].Expr)
+	}
 }
 
 func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {
