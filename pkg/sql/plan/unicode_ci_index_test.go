@@ -89,3 +89,34 @@ func TestUpdateMutationIndexKeyStorageEncoding(t *testing.T) {
 		})
 	}
 }
+
+func TestBindRawTextKeys(t *testing.T) {
+	raw := &IndexDef{Unique: true, Parts: []string{"tenant", "k"}}
+	weighted := &IndexDef{Unique: true, Parts: []string{"k"}, IndexAlgoParams: `{"key_encoding":"` + unicodeCIIndexVersion + `"}`}
+	for _, tc := range []struct {
+		name  string
+		table TableDef
+		oid   types.T
+		want  uint32
+	}{
+		{"primary", TableDef{Pkey: &PrimaryKeyDef{PkeyColName: "k"}}, types.T_char, types.EnumCollationLegacy},
+		{"composite primary", TableDef{Pkey: &PrimaryKeyDef{Names: []string{"tenant", "k"}}}, types.T_varchar, types.EnumCollationLegacy},
+		{"composite unique", TableDef{Indexes: []*IndexDef{raw}}, types.T_varchar, types.EnumCollationLegacy},
+		{"ordinary index", TableDef{Indexes: []*IndexDef{{Parts: []string{"k"}}}}, types.T_varchar, types.EnumCollationGeneralCI},
+		{"weight index", TableDef{Indexes: []*IndexDef{raw, weighted}}, types.T_varchar, types.EnumCollationGeneralCI},
+		{"enum", TableDef{Indexes: []*IndexDef{raw}}, types.T_enum, types.EnumCollationGeneralCI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &ColDef{Name: "k", Typ: Type{Id: int32(tc.oid), Width: 32, EnumEncoding: types.EnumCollationGeneralCI}}
+			other := &ColDef{Name: "payload", Typ: col.Typ}
+			tc.table.Cols = []*ColDef{col, other}
+			bound := bindRawTextKeys(&tc.table)
+			require.Equal(t, tc.want, bound.Cols[0].Typ.EnumEncoding)
+			require.Equal(t, types.EnumCollationGeneralCI, tc.table.Cols[0].Typ.EnumEncoding)
+			require.Same(t, other, bound.Cols[1])
+			if tc.want == types.EnumCollationGeneralCI {
+				require.Same(t, &tc.table, bound)
+			}
+		})
+	}
+}
