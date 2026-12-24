@@ -172,6 +172,8 @@ func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
 		// Numeric controls keep comparison precision.
 		{"select 1/3 = 0.3333", false},
 		{"select -1/3 = -0.333333333", true},
+		{"select 1/32 between 0.031250 and 0.031250", true},
+		{"select 0.031250 between 1/32 and 1/16", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			ctx := NewMockCompilerContext(true)

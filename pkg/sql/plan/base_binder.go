@@ -3194,6 +3194,9 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 			}
 			return result, err
 		}
+	// BETWEEN binds its operands here as a numeric comparison.
+	case "between":
+		return b.bindFuncExprImplByAstExprWithRepeatedOperands(name, astArgs, depth, false, false)
 	default:
 		// Text and other non-arithmetic consumers must see the displayed value,
 		// in projections and in comparisons alike. Conditional results pass
