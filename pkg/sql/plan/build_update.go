@@ -153,12 +153,14 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	if stmt.Ignore {
 		checkMode = filterUpdateCheck
 	}
+	countChanges := shouldCountClientUpdateChanges(ctx, tblInfo.objRef)
 	var detectSqls []string
 	for i, tableDef := range tblInfo.tableDefs {
 		upPlanCtx := updatePlanCtxs[i]
 		upPlanCtx.beginIdx = beginIdx
 		upPlanCtx.sourceStep = sourceStep
 		upPlanCtx.checkMode = checkMode
+		upPlanCtx.countChanges = countChanges
 
 		updateBindCtx := NewBindContext(builder, nil)
 		beginIdx = beginIdx + upPlanCtx.updateColLength + len(tableDef.Cols)
@@ -248,6 +250,12 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 				}
 				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
 					posExpr, posExpr, col.Typ, isIgnore)
+				if err != nil {
+					return err
+				}
+				oldPos := idx + colIdx
+				lastNode.ProjectList[oldPos], err = normalizeUpdateStoredValue(
+					builder.GetContext(), lastNode.ProjectList[oldPos], col.Typ)
 				if err != nil {
 					return err
 				}
@@ -942,6 +950,13 @@ func selectUpdateTables(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.
 	}
 
 	return lastNodeId, updatePlanCtxs, nil
+}
+
+func (up *dmlPlanCtx) updatePositions(base int32) func(int, string) (int32, int32, bool) {
+	return func(i int, name string) (int32, int32, bool) {
+		pos, ok := up.updateColPosMap[name]
+		return base + int32(i), base + int32(pos), ok
+	}
 }
 
 // todo:  seems this filter do not make any sense for check pk dup in update statement
