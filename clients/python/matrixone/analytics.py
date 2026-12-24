@@ -853,15 +853,13 @@ def _plan_files(
     server_sources = tuple(_server_file_source(path) for path in server_paths)
     server_paths = [source[0] for source in server_sources]
 
-    schemas, partitions = [], []
+    schemas, partitions, observed_schemas = [], [], []
     for path in files:
         _check_cancelled(cancelled)
         try:
-            source_schema = (
-                schema
-                if schema is not None
-                else _infer_schema(path, format, delimiter, filesystem, header, column_names)
-            )
+            observed = _infer_schema(path, format, delimiter, filesystem, header, column_names)
+            source_schema = schema if schema is not None else observed
+            observed_schemas.append(observed)
             _validate_schema(source_schema)
             _validate_scan_precision(source_schema)
             if schema is not None or format == "csv":
@@ -880,8 +878,7 @@ def _plan_files(
     merged = _merge_schemas([s[1] for s in schemas])
     _validate_schema(merged)
     checks = []
-    for path, (physical, _) in zip(files, schemas):
-        expected = _infer_schema(path, format, delimiter, filesystem, header, column_names)
+    for path, expected in zip(files, observed_schemas):
 
         def check(path=path, expected=expected):
             actual = _infer_schema(path, format, delimiter, filesystem, header, column_names)
