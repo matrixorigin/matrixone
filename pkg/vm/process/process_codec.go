@@ -233,7 +233,7 @@ func NewCodecService(
 	udfService udf.Runtime,
 	engine engine.Engine,
 ) ProcessCodecService {
-	mp, err := mpool.NewMPool("codec", 1<<40, mpool.NoFixed)
+	mp, err := mpool.NewMPool("codec", mpool.ClampToGlobalCap(1<<40), mpool.NoFixed)
 	if err != nil {
 		panic(err)
 	}
