@@ -199,6 +199,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 }
 
 %union {
+    doExpr tree.DoExpr
+    doExprs []tree.DoExpr
+    doParamStart int
     graphLabelDecls []tree.GraphLabelDeclaration
     graphLabelDecl tree.GraphLabelDeclaration
     graphLabelNames []*tree.CStr
@@ -333,6 +336,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
     insert *tree.Insert
     insertRowAlias *tree.AliasClause
+    mcapMapping tree.MCAPMapping
+    mcapMappings []tree.MCAPMapping
     multiInsertTarget *tree.MultiInsertTarget
     multiInsertTargets []*tree.MultiInsertTarget
     multiInsertWhen *tree.MultiInsertWhen
@@ -826,11 +831,16 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> set_stmt set_variable_stmt set_password_stmt set_role_stmt set_default_role_stmt set_transaction_stmt set_connection_id_stmt set_logservice_non_voting_replica_num
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
+%type <mcapMapping> mcap_load_mapping
+%type <mcapMappings> mcap_load_mappings
 %type <statement> load_data_stmt load_table_stmt dump_table_stmt
 %type <statement> analyze_stmt check_table_stmt show_profile_stmt
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt flush_privileges_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
+%type <doParamStart> do_param_start
+%type <doExpr> do_expression
+%type <doExprs> do_expression_list
 %type <statement> declare_stmt
 %type <statement> values_stmt
 %type <statement> call_stmt
@@ -2240,6 +2250,36 @@ load_data_stmt:
 		setLoadParallelOption($$.(*tree.Load).Param, $10)
         $$.(*tree.Load).Param.Strict = $11
     }
+|   LOAD DATA local_opt load_param_opt duplicate_opt mcap_load_mappings parallel_opt strict_opt
+    {
+        $$ = &tree.Load{
+            Local: $3,
+            Param: $4,
+            DuplicateHandling: $5,
+            Table: $6[0].Table,
+            MCAPMappings: $6,
+        }
+        $4.Tail = &tree.TailParameter{}
+        setLoadParallelOption($4, $7)
+        $4.Strict = $8
+    }
+
+mcap_load_mappings:
+    mcap_load_mapping
+    {
+        $$ = []tree.MCAPMapping{$1}
+    }
+|   mcap_load_mappings ',' mcap_load_mapping
+    {
+        $$ = append($1, $3)
+    }
+
+mcap_load_mapping:
+    INTO TABLE table_name FROM STRING column_list_opt
+    {
+        $$ = tree.MCAPMapping{Table: $3, Topic: $5, Columns: $6}
+    }
+
 
 dump_table_stmt:
     DUMP TABLE table_name TO STRING
@@ -3849,6 +3889,7 @@ prepareable_stmt:
     {
 		$$ = &tree.SetVar{Assignments: $2}
     }
+|   do_stmt
 |   perform_stmt
 |   analyze_stmt
 |   branch_stmt
@@ -14619,6 +14660,10 @@ simple_expr:
     {
         $$ = &tree.CollateExpr{Expr: $1, Collation: $3}
     }
+|   DEFAULT '(' column_name_unresolved ')'
+    {
+        $$ = tree.NewDefaultFunc($3)
+    }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {
 	val, err := tree.NewFullTextMatchFuncExpression($3, $7, $8)
@@ -17776,11 +17821,38 @@ char_type:
 }
 
 do_stmt:
-    DO expression_list
+    do_param_start do_expression_list
     {
-        $$ = &tree.Do {
-            Exprs: $2,
+        $$ = &tree.Do{
+            Exprs:               $2,
+            HasParameterMarkers: yylex.(*Lexer).paramIndex > $1,
         }
+    }
+
+do_param_start:
+    DO
+    {
+        $$ = yylex.(*Lexer).paramIndex
+    }
+
+do_expression_list:
+    do_expression
+    {
+        $$ = []tree.DoExpr{$1}
+    }
+|   do_expression_list ',' do_expression
+    {
+        $$ = append($1, $3)
+    }
+
+do_expression:
+    expression
+    {
+        $$ = tree.DoExpr{Expr: $1}
+    }
+|   user_variable ASSIGNMENT expression
+    {
+        $$ = tree.DoExpr{Target: $1, Expr: $3}
     }
 
 perform_stmt:

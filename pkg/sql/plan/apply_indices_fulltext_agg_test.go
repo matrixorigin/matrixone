@@ -1134,3 +1134,56 @@ func TestMonotoneWrappedFullTextMatchCastGuard(t *testing.T) {
 	require.Nil(t, monotoneWrappedFullTextMatch(castTo(types.T_year, castTo(types.T_varchar, match))), "CAST(CAST(0 AS CHAR) AS YEAR)=2000")
 	require.Nil(t, monotoneWrappedFullTextMatch(wrap("cast", match)), "cast with an unknown target type is not provably zero-preserving")
 }
+
+// GROUP BY and lowered DISTINCT have no projection left to drive the index.
+// Exercise the public binder as well as the scan guard and the late rewrite.
+func TestFullTextScoreWithoutWhere(t *testing.T) {
+	for _, ft2 := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, sql string
+			streams   int
+		}{
+			{"projection", "select id, match(title, body) against('hello') as score from ft limit 5", 1},
+			{"group", "select match(title, body) against('hello') from ft group by 1", 1},
+			{"derived", "select * from (select match(title, body) against('hello') as s from ft) t", 1},
+			{"distinct", "select distinct match(title, body) against('hello') from ft", 1},
+			{"wrapped key", "select round(match(title, body) against('hello'), 3), count(*) from ft group by 1", 1},
+			{"regular index", "select distinct match(title, body) against('hello') from ft where base_id='b1'", 1},
+			{"distinct modes", "select distinct match(title, body) against('hello'), match(title, body) against('hello' in boolean mode) from ft", 2},
+			{"grouped terms", "select match(title, body) against('hello'), match(title, body) against('world') from ft group by 1, 2", 2},
+			{"repeated term", "select match(title, body) against('hello'), match(title, body) against('world'), match(title, body) against('hello') from ft", 2},
+			{"filter and key", "select match(title, body) against('hello') from ft where match(title, body) against('hello') group by 1", 1},
+		} {
+			t.Run(map[bool]string{false: "classic/", true: "fulltext2/"}[ft2]+tc.name, func(t *testing.T) {
+				query := buildBooleanFullTextPublicPlan(t, tc.sql, ft2, false)
+				scans := collectFullTextFunctionScans(&QueryBuilder{qry: query}, query.Steps[0])
+				require.Len(t, scans, tc.streams)
+			})
+		}
+	}
+}
+
+func TestFullText2RepeatedProjectionLimit(t *testing.T) {
+	const prefix = "select match(title, body) against('hello'), match(title, body) against("
+	const suffix = ") from ft limit 5"
+	for _, tc := range []struct {
+		term    string
+		streams int
+	}{
+		{"'hello'", 1},
+		{"'world'", 2},
+	} {
+		query := buildBooleanFullTextPublicPlan(t, prefix+tc.term+suffix, true, false)
+		scans := collectFullTextFunctionScans(&QueryBuilder{qry: query}, query.Steps[0])
+		require.Len(t, scans, tc.streams)
+		for _, scan := range scans {
+			require.NotNil(t, scan.IndexSearchScan)
+			if tc.streams == 1 {
+				require.NotNil(t, scan.IndexSearchScan.CandidateLimit)
+				require.False(t, scan.IndexSearchScan.PostFilterOverFetch)
+			} else {
+				require.Nil(t, scan.IndexSearchScan.CandidateLimit)
+			}
+		}
+	}
+}

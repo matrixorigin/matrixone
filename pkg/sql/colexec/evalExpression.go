@@ -1727,6 +1727,21 @@ func (expr *FunctionExpressionExecutor) iffNullResult(index, length int) (*vecto
 	return result, nil
 }
 
+func nativeJSONCaseError(proc *process.Process) error {
+	return moerr.NewNotSupported(proc.Ctx,
+		"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+}
+
+// Folding and dependent expressions choose an arm before the CASE kernel
+// runs. They must agree with EvalCase even when the condition stays JSON.
+func scalarCaseConditionTruthy(proc *process.Process, condition *vector.Vector) (bool, error) {
+	mode := function.CompatibilityModeFromProcess(proc)
+	if condition.GetType().Oid == types.T_json && mode != function.SQLCompatibilityMySQL {
+		return false, nativeJSONCaseError(proc)
+	}
+	return function.IffConditionTruthyAt(condition, 0, false, mode)
+}
+
 func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	rowCount := expressionRowCount(batches)
 	mode := function.CompatibilityModeFromProcess(proc)
@@ -1751,8 +1766,7 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 					// cross-mode. Fail closed with the typed error instead of
 					// letting the BOOL parameter decoding assert on a T_json
 					// vector and never decode JSON as BOOL.
-					return moerr.NewNotSupported(proc.Ctx,
-						"JSON CASE condition requires the MySQL conditional boolean contracts; a MatrixOne native-mode session cannot evaluate it")
+					return nativeJSONCaseError(proc)
 				}
 				// A JSON condition keeps its own domain through the searched CASE
 				// and evaluates per row with MySQL conditional numeric coercion,
@@ -2236,7 +2250,8 @@ func (expr *FunctionExpressionExecutor) evalWithParameters(
 	}
 
 	// Bound consumers share the same row demand and use physical row indexes.
-	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
+	bound := expr.rowJSONProjection()
+	if bound != nil && bound.group.frame.input == batches[0] &&
 		expr.parameterResults[0].GetType().Oid != types.T_json {
 		expr.resetResultType(expr.resultVector)
 		if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -2257,7 +2272,7 @@ func (expr *FunctionExpressionExecutor) evalWithParameters(
 		}
 	}
 
-	if rowCount > 0 {
+	if rowCount > 0 && bound == nil {
 		if out, ok, err := expr.evalOnDict(proc, rowCount); err != nil || ok {
 			return out, err
 		}

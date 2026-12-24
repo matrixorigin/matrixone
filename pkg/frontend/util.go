@@ -47,6 +47,7 @@ import (
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	mo_config "github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -214,7 +215,7 @@ func getExprValue(e tree.Expr, ses *Session, execCtx *ExecCtx, isBin ...*bool) (
 // Capture the binary-literal flag from the SELECT generation that produced the
 // value. The result batches do not carry it, and the PREPARE binding may be stale.
 type setReplayResponder struct {
-	NullResp
+	scalarExpressionResponder
 	isBin *bool
 }
 
@@ -246,6 +247,18 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), plan.Type{Id: int32(types.T_text)}, nil
 	}
 
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, runtimeDomain, leafIsBin)
+}
+
+// DO uses SELECT semantics, without SET's special treatment of bare names.
+func evalScalarExpression(
+	e tree.Expr,
+	ses *Session,
+	execCtx *ExecCtx,
+	preparedExpression, discard bool,
+	runtimeDomain *types.RuntimeStringDomain,
+	leafIsBin *bool,
+) (interface{}, plan.Type, error) {
 	var err error
 
 	table := &tree.TableName{}
@@ -274,42 +287,70 @@ func getExprValueWithPrepareMeta(
 
 	//2.run the select
 
-	//run the statement in the same session
-	ses.ClearResultBatches()
-	//!!!different ExecCtx
-	tempExecCtx := ExecCtx{
-		reqCtx: execCtx.reqCtx,
-		ses:    ses,
+	// CALL owns the transaction and process. Session variables and connection
+	// properties come from the upstream client.
+	var execution FeSession = ses
+	state, proc := &ses.feSessionImpl, ses.proc
+	if back, ok := execCtx.ses.(*backSession); ok {
+		execution, state, proc = back, &back.feSessionImpl, execCtx.proc
 	}
-	defer func() {
-		// The synthetic SELECT is executed through doComQuery, which points the
-		// session compiler context at tempExecCtx.  Restore the caller's context
-		// before the next statement in a multi-statement packet is planned;
-		// tempExecCtx.Close clears its request context and would otherwise leave
-		// a nil context/process behind.
-		tempExecCtx.Close()
-		if tcc := ses.GetTxnCompileCtx(); tcc != nil {
-			tcc.SetExecCtx(execCtx)
+	output := discardExpressionResult
+	if !discard {
+		state.ClearResultBatches()
+		defer state.ClearResultBatches()
+		output = batchFetcher
+	}
+	compiler := execution.GetTxnCompileCtx()
+	previousDB, previousCW := compiler.GetDatabase(), compiler.tcw
+	database, remap := previousDB, execCtx.remapDb
+	if preparedExpression {
+		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil {
+			database, remap = cw.preparedStmt.defaultDatabase, cw.preparedStmt.remapDb
 		}
+	}
+	// Bind both planning and DATABASE() for the lifetime of this expression,
+	// including the type rebind below. Never change the client's selected DB.
+	previousProcDB := proc.Base.SessionInfo.Database
+	// The derived SELECT disables the session limit. A following statement
+	// in the same COM_QUERY reuses this process without rebuilding SessionInfo.
+	previousSelectLimit := proc.Base.SessionInfo.ApplySQLSelectLimit
+	tempExecCtx := ExecCtx{reqCtx: execCtx.reqCtx, ses: execution, proc: proc, remapDb: remap}
+	defer func() {
+		compiler.SetDatabase(previousDB)
+		compiler.SetExecCtx(execCtx)
+		compiler.tcw = previousCW
+		proc.Base.SessionInfo.Database = previousProcDB
+		proc.Base.SessionInfo.ApplySQLSelectLimit = previousSelectLimit
+		tempExecCtx.Close()
 	}()
-	var preparedParamVals []any
-	var preparedBinaryExecute bool
+	compiler.SetDatabase(database)
+	proc.Base.SessionInfo.Database = database
+	input := &UserInput{
+		stmt:                       compositedSelect,
+		isInternalInput:            true,
+		sameStatementAuthorization: true,
+		isSetExpression:            true,
+		isPreparedExpression:       preparedExpression,
+		remapDb:                    remap,
+	}
 	if preparedExpression && execCtx.cw != nil {
-		preparedParamVals = execCtx.cw.ParamVals()
-		preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
+		input.preparedParamVals = execCtx.cw.ParamVals()
+		input.preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
 	}
-	var resper Responser = &NullResp{}
+	live := ses.GetResponser()
+	if live == nil {
+		live = &NullResp{}
+	}
+	var resper Responser = &scalarExpressionResponder{live: live, database: database}
 	if leafIsBin != nil {
-		resper = &setReplayResponder{isBin: leafIsBin}
+		resper = &setReplayResponder{scalarExpressionResponder: scalarExpressionResponder{live: live, database: database}, isBin: leafIsBin}
 	}
-	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper,
-		preparedExpression, preparedParamVals, preparedBinaryExecute)
-	if err != nil {
+	err = executeStmtInSameSession(state, &tempExecCtx, input, resper, output)
+	if err != nil || discard {
 		return nil, plan.Type{}, err
 	}
 
-	batches := ses.GetResultBatches()
+	batches := state.GetResultBatches()
 	if len(batches) == 0 {
 		return nil, plan.Type{}, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
 	}
@@ -344,7 +385,7 @@ func getExprValueWithPrepareMeta(
 	oid := resultVec.GetType().Oid
 	if oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256 || resultVec.IsNull(0) {
 		planExpr, err = plan2.BindSetVariableResultType(
-			e, ses.GetTxnCompileCtx(), preparedExpression)
+			e, compiler, preparedExpression)
 		if err != nil {
 			return nil, plan.Type{}, err
 		}
@@ -392,7 +433,7 @@ func getExprValueWithPrepareMeta(
 // copy is too: SET @lim = @@autocommit makes @lim the integer 1, which a
 // prepared LIMIT accepts. Every other assignment is returned unchanged.
 func systemVariableNumericCopy(
-	ses *Session, e tree.Expr, value any, valueType plan.Type,
+	ses FeSession, e tree.Expr, value any, valueType plan.Type,
 ) (any, plan.Type, error) {
 	for {
 		paren, ok := e.(*tree.ParenExpr)
@@ -1406,6 +1447,44 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 
 		// typeswitch:partial colTyps come from mysqlColDef2PlanResultColDef, which maps MySQL FLOAT/DOUBLE only to T_float32/T_float64
 		switch typ.Oid {
+		case types.T_json:
+			for _, row := range rows {
+				var doc bytejson.ByteJson
+				// DIFF provides native JSON. Parse only cells supplied as JSON text.
+				switch v := row[colIndex].(type) {
+				case nil:
+				case bytejson.ByteJson:
+					doc = v
+				case []byte:
+					doc, err = types.ParseSliceToByteJson(v)
+				case string:
+					doc, err = types.ParseStringToByteJson(v)
+				default:
+					return nil, nil, moerr.NewInternalErrorNoCtxf("cannot convert %T to JSON", v)
+				}
+				if err != nil {
+					return nil, nil, err
+				}
+				if err = vector.AppendByteJson(vec, doc, row[colIndex] == nil, pool); err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_blob:
+			for _, row := range rows {
+				var val []byte
+				switch v := row[colIndex].(type) {
+				case nil:
+				case []byte:
+					val = v
+				case string:
+					val = []byte(v)
+				default:
+					return nil, nil, moerr.NewInternalErrorNoCtxf("cannot convert %T to BLOB", v)
+				}
+				if err = vector.AppendBytes(vec, val, row[colIndex] == nil, pool); err != nil {
+					return nil, nil, err
+				}
+			}
 		case types.T_varchar, types.T_text, types.T_varbinary:
 			// Byte-valued and vector-valued cells must save the exact bytes
 			// the client-visible result presents (issue #31535): fmt.Sprintf
@@ -1573,7 +1652,7 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 					return nil, nil, err
 				}
 			}
-		case types.T_uint64:
+		case types.T_uint64, types.T_bit:
 			for rowIdx, row := range rows {
 				var val uint64
 				if row[colIndex] == nil {
@@ -1582,6 +1661,8 @@ func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]a
 					}
 				} else if val, err = getUnsignedRowValue(row[colIndex]); err != nil {
 					return nil, nil, err
+				} else if typ.Oid == types.T_bit && val>>typ.Width != 0 {
+					return nil, nil, moerr.NewInternalErrorNoCtxf("%d exceeds BIT(%d)", val, typ.Width)
 				}
 
 				err := vector.AppendFixed[uint64](vec, val, false, pool)
@@ -1920,6 +2001,23 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 				}
 				tType = types.New(types.T_varchar, types.MaxVarcharLen, 0)
 			}
+		case defines.MYSQL_TYPE_JSON:
+			tType = types.T_json.ToType()
+			pType = plan.Type{Id: int32(tType.Oid)}
+		case defines.MYSQL_TYPE_BIT:
+			if col.Length() == 0 || col.Length() > types.MaxBitLen {
+				return nil, nil, nil, moerr.NewInternalErrorNoCtxf("invalid BIT width %d", col.Length())
+			}
+			tType = types.New(types.T_bit, int32(col.Length()), 0)
+			pType = plan.Type{Id: int32(tType.Oid), Width: tType.Width}
+		case defines.MYSQL_TYPE_TINY_BLOB, defines.MYSQL_TYPE_BLOB,
+			defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB:
+			// setMysqlColumnTypeInfo uses MaxUint32 for an unbounded BLOB.
+			tType = types.T_blob.ToType()
+			if col.Length() <= math.MaxInt32 {
+				tType.Width = int32(col.Length())
+			}
+			pType = plan.Type{Id: int32(tType.Oid), Width: tType.Width}
 		case defines.MYSQL_TYPE_TEXT:
 			pType = plan.Type{
 				Id: int32(types.T_text),
@@ -2247,6 +2345,9 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 			return err
 		}
 		col.SetCharset(d.ProtocolID)
+		if d.Semantics == collation.BinaryBytes || d.Semantics == collation.LegacyBin || d.Semantics == collation.BinPadSpace || d.Semantics == collation.UCA900Bin {
+			col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))
+		}
 	}
 	if typ.Oid == types.T_binary || typ.Oid == types.T_varbinary {
 		col.SetFlag(col.Flag() | uint16(defines.BINARY_FLAG))
@@ -2482,6 +2583,8 @@ type UserInput struct {
 	// replace old logic: (stmt != nil)
 	// cc isInternal()
 	isInternalInput bool
+	// A user-authored procedure statement publishes generated IDs to its caller.
+	procedureStatement bool
 	// operator account, the account executes restoration
 	// e.g. sys takes a snapshot sn1 for acc1, then restores acc1 from snapshot sn1. In this scenario, sys is the operator account
 	isRestoreByTs bool

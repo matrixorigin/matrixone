@@ -1403,7 +1403,8 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			ctx,
 			blockExprList,
 			engine.Policy_CollectAllData,
-			rsp)
+			rsp,
+			s.DataSource.markKeyRuns)
 		if err != nil {
 			return err
 		}
@@ -1448,6 +1449,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			blockExprList,
 			policyForLocal,
 			rsp,
+			s.DataSource.markKeyRuns,
 		)
 		return err
 	}
@@ -1462,6 +1464,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		blockExprList,
 		policyForRemote,
 		rsp,
+		false,
 	)
 
 	if err == nil {
@@ -2142,6 +2145,20 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 	return nil
 }
 
+// isPartialScanScope reports whether this scope only owns a distributed CN
+// subset of a larger scan, rather than the scan's complete block set.
+func (s *Scope) isPartialScanScope() bool {
+	return s != nil && (s.NodeInfo.CNCNT > 1 || (s.IsRemote && s.NodeInfo.CNCNT != 1))
+}
+
+func (s *Scope) readerBuildContext(c *Compile) context.Context {
+	ctx := s.readerContext(c)
+	if s.isPartialScanScope() {
+		ctx = readutil.WithPartialScanScope(ctx)
+	}
+	return ctx
+}
+
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
 	if s.skipSelectiveInBackfill(c) {
 		s.NodeInfo.Data = nil
@@ -2208,7 +2225,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 	// state, so it must use the relation reader below.
 	case s.IsRemote && (s.NodeInfo.CNCNT != 1 || s.DataSource.Rel == nil):
 		// this cannot use c.proc.Ctx directly, please refer to `default case`.
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 		if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 		}
@@ -2241,7 +2258,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		}
 	// Reader can be generated from the relation on the executing CN.
 	case s.DataSource.Rel != nil:
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 		if s.IsRemote {
 			if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 				ctx = defines.AttachAccountId(ctx, catalog.System_Account)
@@ -2303,7 +2320,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		// This cannot modify the c.proc.Ctx here, but I don't know why.
 		// Maybe there are some account related things stores in the context (using the context.WithValue),
 		// and modify action will change the account.
-		ctx := s.readerContext(c)
+		ctx := s.readerBuildContext(c)
 
 		if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)

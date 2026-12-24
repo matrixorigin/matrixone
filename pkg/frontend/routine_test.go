@@ -54,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	util "github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1513,7 +1514,9 @@ func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
 			serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 		}
 	})
-	require.NoError(t, ses.SetUserDefinedVar("ts0", "stable-value", "set @ts0 = now()"))
+	const assignment = "set @ts0 = 'stable-value'"
+	require.NoError(t, ses.setUserDefinedVarWithTypeAndReplayability(
+		"ts0", "stable-value", assignment, false, inferUserDefinedVarType("stable-value"), true))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 
@@ -1521,6 +1524,16 @@ func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 	require.False(t, resp.UserDefinedVarsExported)
 	require.Empty(t, resp.UserDefinedVars)
+}
+
+type resetObservingProtocol struct {
+	MysqlRrWr
+	beforeReset func()
+}
+
+func (p resetObservingProtocol) Reset(ses *Session) {
+	p.beforeReset()
+	p.MysqlRrWr.Reset(ses)
 }
 
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
@@ -1604,8 +1617,30 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Same(t, newSession, registered[0])
 
 	firstReplacement := newSession
-	require.NoError(t, rm.Handler(conn, []byte{byte(COM_RESET_CONNECTION)}))
+	const collector = "cn-reset-gc"
+	owner := uuid.UUID(firstReplacement.GetUUID())
+	physicalName := defines.GenTempTableNameForCN(collector, owner, "db1", "reused")
+	exec := &stubExecutor{query: func() executor.Result {
+		// The catalog read can still return the old relation at this name.
+		return buildResult([]string{"db1"}, []string{physicalName})
+	}}
+	collectorRM := newTempGCRoutineManager(t, collector, exec)
+	collectorRM.sessionManager = rm.sessionManager
+	swept := false
+	routine.protocol.Store(&holder[MysqlRrWr]{value: resetObservingProtocol{
+		MysqlRrWr: protocol,
+		beforeReset: func() {
+			swept = true
+			require.NoError(t, collectorRM.cleanOrphanTempTables())
+		},
+	}})
+	require.NoError(t, routine.resetConnectionWithContext(t.Context(), oldSession.GetService(), &query.ResetSessionResponse{}))
+	routine.protocol.Store(&holder[MysqlRrWr]{value: protocol})
 	newSession = routine.getSession()
+	require.True(t, swept)
+	require.Empty(t, exec.drops, "a scan taken during reset must not schedule a DROP at the reusable name")
+	require.NoError(t, collectorRM.cleanOrphanTempTables())
+	require.Empty(t, exec.drops, "a replacement at the same name remains protected")
 	require.NotSame(t, firstReplacement, newSession)
 	require.Equal(t, connectionID, newSession.GetConnectionID())
 	registered = rm.sessionManager.GetAllSessions()

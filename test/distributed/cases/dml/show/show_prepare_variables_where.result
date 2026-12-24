@@ -33,7 +33,7 @@ autocommit  ¦  on
 deallocate prepare pv_range;
 deallocate prepare pv;
 execute pv using @p;
-invalid state prepared statement 'pv' does not exist
+Unknown prepared statement handler (pv) given to EXECUTE
 prepare pv_bad_like from 'show variables like ?';
 invalid input: SHOW VARIABLES parameter markers are supported only in the WHERE clause
 prepare pc_bad_like from 'show collation like ?';

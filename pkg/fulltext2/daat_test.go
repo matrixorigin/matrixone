@@ -159,11 +159,11 @@ func TestDAATSegmentParity(t *testing.T) {
 				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 					for _, allow := range []Membership{nil, ordSet{0: {}, 3: {}, 4: {}, 7: {}, 9: {}, 11: {}, 12: {}, 16: {}}} {
 						for _, k := range []int{1, 3, 32, math.MaxInt32} {
-							want, err := source.seg.searchBooleanFull(q, algo, k, allow, nil)
+							want, err := source.seg.searchBooleanFull(q, algo, math.MaxInt32, allow, nil)
 							require.NoError(t, err)
 							got, err := source.seg.SearchBoolean(q, algo, k, allow, nil)
 							require.NoError(t, err)
-							assertDAATResults(t, want, got)
+							requireExactPhraseTopK(t, got, want, k)
 						}
 					}
 				}
@@ -354,7 +354,7 @@ func TestDAATPhraseCandidateDecoding(t *testing.T) {
 		require.Same(t, gate, must[0])
 		assertNoPositions(t, it)
 		var hits []int64
-		intersectDAAT(must, ordSet{1: {}}, func(d int64) { hits = append(hits, d) })
+		intersectDAAT(must, ordSet{1: {}}, nil, func(d int64) { hits = append(hits, d) })
 		require.Empty(t, hits)
 		// Ordinal 1 misses by position. Ordinal 2 is a hit, but is never a candidate.
 		require.EqualValues(t, 1, it.missDoc)
@@ -387,7 +387,7 @@ func TestDAATPhraseCandidateDecoding(t *testing.T) {
 		gate, other := posting(t, "gate"), posting(t, "other")
 		gate.skipTo(6)
 		// The posting rejects 6, and WHERE rejects 7. Both have aligned phrase slots.
-		intersectDAAT([]daatIter{gate, it, other}, ordSet{6: {}}, func(d int64) { t.Errorf("unexpected hit: %d", d) })
+		intersectDAAT([]daatIter{gate, it, other}, ordSet{6: {}}, nil, func(d int64) { t.Errorf("unexpected hit: %d", d) })
 		assertNoPositions(t, it)
 	})
 	t.Run("driving_phrase_where", func(t *testing.T) {
@@ -619,7 +619,7 @@ func TestDAATPhraseDFPositionBudget(t *testing.T) {
 		{`+gate +"hot 热"`, false},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, tc.exact)
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, true)
 			slots := q.must[1].phrase
 			require.Len(t, slots, 2)
 			require.Equal(t, tc.exact, exactPhraseSlots(slots))
@@ -1104,11 +1104,11 @@ func TestDAATWideSearchQuery(t *testing.T) {
 				q := parseDAATTestQuery(t, pattern, ParserDefault, true)
 				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 					for _, k := range []int{10, math.MaxInt32} {
-						want := denseDAATIndexResults(t, idx, q, algo, k, nil)
+						want := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, nil)
 						require.NotEmpty(t, want)
 						got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, k, nil)
 						require.NoError(t, err)
-						assertDAATResults(t, want, got)
+						requireExactPhraseTopK(t, got, want, k)
 					}
 				}
 			})

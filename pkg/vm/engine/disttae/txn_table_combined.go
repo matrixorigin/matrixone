@@ -172,9 +172,10 @@ func (t *combinedTxnTable) BuildReaders(
 		if err != nil {
 			return nil, err
 		}
+		childCtx := readutil.WithPartialScanScope(ctx)
 		for _, rel := range tables {
 			r, err := rel.BuildReaders(
-				ctx,
+				childCtx,
 				proc,
 				expr,
 				nil,
@@ -194,10 +195,11 @@ func (t *combinedTxnTable) BuildReaders(
 	}
 
 	r := relData.(*CombinedRelData)
+	childCtx := combinedPartitionScanCtx(ctx, r.tables)
 	for idx, data := range r.tables {
 		rel := r.relations[idx]
 		r, err := rel.BuildReaders(
-			ctx,
+			childCtx,
 			proc,
 			expr,
 			data,
@@ -231,6 +233,25 @@ func ensureReaders(readers []engine.Reader, num int) []engine.Reader {
 		readers[i] = new(readutil.EmptyReader)
 	}
 	return readers
+}
+
+// combinedPartitionScanCtx marks per-partition child calls as partial whenever
+// the full partitioned scan does not have exactly one persisted block overall.
+func combinedPartitionScanCtx(ctx context.Context, tables []engine.RelData) context.Context {
+	if readutil.IsPartialScanScope(ctx) {
+		return ctx
+	}
+	total := 0
+	for _, data := range tables {
+		total += readutil.CountPersistedBlocksUpToTwo(data)
+		if total > 1 {
+			return readutil.WithPartialScanScope(ctx)
+		}
+	}
+	if total != 1 {
+		return readutil.WithPartialScanScope(ctx)
+	}
+	return ctx
 }
 
 // buildPartitionBlockReaders takes ownership of every reader returned by build,

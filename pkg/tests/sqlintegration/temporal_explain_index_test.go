@@ -182,6 +182,11 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			require.GreaterOrEqual(t, (id*8191)%100001, int64(99901))
 		}
 		require.Equal(t, expected, ids(query))
+		// The explicit cast represents the same instant as the fixed session clock.
+		const datetimeBound = "cast('2026-04-30 23:59:59' as datetime(6))"
+		const literalQuery = "select id,d from events where d > " + datetimeBound
+		require.Equal(t, expected, ids(literalQuery))
+
 		// The encoded key is needed by the residual even when only the PK is
 		// projected. Exercise final remapping and actual index execution.
 		const idOnly = "select id from events where d > now(6)"
@@ -245,9 +250,8 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		}
 
 		if !testing.Short() {
-			// A cast on the original DATETIME bound has not been proved safe for
-			// eager evaluation. Keep this mixed-domain query on the ordinary path
-			// and compare complete results against an explicit index-disabled scan.
+			// The warning-free DATETIME literal folds before index selection.
+			// Check the TIMESTAMP index against a scan with the same predicate.
 			exec("create table reverse_events(id int primary key, ts timestamp(6), key idx_ts(ts))")
 			exec("insert into reverse_events select id,cast(d as timestamp(6)) from events")
 			var reverseIndex string
@@ -255,13 +259,12 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			exec("select mo_ctl('dn','flush','" + schema + ".reverse_events')")
 			exec("select mo_ctl('dn','flush','" + schema + "." + reverseIndex + "')")
 			exec("analyze table reverse_events(ts) fullscan")
-			const reverse = "select id,ts from reverse_events where ts > cast('2026-04-30 23:59:59' as datetime(6))"
-			reversePlan := explain("explain analyze ", reverse)
-			require.Contains(t, reversePlan, "Table Scan on "+schema+".reverse_events", reversePlan)
-			require.NotContains(t, reversePlan, "Index Table Scan on reverse_events.idx_ts", reversePlan)
-			reverseExpected := ids("select id,ts from reverse_events ignore index(idx_ts) where ts > cast('2026-04-30 23:59:59' as datetime(6))")
+			const reverse = "select id,ts from reverse_events"
+			const predicate = " where ts > " + datetimeBound
+			require.Contains(t, explain("explain analyze ", reverse+predicate), "Index Table Scan on reverse_events.idx_ts")
+			reverseExpected := ids(reverse + " ignore index(idx_ts)" + predicate)
 			require.Len(t, reverseExpected, 100)
-			require.Equal(t, reverseExpected, ids(reverse))
+			require.Equal(t, reverseExpected, ids(reverse+predicate))
 		}
 
 		// The same dynamic SQL must remain eligible for a fresh cost decision

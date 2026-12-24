@@ -31,6 +31,30 @@ pa = pytest.importorskip("pyarrow", minversion="18.0.0")
 pq = pytest.importorskip("pyarrow.parquet")
 
 
+@pytest.mark.parametrize("format", ["csv", "parquet"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_planning_schema_is_validation_baseline(tmp_path, format, explicit):
+    from pyarrow import csv
+    from matrixone import analytics
+
+    path = tmp_path / ("data." + format)
+    write = csv.write_csv if format == "csv" else pq.write_table
+    original = pa.table({"n": [1]})
+    write(original, path)
+
+    class ChangingSource:
+        def open_input_file(self, name):
+            data = path.read_bytes()
+            write(pa.table({"n": ["changed"]}), path)
+            return pa.BufferReader(data)
+
+    plan = analytics._plan_files(
+        str(path), format, schema=original.schema if explicit else None, filesystem=ChangingSource()
+    )
+    with pytest.raises(ValueError, match="schema changed"):
+        plan.checks[0]()
+
+
 def test_arrow18_json_inference_is_bounded(monkeypatch):
     import pyarrow.json as json
 
