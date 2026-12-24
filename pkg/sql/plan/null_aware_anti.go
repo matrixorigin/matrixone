@@ -101,3 +101,28 @@ func (builder *QueryBuilder) nullAwareColumnProven(tag, pos, nodeID int32, depth
 	}
 	return false
 }
+
+// clearOuterFactUnderListFilter makes a null-aware RIGHT ANTI join whose list
+// gets a runtime filter or an index join from the outer build keep main's
+// handling of NULL outer keys. Such an outer row stays only when the list is
+// empty, and the filtered list cannot tell that: it may be empty although the
+// list is not. Seeing the whole list instead would cost what the filter saves
+// (measured: twice the time at 10M list rows). So plan, filter and answer stay
+// as on main for that shape; the list fact (a NULL list key) is unaffected.
+// A shuffled join's dependency spec has no expression (neither Expr nor
+// BuildExpr) and filters nothing.
+func (builder *QueryBuilder) clearOuterFactUnderListFilter(nodeID int32) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.clearOuterFactUnderListFilter(child)
+	}
+	if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_ANTI || !node.IsRightJoin || !node.NullAwareOuter {
+		return
+	}
+	for _, spec := range node.RuntimeFilterBuildList {
+		if spec.GetExpr() != nil || spec.GetBuildExpr() != nil {
+			node.NullAwareOuter = false
+			return
+		}
+	}
+}

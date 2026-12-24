@@ -133,6 +133,10 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 			return nil
 		}
 	}
+	// The domain filters the list of a RIGHT ANTI join by the outer keys:
+	// a null-aware join with an unproven outer key then keeps main's plain
+	// handling of NULL outer keys (clearOuterFactUnderListFilter).
+	n.NullAwareOuter = false
 	return &planpb.LocalRuntimeFilterDomain{SourceScanNodeId: id, SourceColumnName: buildCol.GetCol().Name, KeyType: buildCol.Typ.Id,
 		Targets: []*planpb.LocalRuntimeFilterTarget{{ScanNodeId: n.Children[0], ColumnName: name, ProbeNdv: probeNDV}}}
 }

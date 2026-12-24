@@ -83,3 +83,35 @@ func TestNullAwareListGetsNoRuntimeFilter(t *testing.T) {
 	require.False(t, analyzeRuntimeFilterJoinPolicy(node).eligible)
 	require.False(t, joinCanConsumeIndexHints(node))
 }
+
+// A null-aware RIGHT ANTI join whose list gets a runtime filter from the outer
+// build loses the outer fact (main's plan and answer); a shuffle's dependency
+// spec without an expression filters nothing and keeps it.
+func TestClearOuterFactUnderListFilter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		right bool
+		expr  bool
+		keeps bool
+	}{
+		{"filter on the list", true, true, false},
+		{"filter with a build expression only", true, true, false},
+		{"shuffle dependency only", true, false, true},
+		{"left ANTI builds its list", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &planpb.RuntimeFilterSpec{Tag: 1}
+			if tc.expr && tc.name == "filter with a build expression only" {
+				spec.BuildExpr = &planpb.Expr{}
+			} else if tc.expr {
+				spec.Expr = &planpb.Expr{}
+			}
+			join := &planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_ANTI, IsRightJoin: tc.right,
+				NullAwareOuter: true, NullAwareList: true, RuntimeFilterBuildList: []*planpb.RuntimeFilterSpec{spec}}
+			builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{join}}}
+			builder.clearOuterFactUnderListFilter(0)
+			require.Equal(t, tc.keeps, join.NullAwareOuter)
+			require.True(t, join.NullAwareList, "the list fact stays")
+		})
+	}
+}

@@ -1053,16 +1053,6 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		hashBuild.sendRuntimeFilter(runtimeFilter, hashBuild.RuntimeFilterSpec, proc)
 		return nil
 	}
-	if hashBuild.NullAwareOuter && ctr.hashmapBuilder.HasNullKey {
-		// The outer build of a null-aware RIGHT ANTI join has a NULL key: such a row stays only when
-		// the list is empty, so the join must see whether the list has a row.
-		runtimeFilter := message.RuntimeFilterMessage{
-			Tag: hashBuild.RuntimeFilterSpec.Tag,
-			Typ: message.RuntimeFilter_PASS,
-		}
-		hashBuild.sendRuntimeFilter(runtimeFilter, hashBuild.RuntimeFilterSpec, proc)
-		return nil
-	}
 
 	var runtimeFilter message.RuntimeFilterMessage
 	runtimeFilter.Tag = hashBuild.RuntimeFilterSpec.Tag

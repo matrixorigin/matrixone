@@ -3380,11 +3380,8 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
 			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
 			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
-		// A null-aware ANTI join tracks NULL keys of its list build (the list
-		// has a NULL key) and of its outer build (the build then publishes
-		// PASS, so that the list's scan keeps its rows).
-		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly ||
-			arg.NullAwareList && !arg.IsRightJoin || arg.NullAwareOuter && arg.IsRightJoin
+		// A null-aware ANTI join tracks NULL keys of its list build.
+		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly || arg.NullAwareList && !arg.IsRightJoin
 		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
@@ -3476,8 +3473,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
-		ret.TrackNullKeys = arg.IsMark() ||
-			arg.NullAwareList && !arg.IsRightJoin || arg.NullAwareOuter && arg.IsRightJoin
+		ret.TrackNullKeys = arg.IsMark() || arg.NullAwareList && !arg.IsRightJoin
 		ret.NullAwareOuter = arg.NullAwareOuter && arg.IsRightJoin
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])
