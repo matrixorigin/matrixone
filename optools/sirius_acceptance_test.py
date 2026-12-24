@@ -49,11 +49,11 @@ def evidence():
                     {"oid": 23, "precision": 64, "scale": -1, "nullable": False}
                 ],
                 "observations": {
-                    "host_process": {"samples": 2},
-                    "go_heap": {"samples": 2},
+                    "host_process": {"samples": 2, "peak_bytes": 4096},
+                    "go_heap": {"samples": 2, "peak_bytes": 1024},
                     "cpu": {"value": 1.0},
                     "gpu_residency": (
-                        {"samples": 2}
+                        {"samples": 2, "peak_bytes": 512}
                         if spec["backend"] == "embedded"
                         else {"status": "N/A"}
                     ),
@@ -460,7 +460,56 @@ class AcceptanceTest(unittest.TestCase):
             **next_pool["begin"],
         }
         acceptance.validate(*inputs)
+
+        # Even an identical idle snapshot from a different worker or a later
+        # query in this worker cannot establish cleanup at the next admission.
+        other = next(row for row in inputs[3] if row["backend"] == "embedded")
+        for unrelated in (other, rows[2]):
+            with self.subTest(query=unrelated["query_id"]), patch.dict(
+                unrelated["native_pools"], window=2
+            ), patch.dict(
+                unrelated["native_pools"]["pools"][1], begin=dict(next_pool["begin"])
+            ), patch.dict(pool["after_close"], query_id=unrelated["query_id"]):
+                with self.assertRaisesRegex(campaign.CampaignError, "retains"):
+                    acceptance.validate(*inputs)
+
         next_pool["begin"]["allocated_bytes"] = 768
+        with self.assertRaisesRegex(campaign.CampaignError, "retains"):
+            acceptance.validate(*inputs)
+
+    def test_native_pool_snapshot_belongs_to_the_recorded_query(self):
+        inputs = evidence()
+        for records in (inputs[1], inputs[3]):
+            first, second = [row for row in records if row["backend"] == "embedded"][:2]
+            with self.subTest(query=second["query_id"]), patch.dict(second["native_pools"]) as pools:
+                pools["public_query_id"] = first["query_id"]
+                with self.assertRaisesRegex(campaign.CampaignError, "native pool"):
+                    acceptance.validate(*inputs)
+                del pools["public_query_id"]
+                with self.assertRaisesRegex(campaign.CampaignError, "native pool"):
+                    acceptance.validate(*inputs)
+
+    def test_terminal_timing_query_requires_direct_cleanup(self):
+        inputs = evidence()
+        timing_rows = [row for row in inputs[1] if row["backend"] == "embedded"]
+        last = timing_rows[-1]
+        unrelated = next(
+            row for row in inputs[3]
+            if row["backend"] == "embedded"
+            and row["scale_factor"] == last["scale_factor"]
+            and row["streams"] == last["streams"]
+        )
+        pool = last["native_pools"]["pools"][1]
+        idle = {"allocated_bytes": 0, "reserved_bytes": 0, "lifetime_peak_bytes": 1024}
+        last["native_pools"]["window"] = unrelated["native_pools"]["window"] - 1
+        unrelated["native_pools"]["pools"][1]["begin"] = dict(idle)
+        pool["end"]["allocated_bytes"] = 768
+        pool["after_close"] = {
+            "source": "next-query-window-begin",
+            "query_id": unrelated["query_id"],
+            "window": unrelated["native_pools"]["window"],
+            **idle,
+        }
         with self.assertRaisesRegex(campaign.CampaignError, "retains"):
             acceptance.validate(*inputs)
 
@@ -496,6 +545,29 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(
             ["required-CI", "reviewer-approval"], result["remaining_gates"]
         )
+
+    def test_process_measurements_must_be_observed(self):
+        inputs = evidence()
+        timing = next(row for row in inputs[1] if row["backend"] == "native")
+        resource = next(row for row in inputs[3] if row["backend"] == "embedded")
+        timing["observations"]["cpu"]["value"] = 0
+        resource["observations"]["go_heap"]["peak_bytes"] = 0
+        self.assertTrue(acceptance.validate(*inputs)["local_acceptance_complete"])
+        for row, metric, reading in (
+            (timing, "host_process", {}),
+            (resource, "go_heap", {"samples": 0, "peak_bytes": 42}),
+            (timing, "go_heap", {"samples": 1}),
+            (resource, "host_process", {"samples": True, "peak_bytes": 42}),
+            (resource, "gpu_residency", {"samples": 1, "peak_bytes": 0}),
+            (timing, "cpu", {}),
+            (resource, "cpu", {"value": False}),
+            (timing, "cpu", {"value": float("inf")}),
+            (resource, "cpu", {"status": "N/A", "value": 0}),
+        ):
+            with self.subTest(metric=metric, reading=reading), patch.dict(
+                row["observations"], {metric: reading}
+            ), self.assertRaises(campaign.CampaignError):
+                acceptance.validate(*inputs)
 
     def test_required_evidence_cannot_be_removed_or_misattributed(self):
         mutations = [

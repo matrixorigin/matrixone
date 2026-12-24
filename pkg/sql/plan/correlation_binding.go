@@ -530,6 +530,9 @@ func (builder *QueryBuilder) createDependentQuery() (*Query, error) {
 		}
 	}
 	builder.sinkColRef = sinkColRef
+	if err := builder.remapRecursiveDedupKeys(sinkColRef); err != nil {
+		return nil, err
+	}
 	for id := range builder.positionalSinkScans {
 		n := q.Nodes[id]
 		if n.NodeType != plan.Node_SINK_SCAN || len(n.SourceStep) == 0 {
@@ -990,20 +993,37 @@ func (builder *QueryBuilder) assignCorrelationStages() error {
 // shape does not decide lexical visibility; ownership does. The immediate FROM
 // siblings remain unavailable, and removing this transparent query boundary
 // forwards exactly one lexical level.
+//
+// A subquery can still be nested in the relation, such as an EXISTS whose
+// lowering waits for the enclosing query block. Its references count the
+// subquery levels too: at nesting n, a reference of depth d leaves the
+// relation when d > n and then names the scope a direct reference of depth
+// d-n would name. Deeper references stay inside the relation.
 func (builder *QueryBuilder) normalizeDependentDerivedTable(root int32, ctx *BindContext) error {
-	refs := make(map[*plan.CorrColRef]struct{})
-	pending := []int32{root}
+	type relationNode struct {
+		id      int32
+		nesting int32
+	}
+	refs := make(map[*plan.CorrColRef]int32)
+	pending := []relationNode{{id: root}}
 	seen := make(map[int32]bool)
 	for len(pending) > 0 {
-		id := pending[len(pending)-1]
+		current := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if seen[id] {
+		if seen[current.id] {
 			continue
 		}
-		seen[id] = true
-		n := builder.qry.Nodes[id]
+		seen[current.id] = true
+		if current.id < 0 || int(current.id) >= len(builder.qry.Nodes) || builder.qry.Nodes[current.id] == nil {
+			return moerr.NewInternalErrorf(builder.GetContext(), "derived relation has no node %d", current.id)
+		}
+		n := builder.qry.Nodes[current.id]
 		if err := plan.VisitExpressionsInOwner(n, func(e *plan.Expr) error {
 			return plan.VisitExprTree(e, func(e *plan.Expr) error {
+				if sub := e.GetSub(); sub != nil {
+					pending = append(pending, relationNode{id: sub.NodeId, nesting: current.nesting + 1})
+					return nil
+				}
 				corr := e.GetCorr()
 				if corr == nil {
 					return nil
@@ -1011,32 +1031,31 @@ func (builder *QueryBuilder) normalizeDependentDerivedTable(root int32, ctx *Bin
 				if _, same := ctx.bindingByTag[corr.RelPos]; same {
 					return moerr.NewNYI(builder.GetContext(), "correlated subquery in FROM clause")
 				}
-				found := false
-				for ancestor := ctx.parent; ancestor != nil; ancestor = ancestor.parent {
-					if _, ok := ancestor.bindingByTag[corr.RelPos]; ok {
-						found = true
-						break
-					}
+				found := ancestorOwnsCorrelation(ctx, corr)
+				if !found && current.nesting > 0 && corr.Depth <= current.nesting {
+					return nil // bound inside the relation
 				}
-				if !found || corr.Depth < 1 {
+				if !found || corr.Depth-current.nesting < 1 {
 					return moerr.NewNYI(builder.GetContext(), "correlated subquery in FROM clause")
 				}
-				refs[corr] = struct{}{}
+				refs[corr] = current.nesting
 				return nil
 			})
 		}); err != nil {
 			return err
 		}
-		pending = append(pending, n.Children...)
+		for _, child := range n.Children {
+			pending = append(pending, relationNode{id: child, nesting: current.nesting})
+		}
 		for _, step := range n.SourceStep {
-			pending = append(pending, builder.qry.Steps[step])
+			pending = append(pending, relationNode{id: builder.qry.Steps[step], nesting: current.nesting})
 		}
 	}
 	if len(refs) == 0 {
 		return moerr.NewInternalError(builder.GetContext(), "derived correlation has no capture")
 	}
-	for corr := range refs {
-		if ctx.binder != nil && corr.Depth > 1 {
+	for corr, nesting := range refs {
+		if ctx.binder != nil && corr.Depth-nesting > 1 {
 			corr.Depth--
 		}
 	}
@@ -1048,23 +1067,67 @@ func (builder *QueryBuilder) normalizeDependentDerivedTable(root int32, ctx *Bin
 	return nil
 }
 
+// ancestorOwnsCorrelation reports whether a context above ctx binds the
+// reference: a FROM binding, or a grouping, aggregate or output column of its
+// query block (an outer GROUP BY key binds to the group tag).
+func ancestorOwnsCorrelation(ctx *BindContext, corr *plan.CorrColRef) bool {
+	for ancestor := ctx.parent; ancestor != nil; ancestor = ancestor.parent {
+		if _, ok := ancestor.bindingByTag[corr.RelPos]; ok {
+			return true
+		}
+		if corr.RelPos > 0 && (corr.RelPos == ancestor.groupTag || corr.RelPos == ancestor.aggregateTag ||
+			corr.RelPos == ancestor.projectTag || corr.RelPos == ancestor.resultTag) {
+			return true
+		}
+	}
+	return false
+}
+
 func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Expr, error) {
+	return builder.bindGuardedSubqueries(e, true, nil)
+}
+
+// Bind subqueries in conditionally demanded expressions as dependent calls.
+// With guarded=false, the expression itself is demanded, but a later argument
+// of a short-circuit function may still be skipped.
+// A memo preserves the shared first operand of a lowered IFNULL when binding
+// an omitted UDF argument; its condition and result arm use the same value.
+func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, memo map[int32]*plan.Expr) (bound *plan.Expr, err error) {
 	if e == nil {
 		return nil, nil
 	}
+	if memo != nil && e.AuxId < 0 {
+		id := e.AuxId
+		if previous, ok := memo[id]; ok {
+			return DeepCopyExpr(previous), nil
+		}
+		defer func() {
+			if err == nil {
+				bound.AuxId = id
+				memo[id] = DeepCopyExpr(bound)
+			}
+		}()
+	}
 	if sub := e.GetSub(); sub != nil {
 		if sub.Child != nil {
-			var err error
-			sub.Child, err = builder.bindDependentJoinCondition(sub.Child)
+			sub.Child, err = builder.bindGuardedSubqueries(sub.Child, guarded, memo)
 			if err != nil {
 				return nil, err
 			}
 		}
-		return builder.bindDependentSubquery(sub)
+		if guarded {
+			bound, err = builder.bindDependentSubquery(sub)
+			if err == nil && memo != nil {
+				bound.PreparedNumeric = copyPreparedNumericMetadata(e.PreparedNumeric)
+			}
+			return bound, err
+		}
+		return e, nil
 	}
 	if f := e.GetF(); f != nil {
 		for i, arg := range f.Args {
-			next, err := builder.bindDependentJoinCondition(arg)
+			childGuarded := guarded || i > 0 && conditionallyEvaluatesScalarArgument(f.Func)
+			next, err := builder.bindGuardedSubqueries(arg, childGuarded, memo)
 			if err != nil {
 				return nil, err
 			}
@@ -1073,7 +1136,7 @@ func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Exp
 	}
 	if list := e.GetList(); list != nil {
 		for i, arg := range list.List {
-			next, err := builder.bindDependentJoinCondition(arg)
+			next, err := builder.bindGuardedSubqueries(arg, guarded, memo)
 			if err != nil {
 				return nil, err
 			}

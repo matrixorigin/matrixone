@@ -355,11 +355,12 @@ func (rm *RoutineManager) Created(rs *Conn) error {
 
 	// With proxy module enabled, we try to update salt value and label info from proxy.
 	if rm.pu.SV.ProxyEnabled {
-		pro.receiveExtraInfo(rs)
+		err = pro.receiveExtraInfo(rs)
 	}
+	// Register even on preface errors so Conn.Close releases the routine.
 	rm.setRoutine(rs, pro.connectionID, routine)
 	ses.UpdateDebugString()
-	return nil
+	return err
 }
 
 /*

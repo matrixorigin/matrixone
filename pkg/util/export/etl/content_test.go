@@ -246,3 +246,20 @@ func TestSQLFlusher_EscapesInlineData(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSQLFlusherStatementFence(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	stubs := gostub.Stub(&db_holder.GetOrInitDBConn, func(bool, bool) (*sql.DB, error) { return db, nil })
+	defer stubs.Reset()
+	row := "first,,,,42,,,,,,,,,2026-01-01 12:00:00.000000,,,Success\n"
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT mo_ctl").WillReturnRows(sqlmock.NewRows([]string{"lock"}).AddRow("OK"))
+	mock.ExpectExec("LOAD DATA INLINE").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	f := NewSQLFlusher(&table.Table{Database: "system", Table: "statement_info"})
+	_, err = f.FlushBuffer(bytes.NewBufferString(row))
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

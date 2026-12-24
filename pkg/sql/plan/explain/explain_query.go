@@ -62,6 +62,7 @@ const (
 	Label_Sink_Scan                 = "Sink scan"
 	Label_Recursive_SCAN            = "Recursive scan"
 	Label_Recursive_CTE             = "CTE scan"
+	Label_Recursive_Dedup_Key       = "Dedup key"
 	Label_Lock_Op                   = "Lock op"
 	Label_Row_Number                = "Number of rows"
 	Label_Offset                    = "Offset"
@@ -692,6 +693,9 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 				msg += fmt.Sprintf("Plan %v", s)
 			}
 			settings.buffer.PushNewLine(msg, false, settings.level)
+			if keys := recursiveDedupKeyColumns(nodedescImpl.Node); len(keys) > 0 {
+				settings.buffer.PushNewLine("Dedup Key: "+strings.Join(keys, ", "), false, settings.level)
+			}
 		}
 
 		// Process verbose optioan information , "Output:"

@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -995,73 +994,6 @@ func newWorkspaceDeleteBatch(t *testing.T, rows []types.Rowid) *batch.Batch {
 	return delBat
 }
 
-// TestLocalDisttaeDataSource_getBlockZMs_ColumnLookup tests the column lookup logic
-// that fixes the bug where ColPos in JOIN scenarios points to projection list position
-// instead of table column position.
-func TestLocalDisttaeDataSource_getBlockZMs_ColumnLookup(t *testing.T) {
-	// This test focuses on testing the column lookup logic without requiring actual block data.
-	// We test that the function correctly finds columns by name even when ColPos is wrong.
-
-	tableDef := &plan.TableDef{
-		Cols: []*plan.ColDef{
-			{Name: "id", Typ: plan.Type{Id: int32(types.T_int64)}, Seqnum: 0},
-			{Name: "remark", Typ: plan.Type{Id: int32(types.T_varchar)}, Seqnum: 8},      // Position 8: VARCHAR
-			{Name: "created_at", Typ: plan.Type{Id: int32(types.T_datetime)}, Seqnum: 9}, // Position 9: DATETIME
-		},
-		Name2ColIndex: map[string]int32{
-			"id":         0, // Index in Cols array
-			"remark":     1, // Index in Cols array
-			"created_at": 2, // Index in Cols array
-		},
-	}
-
-	// Test case 1: Find column by qualified name "table.column"
-	orderByCol := &plan.ColRef{
-		Name:   "table.created_at",
-		ColPos: 8, // Wrong ColPos (points to remark in projection list)
-	}
-	orderByColName := "table.created_at"
-	if idx := strings.LastIndex(strings.ToLower(orderByColName), "."); idx >= 0 {
-		orderByColName = orderByColName[idx+1:]
-	}
-	require.Equal(t, "created_at", orderByColName, "Should extract column name from qualified name")
-
-	var orderByColIDX int = -1
-	if tableDef.Name2ColIndex != nil {
-		if colIdx, ok := tableDef.Name2ColIndex[orderByColName]; ok {
-			orderByColIDX = int(tableDef.Cols[colIdx].Seqnum)
-		}
-	}
-	require.Equal(t, 9, orderByColIDX, "Should find created_at (seqnum 9) by name, not remark (seqnum 8)")
-
-	// Test case 2: Find column by simple name
-	orderByColName = "created_at"
-	orderByColIDX = -1
-	if tableDef.Name2ColIndex != nil {
-		if colIdx, ok := tableDef.Name2ColIndex[orderByColName]; ok {
-			orderByColIDX = int(tableDef.Cols[colIdx].Seqnum)
-		}
-	}
-	require.Equal(t, 9, orderByColIDX, "Should find created_at by simple name")
-
-	// Test case 3: Fallback to ColPos when name lookup fails
-	orderByColName = "nonexistent_column"
-	orderByCol.ColPos = 1 // Valid ColPos pointing to remark (index 1 in Cols array)
-	orderByColIDX = -1
-	if tableDef.Name2ColIndex != nil {
-		if colIdx, ok := tableDef.Name2ColIndex[orderByColName]; ok {
-			orderByColIDX = int(tableDef.Cols[colIdx].Seqnum)
-		}
-	}
-	// Fallback to ColPos
-	if orderByColIDX == -1 {
-		if int(orderByCol.ColPos) < len(tableDef.Cols) {
-			orderByColIDX = int(tableDef.Cols[int(orderByCol.ColPos)].Seqnum)
-		}
-	}
-	require.Equal(t, 8, orderByColIDX, "Should fallback to ColPos 1 (remark, seqnum 8) when name lookup fails")
-}
-
 // TestLocalDisttaeDataSource_getBlockZMs tests the fix for the bug where
 // ColPos in JOIN scenarios points to projection list position instead of table column position.
 // This test verifies that getBlockZMs correctly finds columns by name.
@@ -1156,19 +1088,13 @@ func TestLocalDisttaeDataSource_getBlockZMs(t *testing.T) {
 	_, _, err = ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
-	// Test case 3: Test fallback to ColPos when name lookup fails
+	// Test case 3: A name that is not resolved is not an error. See
+	// TestLocalOrderedScanFindsDottedNames for the zone maps of this case.
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "nonexistent_column"
-	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 9 // Valid ColPos as fallback (points to created_at)
 	_, _, err = ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
-	// Test case 4: Report a plan error when both name lookup and ColPos fail
-	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "nonexistent_column"
-	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 999 // Invalid ColPos
-	_, _, err = ls.getBlockZMs(ctx)
-	require.ErrorContains(t, err, "cannot find column for ORDER BY")
-
-	// Test case 5: Test with Name2ColIndex (O(1) lookup)
+	// Test case 4: Test with Name2ColIndex (O(1) lookup)
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "created_at"
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 8 // Wrong ColPos
 	_, _, err = ls.getBlockZMs(ctx)
@@ -1336,13 +1262,19 @@ func (ls *prefetchTestLockService) GetConfig() lockservice.Config {
 
 type columnPrefetchFS struct {
 	fileservice.FileService
-	reads atomic.Int32
-	mu    sync.Mutex
-	reqs  []fileservice.ObjectPrefetch
+	reads    atomic.Int32
+	mu       sync.Mutex
+	reqs     []fileservice.ObjectPrefetch
+	readVecs []fileservice.IOVector
 }
 
 func (fs *columnPrefetchFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
 	defer fs.reads.Add(1)
+	cp := *vec
+	cp.Entries = slices.Clone(vec.Entries)
+	fs.mu.Lock()
+	fs.readVecs = append(fs.readVecs, cp)
+	fs.mu.Unlock()
 	return fs.FileService.Read(ctx, vec)
 }
 
@@ -1357,6 +1289,12 @@ func (fs *columnPrefetchFS) requests() []fileservice.ObjectPrefetch {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return slices.Clone(fs.reqs)
+}
+
+func (fs *columnPrefetchFS) recordedReads() []fileservice.IOVector {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.readVecs)
 }
 
 // waitPrefetchesAhead waits for the metadata read of the prefetch ahead of ls, then ends
@@ -1578,6 +1516,59 @@ func TestOrderedLocalScanSkipsColumnPrefetch(t *testing.T) {
 			require.Equal(t, engine.Persisted, state)
 			require.NotNil(t, block)
 			require.Empty(t, fs.requests(), "an ordered scan should issue zero column prefetches")
+		})
+	}
+}
+
+func TestSingleBlockLocalScanSkipsColumnPrefetch(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		blocks         int
+		setSingleBlock bool
+		singleBlock    bool
+		shared         bool
+		wantPrefetch   bool
+	}{
+		{name: "single_block_opt_in_skips", blocks: 1, setSingleBlock: true, singleBlock: true, wantPrefetch: false},
+		{name: "single_block_default_fails_closed", blocks: 1, setSingleBlock: false, wantPrefetch: true},
+		{name: "two_blocks_prefetches", blocks: 2, setSingleBlock: false, wantPrefetch: true},
+		{name: "single_block_shared_queue_skips", blocks: 1, setSingleBlock: true, singleBlock: true, shared: true, wantPrefetch: false},
+		{name: "multi_scan_shared_queue_one_block_shard_prefetches", blocks: 1, setSingleBlock: true, singleBlock: false, shared: true, wantPrefetch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ls, fs, stats := newColumnPrefetchSource(t, true)
+			defer ls.Close()
+			ls.rangeSlice = ls.rangeSlice.Slice(0, tc.blocks)
+			ls.table = &txnTable{db: &txnDatabase{}}
+			if tc.setSingleBlock {
+				ls.SetSingleBlockScan(tc.singleBlock)
+			}
+			ls.SetOrderBy(nil)
+			if tc.shared {
+				s := newSharedBlocks(1)
+				s.attach(0, ls)
+			}
+			ctx := fileservice.WithFileServicePolicy(context.Background(), fileservice.SkipFullFilePreloads|fileservice.ColumnPrefetch)
+			if !tc.shared {
+				ls.batchPrefetch(ctx, []uint16{0})
+			}
+			blk, state, err := ls.Next(ctx, []string{"key"}, nil, []uint16{0}, 0, &readutil.MemPKFilter{}, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, engine.Persisted, state)
+			require.NotNil(t, blk)
+			if tc.wantPrefetch {
+				require.True(t, ls.rc.prefetch.InitializedForTest())
+				require.Eventually(t, func() bool { return len(fs.requests()) == 2 }, 10*time.Second, time.Millisecond,
+					"both ahead and reach column prefetches must fire")
+				for _, req := range fs.requests() {
+					require.Equal(t, stats.ObjectName().String(), req.FilePath)
+					require.Len(t, req.Ranges, 1)
+				}
+				return
+			}
+			// Assert before Close() so cancellation of async work cannot hide an accidental ahead prefetch.
+			require.False(t, ls.rc.prefetch.InitializedForTest(), "confirmed single-block scan must never initialize prefetch state")
+			require.Empty(t, fs.requests())
 		})
 	}
 }

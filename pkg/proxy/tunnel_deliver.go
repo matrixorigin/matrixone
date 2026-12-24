@@ -15,6 +15,8 @@
 package proxy
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
@@ -24,6 +26,7 @@ import (
 // A request identifies the source seen by its producer. Rebalance requests
 // also carry the registration sequence to distinguish reconnections to it.
 type transferRequest struct {
+	move     *loadMove
 	tunnel   *tunnel
 	source   string
 	sequence uint64
@@ -48,46 +51,62 @@ func newTunnelDeliver(queue chan<- transferRequest, logger *log.MOLogger, cm *co
 
 // deliver validates the source and claims the transfer under one tunnel lock.
 // A busy tunnel can be reconsidered without waiting on its data path.
-func (d *tunnelDeliver) deliver(request transferRequest) {
+func (d *tunnelDeliver) deliver(request transferRequest) bool {
 	t := request.tunnel
 	if t == nil || !t.mu.TryLock() {
-		return
+		return false
 	}
 	defer t.mu.Unlock()
 	if t.mu.closed {
-		return
+		return false
 	}
 	if !t.mu.started {
 		d.logger.DebugEvent(eventTunnelTransferSkippedNotStarted)
-		return
+		return false
 	}
 	if t.mu.inTransfer {
 		d.logger.DebugEventLazy(eventTunnelTransferSkippedInProgress, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID())}
 		})
-		return
+		return false
 	}
 	if t.mu.sc == nil {
-		return
+		return false
 	}
 	source := t.mu.sc.GetCNServer()
 	if source == nil || source.uuid != request.source {
-		return
+		return false
 	}
 	// A re-registration on the same CN also invalidates a rebalance selection.
 	// This lock order matches replacement closing its old backend.
 	if request.typ != transferByScaling &&
 		!d.connManager.hasRegistration(source.hash, source.uuid, t, request.sequence) {
-		return
+		return false
 	}
 
+	if plan := request.move; plan != nil {
+		if t.hasTransferIntent() || time.Now().Before(t.nextMove) {
+			return false
+		}
+		if plan.active {
+			t.activeMove.Store(plan)
+			t.nextMove = plan.cooldown
+			return true
+		}
+	}
+	t.activeMove.Store(nil)
 	t.mu.inTransfer = true
 	select {
 	case d.queue <- request:
+		if request.move != nil {
+			t.nextMove = request.move.cooldown
+		}
+		return true
 	default:
 		t.mu.inTransfer = false
 		d.logger.WarnEventLazy(eventProxyRebalanceQueueFull, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID()), zap.Int("queue-capacity", cap(d.queue))}
 		})
 	}
+	return false
 }

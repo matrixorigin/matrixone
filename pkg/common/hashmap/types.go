@@ -120,6 +120,7 @@ type InsertPlan struct {
 	epoch     uint64
 	ready     bool
 	complete  bool
+	tagged    bool // keyOffs stores the NULL mask for each row
 	direct    bool // a direct-index plan: slots hold the keys
 	strOwner  *transactionalStrIterator
 	intOwner  *transactionalIntIterator
@@ -166,6 +167,7 @@ func (p *InsertPlan) reset() {
 	p.ready = false
 	p.complete = false
 	p.direct = false
+	p.tagged = false
 	p.strOwner = nil
 	p.intOwner = nil
 }
@@ -233,6 +235,7 @@ type strHashmapIterator struct {
 	zValues       []int64
 	nonMatching   []bool
 	strHashStates [][3]uint64
+	lookups       hashtable.FilteredLookups
 }
 
 type intHashMapIterator struct {

@@ -231,11 +231,7 @@ func (tbl *txnTable) AnalyzeTable(
 	}
 	// At most one column pass owns a reservation. Release on all returns.
 	var held *process.ExecutionTransientMemoryReservation
-	defer func() {
-		if held != nil {
-			held.Release()
-		}
-	}()
+	defer func() { held.Release() }()
 	for first := 0; first < len(columns); first += columnsPerPass {
 		last := min(first+columnsPerPass, len(columns))
 		states := make([]analyzeColumnState, last-first)
@@ -259,7 +255,7 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		workers, sessionDOP := 1, -1
 		scanCPU := min(system.GoMaxProcs(), runtime.GOMAXPROCS(0))
-		if stmt != nil && stmt.Base != nil && len(states) == 1 && analyzeParallelFixedType(states[0].typ.Oid) && !request.FullScan && request.MaxDistinctValues >= analyzestats.SampleSketchCapacity {
+		if stmt != nil && stmt.Base != nil && len(states) == 1 && analyzeParallelBatchBytes(states[0].typ) > 0 && !request.FullScan && request.MaxDistinctValues >= analyzestats.SampleSketchCapacity {
 			if resolve := stmt.GetResolveVariableFunc(); resolve != nil {
 				v, e := resolve("max_dop", true, false)
 				if e != nil {
@@ -278,7 +274,7 @@ func (tbl *txnTable) AnalyzeTable(
 				if blockCount > 0 && selected[0].block.IsMemBlk() {
 					blockCount--
 				}
-				workers, held, e = admitAnalyzeWorkers(ctx, scanCPU, sessionDOP, blockCount, reserve, &memo)
+				workers, held, e = admitAnalyzeColumn(ctx, states[0].typ, scanCPU, sessionDOP, blockCount, reserve, &memo)
 				if e != nil {
 					return nil, e
 				}
@@ -286,9 +282,9 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		var passRows, passBytes uint64
 		if workers > 1 {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows, held)
 		} else {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
+			passRows, passBytes, _, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil, false)
 		}
 		if err != nil {
 			return nil, err
@@ -323,10 +319,8 @@ func (tbl *txnTable) AnalyzeTable(
 				domains = append(domains, analyzeIntegerDomain{state.name, uint16(columns[first+i].Seqnum), state.zoneMap})
 			}
 		}
-		if held != nil {
-			held.Release()
-			held = nil
-		}
+		held.Release()
+		held = nil
 	}
 	if len(domains) > 0 {
 		fs, fsErr := fileservice.Get[fileservice.FileService](proc.Base.FileService, defines.SharedFileServiceName)
@@ -373,10 +367,28 @@ func analyzeScanReadContext(ctx context.Context, tableDef *plan.TableDef, column
 // row witness set and overlapping old/new backing storage during growth.
 const analyzeSketchCharge = 4 << 20
 
-// Keep admission limited to tested fixed-width readers. In particular, do
-// not let IsDecimal expand this path to DECIMAL128/256 or affect NDV bounds.
-func analyzeParallelFixedType(t types.T) bool {
-	return t.IsInteger() || t == types.T_decimal64
+const analyzeFixedBatchBytes = 512 << 10
+
+// Wider strings are scanned serially: 8 workers would hold up to 8 blocks.
+const analyzeParallelMaxChars = 1024
+
+// analyzeParallelBatchBytes bounds the memory of one worker's reader batch, or
+// returns 0 for a type that is scanned serially. Strings need a declared width:
+// without one, a single block has no useful bound.
+func analyzeParallelBatchBytes(t types.Type) uint64 {
+	const minimum = analyzeFixedBatchBytes
+	// typeswitch:partial wider decimals and all other types are scanned serially
+	switch {
+	case t.Oid.IsInteger(), t.Oid == types.T_decimal64, t.Oid.IsDateRelate():
+		return minimum
+	case t.Oid == types.T_char || t.Oid == types.T_varchar:
+		if t.Width <= 0 || t.Width > analyzeParallelMaxChars {
+			return 0
+		}
+		const nulls = objectio.BlockMaxRows / 8
+		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width+types.RowidSize)+nulls)
+	}
+	return 0
 }
 
 type analyzeMemoryAdmission func(uint64) (*process.ExecutionTransientMemoryReservation, error)
@@ -410,7 +422,21 @@ func (c *analyzeDecisionCache) release() {
 	c.held = nil
 }
 
-func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
+// analyzeNeedsReservation reports whether even one worker needs a reservation.
+func analyzeNeedsReservation(typ types.Type) bool {
+	return typ.Oid.IsInteger() || typ.Oid == types.T_decimal64
+}
+
+// admitAnalyzeColumn picks the number of workers for a column and halves it
+// until their memory is admitted. Only integers and DECIMAL64 need a reservation
+// to be scanned at all. Every other type may fall back to one worker without one,
+// and keeps the row decisions that later columns use. Several workers then also
+// reserve their batches: a batch of strings can take 33 MiB, and concurrent
+// statements must not count on the same free memory. That is one request, because
+// holding a part of a refused attempt could make another statement fail.
+func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
+	required := analyzeNeedsReservation(typ)
+	batch := analyzeParallelBatchBytes(typ)
 	n := max(1, min(cpu, 8, blocks/16))
 	if dop > 0 {
 		n = min(n, dop)
@@ -419,26 +445,33 @@ func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, reserve anal
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
+		if !required && n == 1 {
+			return 1, nil, nil
+		}
 		states := n
 		if n > 1 {
 			states++
 		} // coordinator merges while workers' sketches are live
-		r, err := reserve(uint64(states) * analyzeSketchCharge)
-		if err == nil {
+		charge := uint64(states) * analyzeSketchCharge
+		if !required {
+			charge += uint64(n) * batch
+		}
+		r, err := reserve(charge)
+		if err == nil && required {
 			// Probe headroom for reader batches without holding a second charge
 			// against the same buffers during execution. This isn't a hard RSS cap.
 			var headroom *process.ExecutionTransientMemoryReservation
-			headroom, err = reserve(uint64(n) * 512 << 10)
-			if err == nil {
-				headroom.Release()
-				return n, r, nil
-			}
-			r.Release()
+			headroom, err = reserve(uint64(n) * batch)
+			headroom.Release()
 		}
+		if err == nil {
+			return n, r, nil
+		}
+		r.Release()
 		if !errors.Is(err, process.ErrExecutionResourceAdmission) {
 			return 0, nil, err
 		}
-		if memo.held != nil {
+		if required && memo.held != nil {
 			memo.release() // Retry the same scan without an optional cache.
 			continue
 		}
@@ -694,12 +727,14 @@ func selectAnalyzeRanges(
 
 // Only disjoint persisted ranges run concurrently; the coordinator owns
 // the memory range and merges partial columns only after all readers finish.
-func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *process.Process, data engine.RelData, selected []analyzeSelectedRange, states []analyzeColumnState, seed [32]byte, n int, decisions []analyzeRowDecisions) (uint64, uint64, error) {
+// A worker that cannot allocate a batch stops at that block. The coordinator
+// then reads the blocks that are left, one at a time.
+func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *process.Process, data engine.RelData, selected []analyzeSelectedRange, states []analyzeColumnState, seed [32]byte, n int, decisions []analyzeRowDecisions, held *process.ExecutionTransientMemoryReservation) (uint64, uint64, error) {
 	var rows, bytes uint64
 	var err error
 	first := 0
 	if selected[0].block.IsMemBlk() {
-		rows, bytes, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(0, 1), selected[:1], states, seed, nil, nil)
+		rows, bytes, _, err = tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(0, 1), selected[:1], states, seed, nil, nil, false)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -708,7 +743,12 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 	type part struct {
 		s           []analyzeColumnState
 		rows, bytes uint64
+		next, hi    int // blocks not read yet
 	}
+	// Dates and strings can be scanned by one worker without a reservation, so
+	// they survive a failed allocation, and start every block with an empty batch
+	// to stay within their reservation. Integers and DECIMAL64 return the error.
+	optional := !analyzeNeedsReservation(states[0].typ)
 	parts := make([]part, n)
 	var builds sync.Mutex
 	g, child := errgroup.WithContext(ctx)
@@ -721,18 +761,26 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		p := &parts[i]
 		typ := states[0].typ
 		p.s = []analyzeColumnState{{name: states[0].name, seqnum: states[0].seqnum, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
+		if d := states[0].distribution; d != nil {
+			p.s[0].distribution = d.NewPart()
+		}
 		shard := data.DataSlice(lo, hi)
 		memo := analyzeDecisionShard(decisions, lo, hi)
 		g.Go(func() error {
 			var e error
-			p.rows, p.bytes, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds)
+			var done int
+			p.rows, p.bytes, done, e = tbl.scanAnalyzeColumnGroup(child, proc, shard, selected[lo:hi], p.s, seed, memo, &builds, optional)
+			p.next, p.hi = lo+done, hi
+			if optional && done >= 0 && moerr.IsMoErrCode(e, moerr.ErrMPoolCapacity) {
+				return nil
+			}
 			return e
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return 0, 0, err
 	}
-	for _, p := range parts {
+	for i, p := range parts {
 		if p.s == nil {
 			continue
 		}
@@ -740,15 +788,47 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		if err := states[0].ndv.Merge(s.ndv); err != nil {
 			return 0, 0, err
 		}
+		if d := states[0].distribution; d != nil {
+			if err := d.Merge(s.distribution); err != nil {
+				return 0, 0, err
+			}
+		}
 		rows += p.rows
 		bytes += p.bytes
 		states[0].sampleNulls += s.sampleNulls
 		states[0].sampleBytes += s.sampleBytes
 		index.MergeZM(states[0].zoneMap, s.zoneMap)
+		parts[i].s = nil
+	}
+	for _, p := range parts {
+		if p.next == p.hi {
+			continue
+		}
+		held.Release() // one worker scans the rest without a reservation
+		logutil.Warn("manual-analyze-parallel-scan-out-of-memory",
+			zap.String("table", tbl.tableName),
+			zap.String("column", states[0].name),
+			zap.Int("workers", n),
+			zap.Int("blocks-left", p.hi-p.next))
+		r, b, _, err := tbl.scanAnalyzeColumnGroup(ctx, proc, data.DataSlice(p.next, p.hi), selected[p.next:p.hi], states, seed, analyzeDecisionShard(decisions, p.next, p.hi), nil, true)
+		if err != nil {
+			return 0, 0, err
+		}
+		rows += r
+		bytes += b
 	}
 	return rows, bytes, nil
 }
 
+// scanAnalyzeColumnGroup adds the selected blocks to states. A stored block
+// arrives in one batch, so an error on its first read leaves nothing of it in
+// states: done is then the number of blocks that are completely counted, and
+// the caller may continue from there. After any other error done is -1 and the
+// states are unusable.
+//
+// A buffer that is reused for a larger block becomes larger than needed, and
+// its old and new storage are live at the same time. With freeBlocks a batch
+// is freed before the next block, so the memory never depends on earlier ones.
 func (tbl *txnTable) scanAnalyzeColumnGroup(
 	ctx context.Context,
 	proc *process.Process,
@@ -758,7 +838,8 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 	seed [32]byte,
 	decisions []analyzeRowDecisions,
 	builds *sync.Mutex,
-) (retainedRows, readBytes uint64, err error) {
+	freeBlocks bool,
+) (retainedRows, readBytes uint64, done int, err error) {
 	hasDistribution := false
 	updateZM := make([]func([]byte), len(states))
 	attrs := make([]string, 0, len(states)+1)
@@ -780,6 +861,11 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 	policy := fileservice.GetFileServicePolicy(ctx)
 	prefetcher, canPrefetch := fs.(fileservice.ObjectPrefetcher)
 	canPrefetch = canPrefetch && policy.Any(fileservice.ExactRead) && policy.SkipsFullFilePreloads() && !policy.Any(fileservice.SkipDiskCache)
+	// Test a worker's read errors after it owns a real reader.
+	failBlock, failure := -1, error(nil)
+	if builds != nil {
+		failBlock, failure = analyzeInjectedFailure(tbl.tableName, len(selected))
+	}
 	for rangeIndex := range selected {
 		if canPrefetch && rangeIndex%readutil.BatchPrefetchSize == 0 {
 			prefetchAnalyzeBlocks(ctx, fs, prefetcher, &prefetch, selected[rangeIndex:min(rangeIndex+readutil.BatchPrefetchSize, len(selected))], states)
@@ -795,15 +881,8 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 			descriptor.incidenceThreshold,
 			descriptor.incidenceAll,
 		)
-		if incidence {
-			for i := range states {
-				if beginErr := states[i].ndv.BeginIncidenceBlock(); beginErr != nil {
-					return 0, 0, beginErr
-				}
-			}
-		}
 		if err := ctx.Err(); err != nil {
-			return 0, 0, err
+			return 0, 0, -1, err
 		}
 		if builds != nil {
 			builds.Lock()
@@ -823,32 +902,39 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 			builds.Unlock()
 		}
 		if buildErr != nil {
-			return 0, 0, buildErr
+			return retainedRows, readBytes, rangeIndex, buildErr
 		}
 		if len(readers) != 1 {
 			for _, opened := range readers {
 				_ = opened.Close()
 			}
-			return 0, 0, moerr.NewInternalErrorNoCtxf(
+			return 0, 0, -1, moerr.NewInternalErrorNoCtxf(
 				"ANALYZE expected one reader, got %d", len(readers))
 		}
 		reader := readers[0]
-		// Test the worker's read-error path after it owns a real reader.
-		// Poll only once per persisted shard, never on the per-row path.
-		failRead := false
-		if builds != nil && rangeIndex == 0 {
-			_, target, on := fault.TriggerFault("analyze_parallel_read_error")
-			failRead = on && target == tbl.tableName
+		if freeBlocks {
+			data.FreeColumns(proc.Mp())
 		}
-		for {
+		for first := true; ; first = false {
 			data.CleanOnlyData()
 			end, readErr := reader.Read(ctx, attrs, nil, proc.Mp(), data)
-			if failRead && readErr == nil {
-				readErr = moerr.NewInternalErrorNoCtx("injected parallel ANALYZE reader failure")
+			if rangeIndex == failBlock && readErr == nil {
+				readErr = failure
 			}
 			if readErr != nil {
 				_ = reader.Close()
-				return 0, 0, readErr
+				if first {
+					return retainedRows, readBytes, rangeIndex, readErr
+				}
+				return 0, 0, -1, readErr
+			}
+			if first && incidence {
+				for i := range states {
+					if beginErr := states[i].ndv.BeginIncidenceBlock(); beginErr != nil {
+						_ = reader.Close()
+						return 0, 0, -1, beginErr
+					}
+				}
 			}
 			if end {
 				break
@@ -856,7 +942,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 			if data.Size() > 0 {
 				if math.MaxUint64-readBytes < uint64(data.Size()) {
 					_ = reader.Close()
-					return 0, 0, moerr.NewInternalErrorNoCtx("ANALYZE sample byte counter overflow")
+					return 0, 0, -1, moerr.NewInternalErrorNoCtx("ANALYZE sample byte counter overflow")
 				}
 				readBytes += uint64(data.Size())
 			}
@@ -882,7 +968,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 					if retainRow && states[columnIndex].distribution != nil {
 						if sampleErr := states[columnIndex].distribution.Observe(distributionPriority, identity, raw, isNull); sampleErr != nil {
 							_ = reader.Close()
-							return 0, 0, sampleErr
+							return 0, 0, -1, sampleErr
 						}
 					}
 					if retainRow {
@@ -892,7 +978,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 						originWidth := analyzeValueWidth(states[columnIndex].typ, raw, isNull)
 						if math.MaxUint64-states[columnIndex].sampleBytes < originWidth {
 							_ = reader.Close()
-							return 0, 0, moerr.NewInternalErrorNoCtx("ANALYZE logical byte counter overflow")
+							return 0, 0, -1, moerr.NewInternalErrorNoCtx("ANALYZE logical byte counter overflow")
 						}
 						states[columnIndex].sampleBytes += originWidth
 					}
@@ -915,7 +1001,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 						if observeErr := states[columnIndex].ndv.ObserveIncidenceValue(valueHash); observeErr != nil &&
 							!errors.Is(observeErr, analyzestats.ErrAccumulatorLimit) {
 							_ = reader.Close()
-							return 0, 0, observeErr
+							return 0, 0, -1, observeErr
 						}
 					}
 					if retainRow || (descriptor.block.IsMemBlk() && states[columnIndex].typ.Oid.IsInteger()) {
@@ -925,25 +1011,39 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 						if observeErr := states[columnIndex].ndv.ObserveSampleValue(valueHash); observeErr != nil &&
 							!errors.Is(observeErr, analyzestats.ErrAccumulatorLimit) {
 							_ = reader.Close()
-							return 0, 0, observeErr
+							return 0, 0, -1, observeErr
 						}
 					}
 				}
 			}
 		}
 		if closeErr := reader.Close(); closeErr != nil {
-			return 0, 0, closeErr
+			return 0, 0, -1, closeErr
 		}
 		if incidence {
 			for i := range states {
 				if endErr := states[i].ndv.EndIncidenceBlock(); endErr != nil &&
 					!errors.Is(endErr, analyzestats.ErrAccumulatorLimit) {
-					return 0, 0, endErr
+					return 0, 0, -1, endErr
 				}
 			}
 		}
 	}
-	return retainedRows, readBytes, nil
+	return retainedRows, readBytes, len(selected), nil
+}
+
+// analyzeInjectedFailure returns the block at which a test wants a worker to
+// fail: 0 is a read error at its first block; 1, 2 and 3 are a failed
+// allocation at its first, middle and last block.
+func analyzeInjectedFailure(table string, blocks int) (int, error) {
+	kind, target, on := fault.TriggerFault("analyze_parallel_read_error")
+	if !on || target != table {
+		return -1, nil
+	}
+	if kind == 0 {
+		return 0, moerr.NewInternalErrorNoCtx("injected parallel ANALYZE reader failure")
+	}
+	return []int{0, blocks / 2, blocks - 1}[(kind-1)%3], moerr.NewMPoolCapacityNoCtxf("injected parallel ANALYZE allocation failure")
 }
 
 func analyzeValueWidth(typ types.Type, raw []byte, isNull bool) uint64 {
@@ -954,10 +1054,11 @@ func analyzeValueWidth(typ types.Type, raw []byte, isNull bool) uint64 {
 	return width
 }
 
-// A block-cluster sample is not a uniform row sample. Distribute the budget
-// across the entire selected schema before splitting it into column passes.
+// Distribute the budget across the entire selected schema before splitting it
+// into column passes. A sample of the blocks is kept too, marked as such: it is
+// not a uniform sample of the rows.
 func analyzeByteRangeSlots(columns []*plan.ColDef, blocks analyzestats.Fraction) int {
-	if blocks.Denominator == 0 || blocks.Numerator != blocks.Denominator {
+	if blocks.Denominator == 0 {
 		return 0
 	}
 	eligible := 0
@@ -1011,6 +1112,7 @@ func finalizeAnalyzeColumns(
 			d.CollationVersion = state.column.Typ.CollationVersion
 			d.ColumnSeqnum = uint32(state.column.Seqnum)
 			d.TableVersion = state.tableVersion
+			d.BlockSample = blockSample.Numerator != blockSample.Denominator
 			if stats.ByteRangeMap == nil {
 				stats.ByteRangeMap = make(map[string]*pbstats.ByteRangeDistribution)
 			}

@@ -2305,45 +2305,24 @@ func (d *dynamicCtx) gamaInsertNewTables(
 	service string,
 	eng engine.Engine,
 ) {
+	var pairs []tablePair
+	var err error
+	defer func() {
+		logNewTableStats(logutil.GetGlobalLogger(), len(pairs), err)
+	}()
 
-	var (
-		err    error
-		sql    string
-		sqlRet ie.InternalExecResult
-	)
-
-	sql = fmt.Sprintf(findNewTableSQL,
+	sql := fmt.Sprintf(findNewTableSQL,
 		catalog.MO_CATALOG, catalog.MO_TABLES,
 		catalog.MO_CATALOG, catalog.MO_TABLE_STATS,
 	)
-
-	sqlRet = d.executeSQL(ctx, sql, "insert new table-0: get new tables")
-	if err = sqlRet.Error(); err != nil {
+	sqlRet := d.executeSQL(ctx, sql, "insert new table-0: get new tables")
+	if err = sqlRet.Error(); err != nil || sqlRet.RowCount() == 0 {
 		return
 	}
 
-	var (
-		val any
-
-		pairs []tablePair
-
-		accId, dbId, tblId uint64
-
-		values   = make([]string, 0, sqlRet.RowCount())
-		snapshot = eng.LatestLogtailAppliedTime()
-	)
-
-	defer func() {
-		logutil.Error(logHeader,
-			zap.String("source", "gama insert new table"),
-			zap.Int("cnt", len(values)),
-			zap.Error(err))
-	}()
-
-	if sqlRet.RowCount() == 0 {
-		return
-	}
-
+	var val any
+	var accId, dbId, tblId uint64
+	snapshot := eng.LatestLogtailAppliedTime()
 	for i := range sqlRet.RowCount() {
 		if val, err = sqlRet.Value(ctx, i, 5); err != nil {
 			return
@@ -2377,7 +2356,21 @@ func (d *dynamicCtx) gamaInsertNewTables(
 		}
 	}
 
+	if len(pairs) == 0 {
+		return
+	}
 	err = d.callAlphaWithRetry(ctx, service, pairs, "gama insert new tables", 2)
+}
+
+// Count selected tables, not successful inserts: a batch can fail partway through.
+func logNewTableStats(logger *zap.Logger, count int, err error) {
+	if err != nil {
+		logger.Error(logHeader, zap.String("source", "gama insert new table"),
+			zap.Int("cnt", count), zap.Error(err))
+	} else if count > 0 {
+		logger.Debug(logHeader, zap.String("source", "gama insert new table"),
+			zap.Int("cnt", count))
+	}
 }
 
 func decodeIdsFromMOTablesSqlRet(

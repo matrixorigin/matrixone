@@ -120,6 +120,27 @@ func (v *Vector) DictEntries(view *Vector) {
 	}
 }
 
+// DictFixedEntries returns the dictionary of the DICT vector v of a
+// fixed-size type: entry c is the value of code c. It allocates nothing and
+// is valid while v's dictionary is.
+func DictFixedEntries[T types.FixedSizeT](v *Vector) []T {
+	ndv := dictNdv(v.area)
+	if ndv == 0 {
+		return nil
+	}
+	return viewAs[T](v.area[dictHeaderSize:], ndv)
+}
+
+// DictVarlenaEntries is DictFixedEntries for a DICT vector of a varlen
+// type: it returns the entries' descriptors and the area they point into.
+func DictVarlenaEntries(v *Vector) ([]types.Varlena, []byte) {
+	ndv := dictNdv(v.area)
+	if ndv == 0 {
+		return nil, v.area
+	}
+	return viewAs[types.Varlena](v.area[dictHeaderSize:], ndv), v.area
+}
+
 // dictFixedAt reads row i of a DICT vector of a fixed-size type.
 func dictFixedAt[T any](v *Vector, i int) T {
 	code := v.data[i]
@@ -447,6 +468,86 @@ func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	return true, nil
 }
 
+// CopyDictByMask is CopyDict for the rows of src set in mask: dst becomes an
+// owned DICT vector of mp holding, in order, the codes and NULLs of the
+// selected rows and the whole dictionary of src. Only the 1-byte codes move;
+// no row is expanded. Unlike CopyDict it keeps a larger buffer of dst, so a
+// scan destination reused block after block allocates once. It reports
+// false, leaving dst unchanged, when src is not DICT.
+func CopyDictByMask(dst, src *Vector, mask *bitmap.Bitmap, mp *mpool.MPool) (bool, error) {
+	if src.class < DICT {
+		return false, nil
+	}
+	if err := dst.checkMP(mp); err != nil {
+		return false, err
+	}
+	if dst.length != 0 {
+		return false, moerr.NewInternalErrorNoCtx("CopyDictByMask into a vector that holds rows")
+	}
+	// The codes are a FLAT uint8 column: compact them with the FLAT gather,
+	// whose full words and runs are block copies.
+	rows := src.length
+	cnt := selectedCount(mask, rows)
+	hasNull := !src.nsp.IsEmpty()
+	typ := dst.typ
+	dst.typ, dst.class = types.T_uint8.ToType(), FLAT
+	dst.nsp.Clear()
+	err := extendWithBitmaps(dst, cnt, mp, hasNull)
+	if err == nil {
+		gatherFixedByMask[uint8](dst, src, mask, rows, 0, cnt)
+		if hasNull {
+			unionNullsByMask(dst, src, mask, rows, 0)
+		}
+		dst.setLengthAfterExtend(cnt)
+	}
+	dst.typ = typ
+	if err != nil {
+		dst.length = 0
+		return false, err
+	}
+	if cap(dst.area) < len(src.area) {
+		mp.Free(dst.area)
+		if dst.area, err = mp.Alloc(len(src.area), true); err != nil {
+			dst.length = 0
+			return false, err
+		}
+	}
+	dst.area = dst.area[:len(src.area)]
+	copy(dst.area, src.area)
+	dst.typ = src.typ
+	dst.class = DICT
+	dst.sorted = false
+	return true, nil
+}
+
+// shrinkDictByRows is ShrinkByRows for an owned DICT vector: its codes, which
+// its pool owns, shrink in place and its dictionary stays. A borrowed DICT
+// vector's codes belong to the cache, so it is flattened instead.
+func (v *Vector) shrinkDictByRows(sels []int64) {
+	codes := v.data[:v.length]
+	for i, sel := range sels {
+		codes[i] = codes[sel]
+	}
+	nulls.FilterInPlaceOrdered(&v.nsp, sels)
+	v.length = len(sels)
+}
+
+// shrinkDictByMask is ShrinkByMask for an owned DICT vector, as
+// shrinkDictByRows.
+func (v *Vector) shrinkDictByMask(sels *bitmap.Bitmap, negate bool, offset uint64) {
+	codes := v.data[:v.length]
+	length := sels.Count()
+	if !negate {
+		keepFixedByMask(codes, sels, offset)
+		nulls.FilterByMaskInPlaceWithOffset(&v.nsp, sels, false, offset)
+		v.length = length
+	} else if length > 0 {
+		removeFixedByMask(codes, sels, offset)
+		nulls.FilterByMaskInPlaceWithOffset(&v.nsp, sels, true, offset)
+		v.length -= length
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Flattening
 
@@ -709,6 +810,8 @@ func dictGather[T any](dst []byte, w *Vector, rs dictRows) {
 		for i, r := range rs.sels {
 			out[i] = table[codes[r]]
 		}
+	case rs.mask != nil && 2*len(out) >= rs.rows:
+		dictGatherDense(out, &table, codes, rs.mask, rs.rows)
 	case rs.mask != nil:
 		words := maskWords(rs.mask, rs.rows)
 		mr := newMaskReader(rs.mask)
@@ -728,6 +831,52 @@ func dictGather[T any](dst []byte, w *Vector, rs dictRows) {
 	default:
 		for i, c := range codes[rs.start:rs.end] {
 			out[i] = table[c]
+		}
+	}
+}
+
+// dictGatherDense writes into out, in order, table[codes[r]] for every row
+// r below rows set in mask, a selection of at least half the rows; out has
+// exactly one slot per selected row.
+//
+// A filter that keeps most rows leaves words with a few holes: only a quarter
+// of the words of a 98% selection are full. A word is therefore written row
+// by row without a branch: every row's value is stored at the next slot, and
+// the slot advances by the row's mask bit, so a rejected row is overwritten
+// by the next selected one. The stores stay inside the 64 slots from the
+// word's first, which must be inside out; the slot past the word's last
+// selected row is the next word's or a later row's, and is rewritten before
+// the gather ends. A full word takes a plain loop; a word too close to the
+// end of out visits its set bits.
+func dictGatherDense[T any](out []T, table *[256]T, codes []uint8, mask *bitmap.Bitmap, rows int) {
+	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
+	k := 0
+	for i := 0; i < words; i++ {
+		word := selectedWord(&mr, i, rows)
+		base := 64 * i
+		if base+64 <= len(codes) && k+64 <= len(out) {
+			src := (*[64]uint8)(codes[base : base+64])
+			d := (*[64]T)(out[k : k+64])
+			if word == ^uint64(0) {
+				for j := range d {
+					d[j] = table[src[j]]
+				}
+				k += 64
+				continue
+			}
+			// word is not full, so n stays below 64 and n&63 == n.
+			n := 0
+			for j := range src {
+				d[n&63] = table[src[j]]
+				n += int(word>>uint(j)) & 1
+			}
+			k += n
+			continue
+		}
+		for ; word != 0; word &= word - 1 {
+			out[k] = table[codes[base+bits.TrailingZeros64(word)]]
+			k++
 		}
 	}
 }

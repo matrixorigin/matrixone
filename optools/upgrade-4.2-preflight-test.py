@@ -134,6 +134,28 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(edge(child) if int(child) % 2 else None, record["edge"])
             self.assertIsNone(record["decision"])
 
+    def test_empty_catalog_exports_only_the_header(self):
+        result = self.run_export(["A\t0\t{}", "C\t0\t{}"])
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            [{"format": "matrixone-catalog-snapshot-decisions-v1", "target": "4.0.7"}],
+            [json.loads(line) for line in self.output.read_text().splitlines()],
+        )
+
+    def test_conversion_error_before_a_valid_row_never_publishes(self):
+        first = "S\t40\t" + encoded(snapshot("40"))
+        last = "S\t42\t" + encoded(snapshot("42"))
+        for name, rows in (
+            ("bad first snapshot", ["S\t41\t{", last]),
+            ("wrong middle edge", [first, "S\t41\t" + encoded(snapshot("41")),
+                                   "E\t41\t" + encoded(edge("43")), last]),
+        ):
+            with self.subTest(name=name):
+                self.output = self.root / (name + ".ndjson")
+                result = self.run_export(["A\t0\t{}", "C\t0\t{}", *rows])
+                self.assertNotEqual(0, result.returncode, result.stderr)
+                self.assertFalse(self.output.exists())
+
     def test_failures_never_publish_or_replace(self):
         good = ["A\t0\t{}", "C\t0\t{}", "S\t42\t" + encoded(snapshot("42"))]
         cases = {

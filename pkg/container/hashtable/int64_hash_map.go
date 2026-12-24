@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -42,6 +43,8 @@ type Int64HashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+	// loadScale, when above 1, see SetLoadScale.
+	loadScale uint64
 
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
@@ -179,6 +182,7 @@ func (ht *Int64HashMap) InitWithAllocation(
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.cellCntMask = kInitialCellCnt - 1
 	ht.elemCnt = 0
+	ht.loadScale = 0
 	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
 
@@ -221,6 +225,60 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 		return nil
 	}
 	for i, hash := range hashes {
+		cell := ht.findCell(hash)
+		if cell.Mapped == 0 {
+			ht.elemCnt++
+			cell.Key = hash
+			cell.Mapped = ht.elemCnt
+		}
+		values[i] = cell.Mapped
+	}
+	return nil
+}
+
+// Int64Hashes writes to hashes the hashes under which InsertBatch inserts
+// keys. hashes must be as long as keys, and apart from them.
+func Int64Hashes(keys, hashes []uint64) {
+	if len(keys) > 0 {
+		Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
+	}
+}
+
+// InsertHashes inserts keys given by their hashes, as InsertBatch does after
+// hashing, without the rows whose zValue is 0; nil zValues insert all. The
+// caller vouches that equal keys have equal hashes, different keys different
+// ones, and that the low bits spread them.
+func (ht *Int64HashMap) InsertHashes(zValues []int64, hashes, values []uint64) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	additional := len(hashes)
+	if ht.loadScale > 1 && len(hashes) <= missingProbeRows &&
+		scaledResizeNeeded(ht.elemCnt, uint64(additional), ht.cellCnt, intCellSize, ht.loadScale) {
+		// One of several tables is not the only one near its load limit:
+		// it grows only for the keys it lacks.
+		var missing [missingProbeRows]uint64
+		n := 0
+		for i, hash := range hashes {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(hash).Mapped == 0 {
+				missing[n] = hash
+				n++
+			}
+		}
+		slices.Sort(missing[:n])
+		additional = len(slices.Compact(missing[:n]))
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
+		return err
+	}
+	if len(ht.cells) > 1 {
+		ht.insertBatchPrefetched(zValues, hashes, values[:len(hashes)], probeGroup)
+		return nil
+	}
+	for i, hash := range hashes {
+		if zValues != nil && zValues[i] == 0 {
+			continue
+		}
 		cell := ht.findCell(hash)
 		if cell.Mapped == 0 {
 			ht.elemCnt++
@@ -344,6 +402,31 @@ func (ht *Int64HashMap) PlanInsertBatch(
 	useRing bool,
 	prehashed bool,
 ) (newGroups uint64, version uint64, complete bool, err error) {
+	return ht.PlanTaggedInsertBatch(n, base, zValues, hashes, keysPtr, values, slots, inserted, useRing, prehashed, nil)
+}
+
+// Tagged groups use a private transactional table. The high byte of the
+// mapped value distinguishes omitted fields; it is not part of the group ID.
+const taggedGroupMask = uint64(1<<56 - 1)
+
+// PlanTaggedInsertBatch additionally compares the NULL mask for compact
+// integer groups. A nil tag slice leaves all 64 bits of each ID available.
+func (ht *Int64HashMap) PlanTaggedInsertBatch(
+	n int,
+	base uint64,
+	zValues []int64,
+	hashes []uint64,
+	keysPtr unsafe.Pointer,
+	values []uint64,
+	slots []uint64,
+	inserted []uint8,
+	useRing bool,
+	prehashed bool,
+	tags []uint32,
+) (newGroups uint64, version uint64, complete bool, err error) {
+	if tags != nil && (len(tags) < n || n < 0 || base > taggedGroupMask-uint64(n) || !prehashed || useRing) {
+		return 0, ht.version, false, mpool.ErrAllocationAccountInvalid
+	}
 	if base != ht.elemCnt {
 		return 0, ht.version, false, mpool.ErrAllocationAccountInvariant
 	}
@@ -364,45 +447,63 @@ func (ht *Int64HashMap) PlanInsertBatch(
 	next := ht.elemCnt
 	cells, blockBits := ht.cells, ht.blockCellCntBits
 	blockMask, mask := ht.blockCellCnt()-1, ht.cellCntMask
-rows:
-	for row, hash := range hashes[:n] {
-		if useRing && zValues[row] == 0 {
-			continue
+	// Planning only reads the cells, so a large table loads them ahead of the
+	// probes, as in findBatchPrefetched. A small one plans the batch in one go.
+	group := n
+	if len(cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(hashes[:min(n, group)])
+	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(hashes[end:min(n, end+group)])
 		}
-		index := hash & mask
-		for probes := uint64(0); probes < ht.cellCnt; probes++ {
-			cell := &cells[index>>blockBits][index&blockMask]
-			if cell.Key == hash && cell.Mapped != 0 {
-				values[row], slots[row] = cell.Mapped, index
-				continue rows
-			}
-			if cell.Mapped != 0 {
-				index = (index + 1) & mask
+	rows:
+		for row := start; row < end; row++ {
+			hash := hashes[row]
+			if useRing && zValues[row] == 0 {
 				continue
 			}
-
-			bucket := int(index) & plannedMask
-			for planned[bucket] != 0 {
-				prior := int(planned[bucket] - 1)
-				if slots[prior] == index {
-					if hashes[prior] == hash {
-						values[row], slots[row] = values[prior], index
-						continue rows
+			index := hash & mask
+			for probes := uint64(0); probes < ht.cellCnt; probes++ {
+				cell := &cells[index>>blockBits][index&blockMask]
+				if cell.Key == hash && cell.Mapped != 0 && (tags == nil || cell.Mapped>>56 == uint64(tags[row])) {
+					id := cell.Mapped
+					if tags != nil {
+						id &= taggedGroupMask
 					}
-					break
+					values[row], slots[row] = id, index
+					continue rows
 				}
-				bucket = (bucket + 1) & plannedMask
+				if cell.Mapped != 0 {
+					index = (index + 1) & mask
+					continue
+				}
+
+				bucket := int(index) & plannedMask
+				for planned[bucket] != 0 {
+					prior := int(planned[bucket] - 1)
+					if slots[prior] == index {
+						if hashes[prior] == hash && (tags == nil || tags[prior] == tags[row]) {
+							values[row], slots[row] = values[prior], index
+							continue rows
+						}
+						break
+					}
+					bucket = (bucket + 1) & plannedMask
+				}
+				if planned[bucket] == 0 {
+					next++
+					values[row], slots[row] = next, index
+					inserted[row] = 1
+					planned[bucket] = uint16(row + 1)
+					continue rows
+				}
+				index = (index + 1) & mask
 			}
-			if planned[bucket] == 0 {
-				next++
-				values[row], slots[row] = next, index
-				inserted[row] = 1
-				planned[bucket] = uint16(row + 1)
-				continue rows
-			}
-			index = (index + 1) & mask
+			return 0, ht.version, false, nil
 		}
-		return 0, ht.version, false, nil
 	}
 	return next - ht.elemCnt, ht.version, true, nil
 }
@@ -420,6 +521,22 @@ func (ht *Int64HashMap) CommitInsertBatchPlan(
 	slots []uint64,
 	inserted []uint8,
 ) error {
+	return ht.CommitTaggedInsertBatchPlan(version, base, hashes, values, slots, inserted, nil)
+}
+
+// CommitTaggedInsertBatchPlan publishes the ID and NULL mask together.
+func (ht *Int64HashMap) CommitTaggedInsertBatchPlan(
+	version uint64,
+	base uint64,
+	hashes []uint64,
+	values []uint64,
+	slots []uint64,
+	inserted []uint8,
+	tags []uint32,
+) error {
+	if tags != nil && (len(tags) < len(hashes) || base > taggedGroupMask-uint64(len(hashes))) {
+		return mpool.ErrAllocationAccountInvalid
+	}
 	if version != ht.version || base != ht.elemCnt ||
 		len(values) < len(hashes) || len(slots) < len(hashes) ||
 		len(inserted) < len(hashes) {
@@ -435,7 +552,7 @@ func (ht *Int64HashMap) CommitInsertBatchPlan(
 			continue
 		}
 		next++
-		if values[row] != next || slots[row] >= ht.cellCnt {
+		if values[row] != next || slots[row] >= ht.cellCnt || tags != nil && tags[row] > 255 {
 			ht.rollbackInsertBatchPlan(slots, inserted, row)
 			return mpool.ErrAllocationAccountInvariant
 		}
@@ -446,6 +563,9 @@ func (ht *Int64HashMap) CommitInsertBatchPlan(
 		}
 		cell.Key = hashes[row]
 		cell.Mapped = values[row]
+		if tags != nil {
+			cell.Mapped |= uint64(tags[row]) << 56
+		}
 	}
 	ht.elemCnt = next
 	return nil
@@ -532,6 +652,19 @@ func (ht *Int64HashMap) findBatchPrefetched(hashes, values []uint64, group int) 
 	}
 }
 
+// prefetchProbeGroup prefetches the cells where up to probeGroup hashes start
+// probing. Its addresses have their own frame, so that a caller pays for them
+// only when it prefetches.
+//
+//go:noinline
+func (ht *Int64HashMap) prefetchProbeGroup(hashes []uint64) {
+	var addrs [probeGroup]uintptr
+	for i, hash := range hashes {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(hash & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(hashes)])
+}
+
 // prefetchHomeCells prefetches the cell each hash starts probing at.
 func (ht *Int64HashMap) prefetchHomeCells(addrs *[maxProbeGroup]uintptr, hashes []uint64) {
 	cells, bits, mask := ht.cells, ht.blockCellCntBits, ht.cellCntMask
@@ -597,14 +730,17 @@ func (ht *Int64HashMap) SetResizeAdmission(admit ResizeAdmission) { ht.admit = a
 
 // PlanResize computes growth accounting without allocating or changing the map.
 func (ht *Int64HashMap) PlanResize(cnt uint64) ResizePlan {
-	return newResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
+	return newScaledResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
 		uint64(len(ht.cells)), intCellSize,
-		maxIntCellCntPerBlock, ht.version)
+		maxIntCellCntPerBlock, ht.version, ht.loadScale)
 }
+
+// SetLoadScale is StringHashMap.SetLoadScale.
+func (ht *Int64HashMap) SetLoadScale(scale uint64) { ht.loadScale = scale }
 
 func (ht *Int64HashMap) ResizeOnDemand(cnt int) error {
 	additional := uint64(cnt)
-	if !resizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize) {
+	if !scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize, ht.loadScale) {
 		return nil
 	}
 	return ht.resizeOnDemand(additional)
@@ -834,13 +970,35 @@ func (ht *Int64HashMap) UnmarshalFrom(r io.Reader, mp *mpool.MPool) (n int64, er
 }
 
 func (ht *Int64HashMap) FillGroupHashes(dst []uint64) []uint64 {
+	return ht.fillGroupHashes(dst, ^uint64(0))
+}
+
+// FillTaggedGroupHashes emits stable hashes in insertion order for spilling.
+func (ht *Int64HashMap) FillTaggedGroupHashes(dst []uint64) []uint64 {
+	return ht.fillGroupHashes(dst, taggedGroupMask)
+}
+
+func (ht *Int64HashMap) fillGroupHashes(dst []uint64, mask uint64) []uint64 {
 	dst = dst[:ht.elemCnt]
 	for i := range ht.cells {
 		for _, c := range ht.cells[i] {
 			if c.Mapped != 0 {
-				dst[c.Mapped-1] = c.Key
+				dst[(c.Mapped&mask)-1] = c.Key
 			}
 		}
 	}
 	return dst
+}
+
+// FillTaggedGroupBuckets groups by the same mix as FillTaggedGroupHashes,
+// writing only the final partition number, by group ID.
+func (ht *Int64HashMap) FillTaggedGroupBuckets(dst []uint8, mult uint64, shift uint) {
+	dst = dst[:ht.elemCnt]
+	for i := range ht.cells {
+		for _, c := range ht.cells[i] {
+			if c.Mapped != 0 {
+				dst[(c.Mapped&taggedGroupMask)-1] = uint8(c.Key * mult >> shift)
+			}
+		}
+	}
 }

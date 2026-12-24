@@ -466,6 +466,72 @@ func (bc *BindContext) recordViews(views []string) {
 	}
 }
 
+// bindRecursiveRef makes the recursive reference with the given tag visible in
+// bc, the context of the FROM item that names it without an alias.
+// bindRecursiveCte binds the reference only in the context of the member's
+// query block. That is bc itself when the reference is the whole FROM clause.
+// A join gives each of its sides a context of its own, whose ON, USING and
+// NATURAL conditions cannot see the block.
+func (bc *BindContext) bindRecursiveRef(tag int32) {
+	if bc.bindingByTag[tag] != nil {
+		return
+	}
+	for scope := bc.parent; scope != nil; scope = scope.parent {
+		binding := scope.bindingByTag[tag]
+		if binding == nil {
+			continue
+		}
+		bc.bindings = append(bc.bindings, binding)
+		bc.bindingByTag[tag] = binding
+		bc.bindingByTable[binding.table] = binding
+		bc.bindingTree = &BindingTreeNode{binding: binding}
+		bc.recursiveRef = binding
+		return
+	}
+}
+
+// bindingOfColumn returns the binding an unqualified column belongs to, or nil
+// if the column is ambiguous. The columns of the recursive reference come last:
+// another table of the FROM item with a column of the same name wins. That is
+// not an ambiguity error, as it is in MySQL, because recursive members have
+// always been accepted that way.
+func (bc *BindContext) bindingOfColumn(col string) (*Binding, bool) {
+	if binding, ok := bc.bindingByCol[col]; ok {
+		return binding, true
+	}
+	if bc.recursiveRef == nil {
+		return nil, false
+	}
+	pos, ok := bc.recursiveRef.colIdByName[col]
+	if !ok {
+		return nil, false
+	}
+	if pos == AmbiguousName {
+		return nil, true
+	}
+	return bc.recursiveRef, true
+}
+
+// setRecursiveRef makes binding the recursive reference of bc. The block of a
+// recursive member knows the columns of the reference under the name of the CTE
+// before its FROM clause is bound. They move to binding, because with an alias
+// for the reference that name can belong to another table.
+func (bc *BindContext) setRecursiveRef(binding *Binding) {
+	bc.recursiveRef = binding
+	for col, existing := range bc.bindingByCol {
+		if existing != nil && bc.hiddenByAlias(existing) {
+			bc.bindingByCol[col] = binding
+		}
+	}
+}
+
+// hiddenByAlias reports whether binding is the recursive reference under the
+// name of its CTE while the FROM clause gives it an alias. Another table may
+// then use that name.
+func (bc *BindContext) hiddenByAlias(binding *Binding) bool {
+	return bc.recursiveRef != nil && binding != bc.recursiveRef && binding.tag == bc.recursiveRef.tag
+}
+
 func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindContext) error {
 	left.parent = bc
 	right.parent = bc
@@ -476,6 +542,12 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 		bc.nullExtendedTags[tag] = true
 	}
 
+	if left.recursiveRef != nil {
+		bc.setRecursiveRef(left.recursiveRef)
+	} else if right.recursiveRef != nil {
+		bc.setRecursiveRef(right.recursiveRef)
+	}
+
 	for _, binding := range left.bindings {
 		bc.bindings = append(bc.bindings, binding)
 		bc.bindingByTag[binding.tag] = binding
@@ -483,7 +555,7 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for _, binding := range right.bindings {
-		if _, ok := bc.bindingByTable[binding.table]; ok {
+		if existing, ok := bc.bindingByTable[binding.table]; ok && existing != binding && !bc.hiddenByAlias(existing) {
 			return moerr.NewInvalidInputf(ctx, "table '%s' specified more than once", binding.table)
 		}
 
@@ -497,7 +569,11 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for col, binding := range right.bindingByCol {
-		if _, ok := bc.bindingByCol[col]; ok {
+		// The block of a recursive member knows the columns of the recursive
+		// reference before its FROM clause is merged into it. They do not
+		// conflict with the same columns of the reference itself.
+		existing, ok := bc.bindingByCol[col]
+		if ok && (existing == nil || binding == nil || existing.tag != binding.tag) {
 			bc.bindingByCol[col] = nil
 		} else {
 			bc.bindingByCol[col] = binding
@@ -562,7 +638,7 @@ func (bc *BindContext) replaceBinding(oldBinding, newBinding *Binding) {
 }
 
 func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, right *BindContext) (*plan.Expr, error) {
-	leftBinding, ok := left.bindingByCol[col]
+	leftBinding, ok := left.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left table", col)
 	}
@@ -570,7 +646,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in left table", col)
 	}
 
-	rightBinding, ok := right.bindingByCol[col]
+	rightBinding, ok := right.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in right table", col)
 	}
@@ -580,6 +656,9 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 
 	leftCoalesce := left.outerUsingCols[col]
 	rightCoalesce := right.outerUsingCols[col]
+	if err := bc.checkUsingMemberLists(col, leftBinding, leftCoalesce, rightBinding, rightCoalesce); err != nil {
+		return nil, err
+	}
 
 	chosen, chosenCoalesce := leftBinding, leftCoalesce
 	if typ == plan.Node_RIGHT {
@@ -632,6 +711,60 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 	expr, err := BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "=", []*plan.Expr{leftEq, rightEq})
 
 	return expr, err
+}
+
+// checkUsingMemberLists rejects a USING column whose ENUM or SET lists number a
+// label differently on the two sides. The equality compares stored numbers, so
+// it would match different labels. Comparing labels instead costs the join its
+// index lookup. A side merged by a prior FULL OUTER JOIN ... USING(col) stands
+// for all its arms, which that join has already checked against each other. A
+// View may still be defined with such a join, so that one an earlier version
+// created can be described, dumped and restored; reading it fails.
+func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms []string, right *Binding, rightArms []string) error {
+	if err := bc.builder.checkPlanningCanceled(); err != nil {
+		return err
+	}
+	leftBindings := bc.usingArms(left, leftArms)
+	rightBindings := bc.usingArms(right, rightArms)
+	if bc.builder.usingMemberLists.sameNumbering(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
+		return nil
+	}
+	if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {
+		return nil
+	}
+	return moerr.NewNotSupportedf(bc.binder.GetContext(),
+		"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON with %s = %s and any other join columns",
+		col, usingOperandText(col, leftBindings), usingOperandText(col, rightBindings))
+}
+
+func usingTypes(col string, arms []*Binding) []*plan.Type {
+	columns := make([]*plan.Type, len(arms))
+	for i, arm := range arms {
+		columns[i] = arm.types[arm.colIdByName[col]]
+	}
+	return columns
+}
+
+func (bc *BindContext) usingArms(binding *Binding, tables []string) []*Binding {
+	if len(tables) < 2 {
+		return []*Binding{binding}
+	}
+	arms := make([]*Binding, len(tables))
+	for i, table := range tables {
+		arms[i] = bc.bindingByTable[table]
+	}
+	return arms
+}
+
+func usingOperandText(col string, arms []*Binding) string {
+	names := make([]string, len(arms))
+	for i, arm := range arms {
+		names[i] = arm.table + "." + col
+	}
+	if len(names) == 1 {
+		return names[0]
+	}
+	return "coalesce(" + strings.Join(names, ", ") + ")"
 }
 
 // buildUsingEqOperand returns the operand for one side of a USING equality.
@@ -970,9 +1103,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					return astExpr, nil
 				}
 			}
-			if bc.isSQLUdfArgument(col) {
-				// A routine argument hides a column of the same name; the
-				// binder resolves it from the unqualified name.
+			if bc.isSQLUdfArgument(col) || (bc.binder != nil &&
+				storedProcedureVariableScope(bc.binder.GetContext(), strings.ToLower(col)) >= 0) {
+				// An unqualified routine argument or local hides a column of the same name.
 				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {

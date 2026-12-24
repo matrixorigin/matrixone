@@ -338,6 +338,97 @@ func inInformationSchemaTables(node *plan.Node) bool {
 	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "tables")
 }
 
+func inInformationSchemaColumns(node *plan.Node) bool {
+	if len(node.ViewPath) == 0 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "columns")
+}
+
+func unwrapColOrCastCol(e *plan.Expr) *plan.ColRef {
+	if e == nil {
+		return nil
+	}
+	if col := e.GetCol(); col != nil {
+		return col
+	}
+	fn := e.GetF()
+	if fn != nil && fn.Func.GetObjName() == "cast" && len(fn.Args) == 2 {
+		return fn.Args[0].GetCol()
+	}
+	return nil
+}
+
+func extractDatabaseEqCol(filter *plan.Expr) *plan.ColRef {
+	eq := filter.GetF()
+	if len(eq.GetArgs()) != 2 || !IsEqualFunc(eq.Func.GetObj()) {
+		return nil
+	}
+	isDatabaseFn := func(e *plan.Expr) bool {
+		fn := e.GetF()
+		return fn != nil && len(fn.Args) == 0 && fn.Func.GetObj() == function.EncodeOverloadID(function.DATABASE, 0)
+	}
+	lhs, rhs := eq.Args[0], eq.Args[1]
+	if isDatabaseFn(lhs) {
+		return unwrapColOrCastCol(rhs)
+	}
+	if isDatabaseFn(rhs) {
+		return unwrapColOrCastCol(lhs)
+	}
+	return nil
+}
+
+// isInfoSchemaColumnsDatabaseEqFilter matches `col = DATABASE()` and
+// `cast(col as ...) = DATABASE()` predicates on information_schema.COLUMNS so
+// they can push past UNION ALL and APPLY before mo_view_columns binds views
+// outside the current database.
+func (builder *QueryBuilder) isInfoSchemaColumnsDatabaseEqFilter(node *plan.Node, filter *plan.Expr) bool {
+	if !inInformationSchemaColumns(node) || builder.containsStatementInvariantFilterDiagnostic(filter) {
+		return false
+	}
+	return extractDatabaseEqCol(filter) != nil
+}
+
+// canPushInfoSchemaColumnsDatabaseFilter allows a single-input `col = DATABASE()`
+// predicate on information_schema.COLUMNS to push past an inner join so it can
+// reach the view's UNION ALL and APPLY nodes before mo_view_columns binds views
+// outside the current database.
+func (builder *QueryBuilder) canPushInfoSchemaColumnsDatabaseFilter(node *plan.Node, filter *plan.Expr) bool {
+	if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_INNER ||
+		builder.containsStatementInvariantFilterDiagnostic(filter) {
+		return false
+	}
+	col := extractDatabaseEqCol(filter)
+	if col == nil {
+		return false
+	}
+	id, ok := builder.tag2NodeID[col.RelPos]
+	if !ok {
+		return false
+	}
+	target := builder.qry.Nodes[id]
+	for target.NodeType == plan.Node_PROJECT {
+		if len(target.Children) != 1 || len(target.BindingTags) != 1 || target.BindingTags[0] != col.RelPos ||
+			target.Limit != nil || target.Offset != nil {
+			return false
+		}
+		if col.ColPos < 0 || int(col.ColPos) >= len(target.ProjectList) {
+			return false
+		}
+		nextCol := unwrapColOrCastCol(target.ProjectList[col.ColPos])
+		if nextCol == nil {
+			return false
+		}
+		col = nextCol
+		target = builder.qry.Nodes[target.Children[0]]
+	}
+	return target.NodeType == plan.Node_UNION_ALL &&
+		len(target.BindingTags) == 1 &&
+		col.RelPos == target.BindingTags[0] &&
+		inInformationSchemaColumns(target)
+}
+
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
 	pos := column.GetCol().ColPos
 	if pos < 0 || int(pos) >= len(node.ProjectList) {
@@ -437,6 +528,23 @@ func minusAllIntegerOperand(set, left, right *plan.Node, operand *plan.Expr) boo
 	return true
 }
 
+// normalizeScalarReaggFilters makes filters name the group slots of the scalar
+// reaggregation nodeID. The slots carry columns that also have older names: an
+// earlier scalar's output, or the column a removed projection forwarded.
+func (builder *QueryBuilder) normalizeScalarReaggFilters(nodeID, groupTag int32, filters []*plan.Expr) {
+	aliases := builder.scalarReaggAliases[nodeID]
+	if len(aliases) == 0 || len(filters) == 0 {
+		return
+	}
+	byRef := make(map[[2]int32]int32, len(aliases))
+	for _, alias := range aliases {
+		byRef[alias.ref] = alias.groupPos
+	}
+	for _, filter := range filters {
+		normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
+	}
+}
+
 func normalizeScalarReaggFilterRefs(expr *plan.Expr, groupTag int32, aliases map[[2]int32]int32) {
 	if expr == nil {
 		return
@@ -509,21 +617,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
-		// A scalar reaggregation groups earlier scalar outputs under this node's
-		// group tag. Normalize their old tags before deciding whether a filter
-		// belongs below the aggregate or in its HAVING list.
-		if aliases := builder.scalarReaggAliases[nodeID]; len(aliases) > 0 {
-			byRef := make(map[[2]int32]int32, len(aliases))
-			for _, alias := range aliases {
-				byRef[alias.ref] = alias.groupPos
-			}
-			for _, filter := range filters {
-				normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
-			}
-			for _, filter := range node.FilterList {
-				normalizeScalarReaggFilterRefs(filter, groupTag, byRef)
-			}
-		}
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, filters)
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 
 		for _, filter := range filters {
 			if builder.filterPushdownBarrier(filter) {
@@ -921,7 +1016,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			}
 			if builder.filterPushdownBarrier(filter) {
 				singleInput := joinSides[i] == JoinSideLeft || joinSides[i] == JoinSideRight
-				if !singleInput || !builder.canPushTablesDatabaseFilter(node, filter) {
+				if !singleInput ||
+					(!builder.canPushTablesDatabaseFilter(node, filter) &&
+						!builder.canPushInfoSchemaColumnsDatabaseFilter(node, filter)) {
 					cantPushdown = append(cantPushdown, filter)
 					continue
 				}
@@ -1015,6 +1112,11 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 						node.JoinType = plan.Node_ANTI
 						if !builder.subqueryPredicatePlanningDisabled() {
 							node.OnList = unwrapIsTrueFromMarkJoinEqualities(node.OnList, leftTags, rightTags, markTag)
+						}
+						// NOT EXISTS reads the mark through IS TRUE, where UNKNOWN
+						// is no match; NOT IN and <op> ALL read the bare mark.
+						if isMarkColumn(fExpr.Args[0], node.BindingTags[0]) {
+							builder.markNullAwareAnti(node)
 						}
 						node.BindingTags = nil
 						break
@@ -1151,7 +1253,16 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		var canPushDownRight []*plan.Expr
 
 		for _, filter := range filters {
-			if builder.filterPushdownBarrier(filter) && !builder.canPushTablesDatabaseFilter(node, filter) {
+			if builder.filterPushdownBarrier(filter) &&
+				!builder.canPushTablesDatabaseFilter(node, filter) &&
+				!(node.NodeType == plan.Node_UNION_ALL && builder.isInfoSchemaColumnsDatabaseEqFilter(node, filter)) {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
+			// Set operands use positional references. Substitution must not
+			// copy an allocation into a filter as well as its projection.
+			if replaceColRefsIntroducesVolatile(filter, -1, leftChild.ProjectList) ||
+				replaceColRefsIntroducesVolatile(filter, -1, rightChild.ProjectList) {
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}
@@ -1205,6 +1316,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		projectTag := node.BindingTags[0]
 
+		// A reader belongs to this query block even when it does not
+		// reference a projected column. Keep its conjunction together:
+		// a sibling predicate might otherwise prune required allocations.
+		if builder.filtersObserveSequence(nodeID, filters) {
+			cantPushdown = append(cantPushdown, filters...)
+			filters = nil
+		}
 		projectsMatch := fullTextProjectsMatch(node.ProjectList)
 		for _, filter := range filters {
 			if projectsMatch {
@@ -1269,7 +1387,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			leftTags[tag] = true
 		}
 		for _, filter := range filters {
-			if builder.filterPushdownBarrier(filter) || !containsOnlyTags(filter, leftTags) {
+			if (builder.filterPushdownBarrier(filter) && !builder.isInfoSchemaColumnsDatabaseEqFilter(node, filter)) || !containsOnlyTags(filter, leftTags) {
 				cantPushdown = append(cantPushdown, filter)
 			} else {
 				canPushdown = append(canPushdown, filter)
@@ -1311,6 +1429,31 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			fmt.Sprintf("pushdownFilters:after (nodeID: %d, no change, cantPushdown: %d)", nodeID, len(cantPushdown)))
 	}
 	return nodeID, cantPushdown
+}
+
+// markNullAwareAnti marks an ANTI join made from the bare mark of NOT IN or
+// <op> ALL as null-aware: NOT mark is TRUE only when the comparison is FALSE
+// for every row of the list, so an UNKNOWN comparison must count as a match,
+// where a plain ANTI join counts it as no match. Declared NOT NULL types do
+// not show the NULLs of MAX() over an empty set, of an outer join, of a set
+// operation's branch or of a nested mark, so both operands are taken as
+// possibly NULL. The marked joins run as loop joins, as they do without the
+// mark, and reuse the UNKNOWN tracking the loop join already does: no extra
+// scan or pass.
+//
+// Only an uncorrelated join without an equality is marked. NOT IN, whose
+// equality makes a hash join, and correlated forms, whose correlation must
+// stay "UNKNOWN is no match", keep the plain ANTI join for now. A comparison
+// that reads only the list (a constant on the left) is pushed into the list
+// as a filter before the join runs and keeps main's answer (#35955).
+func (builder *QueryBuilder) markNullAwareAnti(node *plan.Node) {
+	if len(node.OnList) != 1 {
+		return
+	}
+	if fn := node.OnList[0].GetF(); fn != nil && IsEqualFunc(fn.Func.GetObj()) {
+		return
+	}
+	node.NullAwareOuter, node.NullAwareList = true, true
 }
 
 func isMarkColumn(expr *plan.Expr, markTag int32) bool {

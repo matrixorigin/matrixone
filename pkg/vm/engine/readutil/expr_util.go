@@ -16,7 +16,6 @@ package readutil
 
 import (
 	"context"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -33,13 +32,7 @@ func candidateColumnDefinition(expr *plan.Expr, table *plan.TableDef) *plan.ColD
 	if expr == nil || expr.GetCol() == nil || table == nil {
 		return nil
 	}
-	name := expr.GetCol().Name
-	name = name[strings.LastIndexByte(name, '.')+1:]
-	position, ok := table.Name2ColIndex[name]
-	if !ok || position < 0 || int(position) >= len(table.Cols) {
-		return nil
-	}
-	return table.Cols[position]
+	return getColDefByName(expr, expr.GetCol().Name, expr.GetCol().ColPos, table)
 }
 
 // candidateScalarFilterSafe checks the physical domain of an independently
@@ -193,36 +186,24 @@ func normalizeInPayloadWithPool(data []byte, mp *mpool.MPool) ([]byte, int, erro
 	return sorted, owned.Length(), err
 }
 
+// getColDefByName returns the column of tableDef that a ColRef names, or nil if
+// the name is not resolved. The caller must then not use expr to skip data.
 func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.TableDef) *plan.ColDef {
-	idx := strings.Index(name, ".")
-	var pos int32
-	if idx >= 0 {
-		subName := name[idx+1:]
-		pos = tableDef.Name2ColIndex[subName]
-	} else {
-		pos = tableDef.Name2ColIndex[name]
-	}
-	logutil.DoIfDebugEnabled(func() {
-		// ColPos is local to the scan (and can be a metadata-only slot),
-		// while tableDef is the full relation schema. Validate the name used
-		// for resolution instead of indexing this schema with ColPos.
-		if int(pos) >= len(tableDef.Cols) || tableDef.Cols[pos].Name != name[strings.LastIndexByte(name, '.')+1:] {
+	// ColPos is local to the scan (and can be a metadata-only slot), while
+	// tableDef is the full relation schema. Only the name finds the column.
+	pos, ok := sqlutil.ResolveTableColumn(tableDef, name)
+	if !ok || int(pos) >= len(tableDef.Cols) {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Error(
 				"Bad-ColExpr",
 				zap.String("col-name", name),
 				zap.Int32("scan-col-pos", colPos),
-				zap.Int32("relation-col-pos", pos),
 				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
-		}
-	})
+		})
+		return nil
+	}
 	return tableDef.Cols[pos]
-}
-
-func compPkCol(colName string, pkName string) bool {
-	dotIdx := strings.Index(colName, ".")
-	colName = colName[dotIdx+1:]
-	return colName == pkName
 }
 
 // normalizeSortKeyDecimalBounds converts scalar constants to the column's
@@ -328,33 +309,14 @@ func evalValue(
 			)
 		}
 	})
-	if !compPkCol(colName, pkName) {
+	// Compare the resolved column, not the end of the name: a column `x.id` is
+	// not the primary key `id`.
+	colDef := getColDefByName(expr, colName, col.Col.ColPos, tblDef)
+	if colDef == nil || colDef.Name != pkName {
 		return false, 0, nil
 	}
 
-	var (
-		colPos int32
-		idx    = strings.Index(colName, ".")
-	)
-	if idx == -1 {
-		colPos = tblDef.Name2ColIndex[colName]
-	} else {
-		colPos = tblDef.Name2ColIndex[colName[idx+1:]]
-	}
-
-	logutil.DoIfDebugEnabled(func() {
-		if colPos != col.Col.ColPos {
-			logutil.Error(
-				"Bad-ColExpr",
-				zap.String("col-name", colName),
-				zap.Int32("col-actual-pos", col.Col.ColPos),
-				zap.Int32("col-expected-pos", colPos),
-				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
-			)
-		}
-	})
-
-	columnType := types.New(types.T(tblDef.Cols[colPos].Typ.Id), tblDef.Cols[colPos].Typ.Width, tblDef.Cols[colPos].Typ.Scale)
+	columnType := types.New(types.T(colDef.Typ.Id), colDef.Typ.Width, colDef.Typ.Scale)
 	if isVec {
 		if columnType.Oid.IsDecimal() {
 			// MakeInExpr labels the argument with the column type, while the

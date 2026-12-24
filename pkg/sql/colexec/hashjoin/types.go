@@ -175,18 +175,24 @@ type container struct {
 	joinBats []*batch.Batch
 	residual residualMarks
 
-	// buildSources[c] is column c of rightBats prepared for gathers (see
-	// buildColumnSources). bindBuildBatches and cleanHashMap invalidate it,
-	// so it never outlives the batches it borrows from; Reset and Free
-	// release it.
-	buildSources []buildColumnSources
-	cfs1         []func(*vector.Vector, *vector.Vector, int64, int) error
-	cfs2         []func(*vector.Vector, *vector.Vector, int64, int) error
+	cfs1 []func(*vector.Vector, *vector.Vector, int64, int) error
+	cfs2 []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	eqCondExecs []colexec.ExpressionExecutor
 	eqCondVecs  []*vector.Vector
 
 	skipProbe bool
+
+	// probeLeftUnique: a LEFT or left SINGLE join whose result columns all
+	// come from the probe or the build side (left_unique.go). With distinct
+	// build keys and no other condition, each probe row gives one output row.
+	probeLeftUnique bool
+	// The probe rows of the current result batch in left_unique.go's path:
+	// leftUniqueRows rows from leftUniqueFirst on.
+	leftUniqueFirst, leftUniqueRows int
+	// One-row NULL vectors per result column, the source of the rows
+	// without a match in left_unique.go's gathers; freed with the result batch.
+	leftUniqueNulls []*vector.Vector
 
 	mp *message.JoinMap
 
@@ -290,6 +296,8 @@ type HashJoin struct {
 	// recursiveProbe is derived from the operator tree during Prepare. An empty
 	// build must still drain a recursive probe until its round marker.
 	recursiveProbe bool
+	// probeDecision, if set, learns once per run whether the join skips its probe.
+	probeDecision func(skipped bool)
 
 	vm.OperatorBase
 
@@ -298,6 +306,26 @@ type HashJoin struct {
 	// Operator ownership avoids per-chunk heap escapes through Vector.Union.
 	uniqueLeftRows  [hashmap.UnitLimit]int64
 	uniqueRightRows [hashmap.UnitLimit]int64
+}
+
+// EmptyBuildSkipsProbe reports whether this join ends without reading its probe
+// input when its build is empty. A recursive probe is still read.
+func (hashJoin *HashJoin) EmptyBuildSkipsProbe() bool {
+	if hashJoin.AsofBuildLeft {
+		return true // the build is the preserved side; see callAsofBuildLeft
+	}
+	// TODO: early terminate the probe side for shuffle join
+	return !hashJoin.EmitUnmatchedProbe() && !hashJoin.IsMark() && !hashJoin.IsShuffle
+}
+
+// OnProbeDecision sets the function that the join calls when its build is known,
+// before it reads any probe input. A failed build is no decision.
+func (hashJoin *HashJoin) OnProbeDecision(f func(skipped bool)) { hashJoin.probeDecision = f }
+
+func (hashJoin *HashJoin) decideProbe(skipped bool) {
+	if hashJoin.probeDecision != nil {
+		hashJoin.probeDecision(skipped)
+	}
 }
 
 func (hashJoin *HashJoin) SetAllocationAccount(
@@ -460,7 +488,6 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 	ctr.cleanAsofBuildLeftState(proc)
 	ctr.cleanEqCondExecutors()
 	ctr.cleanHashMap()
-	ctr.releaseBuildSources()
 	ctr.cleanNonEqCondExecutor()
 	ctr.joinDiagnosticActivation = nil
 	ctr.joinDiagnosticActivated = false
@@ -497,7 +524,6 @@ func (hashJoin *HashJoin) Free(proc *process.Process, pipelineFailed bool, err e
 	ctr.cleanBucketBatches(proc)
 	ctr.cleanEqCondExecutors()
 	ctr.cleanHashMap()
-	ctr.releaseBuildSources()
 	ctr.cleanNonEqCondExecutor()
 	ctr.joinDiagnosticActivation = nil
 	ctr.joinDiagnosticActivated = false
@@ -565,7 +591,13 @@ func (ctr *container) cleanNonEqCondExecutor() {
 }
 
 func (ctr *container) cleanBatch(proc *process.Process) {
-	ctr.bindBuildBatches(nil)
+	ctr.rightBats = nil
+	for i, null := range ctr.leftUniqueNulls {
+		if null != nil {
+			null.Free(ctr.resBatMP)
+			ctr.leftUniqueNulls[i] = nil
+		}
+	}
 	if ctr.resBat != nil {
 		ctr.resBat.Clean(ctr.resBatMP)
 		ctr.resBat = nil
@@ -589,6 +621,29 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.freeRightRowsMatched(proc)
 }
 
+// newRightRowsMatched replaces the bitmap of matched build rows with an empty
+// one for the current build. Each probe worker keeps its own, as large as the
+// build, and those of workers that are done wait for the merger: they count
+// against the statement's memory.
+func (ctr *container) newRightRowsMatched(hashJoin *HashJoin, proc *process.Process) (err error) {
+	ctr.rightRowsMatched.Free()
+	ctr.rightRowsMatched = nil
+	mp := proc.Mp()
+	if hashJoin.allocationAccount != nil {
+		mp, err = mp.WithAccount(
+			hashJoin.allocationAccount,
+			mpool.AllocationOwnerHashBuild,
+			hashJoinAllocationSiteMatchedRows,
+			mpool.AllocationCapacityClassDefault,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, mp)
+	return err
+}
+
 func (ctr *container) freeRightRowsMatched(proc *process.Process) {
 	ctr.rightRowsMatched.Free()
 	ctr.rightRowsMatched = nil
@@ -605,8 +660,6 @@ func (ctr *container) cleanBucketBatches(proc *process.Process) {
 func (ctr *container) cleanHashMap() {
 	// The remaining match group belongs to the current JoinMap.
 	ctr.sels = nil
-	// The build batches go with the JoinMap.
-	ctr.invalidateBuildSources()
 	ctr.buildAreaChecked = false
 	ctr.checkBuildArea = false
 	ctr.gatherBuildRowBytes = 0

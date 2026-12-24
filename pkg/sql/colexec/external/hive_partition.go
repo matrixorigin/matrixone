@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 const (
@@ -1183,8 +1184,23 @@ func subsetOf(refs map[string]bool, allowed map[string]bool) bool {
 	return true
 }
 
+// bareColName returns the lower-case name of the column that col reads. ColPos
+// is a position in the pruned TableDef. If it is out of range, the name finds
+// the column. A name that is not resolved is returned whole: the part after
+// its last dot could be the name of a partition column, and the filter would
+// then skip partitions by the wrong column.
+func bareColName(tableDef *plan.TableDef, col *plan.ColRef) string {
+	pos, ok := col.ColPos, true
+	if pos < 0 || int(pos) >= len(tableDef.Cols) {
+		pos, ok = sqlutil.ResolveTableColumn(tableDef, col.Name)
+	}
+	if !ok || int(pos) >= len(tableDef.Cols) {
+		return strings.ToLower(col.Name)
+	}
+	return strings.ToLower(tableDef.Cols[pos].Name)
+}
+
 // collectBareColNames extracts the set of bare column names referenced by an expression.
-// Uses ColPos to look up names from the pruned TableDef (not col.Name which may contain table prefix).
 func collectBareColNames(tableDef *plan.TableDef, expr *plan.Expr) map[string]bool {
 	names := map[string]bool{}
 	var walk func(e *plan.Expr)
@@ -1194,16 +1210,7 @@ func collectBareColNames(tableDef *plan.TableDef, expr *plan.Expr) map[string]bo
 		}
 		switch v := e.Expr.(type) {
 		case *plan.Expr_Col:
-			colPos := v.Col.ColPos
-			if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-				names[strings.ToLower(tableDef.Cols[colPos].Name)] = true
-			} else {
-				name := v.Col.Name
-				if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
-					name = name[idx+1:]
-				}
-				names[strings.ToLower(name)] = true
-			}
+			names[bareColName(tableDef, v.Col)] = true
 		case *plan.Expr_F:
 			for _, arg := range v.F.Args {
 				walk(arg)
@@ -1657,17 +1664,7 @@ func getPartColName(tableDef *plan.TableDef, expr *plan.Expr, partColSet map[str
 	if !ok {
 		return "", false
 	}
-	colPos := col.Col.ColPos
-	var name string
-	if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-		name = strings.ToLower(tableDef.Cols[colPos].Name)
-	} else {
-		name = col.Col.Name
-		if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
-			name = name[idx+1:]
-		}
-		name = strings.ToLower(name)
-	}
+	name := bareColName(tableDef, col.Col)
 	if !partColSet[name] {
 		return "", false
 	}

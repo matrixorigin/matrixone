@@ -21,7 +21,11 @@ def test_malformed_vector_response_rejected(value):
     h = PineconeCompatibleIndex(None, 't', 'v')
     with pytest.raises(QueryError, match='Invalid vector response'):
         h._materialize_matches(
-            [{'id': 1, 'v': value, 'distance': 0}], 'id', ['id', 'v'], {'dimensions': 2}, True, False, ''
+            [{'id': 1, 'v': value, 'distance': 0}],
+            'id',
+            {'id': 'id', 'v': 'v'},
+            {'dimensions': 2, 'precision': 'f32'},
+            '',
         )
 
 
@@ -31,10 +35,8 @@ def test_vector_response_copies_existing_numeric_list():
     row = h._materialize_matches(
         [{'key': 1, 'v': source, 'distance': 0, 'tag': 'a'}],
         'key',
-        ['key', 'v', 'tag'],
-        {'dimensions': 2},
-        True,
-        True,
+        {'key': 'key', 'v': 'v', 'tag': 'tag'},
+        {'dimensions': 2, 'precision': 'f32'},
         '',
     ).matches[0]
     assert row.values == [1.0, 2.0] and row.values is not source
@@ -193,7 +195,9 @@ def test_generated_fulltext_token_survives_subquery_boundary():
 def test_invalid_vector_score_is_typed_even_without_values(score):
     h = PineconeCompatibleIndex(None, 't', 'v')
     with pytest.raises(QueryError, match='Invalid vector response'):
-        h._materialize_matches([{'id': 1, 'distance': score}], 'id', ['id', 'v'], {'dimensions': 2}, False, False, '')
+        h._materialize_matches(
+            [{'id': 1, 'distance': score}], 'id', {'id': 'id'}, {'dimensions': 2, 'precision': 'f32'}, ''
+        )
 
 
 @pytest.mark.parametrize('alias_first', [False, True])

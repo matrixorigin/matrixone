@@ -1900,3 +1900,14 @@ func TestTestingTNWakeupIsClusterLocal(t *testing.T) {
 	require.Equal(t, 1, cap(second))
 	require.True(t, first != second)
 }
+
+// waitForLatestCommit makes a completed write visible before the next read.
+// The reader may use a different SQL connection even on the same CN.
+func waitForLatestCommit(t *testing.T, ctx context.Context, writer, reader cnservice.Service) {
+	t.Helper()
+	commit := writer.GetTxnClient().GetLatestCommitTS()
+	require.False(t, commit.IsEmpty())
+	applied, err := reader.GetTxnClient().WaitLogTailAppliedAt(ctx, commit)
+	require.NoError(t, err)
+	require.True(t, commit.Less(applied))
+}

@@ -512,6 +512,53 @@ func TestTime_CastBetweenTimeInt64(t *testing.T) {
 	}
 }
 
+func TestParseDecimalToTimePreservesFractionalCarry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		input            string
+		targetScale      int32
+		want             Time
+		wantErr          bool
+		outsideMySQLTime bool
+	}{
+		{name: "positive carry", input: "235959.500000", targetScale: 0, want: TimeFromClock(false, 24, 0, 0, 0)},
+		{name: "negative carry", input: "-235959.500000", targetScale: 0, want: TimeFromClock(true, 24, 0, 0, 0)},
+		{name: "positive subsecond", input: "235959.500000", targetScale: 1, want: TimeFromClock(false, 23, 59, 59, 500000)},
+		{name: "negative subsecond", input: "-235959.500000", targetScale: 1, want: TimeFromClock(true, 23, 59, 59, 500000)},
+		{name: "exact microseconds", input: "101010.999999", targetScale: 6, want: TimeFromClock(false, 10, 10, 10, 999999)},
+		{name: "round down", input: "235959.499999", targetScale: 0, want: TimeFromClock(false, 23, 59, 59, 0)},
+		{name: "exact mysql maximum", input: "8385959.000000", targetScale: 0, want: TimeFromClock(false, 838, 59, 59, 0)},
+		{name: "carry beyond mysql maximum", input: "8385959.999999", targetScale: 0, want: TimeFromClock(false, 839, 0, 0, 0), outsideMySQLTime: true},
+		{name: "negative carry beyond mysql maximum", input: "-8385959.999999", targetScale: 0, want: TimeFromClock(true, 839, 0, 0, 0), outsideMySQLTime: true},
+		{name: "invalid original seconds", input: "235960.500000", targetScale: 0, wantErr: true},
+		{name: "invalid original minutes", input: "236000.500000", targetScale: 0, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d64, sourceScale, err := Parse64(tc.input)
+			require.NoError(t, err)
+			got64, err64 := ParseDecimal64ToTime(d64, sourceScale, tc.targetScale)
+
+			d128, sourceScale128, err := Parse128(tc.input)
+			require.NoError(t, err)
+			got128, err128 := ParseDecimal128ToTime(d128, sourceScale128, tc.targetScale)
+
+			if tc.wantErr {
+				require.Error(t, err64)
+				require.Error(t, err128)
+				return
+			}
+			require.NoError(t, err64)
+			require.NoError(t, err128)
+			require.Equal(t, tc.want, got64)
+			require.Equal(t, tc.want, got128)
+			if tc.outsideMySQLTime {
+				require.False(t, IsMySQLTime(got64))
+				require.False(t, IsMySQLTime(got128))
+			}
+		})
+	}
+}
+
 func TestTime_ParseTimeFromDecimal128(t *testing.T) {
 	testCases := []struct {
 		name      string

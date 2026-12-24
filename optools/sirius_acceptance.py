@@ -71,6 +71,30 @@ def _record_identity(reference, actual):
             raise campaign.CampaignError("acceptance evidence semantic inputs differ")
 
 
+def _validate_process_measurements(observations, embedded):
+    if not isinstance(observations, dict):
+        raise campaign.CampaignError("process measurements missing")
+    for name in ("host_process", "go_heap", "gpu_residency", "cpu"):
+        reading = observations.get(name)
+        if name == "gpu_residency" and not embedded:
+            if reading != {"status": "N/A"}:
+                raise campaign.CampaignError("native oracle GPU scope misrepresented")
+            continue
+        if not isinstance(reading, dict) or reading.get("status") is not None:
+            raise campaign.CampaignError(f"{name} measurement unavailable")
+        if name == "cpu":
+            seconds = reading.get("value")
+            if type(seconds) not in (int, float) or not 0 <= seconds < math.inf:
+                raise campaign.CampaignError("invalid CPU time measurement")
+            continue
+        samples, peak = reading.get("samples"), reading.get("peak_bytes")
+        if type(samples) is not int or samples <= 0:
+            raise campaign.CampaignError(f"{name} measurement has no samples")
+        # Sampler.result requires nonzero GPU residency for embedded runs.
+        if type(peak) is not int or peak < 0 or (name == "gpu_residency" and peak == 0):
+            raise campaign.CampaignError(f"invalid {name} peak measurement")
+
+
 def validate(
     timing_campaign,
     timing_records,
@@ -92,20 +116,25 @@ def validate(
     if identity["sdk_build_mode"] != "release":
         raise campaign.CampaignError("final acceptance requires a merged release SDK")
     _record_identity(identity, resource_campaign["provenance"])
-    if len({row["query_id"] for row in timing_records + resource_records}) != len(
-        timing_records
-    ) + len(resource_records):
+    query_ids = {row["query_id"] for row in timing_records + resource_records}
+    if len(query_ids) != len(timing_records) + len(resource_records):
         raise campaign.CampaignError(
             "timing/resource campaigns reused a query identity"
         )
-    by_query = {row["query_id"]: row for row in timing_records + resource_records}
+    # Mirror PublicExecutor.attach_pools on each validated schedule. Window
+    # numbers alone are local to a worker and can recur in the other campaign.
+    successors = {}
+    for records in (timing_records, resource_records):
+        embedded = [row for row in records if row["backend"] == "embedded"]
+        for current, following in zip(embedded, embedded[1:]):
+            successors[current["query_id"]] = following
     for spec, record in zip(
         timing_campaign["schedule"] + resource_campaign["schedule"],
         timing_records + resource_records,
     ):
-        required = {"host_process", "go_heap", "cpu", "gpu_residency"}
-        if not required <= set(record.get("observations", {})):
-            raise campaign.CampaignError("timing measurement source missing")
+        _validate_process_measurements(
+            record.get("observations"), spec["backend"] == "embedded"
+        )
         stats = record.get("execution_stats")
         if spec["backend"] == "embedded":
             if (
@@ -117,12 +146,11 @@ def validate(
                 or stats.get("result_retained_charged_bytes") != 0
             ):
                 raise campaign.CampaignError("timing terminal ownership proof missing")
-            if record["observations"]["gpu_residency"].get("samples", 0) <= 0:
-                raise campaign.CampaignError("actual PID GPU measurement missing")
             pools = record.get("native_pools", {})
             if (
                 pools.get("source") != "sirius-tagged-pools"
                 or pools.get("scope") != "query-window"
+                or pools.get("public_query_id") != record["query_id"]
                 or {pool.get("tier") for pool in pools.get("pools", [])}
                 != {"host", "gpu"}
             ):
@@ -138,7 +166,7 @@ def validate(
                 ):
                     continue
                 observed = pool.get("after_close", {})
-                successor = by_query.get(observed.get("query_id"), {})
+                successor = successors.get(record["query_id"], {})
                 next_pools = successor.get("native_pools", {})
                 matching = [
                     item
@@ -148,6 +176,7 @@ def validate(
                 ]
                 if (
                     observed.get("source") != "next-query-window-begin"
+                    or observed.get("query_id") != successor.get("query_id")
                     or type(pools.get("window")) is not int
                     or observed.get("window") != pools["window"] + 1
                     or next_pools.get("window") != observed["window"]
@@ -168,8 +197,6 @@ def validate(
                     raise campaign.CampaignError(
                         "native logical GPU pool retains query state"
                     )
-        elif record["observations"]["gpu_residency"] != {"status": "N/A"}:
-            raise campaign.CampaignError("native oracle GPU scope misrepresented")
     expected_profiles = {(scale, stream) for scale in (1, 10) for stream in (1, 2, 4)}
     if (
         set((entry.get("scale_factor"), entry.get("streams")) for entry in allocations)
@@ -224,7 +251,7 @@ def validate(
                 query in span_identities
                 or query in physical_query_ids
                 or span.get("phase") != "resource-validation"
-                and query in by_query
+                and query in query_ids
                 or type(start) is not int
                 or type(end) is not int
                 or not previous_end <= start < end

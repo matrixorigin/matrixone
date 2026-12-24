@@ -2226,6 +2226,18 @@ func TestS3FSRangeFollowerDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 		t.Fatal("async range finalizer did not start")
 	}
 
+	// The leader can return before its buffered download is retired.
+	// A follower arriving then may legitimately join that download. Wait
+	// for retirement while keeping disk publication blocked so this case
+	// specifically exercises a new GET during finalization.
+	objects := &fs.diskCache.prefetchObjects
+	key := fs.diskCache.objectKey("foo/bar")
+	require.Eventually(t, func() bool {
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		return len(objects.m[key]) == 0
+	}, diskCacheLifecycleTestTimeout, time.Millisecond)
+
 	follower := newVector()
 	defer follower.Release()
 	followerDone := make(chan error, 1)
@@ -3263,8 +3275,17 @@ func TestS3FSSparseReadLifecycle(t *testing.T) {
 			} else {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
 			}
-			require.Equal(t, tc.opens, storage.opens)
-			require.Equal(t, tc.closes, storage.closes)
+			if tc.cache == "disk" {
+				// The fill of the disk cache closes the first body, and the read does
+				// not wait for that.
+				require.Eventually(t, func() bool {
+					_, closes, _ := storage.counts()
+					return closes == tc.closes
+				}, 10*time.Second, time.Millisecond)
+			}
+			opens, closes, _ := storage.counts()
+			require.Equal(t, tc.opens, opens)
+			require.Equal(t, tc.closes, closes)
 			require.Zero(t, observer.updates.Load())
 			vector.ReleaseReadResultOnError()
 			if tc.firstErr == nil {
@@ -5471,7 +5492,8 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 			var download *objectDownload
 			require.Eventually(t, func() bool {
 				download, _ = d.fileDownload(diskPath, 0, r.Size)
-				return download != nil
+				// A registered download can still be about to open its object.
+				return download != nil && storage.opens.Load() == 1
 			}, 60*time.Second, time.Millisecond)
 
 			entry := IOEntry{Size: tc.size}

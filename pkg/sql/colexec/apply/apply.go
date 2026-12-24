@@ -139,12 +139,10 @@ func (apply *Apply) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, nil
 			}
 			if ctr.inbat.Last() {
-				// last batch
+				// The end of a round of a recursive CTE. It has no rows to apply,
+				// and the next round follows, so the source goes on.
 				result.Batch = ctr.inbat
-				err := apply.Source.ApplyEnd(proc)
-				if err != nil {
-					return result, err
-				}
+				ctr.inbat = nil
 				return result, nil
 			}
 			if ctr.inbat.IsEmpty() {

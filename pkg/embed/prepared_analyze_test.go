@@ -39,7 +39,7 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		require.NoError(t, err)
 		db := recoverySQLClient(t, cn)
 		defer db.Close()
-		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), time.Minute)
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), 3*time.Minute)
 		defer cancel()
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
@@ -65,12 +65,12 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		}
 		// Use the minimum 32 regular persisted blocks required for two workers.
 		svc := cn.RawService().(cnservice.Service)
-		exec("create table " + table + "(id int primary key, v int)")
-		exec("insert into " + table + " select result, if(result=262144,99,result%4) from generate_series(1,262144) g")
+		exec("create table " + table + "(id int primary key, v int, d date, c char(12), s varchar(20), n varchar(20), ci varchar(20) collate utf8mb4_general_ci, w varchar(1024), x varchar(1025))")
+		exec("insert into " + table + " select result, if(result=262144,99,result%4), date_add('2020-01-01', interval result%700 day), concat('c', result%5, '  '), if(result%9=0,null,concat('s', result)), null, if(result%2=0,'Ab','aB'), repeat('w', result%50), repeat('x', result%50) from generate_series(1,262144) g")
 		exec("select mo_ctl('dn','flush','" + table + "')")
 		exec("delete from " + table + " where id=262144")
 		exec("select mo_ctl('dn','flush','" + table + "')")
-		exec("insert into " + table + " values (262145,77),(262146,null)")
+		exec("insert into " + table + " values (262145,77,'2030-01-01','x','last',null,'AB',repeat('w',1024),repeat('x',1025)),(262146,null,null,null,null,null,null,null,null)")
 		stats := func() [4]int {
 			t.Helper()
 			var v [4]int
@@ -87,52 +87,94 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		exec(analyze)
 		require.Equal(t, want, stats())
 
+		// Dates and strings: the statistics must not depend on the workers.
+		columnStats := func(column string, dop int) (values string) {
+			exec(fmt.Sprintf("set session max_dop=%d", dop))
+			exec("analyze table " + table + "(" + column + ")")
+			path := "'$." + column + "'"
+			err := conn.QueryRowContext(ctx, "select concat_ws('/', json_extract(ndv_map,"+path+"), json_extract(null_cnt_map,"+path+"), json_extract(size_map,"+path+"), json_extract(min_val_map,"+path+"), json_extract(max_val_map,"+path+")) from table_stats('"+table+"','get','normal') g").Scan(&values)
+			require.NoError(t, err)
+			return values
+		}
+		for _, column := range []string{"d", "c", "s", "n", "ci", "w", "x"} {
+			serial := columnStats(column, 1)
+			require.NotEmpty(t, serial)
+			require.Equal(t, serial, columnStats(column, 2), column)
+		}
+		exec("create table analyze_worker_test.no_rows(d date, s varchar(20))")
+		exec("analyze table analyze_worker_test.no_rows")
+
+		// Workers without memory for a batch of dates or strings: one worker
+		// reads what is left. It must not matter where they stop, and whether one
+		// or all of them do.
+		for _, column := range []string{"d", "s"} {
+			serial := columnStats(column, 1)
+			for block := int64(1); block <= 3; block++ {
+				for _, freq := range []string{"1:1::", ":::"} {
+					func() {
+						if fault.Enable() {
+							defer fault.Disable()
+						}
+						const point = "analyze_parallel_read_error"
+						require.NoError(t, fault.AddFaultPoint(ctx, point, freq, "echo", block, "worker_visibility", false))
+						defer fault.RemoveFaultPoint(ctx, point)
+						require.Equal(t, serial, columnStats(column, 2), "%s %d %s", column, block, freq)
+					}()
+				}
+			}
+		}
+		exec("set session max_dop=2")
+		exec(analyze)
+
 		// Give the previous publication a distinguishable marker. Only a
 		// real parallel worker can trigger this failure after opening a reader.
 		exec(`select table_cnt from table_stats('` + table + `','patch','{"ndv_map":{"v":3}}') g`)
 		prior := stats()
 		require.Equal(t, 3, prior[1])
-		func() {
-			if fault.Enable() {
-				defer fault.Disable()
-			}
-			const point = "analyze_parallel_read_error"
-			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", 0, "worker_visibility", false))
-			defer fault.RemoveFaultPoint(ctx, point)
-			_, err = conn.ExecContext(ctx, analyze)
-			require.ErrorContains(t, err, "injected parallel ANALYZE reader failure")
-			// Exercise the same error against an isolated statement/CN ledger,
-			// this time with row sampling and more than one column pass.
-			b := process.MustNewExecutionResourceBudget(32<<20, 32<<20)
-			g, err := b.OpenGeneration(1)
-			require.NoError(t, err)
-			stmt := testutil.NewProcess(t)
-			require.NoError(t, stmt.SetExecutionResourceBudgetForTesting(g))
-			stmt.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(2), nil })
-			err = svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
-				db, err := svc.GetEngine().Database(ctx, "analyze_worker_test", tx.Txn())
-				if err != nil {
-					return err
+		// An integer column also fails when a worker gets no memory for a batch.
+		for kind, message := range []string{"injected parallel ANALYZE reader failure", "injected parallel ANALYZE allocation failure"} {
+			func() {
+				if fault.Enable() {
+					defer fault.Disable()
 				}
-				rel, err := db.Relation(ctx, "worker_visibility", nil)
-				if err != nil {
+				const point = "analyze_parallel_read_error"
+				require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", int64(kind), "worker_visibility", false))
+				defer fault.RemoveFaultPoint(ctx, point)
+				_, err = conn.ExecContext(ctx, analyze)
+				require.ErrorContains(t, err, message)
+				// Exercise the same error against an isolated statement/CN ledger,
+				// this time with row sampling and more than one column pass.
+				b := process.MustNewExecutionResourceBudget(32<<20, 32<<20)
+				g, err := b.OpenGeneration(1)
+				require.NoError(t, err)
+				stmt := testutil.NewProcess(t)
+				require.NoError(t, stmt.SetExecutionResourceBudgetForTesting(g))
+				stmt.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(2), nil })
+				err = svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+					db, err := svc.GetEngine().Database(ctx, "analyze_worker_test", tx.Txn())
+					if err != nil {
+						return err
+					}
+					rel, err := db.Relation(ctx, "worker_visibility", nil)
+					if err != nil {
+						return err
+					}
+					tombstones, err := rel.CollectTombstones(ctx, 0, engine.Policy_CollectAllTombstones)
+					if err != nil {
+						return err
+					}
+					require.True(t, tombstones.HasAnyTombstoneFile(), "exercise persisted delete visibility")
+					_, err = rel.(engine.AnalyzableRelation).AnalyzeTable(ctx, engine.AnalyzeTableRequest{
+						ResourceProcess: stmt, Columns: []string{"v", "id"}, TargetRows: 1000,
+					})
 					return err
-				}
-				tombstones, err := rel.CollectTombstones(ctx, 0, engine.Policy_CollectAllTombstones)
-				if err != nil {
-					return err
-				}
-				require.True(t, tombstones.HasAnyTombstoneFile(), "exercise persisted delete visibility")
-				_, err = rel.(engine.AnalyzableRelation).AnalyzeTable(ctx, engine.AnalyzeTableRequest{
-					ResourceProcess: stmt, Columns: []string{"v", "id"}, TargetRows: 1000,
-				})
-				return err
-			}, executor.Options{})
-			require.ErrorContains(t, err, "injected parallel ANALYZE reader failure")
-			require.Greater(t, g.Peak(), uint64(12<<20))
-			require.Zero(t, g.Used())
-			require.Zero(t, b.AggregateUsed())
-		}()
+				}, executor.Options{})
+				require.ErrorContains(t, err, message)
+				require.Greater(t, g.Peak(), uint64(12<<20))
+				require.Zero(t, g.Used())
+				require.Zero(t, b.AggregateUsed())
+			}()
+		}
 		require.Equal(t, prior, stats())
 		exec(analyze)
 		require.Equal(t, want, stats())

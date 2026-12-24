@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -141,6 +142,9 @@ type container struct {
 	rightBatchOffset []uint64
 	rightMatchedIter bitmap.Iterator
 	rightMatchedBat  int // monotonically advancing batIdx during finalize
+	// matchesExchanged is set once this worker has taken its part in combining
+	// the matches of all workers; otherwise Reset has to.
+	matchesExchanged bool
 }
 
 type LoopJoin struct {
@@ -155,14 +159,41 @@ type LoopJoin struct {
 	ResultCols                    []colexec.ResultPos
 	JoinMapTag                    int32
 	JoinType                      plan.Node_JoinType
-	MarkPos                       int
-	allocationAccount             *mpool.AllocationAccount
-	resultAllocation              *mpool.AccountBinding
+	// NullAware, for ANTI: an UNKNOWN condition counts as a match, so a probe
+	// row stays only when the condition is FALSE for every build row (NOT IN,
+	// <op> ALL).
+	NullAware bool
+	// The workers of a parallel FULL OUTER JOIN send their matched build rows
+	// to the merger, which emits the unmatched ones. NumCPU is 0 otherwise.
+	Mailbox           *hashjoin.BitmapMailbox
+	NumCPU            uint64
+	IsMerger          bool
+	MarkPos           int
+	allocationAccount *mpool.AllocationAccount
+	resultAllocation  *mpool.AccountBinding
 	// recursiveProbe is derived from the operator tree during Prepare. An empty
 	// INNER/SEMI build must still drain a recursive probe until its round marker.
 	recursiveProbe bool
+	// probeDecision, if set, learns once per run whether the join skips its probe.
+	probeDecision func(skipped bool)
 
 	vm.OperatorBase
+}
+
+// EmptyBuildSkipsProbe reports whether this join ends without reading its probe
+// input when its build is empty. A recursive probe is still read.
+func (loopJoin *LoopJoin) EmptyBuildSkipsProbe() bool {
+	return loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI
+}
+
+// OnProbeDecision sets the function that the join calls when its build is known,
+// before it reads any probe input. A failed build is no decision.
+func (loopJoin *LoopJoin) OnProbeDecision(f func(skipped bool)) { loopJoin.probeDecision = f }
+
+func (loopJoin *LoopJoin) decideProbe(skipped bool) {
+	if loopJoin.probeDecision != nil {
+		loopJoin.probeDecision(skipped)
+	}
 }
 
 func (loopJoin *LoopJoin) SetAllocationAccount(
@@ -204,6 +235,9 @@ func (loopJoin *LoopJoin) ClearAllocationAccount(
 	if ctr.mp != nil || ctr.expr != nil || ctr.rightRowsMatched != nil ||
 		len(ctr.rightBatchOffset) != 0 || ctr.resBat != nil ||
 		ctr.condWindow != nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if loopJoin.NumCPU > 1 && !loopJoin.Mailbox.Terminal() {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	loopJoin.allocationAccount = nil
@@ -251,6 +285,14 @@ func (loopJoin *LoopJoin) Release() {
 func (loopJoin *LoopJoin) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &loopJoin.ctr
 
+	if loopJoin.NumCPU > 1 {
+		if loopJoin.IsMerger {
+			loopJoin.Mailbox.SealAndDrain(proc.Mp())
+		} else if !ctr.matchesExchanged {
+			loopJoin.Mailbox.Send(nil) // do not let the merger wait for this worker
+		}
+	}
+	ctr.matchesExchanged = false
 	ctr.clearProbeResume()
 	// The executor owns allocations from this execution generation. Prepared
 	// statements must rebuild it after the next account is installed instead

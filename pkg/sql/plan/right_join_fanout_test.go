@@ -53,8 +53,10 @@ func graphPlanBuilder(t *testing.T, joinType planpb.Node_JoinType, rows, ndv flo
 		scan(0, 1), scan(1, 2),
 		{NodeId: 2, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER, Children: []int32{0, 1},
 			OnList: []*planpb.Expr{bind("=", col(1, 1), col(2, 0))}},
+		// The estimate of this filter, 5%, makes the ordinary comparison build on
+		// the left.
 		{NodeId: 3, NodeType: planpb.Node_FILTER, Children: []int32{2},
-			FilterList: []*planpb.Expr{bind("<>", col(1, 0), col(2, 1))}},
+			FilterList: []*planpb.Expr{bind(">", col(1, 0), col(2, 1))}},
 		scan(4, 3),
 		{NodeId: 5, NodeType: planpb.Node_JOIN, JoinType: joinType, Children: []int32{3, 4},
 			OnList: []*planpb.Expr{bind("=", col(1, 0), col(3, 0)), bind("=", col(2, 1), col(3, 1))}},
@@ -322,7 +324,7 @@ func TestFanoutAwareRows(t *testing.T) {
 	builder := graphPlanBuilder(t, planpb.Node_ANTI, 450_000, 10_000)
 	require.Equal(t, 450_000.0, builder.fanoutAwareRows(0), "a scan keeps its estimate")
 	require.InDelta(t, 450_000.0*45, builder.fanoutAwareRows(2), 1)
-	require.InDelta(t, 450_000.0*45*0.9, builder.fanoutAwareRows(3), 1, "<> keeps most rows")
+	require.InDelta(t, 450_000.0*45*0.1, builder.fanoutAwareRows(3), 1, "a filter applies to the fan-out")
 	ordinary, fanout := builder.qry.Nodes[2].Stats.Outcnt, builder.fanoutAwareRows(2)
 	require.Less(t, ordinary, 1_000_000.0)
 	for _, tc := range []struct {

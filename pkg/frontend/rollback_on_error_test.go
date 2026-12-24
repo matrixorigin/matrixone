@@ -405,6 +405,10 @@ func newErrorRollbackWholeTxn(code uint16) error {
 		return moerr.NewBackendCannotConnectNoCtx("test")
 	case moerr.ErrTxnWriteConflict:
 		return moerr.NewTxnWriteConflictNoCtx("test")
+	case moerr.ErrCannotCommitOrphan:
+		return moerr.NewCannotCommitOrphanNoCtx()
+	case moerr.ErrCannotCommitOnInvalidCN:
+		return moerr.NewCannotCommitOnInvalidCNNoCtx()
 	default:
 		panic(fmt.Sprintf("unsupported error code %d", code))
 	}

@@ -1514,7 +1514,9 @@ func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
 			serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 		}
 	})
-	require.NoError(t, ses.SetUserDefinedVar("ts0", "stable-value", "set @ts0 = now()"))
+	const assignment = "set @ts0 = 'stable-value'"
+	require.NoError(t, ses.setUserDefinedVarWithTypeAndReplayability(
+		"ts0", "stable-value", assignment, false, inferUserDefinedVarType("stable-value"), true))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 

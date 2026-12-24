@@ -16,6 +16,7 @@ package aggexec
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -71,6 +72,73 @@ func (op bitOp) computeBytes(a, b []byte) ([]byte, error) {
 		panic(moerr.NewInternalErrorNoCtxf("unsupported bit operation %d", op))
 	}
 	return a, err
+}
+
+// bytesAbsorbed reports whether value is the absorbing state of op. XOR has
+// none; in particular, an all-zero XOR state must keep consuming every byte.
+func (op bitOp) bytesAbsorbed(value []byte) bool {
+	switch op {
+	case bitAnd:
+		var any byte
+		for _, b := range value {
+			any |= b
+		}
+		return any == 0
+	case bitOr:
+		all := byte(0xff)
+		for _, b := range value {
+			all &= b
+		}
+		return all == 0xff
+	case bitXor:
+		return false
+	default:
+		panic(moerr.NewInternalErrorNoCtxf("unsupported bit operation %d", op))
+	}
+}
+
+// computeBytesTracked computes one non-NULL operand and reports whether the
+// resulting state is absorbing. Width mismatches keep the existing error path.
+func (op bitOp) computeBytesTracked(a, b []byte) (bool, error) {
+	if len(a) != len(b) {
+		_, err := op.computeBytes(a, b)
+		return false, err
+	}
+	switch op {
+	case bitAnd:
+		var any uint64
+		i := 0
+		for ; i+8 <= len(a); i += 8 {
+			v := binary.LittleEndian.Uint64(a[i:]) & binary.LittleEndian.Uint64(b[i:])
+			binary.LittleEndian.PutUint64(a[i:], v)
+			any |= v
+		}
+		var tail byte
+		for ; i < len(a); i++ {
+			a[i] &= b[i]
+			tail |= a[i]
+		}
+		return any == 0 && tail == 0, nil
+	case bitOr:
+		all := ^uint64(0)
+		i := 0
+		for ; i+8 <= len(a); i += 8 {
+			v := binary.LittleEndian.Uint64(a[i:]) | binary.LittleEndian.Uint64(b[i:])
+			binary.LittleEndian.PutUint64(a[i:], v)
+			all &= v
+		}
+		tail := byte(0xff)
+		for ; i < len(a); i++ {
+			a[i] |= b[i]
+			tail &= a[i]
+		}
+		return all == ^uint64(0) && tail == 0xff, nil
+	case bitXor:
+		_, err := op.computeBytes(a, b)
+		return false, err
+	default:
+		panic(moerr.NewInternalErrorNoCtxf("unsupported bit operation %d", op))
+	}
 }
 
 func init() {
@@ -219,12 +287,63 @@ func bitOpBytesDef(param types.Type, op bitOp) *AggregateDef {
 		_, err := op.computeBytes(to.GetBytesAt(y), value)
 		return err
 	}
+	foldStep := func(to *vector.Vector, y int, value []byte, mp *mpool.MPool, absorbed bool) (bool, error) {
+		if err := validate(value); err != nil {
+			return false, err
+		}
+		if to.IsNull(uint64(y)) {
+			if err := vector.SetBytesAt(to, y, value, mp); err != nil {
+				return false, err
+			}
+			to.UnsetNull(uint64(y))
+			return op.bytesAbsorbed(value), nil
+		}
+		current := to.GetBytesAt(y)
+		if absorbed && len(current) == len(value) {
+			return true, nil
+		}
+		// An absorbing state still takes the mismatch path to preserve the error.
+		return op.computeBytesTracked(current, value)
+	}
 	return &AggregateDef{
 		Args:   []types.Type{param},
 		Result: param,
 		State:  []StateColumn{{Type: param, Init: InitNull}},
 		Props:  AggregateProps{VarlenaGrowth: GrowthArgBytes},
 		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			if op != bitXor {
+				// Group IDs are nonzero. A collision only discards the cached
+				// absorbing state and repeats work; it cannot change the result.
+				var cacheGroups [256]uint64
+				var cacheAbsorbed [256]bool
+				for i, grp := range groups {
+					if grp == GroupNotMatched {
+						continue
+					}
+					idx := offset + i
+					if args[0].IsNull(uint64(idx)) {
+						continue
+					}
+					x, y := s.Pos(grp - 1)
+					state := s.Column(x, 0)
+					slot := (grp ^ (grp >> 8)) & 255
+					absorbed := false
+					if cacheGroups[slot] == grp {
+						absorbed = cacheAbsorbed[slot]
+					} else {
+						cacheGroups[slot] = grp
+						if !state.IsNull(uint64(y)) {
+							absorbed = op.bytesAbsorbed(state.GetBytesAt(y))
+						}
+					}
+					nextAbsorbed, err := foldStep(state, y, args[0].GetBytesAt(idx), s.MPool(), absorbed)
+					cacheAbsorbed[slot] = nextAbsorbed
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			for i, grp := range groups {
 				if grp == GroupNotMatched {
 					continue

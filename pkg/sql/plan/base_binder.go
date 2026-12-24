@@ -56,6 +56,11 @@ var kAlwaysFalseExpr = &plan.Expr{
 	},
 }
 
+// StoredProcedureVariablePrefix distinguishes bare procedure locals from
+// @user variables in plan.VarRef and the process variable resolvers. Reserve
+// this internal name when binding explicit variables, including quoted names.
+const StoredProcedureVariablePrefix = "\x00sp:"
+
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
 	leaveBinding, bindErr := enterViewSchemaBinding(b.GetContext())
 	if bindErr != nil {
@@ -80,6 +85,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr = makePlan2NullConstExprWithType()
 		expr.Typ = exprImpl.typ
 		expr.Typ.NotNullable = false
+	case *graphKeyColumn:
+		if expr, err = b.impl.BindExpr(exprImpl.UnresolvedName, depth, isRoot); err == nil && !isSameColumnType(expr.Typ, exprImpl.typ) {
+			expr, err = appendCastBeforeExpr(b.GetContext(), expr, exprImpl.typ)
+		}
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
 	case *tree.TimeUnitExpr:
@@ -177,38 +186,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		// check existence
-		if b.GetContext() != nil && b.GetContext().Value(defines.InSp{}) != nil && b.GetContext().Value(defines.InSp{}).(bool) {
-			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
-				for i := len(*tmpScope) - 1; i >= 0; i-- {
-					curScope := (*tmpScope)[i]
-					if _, ok := curScope[name]; ok {
-						typ := types.T_text.ToType()
-						expr = &Expr{
-							Typ: makePlan2Type(&typ),
-							Expr: &plan.Expr_V{
-								V: &plan.VarRef{
-									Name:   name,
-									System: false,
-									Global: false,
-								},
-							},
-						}
-						if typeScopeOK && typeScopes != nil && i < len(*typeScopes) {
-							if targetType, ok := (*typeScopes)[i][name]; ok {
-								expr, err = appendCastBeforeExpr(b.GetContext(), expr, targetType)
-							}
-							if err != nil {
-								return nil, err
-							}
-						}
-						err = nil
-						return
+		if exprImpl.NumParts == 1 && !exprImpl.Star {
+			ctx := b.GetContext()
+			name := strings.ToLower(exprImpl.ColName())
+			if scope := storedProcedureVariableScope(ctx, name); scope >= 0 {
+				typ := types.T_text.ToType()
+				expr = &Expr{
+					Typ:  makePlan2Type(&typ),
+					Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
+				}
+				typeScopes, ok := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+				if ok && typeScopes != nil && scope < len(*typeScopes) {
+					if targetType, ok := (*typeScopes)[scope][name]; ok {
+						return appendCastBeforeExpr(ctx, expr, targetType)
 					}
 				}
+				return expr, nil
 			}
 		}
 		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
@@ -713,6 +706,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 }
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+	if strings.HasPrefix(astExpr.Name, StoredProcedureVariablePrefix) {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "invalid variable name")
+	}
 	typ := types.T_text.ToType()
 	var boundStringDomain uint32
 	var nonStringNull bool
@@ -951,7 +947,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		table = deferred.binding.table
 		col = deferred.binding.cols[colPos]
 	} else if len(table) == 0 {
-		if binding, ok := b.ctx.bindingByCol[col]; ok {
+		if binding, ok := b.ctx.bindingOfColumn(col); ok {
 			if binding != nil {
 				resolvedBinding = binding
 				relPos = binding.tag
@@ -1388,13 +1384,22 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
 	zeroScalarValidationSpecial := b.builder.zeroScalarValidationSpecialGeneration
+	// Only the direct SELECT list of EXISTS can discard a call. A DISTINCT
+	// with OFFSET can consume its values to determine whether a row survives.
+	bindExists := func(sel *tree.Select) {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && astExpr.Exists {
+			subCtx.discardSQLUDFProjection = !clause.Distinct || sel.Limit == nil || sel.Limit.Offset == nil
+		}
+	}
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
+		bindExists(subquery.Select)
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
 		if err != nil {
 			return nil, err
 		}
 	case *tree.Select:
+		bindExists(subquery)
 		nodeID, err = b.builder.bindSelect(subquery, subCtx, false)
 		if err != nil {
 			return nil, err
@@ -1826,6 +1831,8 @@ type numericAstTypeScan struct {
 	hasVar         bool
 	hasUnknown     bool
 	incompatible   bool
+	// enumColumn is set for a column of type ENUM.
+	enumColumn bool
 }
 
 func (s numericAstTypeScan) merge(other numericAstTypeScan) numericAstTypeScan {
@@ -1857,7 +1864,7 @@ func numericAstTypedOperand(typ Type) numericAstTypeScan {
 		return numericAstTypeScan{temporalHints: []Type{makePlan2Type(&hint)}}
 	}
 	if !makeTypeByPlan2Type(typ).IsNumeric() {
-		return numericAstTypeScan{incompatible: true}
+		return numericAstTypeScan{incompatible: true, enumColumn: oid == types.T_enum}
 	}
 	return numericAstTypeScan{strong: []Type{typ}}
 }
@@ -2045,6 +2052,20 @@ func (b *baseBinder) numericAstTypesInternalWithHint(
 		right, err := b.numericAstTypesInternalWithHint(expr.Right, depth, resolveColumn, hint)
 		if err != nil {
 			return numericAstTypeScan{}, err
+		}
+		if expr.Op == tree.INTEGER_DIV {
+			// DIV reads an ENUM as a BIGINT. Without this, a marker next to it
+			// becomes a DOUBLE, and a DECIMAL value is no longer exact.
+			bigint := numericAstTypedOperand(makeSimplePlan2Type(types.T_int64))
+			// A string value with a whole number is exact as well.
+			leftEnum := left.enumColumn && isColumnAst(expr.Left)
+			rightEnum := right.enumColumn && isColumnAst(expr.Right)
+			if leftEnum {
+				left, right = bigint, b.wholeNumberStringAsDecimal(expr.Right, right)
+			}
+			if rightEnum {
+				left, right = b.wholeNumberStringAsDecimal(expr.Left, left), bigint
+			}
 		}
 		return left.merge(right), nil
 	case *tree.UnaryExpr:
@@ -2957,7 +2978,7 @@ func (b *baseBinder) numericColumnTypeInContext(
 	col := astExpr.ColName()
 	table := astExpr.TblName()
 	if table == "" {
-		if binding, ok := ctx.bindingByCol[col]; ok {
+		if binding, ok := ctx.bindingOfColumn(col); ok {
 			if binding == nil {
 				return Type{}, false, true
 			}
@@ -3620,6 +3641,48 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	return ok && isEnumOrSetPlanType(&typ)
 }
 
+// wholeNumberStringAsDecimal adds the exact type of a string parameter to its
+// scan if the value is a whole number or NULL.
+func (b *baseBinder) wholeNumberStringAsDecimal(expr tree.Expr, scan numericAstTypeScan) numericAstTypeScan {
+	param, ok := unwrapParenExpr(expr).(*tree.ParamExpr)
+	if !ok || !scan.hasStringParam || len(scan.weakDecimals) != 0 {
+		return scan
+	}
+	typ, ok := preparedExactNumericStringType(b.GetContext(), param.Offset-1)
+	if ok && typ.Oid.IsInteger() || preparedStringIsNull(b.GetContext(), param.Offset-1) {
+		number := types.New(types.T_decimal128, 20, 0)
+		scan.weakDecimals = []Type{makePlan2Type(&number)}
+	}
+	return scan
+}
+
+// rejectPreparedEnumDivVariable returns the binding error of DIV for an ENUM and
+// a user variable in a prepared statement. The plan keeps the type that the
+// variable has at PREPARE, so a later value could be rounded before DIV.
+func (b *baseBinder) rejectPreparedEnumDivVariable(name string, args []*Expr) error {
+	if name != "div" || len(args) != 2 || b.builder == nil ||
+		!b.builder.isPrepareStatement && preparedSourceBindings(b.GetContext()) == nil {
+		return nil
+	}
+	for i, arg := range args {
+		if arg == nil || arg.Typ.Id != int32(types.T_enum) && implicitlyCastEnum(arg) == nil {
+			continue
+		}
+		variable := false
+		walkLocalCTEExpr(args[1-i], func(e *Expr) { variable = variable || e.GetV() != nil && !e.GetV().System })
+		if variable {
+			argTypes := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
+			return moerr.NewInvalidArg(b.GetContext(), "operator div", argTypes)
+		}
+	}
+	return nil
+}
+
+func isColumnAst(expr tree.Expr) bool {
+	_, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok
+}
+
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {
 	if b.mysqlSpecialTypeAst(expr) {
 		return true
@@ -3791,6 +3854,16 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Prepared parameters use the canonical JSON function name to preserve
+	// their SQL types. Keep the original spelling on the AST for formatting.
+	switch funcName {
+	case "json_member_of":
+		funcName = function.JsonMemberOfFunctionName
+	case "json_group_array":
+		funcName = "json_arrayagg"
+	case "json_group_object":
+		funcName = "json_objectagg"
+	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
 		return nil, err
@@ -3837,6 +3910,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	}
 	if astExpr.IsGeneric && mysqlparser.IsSQLModeSensitiveFunctionName(funcName) {
 		return b.bindGenericFunctionExpr(funcName, astExpr.Exprs, depth)
+	}
+	if funcName == function.JsonMemberOfFunctionName && len(astExpr.Exprs) == 2 {
+		// MEMBER OF chooses stored vs display values for ENUM/SET operands
+		// before binding the arguments. Leave invalid arities to the function checker.
+		cmp := tree.NewComparisonExpr(tree.MEMBER_OF, astExpr.Exprs[0], astExpr.Exprs[1])
+		return b.bindComparisonExpr(cmp, depth, isRoot)
 	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
@@ -4784,22 +4863,25 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 	return expr, nil
 }
 
-func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
-	if ctx == nil || name.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
-		return false
+func storedProcedureVariableScope(ctx context.Context, name string) int {
+	if ctx == nil || ctx.Value(defines.InSp{}) != true {
+		return -1
 	}
 	scopes, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 	if !ok || scopes == nil {
-		return false
+		return -1
 	}
-	variableName := strings.ToLower(name.ColName())
-	found := false
 	for i := len(*scopes) - 1; i >= 0; i-- {
-		if _, found = (*scopes)[i][variableName]; found {
-			break
+		if _, ok := (*scopes)[i][name]; ok {
+			return i
 		}
 	}
-	if !found {
+	return -1
+}
+
+func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
+	variableName := strings.ToLower(name.ColName())
+	if name.NumParts != 1 || storedProcedureVariableScope(ctx, variableName) < 0 {
 		return false
 	}
 	variable := pattern
@@ -4807,7 +4889,7 @@ func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.Unresolved
 		variable = cast.Args[0]
 	}
 	ref := variable.GetV()
-	return ref != nil && !ref.System && !ref.Global && ref.Name == variableName
+	return ref != nil && !ref.System && !ref.Global && ref.Name == StoredProcedureVariablePrefix+variableName
 }
 
 // coerceBoolNumericAggregateArg gives SUM/AVG over a BOOL argument the MySQL
@@ -5136,7 +5218,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 					}
 				}
 			} else {
+				previous := b.conditionalSQLUDFCall
+				if idx > 0 && conditionallyEvaluatesScalarArgument(&plan.ObjectRef{ObjName: name}) {
+					b.conditionalSQLUDFCall = true
+				}
 				expr, err = b.impl.BindExpr(arg, depth, false)
+				b.conditionalSQLUDFCall = previous
 			}
 			b.suppressDefaultValueBindType = previousSuppressDefaultValueBindType
 			b.inetNtoaNumericLiteralContext = previousInetNtoaNumericLiteralContext
@@ -5298,7 +5385,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if rewriteErr != nil {
 		return nil, rewriteErr
 	}
-	args = rewrittenArgs
+	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
+	if rewriteErr != nil {
+		return nil, rewriteErr
+	}
+	if err := b.rejectPreparedEnumDivVariable(name, args); err != nil {
+		return nil, err
+	}
 	var numericInLeft *Expr
 	if b.ctx != nil {
 		if isMixedNumericInList(name, args) {
@@ -5423,11 +5516,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	}
 	if name == "between" && len(args) == 3 && b.builder != nil &&
 		containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
-		if _, expandRange := dateStringBetweenNormalization(args); expandRange {
-			// The DATE/string range expansion (normalizeDateStringComparisonArgs)
-			// rebinds its left operand in each of the two comparisons. Memoize it
-			// so a volatile source such as nextval still runs once, the same
-			// contract the IN expansion above uses.
+		_, expandDateRange := dateStringBetweenNormalization(args)
+		castBothDatetimeBounds, expandDatetimeRange := datetimeStringBetweenNormalization(args)
+		if tableDumpPreDatetimeFractionalComparison(b.GetContext()) {
+			castBothDatetimeBounds = false
+			expandDatetimeRange = false
+		}
+		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds {
+			// Temporal/string range expansion rebinds its left operand in each
+			// comparison. Fractional DATETIME bounds that stay fused here can still
+			// be expanded by the later order check. Memoize every such volatile
+			// source so all expansion paths evaluate it once.
 			if err := b.markVolatileInLeft(args[0]); err != nil {
 				return nil, err
 			}
@@ -6468,6 +6567,13 @@ func bindFuncExprImplUdf(
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 			}
 		}
+		// The body may never reference an argument, or a later rewrite may
+		// remove the entire call. Preserve its sources before either happens.
+		if b.builder != nil {
+			if err := b.builder.retainSQLUDFSources(boundArgs); err != nil {
+				return nil, err
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -6505,11 +6611,12 @@ func bindFuncExprImplUdf(
 				return bound(expr)
 			}
 		}
-		if requiresUDFSourceValidation {
+		var unused []*plan.Expr
+		if requiresUDFSourceValidation || len(udfArgs) < len(boundArgs) {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
 				used[arg] = struct{}{}
-				if !queryBody {
+				if !requiresUDFSourceValidation || !queryBody {
 					continue
 				}
 				needsRemap, err := udfArgumentNeedsZeroScalarRemap(b.builder, arg)
@@ -6520,13 +6627,12 @@ func bindFuncExprImplUdf(
 					return nil, moerr.NewNYI(b.GetContext(), "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 				}
 			}
-			var unused []*plan.Expr
 			for _, arg := range boundArgs {
 				if _, ok := used[arg]; !ok {
 					unused = append(unused, arg)
 				}
 			}
-			if len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
+			if requiresUDFSourceValidation && len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
 				sources, err := collectUDFArgumentAuthorizationSources(b.builder, unused, nil)
 				if err != nil {
 					return nil, err
@@ -6541,6 +6647,25 @@ func bindFuncExprImplUdf(
 					b.builder.zeroScalarRetentionGeneration++
 				}
 			}
+		}
+		finishSQLCall := func(expr *plan.Expr) (*plan.Expr, error) {
+			result, err := validateBoundResult(expr)
+			if err != nil {
+				return nil, err
+			}
+			_, project := b.impl.(*ProjectionBinder)
+			if project && b.ctx != nil && b.ctx.discardSQLUDFProjection {
+				// Keep diagnostics and dependencies, but don't let flattening
+				// turn the discarded call's subqueries into executable joins.
+				if err := b.builder.retainSQLUDFSources([]*plan.Expr{result}); err != nil {
+					return nil, err
+				}
+				null := makePlan2NullConstExprWithType()
+				null.Typ = result.Typ
+				null.Typ.NotNullable = false
+				return null, nil
+			}
+			return b.evaluateUnusedSQLUDFArgs(unused, result)
 		}
 		if valueBinder, ok := b.impl.(*DefaultBinder); ok && valueBinder.allowSubquery &&
 			b.builder != nil && b.builder.valuesSubqueryBinding.rows != nil {
@@ -6569,7 +6694,7 @@ func bindFuncExprImplUdf(
 			if err != nil {
 				return nil, err
 			}
-			return validateBoundResult(expr)
+			return finishSQLCall(expr)
 		}
 		query := substmts[0]
 		if valueQuery != nil {
@@ -6580,7 +6705,7 @@ func bindFuncExprImplUdf(
 				if err != nil {
 					return nil, err
 				}
-				return validateBoundResult(expr)
+				return finishSQLCall(expr)
 			}
 			query = valueQuery
 		}
@@ -6588,7 +6713,7 @@ func bindFuncExprImplUdf(
 		if err != nil {
 			return nil, err
 		}
-		return validateBoundResult(expr)
+		return finishSQLCall(expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
@@ -6604,6 +6729,79 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+func (builder *QueryBuilder) retainSQLUDFSources(args []*plan.Expr) error {
+	for _, arg := range args {
+		if !hasSubquery(arg) && arg.GetDependent() == nil {
+			continue
+		}
+		sources, err := collectUDFArgumentAuthorizationSources(builder, args, nil)
+		if err != nil {
+			return err
+		}
+		return builder.retainZeroScalarAuthorizationSources(sources)
+	}
+	return nil
+}
+
+// Use a searched CASE with a total, non-null condition for each omitted
+// argument. IS NULL always returns a boolean, even for a NULL input. Its
+// IS NOT NULL test therefore demands the input without changing the body
+// value, duplicating the body or casting unrelated argument types together.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	var guard *plan.Expr
+	for _, arg := range args {
+		if arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		if sub := arg.GetSub(); sub != nil && b.builder != nil && b.builder.scalarRootZeroNeedsDependent(sub) {
+			continue
+		}
+		// A join would check cardinality even for rows that skip this call
+		// or a conditional branch inside the argument itself.
+		if hasSubquery(arg) {
+			var err error
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			if err != nil {
+				return nil, err
+			}
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	result, err := BindFuncExprImplByPlanExpr(b.GetContext(), "case", []*plan.Expr{guard, body})
+	if err != nil {
+		return nil, err
+	}
+	// Binary provenance can be known at bind time (a literal) or arise at
+	// execution (a parameter or user variable). Only transparent leaf values
+	// need the internal overload.
+	source := plan.GuardedValueSource(body)
+	if source.GetLit().GetIsBin() || source.GetP() != nil || source.GetV() != nil {
+		if err := RequirePersistedProtocolVersion(b.GetContext(), b.GetProcess(), defines.MORPCVersion135); err != nil {
+			return nil, err
+		}
+		result.GetF().Func.Obj = function.EncodeOverloadID(function.CASE, plan.GuardedLiteralCaseOverload)
+	}
+	return result, nil
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is
@@ -9336,8 +9534,12 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
-	return bindFuncExprImplByPlanExpr(
+	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
+	if err == nil && plan.IsGuardedLiteralCase(original) {
+		bound.GetF().Func.Obj = original.Func.Obj
+	}
+	return bound, err
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -9531,8 +9733,17 @@ func bindFuncExprImplByPlanExpr(
 	if dateRangeExpr != nil {
 		return dateRangeExpr, nil
 	}
+	datetimeRangeExpr, err := normalizeDatetimeStringComparisonArgs(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
+	if datetimeRangeExpr != nil {
+		return datetimeRangeExpr, nil
+	}
 	if strings.EqualFold(name, "inet_ntoa") {
-		normalizeInetNtoaBinaryPlanLiteral(args)
+		if err := normalizeInetNtoaBinaryPlanLiteral(ctx, args); err != nil {
+			return nil, err
+		}
 	}
 	// HEX/BIT literals are stored as raw bytes in a VARCHAR-shaped plan
 	// expression. BIN and CONV treat non-empty values up to eight bytes as
@@ -9547,7 +9758,7 @@ func bindFuncExprImplByPlanExpr(
 	// and materialize the wide case as zero; routing either through the binary
 	// cast would otherwise return an error or turn the empty value into 0.
 	if (name == "bin" || name == "conv") && len(args) > 0 && isBinaryNumericLiteral(args[0]) {
-		literal := args[0].GetLit()
+		literal := plan.NumericLiteralSource(args[0])
 		payloadLen := len(literal.GetSval())
 		switch {
 		case payloadLen == 0:
@@ -9557,7 +9768,10 @@ func bindFuncExprImplByPlanExpr(
 			// A raw HEX/BIT value wider than uint64 evaluates to zero for these
 			// functions in MySQL. The result is independent of the requested
 			// base, so a typed zero is sufficient and avoids a cast error.
-			args[0] = makePlan2Uint64ConstExprWithType(0)
+			args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(0))
+			if err != nil {
+				return nil, err
+			}
 		default:
 			target := types.T_uint64.ToType()
 			if name == "conv" {
@@ -10809,7 +11023,7 @@ func bindFuncExprImplByPlanExpr(
 		// IsBin. Integral seconds retain TIME(0) metadata even when overload
 		// resolution casts them to FLOAT, whose result advertises TIME(6).
 		if len(args) == 3 {
-			if literal := args[2].GetLit(); literal != nil && literal.IsBin {
+			if literal := plan.NumericLiteralSource(args[2]); literal != nil && literal.IsBin {
 				returnType.Scale = 0
 			} else if types.T(args[2].Typ.Id).IsInteger() {
 				returnType.Scale = 0
@@ -11155,6 +11369,10 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if name == "json_objectagg" && idx == 0 && argsType[idx].Oid == types.T_json {
+					// Member names use serialized JSON. An implicit cast would
+					// conflate the JSON string "10" with the number 10.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
 					// Only this value/default boundary needs JSON's serialized document.
 					// An implicit JSON string cast would remove quotes, while a JSON
@@ -13570,6 +13788,13 @@ func dateStringBetweenNormalization(args []*Expr) (castBothBounds bool, expandRa
 	}
 	promote1, parseable1 := dateStringLiteralPromotion(args[1])
 	promote2, parseable2 := dateStringLiteralPromotion(args[2])
+	return temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2)
+}
+
+// temporalStringBetweenNormalization is the shared fused-versus-expanded
+// policy for temporal string bounds. DATE and DATETIME keep their distinct
+// per-bound promotion rules but cannot diverge on the resulting range shape.
+func temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2 bool) (castBothBounds bool, expandRange bool) {
 	if !promote1 && !promote2 {
 		return false, false
 	}
@@ -13620,6 +13845,100 @@ func dateStringLiteralPromotion(expr *Expr) (promote bool, datetimeParseable boo
 func datetimeMaxScaleType() *types.Type {
 	datetimeType := types.T_datetime.ToTypeWithScale(6)
 	return &datetimeType
+}
+
+// MySQL preserves a string literal's fractional seconds when comparing it
+// with DATETIME, even when the DATETIME operand has a smaller scale. Promote
+// only a literal whose value would change if rounded to the column scale;
+// lossless literals keep the existing column domain and index fast path.
+// BETWEEN uses the same per-bound decision as the independent comparisons
+// produced by NOT BETWEEN. Both parseable bounds can keep the fused range with
+// DATETIME(6) casts while the column retains its declared domain and fast path;
+// a mixed bound requires expansion to independent comparisons.
+func normalizeDatetimeStringComparisonArgs(ctx context.Context, name string, args []*Expr) (*Expr, error) {
+	if tableDumpPreDatetimeFractionalComparison(ctx) {
+		return nil, nil
+	}
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=":
+		if len(args) != 2 {
+			return nil, nil
+		}
+		for _, pos := range []int{0, 1} {
+			if args[pos] == nil || args[1-pos] == nil || args[pos].Typ.Id != int32(types.T_datetime) {
+				continue
+			}
+			promote, _ := datetimeStringLiteralPromotion(args[1-pos], args[pos].Typ.Scale)
+			if !promote {
+				continue
+			}
+			castExpr, err := appendCastBeforeExpr(ctx, args[1-pos], makePlan2Type(datetimeMaxScaleType()))
+			if err != nil {
+				return nil, err
+			}
+			args[1-pos] = castExpr
+			return nil, nil
+		}
+	case "between":
+		castBothBounds, expandRange := datetimeStringBetweenNormalization(args)
+		if castBothBounds {
+			for _, pos := range []int{1, 2} {
+				castExpr, err := appendCastBeforeExpr(ctx, args[pos], makePlan2Type(datetimeMaxScaleType()))
+				if err != nil {
+					return nil, err
+				}
+				args[pos] = castExpr
+			}
+			return nil, nil
+		}
+		if !expandRange {
+			return nil, nil
+		}
+		// Keep a volatile operand single-evaluated when no binder-issued memo is
+		// available. The query binder assigns the shared memo before this hook.
+		if containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
+			return nil, nil
+		}
+		return bindBetweenAsComparisons(ctx, args)
+	}
+	return nil, nil
+}
+
+// datetimeStringBetweenNormalization mirrors the DATE range decision using
+// the DATETIME column scale. The binder consults the same decision before
+// expansion so both comparisons share one evaluation of a volatile operand.
+func datetimeStringBetweenNormalization(args []*Expr) (castBothBounds bool, expandRange bool) {
+	if len(args) != 3 || args[0] == nil || args[1] == nil || args[2] == nil ||
+		args[0].Typ.Id != int32(types.T_datetime) {
+		return false, false
+	}
+	scale := args[0].Typ.Scale
+	promote1, parseable1 := datetimeStringLiteralPromotion(args[1], scale)
+	promote2, parseable2 := datetimeStringLiteralPromotion(args[2], scale)
+	return temporalStringBetweenNormalization(promote1, parseable1, promote2, parseable2)
+}
+
+func datetimeStringLiteralPromotion(expr *Expr, scale int32) (promote bool, datetimeParseable bool) {
+	if scale < 0 || scale > 6 || !isDateComparisonStringLiteral(expr) {
+		return false, false
+	}
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || lit.IsBin {
+		return false, false
+	}
+	text, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false, false
+	}
+	fullPrecision, err := types.ParseDatetime(text.Sval, 6)
+	if err != nil {
+		return false, false
+	}
+	columnPrecision, err := types.ParseDatetime(text.Sval, scale)
+	if err != nil {
+		return false, true
+	}
+	return fullPrecision != columnPrecision, true
 }
 
 // MySQL compares scalar TIME expressions to strings as text, but converts a
@@ -14501,7 +14820,7 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 		// arithmetic already gives these literals. Binary introducer strings are
 		// excluded on purpose; they keep ordinary string truthiness.
 		if isBinaryNumericLiteral(expr) {
-			if literal := expr.GetLit(); literal != nil && !literal.Isnull {
+			if literal := plan.NumericLiteralSource(expr); literal != nil && !literal.Isnull {
 				nonzero := false
 				for _, b := range []byte(literal.GetSval()) {
 					if b != 0 {
@@ -14511,7 +14830,8 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 				}
 				// The folded BOOL constant is already the boolean value; the
 				// pending cast must not wrap it again.
-				return makePlan2BoolConstExprWithType(nonzero), true, nil
+				replacement, err := replaceGuardedLiteral(ctx, expr, makePlan2BoolConstExprWithType(nonzero))
+				return replacement, true, err
 			}
 		}
 		// Boolean contracts (WHERE/HAVING/ON predicates, AND/OR/NOT, CASE WHEN,
@@ -15558,11 +15878,26 @@ func isCanonicalStringLiteralCast(expr *plan.Expr) bool {
 		types.T(expr.Typ.Id) == types.T_varchar
 }
 
+// replaceGuardedLiteral substitutes a binder-computed value without dropping
+// the UDF argument evaluations that produce it. The replacement is computed,
+// so it uses an ordinary CASE rather than the literal-provenance overload.
+func replaceGuardedLiteral(ctx context.Context, source, replacement *Expr) (*Expr, error) {
+	if !plan.IsGuardedLiteralCase(source.GetF()) {
+		return replacement, nil
+	}
+	args := source.GetF().Args
+	body, err := replaceGuardedLiteral(ctx, args[1], replacement)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{args[0], body})
+}
+
 func isBinaryNumericLiteral(expr *Expr) bool {
 	if expr == nil {
 		return false
 	}
-	literal := expr.GetLit()
+	literal := plan.NumericLiteralSource(expr)
 	if literal == nil || !literal.IsBin {
 		return false
 	}
@@ -15581,21 +15916,23 @@ func isBinaryNumericLiteral(expr *Expr) bool {
 // value has leading zero bytes. Binary introducer strings are deliberately not
 // included: unlike HEX/BIT literals, they retain ordinary string-prefix
 // semantics in INET_NTOA.
-func normalizeInetNtoaBinaryPlanLiteral(args []*Expr) {
+func normalizeInetNtoaBinaryPlanLiteral(ctx context.Context, args []*Expr) error {
 	if len(args) != 1 || !isBinaryNumericLiteral(args[0]) {
-		return
+		return nil
 	}
-	literal := args[0].GetLit()
+	literal := plan.NumericLiteralSource(args[0])
 	payload := []byte(literal.GetSval())
 	if len(payload) == 0 {
-		return
+		return nil
 	}
 	value := new(big.Int).SetBytes(payload)
+	number := value.Uint64()
 	if value.BitLen() > 64 {
-		args[0] = makePlan2Uint64ConstExprWithType(math.MaxUint64)
-		return
+		number = math.MaxUint64
 	}
-	args[0] = makePlan2Uint64ConstExprWithType(value.Uint64())
+	var err error
+	args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(number))
+	return err
 }
 
 func stripNameConstParens(expr tree.Expr) tree.Expr {

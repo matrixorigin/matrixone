@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -128,7 +128,10 @@ type LocalDisttaeDataSource struct {
 	rc struct {
 		prefetchDisabled bool
 		// fewBlocks disables the whole-object prefetch of a scan of fewer than 4 blocks.
-		fewBlocks           bool
+		fewBlocks bool
+		// singleBlockScan disables object-level column prefetch when the full scan
+		// reliably selects only one persisted block.
+		singleBlockScan     bool
 		batchPrefetchCursor int
 		prefetch            readutil.ScanPrefetch
 		WorkspaceLocked     bool
@@ -216,6 +219,18 @@ func (ls *LocalDisttaeDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
 	ls.rc.prefetchDisabled = len(orderby) > 0 && ls.Limit == 0
 }
 
+func (ls *LocalDisttaeDataSource) SetSingleBlockScan(single bool) {
+	ls.rc.singleBlockScan = single
+}
+
+func (ls *LocalDisttaeDataSource) BoundedColumnPrefetch(ctx context.Context) bool {
+	return ls.rc.singleBlockScan && len(ls.OrderBy) == 0 && !ls.rc.prefetchDisabled && !readutil.IsPartialScanScope(ctx)
+}
+
+func (ls *LocalDisttaeDataSource) PrefetchInitializedForTest() bool {
+	return ls.rc.prefetch.InitializedForTest()
+}
+
 func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
 	return ls.OrderBy
 }
@@ -275,112 +290,29 @@ func (ls *LocalDisttaeDataSource) getBlockZMs(ctx context.Context) ([]index.ZM, 
 	}
 
 	def := ls.table.tableDef
-
-	// Find the column by name instead of using ColPos directly.
-	// In JOIN scenarios, ColPos points to the projection list position,
-	// not the table column position. We need to find the column by name.
-	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
-
-	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
-	// Use LastIndex to handle cases where column name itself might contain dots
-	if idx := strings.LastIndex(orderByColName, "."); idx >= 0 {
-		orderByColName = orderByColName[idx+1:]
-	}
-
-	// Validate RelPos: In JOIN scenarios, RelPos indicates which table the column belongs to.
-	// For LocalDisttaeDataSource, we typically only handle one table (RelPos=0 or -1).
-	// If RelPos > 0, it might indicate the column is from a joined table, which we can't handle here.
-	// However, in practice, ORDER BY columns from joined tables might still be processed,
-	// so we'll proceed but log a warning if RelPos seems inconsistent.
-	relPos := orderByCol.Col.RelPos
-	if relPos > 0 {
-		// This might be a column from a joined table, but we'll still try to find it
-		// in the current table definition as the column might have been projected.
-		logutil.Debug("getBlockZMs: ORDER BY column has RelPos > 0, might be from joined table",
-			zap.String("column", orderByCol.Col.Name),
-			zap.Int32("RelPos", relPos))
-	}
-
-	// First try to use Name2ColIndex if available (O(1) lookup)
-	// Note: Name2ColIndex keys should be lowercase according to proto definition
-	if def.Name2ColIndex != nil {
-		if colIdx, ok := def.Name2ColIndex[orderByColName]; ok {
-			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
-				// Verify the found column's type matches the ORDER BY expression type
-				foundCol := def.Cols[colIdx]
-				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(foundCol.Seqnum)
-				} else {
-					logutil.Warn("getBlockZMs: type mismatch in Name2ColIndex lookup",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", foundCol.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// If Name2ColIndex is not available or lookup failed, search by name
-	if orderByColIDX == -1 {
-		for _, col := range def.Cols {
-			if strings.ToLower(col.Name) == orderByColName {
-				// Verify type match before using this column
-				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(col.Seqnum)
-					break
-				} else {
-					logutil.Debug("getBlockZMs: found column by name but type mismatch, continuing search",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", col.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// Fallback to ColPos only if:
-	// 1. Name lookup completely failed
-	// 2. RelPos is 0 or -1 (indicating it's from the current table, not a joined table)
-	// 3. ColPos is within valid bounds
-	// This fallback is risky in JOIN scenarios, so we add extra validation
-	if orderByColIDX == -1 {
-		if relPos <= 0 && orderByCol.Col.ColPos >= 0 && int(orderByCol.Col.ColPos) < len(def.Cols) {
-			fallbackCol := def.Cols[int(orderByCol.Col.ColPos)]
-			// Verify type match before using fallback
-			if fallbackCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-				orderByColIDX = int(fallbackCol.Seqnum)
-				logutil.Debug("getBlockZMs: using ColPos fallback",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.String("foundColumn", fallbackCol.Name))
-			} else {
-				logutil.Warn("getBlockZMs: ColPos fallback type mismatch",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.Int32("foundType", fallbackCol.Typ.Id),
-					zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-			}
-		}
-	}
-
-	// If we still haven't found the column, return a plan error.
-	if orderByColIDX == -1 {
-		var availableCols []string
-		for _, col := range def.Cols {
-			availableCols = append(availableCols, fmt.Sprintf("%s(type=%d)", col.Name, col.Typ.Id))
-		}
-		return nil, nil, moerr.NewInternalErrorf(ctx,
-			"getBlockZMs: cannot find column for ORDER BY: name=%s, ColPos=%d, RelPos=%d, expectedType=%d, tableColsCount=%d, availableCols=%v",
-			orderByCol.Col.Name, orderByCol.Col.ColPos, relPos, ls.OrderBy[0].Expr.Typ.Id, len(def.Cols), availableCols)
-	}
-
 	sliceLen := ls.rangeSlice.Len()
 	blockZMS := make([]index.ZM, sliceLen)
 	// Null counts ride the same immutable metadata the zone maps come from
 	// (an upper bound of visible NULLs under any tombstone overlay), so the
 	// reader can honor a leading NULL placement without extra object reads.
 	blockNulls := make([]uint32, sliceLen)
+
+	// Only the name finds the column: ColPos counts the columns that the scan
+	// reads, and in a join those of the projection. A column that is not
+	// resolved leaves every zone map unknown, so that the scan reads all
+	// blocks. Another column's zone maps would drop rows.
+	pos, ok := sqlutil.ResolveTableColumn(def, orderByCol.Col.Name)
+	if !ok || int(pos) >= len(def.Cols) || def.Cols[pos].Typ.Id != ls.OrderBy[0].Expr.Typ.Id {
+		logutil.Warn("getBlockZMs: ORDER BY column not resolved, reading all blocks",
+			zap.String("table", def.Name),
+			zap.String("column", orderByCol.Col.Name),
+			zap.Int32("ColPos", orderByCol.Col.ColPos),
+			zap.Int32("RelPos", orderByCol.Col.RelPos),
+			zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
+		return blockZMS, blockNulls, nil
+	}
+	orderByColIDX := int(def.Cols[pos].Seqnum)
+
 	var objDataMeta objectio.ObjectDataMeta
 	var location objectio.Location
 	for i := ls.rangesCursor; i < sliceLen; i++ {
@@ -610,7 +542,7 @@ func (ls *LocalDisttaeDataSource) Next(
 			}
 
 			info = ls.rangeSlice.Get(ls.rangesCursor)
-			if !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+			if ls.columnPrefetchAllowed(ctx) {
 				ls.rc.prefetch.Reach(ctx, ls.fs, info, seqNums)
 			}
 			ls.rangesCursor++
@@ -833,7 +765,6 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	var (
 		skipMask       objectio.Bitmap
 		packer         *types.Packer
-		hasOffsets     bool // the entry's rows are already set in entryRows
 		entryRows      bitmap.Bitmap
 		retainedRowIds []objectio.Rowid
 	)
@@ -845,8 +776,11 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 		pkPos = ls.workspaceColumnPosition(uint16(pkSeqNum))
 	}
 	enableBF := ls.memPKFilter.HasMemberFilter()
+	var pointKeys [][]byte
 	if enableBF {
 		bfPos = ls.workspaceColumnPosition(uint16(ls.memPKFilter.BFSeqNum))
+	} else {
+		pointKeys = ls.memPKFilter.PointKeys()
 	}
 
 	for {
@@ -912,48 +846,37 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 			continue
 		}
 
-		// Exact single-key probes answer through the per-batch key index: the
-		// definitive hit/miss avoids re-encoding the whole batch's primary
-		// keys, which kept growing single-row UPDATE statement cost with the
-		// transaction's size (issue 26796). The answer stays equivalent to
-		// the FilterVector path only while both provisos hold:
-		//
-		//   - no independent membership filter is attached to this scan: a
-		//     membership filter binds its own column (e.g. __mo_index_pri_col)
-		//     and its set can be exact, so a primary-key hit alone never
-		//     proves the row may surface;
-		//   - the filter's bound column matches the column the index was
-		//     built on, so index and filter encode the same key domain.
-		//
-		// Both fail closed to the FilterVector plus membership path below.
-		if exactKey, isExact := ls.memPKFilter.ExactPointKey(); isExact &&
-			entry.pkRange.inited &&
-			!enableBF &&
-			entry.pkCheckPos == pkPos {
-			index, built := ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
-			if built {
-				readutil.RecordIndexProbeForTest()
-				rowOffs := index.offsets[string(exactKey)]
-				if len(rowOffs) == 0 {
-					ls.wsCursor++
+		// Probe all physical keys for one SQL point through the batch index
+		// (issue 26796). A separate membership filter or a different indexed
+		// column still requires the vector path below.
+		var index *insertKeyOffsets
+		var indexed bool
+		if len(pointKeys) > 0 && entry.pkRange.inited && entry.pkCheckPos == pkPos {
+			index, indexed = ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
+		}
+		if indexed {
+			readutil.RecordIndexProbeForTest()
+			found := false
+			for _, key := range pointKeys {
+				offsets := index.offsets[string(key)]
+				if len(offsets) == 0 {
 					continue
 				}
-				if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
-					return err
+				if !found {
+					if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
+						return err
+					}
+					found = true
 				}
-				for _, off := range rowOffs {
+				for _, off := range offsets {
 					entryRows.Add(uint64(off))
 				}
-				hasOffsets = true
-				// shared tail below consumes entryRows and applies tombstones
-			} else {
-				hasOffsets = false
+			}
+			if !found {
+				ls.wsCursor++
+				continue
 			}
 		} else {
-			hasOffsets = false
-		}
-
-		if !hasOffsets {
 			if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
 				return err
 			}
@@ -1968,13 +1891,21 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []u
 		ctx, policy, seqNums, ls.rangeSlice, n, ls.rangesCursor, ls.rangesCursor, begin, end)
 }
 
+func (ls *LocalDisttaeDataSource) columnPrefetchAllowed(ctx context.Context) bool {
+	return !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && !ls.rc.singleBlockScan &&
+		fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch)
+}
+
 // prefetchPolicy returns the scan's file service policy, and false when the
 // scan prefetches nothing.
 func (ls *LocalDisttaeDataSource) prefetchPolicy(ctx context.Context) (fileservice.Policy, bool) {
+	if ls.rc.prefetchDisabled {
+		return 0, false
+	}
 	policy := fileservice.GetFileServicePolicy(ctx)
 	columns := policy.Any(fileservice.ColumnPrefetch)
-	// An ordered scan prefetches no columns.
-	if ls.rc.prefetchDisabled || columns && len(ls.OrderBy) > 0 || ls.rc.fewBlocks && !columns {
+	// An ordered scan or confirmed single-block point scan prefetches no object columns.
+	if columns && (len(ls.OrderBy) > 0 || ls.rc.singleBlockScan) || ls.rc.fewBlocks && !columns {
 		return policy, false
 	}
 	return policy, true

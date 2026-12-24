@@ -73,16 +73,33 @@ func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8)
 	}
 }
 
-// blockedFilterTestKeys hashes and checks each key in one pass.
+// blockedFilterHashMul holds the multipliers of blockedFilterHash. As constants
+// the compiler rebuilds them for every key, four instructions each. A loop that
+// first copies them from here into locals keeps them in registers.
+var blockedFilterHashMul = [2]uint64{0xff51afd7ed558ccd, 0xc4ceb9fe1a85ec53}
+
+// blockedFilterTestKeys hashes and checks each key in one pass. A filter always
+// has a block; the check for none spares the loop a bounds check per key.
 func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	mask := uint64(len(blocks) - 1)
 	result = result[:len(keys)]
+	if len(blocks) == 0 {
+		clear(result)
+		return
+	}
+	mask := uint64(len(blocks) - 1)
 	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
 	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
 	one := archsimd.BroadcastUint32x4(1)
 	down := blockedFilterDown()
+	m1, m2 := blockedFilterHashMul[0], blockedFilterHashMul[1]
 	for i, k := range keys {
-		h := blockedFilterHash(uint64(int64(k)))
+		// blockedFilterHash, with its multipliers from registers.
+		h := uint64(int64(k))
+		h ^= h >> 33
+		h *= m1
+		h ^= h >> 33
+		h *= m2
+		h ^= h >> 33
 		result[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one, down)
 	}
 }

@@ -596,7 +596,7 @@ func (builder *QueryBuilder) applyIndicesWithOrder(nodeID int32, colRefCnt map[[
 		// none and no-ops -- no double rewrite.
 		if scanNode := builder.resolveScanNodeWithIndex(node, 1); scanNode != nil {
 			filterids, filterFTIdxs := builder.getFullTextMatchFiltersFromScanNode(scanNode)
-			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(nil, scanNode, filterids, nil)
+			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(node, scanNode, filterids, nil)
 			if len(filterids) > 0 || len(wrappedFTExprs) > 0 {
 				return builder.applyIndicesForAggUsingFullTextIndex(nodeID, nil, node, scanNode,
 					filterids, filterFTIdxs, wrappedFTExprs, wrappedFTIdxs, colRefCnt, idxColMap)
@@ -924,7 +924,7 @@ func (builder *QueryBuilder) applyIndicesForProjectWithOrder(nodeID int32, projN
 			// a MATCH wrapped in a larger expression drives the aggregate rewrite too:
 			// `select count(*) from t where match(...) > 0.5` has no bare match at all.
 			wrappedFTExprs, wrappedFTIdxs := builder.getWrappedFullTextMatches(
-				nil, path.scanNode, filterids, nil)
+				path.aggNode, path.scanNode, filterids, nil)
 
 			// #29065: a grouped query whose only MATCH is an aggregate -- `MAX(match) AS score ...
 			// HAVING score > 0` / `HAVING MAX(match) > 0` -- has no scan-level driver, so the
@@ -1277,7 +1277,24 @@ func containsVolatileFunction(expr *plan.Expr) bool {
 	return containsVolatileFunctionImpl(expr, false)
 }
 
+// A volatility policy applies to the whole expression, including the
+// arguments of calls admitted as execution-stable.
+type volatilityPolicy uint8
+
+const (
+	strictVolatility volatilityPolicy = iota
+	guardedScalarLift
+	rowOrderingLabel
+)
+
 func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPolicy bool) bool {
+	if allowCandidateAccessIntegerPolicy {
+		return containsVolatileFunctionAllowing(expr, guardedScalarLift)
+	}
+	return containsVolatileFunctionAllowing(expr, strictVolatility)
+}
+
+func containsVolatileFunctionAllowing(expr *plan.Expr, policy volatilityPolicy) bool {
 	if expr == nil {
 		return true
 	}
@@ -1292,15 +1309,28 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 		overloadID := exprImpl.F.Func.Obj & function.DistinctMask
 		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
 		stablePolicy := false
-		if ok && allowCandidateAccessIntegerPolicy && isTemporalIntegerPolicyCast(expr) {
+		if ok && policy == guardedScalarLift && isTemporalIntegerPolicyCast(expr) {
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
+		} else if ok && (policy == guardedScalarLift || policy == rowOrderingLabel) && validMySQLSpecialDisplayCall(exprImpl.F) {
+			// The ENUM/SET label display of an operand under its own
+			// declaration maps every ordinal the type admits to its label,
+			// with no session input, clock or diagnostic (#35440). Its legacy
+			// real-time flag keeps folding and cross-execution reuse off;
+			// both rewrites operate within one execution.
+			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
+			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics()
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
 			return true
 		}
+		// Some external calls (e.g. llm_chat) have no volatility flag.
+		// Require positive proof for every other call in a newly admitted row.
+		if policy == rowOrderingLabel && !stablePolicy && !isProvenPureScalarFunction(exprImpl.F) {
+			return true
+		}
 		for _, arg := range exprImpl.F.Args {
-			if containsVolatileFunctionImpl(arg, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(arg, policy) {
 				return true
 			}
 		}
@@ -1309,27 +1339,27 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 			return true
 		}
 		for _, item := range exprImpl.List.List {
-			if containsVolatileFunctionImpl(item, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(item, policy) {
 				return true
 			}
 		}
 	case *plan.Expr_W:
 		window := exprImpl.W
-		if window == nil || containsVolatileFunctionImpl(window.WindowFunc, allowCandidateAccessIntegerPolicy) {
+		if window == nil || containsVolatileFunctionAllowing(window.WindowFunc, policy) {
 			return true
 		}
 		for _, expr := range window.PartitionBy {
-			if containsVolatileFunctionImpl(expr, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(expr, policy) {
 				return true
 			}
 		}
 		for _, orderBy := range window.OrderBy {
-			if containsVolatileFunctionImpl(orderBy.GetExpr(), allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(orderBy.GetExpr(), policy) {
 				return true
 			}
 		}
 		for _, bound := range []*plan.FrameBound{window.GetFrame().GetStart(), window.GetFrame().GetEnd()} {
-			if value := bound.GetVal(); value != nil && containsVolatileFunctionImpl(value, allowCandidateAccessIntegerPolicy) {
+			if value := bound.GetVal(); value != nil && containsVolatileFunctionAllowing(value, policy) {
 				return true
 			}
 		}
@@ -2188,7 +2218,7 @@ func (builder *QueryBuilder) detectFullTextGuard(projNode *plan.Node) []int32 {
 
 	if path.aggNode != nil {
 		filterids, _ := builder.getFullTextMatchFiltersFromScanNode(path.scanNode)
-		wrappedExprs, _ := builder.getWrappedFullTextMatches(nil, path.scanNode, filterids, nil)
+		wrappedExprs, _ := builder.getWrappedFullTextMatches(path.aggNode, path.scanNode, filterids, nil)
 		if len(filterids) > 0 || len(wrappedExprs) > 0 {
 			return []int32{path.scanNode.NodeId}
 		}
@@ -2446,7 +2476,7 @@ func regularIndexPrefixMetadataUsable(idxDef *IndexDef) bool {
 	for prefixPart := range prefixLengths {
 		matched := false
 		for _, part := range idxDef.Parts {
-			if prefixPart == catalog.ResolveAlias(part) {
+			if !catalog.IsAlias(part) && prefixPart == part {
 				matched = true
 				break
 			}
@@ -2577,9 +2607,29 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
+	// Search prefilters invoke the early planner on copies of the scan.
+	// Their access path must not depend on a generated JSON probe.
+	_, membership := builder.vectorMembershipScans[nodeID]
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && !membership {
+		builder.addGeneratedJSONIndexFilters(node)
+	}
+	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
+		// The generated key is necessary, not independent of the residual.
+		// Bound the access estimate without multiplying their selectivities.
+		originalStats := node.Stats
+		for _, probe := range node.FilterList[len(originalFilters):] {
+			if sel := probe.Selectivity; finitePositive(sel) && sel < node.Stats.Selectivity {
+				estimate := *node.Stats
+				estimate.Selectivity = sel
+				estimate.Outcnt = min(estimate.Outcnt, estimate.TableCnt*sel)
+				node.Stats = &estimate
+			}
+		}
+		defer func() { node.Stats = originalStats }()
+	}
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
-		// The synthesized ranges are only for index matching. Keep them out of
+		// The synthesized predicates are only for index matching. Keep them out of
 		// the executable base scan, regardless of which access path wins.
 		defer func() { node.FilterList = originalFilters }()
 	}
@@ -3484,8 +3534,7 @@ func (builder *QueryBuilder) makeIndexLookupPartExpr(idxDef *IndexDef, partPos i
 		return nil, moerr.NewInvalidInputNoCtxf("invalid index part position %d", partPos)
 	}
 
-	partName := catalog.ResolveAlias(idxDef.Parts[partPos])
-	return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+	return builder.makeIndexPartExprFromInputExpr(inputExpr, idxDef.Parts[partPos], prefixLengths)
 }
 
 // lowerIndexComparisonLeaf lowers one proved component comparison into the
@@ -3708,7 +3757,7 @@ func indexOnlyResidualLeadingFilterPositions(idxDef *IndexDef, tableDef *plan.Ta
 
 func indexOnlyResidualLeadingFilterPositionsForPrefix(idxDef *IndexDef, tableDef *plan.TableDef, filterList []*plan.Expr, leadingPos []int32, usesPrefixComparison bool) []int32 {
 	return serializedLookupResidualLeadingFilterPositions(tableDef, filterList, leadingPos, usesPrefixComparison,
-		indexTableStoredKeySerialFunc(idxDef) == "serial_full")
+		indexTableStoresNullComponents(idxDef))
 }
 
 // Both regular indexes and compound primary/cluster keys must retain the SQL
@@ -6018,9 +6067,33 @@ func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Nod
 	return scan
 }
 
+// nameRegularIndexOnlyScan records the source binding independently of the
+// physical column names used by text EXPLAIN and scan consumers.
+func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
+	tag := scan.BindingTags[0]
+	builder.addNameByColRef(tag, scan.TableDef)
+	sourceTag := source.BindingTags[0]
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[tag] = alias
+		return
+	}
+	var tableName string
+	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
+		if binding := ctx.bindingByTag[sourceTag]; binding != nil {
+			tableName = binding.table
+		}
+	}
+	if tableName == "" && len(source.TableDef.Cols) > 0 {
+		tableName = qualifiedColumnTableName(builder.nameByColRef[[2]int32{sourceTag, 0}], source.TableDef.Cols[0].Name)
+	}
+	if tableName != "" {
+		builder.scanTableAliasByTag[tag] = tableName
+	}
+}
+
 // appendRegularIndexOnlyScan publishes an already constructed scan.
 func (builder *QueryBuilder) appendRegularIndexOnlyScan(source, scan *plan.Node) int32 {
-	builder.addNameByColRef(scan.BindingTags[0], scan.TableDef)
+	builder.nameRegularIndexOnlyScan(source, scan)
 	id := builder.appendNode(scan, builder.ctxByNode[source.NodeId])
 	builder.inheritIndexHints(id, source.NodeId)
 	forceScanNodeStatsTP(id, builder)
@@ -6072,6 +6145,7 @@ func (builder *QueryBuilder) trySpatialIndexOnlyScan(idxDef *IndexDef, node *pla
 		newFilterList = append(newFilterList, replaceColumnsForExpr(DeepCopyExpr(filter), spatialColMap))
 	}
 
+	builder.inheritScanTableAlias(node.BindingTags[0], idxTag)
 	idxScanInfo := plan.IndexScanInfo{
 		IsIndexScan:    true,
 		IndexName:      idxDef.IndexName,

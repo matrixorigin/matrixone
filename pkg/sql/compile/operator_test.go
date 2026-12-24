@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1779,6 +1780,28 @@ func TestDupOperatorHashJoinSharesMailboxOnlyWithinGeneration(t *testing.T) {
 	require.NotSame(t, dup1.Mailbox, nextGeneration.Mailbox)
 }
 
+// The workers of a FULL OUTER JOIN without equality have to combine their
+// matches; other loop joins and a single worker have nothing to exchange.
+func TestDupOperatorLoopJoinSharesMailboxForFullOuter(t *testing.T) {
+	op := loopjoin.NewArgument()
+	op.JoinType = plan.Node_OUTER
+
+	dupCtx := newOperatorDupContext()
+	dup1 := dupOperatorWithContext(op, 0, 2, dupCtx).(*loopjoin.LoopJoin)
+	dup2 := dupOperatorWithContext(op, 1, 2, dupCtx).(*loopjoin.LoopJoin)
+	require.Nil(t, op.Mailbox, "duplicating must not mutate the reusable template")
+	require.NotNil(t, dup1.Mailbox)
+	require.Same(t, dup1.Mailbox, dup2.Mailbox)
+	require.Equal(t, []uint64{2, 2}, []uint64{dup1.NumCPU, dup2.NumCPU})
+	require.Equal(t, []bool{true, false}, []bool{dup1.IsMerger, dup2.IsMerger})
+	nextGeneration := dupOperatorWithContext(op, 0, 2, newOperatorDupContext()).(*loopjoin.LoopJoin)
+	require.NotSame(t, dup1.Mailbox, nextGeneration.Mailbox)
+
+	require.Zero(t, dupOperator(op, 0, 1).(*loopjoin.LoopJoin).NumCPU)
+	op.JoinType = plan.Node_LEFT
+	require.Nil(t, dupOperator(op, 0, 2).(*loopjoin.LoopJoin).Mailbox)
+}
+
 func TestDupOperatorAssignsSharedShuffleConsumerIndex(t *testing.T) {
 	hashBuild := hashbuild.NewArgument()
 	hashBuild.IsShuffle = true
@@ -2139,4 +2162,39 @@ func TestPreInsertEstimatedRowsAreOnlyBoundedPrefetchHints(t *testing.T) {
 			require.Equal(t, tc.want, op.EstimatedRowCount)
 		})
 	}
+}
+
+// A null-aware ANTI LoopJoin keeps its flag in every parallel copy and across
+// the remote encoding; a lost flag would make a copy count UNKNOWN as no match.
+func TestLoopJoinNullAwareSurvivesDupAndRemote(t *testing.T) {
+	node := &plan.Node{
+		NodeType:      plan.Node_JOIN,
+		JoinType:      plan.Node_ANTI,
+		NullAwareList: true,
+		ProjectList:   []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		SendMsgList:   []plan.MsgHeader{{MsgTag: 1, MsgType: int32(message.MsgJoinMap)}},
+		OnList:        []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)},
+	}
+	op := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer op.Release()
+	require.True(t, op.NullAware)
+	copied := dupOperator(op, 1, 2).(*loopjoin.LoopJoin)
+	defer copied.Release()
+	require.True(t, copied.NullAware)
+	_, instruction, err := convertToPipelineInstruction(copied, nil, nil, 0)
+	require.NoError(t, err)
+	bytes, err := instruction.Marshal()
+	require.NoError(t, err)
+	var decoded pipeline.Instruction
+	require.NoError(t, decoded.Unmarshal(bytes))
+	decodedOp, err := convertToVmOperator(&decoded, nil, nil)
+	require.NoError(t, err)
+	roundtrip := decodedOp.(*loopjoin.LoopJoin)
+	defer roundtrip.Release()
+	require.True(t, roundtrip.NullAware)
+
+	node.NullAwareList = false
+	plain := constructLoopJoin(node, []types.Type{types.T_int32.ToType()}, []types.Type{types.T_int32.ToType()}, nil)
+	defer plain.Release()
+	require.False(t, plain.NullAware)
 }

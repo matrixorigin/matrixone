@@ -34,6 +34,19 @@ func (n *graphPropertyNull) Accept(v tree.Visitor) (tree.Expr, bool) {
 	return v.Exit(node)
 }
 
+// graphKeyColumn is a column that holds the key of a vertex in another type. It
+// binds to the column converted to the type of the vertex key, so that a row of
+// a search has the type of the vertex key whichever edge reached the vertex.
+type graphKeyColumn struct {
+	*tree.UnresolvedName
+	typ Type
+}
+
+func (n *graphKeyColumn) Accept(v tree.Visitor) (tree.Expr, bool) {
+	node, _ := v.Enter(n)
+	return v.Exit(node)
+}
+
 func (t *GraphElementTable) matchesLabels(labels []*tree.CStr) bool {
 	if len(labels) == 0 {
 		return true
@@ -49,6 +62,7 @@ func (t *GraphElementTable) matchesLabels(labels []*tree.CStr) bool {
 // graphPosition holds the eligible element tables of one pattern position.
 type graphPosition struct {
 	labels   []*tree.CStr
+	repeated bool // a quantified edge
 	vertices []*GraphElementTable
 	edges    []*GraphEdgeTable
 }
@@ -96,6 +110,7 @@ func graphLabelUnion[T comparable](ctx context.Context, labels []*tree.CStr, ind
 // graphVariableDomain collects every position of one named variable.
 type graphVariableDomain struct {
 	edge      bool
+	repeated  bool // declared by a quantified edge, which binds it once per repetition
 	positions []graphPosition
 	nullTypes map[string]Type
 }
@@ -157,18 +172,16 @@ func (d *graphVariableDomain) remember(name string, typ Type) Type {
 // resolvePositions builds the eligible element tables of every position and
 // the domain of every named variable.
 func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
-	path := &p.pattern.Paths[0]
 	p.domains = make(map[string]*graphVariableDomain)
-	p.positions = make([]graphPosition, 0, 1+2*len(path.Hops))
 	budget := p.builder.graphBudget
-	resolve := func(el tree.GraphElement, edge bool) error {
+	resolve := func(el tree.GraphElement, edge, repeated bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		pos := graphPosition{labels: el.Labels}
+		pos := graphPosition{labels: el.Labels, repeated: repeated}
 		var err error
 		if edge {
-			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, nil, "edge", budget)
+			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, p.graph.allEdges, "edge", budget)
 		} else {
 			pos.vertices, err = graphLabelUnion(ctx, el.Labels, p.graph.vertices, p.graph.allVertices, "vertex", budget)
 		}
@@ -179,9 +192,12 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 		if el.Variable != nil {
 			name := el.Variable.Compare()
 			d := p.domains[name]
-			if d == nil {
-				d = &graphVariableDomain{edge: edge}
+			switch {
+			case d == nil:
+				d = &graphVariableDomain{edge: edge, repeated: repeated}
 				p.domains[name] = d
+			case repeated || d.repeated:
+				return moerr.NewInvalidInputf(ctx, "graph variable %s of a quantified edge pattern is declared more than once", name)
 			}
 			if d.edge != edge {
 				return moerr.NewInvalidInputf(ctx, "graph variable %s is used as both a vertex and an edge", name)
@@ -190,16 +206,36 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 		}
 		return nil
 	}
-	if err := resolve(path.Source, false); err != nil {
-		return err
+	for i := range p.pattern.Paths {
+		path := &p.pattern.Paths[i]
+		p.offsets = append(p.offsets, len(p.positions))
+		if err := resolve(path.Source, false, false); err != nil {
+			return err
+		}
+		for _, hop := range path.Hops {
+			if err := resolve(hop.Edge, true, hop.Quantifier != nil); err != nil {
+				return err
+			}
+			if err := resolve(hop.Destination, false, false); err != nil {
+				return err
+			}
+		}
 	}
-	for _, hop := range path.Hops {
-		if err := resolve(hop.Edge, true); err != nil {
-			return err
+	for _, path := range p.pattern.Paths {
+		if path.Variable == nil {
+			continue
 		}
-		if err := resolve(hop.Destination, false); err != nil {
-			return err
+		name := path.Variable.Compare()
+		if p.domains[name] != nil {
+			return moerr.NewInvalidInputf(ctx, "graph variable %s is used as both a path and an element", name)
 		}
+		if p.paths[name] {
+			return moerr.NewInvalidInputf(ctx, "graph path variable %s is declared more than once", name)
+		}
+		if p.paths == nil {
+			p.paths = make(map[string]bool)
+		}
+		p.paths[name] = true
 	}
 	return nil
 }

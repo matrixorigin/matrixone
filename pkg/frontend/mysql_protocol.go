@@ -391,24 +391,10 @@ func (mp *MysqlProtocolImpl) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet
 	ses := execCtx.ses.(*Session)
 	isShowTableStatus := ses.GetShowStmtType() == ShowTableStatus
 
-	//group row - allocate space for rows in the batch
-	//Note: mrs.Data is primarily used for show table status (which only uses mrs.Data[0]),
-	//but we need to allocate enough space to avoid index out of bounds errors if
-	//appendResultSetTextRow is called (which accesses mrs.Data via ColumnIsNull).
-	//For normal queries using WriteResultSetRow2, mrs.Data is not accessed, but we
-	//allocate it defensively to prevent crashes if code paths change.
-	//Optimization: Only allocate what's needed - 1 row for show table status, n rows otherwise
+	// Only SHOW TABLE STATUS goes through a row of values, reused for each row.
+	// Every other statement encodes the cells of the batch directly.
 	if isShowTableStatus {
-		// For show table status, only need 1 row (reused in loop)
-		mrs.Data = make([][]interface{}, 1)
-		mrs.Data[0] = make([]interface{}, len(bat.Vecs))
-	} else {
-		// For other queries, allocate n rows to prevent index out of bounds
-		// if any code path accesses mrs.Data (e.g., via sendResultSet)
-		mrs.Data = make([][]interface{}, n)
-		for i := 0; i < n; i++ {
-			mrs.Data[i] = make([]interface{}, len(bat.Vecs))
-		}
+		mrs.Data = [][]interface{}{make([]interface{}, len(bat.Vecs))}
 	}
 
 	colSlices := &ColumnSlices{
@@ -1619,6 +1605,21 @@ func (mp *MysqlProtocolImpl) appendCountOfBytesLenEnc(value []byte) error {
 	return nil
 }
 
+// appendDecimalLenEnc appends the text of a decimal cell, with zerofillDigits
+// digits before the point if the column has ZEROFILL, with length encoded to
+// the buffer.
+func (mp *MysqlProtocolImpl) appendDecimalLenEnc(colSlices *ColumnSlices, r, i uint64, zerofillDigits int) error {
+	text, err := AppendDecimal(mp.strconvBuffer[:0], colSlices, r, i)
+	if err != nil {
+		return err
+	}
+	mp.strconvBuffer = text
+	if zerofillDigits > 0 {
+		return AppendStringLenEnc(mp, padZerofillDecimalText(string(text), zerofillDigits))
+	}
+	return AppendCountOfBytesLenEnc(mp, text)
+}
+
 // append an int64 value converted to string with length encoded to the buffer
 // return the buffer
 func (mp *MysqlProtocolImpl) appendStringLenEncOfInt64(value int64) error {
@@ -2434,6 +2435,9 @@ func setColFlag(column *MysqlColumn, col *planPb.ColDef) {
 	}
 	if col.Unique {
 		column.flag |= uint16(defines.UNIQUE_KEY_FLAG)
+	}
+	if col.MultipleKey {
+		column.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
 	}
 	if column.auto_incr {
 		column.flag |= uint16(defines.AUTO_INCREMENT_FLAG)
@@ -3387,11 +3391,7 @@ func (mp *MysqlProtocolImpl) appendResultSetBinaryRow2(mrs *MysqlResultSet, colS
 			}
 		// TODO: some type, we use string now. someday need fix it
 		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, rowIdx, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, padZerofillDecimalText(value, mysqlColumn.zerofillPadDigitsForRender()))
+			err = mp.appendDecimalLenEnc(colSlices, rowIdx, i, mysqlColumn.zerofillPadDigitsForRender())
 			if err != nil {
 				return err
 			}
@@ -3553,11 +3553,7 @@ func (mp *MysqlProtocolImpl) appendResultSetTextRow2(mrs *MysqlResultSet, colSli
 				return err
 			}
 		case defines.MYSQL_TYPE_DECIMAL:
-			value, err := GetDecimal(colSlices, r, i)
-			if err != nil {
-				return err
-			}
-			err = AppendStringLenEnc(mp, padZerofillDecimalText(value, mysqlColumn.zerofillPadDigitsForRender()))
+			err = mp.appendDecimalLenEnc(colSlices, r, i, mysqlColumn.zerofillPadDigitsForRender())
 			if err != nil {
 				return err
 			}
@@ -4212,33 +4208,39 @@ func (mp *MysqlProtocolImpl) MakeEOFPayload(warnings, status uint16) []byte {
 }
 
 // receiveExtraInfo tries to receive salt and labels read from proxy module.
-func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) {
-	// TODO(volgariver6): when proxy is stable, remove this deadline setting.
+func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) error {
+	// Direct clients wait for our greeting. Only probe for the first byte.
+	reader := bufio.NewReader(rs.RawConn())
 	if err := rs.RawConn().SetReadDeadline(time.Now().Add(defaultSaltReadTimeout)); err != nil {
 		mp.ses.Debugf(mp.ctx, "failed to set deadline for salt updating: %v", err)
-		return
+		return err
 	}
 	defer func() {
 		if err := rs.RawConn().SetReadDeadline(time.Time{}); err != nil {
 			mp.ses.Debugf(mp.ctx, "failed to clear deadline for salt updating: %v", err)
 		}
 	}()
-	var i proxy.ExtraInfo
-	reader := bufio.NewReader(rs.RawConn())
-	if err := i.Decode(reader); err != nil {
-		// If the error is timeout, we treat it as normal case and do not update extra info.
+	if _, err := reader.Peek(1); err != nil {
 		if err, ok := err.(net.Error); ok && err.Timeout() {
 			mp.ses.Debug(mp.ctx, "cannot get salt, maybe not use proxy",
 				zap.Error(err))
-		} else {
-			mp.ses.Error(mp.ctx, "failed to get extra info",
-				zap.Error(err))
+			return nil
 		}
-		return
+		return err
+	}
+	// A fragmented proxy frame must not fall back to a greeting with the
+	// CN-local ID. Bound the whole remaining frame, not each read.
+	if err := rs.RawConn().SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	var i proxy.ExtraInfo
+	if err := i.Decode(reader); err != nil {
+		mp.ses.Error(mp.ctx, "failed to get extra info", zap.Error(err))
+		return err
 	}
 	if len(i.Salt) != 20 {
 		mp.ses.Error(mp.ctx, "invalid proxy salt length", zap.Int("length", len(i.Salt)))
-		return
+		return moerr.NewInternalErrorNoCtx("invalid proxy salt length")
 	}
 
 	// must from proxy if extraInfo is received
@@ -4254,6 +4256,7 @@ func (mp *MysqlProtocolImpl) receiveExtraInfo(rs *Conn) {
 	}
 	ses.clientAddr = i.ClientAddr
 	ses.proxyAddr = mp.Peer()
+	return nil
 }
 
 func generate_salt(n int) []byte {

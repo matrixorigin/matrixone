@@ -208,8 +208,8 @@ func (r *groupSpillReader) Free() {
 
 // groupSpillWriter restores the historical 64 KiB write coalescing without a
 // Go-heap buffer. At most spillNumBuckets instances are live. Its optional
-// storage uses ordinary statement capacity and falls back to direct writes
-// under pressure, leaving the mandatory recovery floor to spill scratch.
+// storage uses ordinary statement capacity. A denied writer can still coalesce
+// one record on spent hash scratch; otherwise it falls back to direct writes.
 type groupSpillWriter struct {
 	ctr       *container
 	target    io.Writer
@@ -217,7 +217,7 @@ type groupSpillWriter struct {
 	pageCache spillio.SequentialWriteCache
 	ctx       context.Context
 	buffer    reusableSpillBuffer
-	disabled  bool
+	disabled  bool // no private buffer; a record can still borrow hash scratch
 	failed    error
 }
 
@@ -250,8 +250,7 @@ func (w *groupSpillWriter) ensureBuffer() error {
 	if err = buffer.Resize(spillWrBufSize); err != nil {
 		buffer.Free()
 		if mpool.IsRetryableAllocationCapacity(err) {
-			// Coalescing is optional. Direct writes preserve bounded recovery
-			// semantics when a deliberately tiny account cannot admit it.
+			// Don't retry ordinary allocation on every codec fragment.
 			w.disabled = true
 			return nil
 		}
@@ -278,7 +277,19 @@ func (w *groupSpillWriter) Write(value []byte) (int, error) {
 	if err := w.ensureBuffer(); err != nil {
 		return 0, err
 	}
-	if w.disabled {
+	if w.buffer == nil {
+		return w.writePhysical(value)
+	}
+	limit := w.buffer.Cap()
+	// With very few groups the borrowed prefix can be just a few bytes.
+	// Don't split an already contiguous value into tiny physical writes.
+	if w.disabled && len(value) > limit {
+		if err := w.Flush(); err != nil {
+			return 0, err
+		}
+		if err := w.ctx.Err(); err != nil {
+			return 0, err
+		}
 		return w.writePhysical(value)
 	}
 	written := 0
@@ -286,12 +297,12 @@ func (w *groupSpillWriter) Write(value []byte) (int, error) {
 		if err := w.ctx.Err(); err != nil {
 			return written, err
 		}
-		space := spillWrBufSize - w.buffer.Len()
+		space := limit - w.buffer.Len()
 		if space == 0 {
 			if err := w.Flush(); err != nil {
 				return written, err
 			}
-			space = spillWrBufSize
+			space = limit
 		}
 		n := min(space, len(value))
 		accepted, err := w.buffer.Write(value[:n])
@@ -335,14 +346,14 @@ func (w *groupSpillWriter) WriteSelectedFixedRows(
 	if err := w.ensureBuffer(); err != nil {
 		return 0, err
 	}
-	if w.disabled {
+	if w.buffer == nil || w.buffer.Cap() < width {
 		written := 0
 		for _, selected := range rows {
 			row := int(selected)
 			if row < 0 || row >= len(data)/width {
 				return written, mpool.ErrAllocationAccountInvalid
 			}
-			n, err := w.writePhysical(data[row*width : (row+1)*width])
+			n, err := w.Write(data[row*width : (row+1)*width])
 			written += n
 			if err != nil {
 				return written, err
@@ -353,16 +364,17 @@ func (w *groupSpillWriter) WriteSelectedFixedRows(
 
 	written := 0
 	rowCount := len(data) / width
+	limit := w.buffer.Cap()
 	for len(rows) != 0 {
 		if err := w.ctx.Err(); err != nil {
 			return written, err
 		}
-		spaceRows := (spillWrBufSize - w.buffer.Len()) / width
+		spaceRows := (limit - w.buffer.Len()) / width
 		if spaceRows == 0 {
 			if err := w.Flush(); err != nil {
 				return written, err
 			}
-			spaceRows = spillWrBufSize / width
+			spaceRows = limit / width
 		}
 		chunkRows := min(spaceRows, len(rows))
 		oldLength := w.buffer.Len()
@@ -421,10 +433,10 @@ func (w *groupSpillWriter) WriteSelectedVarlenaRows(
 		if err := w.ctx.Err(); err != nil {
 			return written, err
 		}
-		if !w.disabled {
+		if w.buffer != nil {
 			start := w.buffer.Len()
 			end := start
-			output := w.buffer.Bytes()[:spillWrBufSize]
+			output := w.buffer.Bytes()[:w.buffer.Cap()]
 			for len(rows) > 0 {
 				value := values[rows[0]].GetByteSlice(area)
 				if len(value) > len(output)-end-4 {

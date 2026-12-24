@@ -126,6 +126,15 @@ func TestGraphTableKeepsUnsupportedShapes(t *testing.T) {
 	require.Equal(t, "*", g.Paths[0].Hops[0].Quantifier.Text)
 	g, _ = parseGraphTable(t, q("p = (a)-[IS l]->(b)"))
 	require.Equal(t, "p", g.Paths[0].Variable.Compare())
+	for match, variable := range map[string]string{"any shortest (a)-[IS l]->*(b)": "", "p = ANY SHORTEST (a)->{2,}(b)": "p"} {
+		g, _ = parseGraphTable(t, q(match))
+		require.True(t, g.Paths[0].AnyShortest, match)
+		if variable != "" {
+			require.Equal(t, variable, g.Paths[0].Variable.Compare())
+		}
+	}
+	_, err := ParseOne(context.Background(), q("any longest (a)->*(b)"), 1)
+	require.ErrorContains(t, err, "expected SHORTEST after ANY")
 	g, _ = parseGraphTable(t, q("(a)-[IS l]->(b), (b)-[IS l]->(c)"))
 	require.Len(t, g.Paths, 2)
 	g, _ = parseGraphTable(t, q("(a)->(b)<-(c)-(d)"))
@@ -140,6 +149,7 @@ func TestGraphTableKeepsUnsupportedShapes(t *testing.T) {
 		"(a)-[e IS l]->{2}(b)", "(a)-[e IS l]-{1,}(b)", "(a)-[e IS l]-{,3}(b)",
 		"(a)<-[e IS l]-*(b)", "(a)-[e IS l]->+(b)", "p = (a)-[IS l]->(b)",
 		"(a)-[IS l]->(b), (b)-[IS l]->(c)", "(a)->(b)<-(c)-(d)", "()-[e]->()",
+		"any shortest (a)-[e IS l]->*(b)", "p = any shortest (a)->{,3}(b), any = (a), shortest = (b)",
 	} {
 		g, _ := parseGraphTable(t, q(text))
 		formatted := tree.String(g, dialect.MYSQL)
@@ -159,6 +169,7 @@ func TestGraphTableRemainsAnIdentifier(t *testing.T) {
 		"select * from graph_table",
 		"select * from graph_table(1) as g",
 		"select * from generate_series(1, 3) as source",
+		"select shortest from shortest as shortest where 1 = any (select shortest from t)",
 		"select a->'$.x', a->>'$.y' from t",
 		"select * from t where match(a) against('x')",
 		"select * from t where a - b > 0 and c <-1",

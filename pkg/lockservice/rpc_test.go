@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
@@ -1982,58 +1983,62 @@ func TestResetBackendWaitHonorsContext(t *testing.T) {
 }
 
 func TestResetBackendClusterStartupWaitHonorsContext(t *testing.T) {
-	service := t.Name()
-	runtime.SetupServiceBasedRuntime(service, runtime.DefaultRuntime())
-	hakeeper := &blockedClusterClient{
-		started: make(chan struct{}, 1),
-		release: make(chan struct{}),
-	}
-	cluster := clusterservice.NewMOCluster(service, hakeeper, time.Hour)
-	defer func() {
-		close(hakeeper.release)
-		cluster.Close()
-	}()
+	// The context deadline runs on synctest's fake clock, so it cannot expire
+	// before ResetBackend has closed the pinned routes and waits for the cluster.
+	synctest.Test(t, func(t *testing.T) {
+		service := t.Name()
+		runtime.SetupServiceBasedRuntime(service, runtime.DefaultRuntime())
+		hakeeper := &blockedClusterClient{
+			started: make(chan struct{}, 1),
+			release: make(chan struct{}),
+		}
+		cluster := clusterservice.NewMOCluster(service, hakeeper, time.Hour)
+		defer func() {
+			close(hakeeper.release)
+			cluster.Close()
+		}()
 
-	select {
-	case <-hakeeper.started:
-	case <-time.After(time.Second):
-		t.Fatal("cluster refresh did not start")
-	}
+		select {
+		case <-hakeeper.started:
+		case <-time.After(time.Second):
+			t.Fatal("cluster refresh did not start")
+		}
 
-	activeTxnRPCClient := &closeTrackingRPCClient{}
-	c := &client{
-		cluster:         cluster,
-		activeTxnClient: activeTxnRPCClient,
-		recoveryBackends: map[string]recoveryBackend{
-			"cn-id": {
-				discovered: "stale.example:18101",
-				endpoint:   "10.0.0.1:18101",
+		activeTxnRPCClient := &closeTrackingRPCClient{}
+		c := &client{
+			cluster:         cluster,
+			activeTxnClient: activeTxnRPCClient,
+			recoveryBackends: map[string]recoveryBackend{
+				"cn-id": {
+					discovered: "stale.example:18101",
+					endpoint:   "10.0.0.1:18101",
+				},
 			},
-		},
-		resolveBackend: func(context.Context, string) (string, error) {
-			t.Fatal("resolver must not run before the cluster snapshot is ready")
-			return "", nil
-		},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	err := c.ResetBackend(ctx, "0000000000000000000cn-id")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(started), time.Second)
-	require.Equal(t, []string{
-		"stale.example:18101",
-		"10.0.0.1:18101",
-	}, activeTxnRPCClient.closed)
-	require.Equal(t,
-		"stale.example:18101",
-		c.activeTxnBackend("cn-id", "stale.example:18101"),
-	)
+			resolveBackend: func(context.Context, string) (string, error) {
+				t.Fatal("resolver must not run before the cluster snapshot is ready")
+				return "", nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		err := c.ResetBackend(ctx, "0000000000000000000cn-id")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), time.Second)
+		require.Equal(t, []string{
+			"stale.example:18101",
+			"10.0.0.1:18101",
+		}, activeTxnRPCClient.closed)
+		require.Equal(t,
+			"stale.example:18101",
+			c.activeTxnBackend("cn-id", "stale.example:18101"),
+		)
 
-	gateCtx, gateCancel := context.WithTimeout(context.Background(), time.Second)
-	defer gateCancel()
-	require.NoError(t, c.acquireRecoveryReset(gateCtx), "failed reset must release the global slot")
-	c.releaseRecoveryReset()
+		gateCtx, gateCancel := context.WithTimeout(context.Background(), time.Second)
+		defer gateCancel()
+		require.NoError(t, c.acquireRecoveryReset(gateCtx), "failed reset must release the global slot")
+		c.releaseRecoveryReset()
+	})
 }
 
 func TestKeeperAsyncSendClusterStartupWaitHonorsContext(t *testing.T) {

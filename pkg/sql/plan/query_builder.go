@@ -220,6 +220,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		compCtx:                  ctx,
 		ctxByNode:                []*BindContext{},
 		nameByColRef:             make(map[[2]int32]string),
+		scanTableAliasByTag:      make(map[int32]string),
 		protectedScans:           make(map[int32]int),
 		projectSpecialGuards:     make(map[int32]*specialIndexGuard),
 		setBitmapByDisplayNode:   make(map[[2]int32]int32),
@@ -381,6 +382,53 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 	}
 
 	return sb.String()
+}
+
+// removeAliasDots replaces the dots in the alias of a scan with "_" in the
+// names of its ColRefs, if the table has a dotted column. The scan finds its
+// columns by these names only. With the columns `a.b` and `b`, the name
+// "x.a.b" would be the first of them for the alias x, and the second one for
+// the alias `x.a`. See sqlutil.ResolveColumnName.
+func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
+	if !slices.ContainsFunc(cols, func(col *plan.ColDef) bool { return strings.Contains(col.Name, ".") }) {
+		return
+	}
+	for i, col := range cols {
+		ref := [2]int32{tag, int32(i)}
+		suffix := "." + strings.ToLower(col.Name)
+		if alias, ok := strings.CutSuffix(builder.nameByColRef[ref], suffix); ok {
+			builder.nameByColRef[ref] = strings.ReplaceAll(alias, ".", "_") + suffix
+		}
+	}
+}
+
+// qualifiedColumnTableName removes the known column suffix, which may itself
+// contain dots. Bound column names are normalized to lower case.
+func qualifiedColumnTableName(name, column string) string {
+	if table, ok := strings.CutSuffix(name, "."+column); ok {
+		return table
+	}
+	if table, ok := strings.CutSuffix(name, "."+strings.ToLower(column)); ok {
+		return table
+	}
+	return ""
+}
+
+// inheritScanTableAlias preserves the logical SQL binding when a scan gets a
+// fresh tag, independently of the physical names registered for its columns.
+func (builder *QueryBuilder) inheritScanTableAlias(sourceTag, targetTag int32) {
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[targetTag] = alias
+	}
+}
+
+func (builder *QueryBuilder) scanProjectColRef(globalRef [2]int32, colPos int32) *plan.ColRef {
+	return &plan.ColRef{
+		RelPos:  0,
+		ColPos:  colPos,
+		Name:    builder.nameByColRef[globalRef],
+		TblName: builder.scanTableAliasByTag[globalRef[0]],
+	}
 }
 
 func (builder *QueryBuilder) remapSingleColRef(col *plan.ColRef, colMap map[[2]int32][2]int32, remapInfo *RemapInfo) error {
@@ -1882,6 +1930,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		colTag := node.BindingTags[0]
 		originalCols := node.TableDef.Cols
+		builder.removeAliasDots(colTag, originalCols)
 		newTableDef := CloneTableDefForPlan(node.TableDef, false)
 
 		// An external scan that reports parse errors must read the whole
@@ -1911,7 +1960,18 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 
 		if remapping.preserveRowCount && len(newTableDef.Cols) == 0 {
-			carrier := chooseTableRowCarrier(node.NodeType, node.TableDef.Cols)
+			var carrier int
+			if node.NodeType == plan.Node_EXTERNAL_SCAN &&
+				node.ExternScan.GetType() == int32(plan.ExternType_EXTERNAL_TB) &&
+				node.ExternScan.GetFormat() == tree.MCAP {
+				// Keep row cardinality through the regular scan pipeline
+				// without forcing conversion of an unreferenced message field.
+				carrier = slices.IndexFunc(originalCols, func(col *plan.ColDef) bool {
+					return col.ColId == catalog.ExternalFilePathColId && col.Name == catalog.ExternalFilePath
+				})
+			} else {
+				carrier = chooseTableRowCarrier(node.NodeType, originalCols)
+			}
 			if carrier >= 0 {
 				internalRemapping.addColRef([2]int32{colTag, int32(carrier)})
 				newTableDef.Cols = append(newTableDef.Cols, node.TableDef.Cols[carrier])
@@ -2017,14 +2077,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
+				Typ:  col.Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2050,14 +2104,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
+				Typ:  node.TableDef.Cols[0].Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 
@@ -2363,6 +2411,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
+		// Projection cleanup can inline the projection whose binding tag a scalar
+		// reaggregation reuses, which renames this node's own HAVING refs too.
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
@@ -3447,6 +3498,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 					colRefCnt[ref] = 1
 				}
 			}
+		}
+		for _, key := range node.RecursiveDedupKey {
+			colRefCnt[[2]int32{tag, key}]++
 		}
 
 		for i, expr := range node.ProjectList {
@@ -4600,6 +4654,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 }
 
 func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error) {
+	// An error return leaves the join-ordering estimate scope.
+	defer func() { builder.orderingJoins = false }()
 	defer func() { builder.queryCreated = true }()
 	if err := builder.qry.ValidateIntegerPrecision(); err != nil {
 		return nil, err
@@ -4629,6 +4685,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		return query, nil
 	}
 	builder.rewriteGroupedExtremumHaving()
+	if standaloneSelect && len(builder.qry.Steps) == 1 {
+		builder.rewriteGroupedAnyValueHaving(builder.qry.Steps[0])
+	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4647,23 +4706,38 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.markStaticallyEmptyResults(builder.qry.Steps[0])
 	}
 	builder.deduplicateRangeScalarKeys()
+	if standaloneSelect {
+		builder.removeInSubquerySorts()
+	}
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		if standaloneSelect {
+			builder.eliminateSecondaryUniqueLeftJoin(rootID)
+		}
 		builder.skipStats = builder.canSkipStats()
 		if standaloneSelect {
+			builder.replaceScalarRowNumberMax(rootID)
 			builder.eliminateLiteralZeroValueWindow(rootID)
+			builder.eliminateScalarMaxProductCount(rootID)
 		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
+		var rangeExists *rangeExistsCandidate
+		if standaloneSelect {
+			rangeExists = builder.captureRangeExists(rootID)
+		}
 		var points compositePointCapture
 		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
+			return nil, err
+		}
+		if err = builder.rewriteRangeExists(rootID, rangeExists); err != nil {
 			return nil, err
 		}
 		// WHERE predicates are initially represented by a Filter between AGG
@@ -4701,6 +4775,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		rootID, _ = builder.eliminateSingletonValuesProducts(rootID)
 		rootID, _ = builder.fuseScalarAggregates(rootID)
 		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
+		rootID, _ = builder.windowScalarTotals(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
@@ -4723,8 +4798,17 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err != nil {
 			return nil, err
 		}
+		// Join ordering reads the order of the inputs of the INNER joins it is
+		// given, so they are ordered on its estimates (see fewKeysJoinRows).
+		// The sides chosen for the other joins only set flags, on the bound.
+		// Both read estimates made before any inputs are swapped.
 		ReCalcNodeStats(rootID, builder, true, false, true)
-		builder.determineBuildAndProbeSide(rootID, true)
+		builder.determineJoinSides(rootID, false)
+		// The rewrites from here to join ordering shape its input; they see
+		// the same estimates as the ordering itself.
+		builder.orderingJoins = true
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.determineJoinSides(rootID, true)
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
 		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
@@ -4740,6 +4824,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4756,6 +4841,10 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
 		rootID = builder.applyAssociativeLaw(rootID)
+		ReCalcNodeStats(rootID, builder, true, false, true)
+		builder.recordCapacityRows(rootID)
+		builder.orderingJoins = false
+		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
 		rootID = builder.pushDownGroupedMeasures(rootID)
@@ -4850,6 +4939,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
+		if standaloneSelect {
+			builder.fetchGroupColumnsLate(rootID)
+		}
 		// after this ,never call ReCalcNodeStats again !!!
 
 		builder.handleMessages(rootID)
@@ -4922,6 +5014,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 	// after createQuery can translate pre-prune positions into the materialized
 	// sink's post-prune layout.
 	builder.sinkColRef = sinkColRef
+	if err = builder.remapRecursiveDedupKeys(sinkColRef); err != nil {
+		return nil, err
+	}
 	for nodeID := range builder.positionalSinkScans {
 		node := builder.qry.Nodes[nodeID]
 		if node.NodeType != plan.Node_SINK_SCAN || len(node.SourceStep) == 0 {
@@ -4980,6 +5075,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			}
 			return stats.GetStats().NdvMap[column]
 		})
+		builder.sizeJoinBuildDomains(builder.qry.LocalRuntimeFilterDomains)
 	}
 	return builder.qry, nil
 }
@@ -6341,6 +6437,9 @@ func (builder *QueryBuilder) bindRecursiveCte(
 
 	//3. bind recursive parts
 	for i, r := range stmts {
+		if err = builder.checkPlanningCanceled(); err != nil {
+			return
+		}
 		memberParent := cteRef.declarationCtx
 		if bodyScope != nil {
 			memberParent = bodyScope
@@ -6479,6 +6578,10 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	}
 	builder.recursiveCTEOwners[nodeID] = cteRef
 	builder.qry.Nodes[nodeID].RecursiveUnionDistinct = distinct
+	builder.qry.Nodes[nodeID].RecursiveDedupKey, err = builder.recursiveDedupKeys(cteRef, distinct, len(projects))
+	if err != nil {
+		return 0, nil, err
+	}
 	setMaterializedProjectionNullability(builder.qry.Nodes[nodeID], recursiveNotNullable)
 	builder.qry.Nodes[nodeID].Limit, err = recursiveCTEPrefixLimit(builder.GetContext(), limitExpr, offsetExpr)
 	if err != nil {
@@ -7754,7 +7857,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// outer or physical relations (the CI regression: the physical
 		// k147x(v) lost its v to the k147x(a) CTE). Such stages keep their
 		// authored outer page, so their subqueries retain the outer scope.
-		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
+		ownLimitCompose := !slices.Contains(pages, subject) &&
+			limit == nil && len(orderBy) > 0 &&
 			subject.Limit != nil && len(subject.OrderBy) == 0 &&
 			!ordersSubqueryShadowCTE(false)
 		chk := subject
@@ -9347,6 +9451,174 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	return inner, pages, clauseMemo, true
 }
 
+func cloneOrderByAndLimit(
+	orderBy tree.OrderBy,
+	limit *tree.Limit,
+	captureOrigins bool,
+	clauseMemo *map[*tree.SelectClause]*tree.SelectClause,
+) (tree.OrderBy, *tree.Limit) {
+	var originsPtr *map[*tree.SelectClause]*tree.SelectClause
+	if captureOrigins {
+		if *clauseMemo == nil {
+			*clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause)
+		}
+		originsPtr = clauseMemo
+	}
+	var clonedOrderBy tree.OrderBy
+	if len(orderBy) > 0 {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedOrderBy = cloneTreeValueCapture(reflect.ValueOf(orderBy), visited, originsPtr).Interface().(tree.OrderBy)
+	}
+	var clonedLimit *tree.Limit
+	if limit != nil {
+		visited := make(map[treeClonePointer]reflect.Value)
+		clonedLimit = cloneTreeValueCapture(reflect.ValueOf(limit), visited, originsPtr).Interface().(*tree.Limit)
+	}
+	return clonedOrderBy, clonedLimit
+}
+
+// wrapParenthesizedPagination rewrites a WITH-free parenthesized SELECT chain
+// that carries multiple ORDER BY or LIMIT clauses across distinct parenthesized
+// scopes into an inside-out chain of derived pages (__mo_paren_page_<i>),
+// aligning with MySQL 8.0.31+ (WL#11350) while leaving single-stage queries
+// and invalid nested clauses on the existing binder path.
+func wrapParenthesizedPagination(
+	stmt *tree.Select,
+	captureOrigins bool,
+	exportOwner *tree.Select,
+	root *tree.Select,
+	activeRemap *tree.RewriteOption,
+) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+	if stmt == nil {
+		return nil, nil, nil, false
+	}
+
+	type parenPageStage struct {
+		limit   *tree.Limit
+		orderBy tree.OrderBy
+	}
+
+	var stages []parenPageStage
+	var terminal *tree.Select
+	orderByCount := 0
+	limitCount := 0
+
+	cur := stmt
+	for {
+		if cur.With != nil ||
+			cur.DeprecatedInto || cur.IsPerform ||
+			cur.RankOption != nil || cur.TimeWindow != nil || cur.SelectLockInfo != nil {
+			return nil, nil, nil, false
+		}
+		if cur != stmt && cur.RewriteOption != nil && cur.RewriteOption != activeRemap {
+			return nil, nil, nil, false
+		}
+		if len(cur.OrderBy) > 0 {
+			orderByCount++
+		}
+		if cur.Limit != nil {
+			limitCount++
+		}
+
+		paren, isParen := cur.Select.(*tree.ParenSelect)
+		if isParen {
+			if paren.Select == nil {
+				return nil, nil, nil, false
+			}
+			rootAuthored := cur == root
+			if cur.Ep != nil {
+				ownerMatches := exportOwner != nil && exportOwner.Ep == cur.Ep
+				if rootAuthored {
+					if exportOwner != nil && !ownerMatches {
+						return nil, nil, nil, false
+					}
+				} else if !ownerMatches {
+					return nil, nil, nil, false
+				}
+			}
+			if !rootAuthored && len(cur.IntoVars) > 0 {
+				return nil, nil, nil, false
+			}
+			stages = append(stages, parenPageStage{
+				limit:   cur.Limit,
+				orderBy: cur.OrderBy,
+			})
+			cur = paren.Select
+			continue
+		}
+
+		// Terminal node: never exempt nested INTO OUTFILE / INTO @var even when
+		// the parser propagated Ep onto the enclosing root statement.
+		if cur != root && (cur.Ep != nil || len(cur.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		if sc, ok := cur.Select.(*tree.SelectClause); ok && cur != root && (sc.IntoExport != nil || len(sc.IntoVars) > 0) {
+			return nil, nil, nil, false
+		}
+		terminal = cur
+		break
+	}
+
+	if terminal == nil || (orderByCount <= 1 && limitCount <= 1) {
+		return nil, nil, nil, false
+	}
+
+	inner, clauseMemo := cloneTreeSelectCorrespondence(terminal, captureOrigins)
+	if inner == nil {
+		return nil, nil, nil, false
+	}
+
+	startIdx := len(stages) - 1
+	// Transparently attach the innermost non-empty stage directly onto the
+	// cloned terminal when the terminal has no ORDER BY / LIMIT of its own,
+	// preserving unprojected-column ORDER BY visibility (e.g.
+	// ((SELECT a FROM s) ORDER BY b LIMIT 2) ORDER BY a DESC).
+	if len(inner.OrderBy) == 0 && inner.Limit == nil {
+		for i := len(stages) - 1; i >= 0; i-- {
+			if len(stages[i].orderBy) == 0 && stages[i].limit == nil {
+				continue
+			}
+			inner.OrderBy, inner.Limit = cloneOrderByAndLimit(
+				stages[i].orderBy, stages[i].limit, captureOrigins, &clauseMemo,
+			)
+			startIdx = i - 1
+			break
+		}
+	}
+
+	var pages []*tree.Select
+	pageIdx := 0
+	for i := startIdx; i >= 0; i-- {
+		st := stages[i]
+		if len(st.orderBy) == 0 && st.limit == nil {
+			continue
+		}
+		clonedOrderBy, clonedLimit := cloneOrderByAndLimit(
+			st.orderBy, st.limit, captureOrigins, &clauseMemo,
+		)
+		page := &tree.Select{
+			Select: &tree.SelectClause{
+				Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
+				From: &tree.From{
+					Tables: tree.TableExprs{
+						&tree.AliasedTableExpr{
+							Expr: &tree.ParenTableExpr{Expr: inner},
+							As:   tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("__mo_paren_page_%d", pageIdx))},
+						},
+					},
+				},
+			},
+			Limit:   clonedLimit,
+			OrderBy: clonedOrderBy,
+		}
+		pages = append(pages, page)
+		inner = page
+		pageIdx++
+	}
+
+	return inner, pages, clauseMemo, true
+}
+
 func (builder *QueryBuilder) bindCte(
 	ctx *BindContext,
 	stmt tree.NodeFormatter,
@@ -9454,6 +9726,9 @@ func (builder *QueryBuilder) bindCte(
 		}
 	}
 	isR := len(stmts) > 0
+	if !isR && len(cteRef.ast.DedupKeys) > 0 {
+		return 0, moerr.NewInternalError(builder.GetContext(), "recursive CTE dedup keys on a CTE that does not recurse")
+	}
 
 	if !isR {
 		bodyForBinding := fullBody
@@ -9800,9 +10075,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		// executable statement's INTO OUTFILE Ep is a planner-level
 		// exemption only: the frontend executor keeps the unique authored
 		// Ep, path authorization and deferred cleanup on the original
-		// statement. An ordinary no-WITH statement keeps the
-		// flatten-and-reject contract, so duplicate ORDER BY/LIMIT clause
-		// sets stay the documented syntax error. A marker-free persisted
+		// statement. An ordinary no-WITH parenthesized chain with multiple
+		// ORDER BY/LIMIT scopes composes inside out via
+		// wrapParenthesizedPagination, while single-scope queries peel
+		// natively and unparenthesized same-level duplicates stay rejected
+		// by the parser. A marker-free persisted
 		// definition keeps the released bindSelect unwrap instead: its
 		// legacy route never reaches the generated pagination tree.
 		var enclosing []*tree.Select
@@ -9843,6 +10120,48 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			enclosing = append(enclosing, withStmt)
 			withStmt = paren.Select
 		}
+		applyPaginationWrap := func(wrapped *tree.Select, pages []*tree.Select, clauseMemo map[*tree.SelectClause]*tree.SelectClause) (int32, error) {
+			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
+			defer unregisterSyntheticPages()
+			if len(clauseMemo) > 0 {
+				previous := builder.clauseCorrespondence
+				composed := clauseMemo
+				if previous != nil {
+					composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
+					for k, v := range previous {
+						composed[k] = v
+					}
+					for k, v := range clauseMemo {
+						composed[k] = v
+					}
+					// Canonicalize per-entered origin: an inner wrap can clone
+					// an intermediate clause whose recorded counterpart is
+					// itself a clone of an enclosing wrap's authored clause.
+					// The capture boundary records one key, so resolve every
+					// entry to its final authored pointer here, bounded by the
+					// map size with a seen set.
+					for k, v := range composed {
+						final := v
+						seen := map[*tree.SelectClause]struct{}{final: {}}
+						for {
+							next, ok := composed[final]
+							if !ok || final == next {
+								break
+							}
+							if _, circular := seen[next]; circular {
+								break
+							}
+							seen[next] = struct{}{}
+							final = next
+						}
+						composed[k] = final
+					}
+				}
+				builder.clauseCorrespondence = composed
+				defer func() { builder.clauseCorrespondence = previous }()
+			}
+			return builder.bindSelect(wrapped, ctx, isRoot)
+		}
 		if withStmt != nil {
 			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
 				// The syntactic walk covers this expression's own WITH
@@ -9855,47 +10174,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				}
 				return builder.catalogRelationColumns(ctx, tn)
 			}, enclosing...); rewritten {
-				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
-				defer unregisterSyntheticPages()
-				if len(clauseMemo) > 0 {
-					previous := builder.clauseCorrespondence
-					composed := clauseMemo
-					if previous != nil {
-						composed = make(map[*tree.SelectClause]*tree.SelectClause, len(previous)+len(clauseMemo))
-						for k, v := range previous {
-							composed[k] = v
-						}
-						for k, v := range clauseMemo {
-							composed[k] = v
-						}
-						// Canonicalize per-entered origin: an inner wrap can clone
-						// an intermediate clause whose recorded counterpart is
-						// itself a clone of an enclosing wrap's authored clause.
-						// The capture boundary records one key, so resolve every
-						// entry to its final authored pointer here, bounded by the
-						// map size with a seen set.
-						for k, v := range composed {
-							final := v
-							seen := map[*tree.SelectClause]struct{}{final: {}}
-							for {
-								next, ok := composed[final]
-								if !ok || final == next {
-									break
-								}
-								if _, circular := seen[next]; circular {
-									break
-								}
-								seen[next] = struct{}{}
-								final = next
-							}
-							composed[k] = final
-						}
-					}
-					builder.clauseCorrespondence = composed
-					defer func() { builder.clauseCorrespondence = previous }()
-				}
-				return builder.bindSelect(wrapped, ctx, isRoot)
+				return applyPaginationWrap(wrapped, pages, clauseMemo)
 			}
+		} else if wrapped, pages, clauseMemo, rewritten := wrapParenthesizedPagination(stmt, ctx.captureViewStarExpansion, owner, rootSelect, ctx.remapOption); rewritten {
+			return applyPaginationWrap(wrapped, pages, clauseMemo)
 		}
 	}
 
@@ -10627,6 +10909,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
+		}
+		if expandedSelectClause != nil && astLimit == nil && astRankOption == nil {
+			ctx.recordGroupedAnyValueHaving(expandedSelectClause.GroupBy, astHaving)
 		}
 		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
 			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)
@@ -13983,12 +14268,10 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectSemanticKeys = append(ctx.projectSemanticKeys, semanticKey)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := resultColumnDirectColRef(proj); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
@@ -18329,7 +18612,18 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			// failing the query. Parquet/Iceberg/Mongo have their own typed
 			// readers and are excluded. For FOREIGN_TB they must come BEFORE
 			// __mo_query, which has to stay the last column.
-			if externType == plan.ExternType_EXTERNAL_TB ||
+			var isMCAP bool
+			if externType == plan.ExternType_EXTERNAL_TB {
+				var param tree.ExternParam
+				if json.Unmarshal([]byte(tableDef.Createsql), &param) == nil && param.HasMCAPOptions() {
+					if err := ValidateExternalMCAPOptions(builder.GetContext(), &param); err != nil {
+						return 0, "", err
+					}
+					isMCAP = true
+					externScan.Format = tree.MCAP
+				}
+			}
+			if (externType == plan.ExternType_EXTERNAL_TB && !isMCAP) ||
 				externType == plan.ExternType_KAFKA_TB ||
 				externType == plan.ExternType_DATASTREAM_TB ||
 				externType == plan.ExternType_FOREIGN_TB {
@@ -18592,7 +18886,16 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 			bindingAlias.Alias = tree.Identifier(name)
 		}
-		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
+		// A scan that a GRAPH_TABLE generated is read through its alias only:
+		// every name the planner writes for it is qualified, and a name of a
+		// user's subquery must not find its columns.
+		generated := false
+		if builder.graphScans != nil {
+			if name, ok := tbl.Expr.(*tree.TableName); ok {
+				_, generated = builder.graphScans[name]
+			}
+		}
+		err = builder.addBindingWithColumns(nodeID, bindingAlias, ctx, sqlDatabase, !generated)
 		if err != nil {
 			return
 		}
@@ -18728,6 +19031,12 @@ func (builder *QueryBuilder) genNewMsgTag() (ret int32) {
 }
 
 func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string) error {
+	return builder.addBindingWithColumns(nodeID, alias, ctx, sqlDatabase, true)
+}
+
+// addBindingWithColumns adds the binding of a node; byColumn also makes its
+// columns readable without a qualifier.
+func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.AliasClause, ctx *BindContext, sqlDatabase string, byColumn bool) error {
 	node := builder.qry.Nodes[nodeID]
 
 	var cols []string
@@ -18794,7 +19103,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			if node.NodeType == plan.Node_FUNCTION_SCAN {
 				return moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 			}
-			if node.NodeType == plan.Node_RECURSIVE_SCAN || node.NodeType == plan.Node_SINK_SCAN {
+			if node.NodeType == plan.Node_RECURSIVE_SCAN {
+				ctx.bindRecursiveRef(node.BindingTags[0])
+				return nil
+			}
+			if node.NodeType == plan.Node_SINK_SCAN {
 				return nil
 			}
 			table = tree.NewCStr(table, lower).Compare()
@@ -18844,6 +19157,10 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 
 		binding = NewBinding(tag, nodeID, sqlDatabase, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
+		if alias.Alias != "" && (node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_MATERIAL_SCAN ||
+			node.NodeType == plan.Node_EXTERNAL_SCAN) {
+			builder.scanTableAliasByTag[tag] = binding.table
+		}
 		binding.originCols = originCols
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
@@ -18972,7 +19289,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		ctx.bindingByTable[binding.table] = binding
 	}
 
-	if bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
+	if byColumn && bindingToReplace == nil && node.NodeType != plan.Node_RECURSIVE_SCAN && node.NodeType != plan.Node_SINK_SCAN {
 		for _, col := range binding.cols {
 			if _, ok := ctx.bindingByCol[col]; ok {
 				ctx.bindingByCol[col] = nil
@@ -18980,6 +19297,10 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				ctx.bindingByCol[col] = binding
 			}
 		}
+	}
+
+	if node.NodeType == plan.Node_RECURSIVE_SCAN {
+		ctx.setRecursiveRef(binding)
 	}
 
 	ctx.bindingTree = &BindingTreeNode{binding: binding}
@@ -19741,12 +20062,10 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 	switch lit := exprLit.Lit.Value.(type) {
 	case *plan.Literal_Sval:
 		if tsExpr.Type == tree.ATTIMESTAMPTIME {
-			var ts time.Time
-			if ts, err = time.Parse("2006-01-02 15:04:05.999999999", lit.Sval); err != nil {
-				return
+			tsNano, parseErr := ParseTimeTravelTimestamp(lit.Sval, time.UTC)
+			if parseErr != nil {
+				return nil, moerr.NewInvalidArg(builder.GetContext(), "TIMESTAMP (default UTC, optional Z or ±HH:MM): "+parseErr.Error(), lit.Sval)
 			}
-
-			tsNano := ts.UTC().UnixNano()
 			if err = builder.validateTimestampHint(tsNano, lit.Sval, true); err != nil {
 				return
 			}
@@ -19777,7 +20096,11 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 			}
 		} else if tsExpr.Type == tree.ASOFTIMESTAMP {
 			var ts int64
-			if ts, err = doResolveTimeStamp(lit.Sval); err != nil {
+			loc := time.Local
+			if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
+				loc = proc.GetSessionInfo().TimeZone
+			}
+			if ts, err = doResolveTimeStampInLocation(lit.Sval, loc); err != nil {
 				return
 			}
 			if err = builder.validateTimestampHint(ts, lit.Sval, false); err != nil {
@@ -19825,8 +20148,15 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 // Raw MO_TS and AS OF TIMESTAMP are also used by internal PITR and restore paths,
 // while only the TIMESTAMP hint has an existing catalog-snapshot requirement.
 func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireCatalogSnapshot bool) error {
+	invalidTimestamp := func(message string) error {
+		if _, literal := value.(string); literal && requireCatalogSnapshot {
+			message = fmt.Sprintf("%s (interpreted as %s, default UTC, valid window [now - %s, now] or a matching snapshot)",
+				strings.TrimSpace(message), time.Unix(0, ts).UTC().Format(time.RFC3339Nano), options.DefaultGCTTL)
+		}
+		return moerr.NewInvalidArg(builder.GetContext(), message, value)
+	}
 	if ts <= 0 {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value", value)
+		return invalidTimestamp("invalid timestamp value")
 	}
 
 	if !requireCatalogSnapshot {
@@ -19843,7 +20173,7 @@ func (builder *QueryBuilder) validateTimestampHint(ts int64, value any, requireC
 		return err
 	}
 	if !valid {
-		return moerr.NewInvalidArg(builder.GetContext(), "invalid timestamp value, no corresponding snapshot ", value)
+		return invalidTimestamp("invalid timestamp value, no corresponding snapshot ")
 	}
 	return nil
 }

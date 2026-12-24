@@ -16,8 +16,10 @@ package cteaccount
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -174,4 +176,60 @@ func TestAccountantDiscardAfterMutation(t *testing.T) {
 	additional.Clean(proc.Mp())
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+func TestAccountantAppendRows(t *testing.T) {
+	proc := newAccountantTestProcess(t, 1<<20)
+	analyzer := process.NewAnalyzer(0, false, false, "append rows test")
+	many := func(from, n int) *batch.Batch {
+		values := make([]string, n)
+		for i := range values {
+			values[i] = fmt.Sprintf("a value of some length %d", from+i)
+		}
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = testutil.MakeVarcharVector(values, nil, proc.Mp())
+		bat.SetRowCount(n)
+		return bat
+	}
+	rows := func(size int, selected ...uint64) *bitmap.Bitmap {
+		mask := &bitmap.Bitmap{}
+		require.NoError(t, mask.InitWithSize(int64(size), proc.Mp()))
+		t.Cleanup(mask.Free)
+		for _, row := range selected {
+			mask.Add(row)
+		}
+		return mask
+	}
+	var accountant Accountant
+	require.NoError(t, accountant.Bind(proc, nil))
+	var slots []*batch.Batch
+	src := many(0, 1000)
+	defer src.Clean(proc.Mp())
+	cached, err := accountant.CacheBatch(proc, analyzer, &slots, 0, src, rows(1000, 3, 999))
+	require.NoError(t, err)
+	require.Equal(t, 2, cached.RowCount())
+	// Two rows keep the memory of two rows.
+	require.Less(t, cached.Allocated(), src.Allocated()/10)
+	require.EqualValues(t, cached.Allocated(), accountant.Retained())
+
+	require.NoError(t, accountant.AppendRows(proc, analyzer, slots, 0, src, rows(1000, 5)))
+	require.Equal(t, 3, cached.RowCount())
+	require.Equal(t, "a value of some length 5", cached.Vecs[0].GetStringAt(2))
+	require.EqualValues(t, cached.Allocated(), accountant.Retained())
+	_, used, _ := proc.GetCTEMemoryBudget().Snapshot()
+	require.Equal(t, accountant.Retained(), used)
+
+	// Rows over the limit are refused before they are copied.
+	retained := accountant.Retained()
+	big := many(0, 60_000)
+	defer big.Clean(proc.Mp())
+	all := rows(60_000)
+	all.AddRange(0, 60_000)
+	err = accountant.AppendRows(proc, analyzer, slots, 0, big, all)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrCteMemoryQuotaExceeded), "%v", err)
+	require.Equal(t, 3, slots[0].RowCount())
+	require.Equal(t, retained, accountant.Retained())
+
+	accountant.Release()
+	slots[0].Clean(proc.Mp())
 }

@@ -1,0 +1,197 @@
+drop database if exists not_equal_hash_side;
+create database not_equal_hash_side;
+use not_equal_hash_side;
+create table tag(id bigint not null primary key, name varchar(20) not null);
+create table msg(id bigint not null primary key, created int not null, forum bigint not null, author bigint not null, parent bigint not null);
+create table msg_tag(msg bigint not null, tag bigint not null, primary key(msg, tag));
+create table post_tag(msg bigint not null, tag bigint not null, primary key(msg, tag));
+create table member(forum bigint not null, person bigint not null, primary key(forum, person));
+insert into tag values (1, 'x'), (2, 'y'), (3, 'z'), (4, 'w');
+insert into msg values (1, 1, 1, 1, 0), (2, 2, 2, 2, 1), (3, 3, 2, 3, 2), (4, 4, 2, 1, 2);
+insert into msg_tag values (1, 1), (1, 2), (2, 1), (2, 3), (3, 1), (3, 2), (4, 4);
+insert into post_tag values (1, 4), (2, 5);
+insert into member values (1, 1), (1, 2), (1, 3), (2, 3);
+select mo_ctl('dn', 'flush', 'not_equal_hash_side.tag');
+➤ mo_ctl(dn, flush, not_equal_hash_side.tag)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'not_equal_hash_side.msg');
+➤ mo_ctl(dn, flush, not_equal_hash_side.msg)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'not_equal_hash_side.post_tag');
+➤ mo_ctl(dn, flush, not_equal_hash_side.post_tag)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'not_equal_hash_side.msg_tag');
+➤ mo_ctl(dn, flush, not_equal_hash_side.msg_tag)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'not_equal_hash_side.member');
+➤ mo_ctl(dn, flush, not_equal_hash_side.member)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select table_cnt from table_stats("not_equal_hash_side.tag", 'patch', '{"table_cnt": 16000, "block_number": 2, "accurate_object_number": 1, "approx_object_number": 1, "ndv_map": {"id": 16000, "name": 16000}}') g;
+➤ table_cnt[8,53,31]  𝄀
+16000.0
+select table_cnt from table_stats("not_equal_hash_side.msg", 'patch', '{"table_cnt": 26000000, "block_number": 3200, "accurate_object_number": 60, "approx_object_number": 60, "ndv_map": {"id": 26000000, "forum": 284000, "author": 64000, "parent": 4400000}}') g;
+➤ table_cnt[8,53,31]  𝄀
+2.6E7
+select table_cnt from table_stats("not_equal_hash_side.msg_tag", 'patch', '{"table_cnt": 31000000, "block_number": 3800, "accurate_object_number": 60, "approx_object_number": 60, "ndv_map": {"msg": 8500000, "tag": 13000}}') g;
+➤ table_cnt[8,53,31]  𝄀
+3.1E7
+select table_cnt from table_stats("not_equal_hash_side.post_tag", 'patch', '{"table_cnt": 8000000, "block_number": 1000, "accurate_object_number": 20, "approx_object_number": 20, "ndv_map": {"msg": 4000000, "tag": 13000}}') g;
+➤ table_cnt[8,53,31]  𝄀
+8000000.0
+select table_cnt from table_stats("not_equal_hash_side.member", 'patch', '{"table_cnt": 30000000, "block_number": 3700, "accurate_object_number": 60, "approx_object_number": 60, "ndv_map": {"forum": 620000, "person": 64000}}') g;
+➤ table_cnt[8,53,31]  𝄀
+3.0E7
+explain select count(*) from (select msg, tag from msg_tag union all select msg, tag from post_tag) t
+join msg m on t.msg = m.parent join msg_tag a on m.id = a.msg
+left join msg_tag b on t.tag = b.tag and m.id = b.msg where t.tag != a.tag and b.tag is null;
+➤ AP QUERY PLAN ON MULTICN(18 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1)  𝄀
+        ->  Join  𝄀
+              Join Type: ANTI  𝄀
+              Join Cond: (tag = b.tag), (m.id = b.msg) shuffle: hash(tag)  𝄀
+              ->  Filter  𝄀
+                    Filter Cond: (tag <> a.tag)  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (msg = m.parent) shuffle: hash(msg)  𝄀
+                          ->  Union All  𝄀
+                                ->  Project  𝄀
+                                      ->  Table Scan on not_equal_hash_side.msg_tag  𝄀
+                                ->  Project  𝄀
+                                      ->  Table Scan on not_equal_hash_side.post_tag  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER   hashOnPK  𝄀
+                                Join Cond: (a.msg = m.id) shuffle: hash(a.msg)  𝄀
+                                ->  Table Scan on not_equal_hash_side.msg_tag  𝄀
+                                ->  Table Scan on not_equal_hash_side.msg  𝄀
+              ->  Table Scan on not_equal_hash_side.msg_tag
+explain with tagged as (select * from msg where id in (select msg from msg_tag where tag in (select id from tag where name = 'x')))
+select count(*) from tagged a join tagged b on a.created < b.created join tagged c on c.parent = b.id
+join member m1 on m1.forum = a.forum and m1.person = c.author
+join member m2 on m2.forum = a.forum and m2.person = b.author
+where a.forum <> b.forum and m1.person <> m2.person
+and not exists (select 1 from member m3 where m3.forum = b.forum and m3.person = a.author);
+➤ AP QUERY PLAN ON MULTICN(18 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1)  𝄀
+        ->  Join  𝄀
+              Join Type: RIGHT ANTI  𝄀
+              Join Cond: (m3.forum = msg.forum), (m3.person = msg.author)  𝄀
+              ->  Project  𝄀
+                    ->  Table Scan on not_equal_hash_side.member  𝄀
+              ->  Filter  𝄀
+                    Filter Cond: (m1.person <> m2.person)  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (m2.forum = msg.forum), (m2.person = msg.author)  𝄀
+                          Runtime Filter Build: serial(#[-1,0], #[-1,1])  𝄀
+                          ->  Table Scan on not_equal_hash_side.member  𝄀
+                                Runtime Filter Probe: m2.__mo_cpkey_col  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER  𝄀
+                                Join Cond: (m1.forum = msg.forum), (m1.person = msg.author)  𝄀
+                                Runtime Filter Build: serial(#[-1,0], #[-1,1])  𝄀
+                                ->  Table Scan on not_equal_hash_side.member  𝄀
+                                      Runtime Filter Probe: m1.__mo_cpkey_col  𝄀
+                                ->  Join  𝄀
+                                      Join Type: INNER  𝄀
+                                      Join Cond: (msg.forum <> msg.forum), (msg.created < msg.created)  𝄀
+                                      ->  Join  𝄀
+                                            Join Type: SEMI  𝄀
+                                            Join Cond: (msg.id = msg_tag.msg)  𝄀
+                                            Runtime Filter Build: #[-1,0]  𝄀
+                                            ->  Table Scan on not_equal_hash_side.msg  𝄀
+                                                  Runtime Filter Probe: msg.id  𝄀
+                                            ->  Join  𝄀
+                                                  Join Type: SEMI   hashOnPK  𝄀
+                                                  Join Cond: (msg_tag.tag = tag.id)  𝄀
+                                                  ->  Table Scan on not_equal_hash_side.msg_tag  𝄀
+                                                  ->  Table Scan on not_equal_hash_side.tag  𝄀
+                                                        Filter Cond: (tag.name = 'x')  𝄀
+                                                        Block Filter Cond: (tag.name = 'x')  𝄀
+                                      ->  Join  𝄀
+                                            Join Type: INNER  𝄀
+                                            Join Cond: (msg.parent = msg.id)  𝄀
+                                            ->  Join  𝄀
+                                                  Join Type: SEMI  𝄀
+                                                  Join Cond: (msg.id = msg_tag.msg)  𝄀
+                                                  Runtime Filter Build: #[-1,0]  𝄀
+                                                  ->  Table Scan on not_equal_hash_side.msg  𝄀
+                                                        Runtime Filter Probe: msg.id  𝄀
+                                                  ->  Join  𝄀
+                                                        Join Type: SEMI   hashOnPK  𝄀
+                                                        Join Cond: (msg_tag.tag = tag.id)  𝄀
+                                                        ->  Table Scan on not_equal_hash_side.msg_tag  𝄀
+                                                        ->  Table Scan on not_equal_hash_side.tag  𝄀
+                                                              Filter Cond: (tag.name = 'x')  𝄀
+                                                              Block Filter Cond: (tag.name = 'x')  𝄀
+                                            ->  Join  𝄀
+                                                  Join Type: SEMI  𝄀
+                                                  Join Cond: (msg.id = msg_tag.msg)  𝄀
+                                                  Runtime Filter Build: #[-1,0]  𝄀
+                                                  ->  Table Scan on not_equal_hash_side.msg  𝄀
+                                                        Runtime Filter Probe: msg.id  𝄀
+                                                  ->  Join  𝄀
+                                                        Join Type: SEMI   hashOnPK  𝄀
+                                                        Join Cond: (msg_tag.tag = tag.id)  𝄀
+                                                        ->  Table Scan on not_equal_hash_side.msg_tag  𝄀
+                                                        ->  Table Scan on not_equal_hash_side.tag  𝄀
+                                                              Filter Cond: (tag.name = 'x')  𝄀
+                                                              Block Filter Cond: (tag.name = 'x')
+select count(*) from (select msg, tag from msg_tag union all select msg, tag from post_tag) t
+join msg m on t.msg = m.parent join msg_tag a on m.id = a.msg
+left join msg_tag b on t.tag = b.tag and m.id = b.msg where t.tag != a.tag and b.tag is null;
+➤ count(*)[-5,64,0]  𝄀
+11
+with tagged as (select * from msg where id in (select msg from msg_tag where tag in (select id from tag where name = 'x')))
+select count(*) from tagged a join tagged b on a.created < b.created join tagged c on c.parent = b.id
+join member m1 on m1.forum = a.forum and m1.person = c.author
+join member m2 on m2.forum = a.forum and m2.person = b.author
+where a.forum <> b.forum and m1.person <> m2.person
+and not exists (select 1 from member m3 where m3.forum = b.forum and m3.person = a.author);
+➤ count(*)[-5,64,0]  𝄀
+1
+drop database not_equal_hash_side;

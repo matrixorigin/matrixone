@@ -89,8 +89,8 @@ func serializedConstPayload(expr *plan.Expr) (string, bool) {
 	return "", false
 }
 
-// unqualified mirrors readutil's runtime matcher compPkCol: a bound scan
-// column reference carries its alias qualifier, and consumers strip it.
+// unqualified drops the alias of a bound scan column reference, as
+// sqlutil.ResolveColumnName does at run time for names without other dots.
 func unqualified(name string) string {
 	if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
 		return name[idx+1:]

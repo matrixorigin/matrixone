@@ -1665,3 +1665,43 @@ func resetHashBuildChildrenWithBatch(arg *hashbuild.HashBuild, bat *batch.Batch)
 	arg.Children = nil
 	arg.AppendChild(op)
 }
+
+// A null-aware ANTI join (NOT IN, <op> ALL) counts an UNKNOWN condition as a
+// match: the probe row stays only when the condition is FALSE for every build
+// row. A plain ANTI join counts UNKNOWN as no match.
+func TestLoopJoinNullAwareAntiCountsUnknownAsMatch(t *testing.T) {
+	null := &plan.Literal{Isnull: true}
+	boolean := func(v bool) *plan.Literal { return &plan.Literal{Value: &plan.Literal_Bval{Bval: v}} }
+	for _, tc := range []struct {
+		name      string
+		nullAware bool
+		condition *plan.Literal
+		rows      int
+	}{
+		{"plain unknown", false, null, 1},
+		{"null-aware unknown", true, null, 0},
+		{"null-aware false", true, boolean(false), 1},
+		{"null-aware true", true, boolean(true), 0},
+		{"plain false", false, boolean(false), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			join, proc, _ := newLoopJoinCancellationFixture(t, plan.Node_ANTI, [][]int32{{1, 2}, {3}})
+			join.NullAware = tc.nullAware
+			join.NonEqCond = &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_Lit{Lit: tc.condition},
+			}
+			require.NoError(t, join.Prepare(proc))
+			rows := 0
+			for {
+				result, err := join.Call(proc)
+				require.NoError(t, err)
+				if result.Batch == nil || result.Status == vm.ExecStop {
+					break
+				}
+				rows += result.Batch.RowCount()
+			}
+			require.Equal(t, tc.rows, rows)
+		})
+	}
+}

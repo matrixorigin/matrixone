@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -46,6 +47,55 @@ import (
 )
 
 var _ client.Workspace = (*testWorkspace)(nil)
+
+func TestStatementExportLoggerTxnModeOverride(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	client.RunTxnTests(func(realTxnClient client.TxnClient, _ rpc.TxnSender) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+		pu := getPu("")
+		previousClient := pu.TxnClient
+		pu.TxnClient = realTxnClient
+		defer func() { pu.TxnClient = previousClient }()
+
+		moruntime.SetupServiceRuntimeTestingContext("")
+		modeConfig := moruntime.MustGetTestingContext("")
+		previousMode := modeConfig.SetTxnModeTestConfig(moruntime.TxnModeTestConfig{
+			AccountID: sysAccountID, Mode: txn.TxnMode_Optimistic, Enabled: true,
+		})
+		defer modeConfig.SetTxnModeTestConfig(previousMode)
+
+		create := func(user string, explicit, nextRC bool) txn.TxnMeta {
+			t.Helper()
+			ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: user})
+			handler := ses.txnHandler
+			if nextRC {
+				require.NoError(t, handler.setNextTxnIsolation(ctx, txn.TxnIsolation_RC, false))
+			}
+			handler.mu.Lock()
+			err := handler.createTxnOpUnsafe(&ExecCtx{
+				reqCtx: ctx, ses: ses, stmt: &tree.BeginTransaction{},
+				txnOpt: FeTxnOption{byBegin: explicit, autoCommit: true},
+			})
+			op := handler.txnOp
+			handler.txnOp = nil
+			handler.mu.Unlock()
+			require.NoError(t, err)
+			require.NotNil(t, op)
+			meta := op.Txn()
+			require.NoError(t, op.Rollback(ctx))
+			return meta
+		}
+
+		logger := create("mo_logger", true, true)
+		require.Equal(t, txn.TxnMode_Pessimistic, logger.Mode)
+		require.Equal(t, txn.TxnIsolation_RC, logger.Isolation)
+		require.Equal(t, txn.TxnMode_Optimistic, create("mo_logger", true, false).Mode)
+		require.Equal(t, txn.TxnMode_Optimistic, create("root", true, true).Mode)
+		require.Equal(t, txn.TxnMode_Optimistic, create("mo_logger", false, true).Mode)
+	})
+}
 
 type testWorkspace struct {
 	start               bool
@@ -409,6 +459,50 @@ func newMockErrSession4(t *testing.T, ctx context.Context, ctrl *gomock.Controll
 	ses.txnHandler.storage = eng
 
 	return ses
+}
+
+func TestSessionReadOnlyProbeTransaction(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+		func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+			return newTestTxnOp(), nil
+		})
+	defer ses.Close()
+	handler := ses.GetTxnHandler()
+	for _, tc := range []struct {
+		sql   string
+		probe bool
+	}{
+		{"SELECT @@session.transaction_read_only", true},
+		{"select @@tx_read_only", true},
+		{"select @@global.transaction_read_only", false},
+		{"select @transaction_read_only", false},
+		{"select @@session.transaction_read_only from t", false},
+		{"select @@session.transaction_read_only where exists (select 1 from t)", false},
+		{"select @@session.transaction_read_only, nextval('s')", false},
+		{"select @@session.transaction_read_only into @v", false},
+		{"select @@session.transaction_read_only for update", false},
+		{"select 1", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{
+				reqCtx: ctx, ses: ses, stmt: stmt, effectiveTxnStatement: stmt,
+				txnOpt: FeTxnOption{activeTxnAtStartKnown: true},
+			}
+			require.NoError(t, handler.setNextTxnIsolation(ctx, txn.TxnIsolation_SI, false))
+			require.NoError(t, handler.Create(ec))
+			require.NoError(t, handler.Commit(ec))
+			active := handler.InActiveTxn()
+			_, pending := handler.nextTxnIsolationSnapshot()
+			ec.txnOpt.byRollback = true
+			require.NoError(t, handler.Rollback(ec))
+			require.Equal(t, !tc.probe, active)
+			require.Equal(t, tc.probe, pending)
+		})
+	}
 }
 
 func Test_rollbackStatement(t *testing.T) {
@@ -2566,7 +2660,7 @@ func TestRequiresPessimisticObjectLifecycleTxn(t *testing.T) {
 	}
 	require.False(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.CreateTable{}, ""))
 	require.False(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.CreateTable{Temporary: true}, ""))
-	require.False(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.CreateView{}, ""))
+	require.True(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.CreateView{}, ""))
 	require.False(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.DropTable{Temporary: true}, ""))
 	require.False(t, requiresPessimisticObjectLifecycleTxn(nil, &tree.Select{}, ""))
 
