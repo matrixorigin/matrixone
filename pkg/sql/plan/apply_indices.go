@@ -2607,9 +2607,29 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
+	// Search prefilters invoke the early planner on copies of the scan.
+	// Their access path must not depend on a generated JSON probe.
+	_, membership := builder.vectorMembershipScans[nodeID]
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && !membership {
+		builder.addGeneratedJSONIndexFilters(node)
+	}
+	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
+		// The generated key is necessary, not independent of the residual.
+		// Bound the access estimate without multiplying their selectivities.
+		originalStats := node.Stats
+		for _, probe := range node.FilterList[len(originalFilters):] {
+			if sel := probe.Selectivity; finitePositive(sel) && sel < node.Stats.Selectivity {
+				estimate := *node.Stats
+				estimate.Selectivity = sel
+				estimate.Outcnt = min(estimate.Outcnt, estimate.TableCnt*sel)
+				node.Stats = &estimate
+			}
+		}
+		defer func() { node.Stats = originalStats }()
+	}
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
-		// The synthesized ranges are only for index matching. Keep them out of
+		// The synthesized predicates are only for index matching. Keep them out of
 		// the executable base scan, regardless of which access path wins.
 		defer func() { node.FilterList = originalFilters }()
 	}
