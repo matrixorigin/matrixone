@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"math/bits"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 )
@@ -104,7 +105,8 @@ type BoolQuery struct {
 // A pure disjunction of single terms (bare/>/< SHOULD terms, no MUST/MUST-NOT/~,
 // no phrase/prefix/group) is routed to the WAND top-k (searchWAND), which
 // early-terminates via term max-impact bounds and returns the identical ranking
-// as the full scan. Everything else uses the full evaluator.
+// as the full scan. Pure single-term MUST clauses use posting intersection.
+// Everything else uses the full evaluator.
 func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
 	// A query with no clauses at all returns nothing. A ~-only query (adjust, no MUST/
 	// SHOULD) still returns its matching rows ranked low — classic/MySQL "~ rates lower
@@ -113,10 +115,86 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil, nil
 	}
+	if terms, ok := conjunctiveTerms(q); ok {
+		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
+	}
 	if terms, ok := disjunctiveTerms(q); ok {
 		return s.searchWAND(terms, algo, k, allow, gs), nil
 	}
 	return s.searchBooleanFull(q, algo, k, allow, gs)
+}
+
+// conjunctiveTerms reports whether q is a pure conjunction of single-term MUST
+// clauses. A one-term conjunction is included: it degenerates to one ordered posting
+// cursor without allocating the dense full-boolean accumulators.
+func conjunctiveTerms(q BoolQuery) ([]clause, bool) {
+	if len(q.must) == 0 || len(q.mustNot) != 0 || len(q.should) != 0 || len(q.adjust) != 0 {
+		return nil, false
+	}
+	for _, c := range q.must {
+		if c.kind != clauseTerm || len(c.terms) != 1 {
+			return nil, false
+		}
+	}
+	return q.must, true
+}
+
+// searchConjunctiveTerms shares a block cursor across duplicate terms. Probe
+// rare postings first, but accumulate scores in the original clause order so
+// repeated terms, weights and float32 rounding match evalBoolean exactly.
+func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+	byTerm := make(map[string]*wandIter, len(clauses))
+	byClause := make([]*wandIter, len(clauses))
+	iters := make([]*wandIter, 0, len(clauses))
+	defer func() { releaseWandIters(iters) }()
+	for i, c := range clauses {
+		term := c.terms[0]
+		it := byTerm[term]
+		if it == nil {
+			pl, ok := s.lookup(term)
+			if !ok || pl.df() == 0 {
+				return nil
+			}
+			it = newWandIter(pl)
+			iters = append(iters, it)
+			it.idf2 = gs.idfFor(s, term, pl)
+			byTerm[term] = it
+		}
+		byClause[i] = it
+	}
+
+	slices.SortFunc(iters, func(a, b *wandIter) int { return a.tp.df() - b.tp.df() })
+	driver := iters[0]
+	avgDocLen := gs.avgdl(s)
+	h := newTopKHeap(k, int64(driver.tp.df()))
+candidates:
+	for !driver.atEnd() {
+		doc := driver.doc()
+		for _, probe := range iters[1:] {
+			if probe.doc() < doc {
+				probe.skipTo(doc)
+			}
+			if probe.atEnd() {
+				break candidates
+			}
+			if probe.doc() > doc {
+				// No intersection is possible before the probe's next posting.
+				driver.skipTo(probe.doc())
+				continue candidates
+			}
+		}
+		if allowed(allow, doc) {
+			var score float32
+			for i, c := range clauses {
+				it := byClause[i]
+				score += c.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, doc, avgDocLen)
+			}
+			h.Push(doc, -score)
+		}
+		driver.idx++
+		driver.refresh()
+	}
+	return heapToResults(s, h)
 }
 
 // disjunctiveTerms reports whether q is a pure OR of single-term SHOULD clauses
