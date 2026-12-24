@@ -32,6 +32,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -411,9 +412,28 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 	for i, expr := range output {
 		// Preserve CTAS-only nullability (explicit DATETIME casts) even if
 		// optimization folds the expression into a non-NULL literal.
-		ctasNullable := cols[i].Typ.NotNullable && cols[i].Default.NullAbility
-		cols[i].Typ.NotNullable = expr.Typ.NotNullable
-		cols[i].Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+		col := cols[i]
+		ctasNullable := col.Typ.NotNullable && col.Default.NullAbility
+		col.Typ.NotNullable = expr.Typ.NotNullable
+		col.Default.NullAbility = ctasNullable || ctasExprCanBeNull(expr)
+
+		// CTAS infers a new table schema. Strip the source's AUTO_INCREMENT
+		// attribute and use the integer type's zero default for required
+		// columns. Nullable projections keep their NULL default. Explicit
+		// target definitions are applied later by buildTableDefs.
+		inheritedAutoIncr := col.Typ.AutoIncr
+		col.Typ.AutoIncr = false
+		if inheritedAutoIncr && !col.Default.NullAbility && col.Default.Expr == nil && col.Default.OriginString == "" {
+			zero, err := makePlan2AssignmentCastExpr(ctx.GetContext(), makePlan2Int64ConstExprWithType(0), col.Typ)
+			if err != nil {
+				return nil, nil, err
+			}
+			col.Default.Expr, err = ConstantFold(batch.EmptyForConstFoldBatch, zero, ctx.GetProcess(), false, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			col.Default.OriginString = "0"
+		}
 	}
 	if prepareQuery != nil {
 		query = prepareQuery

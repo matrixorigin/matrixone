@@ -1514,6 +1514,72 @@ func TestCreateTableAsSelect(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
+func TestBuildCTASDoesNotCopyAutoIncrement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ddl        string
+		query      string
+		nullable   bool
+		autoIncr   bool
+		defaultSQL string
+		defaultVal int32
+		unsigned   bool
+		explicit   bool
+	}{
+		{name: "direct", ddl: "create table copied", defaultSQL: "0"},
+		{name: "unsigned", ddl: "create table copied", defaultSQL: "0", unsigned: true},
+		{name: "temporary", ddl: "create temporary table copied", defaultSQL: "0"},
+		{name: "derived", ddl: "create table copied", query: "select id from (select n_nationkey as id from nation) d", defaultSQL: "0"},
+		{name: "null extended", ddl: "create table copied", query: "select n.n_nationkey as id from region r left join nation n on r.r_regionkey=n.n_regionkey", nullable: true},
+		{name: "explicit default", ddl: "create table copied (id int not null default 42)", defaultSQL: "42", defaultVal: 42, explicit: true},
+		{name: "explicit auto increment", ddl: "create table copied (id int auto_increment primary key)", autoIncr: true, explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source := mock.ctxt.tables["nation"].Cols[0]
+			source.Typ.AutoIncr = true
+			source.Default = &plan.Default{NullAbility: false}
+			if tc.unsigned {
+				source.Typ.Id = int32(types.T_uint64)
+			}
+
+			query := tc.query
+			if query == "" {
+				query = "select n_nationkey as id from nation"
+			}
+			p, err := buildSingleStmt(mock, t, tc.ddl+" as "+query)
+			require.NoError(t, err)
+			col := p.GetDdl().GetCreateTable().GetTableDef().GetCols()[0]
+			require.Equal(t, "id", col.Name)
+			assert.Equal(t, tc.autoIncr, col.Typ.AutoIncr)
+			if !tc.explicit {
+				assert.Equal(t, !tc.nullable, col.Typ.NotNullable)
+			}
+			require.NotNil(t, col.Default)
+			assert.Equal(t, tc.nullable, col.Default.NullAbility)
+			assert.Equal(t, tc.defaultSQL, col.Default.OriginString)
+			if tc.defaultSQL != "" {
+				if assert.NotNil(t, col.Default.Expr) {
+					lit := col.Default.Expr.GetLit()
+					require.NotNil(t, lit)
+					if tc.unsigned {
+						assert.Equal(t, int32(types.T_uint64), col.Default.Expr.Typ.Id)
+						assert.Equal(t, &plan.Literal_U64Val{U64Val: 0}, lit.Value)
+					} else {
+						assert.Equal(t, int32(types.T_int32), col.Default.Expr.Typ.Id)
+						assert.Equal(t, &plan.Literal_I32Val{I32Val: tc.defaultVal}, lit.Value)
+					}
+				}
+			} else {
+				assert.Nil(t, col.Default.Expr)
+			}
+			assert.True(t, source.Typ.AutoIncr)
+			assert.Nil(t, source.Default.Expr)
+			assert.Empty(t, source.Default.OriginString)
+		})
+	}
+}
+
 func TestCreateTableAsSelectOutputNullability(t *testing.T) {
 	tests := []struct {
 		name     string
