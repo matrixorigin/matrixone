@@ -384,7 +384,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		canReuseSet := false
 		var existenceProof *correlatedExistenceProof
 		if ownsSet && (!selective || demand != nil || !builder.hasCorrelatedSet) {
-			inputs, preferMark, commonKeys := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, true, allowDeepGate)
+			inputs, preferMark, commonKeys := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, distinctExistence, allowDeepGate)
 			canReuseSet = len(inputs) > 0 && ref.Child == nil
 			if canReuseSet && (ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS) {
 				existenceProof = &correlatedExistenceProof{inputs, preferMark, commonKeys}
@@ -729,7 +729,8 @@ func (builder *QueryBuilder) flattenSubquery(
 		!paginationExpressionSafe(subquery.Child) {
 		return 0, nil, moerr.NewNYI(builder.GetContext(), "empty quantified subquery with an unsafe left operand")
 	}
-	if rootLimitIsZero && builder.isPrepareStatement && subCtx.isCorrelated {
+	if rootLimitIsZero && builder.isPrepareStatement && subCtx.isCorrelated &&
+		subquery.Typ != plan.SubqueryRef_EXISTS && subquery.Typ != plan.SubqueryRef_NOT_EXISTS {
 		// Pulling predicates out of an empty input can remove their parameters
 		// from the reachable plan used for prepared-statement metadata.
 		return 0, nil, moerr.NewNYI(builder.GetContext(), "prepared correlated subquery with LIMIT 0")
@@ -903,7 +904,15 @@ func (builder *QueryBuilder) flattenSubquery(
 	}
 	var pagination *postJoinPagination
 	byteKeyBoundary, preserveBoundary := int32(-1), int32(-1)
-	if !legacyGroupedExists {
+	// For EXISTS, prove cardinality directly when possible. Otherwise
+	// paginate the complete set using its common key or outer domain.
+	setPage := subCtx.isCorrelated && builder.hasCorrelatedSet && builder.isExistentialSetPage(subID, subquery.Typ)
+	if setPage && !legacyGroupedExists && builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate {
+		if root, result, applied, err := builder.flattenExistentialSetPage(nodeID, subID, subquery.Typ, ctx); applied || err != nil {
+			return root, result, err
+		}
+	}
+	if !legacyGroupedExists && !setPage {
 		pagination, byteKeyBoundary, preserveBoundary, err = builder.prepareCorrelatedPagination(nodeID, subID, subCtx, subquery.Typ)
 		if err != nil {
 			return 0, nil, err
@@ -931,7 +940,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	totalExistence := false
 	// Keep the set-domain owner for grouped set operands. Require its
 	// domain or exact common keys before allowing aggregate pull-up.
-	strictSetKeys := groupedExistsSet || !legacyGroupedExists && len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
+	strictSetKeys := setPage || groupedExistsSet || !legacyGroupedExists && len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
 	scalarDistinct := subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isDistinct
 	if !legacyGroupedExists && (builder.hasCorrelatedSet || scalarDistinct || len(subCtx.windows) > 0) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
 		if root, result, ok, decomposeErr := builder.flattenCorrelatedUnionMembership(nodeID, subID, subquery, subCtx, ctx); ok || decomposeErr != nil {
@@ -3061,6 +3070,30 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		var newFilterList []*plan.Expr
 		for _, cond := range splitTotalCorrelatedConjunctions(node.FilterList) {
 			if hasCorrCol(cond) {
+				// A root LIMIT 0 makes every arm empty as observed by EXISTS.
+				// Keep the bound scans, but do not export unreachable join keys.
+				if opts.empty && (subqueryType == plan.SubqueryRef_EXISTS || subqueryType == plan.SubqueryRef_NOT_EXISTS) {
+					// PREPARE collects parameter positions from reachable expressions.
+					// Keep the predicate local with typed NULLs for unreachable outer values.
+					if builder.isPrepareStatement {
+						hasParam := false
+						local := DeepCopyExpr(cond)
+						if err := visitPlanExprTree(local, func(e *Expr) error {
+							hasParam = hasParam || e.GetP() != nil
+							if e.GetCorr() != nil {
+								e.Expr = makePlan2NullConstExprWithType().Expr
+								e.Typ.NotNullable = false
+							}
+							return nil
+						}); err != nil {
+							return 0, nil, err
+						}
+						if hasParam {
+							newFilterList = append(newFilterList, local)
+						}
+					}
+					continue
+				}
 				preds = append(preds, cond)
 			} else {
 				newFilterList = append(newFilterList, cond)
