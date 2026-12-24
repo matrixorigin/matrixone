@@ -141,92 +141,66 @@ class TestIVFRankOptionsIntegration:
             assert options_mixed.mode == mode
 
 
-class TestVectorManagerSearchWithRank:
-    """Test VectorManager.search_with_rank() method."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "rank_mode,distance_type,expected_mode,expected_function",
+    [
+        (None, "l2", "post", "l2_distance"),
+        (IVFRankMode.PRE, "cosine", "pre", "cosine_distance"),
+        ("PoSt", "l2_sq", "post", "l2_distance_sq"),
+        ("FORCE", "inner_product", "force", "inner_product"),
+        (IVFRankMode.FORCE, "l2", "force", "l2_distance"),
+        ("pre", "inner_product", "pre", "inner_product"),
+    ],
+)
+def test_search_with_rank_executes_requested_mode(
+    asynchronous, rank_mode, distance_type, expected_mode, expected_function
+):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
 
-    def test_search_with_rank_method_exists(self):
-        """Test that search_with_rank method exists."""
-        from matrixone.vector_manager import VectorManager
+    from sqlalchemy import create_engine
 
-        assert hasattr(VectorManager, 'search_with_rank')
+    from matrixone.vector_manager import AsyncVectorManager, VectorManager
 
-    def test_async_search_with_rank_method_exists(self):
-        """Test that async search_with_rank method exists."""
-        from matrixone.vector_manager import AsyncVectorManager
-
-        assert hasattr(AsyncVectorManager, 'search_with_rank')
-
-    def test_search_with_rank_signature(self):
-        """Test search_with_rank method signature."""
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        params = list(sig.parameters.keys())
-
-        # Check required parameters
-        assert 'table_name' in params
-        assert 'vector_column' in params
-        assert 'query_vector' in params
-
-        # Check optional parameters
-        assert 'limit' in params
-        assert 'select_columns' in params
-        assert 'where_clause' in params
-        assert 'distance_type' in params
-        assert 'rank_mode' in params
-
-    def test_rank_mode_parameter_accepts_enum(self):
-        """Test that rank_mode parameter accepts IVFRankMode enum."""
-        # This is a type hint test - verify the annotation
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        rank_mode_param = sig.parameters['rank_mode']
-
-        # Check annotation contains IVFRankMode
-        annotation_str = str(rank_mode_param.annotation)
-        assert 'IVFRankMode' in annotation_str or 'str' in annotation_str
-
-    def test_rank_mode_parameter_accepts_string(self):
-        """Test that rank_mode parameter accepts string."""
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        rank_mode_param = sig.parameters['rank_mode']
-
-        # Check annotation contains str
-        annotation_str = str(rank_mode_param.annotation)
-        assert 'str' in annotation_str or 'Union' in annotation_str
-
-    def test_distance_type_parameter_default(self):
-        """Test that distance_type has default value."""
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        distance_type_param = sig.parameters['distance_type']
-
-        assert distance_type_param.default == "l2"
-
-    def test_limit_parameter_default(self):
-        """Test that limit has default value."""
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        limit_param = sig.parameters['limit']
-
-        assert limit_param.default == 10
-
-    def test_rank_mode_parameter_default_is_none(self):
-        """Test that rank_mode defaults to None."""
-        from matrixone.vector_manager import VectorManager
-        import inspect
-
-        sig = inspect.signature(VectorManager.search_with_rank)
-        rank_mode_param = sig.parameters['rank_mode']
-
-        assert rank_mode_param.default is None
+    # SQLite supplies actual cursor rows to the SDK result adapter. The
+    # MatrixOne-specific ranking SQL is recorded, not executed against SQLite.
+    engine = create_engine("sqlite://")
+    try:
+        with engine.connect() as connection:
+            result = connection.exec_driver_sql(
+                "SELECT 7 AS item_id, 'books' AS category, 0.25 AS distance "
+                "UNION ALL SELECT 9, 'books', 0.75"
+            )
+            executor = Mock()
+            executor.execute = (AsyncMock if asynchronous else Mock)(return_value=result)
+            manager = (AsyncVectorManager if asynchronous else VectorManager)(executor)
+            options = {} if rank_mode is None else dict(limit=2, distance_type=distance_type, rank_mode=rank_mode)
+            response = manager.search_with_rank(
+                "items",
+                "embedding",
+                [1.0, 0.0],
+                select_columns=["item_id", "category"],
+                where_clause="category = 'books'",
+                log_mode="off",
+                **options,
+            )
+            if asynchronous:
+                response = asyncio.run(response)
+                executor.execute.assert_awaited_once()
+            else:
+                executor.execute.assert_called_once()
+            sql = (
+                f"SELECT item_id, category, {expected_function}(embedding, '[1.0,0.0]') as distance FROM items"
+                f" WHERE (category = 'books') ORDER BY distance LIMIT {10 if rank_mode is None else 2}"
+                f" BY RANK WITH OPTION 'mode={expected_mode}'"
+            )
+            actual, = executor.execute.call_args.args
+            assert " ".join(actual.split()).replace(" )", ")") == sql
+            assert executor.execute.call_args.kwargs == {"log_mode": "off"}
+            assert response == [
+                {"item_id": 7, "category": "books", "distance": 0.25},
+                {"item_id": 9, "category": "books", "distance": 0.75},
+            ]
+    finally:
+        engine.dispose()

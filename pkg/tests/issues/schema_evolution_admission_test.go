@@ -32,16 +32,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1514,6 +1520,532 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.NoError(t, reader.QueryRowContext(ctx, "select * from qp_peer_sub.qp_sys_z_peer").Scan(&got))
 			require.Equal(t, 12, got)
 			execSQLRequire(t, ctx, reader, "drop database qp_peer_sub")
+		})
+	})
+}
+
+func buildSchemaEvolvedTableDefs(
+	t *testing.T,
+	ctx context.Context,
+	eng engine.Engine,
+	txnOp client.TxnOperator,
+	templateDB, templateTbl, targetTbl string,
+) []engine.TableDef {
+	t.Helper()
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	db, err := eng.Database(sysCtx, templateDB, txnOp)
+	require.NoError(t, err)
+	rel, err := db.Relation(sysCtx, templateTbl, nil)
+	require.NoError(t, err)
+	def := plan2.DeepCopyTableDef(rel.GetTableDef(sysCtx), true)
+	def.Name = targetTbl
+	def.TblId = 0
+	def.LogicalId = 0
+	def.DbId = 0
+	def.FeatureFlag |= features.SchemaEvolved
+	def.Createsql = fmt.Sprintf("CREATE TABLE `%s` (`id` INT NOT NULL, `val` INT DEFAULT NULL, PRIMARY KEY (`id`))", targetTbl)
+	userCols := make([]*plan.ColDef, 0, len(def.Cols))
+	for _, col := range def.Cols {
+		if col.Name == catalog.Row_ID {
+			continue
+		}
+		userCols = append(userCols, col)
+	}
+	def.Cols = userCols
+	exeCols := engine.PlanColsToExeCols(def.Cols)
+	exeDefs, _, err := engine.PlanDefsToExeDefs(def)
+	require.NoError(t, err)
+	return append(exeCols, exeDefs...)
+}
+
+func createSchemaEvolvedTableInTxn(
+	t *testing.T,
+	ctx context.Context,
+	eng engine.Engine,
+	txnOp client.TxnOperator,
+	templateDB, templateTbl, dstDB, dstTbl string,
+) {
+	t.Helper()
+	defs := buildSchemaEvolvedTableDefs(t, ctx, eng, txnOp, templateDB, templateTbl, dstTbl)
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	db, err := eng.Database(sysCtx, dstDB, txnOp)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(sysCtx, dstTbl, defs))
+}
+
+func createSchemaEvolvedTableOnCN(
+	t *testing.T,
+	ctx context.Context,
+	svc cnservice.Service,
+	templateDB, templateTbl, dstDB, dstTbl string,
+) {
+	t.Helper()
+	err := svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+		createSchemaEvolvedTableInTxn(t, ctx, svc.GetEngine(), tx.Txn(), templateDB, templateTbl, dstDB, dstTbl)
+		return nil
+	}, executor.Options{}.WithAccountID(catalog.System_Account).
+		WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+	require.NoError(t, err)
+}
+
+func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		svc0 := cn0.RawService().(cnservice.Service)
+		require.Eventually(t, func() bool {
+			_, ok := svc0.GetTaskService()
+			return ok
+		}, 30*time.Second, 20*time.Millisecond)
+
+		connect := func(cn embed.ServiceOperator) *sql.DB {
+			db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
+				cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			return db
+		}
+		sqlCN0, sqlCN1 := connect(cn0), connect(cn1)
+
+		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub1 admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub2 admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sqlCN0, "create account se_guard_sub3 admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sqlCN0, "create database se_tmpl_db")
+		execSQLRequire(t, ctx, sqlCN0, "create table se_tmpl_db.tmpl (id int primary key, val int)")
+		execSQLRequire(t, ctx, sqlCN0, "create database se_evo_db")
+		execSQLRequire(t, ctx, sqlCN0, "create table se_evo_db.plain_t (id int primary key, val int)")
+		execSQLRequire(t, ctx, sqlCN0, "insert into se_evo_db.plain_t values (1, 10)")
+		createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_evo_db", "evo_t")
+		execSQLRequire(t, ctx, sqlCN0, "insert into se_evo_db.evo_t values (1, 100)")
+		createViewInDB := func(t *testing.T, db *sql.DB, dbName, viewSQL string) {
+			t.Helper()
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = conn.ExecContext(ctx, "use "+dbName)
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, viewSQL)
+			require.NoError(t, err)
+		}
+		createViewInDB(t, sqlCN0, "se_evo_db", "create view v_on_plain as select id from plain_t")
+
+		t.Cleanup(func() {
+			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stop()
+			for _, pub := range []string{
+				"se_pub_all", "se_pub_db", "se_pub_evo", "se_pub_plain", "se_pub_view",
+				"se_pub_qp_evo", "se_pub_qp_plain", "se_pub_revoke", "se_pub_ren",
+				"se_pub_dst", "se_pub_res", "se_pub_vg", "se_pub_race", "se_pub_slot", "se_pub_ordinary_view",
+			} {
+				execSQLMaybe(t, clean, sqlCN0, "drop publication if exists "+pub)
+			}
+			for _, taskName := range []string{"se_cdc_excl", "se_cdc_noexcl", "se_cdc_res"} {
+				execSQLMaybe(t, clean, sqlCN0, "drop cdc if exists "+taskName)
+			}
+			for _, pitrName := range []string{"se_pitr_cdc", "se_pitr_res_cdc"} {
+				execSQLMaybe(t, clean, sqlCN0, "drop pitr if exists "+pitrName)
+			}
+			for _, snapName := range []string{"se_snap_tbl", "se_snap_db_cdc", "se_mixed_snap"} {
+				execSQLMaybe(t, clean, sqlCN0, "drop snapshot if exists "+snapName)
+			}
+			for _, dbName := range []string{
+				"se_tmpl_db", "se_evo_db", "se_revoke_db", "se_ren_db", "se_cdc_db",
+				"se_cdc_sink", "se_pub_dst_db", "se_uncovered_db", "se_res_db",
+				"se_res_cdc_db", "se_vg_db", "se_race_db", "se_slot_db", "se_ordinary_view_db",
+			} {
+				execSQLMaybe(t, clean, sqlCN0, "drop database if exists "+dbName)
+			}
+			for _, acc := range []string{"se_guard_sub1", "se_guard_sub2", "se_guard_sub3"} {
+				execSQLMaybe(t, clean, sqlCN0, "drop account if exists "+acc)
+			}
+		})
+
+		waitForAuthCatalogReplay(t, ctx, cluster)
+
+		// Verify CN1 sees the evolved extra_info flag cleanly.
+		var rawExtra []byte
+		require.NoError(t, sqlCN1.QueryRowContext(ctx,
+			"select extra_info from mo_catalog.mo_tables where account_id = 0 and reldatabase = 'se_evo_db' and relname = 'evo_t'").Scan(&rawExtra))
+		isEvo, err := catalog.ExtraInfoHasSchemaEvolved(rawExtra)
+		require.NoError(t, err)
+		require.True(t, isEvo)
+
+		t.Run("publication admission rejects evolved tables, views on evolved DB, and query pubs while preserving revoke and comment-only", func(t *testing.T) {
+			// DATABASE * rejected because account owns se_evo_db.evo_t.
+			_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_all database * account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			// DATABASE db (ALL TABLES) rejected.
+			_, err = sqlCN1.ExecContext(ctx, "create publication se_pub_db database se_evo_db account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			// Explicit evolved table rejected.
+			_, err = sqlCN1.ExecContext(ctx, "create publication se_pub_evo database se_evo_db table evo_t account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			// Explicit view in DB with evolved table rejected (even though view selects only plain_t!).
+			_, err = sqlCN1.ExecContext(ctx, "create publication se_pub_view database se_evo_db table v_on_plain account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			// Explicit non-evolved table succeeds.
+			execSQLRequire(t, ctx, sqlCN1, "create publication se_pub_plain database se_evo_db table plain_t account se_guard_sub1")
+
+			// Query publication on evolved table rejected; on plain table succeeds.
+			_, err = sqlCN1.ExecContext(ctx, "create publication se_pub_qp_evo database se_evo_db query (select id, val from evo_t) account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+			execSQLRequire(t, ctx, sqlCN1, "create publication se_pub_qp_plain database se_evo_db query (select id, val from plain_t) account se_guard_sub1")
+
+			// ALTER adding evolved table or widening to * rejected; comment-only succeeds.
+			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_plain table evo_t")
+			require.ErrorContains(t, err, "schema-evolved")
+			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_plain table `*`")
+			require.ErrorContains(t, err, "schema-evolved")
+			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_plain comment 'comment ok'")
+
+			// Revocation & comment-only on a publication whose DB now has an evolved table MUST still succeed.
+			execSQLRequire(t, ctx, sqlCN0, "create database se_revoke_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_revoke_db.t_rev (id int primary key, val int)")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_revoke database se_revoke_db table t_rev account se_guard_sub1, se_guard_sub2")
+			execSQLRequire(t, ctx, sqlCN0, "rename table se_revoke_db.t_rev to se_revoke_db.t_rev_old")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_revoke_db", "t_rev")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_revoke account add se_guard_sub3")
+			require.ErrorContains(t, err, "schema-evolved")
+			_, err = sqlCN1.ExecContext(ctx, "alter publication se_pub_revoke account all")
+			require.ErrorContains(t, err, "schema-evolved")
+			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_revoke account drop se_guard_sub2")
+			execSQLRequire(t, ctx, sqlCN1, "alter publication se_pub_revoke comment 'revoked ok'")
+
+			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_plain")
+			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_qp_plain")
+			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_revoke")
+		})
+
+		t.Run("RENAME TABLE and CDC exclude escape guards", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_ren_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_ren_db.pub_slot (id int primary key, val int)")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_ren database se_ren_db table pub_slot account se_guard_sub1")
+			execSQLRequire(t, ctx, sqlCN0, "rename table se_ren_db.pub_slot to se_ren_db.pub_slot_old")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_ren_db", "evo_src")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			var listed string
+			require.NoError(t, sqlCN1.QueryRowContext(ctx,
+				"select table_list from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'se_pub_ren'").Scan(&listed))
+			require.Equal(t, "pub_slot", listed)
+
+			// Moving evolved table onto published name rejected via both RENAME TABLE and ALTER TABLE RENAME TO.
+			_, err := sqlCN1.ExecContext(ctx, "rename table se_ren_db.evo_src to se_ren_db.pub_slot")
+			require.ErrorContains(t, err, "cannot rename schema-evolved table")
+			_, err = sqlCN1.ExecContext(ctx, "alter table se_ren_db.evo_src rename to pub_slot")
+			require.ErrorContains(t, err, "cannot rename schema-evolved table")
+			// Renaming into uncovered name succeeds.
+			execSQLRequire(t, ctx, sqlCN1, "rename table se_ren_db.evo_src to se_ren_db.uncovered_name")
+
+			// CDC exclude guard: create CDC with exclude covering tmp_evo, then block escaping exclude via RENAME.
+			execSQLRequire(t, ctx, sqlCN0, "create database se_cdc_db")
+			execSQLRequire(t, ctx, sqlCN0, "create database se_cdc_sink")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_cdc_db.plain_t (id int primary key, val int)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_cdc_db", "tmp_evo")
+			execSQLRequire(t, ctx, sqlCN0, "create pitr se_pitr_cdc for database se_cdc_db range 3 'h' internal")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
+			// Without exclude -> CREATE CDC rejects evolved table.
+			_, err = sqlCN1.ExecContext(ctx, fmt.Sprintf(
+				"create cdc se_cdc_noexcl '%s' 'matrixone' '%s' 'se_cdc_db:se_cdc_sink' {'Level'='database','NoFull'='true'} internal",
+				uri, uri))
+			require.ErrorContains(t, err, "schema-evolved")
+
+			// With exclude matching tmp_evo -> CREATE CDC succeeds!
+			execSQLRequire(t, ctx, sqlCN1, fmt.Sprintf(
+				"create cdc se_cdc_excl '%s' 'matrixone' '%s' 'se_cdc_db:se_cdc_sink' {'Level'='database','NoFull'='true','Exclude'='^se_cdc_db\\.tmp_.*'} internal",
+				uri, uri))
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			// Escaping exclude via RENAME TABLE rejected!
+			_, err = sqlCN0.ExecContext(ctx, "rename table se_cdc_db.tmp_evo to se_cdc_db.live_evo")
+			require.ErrorContains(t, err, "cannot rename schema-evolved table")
+			// Staying inside exclude succeeds!
+			execSQLRequire(t, ctx, sqlCN0, "rename table se_cdc_db.tmp_evo to se_cdc_db.tmp_evo2")
+		})
+
+		t.Run("CLONE evolved table into covered DB rejected while non-evolved CLONE succeeds", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_pub_dst_db")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_dst database se_pub_dst_db account se_guard_sub1")
+			execSQLRequire(t, ctx, sqlCN0, "create database se_uncovered_db")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			// Cloning evolved table into published DB rejected.
+			_, err := sqlCN1.ExecContext(ctx, "create table se_pub_dst_db.cloned_evo clone se_evo_db.evo_t")
+			require.ErrorContains(t, err, "cannot clone schema-evolved table")
+
+			// Cloning non-evolved table into published DB succeeds.
+			execSQLRequire(t, ctx, sqlCN1, "create table se_pub_dst_db.cloned_plain clone se_evo_db.plain_t")
+
+			// Cloning evolved table into uncovered DB succeeds.
+			execSQLRequire(t, ctx, sqlCN1, "create table se_uncovered_db.cloned_evo clone se_evo_db.evo_t")
+
+			// Cloning evolved table into CDC-covered DB rejected unless matching exclude.
+			_, err = sqlCN1.ExecContext(ctx, "create table se_cdc_db.cloned_evo clone se_evo_db.evo_t")
+			require.ErrorContains(t, err, "cannot clone schema-evolved table")
+			execSQLRequire(t, ctx, sqlCN1, "create table se_cdc_db.tmp_cloned_evo clone se_evo_db.evo_t")
+		})
+
+		t.Run("RESTORE TABLE and RESTORE DATABASE reject restoring evolved table into covered DB", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_res_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_res_db.plain_r (id int primary key, val int)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_res_db", "evo_r")
+			execSQLRequire(t, ctx, sqlCN0, "insert into se_res_db.evo_r values (7, 70)")
+			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_snap_tbl for database se_res_db")
+			execSQLRequire(t, ctx, sqlCN0, "drop table se_res_db.evo_r")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_res database se_res_db account se_guard_sub1")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			_, err := sqlCN1.ExecContext(ctx, "restore table se_res_db.evo_r {snapshot='se_snap_tbl'}")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_res")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "restore table se_res_db.evo_r {snapshot='se_snap_tbl'}")
+
+			// RESTORE DATABASE into CDC-covered DB (with zero publications to replay) also rejects evolved table!
+			execSQLRequire(t, ctx, sqlCN0, "create database se_res_cdc_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_res_cdc_db.plain_t (id int primary key, val int)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_res_cdc_db", "evo_t")
+			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_snap_db_cdc for database se_res_cdc_db")
+			execSQLRequire(t, ctx, sqlCN0, "drop table se_res_cdc_db.evo_t")
+			execSQLRequire(t, ctx, sqlCN0, "create pitr se_pitr_res_cdc for database se_res_cdc_db range 3 'h' internal")
+			uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
+			execSQLRequire(t, ctx, sqlCN0, fmt.Sprintf(
+				"create cdc se_cdc_res '%s' 'matrixone' '%s' 'se_res_cdc_db:se_cdc_sink' {'Level'='database','NoFull'='true'} internal",
+				uri, uri))
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			_, err = sqlCN1.ExecContext(ctx, "restore database se_res_cdc_db {snapshot='se_snap_db_cdc'}")
+			require.ErrorContains(t, err, "schema-evolved")
+		})
+
+		t.Run("same-name recreate as VIEW while mo_pubs lists name is rejected on evolved DB", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_vg_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_vg_db.v (id int primary key, val int)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_vg_db", "evo_t")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_vg database se_vg_db table v account se_guard_sub1")
+			execSQLRequire(t, ctx, sqlCN0, "rename table se_vg_db.v to se_vg_db.v_old")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			var listed string
+			require.NoError(t, sqlCN1.QueryRowContext(ctx,
+				"select table_list from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'se_pub_vg'").Scan(&listed))
+			require.Equal(t, "v", listed)
+
+			_, err := sqlCN1.ExecContext(ctx, "create view se_vg_db.v as select 1 as x")
+			require.ErrorContains(t, err, "cannot create view se_vg_db.v")
+
+			// Unlisted view name succeeds.
+			execSQLRequire(t, ctx, sqlCN1, "create view se_vg_db.v_unlisted as select 1 as x")
+
+			// After dropping publication, creating view v succeeds.
+			execSQLRequire(t, ctx, sqlCN0, "drop publication se_pub_vg")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "create view se_vg_db.v as select 1 as x")
+		})
+
+		t.Run("mixed account restore replays published views in another database", func(t *testing.T) {
+			const tenant = "se_guard_sub3"
+			openTenant := func(cn embed.ServiceOperator) *sql.DB {
+				db, err := sql.Open("mysql", fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", tenant, cn.GetServiceConfig().CN.Frontend.Port))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				return db
+			}
+			tenantCN0 := openTenant(cn0)
+			execSQLRequire(t, ctx, tenantCN0, "create database mixed_evolved")
+			execSQLRequire(t, ctx, tenantCN0, "create database mixed_views")
+			var accountID uint32
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name = 'se_guard_sub3'").Scan(&accountID))
+			require.NoError(t, svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+				defs := buildSchemaEvolvedTableDefs(t, ctx, svc0.GetEngine(), tx.Txn(), "se_tmpl_db", "tmpl", "evo")
+				tenantCtx := defines.AttachAccountId(ctx, accountID)
+				db, err := svc0.GetEngine().Database(tenantCtx, "mixed_evolved", tx.Txn())
+				if err != nil {
+					return err
+				}
+				return db.Create(tenantCtx, "evo", defs)
+			}, executor.Options{}.WithAccountID(catalog.System_Account).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)))
+			execSQLRequire(t, ctx, tenantCN0, "insert into mixed_evolved.evo values (7, 70)")
+			execSQLRequire(t, ctx, tenantCN0, "create view mixed_views.v as select 23 as x")
+			execSQLRequire(t, ctx, tenantCN0, "create publication mixed_pub database mixed_views table v account se_guard_sub1")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN0, "create snapshot se_mixed_snap for account se_guard_sub3")
+			execSQLRequire(t, ctx, tenantCN0, "drop publication mixed_pub")
+			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_evolved")
+			execSQLRequire(t, ctx, tenantCN0, "drop database mixed_views")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "restore account se_guard_sub3 {snapshot='se_mixed_snap'}")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			restored := openTenant(cn0)
+			var got int
+			require.NoError(t, restored.QueryRowContext(ctx, "select val from mixed_evolved.evo where id = 7").Scan(&got))
+			require.Equal(t, 70, got)
+			require.NoError(t, restored.QueryRowContext(ctx, "select x from mixed_views.v").Scan(&got))
+			require.Equal(t, 23, got)
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where account_id = ? and pub_name = 'mixed_pub'", accountID).Scan(&got))
+			require.Equal(t, 1, got)
+		})
+
+		t.Run("ordinary published view replacement succeeds", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_ordinary_view_db")
+			execSQLRequire(t, ctx, sqlCN0, "create view se_ordinary_view_db.v as select 1 as x")
+			execSQLRequire(t, ctx, sqlCN0, "create publication se_pub_ordinary_view database se_ordinary_view_db table v account se_guard_sub1")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			execSQLRequire(t, ctx, sqlCN1, "create or replace view se_ordinary_view_db.v as select 2 as x")
+		})
+
+		t.Run("explicit publication waits for same name view recreation", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_slot_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_slot_db.v (id int primary key)")
+			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_slot_db", "evo_t")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			ready, release := make(chan struct{}), make(chan struct{})
+			writerDone := make(chan error, 1)
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			go func() {
+				writerDone <- svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+					for _, sql := range []string{"drop table se_slot_db.v", "create view se_slot_db.v as select 1 as x"} {
+						result, err := tx.Exec(sql, executor.StatementOption{})
+						if err != nil {
+							return err
+						}
+						result.Close()
+					}
+					close(ready)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}, executor.Options{}.WithAccountID(catalog.System_Account).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+			}()
+			select {
+			case <-ready:
+			case err := <-writerDone:
+				t.Fatalf("view writer failed: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			pubDone := make(chan error, 1)
+			go func() {
+				_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_slot database se_slot_db table v account se_guard_sub1")
+				pubDone <- err
+			}()
+			memberKey := encodeMoTablesLockKey(catalog.System_Account, "se_slot_db", "v")
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, memberKey)
+			}, 15*time.Second, 10*time.Millisecond, "publication must wait on T-S for v")
+			close(release)
+			require.NoError(t, <-writerDone)
+			select {
+			case err := <-pubDone:
+				require.Error(t, err)
+				var mysqlErr *mysql.MySQLError
+				if !errors.As(err, &mysqlErr) || (mysqlErr.Number != moerr.ErrTxnNeedRetry && mysqlErr.Number != moerr.ErrTxnNeedRetryWithDefChanged) {
+					require.ErrorContains(t, err, "schema-evolved")
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// A conflicting catalog row write may require a new RC transaction.
+			// Its fresh retry must observe the new relkind and reject the publication.
+			waitForAuthCatalogReplay(t, ctx, cluster)
+			_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_slot database se_slot_db table v account se_guard_sub1")
+			require.ErrorContains(t, err, "schema-evolved")
+
+			var count int
+			require.NoError(t, sqlCN0.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'se_pub_slot'").Scan(&count))
+			require.Zero(t, count)
+		})
+
+		t.Run("concurrent two-CN race: CREATE PUBLICATION TABLE v waits on A-X and rejects after barrier", func(t *testing.T) {
+			execSQLRequire(t, ctx, sqlCN0, "create database se_race_db")
+			execSQLRequire(t, ctx, sqlCN0, "create table se_race_db.base_t (id int primary key, val int)")
+			createViewInDB(t, sqlCN0, "se_race_db", "create view v_pub as select id from base_t")
+			waitForAuthCatalogReplay(t, ctx, cluster)
+
+			admissionKey := encodeMoTablesLockKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
+			locked := make(chan struct{})
+			release := make(chan struct{})
+			writerDone := make(chan error, 1)
+
+			// Writer on CN0 strictly obeys Lock Order I2: D -> T (create evolved table) -> A-X.
+			go func() {
+				writerDone <- svc0.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+					createSchemaEvolvedTableInTxn(t, ctx, svc0.GetEngine(), tx.Txn(), "se_tmpl_db", "tmpl", "se_race_db", "evo_late")
+					res, lockErr := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for update", executor.StatementOption{})
+					if lockErr != nil {
+						return lockErr
+					}
+					res.Close()
+					close(locked)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}, executor.Options{}.WithAccountID(catalog.System_Account).
+					WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+			}()
+
+			select {
+			case <-locked:
+			case err := <-writerDone:
+				t.Fatalf("writer exited before acquiring A-X: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			// Publisher on CN1 starts CREATE PUBLICATION ... TABLE v_pub; pre-admission view scope
+			// passes (uncommitted evo_late is invisible), then blocks on A-S without deadlock.
+			pubDone := make(chan error, 1)
+			go func() {
+				_, pubErr := sqlCN1.ExecContext(ctx, "create publication se_pub_race database se_race_db table v_pub account se_guard_sub1")
+				pubDone <- pubErr
+			}()
+
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, admissionKey)
+			}, 15*time.Second, 10*time.Millisecond, "CREATE PUBLICATION TABLE v must block on A-S")
+
+			// Writer commits evo_late and releases A-X.
+			close(release)
+			require.NoError(t, <-writerDone)
+
+			// Publisher wakes up, crosses TN logtail read barrier, observes evo_late, and rejects!
+			select {
+			case pubErr := <-pubDone:
+				require.ErrorContains(t, pubErr, "schema-evolved")
+			case <-time.After(30 * time.Second):
+				t.Fatal("CREATE PUBLICATION did not finish after A-X released")
+			}
+
+			var count int
+			require.NoError(t, sqlCN0.QueryRowContext(ctx,
+				"select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'se_pub_race'").Scan(&count))
+			require.Zero(t, count)
 		})
 	})
 }

@@ -50,7 +50,11 @@ def _vector_result(value):
     if not isinstance(value, str):
         return value
     try:
-        contents = value.strip().strip("[]").strip()
+        contents = value.strip()
+        if contents.startswith("[") and contents.endswith("]"):
+            contents = contents[1:-1].strip()
+        elif "[" in contents or "]" in contents or not contents:
+            return value
         return [float(item.strip()) for item in contents.split(",")] if contents else []
     except ValueError:
         return value

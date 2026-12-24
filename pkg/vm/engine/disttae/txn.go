@@ -150,7 +150,8 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 ) error {
 	for i, n := 0, len(txn.writes); i < n; i++ {
 		if cur := txn.writes[i]; cur.tableId == tableId && cur.bat != nil && cur.bat.RowCount() > 0 {
-			if sels, exist := txn.batchSelectList[cur.bat]; exist && len(sels) == cur.bat.RowCount() {
+			sels := txn.batchSelectList[cur.bat]
+			if len(sels) == cur.bat.RowCount() {
 				continue
 			}
 			var err error
@@ -177,6 +178,11 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 			}
 			txn.appendWorkspaceEntryLocked(transferred)
 			txn.transferWorkspaceObjectSummariesLocked(cur, transferred)
+			// A private UPDATE may have deleted just part of this batch.
+			// selectAllBatchRowsLocked reuses the old selection's backing array.
+			if len(sels) != 0 {
+				txn.batchSelectList[transferred.bat] = slices.Clone(sels)
+			}
 			txn.selectAllBatchRowsLocked(cur.bat)
 		}
 	}
