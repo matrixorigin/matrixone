@@ -29,6 +29,7 @@ import logging
 import math
 import string
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import uuid
@@ -2075,6 +2076,21 @@ class MatrixOneCLI(cmd.Cmd):
             print("❌ Not connected. Use 'connect' first.")
             return
 
+        def aggregate_scan_objects(objects):
+            # Wildcard scans repeat object-level size/row counts per column,
+            # while null_cnt counts null cells for that individual column.
+            # Copy aggregates so the caller's column metadata stays intact.
+            by_name = {}
+            for obj in objects:
+                if not obj.object_name:
+                    continue
+                if obj.object_name not in by_name:
+                    by_name[obj.object_name] = replace(obj, null_cnt=obj.null_cnt or 0)
+                else:
+                    aggregate = by_name[obj.object_name]
+                    aggregate.null_cnt += obj.null_cnt or 0
+            return list(by_name.values())
+
         try:
             # If -a flag is set, get all secondary indexes for the table
             if include_all:
@@ -2122,22 +2138,6 @@ class MatrixOneCLI(cmd.Cmd):
                         else:
                             return f"{size_bytes} B"
 
-                    def deduplicate_objects(objects):
-                        seen = set()
-                        unique_objects = []
-                        for obj in objects:
-                            # Handle both dict and MetadataRow objects
-                            if hasattr(obj, 'object_name'):
-                                obj_name = getattr(obj, 'object_name', None)
-                            elif isinstance(obj, dict):
-                                obj_name = obj.get('object_name')
-                            else:
-                                obj_name = None
-                            if obj_name and obj_name not in seen:
-                                seen.add(obj_name)
-                                unique_objects.append(obj)
-                        return unique_objects
-
                     # Get table_id for main table
                     try:
                         table_id_result = self.client.execute(
@@ -2158,7 +2158,7 @@ class MatrixOneCLI(cmd.Cmd):
                             database, table_name, is_tombstone=False, columns="*"
                         )
                         if main_table_objects:
-                            unique_objs = deduplicate_objects(list(main_table_objects))
+                            unique_objs = aggregate_scan_objects(main_table_objects)
                             total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
                             total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
                             total_origin = sum(getattr(obj, 'origin_size', 0) or 0 for obj in unique_objs)
@@ -2199,7 +2199,7 @@ class MatrixOneCLI(cmd.Cmd):
                                 database, table_name, is_tombstone=True, columns="*"
                             )
                             if tombstone_objects:
-                                unique_tomb_objs = deduplicate_objects(list(tombstone_objects))
+                                unique_tomb_objs = aggregate_scan_objects(tombstone_objects)
                                 if unique_tomb_objs:
                                     total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs)
                                     total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_tomb_objs)
@@ -2300,7 +2300,7 @@ class MatrixOneCLI(cmd.Cmd):
                                             database, physical_table, is_tombstone=False, columns="*"
                                         )
                                         if phys_objects:
-                                            unique_objs = deduplicate_objects(list(phys_objects))
+                                            unique_objs = aggregate_scan_objects(phys_objects)
                                             total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
                                             total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
                                             total_origin = sum(
@@ -2347,7 +2347,7 @@ class MatrixOneCLI(cmd.Cmd):
                                                 database, physical_table, is_tombstone=True, columns="*"
                                             )
                                             if tomb_objects:
-                                                unique_tomb_objs = deduplicate_objects(list(tomb_objects))
+                                                unique_tomb_objs = aggregate_scan_objects(tomb_objects)
                                                 if unique_tomb_objs:
                                                     total_rows = sum(
                                                         getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs
@@ -2581,17 +2581,6 @@ class MatrixOneCLI(cmd.Cmd):
                             else:
                                 return f"{size_bytes} B"
 
-                        # Helper function to deduplicate objects
-                        def deduplicate_objects(objects):
-                            seen_objects = set()
-                            unique_objs = []
-                            for obj in objects:
-                                obj_name = getattr(obj, 'object_name', None)
-                                if obj_name and obj_name not in seen_objects:
-                                    seen_objects.add(obj_name)
-                                    unique_objs.append(obj)
-                            return unique_objs
-
                         # Display each index
                         for idx_name, idx_tables in indexes_by_name.items():
                             has_multiple_tables = len(idx_tables) > 1
@@ -2606,7 +2595,7 @@ class MatrixOneCLI(cmd.Cmd):
                                         database, physical_table, is_tombstone=False, columns="*"
                                     )
                                     if phys_objects:
-                                        unique_objs = deduplicate_objects(list(phys_objects))
+                                        unique_objs = aggregate_scan_objects(phys_objects)
                                         total_rows = sum(getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_objs)
                                         total_null = sum(getattr(obj, 'null_cnt', 0) or 0 for obj in unique_objs)
                                         total_origin = sum(getattr(obj, 'origin_size', 0) or 0 for obj in unique_objs)
@@ -2633,7 +2622,7 @@ class MatrixOneCLI(cmd.Cmd):
                                                     database, physical_table, is_tombstone=True, columns="*"
                                                 )
                                                 if tomb_objects:
-                                                    unique_tomb_objs = deduplicate_objects(list(tomb_objects))
+                                                    unique_tomb_objs = aggregate_scan_objects(tomb_objects)
                                                     if unique_tomb_objs:
                                                         total_rows = sum(
                                                             getattr(obj, 'rows_cnt', 0) or 0 for obj in unique_tomb_objs
