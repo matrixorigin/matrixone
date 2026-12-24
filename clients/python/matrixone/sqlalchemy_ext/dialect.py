@@ -78,16 +78,31 @@ class _Vecuint8Type(VectorType):
         super().__init__(dimension=dimension, precision='uint8')
 
 
-# Extend MySQL's ischema_names with MatrixOne-specific types
-_mo_ischema_names = mysql_ischema_names.copy()
-_mo_ischema_names["vecf32"] = _Vecf32Type
-_mo_ischema_names["vecf64"] = _Vecf64Type
-_mo_ischema_names["vecf16"] = _Vecf16Type
-_mo_ischema_names["vecf8"] = _Vecf8Type
-_mo_ischema_names["vecf4"] = _Vecf4Type
-_mo_ischema_names["vecbf16"] = _Vecbf16Type
-_mo_ischema_names["vecint8"] = _Vecint8Type
-_mo_ischema_names["vecuint8"] = _Vecuint8Type
+# Reflection and search metadata must recognize the same server types.
+_VECTOR_TYPES = {
+    'vecf32': _Vecf32Type,
+    'vecf64': _Vecf64Type,
+    'vecf16': _Vecf16Type,
+    'vecf8': _Vecf8Type,
+    'vecf4': _Vecf4Type,
+    'vecbf16': _Vecbf16Type,
+    'vecint8': _Vecint8Type,
+    'vecuint8': _Vecuint8Type,
+}
+_VECTOR_DECLARATION = re.compile(r'(vec\w+)(?:\s*\(\s*([0-9]+)\s*\))?(?=\s|$)', re.I)
+
+
+def parse_vector_type(declaration):
+    """Read the leading type from DESCRIBE or a SHOW CREATE column definition."""
+    match = _VECTOR_DECLARATION.match(declaration.lstrip())
+    if match:
+        factory = _VECTOR_TYPES.get(match[1].lower())
+        if factory is not None:
+            return factory(int(match[2]) if match[2] else None)
+    return None
+
+
+_mo_ischema_names = {**mysql_ischema_names, **_VECTOR_TYPES}
 _mo_ischema_names["bool"] = mysql_ischema_names["boolean"]
 # Older servers emit uppercase types when describing views. Keep MySQL's
 # global registry untouched while accepting both server spellings.
@@ -356,12 +371,7 @@ class MatrixOneDialect(MySQLDialect):
         # Process vector columns (case-insensitive)
         for column in columns:
             if isinstance(column["type"], str):
-                type_str_lower = column["type"].lower()
-                if type_str_lower.startswith("vecf32"):
-                    column["type"] = self._create_vector_type("f32", column["type"])
-                elif type_str_lower.startswith("vecf64"):
-                    column["type"] = self._create_vector_type("f64", column["type"])
-
+                column["type"] = parse_vector_type(column["type"]) or column["type"]
         return columns
 
     def _describe_table(self, connection, table, charset=None, full_name=None):
@@ -382,36 +392,6 @@ class MatrixOneDialect(MySQLDialect):
                 spelling = 'date'
             normalized.append(tuple(row[:1]) + (spelling,) + tuple(row[2:]))
         return normalized
-
-    def _create_vector_type(self, precision: str, type_str: str):
-        """Create appropriate vector type from string."""
-        # Extract dimension from vecf32(128), VECF32(128), vecf64(256), etc.
-        # Handle case-insensitive matching
-        import re
-
-        from .vector_type import VectorType
-
-        # Clean the input string and make it lowercase for pattern matching
-        clean_type_str = type_str.strip().lower()
-
-        # Build pattern dynamically to avoid f-string issues
-        if precision == "f32":
-            pattern = r"vecf32\((\d+)\)"
-        elif precision == "f64":
-            pattern = r"vecf64\((\d+)\)"
-        else:
-            pattern = rf"vecf{precision}\((\d+)\)"
-
-        match = re.search(pattern, clean_type_str)
-
-        if match:
-            try:
-                dimension = int(match.group(1))
-                return VectorType(dimension=dimension, precision=precision)
-            except ValueError:
-                pass
-
-        return VectorType(precision=precision)
 
     def type_descriptor(self, type_):
         """Handle MatrixOne specific types."""

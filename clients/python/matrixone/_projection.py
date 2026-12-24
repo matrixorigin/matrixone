@@ -130,6 +130,51 @@ def _projection_fields(sql, modes):
     return fields
 
 
+def entity_columns(target, inspected, fields=None):
+    """Include same-table descendant fields without adding another FROM."""
+    mapper = inspected.mapper
+    if fields is None:
+        fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
+    if mapper.polymorphic_on is not None:
+        fields = fields.copy()
+        for child in mapper.self_and_descendants:
+            if child is mapper or child.local_table is not mapper.local_table:
+                continue
+            for prop in child.column_attrs:
+                if prop.key not in fields and prop not in fields and isinstance(prop.columns[0], Column):
+                    column = inspected.selectable.corresponding_column(prop.columns[0])
+                    if column is not None:
+                        # Siblings can map the same Python name to different columns.
+                        fields[prop] = column
+    return fields
+
+
+def _attribute(mapper, key):
+    if isinstance(key, str) or key is None:
+        return key
+    return key.key if mapper.column_attrs.get(key.key) is key else None
+
+
+def materialize(mapper, keys, row):
+    """Populate buffered ORM state without running application constructors."""
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    if mapper.polymorphic_on is not None:
+        key = mapper.get_property_by_column(mapper.polymorphic_on).key
+        if key in keys:
+            subtype = mapper.polymorphic_map.get(row[keys.index(key)])
+            if subtype is None or not subtype.isa(mapper):
+                raise ValueError(f"Invalid polymorphic identity for {mapper.class_.__name__}")
+            mapper = subtype
+    obj = mapper.class_manager.new_instance()
+    for key, value in zip(keys, row):
+        if not isinstance(key, str):
+            key = _attribute(mapper, key)
+        if key is not None and key in mapper.column_attrs:
+            set_committed_value(obj, key, value)
+    return obj
+
+
 class EntitySlot:
     """One ORM result occupying consecutive columns of the SQL cursor."""
 
@@ -137,7 +182,8 @@ class EntitySlot:
         self.target = target
         self.mapper = inspected.mapper
         self.name = inspected.name if inspected.is_aliased_class else self.mapper.class_.__name__
-        self.keys = tuple(prop.key for prop in self.mapper.column_attrs)
+        self.columns = entity_columns(target, inspected)
+        self.keys = tuple(self.columns)
         self.primary = tuple(
             self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
         )
@@ -157,16 +203,13 @@ class EntitySlot:
                 # Reassignment can leave the expiration marker in place.
                 # Only fill attributes that still have no local value.
                 state = inspect(existing)
-                if not state.expired_attributes:
-                    return existing
-                missing = state.expired_attributes & state.unloaded
+                missing = state.unloaded
                 for i, key in enumerate(self.keys):
-                    if key in missing:
+                    key = _attribute(state.mapper, key)
+                    if key in missing and key in state.mapper.column_attrs:
                         set_committed_value(existing, key, row[start + i])
                 return existing
-        obj = self.mapper.class_manager.new_instance()
-        for i, key in enumerate(self.keys):
-            set_committed_value(obj, key, row[start + i])
+        obj = materialize(self.mapper, self.keys, row[start : start + len(self.keys)])
         if session is None:
             return obj
         # Wildcards require the real cursor width before we can locate an
@@ -376,7 +419,7 @@ class Projection:
                 # Repeated entities share the first ORM mapping. Give the
                 # additional physical columns distinct positional identities.
                 for key in entity.keys:
-                    attr = getattr(entity.target, key)
+                    attr = entity.columns[key]
                     columns.append(attr.label(None) if entity.target in seen else attr)
                 seen.add(entity.target)
                 continue
@@ -448,7 +491,12 @@ class Projection:
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
-        readable = model.__mapper__.column_attrs
+        mapper = model.__mapper__
+        if mapper.polymorphic_on is not None:
+            for key, column in entity_columns(model, mapper).items():
+                if not isinstance(key, str):
+                    physical[column.name] = key
+        readable = mapper.column_attrs
         declared = {col.name for col in table.columns}
         folded = {}
         for name in declared:
