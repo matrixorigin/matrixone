@@ -477,6 +477,61 @@ func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
 	}
 }
 
+func TestRepartitionIntegerCastReplay(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := repartitionPlanner{CompilerContext: sqlplan.NewMockOptimizer(false).CurrentContext(), ctx: t.Context()}
+			sql := "create table src (id int primary key,s varchar(8),s2 varchar(8),g bigint generated always as (cast(s as signed)) stored) partition by " + method + "(id) partitions 2"
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := sqlplan.BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			src := p.GetDdl().GetCreateTable().TableDef
+			src.Createsql, src.DbName, src.TblId = sql, "tpch", 41
+			gen := src.Cols[3].GeneratedCol
+			call := gen.Expr.GetF()
+			for call != nil && call.Func.Obj != function.EncodeOverloadID(function.CAST, 1) {
+				call = call.Args[0].GetF()
+			}
+			require.NotNil(t, call)
+			require.True(t, call.SyntaxExplicitCast)
+
+			// Both released (SyntaxExplicitCast=false) and fresh (true) plans
+			// prove and preserve their saved CAST provenance without upgrading
+			// released definitions into diagnostics.
+			for _, fresh := range []bool{false, true} {
+				call.SyntaxExplicitCast = fresh
+				replay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), src, sqlplan.ValidatePartitionGeneratedDeclarations)
+				require.NoError(t, err)
+				defer replay.Free()
+				require.True(t, proto.Equal(gen.Expr, replay.InheritedGenerated["g"].Expr))
+				var replayedCast *plan.Function
+				for cur := replay.InheritedGenerated["g"].Expr.GetF(); cur != nil; cur = cur.Args[0].GetF() {
+					if cur.Func.Obj == function.EncodeOverloadID(function.CAST, 1) {
+						replayedCast = cur
+						break
+					}
+				}
+				require.NotNil(t, replayedCast)
+				require.Equal(t, fresh, replayedCast.SyntaxExplicitCast)
+			}
+
+			// Declaration proof remains sensitive to column identity, arguments, and overload.
+			call.SyntaxExplicitCast = false
+			origPos := call.Args[0].GetCol().ColPos
+			call.Args[0].GetCol().ColPos = 2 // points at s2 instead of s
+			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), src, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.ErrorContains(t, err, "cannot prove")
+			call.Args[0].GetCol().ColPos = origPos
+
+			call.Func.Obj = function.EncodeOverloadID(function.CAST, 0)
+			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), src, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.ErrorContains(t, err, "cannot prove")
+		})
+	}
+}
+
 func TestRepartitionReleasedUnixTime(t *testing.T) {
 	for _, method := range []string{"hash", "key"} {
 		for _, input := range []string{"double", "decimal(20,6)"} {

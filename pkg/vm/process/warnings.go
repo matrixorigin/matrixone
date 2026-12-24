@@ -120,6 +120,22 @@ func NewWarningDiagnosticBatch(maxCount int, notes bool, budget *WarningDiagnost
 	return &WarningDiagnosticBatch{budget: budget, maxCount: maxCount, notes: notes}
 }
 
+// NewWarningProbe returns an isolated zero-retention batch that only tracks
+// whether speculative evaluation emitted any diagnostic.
+func NewWarningProbe() *WarningDiagnosticBatch {
+	return NewWarningDiagnosticBatch(0, false, nil)
+}
+
+// Warned reports whether any diagnostic was recorded in this batch.
+func (b *WarningDiagnosticBatch) Warned() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total > 0
+}
+
 // AddNote avoids formatting messages once the retention limit is reached.
 func (b *WarningDiagnosticBatch) AddNote(code uint16, message func() string) {
 	b.add("Note", code, message)

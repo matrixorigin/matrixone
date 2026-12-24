@@ -258,3 +258,28 @@ func TestSetInvalidMemberM4A(t *testing.T) {
 		}
 	}
 }
+
+func TestEnumAssignmentStrictDataWriteIgnoresScalarWarningBatch(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		require.Equal(t, "sql_mode", name)
+		return "STRICT_TRANS_TABLES", nil
+	})
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+
+	gotWarnings, allowAdjustment := enumAssignmentWarnings(proc)
+	require.Nil(t, gotWarnings)
+	require.False(t, allowAdjustment)
+
+	// INSERT IGNORE relaxes strict data writes and preserves the warning batch.
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	gotWarnings, allowAdjustment = enumAssignmentWarnings(proc)
+	require.Same(t, warnings, gotWarnings)
+	require.True(t, allowAdjustment)
+	warnings.Discard()
+	require.Zero(t, budget.Used())
+}

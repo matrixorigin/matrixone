@@ -79,8 +79,9 @@ const (
 )
 
 type specialIndexGuard struct {
-	kinds       specialIndexKind
-	scanNodeIDs []int32
+	fulltextPage *plan.Node
+	kinds        specialIndexKind
+	scanNodeIDs  []int32
 }
 
 type regularIndexTopSortContext struct {
@@ -456,6 +457,11 @@ func (builder *QueryBuilder) applyIndices(nodeID int32, colRefCnt map[[2]int32]i
 	if node.NodeType == plan.Node_SORT && node.Limit != nil && len(node.Children) == 1 {
 		if guard := builder.projectSpecialGuards[node.Children[0]]; guard != nil && guard.kinds&specialIndexKindFullText != 0 {
 			scoreScan = builder.resolveScanNodeFromProject(builder.qry.Nodes[node.Children[0]], 1)
+			if scoreScan != nil {
+				// The child rewrite runs first. Let it see the explicit ordering
+				// before it builds an implicit sort and a second PK lookup.
+				guard.fulltextPage = node
+			}
 		}
 	}
 	for i, childID := range node.Children {
@@ -3064,9 +3070,16 @@ func checkIndexFilter(fn *plan.Function) (int, *plan.ColRef) {
 			return EqualIndexCondition, col
 		}
 
-	case "in", "between":
+	case "in":
 		col := fn.Args[0].GetCol()
-		if col != nil && !isFloatIndexFilterExpr(fn.Args[0]) {
+		if col != nil && len(fn.Args) == 2 && !isFloatIndexFilterExpr(fn.Args[0]) && isRuntimeConstExpr(fn.Args[1]) {
+			return NonEqualIndexCondition, col
+		}
+
+	case "between":
+		col := fn.Args[0].GetCol()
+		if col != nil && len(fn.Args) == 3 && !isFloatIndexFilterExpr(fn.Args[0]) &&
+			isRuntimeConstExpr(fn.Args[1]) && isRuntimeConstExpr(fn.Args[2]) {
 			return NonEqualIndexCondition, col
 		}
 

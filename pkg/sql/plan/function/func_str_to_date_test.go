@@ -40,12 +40,14 @@ func TestStrToDateOrdinal(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.input+" "+tc.format, func(t *testing.T) {
 			got := NewGeneralTime()
-			require.True(t, coreStrToDateWithCalendar(t.Context(), got, tc.input, tc.format, true))
+			ok, _ := coreStrToDateWithCalendar(t.Context(), got, tc.input, tc.format, true)
+			require.True(t, ok)
 			require.Equal(t, tc.want, *got)
 		})
 	}
 	for _, input := range []string{"2024 -32", "9999 366"} {
-		require.False(t, coreStrToDateWithCalendar(t.Context(), NewGeneralTime(), input, "%Y %j", true), input)
+		ok, _ := coreStrToDateWithCalendar(t.Context(), NewGeneralTime(), input, "%Y %j", true)
+		require.False(t, ok, input)
 	}
 }
 
