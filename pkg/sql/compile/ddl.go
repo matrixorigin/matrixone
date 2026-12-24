@@ -397,6 +397,12 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	for _, dropTable := range dropTables {
 		if _, hidden := ignoreTables[dropTable.Table]; !hidden {
 			dropDatabaseTableCount++
+			// The engine removes views and sequences without an individual DROP.
+			if def := dropTable.TableDef; def != nil && (def.ViewSql != nil || def.TableType == catalog.SystemSequenceRel) {
+				if err := c.rebindTablePitr(pitrDrop{dropTable.TableId, plan2.SnapshotTableID(def), dbName, dropTable.Table}, 0); err != nil {
+					return err
+				}
+			}
 			filteredDropTables = append(filteredDropTables, dropTable)
 		}
 	}

@@ -336,3 +336,63 @@ select x from v;
 drop pitr ps31918;
 drop pitr pv31918;
 drop database sr31918;
+
+-- Bulk restore must rebind both policies before the next table-level restore.
+drop snapshot if exists bulk31918;
+drop pitr if exists pd31918;
+drop pitr if exists ps31918;
+drop pitr if exists pv31918;
+drop database if exists bulk31918;
+create database bulk31918;
+use bulk31918;
+create sequence s start with 10;
+create view v as select 10 as x;
+create pitr ps31918 for table bulk31918 s range 1 'h';
+create pitr pv31918 for table bulk31918 v range 1 'h' internal;
+create pitr pd31918 for database bulk31918 range 1 'h';
+create snapshot bulk31918 for database bulk31918;
+-- @sleep:1
+-- @capture:i31918_bulk
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+alter sequence s start with 20;
+alter view v as select 20 as x;
+restore database bulk31918 from pitr pd31918 '{{i31918_bulk}}';
+use bulk31918;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='bulk31918' and p.pitr_status=1;
+-- @sleep:1
+-- @capture:i31918_after_pitr
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+alter sequence s start with 30;
+create or replace view v as select 30 as x;
+restore database bulk31918 table s from pitr ps31918 '{{i31918_after_pitr}}';
+restore database bulk31918 table v from pitr pv31918 '{{i31918_after_pitr}}';
+select nextval('s') as n;
+select x from v;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='bulk31918' and p.pitr_status=1;
+restore database sys.bulk31918{snapshot='bulk31918'};
+drop snapshot bulk31918;
+use bulk31918;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='bulk31918' and p.pitr_status=1;
+-- @sleep:1
+-- @capture:i31918_after_snapshot
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+alter sequence s start with 30;
+create or replace view v as select 30 as x;
+restore database bulk31918 table s from pitr ps31918 '{{i31918_after_snapshot}}';
+restore database bulk31918 table v from pitr pv31918 '{{i31918_after_snapshot}}';
+select nextval('s') as n;
+select x from v;
+select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id where p.database_name='bulk31918' and p.pitr_status=1;
+drop database bulk31918;
+create database bulk31918;
+use bulk31918;
+create sequence s start with 42;
+create view v as select 42 as x;
+select count(*) as retired from mo_catalog.mo_pitr where database_name='bulk31918' and pitr_status=0;
+drop pitr ps31918;
+drop pitr pv31918;
+drop pitr pd31918;
+drop database bulk31918;

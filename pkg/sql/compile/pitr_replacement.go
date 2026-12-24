@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -26,18 +25,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 )
 
-// Resolve the successor after the new catalog row has been published in this transaction.
 func (c *Compile) rebindReplacedPitr(db, table string, oldID, logicalID uint64) error {
-	ctx := c.proc.Ctx
-	rel, err := colexec.GetNewRelation(c.e, db, table, c.proc.GetTxnOperator(), ctx)
+	rel, err := colexec.GetNewRelation(c.e, db, table, c.proc.GetTxnOperator(), c.proc.Ctx)
 	if err != nil {
 		return err
 	}
-	return c.rebindTablePitr(pitrDrop{oldID, logicalID, db, table}, rel.GetTableID(ctx))
+	return c.rebindTablePitr(pitrDrop{oldID, logicalID, db, table}, rel.GetTableID(c.proc.Ctx))
 }
 
-// The old physical ID and legacy logical ID identify the same policy even
-// across a temporary rename. A zero successor denotes a DROP.
+// Match physical and legacy logical IDs even across renames. A zero successor means DROP.
 func (c *Compile) rebindTablePitr(old pitrDrop, newID uint64) error {
 	if needSkipDbs[old.db] {
 		return nil
@@ -81,8 +77,7 @@ func deferPitrDrop(ctx context.Context, account uint32, drop pitrDrop) bool {
 	scope := pitrRestoreScope{account, drop.table == ""}
 	pending[scope] = append(pending[scope], drop)
 	if drop.logical != 0 && drop.logical != drop.id {
-		drop.id = drop.logical
-		pending[scope] = append(pending[scope], drop)
+		pending[scope] = append(pending[scope], pitrDrop{id: drop.logical, db: drop.db, table: drop.table})
 	}
 	return true
 }
@@ -97,8 +92,7 @@ func PitrRestoreSource(database bool, at int64) (joins, id, logical string) {
 		"left join mo_catalog.%s {MO_TS = %d} s on s.account_id = p.account_id and %s ", at, catalog, at, name), id, logical
 }
 
-// RebindRestoredPitrs retires a dropped policy unless both the historical
-// source and final target match. verifiedPolicy covers the CREATE commit gap.
+// RebindRestoredPitrs checks source and target. verifiedPolicy covers the CREATE commit gap.
 func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int64, batchSize int, exec func(string) error) error {
 	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
 	for scope, drops := range pending {
@@ -111,7 +105,7 @@ func RebindRestoredPitrs(ctx context.Context, verifiedPolicy string, at, now int
 			// A rename preserves the physical ID but not the bound name.
 			ids, matches := make([]string, len(chunk)), make([]string, len(chunk))
 			for i, drop := range chunk {
-				ids[i] = strconv.FormatUint(drop.id, 10)
+				ids[i] = fmt.Sprint(drop.id)
 				match := fmt.Sprintf("p.obj_id = %d and p.database_name = '%s'", drop.id, sqlquote.EscapeString(drop.db))
 				if !scope.database {
 					match += " and p.table_name = '" + sqlquote.EscapeString(drop.table) + "'"

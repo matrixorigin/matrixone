@@ -540,6 +540,88 @@ func TestPitrSequenceAndViewReplacement(t *testing.T) {
 	})
 }
 
+func TestPitrBulkSequenceAndViewRestore(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		for _, mode := range []string{"pitr", "snapshot"} {
+			t.Run(mode, func(t *testing.T) {
+				exec := func(q string) {
+					t.Helper()
+					_, err := db.ExecContext(ctx, q)
+					require.NoError(t, err, q)
+				}
+				capture := func() string {
+					t.Helper()
+					var at string
+					require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&at))
+					return at
+				}
+				cleanup := func() {
+					exec("drop snapshot if exists bulk31918")
+					for _, name := range []string{"db31918", "s31918", "v31918"} {
+						exec("drop pitr if exists " + name)
+					}
+					exec("drop database if exists recovery_window_34635")
+				}
+				cleanup()
+				defer cleanup()
+				exec("set time_zone = '+00:00'")
+				exec("create database recovery_window_34635")
+				exec("use recovery_window_34635")
+				exec("create sequence s start with 10")
+				exec("create view v as select 10 as x")
+				exec("create pitr s31918 for table recovery_window_34635 s range 1 'h'")
+				exec("create pitr v31918 for table recovery_window_34635 v range 1 'h' internal")
+				exec("create pitr db31918 for database recovery_window_34635 range 1 'h'")
+				restore := "restore database recovery_window_34635 from pitr db31918 '" + capture() + "'"
+				if mode == "snapshot" {
+					exec("create snapshot bulk31918 for database recovery_window_34635")
+					restore = "restore database sys.recovery_window_34635{snapshot='bulk31918'}"
+				}
+				exec("alter sequence s start with 20")
+				exec("alter view v as select 20 as x")
+				exec(restore)
+				if mode == "snapshot" {
+					exec("drop snapshot bulk31918")
+				}
+				at := capture()
+				point, err := time.Parse("2006-01-02 15:04:05.999999", at)
+				require.NoError(t, err)
+				checkBindings := func() {
+					t.Helper()
+					var bound int
+					require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pitr p join mo_catalog.mo_tables t "+
+						"on p.account_id=t.account_id and p.database_name=t.reldatabase and p.table_name=t.relname and p.obj_id=t.rel_id "+
+						"where p.database_name='recovery_window_34635' and p.pitr_name in ('s31918','v31918') and p.pitr_status=1").Scan(&bound))
+					require.Equal(t, 2, bound)
+				}
+				checkBindings()
+				exec("use recovery_window_34635")
+				exec("alter sequence s start with 30")
+				exec("create or replace view v as select 30 as x")
+				for _, tc := range []struct{ name, read string }{{"s", "select nextval('s')"}, {"v", "select x from v"}} {
+					policy := tc.name + "31918"
+					windows := readRecoveryWindowPolicies(t, ctx, db, "show recovery_window for table recovery_window_34635 "+tc.name, "sys", tc.name)
+					require.True(t, slices.ContainsFunc(windows[policy], func(w observedRecoveryWindow) bool { return w.covers(point) }), policy)
+					exec("restore database recovery_window_34635 table " + tc.name + " from pitr " + policy + " '" + at + "'")
+					var value int
+					require.NoError(t, db.QueryRowContext(ctx, tc.read).Scan(&value))
+					require.Equal(t, 10, value)
+					checkBindings()
+				}
+				exec("drop database recovery_window_34635")
+				var retired int
+				require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pitr where pitr_name in ('s31918','v31918','db31918') and pitr_status=0").Scan(&retired))
+				require.Equal(t, 3, retired)
+			})
+		}
+	})
+}
+
 func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
