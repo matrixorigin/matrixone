@@ -15,13 +15,17 @@
 package plan
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 )
 
 // A derived table joins orders, which is itself a dimension of lineitem. If it
@@ -218,6 +222,143 @@ func TestAttachUniqueDerivedDimensions(t *testing.T) {
 			require.NoError(t, err)
 			builder.attachUniqueDerivedDimensions(vertices, []*planpb.Expr{on})
 			require.Equal(t, tc.want, vertices[0].parent)
+		})
+	}
+}
+
+// A derived table (vertex 0) joins its own dimensions before the table it is
+// attached to, so each of them, at any depth, must be provably unique too. One
+// is a dimension by its statistics when its key is only nearly unique.
+func TestAttachUniqueDerivedDimensionsNeedsUniqueDimensions(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	const primaryKey, other = 0, 1 // column positions of a dimension
+	for _, tc := range []struct {
+		name string
+		// The columns by which the derived table joins its dimension, and
+		// that dimension joins its own. None: there is no such dimension.
+		child, grandchild []int32
+		oneRow            bool
+		want              int32
+	}{
+		{"no dimension", nil, nil, false, 1},
+		{"unique dimension", []int32{primaryKey}, nil, false, 1},
+		{"unique dimension, two conditions", []int32{other, primaryKey}, nil, false, 1},
+		{"nearly unique dimension", []int32{other}, nil, false, -1},
+		{"one-row dimension", []int32{other}, nil, true, 1},
+		{"unique dimension of a unique dimension", []int32{primaryKey}, []int32{primaryKey}, false, 1},
+		{"nearly unique dimension of a unique dimension", []int32{primaryKey}, []int32{other}, false, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+			table := &planpb.TableDef{
+				Cols:          []*planpb.ColDef{{Name: "id", Typ: typ}, {Name: "v", Typ: typ}},
+				Name2ColIndex: map[string]int32{"id": 0, "v": 1},
+				Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			}
+			scan := func(id, tag int32, rows float64) *planpb.Node {
+				builder.tag2Table[tag] = table
+				return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, NodeId: id, BindingTags: []int32{tag}, TableDef: table, Stats: &planpb.Stats{Outcnt: rows}}
+			}
+			builder.qry.Nodes = []*planpb.Node{
+				{NodeType: planpb.Node_AGG, NodeId: 0, BindingTags: []int32{1, 2}, GroupBy: []*planpb.Expr{GetColExpr(typ, 9, 0)}, Stats: &planpb.Stats{Outcnt: 10}},
+				scan(1, 3, 1000), scan(2, 4, 5000), scan(3, 5, 100), scan(4, 6, 100),
+			}
+			if tc.oneRow {
+				builder.qry.Nodes[3] = &planpb.Node{NodeType: planpb.Node_AGG, NodeId: 3, BindingTags: []int32{7, 5}, Stats: &planpb.Stats{Outcnt: 1}}
+				delete(builder.tag2Table, 5)
+			}
+			vertices := make([]*joinVertex, len(builder.qry.Nodes))
+			for i := range vertices {
+				vertices[i] = &joinVertex{node: builder.qry.Nodes[i], children: make(map[int32]bool), parent: -1}
+			}
+			var conds []*planpb.Expr
+			equal := func(leftTag, leftCol, rightTag, rightCol int32) {
+				on, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(typ, leftTag, leftCol), GetColExpr(typ, rightTag, rightCol)})
+				require.NoError(t, err)
+				conds = append(conds, on)
+			}
+			equal(3, other, 1, 0)
+			setParent(1, 2, vertices)
+			for _, col := range tc.child {
+				equal(2, 0, 5, col)
+				setParent(3, 0, vertices)
+			}
+			for _, col := range tc.grandchild {
+				equal(5, other, 6, col)
+				setParent(4, 3, vertices)
+			}
+			builder.attachUniqueDerivedDimensions(vertices, conds)
+			require.Equal(t, tc.want, vertices[0].parent)
+		})
+	}
+}
+
+// d is unique on k, but joins x first. When x.z is only nearly unique, d and x
+// together are not unique on k, and t must join its fact first, as before.
+func TestDerivedUniqueKeyWithNearlyUniqueDimension(t *testing.T) {
+	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock.dbs = map[string]bool{"tpch": true}
+	statsCache := NewStatsCache()
+	for i, table := range []struct {
+		name, first, second, primaryKey string
+		rows, firstNdv, secondNdv       float64
+	}{
+		{"p", "k", "z", "", 2, 2, 2},
+		{"t", "id", "k", "id", 4000, 4000, 2},
+		{"f", "tid", "v", "", 8000, 200, 8000},
+		{"x_nearly", "z", "w", "", 1000, 960, 1000},
+		{"x_unique", "z", "w", "z", 1000, 1000, 1000},
+	} {
+		id := uint64(2001 + i)
+		def := &planpb.TableDef{
+			TblId: id, Name: table.name, TableType: catalog.SystemOrdinaryRel,
+			Cols: []*planpb.ColDef{
+				{Name: table.first, Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}},
+				{Name: table.second, Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}},
+			},
+			Name2ColIndex: map[string]int32{table.first: 0, table.second: 1},
+			Pkey:          &planpb.PrimaryKeyDef{PkeyColName: catalog.FakePrimaryKeyColName},
+		}
+		if table.primaryKey != "" {
+			def.Pkey = &planpb.PrimaryKeyDef{PkeyColName: table.primaryKey, Names: []string{table.primaryKey}}
+		}
+		mock.tables[table.name] = def
+		mock.objects[table.name] = &planpb.ObjectRef{Obj: int64(id), ObjName: table.name, SchemaName: "tpch"}
+		statsCache.Set(id, &statsinfo.StatsInfo{TableName: table.name, TableCnt: table.rows,
+			NdvMap: map[string]float64{table.first: table.firstNdv, table.second: table.secondNdv}})
+	}
+	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
+		MockCompilerContext: mock, statsCache: statsCache,
+	}}
+	for table, derivedFirst := range map[string]bool{"x_nearly": false, "x_unique": true} {
+		t.Run(table, func(t *testing.T) {
+			stmts, err := mysql.Parse(ctx.GetContext(), `with d as (select k, max(z) z from p group by k)
+				select count(*) from f join t on f.tid = t.id join d on t.k = d.k join `+table+` x on d.z = x.z`, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			built, err := BuildPlan(ctx, stmts[0], false, nil)
+			require.NoError(t, err)
+			query := built.GetQuery()
+			var withoutFact bool // t joins the derived side below its join with f
+			var walk func(int32) map[string]bool
+			walk = func(id int32) map[string]bool {
+				node := query.Nodes[id]
+				names := make(map[string]bool)
+				if node.NodeType == planpb.Node_TABLE_SCAN {
+					names[node.TableDef.Name] = true
+				}
+				for _, child := range node.Children {
+					maps.Copy(names, walk(child))
+				}
+				if node.NodeType == planpb.Node_JOIN && names["t"] && names["p"] && !names["f"] {
+					withoutFact = true
+				}
+				return names
+			}
+			names := walk(query.Steps[len(query.Steps)-1])
+			require.Len(t, names, 4)
+			require.Equal(t, derivedFirst, withoutFact)
 		})
 	}
 }

@@ -31,7 +31,10 @@ import (
 //
 // The derived table must be provably unique on its join key, so joining it
 // first cannot multiply rows however wrong its estimate is, and be estimated
-// smaller than the table it joins. A table that is no dimension is left alone:
+// smaller than the table it joins. Its own dimensions join it before that, so
+// the proof covers them too: getJoinGraph also attaches one whose key is only
+// nearly unique by its statistics, and the few keys that repeat in it can be
+// the ones most rows have. A table that is no dimension is left alone:
 // the ordering of the roots already starts from the smallest inputs, and may
 // reach that table through a more selective one (LDBC Interactive 12).
 func (builder *QueryBuilder) attachUniqueDerivedDimensions(vertices []*joinVertex, conds []*planpb.Expr) {
@@ -41,8 +44,9 @@ func (builder *QueryBuilder) attachUniqueDerivedDimensions(vertices []*joinVerte
 			tag2Vert[tag] = int32(i)
 		}
 	}
-	// The join columns of each {derived table, dimension} pair.
+	// The columns of the first vertex that each {vertex, vertex} pair joins on.
 	keys := make(map[[2]int32]map[[2]int32]bool)
+	candidates := make(map[[2]int32]bool)
 	for _, cond := range conds {
 		ok, left, right := checkStrictJoinPred(cond)
 		if !ok {
@@ -51,9 +55,7 @@ func (builder *QueryBuilder) attachUniqueDerivedDimensions(vertices []*joinVerte
 		for _, side := range [2][2]*planpb.ColRef{{left, right}, {right, left}} {
 			derived, okDerived := tag2Vert[side[0].RelPos]
 			dimension, okDimension := tag2Vert[side[1].RelPos]
-			if !okDerived || !okDimension || derived == dimension ||
-				builder.tag2Table[side[0].RelPos] != nil || vertices[dimension].parent == -1 ||
-				vertices[derived].node.Stats.Outcnt >= vertices[dimension].node.Stats.Outcnt {
+			if !okDerived || !okDimension || derived == dimension {
 				continue
 			}
 			pair := [2]int32{derived, dimension}
@@ -61,15 +63,34 @@ func (builder *QueryBuilder) attachUniqueDerivedDimensions(vertices []*joinVerte
 				keys[pair] = make(map[[2]int32]bool)
 			}
 			keys[pair][[2]int32{side[0].RelPos, side[0].ColPos}] = true
+			if builder.tag2Table[side[0].RelPos] == nil && vertices[dimension].parent != -1 &&
+				vertices[derived].node.Stats.Outcnt < vertices[dimension].node.Stats.Outcnt {
+				candidates[pair] = true
+			}
 		}
 	}
-	pairs := slices.SortedFunc(maps.Keys(keys), func(a, b [2]int32) int { return slices.Compare(a[:], b[:]) })
+	pairs := slices.SortedFunc(maps.Keys(candidates), func(a, b [2]int32) int { return slices.Compare(a[:], b[:]) })
 	for _, pair := range pairs {
 		derived, dimension := pair[0], pair[1]
-		if vertices[derived].parent == -1 && builder.rowsUniqueOn(vertices[derived].node.NodeId, keys[pair]) {
+		if vertices[derived].parent == -1 && builder.rowsUniqueOn(vertices[derived].node.NodeId, keys[pair]) &&
+			builder.dimensionsKeepRows(derived, vertices, keys) {
 			setParent(derived, dimension, vertices)
 		}
 	}
+}
+
+// dimensionsKeepRows reports whether joining a vertex with its dimensions, and
+// those with theirs, provably repeats none of its rows. keys holds the columns
+// of the first vertex that each {vertex, vertex} pair joins on.
+func (builder *QueryBuilder) dimensionsKeepRows(vid int32, vertices []*joinVertex, keys map[[2]int32]map[[2]int32]bool) bool {
+	for child := range vertices[vid].children {
+		nodeID := vertices[child].node.NodeId
+		if !builder.atMostOneRow(nodeID) && !builder.rowsUniqueOn(nodeID, keys[[2]int32{child, vid}]) ||
+			!builder.dimensionsKeepRows(child, vertices, keys) {
+			return false
+		}
+	}
+	return true
 }
 
 // rowsUniqueOn reports whether no two rows of a node agree on all the given
