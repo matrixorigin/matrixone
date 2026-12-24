@@ -103,6 +103,7 @@ func TestPhysicalIndexAndBuiltinFunctionRegistration(t *testing.T) {
 		{"vecblock_binary", []types.Type{vec}, VECBLOCK_BINARY, types.T_blob, false},
 		{"unzip_file", []types.Type{varchar}, UNZIP_FILE, types.T_blob, false},
 		{"mo_is_physical_index", []types.Type{varchar, varchar, varchar}, MO_IS_PHYSICAL_INDEX, types.T_bool, false},
+		{"statement_digest_text", []types.Type{varchar}, STATEMENT_DIGEST_TEXT, types.T_text, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -966,7 +967,8 @@ var predefinedFunids = map[int]int{
 	UDA:                      662,
 	NATIVE_UDF:               663,
 	MO_ENUM_IGNORE_FILL:      664,
-	FUNCTION_END_NUMBER:      665,
+	STATEMENT_DIGEST_TEXT:    665,
+	FUNCTION_END_NUMBER:      666,
 }
 
 func Test_funids(t *testing.T) {
@@ -985,6 +987,16 @@ func Test_funids(t *testing.T) {
 	for _, fid := range functionIdRegister {
 		check(int(fid))
 	}
+}
+
+func TestEnumIgnoreFillOverloadID(t *testing.T) {
+	// This internal function has no SQL name to rebind a stored expression.
+	id := EnumIgnoreFillOverloadID()
+	require.Equal(t, EncodeOverloadID(664, 0), id)
+	registered, err := GetFunctionById(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, []types.T{types.T_enum, types.T_enum}, registered.args)
+	require.Equal(t, types.T_enum, registered.retType(nil).Oid)
 }
 
 func TestReleased42FunctionOverloads(t *testing.T) {
