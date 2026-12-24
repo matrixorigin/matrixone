@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -398,6 +399,7 @@ func performLock(
 			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group, observation)
 		}
 		opts := DefaultLockOptions(lockOp.ctr.parker)
+		opts.forShare = target.forShare
 		opts.requireExactRows = target.requireExactRows
 		opts.skipLocked = lockOp.SkipLocked
 		locked, defChanged, refreshTS, err := doLock(
@@ -491,7 +493,7 @@ func LockTableWithContext(
 	pkType types.Type,
 	changeDef bool) error {
 	return lockTableWithModeAndContext(
-		ctx, eng, proc, tableID, pkType, lock.LockMode_Exclusive, changeDef, true)
+		ctx, eng, proc, tableID, pkType, lock.LockMode_Exclusive, changeDef, true, false)
 }
 
 // LockTableWithMode locks all rows in a table with the specified lock mode.
@@ -502,7 +504,14 @@ func LockTableWithMode(
 	pkType types.Type,
 	mode lock.LockMode,
 	changeDef bool) error {
-	return lockTableWithModeAndContext(proc.Ctx, eng, proc, tableID, pkType, mode, changeDef, true)
+	return lockTableWithModeAndContext(proc.Ctx, eng, proc, tableID, pkType, mode, changeDef, true, false)
+}
+
+// LockTableForTarget preserves the read policy when estimates upgrade row
+// locks to a pre-pipeline table lock.
+func LockTableForTarget(eng engine.Engine, proc *process.Process, target *pbplan.LockTarget) error {
+	return lockTableWithModeAndContext(proc.Ctx, eng, proc, target.TableId,
+		plan.MakeTypeByPlan2Type(target.PrimaryColTyp), target.Mode, false, true, target.ForShare)
 }
 
 func lockTableWithModeAndContext(
@@ -513,7 +522,7 @@ func lockTableWithModeAndContext(
 	pkType types.Type,
 	mode lock.LockMode,
 	changeDef bool,
-	retryOnRefresh bool) error {
+	retryOnRefresh, forShare bool) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
 		return nil
@@ -541,6 +550,7 @@ func lockTableWithModeAndContext(
 		WithLockMode(mode).
 		WithLockTable(true, changeDef).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
+	opts.forShare = forShare
 	_, defChanged, refreshTS, err := doLock(
 		ctx,
 		eng,
@@ -576,7 +586,7 @@ func LockTableForSnapshotRefreshWithContext(
 	ctx context.Context, eng engine.Engine, proc *process.Process,
 	tableID uint64, pkType types.Type, mode lock.LockMode, changeDef bool,
 ) error {
-	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, false)
+	return lockTableWithModeAndContext(ctx, eng, proc, tableID, pkType, mode, changeDef, false, false)
 }
 
 // LockRows locks rows for the lifetime of the current transaction. When the
@@ -759,6 +769,12 @@ func doLockExactRowBatches(
 	return locked, defChanged, refreshTS, nil
 }
 
+// BypassLocalProxy keeps every promotable reader visible to the owner.
+// Catalog maintenance also pins the owner route across statements.
+func BypassLocalProxy(txnOp client.TxnOperator, forShare bool) bool {
+	return forShare || txnOp.TxnOptions().CatalogMaintenance()
+}
+
 // doLock locks a set of data so that no other transaction can modify it.
 // The data is described by the primary key. When the returned timestamp.IsEmpty
 // is false, it means there is a conflict with other transactions and the data to
@@ -878,7 +894,7 @@ func doLock(
 		Sharding:         opts.sharding,
 		Group:            opts.group,
 		SnapShotTs:       txnOp.CreateTS(),
-		BypassLocalProxy: txnOp.TxnOptions().CatalogMaintenance(),
+		BypassLocalProxy: BypassLocalProxy(txnOp, opts.forShare),
 	}
 	if opts.skipLocked {
 		options.Policy = lock.WaitPolicy_FastFail
@@ -1605,6 +1621,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 			LockRows:             plan.DeepCopyExpr(target.lockRows),
 			LockTableAtTheEnd:    target.lockTableAtTheEnd,
 			RequireExactRows:     target.requireExactRows,
+			ForShare:             target.forShare,
 			ObjRef:               plan.DeepCopyObjectRef(target.objRef),
 			PartitionColIdxInBat: target.partitionColumnIndexInBatch,
 		}
@@ -1637,6 +1654,7 @@ func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 			lockRows:                     plan.DeepCopyExpr(t.lockRows),
 			lockTableAtTheEnd:            t.lockTableAtTheEnd,
 			requireExactRows:             t.requireExactRows,
+			forShare:                     t.forShare,
 		}
 	}
 }
@@ -1661,6 +1679,11 @@ func (lockOp *LockOp) AddLockTarget(
 		refreshTimestampIndexInBatch,
 		lockRows,
 		lockTableAtTheEnd)
+}
+
+// MarkForShare marks one target, without changing FK locks on the same table.
+func (lockOp *LockOp) MarkForShare(index int) {
+	lockOp.targets[index].forShare = true
 }
 
 // RequireExactRows confines locks for this target to individual keys.
@@ -2056,8 +2079,8 @@ func lockTalbeIfLockCountIsZero(
 			if target.requireExactRows {
 				return moerr.NewLockNeedUpgradeNoCtx()
 			}
-			err := LockTableWithMode(
-				lockOp.engine, proc, target.tableID, target.primaryColumnType, target.mode, false)
+			err := lockTableWithModeAndContext(proc.Ctx, lockOp.engine, proc, target.tableID,
+				target.primaryColumnType, target.mode, false, true, target.forShare)
 			if err != nil {
 				return err
 			}

@@ -21,6 +21,7 @@ type ranges struct {
 	values      []uint64
 	allocatedAt []timestamp.Timestamp
 	minCanAdded uint64
+	manualFloor uint64
 }
 
 func (r *ranges) rangeCount() int {
@@ -43,10 +44,11 @@ func (r *ranges) next() uint64 {
 	for i := 0; i < n; i++ {
 		from, to := r.values[2*i], r.values[2*i+1]
 		if from < to {
-			r.values[2*i] += r.step
-			if r.values[2*i] == to {
+			if to-from <= r.step {
 				r.values = r.values[2*i+2:]
 				r.allocatedAt = trimTimestamps(r.allocatedAt, i+1)
+			} else {
+				r.values[2*i] += r.step
 			}
 			return from
 		}
@@ -70,7 +72,9 @@ func (r *ranges) left() int {
 	n := r.rangeCount()
 	for i := 0; i < n; i++ {
 		from, to := r.values[2*i], r.values[2*i+1]
-		v += int((to - from) / r.step)
+		if from < to {
+			v += int(1 + (to-from-1)/r.step)
+		}
 	}
 	return v
 }
@@ -110,8 +114,11 @@ func (r *ranges) add(from, to uint64) {
 }
 
 func (r *ranges) addWithTimestamp(from, to uint64, allocatedAt timestamp.Timestamp) {
-	if r.minCanAdded >= to {
+	if r.minCanAdded >= to || r.manualFloor >= to {
 		return
+	}
+	if from <= r.manualFloor {
+		from = r.manualFloor + 1
 	}
 	if r.minCanAdded >= from {
 		from = r.minCanAdded
@@ -134,12 +141,8 @@ func (r *ranges) oldestAllocateAt() timestamp.Timestamp {
 	return timestamp.Timestamp{}
 }
 
-// updateTo after updateTo returns, make sure that the value
-// returned by ranges.next() must be greater than value.
-// Return true means the value is include in old ranges, otherwise
-// the value of this value must be updated to the store to avoid
-// skipping the value when restarting or other cache is allocated
-// next time.
+// updateTo advances a private skipped range to the current row's explicit
+// value. Explicit values were excluded before these ranges were published.
 func (r *ranges) updateTo(value uint64) bool {
 	r.normalizeTimestamps()
 	n := r.rangeCount()
