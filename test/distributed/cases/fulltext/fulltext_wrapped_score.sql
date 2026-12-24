@@ -129,6 +129,23 @@ select id, round(match(body) against('hello'),3) as r from two order by id;  -- 
 select count(*) as n from two where match(body) against('hello') > 0.015;    -- and through an aggregate
 select count(*) as n from two where match(body) against('hello') > 0.9;
 
+-- #32119: GROUP BY and DISTINCT over MATCH must see the same hits as
+-- grouping the projected scores. Only id 5 matches both terms. A predicate
+-- that accepts absent scores must still give id 4 its own zero group.
+select id, match(body) against('hello') as h from two order by id limit 5;
+select * from (select match(body) against('hello') as h from two) t order by h;
+select match(body) against('hello') as h, count(*) as c from two group by 1 order by h;
+select distinct match(body) against('hello') as h from two order by h;
+select match(body) against('hello') as h, match(body) against('world') as w from two group by 1, 2;
+select id, match(body) against('hello') as h, match(body) against('hello') as h2 from two where match(body) against('hello') order by id;
+select match(body) against('hello') as h, count(*) as c from two where match(body) against('hello') >= 0 group by 1 order by h;
+-- @separator:table
+-- @regex("Fulltext Index Scan on", true)
+explain select match(body) against('hello') as h, count(*) as c from two group by 1 order by h;
+-- @separator:table
+-- @regex("Fulltext Index Scan on", true)
+explain select distinct match(body) against('hello') as h from two order by h;
+
 -- with no ORDER BY the rows must come back by RELEVANCE, exactly as a bare MATCH does. The
 -- stream built for a wrapped-only match belongs to neither the filter nor the projection list,
 -- so the SORT above the join was built with NO keys: it sorted by nothing and handed back join
@@ -144,6 +161,7 @@ explain select id from two where match(body) against('hello') > 0.015;
 create table nodx(id int primary key, txt text);
 insert into nodx values (1,'hello');
 select id from nodx where match(txt) against('hello') > 0.1;
+select match(txt) against('hello') as h from nodx group by 1;
 
 -- ---------------- preserving OR/NOT and legacy membership controls ------------------
 -- The legacy driver stream is INNER JOINed to the base scan, which ANDs "this document is in

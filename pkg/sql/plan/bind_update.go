@@ -269,8 +269,11 @@ func (builder *QueryBuilder) normalizeUpdateAssignment(
 				return nil, err
 			}
 		}
-	} else if radix := boundDecimalRadixAssignmentSource(rhs, col.Typ); radix != nil {
-		rhs = radix
+	} else {
+		rhs, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), rhs, rhs, col.Typ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rhs, err = builder.wrapLegacyTimestampAssignment(col, rhs)
 	if err != nil {
@@ -2400,8 +2403,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 				var colPos int32
 				var ok bool
-				for k, colName := range idxDef.Parts {
-					colName = catalog.ResolveAlias(colName)
+				for k, rawPart := range idxDef.Parts {
+					colName := catalog.ResolveAlias(rawPart)
 					if colPos, ok = oldColName2Idx[alias+"."+colName]; !ok {
 						errMsg := fmt.Sprintf("bind update err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
@@ -2416,13 +2419,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					args[k], err = builder.makeIndexPartExprFromInputExpr(inputExpr, colName, prefixLengths)
+					args[k], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
@@ -2777,7 +2780,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if !idxDef.Unique || idxNeedUpdate[i][j] {
 				var newIdxExpr *plan.Expr
 				if !indexTableStoresSerializedKey(idxDef) {
-					realColName := indexPrimaryPartName(idxDef)
+					rawPart := indexPrimaryRawPart(idxDef)
+					realColName := catalog.ResolveAlias(rawPart)
 					colPos := int32(oldColName2Idx[alias+"."+realColName])
 					if updateIdx, ok := newColName2Idx[alias+"."+realColName]; ok {
 						colPos = int32(updateIdx)
@@ -2792,11 +2796,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					newIdxExpr, err = builder.makeIndexPartExprFromInputExpr(inputExpr, realColName, prefixLengths)
+					newIdxExpr, err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{newIdxExpr})
 						if err != nil {
 							return 0, err
@@ -2821,23 +2825,19 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 								},
 							},
 						}
-						args[k], err = builder.makeIndexPartExprFromInputExpr(args[k], realColName, prefixLengths)
+						args[k], err = builder.makeDMLIndexPartExpr(args[k], tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, colName, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}
 					}
 
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 						if err != nil {
 							return 0, err
 						}
 					} else {
-						funcName := "serial"
-						if !idxDef.Unique {
-							funcName = "serial_full"
-						}
-						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), funcName, args)
+						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 						if err != nil {
 							return 0, err
 						}

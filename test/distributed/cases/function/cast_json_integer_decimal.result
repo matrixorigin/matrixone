@@ -28,4 +28,13 @@ select cast(json_extract(doc,'$.n') as decimal(38,0)) as k, count(*) from json_n
 ➤ k[3,38,0]  ¦  count(*)[-5,64,0]  𝄀
 9007199254740992  ¦  1  𝄀
 9007199254740993  ¦  1
+select cast(cast('1.5' as json) as decimal(50,2)) as j50, cast(cast('null' as json) as decimal(39,2)) as j39;
+➤ j50[3,50,2]  ¦  j39[3,39,2]  𝄀
+1.50  ¦  null
+select id, cast(json_extract(doc,'$.n') as decimal(65,30)) as j65 from json_numbers order by id;
+➤ id[4,32,0]  ¦  j65[3,65,30]  𝄀
+1  ¦  9007199254740992.000000000000000000000000000000  𝄀
+2  ¦  9007199254740993.000000000000000000000000000000
+select cast(cast('true' as json) as decimal(50,2));
+invalid argument operator cast, bad value [JSON -> DECIMAL256]
 drop database json_int_dec;

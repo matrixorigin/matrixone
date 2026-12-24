@@ -158,11 +158,13 @@ func buildUniqueIndexNullCheckExpr(parts []string, prefixLengths map[string]int)
 	}
 
 	nullChecks := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = catalog.ResolveAlias(part)
+	for _, rawPart := range parts {
+		part := catalog.ResolveAlias(rawPart)
 		partExpr := quoteMySQLQualifiedIdent(part)
-		if length := prefixLengths[part]; length > 0 {
-			partExpr = fmt.Sprintf("substring(%s, 1, %d)", partExpr, length)
+		if !catalog.IsAlias(rawPart) {
+			if length := prefixLengths[part]; length > 0 {
+				partExpr = fmt.Sprintf("substring(%s, 1, %d)", partExpr, length)
+			}
 		}
 		nullChecks = append(nullChecks, fmt.Sprintf("%s IS NOT NULL", partExpr))
 	}
