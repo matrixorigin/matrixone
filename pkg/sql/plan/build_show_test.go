@@ -1097,7 +1097,21 @@ func TestStrToDateMixedTimestampPrecision(t *testing.T) {
 				require.True(t, function.IsFullPrecisionTemporalComparison(predicate.GetF().Func.Obj), predicate)
 				require.Same(t, ts, predicate.GetF().Args[tc.rawPos])
 				if operand.name == "format parameter" && tc.name == "equality" {
-					require.True(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+					// Unfolded STR_TO_DATE carries row-scoped diagnostics and must stay
+					// out of scan-bound index lookups; a warning-free folded literal still qualifies.
+					require.False(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+					foldedLiteral, err := ConstantFold(
+						batch.EmptyForConstFoldBatch,
+						parsed(makePlan2StringConstExprWithType("2024-02-29 13:14:15.900001"), makePlan2StringConstExprWithType(format)),
+						proc,
+						false,
+						true,
+					)
+					require.NoError(t, err)
+					require.NotNil(t, foldedLiteral.GetLit())
+					foldedPred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{ts, foldedLiteral})
+					require.NoError(t, err)
+					require.True(t, serializedIndexComparisonUsable(foldedPred.GetF(), ts.Typ))
 				}
 				eval, err := colexec.NewExpressionExecutor(proc, predicate)
 				require.NoError(t, err)

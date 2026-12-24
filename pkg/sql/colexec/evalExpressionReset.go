@@ -47,9 +47,10 @@ type functionInformationForEval struct {
 	fid        int32
 	overloadID int64
 
-	// whether the function is volatile or time-dependent.
+	// whether the function is volatile, time-dependent, or emits per-row diagnostics.
 	// they were used to determine whether the function can be folded.
 	volatile, timeDependent bool
+	rowScopedDiagnostics    bool
 
 	// the function's evalFn and freeFn.
 	evalFn func(
@@ -209,6 +210,24 @@ func (expr *FunctionExpressionExecutor) tryFoldFlowControl(
 			}
 		}
 		return true, nil
+
+	case function.AND, function.OR:
+		if len(expr.parameterExecutor) == 0 {
+			return false, nil
+		}
+		shortCircuitValue := expr.fid == function.OR
+		for i := range expr.parameterExecutor {
+			folded, err := expr.tryFoldParameter(proc, atRuntime, i)
+			if err != nil || !folded {
+				return folded, err
+			}
+			condition := vector.GenerateFunctionFixedTypeParameter[bool](expr.parameterResults[i])
+			value, isNull := condition.GetValue(0)
+			if !isNull && value == shortCircuitValue {
+				return true, nil
+			}
+		}
+		return true, nil
 	}
 	return false, nil
 }
@@ -260,8 +279,23 @@ func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, exe
 	if err := expr.resultVector.PreExtendAndReset(execLen); err != nil {
 		return err
 	}
-	if err := expr.evalFn(expr.parameterResults, expr.resultVector, proc, execLen, nil); err != nil {
+	evalProc := proc
+	var probe *process.WarningDiagnosticBatch
+	if expr.rowScopedDiagnostics && proc != nil {
+		probe = process.NewWarningProbe()
+		evalProc = proc.NewNoContextChildProc(0)
+		evalProc.Ctx = proc.Ctx
+		evalProc.SetWarningDiagnosticBatch(probe)
+	}
+	if err := expr.evalFn(expr.parameterResults, expr.resultVector, evalProc, execLen, nil); err != nil {
+		if probe != nil {
+			// Leave the expression executable so an inactive branch never observes a probe failure.
+			return nil
+		}
 		return err
+	}
+	if probe != nil && probe.Warned() {
+		return nil
 	}
 	if execLen == 1 {
 		expr.resultVector.GetResultVector().ToConst()
@@ -277,7 +311,11 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 
 	expr.folded.needFoldingCheck = false
 	expr.folded.canFold = false
-	if expr.fid == function.IFF || expr.fid == function.CASE || expr.fid == function.COALESCE {
+	if expr.fid == function.IFF ||
+		expr.fid == function.CASE ||
+		expr.fid == function.COALESCE ||
+		expr.fid == function.AND ||
+		expr.fid == function.OR {
 		if expr.volatile || (!atRuntime && expr.timeDependent) {
 			return nil
 		}

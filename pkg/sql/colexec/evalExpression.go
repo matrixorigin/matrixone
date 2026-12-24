@@ -224,6 +224,7 @@ func NewExpressionExecutorWithAllocation(
 			// init function information for evaluation.
 			executor.overloadID = overloadID
 			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
+			executor.rowScopedDiagnostics = overload.HasRowScopedDiagnostics()
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
@@ -943,6 +944,81 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	return nil
 }
 
+func (expr *FunctionExpressionExecutor) EvalLogical(
+	proc *process.Process,
+	batches []*batch.Batch,
+	selectList []bool,
+	shortCircuitValue bool,
+) (err error) {
+	rowCount := expressionRowCount(batches)
+	if len(expr.selectList1) < rowCount {
+		expr.selectList1 = make([]bool, rowCount)
+	}
+	remaining := expr.selectList1[:rowCount]
+	allSelected := selectList == nil
+	selectedCount := 0
+	if selectList != nil {
+		for i := range remaining {
+			if i < len(selectList) && selectList[i] {
+				remaining[i] = true
+				selectedCount++
+			} else {
+				remaining[i] = false
+			}
+		}
+	} else {
+		for i := range remaining {
+			remaining[i] = true
+		}
+		selectedCount = rowCount
+	}
+
+	for i := range expr.parameterExecutor {
+		if selectedCount == 0 {
+			expr.parameterResults[i], err = expr.iffNullResult(0, rowCount)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		var childSelectList []bool
+		if !allSelected {
+			childSelectList = remaining
+		}
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, childSelectList)
+		if err != nil {
+			return err
+		}
+		if i+1 == len(expr.parameterExecutor) {
+			break
+		}
+		vec := expr.parameterResults[i]
+		bs := vector.GenerateFunctionFixedTypeParameter[bool](vec)
+		if vec.IsConst() {
+			if !vec.IsConstNull() {
+				val, isNull := bs.GetValue(0)
+				if !isNull && val == shortCircuitValue {
+					selectedCount = 0
+					allSelected = false
+				}
+			}
+			continue
+		}
+		for row := range remaining {
+			if !remaining[row] {
+				continue
+			}
+			val, isNull := bs.GetValue(uint64(row))
+			if !isNull && val == shortCircuitValue {
+				remaining[row] = false
+				selectedCount--
+				allSelected = false
+			}
+		}
+	}
+	return nil
+}
+
 func noRowsSelected(selectList []bool, rowCount int) bool {
 	if selectList == nil {
 		return false
@@ -1111,6 +1187,16 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	} else if expr.fid == function.COALESCE {
 		err = expr.EvalCoalesce(proc, batches, selectList)
+		if err != nil {
+			return nil, err
+		}
+	} else if expr.fid == function.AND {
+		err = expr.EvalLogical(proc, batches, selectList, false)
+		if err != nil {
+			return nil, err
+		}
+	} else if expr.fid == function.OR {
+		err = expr.EvalLogical(proc, batches, selectList, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1684,6 +1770,48 @@ func getConstZM(
 	return
 }
 
+func exprHasRowScopedDiagnostics(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_F:
+		if e.F == nil {
+			return false
+		}
+		if e.F.Func != nil {
+			if f, ok := function.GetFunctionByIdWithoutError(e.F.Func.GetObj()); ok && f.HasRowScopedDiagnostics() {
+				return true
+			}
+		}
+		for _, arg := range e.F.Args {
+			if exprHasRowScopedDiagnostics(arg) {
+				return true
+			}
+		}
+	case *plan.Expr_List:
+		if e.List != nil {
+			for _, item := range e.List.List {
+				if exprHasRowScopedDiagnostics(item) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func newZoneMapEvalProc(proc *process.Process, expr *plan.Expr) (*process.Process, *process.WarningDiagnosticBatch) {
+	if proc == nil || !exprHasRowScopedDiagnostics(expr) {
+		return proc, nil
+	}
+	probe := process.NewWarningProbe()
+	evalProc := proc.NewNoContextChildProc(0)
+	evalProc.Ctx = proc.Ctx
+	evalProc.SetWarningDiagnosticBatch(probe)
+	return evalProc, probe
+}
+
 // EvaluateFilterByZoneMap reuses caller-owned scratch for one immutable
 // expression/AuxId generation and one mpool. The owner must serialize evaluations
 // and free every non-nil vecs entry on success, error, cancellation and rebind.
@@ -1702,18 +1830,21 @@ func EvaluateFilterByZoneMap(
 	}
 
 	if len(columnMap) == 0 {
-		vec, free, err := GetReadonlyResultFromNoColumnExpression(proc, expr)
+		evalProc, probe := newZoneMapEvalProc(proc, expr)
+		vec, free, err := GetReadonlyResultFromNoColumnExpression(evalProc, expr)
 		if err != nil {
+			return true
+		}
+		defer free()
+		if probe != nil && probe.Warned() {
 			return true
 		}
 		cols := vector.MustFixedColWithTypeCheck[bool](vec)
 		for _, isNeed := range cols {
 			if isNeed {
-				free()
 				return true
 			}
 		}
-		free()
 		return false
 	}
 
@@ -2051,6 +2182,7 @@ func GetExprZoneMap(
 				zms[expr.AuxId] = index.ZMMulti(zms[args[0].AuxId], zms[args[1].AuxId], zms[expr.AuxId])
 
 			default:
+				evalProc, probe := newZoneMapEvalProc(proc, expr)
 				ivecs := make([]*vector.Vector, len(args))
 				defer func() {
 					for _, v := range ivecs {
@@ -2061,7 +2193,11 @@ func GetExprZoneMap(
 				}()
 				if isAllConst(args) { // constant fold
 					for i, arg := range args {
-						if ivecs[i], err = GetWritableResultFromNoColumnExpression(proc, arg); err != nil {
+						if ivecs[i], err = GetWritableResultFromNoColumnExpression(evalProc, arg); err != nil {
+							zms[expr.AuxId].Reset()
+							return zms[expr.AuxId]
+						}
+						if (probe != nil && probe.Warned()) || (!ivecs[i].IsConst() && ivecs[i].Length() < 2) {
 							zms[expr.AuxId].Reset()
 							return zms[expr.AuxId]
 						}
@@ -2092,7 +2228,7 @@ func GetExprZoneMap(
 					}
 					return zms[expr.AuxId]
 				}
-				if err = fn(ivecs, result, proc, 2, nil); err != nil {
+				if err = fn(ivecs, result, evalProc, 2, nil); err != nil {
 					zms[expr.AuxId].Reset()
 					result.Free()
 					if fnFree != nil {
@@ -2106,6 +2242,11 @@ func GetExprZoneMap(
 					// NOTE: fnFree is only applicable for serial and serial_full.
 					// if fnFree is not nil, then make sure to call it after fn() is done.
 					_ = fnFree()
+				}
+				if probe != nil && probe.Warned() {
+					zms[expr.AuxId].Reset()
+					result.Free()
+					return zms[expr.AuxId]
 				}
 				zms[expr.AuxId] = index.VectorToZM(result.GetResultVector(), zms[expr.AuxId])
 				result.Free()
@@ -2202,11 +2343,15 @@ func foldNativeInListZoneMap(
 }
 
 func getConstExprZoneMap(proc *process.Process, expr *plan.Expr) (zm objectio.ZoneMap, isNull bool, ok bool) {
-	vec, free, err := GetReadonlyResultFromNoColumnExpression(proc, expr)
+	evalProc, probe := newZoneMapEvalProc(proc, expr)
+	vec, free, err := GetReadonlyResultFromNoColumnExpression(evalProc, expr)
 	if err != nil {
 		return nil, false, false
 	}
 	defer free()
+	if probe != nil && probe.Warned() {
+		return nil, false, false
+	}
 
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return objectio.NewZM(vec.GetType().Oid, vec.GetType().Scale), true, true

@@ -146,6 +146,9 @@ func vectorCandidateExprUnsafe(expr *plan.Expr) bool {
 		if e.F.Func == nil || function.GetFunctionIsVolatileOrRealTimeRelatedByName(e.F.Func.ObjName) {
 			return true
 		}
+		if overload, ok := function.GetFunctionByIdWithoutError(e.F.Func.Obj); ok && overload.HasRowScopedDiagnostics() {
+			return true
+		}
 		for _, arg := range e.F.Args {
 			if vectorCandidateExprUnsafe(arg) {
 				return true

@@ -353,7 +353,7 @@ func canDiscardProjection(expr *Expr, allowAutoIncrement bool) bool {
 			return false
 		}
 		overload, exists := function.GetFunctionByIdWithoutError(ne.F.Func.Obj)
-		if !exists || overload.IsRealTimeRelated() {
+		if !exists || overload.IsRealTimeRelated() || overload.HasRowScopedDiagnostics() {
 			return false
 		}
 		// The TABLES view observes live allocator state. An unused UNION ALL

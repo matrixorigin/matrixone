@@ -15,7 +15,9 @@
 package util
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/smartystreets/goconvey/convey"
 )
@@ -50,4 +52,35 @@ func TestSubStringFromBegin(t *testing.T) {
 		convey.So(result[:1024], convey.ShouldEqual, longStr[:1024])
 		convey.So(result[1024:], convey.ShouldEqual, "...")
 	})
+}
+
+func TestUTF8PrefixLen(t *testing.T) {
+	for _, tc := range []struct {
+		text   string
+		budget int
+		want   int
+	}{
+		{"", 10, 0},
+		{"abc", 0, 0},
+		{"abc", -1, 0},
+		{"abc", 3, 3},
+		{"abc", 10, 3},
+		{"éé", 1, 0},
+		{"éé", 2, 2},
+		{"éé", 3, 2},
+		{strings.Repeat("界", 43), 128, 126},
+		{"a" + strings.Repeat("😀", 32), 128, 125},
+		{"a\xffb", 2, 2},
+	} {
+		got := UTF8PrefixLen(tc.text, tc.budget)
+		if got != tc.want {
+			t.Fatalf("UTF8PrefixLen(%q, %d) = %d, want %d", tc.text, tc.budget, got, tc.want)
+		}
+		if utf8.ValidString(tc.text) && !utf8.ValidString(tc.text[:got]) {
+			t.Fatalf("UTF8PrefixLen(%q, %d) split rune: %x", tc.text, tc.budget, tc.text[:got])
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = UTF8PrefixLen("a你😀", 3) }); n != 0 {
+		t.Fatalf("UTF8PrefixLen allocated %v times", n)
+	}
 }

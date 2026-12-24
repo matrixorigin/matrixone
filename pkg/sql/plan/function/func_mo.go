@@ -1475,8 +1475,13 @@ func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBa
 	if proc == nil || proc.Base == nil {
 		return nil, false
 	}
-	warnings := proc.GetWarningDiagnosticBatch()
-	if warnings != nil || statementIgnore(proc) {
+	if statementIgnore(proc) {
+		return proc.GetWarningDiagnosticBatch(), true
+	}
+	if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+		if proc.StrictDataWrite() {
+			return nil, false
+		}
 		return warnings, true
 	}
 	if profile := proc.GetStmtProfile(); profile != nil {
