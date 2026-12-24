@@ -29,7 +29,7 @@ import (
 )
 
 func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
-	for _, mode := range []string{"selective", "all-match", "overlapping", "reversal", "child reversal"} {
+	for _, mode := range []string{"selective", "all-match", "overlapping", "reversal", "child reversal", "payload"} {
 		t.Run(mode, func(t *testing.T) {
 			typ := types.T_int32.ToType()
 			ts := []types.Type{typ, typ, typ}
@@ -37,6 +37,10 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 			keys := func(at int32) [][]*plan.Expr { return [][]*plan.Expr{{newExpr(at, typ)}, {newExpr(0, typ)}} }
 			inner := newTestCase(t, ts, cols, keys(0))
 			outer := newTestCaseWithMPool(t, inner.proc.Mp(), ts, cols, keys(1))
+			if mode == "payload" {
+				inner.arg.ResultCols = append(cols, colexec.NewResultPos(1, 1), colexec.NewResultPos(1, 2))
+				outer.arg.LeftTypes = append(ts, typ, typ)
+			}
 			p := inner.proc
 			in := make([]*batch.Batch, 4)
 			var want, got []int32
@@ -47,7 +51,10 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				for i := range rows {
 					a[i] = int32((i + n) % 400)
 					b[i] = int32((i*7 + n) % 207)
-					if mode == "all-match" {
+					if mode == "payload" {
+						a[i] %= 300 // child hits; parent starts selective and ends dense
+					}
+					if mode == "all-match" || (mode == "payload" && n == len(in)-1) {
 						b[i] = 0
 					}
 					if mode == "overlapping" {
@@ -98,7 +105,7 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				j.NonEqCond = nil
 				j.HashOnPK = true
 				h.HashOnPK = true
-				h.NeedBatches = false
+				h.NeedBatches = mode == "payload" && i == 0
 				h.NeedAllocateSels = false
 				count := 300
 				if i == 1 {
@@ -108,7 +115,11 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				for k := range build {
 					build[k] = int32(k)
 				}
-				resetHashBuildChildrenWithBatch(h, makeInt32Batch(p, build))
+				bat := makeInt32Batch(p, build)
+				if h.NeedBatches {
+					bat.Vecs = append(bat.Vecs, testutil.MakeInt32Vector(build, nil, p.Mp()), testutil.MakeInt32Vector(build, nil, p.Mp()))
+				}
+				resetHashBuildChildrenWithBatch(h, bat)
 				require.NoError(t, h.Prepare(p))
 				require.NoError(t, j.Prepare(p))
 				_, err := vm.Exec(h, p)
@@ -127,15 +138,26 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				p.Free()
 				require.Zero(t, p.Mp().CurrNB())
 			}()
+			pruned := false
 			for {
 				r, err := vm.Exec(outer.arg, p)
 				require.NoError(t, err)
+				require.Nil(t, inner.arg.siblingLookup.borrow)
+				if x := outer.arg.siblingLookup.payload; x != nil && x.active {
+					// After the first sample all child output should survive.
+					pruned = pruned || (r.Batch != nil && r.Batch.RowCount() == outer.arg.siblingLookup.inputRows)
+					require.Nil(t, x.inputs[0])
+				}
 				if r.Batch == nil {
 					break
 				}
 				got = append(got, vector.MustFixedColNoTypeCheck[int32](r.Batch.Vecs[2])...)
 			}
 			require.Equal(t, want, got)
+			require.Equal(t, mode == "payload", pruned)
+			if pruned {
+				require.False(t, outer.arg.siblingLookup.payload.active)
+			}
 			require.Equal(t, mode == "selective", inner.arg.siblingLookup.prefer)
 			require.Nil(t, inner.arg.siblingLookup.parent)
 		})

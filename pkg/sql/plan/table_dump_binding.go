@@ -62,6 +62,7 @@ type tableDumpExpressionVisitor struct {
 	hasIntegerDivision          bool
 	hasSpecial                  bool
 	hasPower                    bool
+	hasBinary                   bool
 	hasBitCount                 bool
 	hasRandomBytes              bool
 	hasTimestampAdd             bool
@@ -129,6 +130,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasSpecial = true
 		case "pow", "power":
 			v.hasPower = true
+		case "binary":
+			v.hasBinary = true
 		case "random_bytes":
 			v.hasRandomBytes = true
 		case "time":
@@ -309,7 +312,9 @@ func parseTableDumpExpression(ctx context.Context, origin, mode string) (tree.St
 	return stmt, expr, visitor, nil
 }
 
-type tableDumpBindingMode uint32
+// tableDumpBindingMode is an internal compatibility-era bitmask. Keep room for
+// independently developed eras without silently aliasing a newer upstream flag.
+type tableDumpBindingMode uint64
 
 const (
 	tableDumpBindingCurrent tableDumpBindingMode = iota
@@ -344,6 +349,8 @@ const (
 	tableDumpBindingLegacyTemporalSelector          tableDumpBindingMode = 1 << 28
 	tableDumpBindingReleasedJSONType                tableDumpBindingMode = 1 << 29
 	tableDumpBindingPreDatetimeFractionalComparison tableDumpBindingMode = 1 << 30
+	tableDumpBindingLegacyBinary                    tableDumpBindingMode = 1 << 32
+	tableDumpBindingV42Binary                       tableDumpBindingMode = 1 << 33
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -398,6 +405,7 @@ type tableDumpV1BindingRecovery struct {
 	randomBytesEra  TableDumpV1RandomBytesEra
 	releasedPower   bool
 	verifiedRelease bool
+	ambiguousBinary bool
 }
 
 type tableDumpDefaultSession struct {
@@ -626,6 +634,15 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = function.WithV42TableDumpBinding(bindCtx)
 	}
 	mode &^= tableDumpBindingReleasedRandomBytes
+	if mode&(tableDumpBindingLegacyBinary|tableDumpBindingV42Binary) != 0 {
+		bindCtx = function.WithLegacyBinaryForTableDump(bindCtx)
+		if mode&tableDumpBindingV42Binary != 0 {
+			// v4.2 used an ordinary assignment cast and omitted the modern
+			// binary metadata. Pre-PR main used overload 0 without those changes.
+			bindCtx = function.WithV42TableDumpBinding(bindCtx)
+		}
+		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
+	}
 	if mode&tableDumpBindingLegacyClock != 0 {
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
@@ -937,6 +954,42 @@ func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	return sameProjectedBoundExpression(a, b, boundExpressionNormalized)
 }
 
+// sameTableDumpLegacyBinaryAfterInplace verifies the one historical divergence
+// produced by released INPLACE widening: the declaration advances, while the
+// persisted direct BINARY column argument retains its previous narrower width.
+// Only the independently rebound candidate is projected. The complete stored
+// tree, including the 255-byte result metadata and all collation fields, must
+// otherwise match exactly.
+func sameTableDumpLegacyBinaryAfterInplace(want, candidate *planpb.Expr) bool {
+	argument := func(expr *planpb.Expr) (*planpb.Expr, int) {
+		var result *planpb.Expr
+		calls := 0
+		_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+			if fn := node.GetF(); legacyBinaryOverload(fn) {
+				calls++
+				if len(fn.Args) == 1 && fn.Args[0].GetCol() != nil {
+					result = fn.Args[0]
+				}
+			}
+			return nil
+		})
+		return result, calls
+	}
+	wantArgument, wantCalls := argument(want)
+	candidateArgument, candidateCalls := argument(candidate)
+	if wantCalls != 1 || candidateCalls != 1 || wantArgument == nil || candidateArgument == nil ||
+		!legacyBinaryVarcharWidening(wantArgument.Typ, candidateArgument.Typ) {
+		return false
+	}
+	projected := DeepCopyExpr(candidate)
+	projectedArgument, projectedCalls := argument(projected)
+	if projectedCalls != 1 || projectedArgument == nil {
+		return false
+	}
+	projectedArgument.Typ.Width = wantArgument.Typ.Width
+	return sameTableDumpBoundExpression(want, projected)
+}
+
 // SQL-only v1 archives can ignore a string overload change only when
 // every affected literal is stable, or when the complete saved target
 // already proves the released binding. Never project a supplied payload.
@@ -1117,6 +1170,9 @@ func recoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef, ra
 		return nil, false, err
 	}
 	if sensitive {
+		if recovery.ambiguousBinary {
+			return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "unqualified LOAD TABLE cannot verify the historical BINARY binding; create a new dump or use WITH RELEASE with the verified producer release and manifest SHA-256")
+		}
 		return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "legacy table dump cannot verify persisted expression bindings; create a new dump")
 	}
 	if len(recovery.expressions) == 0 {
@@ -1932,6 +1988,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			if hasClockBinding && !proveReleasedClock {
 				sensitive = true
 			}
+			if recovery == nil && visit.hasBinary {
+				// The main logical schema hash predates the uncapped BINARY overload.
+				// New dumps must pin the complete tree; that marker cannot prove
+				// current write semantics for a SQL-only v1 archive.
+				sensitive = true
+			}
 			var releasedModes tableDumpBindingMode
 			if proveReleasedClock {
 				releasedModes |= tableDumpBindingLegacyClock
@@ -1943,6 +2005,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			if verifiedRelease && hasJSONTypeBinding {
 				releasedModes |= tableDumpBindingReleasedJSONType
+			}
+			if (verifiedRelease || recovery != nil && recovery.randomBytesEra == TableDumpV1RandomBytesReleased) && visit.hasBinary {
+				// A qualified label or independently proved released fingerprint fixes
+				// the complete v4.2 BINARY binding even when the new target is current.
+				releasedModes |= tableDumpBindingV42Binary
 			}
 			requireReleasedBinding = requireReleasedBinding || releasedModes != 0
 			if proveReleasedPower {
@@ -2103,6 +2170,15 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
 				}
 			}
+			if containsLegacyBinary(want) || recovery != nil && visit.hasBinary && recovery.randomBytesEra != TableDumpV1RandomBytesReleased {
+				// Overload 0 has two complete historical shapes: pre-PR main and
+				// v4.2. Prove each independently. SQL-only current and unknown eras
+				// are both ambiguous for BINARY: the logical main hash predates the
+				// current overload. Only a proved released era selects its old tree.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingLegacyBinary, mode|tableDumpBindingV42Binary)
+				}
+			}
 			if visit.hasRadixCast {
 				if recovery != nil {
 					// The SQL-only format predates magnitude authoring. Rebind
@@ -2228,6 +2304,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if sameTableDumpBoundExpression(want, candidate) ||
 					previousRegistry && sameProjectedBoundExpression(want, candidate, boundExpressionPreviousMainRegistry) ||
 					mode&tableDumpBindingLegacyFloat != 0 && sameHistoricalFloatBoundExpression(want, candidate) {
+					return true, nil
+				}
+				if item.kind == "generated" && mode&tableDumpBindingV42Binary != 0 &&
+					sameTableDumpLegacyBinaryAfterInplace(want, candidate) {
 					return true, nil
 				}
 				if mode&tableDumpBindingLegacyClock != 0 && recovery == nil && candidate != nil {
@@ -2443,6 +2523,10 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					} else if first == nil {
 						first = candidate
 					} else if (!sensitive || recovery != nil) && !sameTableDumpBoundExpression(first, candidate) {
+						if recovery != nil && recovery.randomBytesEra != TableDumpV1RandomBytesReleased && visit.hasBinary &&
+							mode&(tableDumpBindingLegacyBinary|tableDumpBindingV42Binary) != 0 {
+							recovery.ambiguousBinary = true
+						}
 						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
 							// A SQL-only v1 manifest predates the label change, and
 							// the shipping writer never emits an ambiguous SQL-only

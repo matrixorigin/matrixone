@@ -31,20 +31,24 @@ import (
 // ctx belongs to this compilation; proc.Ctx belongs to a pipeline and may have
 // been canceled by the preceding statement before the process is reused.
 func MigrateLegacyCatalogTableDef(ctx context.Context, proc *process.Process, tableDef *plan.TableDef) error {
-	// The HEX default repair below evaluates a reconstructed expression. These
-	// execution-expression repairs do not change the relation's column types,
-	// and must wait for ordinary compilation after a bind-only view probe.
-	if ctx != nil && defines.IsNoEvaluationViewBinding(ctx) {
-		return ctx.Err()
-	}
-	if err := MigrateLegacyHexTableDef(proc, tableDef); err != nil {
-		return err
-	}
 	if tableDef == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// DEFAULT(col) needs the original syntax even in a bind-only view
+	// probe. Recovering it requires no expression evaluation.
+	recoverLegacySignedDefaults(ctx, tableDef)
+
+	// The HEX default repair below evaluates a reconstructed expression. These
+	// execution-expression repairs do not change the relation's column types,
+	// and must wait for ordinary compilation after a bind-only view probe.
+	if defines.IsNoEvaluationViewBinding(ctx) {
+		return ctx.Err()
+	}
+	if err := MigrateLegacyHexTableDef(proc, tableDef); err != nil {
+		return err
 	}
 	checksOwned, colsOwned := false, false
 	for i, check := range tableDef.Checks {

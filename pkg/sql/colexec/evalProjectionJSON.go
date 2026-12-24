@@ -42,6 +42,7 @@ type jsonDocumentColumn struct{ relation, column int32 }
 type jsonProjectionDemand struct {
 	document jsonDocumentColumn
 	guard    string
+	caseArm  int
 }
 
 // ProjectionJSONFrame owns this invocation's extraction metadata and values,
@@ -64,11 +65,32 @@ type jsonProjectionGroup struct {
 	paths     []bytejson.Path
 	metadata  []byte
 	attempted bool
+	caseArm   bool
+	dictInput bool
 }
 
 type jsonProjectionBinding struct {
 	group *jsonProjectionGroup
 	slot  int
+}
+
+// Keep CASE dictionary inputs on the ordinary path for the whole group.
+// Full masks evaluate in dictionary order. Partial gathers can flatten the
+// shared input in place, affecting the first error seen by later consumers.
+func (expr *FunctionExpressionExecutor) rowJSONProjection() *jsonProjectionBinding {
+	b := expr.jsonProjection
+	if b == nil || !b.group.caseArm {
+		return b
+	}
+	g := b.group
+	if g.frame.input == nil || g.dictInput {
+		return nil
+	}
+	if expr.parameterResults[0].IsDict() {
+		g.dictInput = true
+		return nil
+	}
+	return b
 }
 
 // NewProjectionExecutors binds repeated text JSON_EXTRACT leaves in the final
@@ -105,8 +127,9 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 		path bytejson.Path
 	}
 	var columns map[jsonProjectionDemand][]candidate
-	var visit func(*plan.Expr, string)
-	visit = func(expr *plan.Expr, guard string) {
+	var nextArm int
+	var visit func(*plan.Expr, string, int)
+	visit = func(expr *plan.Expr, guard string, caseArm int) {
 		// Existing memoized subtrees have their own evaluation contract.
 		if expr == nil || expr.AuxId < 0 {
 			return
@@ -117,16 +140,25 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 			// is identical. COALESCE's first child inherits that demand.
 			switch fid {
 			case function.CASE:
+				// EvalCase passes one mask to each THEN or ELSE subtree.
+				// Give every result its own demand, even for nested CASEs.
+				// WHEN predicates run on the remaining rows and stay unbound.
+				for i, arg := range f.Args {
+					if i%2 == 1 || i == len(f.Args)-1 {
+						nextArm++
+						visit(arg, "", nextArm)
+					}
+				}
 				return
 			case function.COALESCE:
 				if len(f.Args) != 0 {
-					visit(f.Args[0], guard)
+					visit(f.Args[0], guard, caseArm)
 				}
 				return
 			case function.IFF:
-				if guard == "" && len(f.Args) == 3 && isJSONProjectionGuard(f.Args[0]) {
+				if caseArm == 0 && guard == "" && len(f.Args) == 3 && isJSONProjectionGuard(f.Args[0]) {
 					if key, err := f.Args[0].Marshal(); err == nil {
-						visit(f.Args[1], string(key))
+						visit(f.Args[1], string(key), 0)
 					}
 				}
 				return
@@ -144,23 +176,23 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 							if columns == nil {
 								columns = make(map[jsonProjectionDemand][]candidate)
 							}
-							key := jsonProjectionDemand{jsonDocumentColumn{col.RelPos, col.ColPos}, guard}
+							key := jsonProjectionDemand{jsonDocumentColumn{col.RelPos, col.ColPos}, guard, caseArm}
 							columns[key] = append(columns[key], candidate{f, path})
 						}
 					}
 				}
 			}
 			for _, arg := range f.Args {
-				visit(arg, guard)
+				visit(arg, guard, caseArm)
 			}
 		}
 	}
 	for _, expr := range exprs {
-		visit(expr, "")
+		visit(expr, "", 0)
 	}
 	var frame *ProjectionJSONFrame
 	var bindings map[*plan.Function]*jsonProjectionBinding
-	for _, candidates := range columns {
+	for demand, candidates := range columns {
 		if len(candidates) < 2 {
 			continue
 		}
@@ -168,7 +200,11 @@ func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionB
 			frame = &ProjectionJSONFrame{parse: bytejson.ParseFromByteSliceWithCancellation}
 			bindings = make(map[*plan.Function]*jsonProjectionBinding)
 		}
-		group := &jsonProjectionGroup{frame: frame, paths: make([]bytejson.Path, 0, len(candidates))}
+		group := &jsonProjectionGroup{
+			frame:   frame,
+			paths:   make([]bytejson.Path, 0, len(candidates)),
+			caseArm: demand.caseArm != 0,
+		}
 		for _, c := range candidates {
 			if _, ok := bindings[c.fn]; ok {
 				continue
@@ -242,6 +278,7 @@ func (f *ProjectionJSONFrame) End() {
 			f.mp.Free(group.metadata)
 		}
 		group.metadata, group.attempted = nil, false
+		group.dictInput = false
 	}
 	f.cacheBytes, f.pagesFull = 0, false
 }

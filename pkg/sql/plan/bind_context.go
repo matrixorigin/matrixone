@@ -1103,9 +1103,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					return astExpr, nil
 				}
 			}
-			if bc.isSQLUdfArgument(col) {
-				// A routine argument hides a column of the same name; the
-				// binder resolves it from the unqualified name.
+			if bc.isSQLUdfArgument(col) || (bc.binder != nil &&
+				storedProcedureVariableScope(bc.binder.GetContext(), strings.ToLower(col)) >= 0) {
+				// An unqualified routine argument or local hides a column of the same name.
 				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {

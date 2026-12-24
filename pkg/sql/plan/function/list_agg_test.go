@@ -388,6 +388,17 @@ func TestMySQLNumericAggTypeCheckRejectsAndHandlesSpecialTypes(t *testing.T) {
 	require.Equal(t, failedAggParametersWrong, result.status)
 }
 
+func TestJSONObjectAggJSONKeyResolution(t *testing.T) {
+	jsonType := types.T_json.ToType()
+	for _, valueType := range []types.Type{types.T_float64.ToType(), jsonType} {
+		resolved, err := GetFunctionByName(t.Context(), "json_objectagg", []types.Type{jsonType, valueType})
+		require.NoError(t, err)
+		targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
+		require.True(t, shouldCast)
+		require.Equal(t, []types.Type{types.T_text.ToType(), valueType}, targets)
+	}
+}
+
 func TestJSONObjectAggKeyTypeBoundaries(t *testing.T) {
 	ctx := context.Background()
 	valueType := types.T_varchar.ToType()
@@ -427,7 +438,6 @@ func TestJSONObjectAggKeyTypeBoundaries(t *testing.T) {
 		types.T_datetime.ToType(),
 		types.T_timestamp.ToType(),
 		types.T_enum.ToType(),
-		types.T_json.ToType(),
 		types.T_uuid.ToType(),
 	} {
 		t.Run("rejected/"+keyType.Oid.String(), func(t *testing.T) {

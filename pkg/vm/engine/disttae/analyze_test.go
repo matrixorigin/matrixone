@@ -45,7 +45,7 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		require.NoError(t, cache.allocate(blocks, g.ReserveTransientMemory))
 		require.Equal(t, blocks != 4096, cache.held != nil)
 		require.Equal(t, uint64(len(cache.rows))*2048, g.Snapshot().Used)
-		workers, r, err := admitAnalyzeWorkers(t.Context(), 1, 1, blocks, g.ReserveTransientMemory, &cache)
+		workers, r, err := admitAnalyzeColumn(t.Context(), types.T_int64.ToType(), 1, 1, blocks, g.ReserveTransientMemory, &cache)
 		require.NoError(t, err)
 		require.Equal(t, 1, workers)
 		require.Equal(t, blocks == 16, cache.held != nil)
@@ -53,6 +53,106 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		cache.release()
 		require.Zero(t, g.Snapshot().Used)
 		require.Zero(t, budget.AggregateUsed())
+	}
+}
+
+func TestAdmitAnalyzeColumn(t *testing.T) {
+	varchar := types.New(types.T_varchar, 44, 0)
+	for _, test := range []struct {
+		name    string
+		typ     types.Type
+		limit   uint64
+		workers int
+		fails   bool
+	}{
+		{"date", types.T_date.ToType(), 64 << 20, 8, false},
+		{"varchar", varchar, 64 << 20, 8, false},
+		{"varchar with room for two workers", varchar, 18 << 20, 2, false},
+		{"varchar without memory", varchar, 1 << 20, 1, false},
+		{"date without memory", types.T_date.ToType(), 1 << 20, 1, false},
+		{"integer without memory", types.T_int32.ToType(), 1 << 20, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			budget := process.MustNewExecutionResourceBudget(test.limit, test.limit)
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			var cache analyzeDecisionCache
+			require.NoError(t, cache.allocate(256, g.ReserveTransientMemory))
+			memoized := cache.held != nil
+			workers, held, err := admitAnalyzeColumn(t.Context(), test.typ, 8, 0, 256, g.ReserveTransientMemory, &cache)
+			require.Equal(t, test.fails, err != nil)
+			require.Equal(t, test.workers, workers)
+			require.Equal(t, test.workers > 1, held != nil)
+			require.Equal(t, memoized && !test.fails, cache.held != nil, "row decisions stay for later columns")
+			held.Release()
+			cache.release()
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+	// One worker needs no reservation, so it must not take one even briefly:
+	// another statement could be refused for it.
+	workers, none, err := admitAnalyzeColumn(t.Context(), types.T_date.ToType(), 8, 1, 256, func(uint64) (*process.ExecutionTransientMemoryReservation, error) {
+		t.Fatal("reserved memory for a serial scan")
+		return nil, nil
+	}, new(analyzeDecisionCache))
+	require.NoError(t, err)
+	require.Equal(t, 1, workers)
+	require.Nil(t, none)
+	// Two statements share the memory of a CN. The second one must not count on
+	// memory that the batches of the first one are using.
+	budget := process.MustNewExecutionResourceBudget(90<<20, 80<<20)
+	wide := types.New(types.T_varchar, 1024, 0)
+	var held [2]*process.ExecutionTransientMemoryReservation
+	for i, want := range []int{2, 1} {
+		g, err := budget.OpenGeneration(uint64(i + 1))
+		require.NoError(t, err)
+		var workers int
+		workers, held[i], err = admitAnalyzeColumn(t.Context(), wide, 2, 0, 256, g.ReserveTransientMemory, &analyzeDecisionCache{})
+		require.NoError(t, err)
+		require.Equal(t, want, workers)
+	}
+	require.Nil(t, held[1])
+	held[0].Release()
+	require.Zero(t, budget.AggregateUsed())
+	for _, typ := range []types.Type{
+		types.T_text.ToType(), types.New(types.T_varchar, 65535, 0), types.New(types.T_decimal128, 38, 2),
+	} {
+		require.Zero(t, analyzeParallelBatchBytes(typ), typ.String())
+	}
+}
+
+// A refused attempt of an optional parallel scan must not hold memory at any
+// moment: an integer column of another statement, which needs 4.5 MiB, would be
+// refused when the CN's budget is nearly used up.
+func TestRefusedAnalyzeAttemptHoldsNothing(t *testing.T) {
+	for _, typ := range []types.Type{types.T_date.ToType(), types.New(types.T_varchar, 1024, 0)} {
+		for _, blocks := range []int{31, 32} {
+			for _, limit := range []uint64{8703 << 10, 8704 << 10} {
+				budget := process.MustNewExecutionResourceBudget(limit, limit)
+				g, err := budget.OpenGeneration(1)
+				require.NoError(t, err)
+				other, err := budget.OpenGeneration(2)
+				require.NoError(t, err)
+				attempts := 0
+				reserve := func(size uint64) (*process.ExecutionTransientMemoryReservation, error) {
+					attempts++
+					r, err := g.ReserveTransientMemory(size)
+					require.ErrorIs(t, err, process.ErrExecutionResourceAdmission)
+					require.Zero(t, budget.AggregateUsed())
+					n, held, otherErr := admitAnalyzeColumn(t.Context(), types.T_int64.ToType(), 1, 1, blocks, other.ReserveTransientMemory, new(analyzeDecisionCache))
+					require.NoError(t, otherErr)
+					require.Equal(t, 1, n)
+					held.Release()
+					return r, err
+				}
+				n, held, err := admitAnalyzeColumn(t.Context(), typ, 2, 2, blocks, reserve, new(analyzeDecisionCache))
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
+				require.Nil(t, held)
+				require.Equal(t, blocks/32, attempts)
+				require.Zero(t, budget.AggregateUsed())
+			}
+		}
 	}
 }
 
@@ -483,12 +583,12 @@ func TestByteRangePatchPublishesNewOwner(t *testing.T) {
 	original.TableCnt = 10
 	original.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"name": {Version: 1, PopulationRows: 10, SampleRows: 10, CompleteSample: true}}
 	original.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 10}
-	gs.mu.statsInfoMap[key] = original
+	gs.mu.statsInfoMap.set(key, original)
 	n := 20.0
 	require.NoError(t, gs.PatchStats(key, &PatchArgs{TableCnt: &n}))
-	require.NotSame(t, original, gs.mu.statsInfoMap[key])
-	require.Empty(t, gs.mu.statsInfoMap[key].ByteRangeMap)
-	require.Nil(t, gs.mu.statsInfoMap[key].JoinDistribution)
+	require.NotSame(t, original, gs.mu.statsInfoMap.get(key))
+	require.Empty(t, gs.mu.statsInfoMap.get(key).ByteRangeMap)
+	require.Nil(t, gs.mu.statsInfoMap.get(key).JoinDistribution)
 	require.Equal(t, 10.0, original.TableCnt)
 	require.NotEmpty(t, original.ByteRangeMap, "existing readers keep an immutable sampled generation")
 	require.NotNil(t, original.JoinDistribution)

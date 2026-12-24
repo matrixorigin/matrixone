@@ -279,10 +279,23 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 			if f := e.GetF(); f != nil {
 				fid, overload := function.DecodeOverloadID(f.GetFunc().GetObj())
 				legacyPower := retainLegacyPower && fid == function.POW && overload == 0
+				legacyBinary := legacyBinaryOverload(f)
 				changed := false
 				for _, arg := range f.Args {
 					if arg == nil {
 						continue
+					}
+					if legacyBinary {
+						if ref := arg.GetCol(); ref != nil && ref.RelPos == 0 && !compatible[ref.ColPos] {
+							if rawPos, ok := rawPositions[ref.ColPos]; ok && legacyBinaryVarcharWideningAfterDumpRestore(arg.Typ, original.Cols[ref.ColPos].Typ, target.Cols[rawPos].Typ) {
+								// The released BINARY overload is byte-capped independently of the
+								// source declaration. Adapt only a direct VARCHAR widening and
+								// retain the original overload and result metadata.
+								arg.Typ.Width = target.Cols[rawPos].Typ.Width
+								ref.ColPos = positions[ref.ColPos]
+								continue
+							}
+						}
 					}
 					before := arg.Typ
 					var beforeList *planpb.Expr
@@ -298,6 +311,12 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 						(beforeList != nil && !proto.Equal(beforeList, arg))
 				}
 				if changed && f.Func != nil {
+					// Name-based binding selects the current, uncapped BINARY overload.
+					// Only the direct VARCHAR widening above can retain the released
+					// byte-capped contract; every other change must fail closed.
+					if legacyBinary {
+						return false
+					}
 					// Authored and assignment CAST targets are boundaries, not
 					// inferred results. Only compiler-owned character coercions
 					// follow their changed input; root assignment has its own owner.
@@ -516,6 +535,9 @@ func retainedCheckReplayError(ctx context.Context, check *planpb.CheckDef) error
 	if tableDumpHasPower(check.GetCheck(), true) {
 		return moerr.NewNotSupported(ctx, "changing a check constraint with legacy POW requires explicitly redefining the constraint")
 	}
+	if containsLegacyBinary(check.GetCheck()) {
+		return moerr.NewNotSupported(ctx, "changing a check constraint with legacy BINARY requires explicitly redefining the constraint")
+	}
 	return nil
 }
 
@@ -525,4 +547,93 @@ func retainedGeneratedPower(col *planpb.ColDef) bool {
 
 func retainedGeneratedPowerReplayError(ctx context.Context, name string) error {
 	return moerr.NewNotSupportedf(ctx, "changing a generated column with legacy POW requires explicitly redefining column '%s'", name)
+}
+
+func legacyBinaryOverload(fn *planpb.Function) bool {
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	fid, overload := function.DecodeOverloadID(fn.Func.Obj)
+	return fid == function.BINARY && overload == 0
+}
+
+// legacyBinaryVarcharWidening is the only source change that needs no new
+// BINARY overload: the same VARCHAR value domain merely has more room. Every
+// other property that can alter expression binding remains fixed.
+func legacyBinaryVarcharWidening(oldType, newType planpb.Type) bool {
+	return oldType.Id == int32(types.T_varchar) && newType.Id == oldType.Id &&
+		oldType.Width >= 0 && newType.Width > oldType.Width &&
+		oldType.Scale == newType.Scale && oldType.AutoIncr == newType.AutoIncr &&
+		oldType.Enumvalues == newType.Enumvalues && oldType.Charset == newType.Charset &&
+		oldType.SameCollation(newType) && oldType.PadSpace == newType.PadSpace
+}
+
+// legacyBinaryVarcharWideningAfterDumpRestore admits declaration / argument
+// divergence produced when LOAD normalizes legacy text to utf8mb4_bin or when
+// released INPLACE widening leaves a previously narrower BINARY argument. The
+// original declaration still has to match every requested non-width attribute,
+// and the argument must have the same type ID and non-width metadata without
+// being wider than that declaration: target metadata alone proves nothing.
+func legacyBinaryVarcharWideningAfterDumpRestore(argType, originalType, newType planpb.Type) bool {
+	if !legacyBinaryVarcharWidening(originalType, newType) ||
+		argType.Id != originalType.Id || argType.Width < 0 || argType.Width > originalType.Width ||
+		argType.Scale != originalType.Scale || argType.AutoIncr != originalType.AutoIncr ||
+		argType.Enumvalues != originalType.Enumvalues || argType.PadSpace != originalType.PadSpace {
+		return false
+	}
+	if argType.SameCollation(originalType) {
+		return true
+	}
+	if argType.Charset != uint32(types.CharsetLegacy) || originalType.Charset != uint32(types.CharsetUTF8MB4Bin) {
+		return false
+	}
+	restoredArgument := argType
+	restoredArgument.Charset = originalType.Charset
+	return restoredArgument.SameCollation(originalType)
+}
+
+func retainedDefaultBinary(col *planpb.ColDef) bool {
+	if col == nil {
+		return false
+	}
+	return containsLegacyBinary(col.GetDefault().GetExpr())
+}
+
+func retainedDefaultBinaryReplayError(ctx context.Context, name string) error {
+	return moerr.NewNotSupportedf(ctx, "changing a default expression with legacy BINARY requires explicitly redefining column '%s'", name)
+}
+
+func retainedGeneratedBinary(col *planpb.ColDef) bool {
+	if col == nil {
+		return false
+	}
+	return containsLegacyBinary(col.GetGeneratedCol().GetExpr())
+}
+
+func containsLegacyBinary(expr *planpb.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if fn := expr.GetF(); fn != nil {
+		if legacyBinaryOverload(fn) {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if containsLegacyBinary(arg) {
+				return true
+			}
+		}
+	}
+	if list := expr.GetList(); list != nil {
+		for _, item := range list.List {
+			if containsLegacyBinary(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func retainedGeneratedBinaryReplayError(ctx context.Context, name string) error {
+	return moerr.NewNotSupportedf(ctx, "changing a generated column with legacy BINARY requires explicitly redefining column '%s'", name)
 }

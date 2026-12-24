@@ -150,9 +150,7 @@ def _parse_watermark_timestamp(value: Optional[str]) -> Optional[datetime.dateti
 
     # SHOW CDC uses Go Time.String(). The numeric offset is authoritative;
     # abbreviations such as CST alone cannot identify a time zone.
-    shown = re.fullmatch(
-        r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4}) \S+", value
-    )
+    shown = re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4}) \S+", value)
     if shown:
         stamp, fraction, offset = shown.groups()
         micros = (fraction or "0")[:6]
@@ -349,7 +347,7 @@ class BaseCDCManager:
             "WHERE account_id = current_account_id()"
         )
         if task_name:
-            base_sql += f" AND task_name = {sql_literal(task_name)}"
+            base_sql += f" AND task_name = {sql_literal(task_name.lower())}"
         return base_sql
 
     @staticmethod
@@ -361,7 +359,7 @@ class BaseCDCManager:
             "WHERE w.account_id = current_account_id()"
         )
         if task_name:
-            base_sql += f" AND t.task_name = {sql_literal(task_name)}"
+            base_sql += f" AND t.task_name = {sql_literal(task_name.lower())}"
         return base_sql
 
     #: Catalog relations read directly by the manager. A tenant that cannot see
@@ -547,10 +545,11 @@ class BaseCDCManager:
         Fields outside that public contract remain ``None`` instead of requiring
         catalog privileges that ordinary tenants do not have.
         """
+        key = task_name.lower() if task_name is not None else None
         tasks: List[CDCTaskInfo] = []
         for row in rows or []:
             task_id, name, source_uri, sink_uri, state, err_msg, checkpoint, snapshot_ts = row
-            if task_name is not None and name != task_name:
+            if key is not None and name.lower() != key:
                 continue
             source_uri, _ = _endpoint(source_uri)
             sink_uri, sink_type = _endpoint(sink_uri)
@@ -572,10 +571,14 @@ class BaseCDCManager:
         return tasks
 
     def _rows_to_watermarks(
-        self, rows: Iterable[Sequence[Any]], task_name: Optional[str] = None
+        self, rows: Iterable[Sequence[Any]], task_name: Optional[str] = None, *, task_keys=None
     ) -> List[CDCWatermarkInfo]:
         watermarks: List[CDCWatermarkInfo] = []
         for task in self._rows_to_tasks(rows, task_name):
+            # SHOW returns every task. Unrelated checkpoints may use a format
+            # we cannot parse, so establish membership before decoding them.
+            if task_keys is not None and (task.task_id, task.task_name) not in task_keys:
+                continue
             for database, table, watermark, err_msg in self._parse_watermarks(task.checkpoint):
                 values = (task.task_id, task.task_name, database, table, watermark, err_msg)
                 watermarks.append(CDCWatermarkInfo(*values, raw_row=values))
@@ -587,7 +590,8 @@ class BaseCDCManager:
         if not checkpoint:
             return []
         payload = str(checkpoint)
-        entry_start = re.compile(r'(?m)^\s*"(?P<qualified>[^"\r\n]+)":\s*')
+        # SHOW formats db.table verbatim, including embedded double quotes.
+        entry_start = re.compile(r'(?m)^[ \t]*"(?P<qualified>[^\r\n]+?)":[ \t]*')
         entries = list(entry_start.finditer(payload))
         if not entries:
             if re.fullmatch(r'\s*\{\s*\}\s*', payload):
@@ -614,6 +618,62 @@ class BaseCDCManager:
             database, table = qualified.rsplit('.', 1)
             parsed.append((database, table, match.group('watermark'), match.group('error')))
         return parsed
+
+    @staticmethod
+    def _failing_tasks(tasks):
+        return [task for task in tasks if task.err_msg]
+
+    @staticmethod
+    def _running_tasks(tasks):
+        # Include both identifiers so a task recreated under the same name
+        # cannot inherit the previous task's errors between the two reads.
+        return {
+            (task.task_id, task.task_name): task for task in tasks if not task.state or task.state.lower() == 'running'
+        }
+
+    @staticmethod
+    def _stuck_tasks(running, watermarks):
+        failures = {(mark.task_id, mark.task_name) for mark in watermarks if mark.err_msg}
+        return [task for key, task in running.items() if key in failures]
+
+    @staticmethod
+    def _late_watermarks(tasks, watermarks, default_threshold, thresholds):
+        tasks_by_key = {(task.task_id, task.task_name): task for task in tasks}
+        thresholds = thresholds or {}
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        buffer = datetime.timedelta(minutes=10)
+
+        def resolve_threshold(task: CDCTaskInfo, table: str) -> datetime.timedelta:
+            keys = [f"{task.task_name}.{table}", table]
+            for key in keys:
+                if key in thresholds:
+                    return thresholds[key]
+
+            if default_threshold is not None:
+                return default_threshold
+            freq = (task.additional_config or {}).get("Frequency")
+            if freq:
+                try:
+                    return _parse_frequency_to_timedelta(str(freq)) + buffer
+                except ValueError:
+                    pass
+            return buffer
+
+        late_watermarks: List[CDCWatermarkInfo] = []
+        for mark in watermarks:
+            task = tasks_by_key.get((mark.task_id, mark.task_name))
+            if task is None:
+                continue
+
+            watermark_time = _parse_watermark_timestamp(mark.watermark)
+            if watermark_time is None:
+                continue
+            threshold = resolve_threshold(task, mark.table or "")
+            if now - watermark_time >= threshold:
+                late_watermarks.append(mark)
+
+        return late_watermarks
 
 
 class CDCManager(BaseCDCManager):
@@ -916,6 +976,9 @@ class CDCManager(BaseCDCManager):
 
     def list_watermarks(self, task_name: Optional[str] = None) -> List[CDCWatermarkInfo]:
         """Return structured catalog watermarks or tenant-visible SHOW watermarks."""
+        return self._list_watermarks(task_name)
+
+    def _list_watermarks(self, task_name=None, *, task_keys=None):
         try:
             result = self._get_executor().execute(self._build_select_watermarks_sql(task_name))
         except QueryError as error:
@@ -924,7 +987,7 @@ class CDCManager(BaseCDCManager):
         else:
             return self._catalog_rows_to_watermarks(rows_from_result(result))
         result = self._get_executor().execute(self._build_list_sql())
-        return self._rows_to_watermarks(rows_from_result(result), task_name or None)
+        return self._rows_to_watermarks(rows_from_result(result), task_name or None, task_keys=task_keys)
 
     # ------------------------------------------------------------------
     # Operational helpers
@@ -932,20 +995,15 @@ class CDCManager(BaseCDCManager):
     def list_failing_tasks(self) -> List[CDCTaskInfo]:
         """Return tasks with non-empty ``err_msg`` fields."""
 
-        tasks = self.list()
-        return [task for task in tasks if task.err_msg]
+        return self._failing_tasks(self.list())
 
     def list_stuck_tasks(self) -> List[CDCTaskInfo]:
         """Return running tasks whose tables report errors."""
-
-        failing_tasks: List[CDCTaskInfo] = []
-        for task in self.list():
-            if task.state and task.state.lower() != "running":
-                continue
-            watermarks = self.list_watermarks(task.task_name)
-            if any(mark.err_msg for mark in watermarks):
-                failing_tasks.append(task)
-        return failing_tasks
+        running = self._running_tasks(self.list())
+        if not running:
+            return []
+        marks = self._list_watermarks(task_keys=running.keys())
+        return self._stuck_tasks(running, marks)
 
     def list_late_table_watermarks(
         self,
@@ -966,49 +1024,16 @@ class CDCManager(BaseCDCManager):
           minutes when no frequency can be determined.
         """
 
-        tasks_by_name = {task.task_name: task for task in self.list(task_name)}
-        thresholds = thresholds or {}
-        now = datetime.datetime.now(datetime.timezone.utc)
-
-        buffer = datetime.timedelta(minutes=10)
-
-        def resolve_threshold(task: CDCTaskInfo, table: str) -> datetime.timedelta:
-            keys = [f"{task.task_name}.{table}", table]
-            for key in keys:
-                if key in thresholds:
-                    return thresholds[key]
-
-            if default_threshold is not None:
-                return default_threshold
-            freq = (task.additional_config or {}).get("Frequency")
-            if freq:
-                try:
-                    return _parse_frequency_to_timedelta(str(freq)) + buffer
-                except ValueError:
-                    pass
-            return buffer
-
-        late_watermarks: List[CDCWatermarkInfo] = []
-        for mark in self.list_watermarks(task_name):
-            task = tasks_by_name.get(mark.task_name or "")
-            if task is None:
-                continue
-
-            watermark_time = _parse_watermark_timestamp(mark.watermark)
-            if watermark_time is None:
-                continue
-            threshold = resolve_threshold(task, mark.table or "")
-            if now - watermark_time >= threshold:
-                late_watermarks.append(mark)
-
-        return late_watermarks
+        return self._late_watermarks(
+            self.list(task_name), self.list_watermarks(task_name), default_threshold, thresholds
+        )
 
 
 class AsyncCDCManager(BaseCDCManager):
     """Asynchronous CDC manager for MatrixOne.
 
-    The asynchronous API mirrors :class:`CDCManager` but all mutating
-    operations are ``async`` coroutines.
+    Task operations and health diagnostics mirror :class:`CDCManager`
+    and are awaitable.
     """
 
     def __init__(self, client, executor=None):
@@ -1149,6 +1174,10 @@ class AsyncCDCManager(BaseCDCManager):
             return False
 
     async def list_watermarks(self, task_name: Optional[str] = None) -> List[CDCWatermarkInfo]:
+        """Return structured catalog watermarks or tenant-visible SHOW watermarks."""
+        return await self._list_watermarks(task_name)
+
+    async def _list_watermarks(self, task_name=None, *, task_keys=None):
         try:
             result = await self._get_executor().execute(self._build_select_watermarks_sql(task_name))
         except QueryError as error:
@@ -1157,4 +1186,28 @@ class AsyncCDCManager(BaseCDCManager):
         else:
             return self._catalog_rows_to_watermarks(rows_from_result(result))
         result = await self._get_executor().execute(self._build_list_sql())
-        return self._rows_to_watermarks(rows_from_result(result), task_name or None)
+        return self._rows_to_watermarks(rows_from_result(result), task_name or None, task_keys=task_keys)
+
+    async def list_failing_tasks(self) -> List[CDCTaskInfo]:
+        """Return tasks with non-empty error messages."""
+        return self._failing_tasks(await self.list())
+
+    async def list_stuck_tasks(self) -> List[CDCTaskInfo]:
+        """Return running tasks whose tables report errors."""
+        running = self._running_tasks(await self.list())
+        if not running:
+            return []
+        marks = await self._list_watermarks(task_keys=running.keys())
+        return self._stuck_tasks(running, marks)
+
+    async def list_late_table_watermarks(
+        self,
+        *,
+        task_name: Optional[str] = None,
+        default_threshold: Optional[datetime.timedelta] = None,
+        thresholds: Optional[Dict[str, datetime.timedelta]] = None,
+    ) -> List[CDCWatermarkInfo]:
+        """Apply the same per-table thresholds and frequency defaults as CDCManager."""
+        return self._late_watermarks(
+            await self.list(task_name), await self.list_watermarks(task_name), default_threshold, thresholds
+        )

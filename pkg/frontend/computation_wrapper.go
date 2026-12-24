@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -386,7 +387,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		trace.WithKind(trace.SpanKindStatement))
 	defer span.End(trace.WithStatementExtra(cwft.ses.GetTxnId(), cwft.ses.GetStmtId(), cwft.ses.GetSqlOfStmt()))
 	defer func() {
-		if err != nil {
+		if err != nil && !(execCtx.suppressFallbackRollbackAccounting && plan2.IsInstantAddCopyFallback(err)) {
 			cwft.recordSchedulingTraceOnCompileError(execCtx.reqCtx)
 		}
 	}()
@@ -407,6 +408,8 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
 		clear(cwft.optimizerStatsVersions)
 		compiler := cwft.ses.GetTxnCompileCtx()
+		restoreForceCopy := propagateForceCopyAddColumn(execCtx.reqCtx, compiler)
+		defer restoreForceCopy()
 		var planningInput *plan2.PlanningInput
 		if !execCtx.input.isPreparedExpr() && !execCtx.input.isBinaryProtExecute {
 			if input, intent, ok := planningInputForStatement(cwft.ses, cwft.proc, cwft.schedulingSQL,
@@ -429,7 +432,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 		if preparedExprRetry != nil {
 			bindingCtx := function.WithNoUnsignedSubtraction(
-				execCtx.reqCtx, mysql.HasSQLMode(sessionSQLMode(cwft.ses), "NO_UNSIGNED_SUBTRACTION"))
+				execCtx.reqCtx, mysql.HasSQLMode(preparedBindingSQLMode(execCtx.reqCtx, cwft.ses), "NO_UNSIGNED_SUBTRACTION"))
 			bindingCtx = function.WithDivPrecisionIncrement(
 				bindingCtx, sessionDivPrecisionIncrement(cwft.ses))
 			runtimePlan, _, specializationErr := plan2.FillValuesOfParamsInPlanWithSpecialization(
@@ -574,7 +577,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount, *tree.AnalyzeStmt,
 			*tree.CreatePublication, *tree.AlterPublication, *tree.DropPublication,
 			*tree.ShowPublications, *tree.ShowPublicationCoverage,
@@ -632,7 +635,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			// retComp
 			cwft.proc.ReplaceTopCtx(execCtx.reqCtx)
 			retComp.SetGroupConcatMaxLenFloor(cwft.preparedStmt.groupConcatMaxLenFloor)
-			retComp.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
+			build := preparedExecutionBuildPlanFunc(
 				cwft.ses,
 				cwft.stmt,
 				execCtx.input.isPreparedExpr(),
@@ -641,7 +644,11 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				true,
 				nil,
 				&cwft.preparedStmt.legacyRadixBinding,
-			))
+			)
+			if cwft.preparedStmt.storedSQLMode {
+				build = withPreparedRetrySQLMode(cwft.ses, cwft.preparedStmt.schedulingSQLMode, build)
+			}
+			retComp.SetBuildPlanFunc(build)
 			retComp.SetPlanGenerationReused(cwft.planGenerationReused)
 			// originSQL is the prepared statement text here; the wrapper carries
 			// the outer EXECUTE fragment, which cannot contain the inner hint.
@@ -881,9 +888,10 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 	}
 
 	if cwft.preparedStmt != nil {
-		invalidatedCompile := cwft.preparedStmt.invalidateCachedCompile()
-		if invalidatedCompile != nil && runningCompile != invalidatedCompile {
-			invalidatedCompile.Release()
+		for _, invalidatedCompile := range cwft.preparedStmt.invalidateCachedCompile() {
+			if runningCompile != invalidatedCompile {
+				invalidatedCompile.Release()
+			}
 		}
 	}
 	if cwft.cachedPlanSQL != "" {
@@ -1050,6 +1058,11 @@ func rebuildPreparePlan(
 		previousStmt := execCtx.stmt
 		execCtx.stmt = originPrepareStmt
 		defer func() { execCtx.stmt = previousStmt }()
+		if _, isDo := innerStmt.(*tree.Do); isDo {
+			prevReqCtx := execCtx.reqCtx
+			execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+			defer func() { execCtx.reqCtx = prevReqCtx }()
+		}
 		compilerCtx := executionSes.GetTxnCompileCtx()
 		currentDatabase := compilerCtx.GetDatabase()
 		currentContext := compilerCtx.GetContext()
@@ -1058,12 +1071,18 @@ func rebuildPreparePlan(
 			warningContext = execCtx.reqCtx
 		}
 		warningContext = function.WithPersistedRadixBinding(warningContext, prepareStmt.legacyRadixBinding)
+		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
+			warningContext = plan2.ForceCopyAddColumn(warningContext)
+		}
 		compilerCtx.SetContext(plan2.WithJSONMergeWarningOrigin(
 			warningContext, plan2.JSONMergeWarningInternalReprepare))
 		defer compilerCtx.SetContext(currentContext)
 		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
 		defer compilerCtx.SetDatabase(currentDatabase)
 		bindingContext := function.WithPersistedRadixBinding(execCtx.reqCtx, prepareStmt.legacyRadixBinding)
+		if plan2.ForceCopyAddColumnRequested(execCtx.reqCtx) {
+			bindingContext = plan2.ForceCopyAddColumn(bindingContext)
+		}
 		newPlan, err = buildFn(bindingContext, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
@@ -1449,10 +1468,14 @@ func initExecuteStmtParamWithResolverInSession(
 	resolve preparedSchemaResolver, planningContext plan2.CompilerContext,
 ) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, _ error) {
 	reqCtx := execCtx.reqCtx
-	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
+	var prepareStmt *PrepareStmt
+	var err error
+	if execPlan != nil {
 		stmtName = execPlan.GetName()
+		prepareStmt, err = getSQLExecutePreparedStmt(reqCtx, owner, stmtName)
+	} else {
+		prepareStmt, err = owner.GetPrepareStmt(reqCtx, stmtName)
 	}
-	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -1476,7 +1499,17 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}
 	previousGroupConcatMaxLenFloor := prepareStmt.groupConcatMaxLenFloor
-	currentSQLMode := sessionSQLMode(owner)
+	currentSQLMode := prepareStmt.schedulingSQLMode
+	if prepareStmt.storedSQLMode {
+		// Executing callers already own the scope. Plan-only callers such
+		// as EXPLAIN still need it while binding the saved statement.
+		if mode, bound := preparedSQLMode(reqCtx); !bound || mode != currentSQLMode {
+			defer execCtx.bindPreparedSQLMode(currentSQLMode)()
+			reqCtx = execCtx.reqCtx
+		}
+	} else {
+		currentSQLMode = sessionSQLMode(owner)
+	}
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(currentSQLMode)
 	currentOnlyFullGroupBy := mysql.HasSQLMode(currentSQLMode, "ONLY_FULL_GROUP_BY")
 	currentBoolSumAvg := mysql.HasEnableBoolSumAvgSQLMode(currentSQLMode)
@@ -1560,7 +1593,8 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := prepareStmt.needsRebuild ||
+	forceCopyAddColumn := plan2.ForceCopyAddColumnRequested(reqCtx)
+	needRebuild := forceCopyAddColumn || prepareStmt.needsRebuild ||
 		preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || rebuildEveryExecute ||
 		!reusablePlanGenerationSupported(cwft.proc)
 	if !needRebuild {
@@ -1702,7 +1736,7 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
 			preparedMetadataTS, prepareTs)
 		prepareStmt.protocolVersion = protocolVersion
-		prepareStmt.needsRebuild = false
+		prepareStmt.needsRebuild = forceCopyAddColumn
 	}
 	if !needRebuild && hasPreparedGroupConcat && groupConcatMaxLenFloor > previousGroupConcatMaxLenFloor {
 		// Keep the cached COM_STMT_PREPARE metadata in sync with the monotonic
@@ -1741,11 +1775,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if needRebuild {
 		prepareStmt.clearRuntimeSpecializationCache()
 	}
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
+	if needRebuild && prepareStmt.compiles.releaseAll() {
 		prepareStmt.compileNeedsRebuild = true
 	}
 
@@ -1755,41 +1785,11 @@ func initExecuteStmtParamWithResolverInSession(
 		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
-				// Prepare-time compiles are cached and must not retain a statement-owned trace.
-				// The execution path attaches the current wrapper trace after cache retrieval.
-				comp, err := createCompile(
-					execCtx,
-					executionSes,
-					cwft.proc,
-					prepareStmt.defaultDatabase,
-					true,
-					originSQL,
-					originSQL,
-					&prepareStmt.schedulingSQLMode,
-					prepareStmt.PrepareStmt,
-					preparePlan.Plan,
-					&prepareStmt.Ts,
-					cwft.planGenerationReused,
-					owner.GetOutputCallback(execCtx),
-					true,
-					nil,
-					nil,
-					groupConcatMaxLenFloor,
-					nil,
-					&prepareStmt.legacyRadixBinding,
-				)
+				comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
 				if err != nil {
-					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
-						return nil, nil, nil, "", false, err
-					}
+					return nil, nil, nil, "", false, err
 				}
-				// do not save ap query now()
-				if comp != nil && !comp.IsTpQuery() {
-					comp.SetIsPrepare(false)
-					comp.Release()
-					comp = nil
-				}
-				prepareStmt.compile = comp
+				prepareStmt.compiles.first = comp
 			}
 			prepareStmt.compileNeedsRebuild = false
 		}
@@ -2043,27 +2043,37 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.preparedSchedulingSQLMode = prepareStmt.schedulingSQLMode
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
-	retComp := prepareStmt.compile
+	// The cached compile for this execution's sql_select_limit setting; a
+	// statement whose NOT IN join depends on it caches one per setting.
+	retComp, buildOther := prepareStmt.compiles.get(func() bool { return sessionSelectLimitFinite(executionSes) })
 	if cachedRuntimeCompile != nil {
-		retComp = cachedRuntimeCompile
+		retComp, buildOther = cachedRuntimeCompile, false
 	} else if runtimePlanApplied || prepareStmt.hasPaginationParams {
 		// The cached compile was built from the prepare-time parameter types and
 		// cannot execute a plan whose overloads, result metadata, or pagination
 		// values must be rebound for this execution. An AP runtime cache hit
 		// reuses only the logical plan; its physical topology must be rebuilt.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
 	if executionSes.IsBackgroundSession() {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
-		retComp = nil
+		retComp, buildOther = nil, false
 	}
-	if retComp != nil {
+	if retComp != nil || buildOther {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if executionIntent.Explicit || siriusStatementSelected(originSQL, prepareStmt.PrepareStmt) {
-			retComp = nil
+			retComp, buildOther = nil, false
 		}
+	}
+	if buildOther {
+		comp, err := newPreparedCompile(execCtx, owner, executionSes, cwft, prepareStmt, preparePlan, originSQL, groupConcatMaxLenFloor)
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		prepareStmt.compiles.setOther(comp)
+		retComp = comp
 	}
 	executionStmt, owned, err := freshPreparedCloneStatement(reqCtx, prepareStmt)
 	if err != nil {
@@ -2798,6 +2808,18 @@ func (u *executeUserParams) lend(proc *process.Process) {
 	}
 }
 
+// clearExecuteParams ends this execution's borrow. CALL creates a fresh
+// process per statement, while the prepared handle can outlive the procedure.
+func clearExecuteParams(proc *process.Process, cw ComputationWrapper) {
+	proc.SetPrepareParams(nil)
+	if txn, ok := cw.(*TxnComputationWrapper); ok && txn.preparedStmt != nil {
+		u := &txn.preparedStmt.userParams
+		if i := slices.Index(u.borrowers, proc); i >= 0 {
+			u.borrowers = slices.Delete(u.borrowers, i, i+1)
+		}
+	}
+}
+
 func resetSlice[T any](s []T, n int) []T {
 	if cap(s) < n {
 		return make([]T, n)
@@ -3109,6 +3131,63 @@ func (cwft *TxnComputationWrapper) markUnscopedPlanRebuilt() {
 	}
 }
 
+// sessionSelectLimitFinite reports whether the session's sql_select_limit is
+// finite now; an unknown value counts as finite.
+func sessionSelectLimitFinite(ses FeSession) bool {
+	value, err := ses.GetSessionSysVar(plan2.SQLSelectLimitVariable)
+	limit, ok := value.(uint64)
+	return err != nil || !ok || limit != math.MaxUint64
+}
+
+// newPreparedCompile builds the compile a prepared statement caches across
+// executions, or nil for a statement that is not a TP query.
+func newPreparedCompile(
+	execCtx *ExecCtx,
+	owner *Session,
+	executionSes FeSession,
+	cwft *TxnComputationWrapper,
+	prepareStmt *PrepareStmt,
+	preparePlan *plan.Prepare,
+	originSQL string,
+	groupConcatMaxLenFloor uint64,
+) (*compile.Compile, error) {
+	// Prepare-time compiles are cached and must not retain a statement-owned trace.
+	// The execution path attaches the current wrapper trace after cache retrieval.
+	comp, err := createCompile(
+		execCtx,
+		executionSes,
+		cwft.proc,
+		prepareStmt.defaultDatabase,
+		true,
+		originSQL,
+		originSQL,
+		&prepareStmt.schedulingSQLMode,
+		prepareStmt.PrepareStmt,
+		preparePlan.Plan,
+		&prepareStmt.Ts,
+		cwft.planGenerationReused,
+		owner.GetOutputCallback(execCtx),
+		true,
+		nil,
+		nil,
+		groupConcatMaxLenFloor,
+		nil,
+		&prepareStmt.legacyRadixBinding,
+	)
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
+			return nil, err
+		}
+	}
+	// do not save ap query now()
+	if comp != nil && !comp.IsTpQuery() {
+		comp.SetIsPrepare(false)
+		comp.Release()
+		comp = nil
+	}
+	return comp, nil
+}
+
 func createCompile(
 	execCtx *ExecCtx,
 	ses FeSession,
@@ -3242,10 +3321,21 @@ func createCompile(
 		return
 	}
 	forcePrepare := execCtx.input.isPreparedExpr()
-	retCompile.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
-		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, executionIntent, preparedRadixBinding))
+	mode, hasMode := preparedSQLMode(execCtx.reqCtx)
+	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil && cw.preparedStmt.storedSQLMode {
+		mode, hasMode = cw.preparedStmt.schedulingSQLMode, true
+	}
+	planBuilder := func(intent *plan2.ExecutionIntent) func(context.Context) (*plan2.Plan, error) {
+		build := preparedExecutionBuildPlanFunc(
+			ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, intent, preparedRadixBinding)
+		if hasMode {
+			build = withPreparedRetrySQLMode(ses, mode, build)
+		}
+		return build
+	}
+	retCompile.SetBuildPlanFunc(planBuilder(executionIntent))
 	if executionIntent != nil {
-		buildSafe := preparedExecutionBuildPlanFunc(ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, nil, preparedRadixBinding)
+		buildSafe := planBuilder(nil)
 		retCompile.SetBuildFallbackPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
 			var safe *plan2.Plan
 			if err := execCtx.withRootSQL(schedulingSQL, func() (err error) {
@@ -3355,10 +3445,13 @@ func buildPlanForCompileRetry(
 	if planningContext == nil {
 		planningContext = ctx
 	}
+	if plan2.ForceCopyAddColumnRequested(ctx) {
+		planningContext = plan2.ForceCopyAddColumn(planningContext)
+	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
 	if ses != nil {
-		ctx = function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(sessionSQLMode(ses), "NO_UNSIGNED_SUBTRACTION"))
+		ctx = function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(preparedBindingSQLMode(ctx, ses), "NO_UNSIGNED_SUBTRACTION"))
 		ctx = function.WithDivPrecisionIncrement(ctx, sessionDivPrecisionIncrement(ses))
 	}
 	if preparedRetry != nil && preparedRetry.bindings != nil && !forcePrepare {
@@ -3446,6 +3539,23 @@ func buildPlanForCompileRetry(
 		return nil, moerr.NewInternalError(ctx, "prepared query retry has no source bindings")
 	}
 	return retryPlan, nil
+}
+
+func withPreparedRetrySQLMode(
+	ses FeSession,
+	mode string,
+	build func(context.Context) (*plan2.Plan, error),
+) func(context.Context) (*plan2.Plan, error) {
+	return func(ctx context.Context) (*plan2.Plan, error) {
+		execCtx := ses.GetTxnCompileCtx().execCtx
+		if current, bound := preparedSQLMode(execCtx.reqCtx); !bound || current != mode {
+			defer execCtx.bindPreparedSQLMode(mode)()
+		}
+		if current, bound := preparedSQLMode(ctx); !bound || current != mode {
+			ctx = context.WithValue(ctx, preparedSQLModeKey{}, mode)
+		}
+		return build(ctx)
+	}
 }
 
 func preparedExecutionBuildPlanFunc(

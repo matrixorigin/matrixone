@@ -137,6 +137,17 @@ func (d *DeferredJoinDiagnostic) recordError(err error) {
 	}
 }
 
+// HasDeferredError reports whether an error waits for activation; the
+// expression's result then holds NULLs that only stand in for it.
+func (d *DeferredJoinDiagnostic) HasDeferredError() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err != nil
+}
+
 func (d *DeferredJoinDiagnostic) canDeferError() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

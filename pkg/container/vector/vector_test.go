@@ -56,6 +56,20 @@ func TestInlineTextResult(t *testing.T) {
 	require.True(t, out.IsNull(1))
 	require.Equal(t, "你", string(out.GetBytesAt(2)))
 
+	// A single padded CHAR must defer the entire VARCHAR conversion.
+	out.SetType(types.New(types.T_varchar, 8, 0))
+	require.NoError(t, r.PreExtendAndReset(src.Length()))
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 8)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, out.Length())
+	src.GetBytesAt(0)[1] = 'b'
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 8)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "zb", string(out.GetBytesAt(0)))
+	require.True(t, out.IsNull(1))
+
 	// A byte width bound alone does not establish Unicode collation validity.
 	typ = types.NewWithCharset(types.T_char, 6, 0, types.CharsetUTF8MB4UnicodeCI)
 	src.SetType(typ)

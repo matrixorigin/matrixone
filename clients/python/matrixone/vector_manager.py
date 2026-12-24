@@ -87,7 +87,9 @@ class _VectorManagerBase:
             yield builder._build_batch_insert_sql(table_name, chunk)
 
     @staticmethod
-    def _build_create_ivf_sql(table_name: str, name: str, column: str, lists: int, op_type: "VectorOpType") -> tuple:
+    def _build_create_ivf_sql(
+        table_name: str, name: str, column: str, lists: int = 100, op_type: "VectorOpType" = None
+    ) -> tuple:
         """Build SQL for creating IVF index."""
         from .sqlalchemy_ext import IVFVectorIndex, VectorOpType
 
@@ -101,7 +103,13 @@ class _VectorManagerBase:
 
     @staticmethod
     def _build_create_hnsw_sql(
-        table_name: str, name: str, column: str, m: int, ef_construction: int, ef_search: int, op_type: "VectorOpType"
+        table_name: str,
+        name: str,
+        column: str,
+        m: int = 16,
+        ef_construction: int = 200,
+        ef_search: int = 50,
+        op_type: "VectorOpType" = None,
     ) -> str:
         """Build SQL for creating HNSW index."""
         from .sqlalchemy_ext import HnswVectorIndex, VectorOpType

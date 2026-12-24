@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -2600,6 +2601,108 @@ func TestDataBranchDiffColumns(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, diffStmt.Columns)
 	require.Nil(t, diffStmt.OutputOpt)
+}
+
+func TestJSONAggregateAliasIdentifiers(t *testing.T) {
+	for _, name := range []string{"json_group_array", "json_group_object", "Json_Group_Array", "Json_Group_Object"} {
+		for _, sql := range []string{
+			"create role " + name,
+			"alter role r rename to " + name,
+			"set role " + name,
+			"set role /*!80000 " + name + " */",
+			"set role `" + name + "`",
+			"grant r, " + name + " to u",
+			"revoke " + name + ", r from u",
+			"drop role " + name + ", r",
+			"select * from gold_orders for iceberg ref " + name,
+			"select * from gold_orders for iceberg ref " + name + " /*!80000 where id in */ (1,2)",
+			"select * from gold_orders for iceberg ref /*!80000 " + name + " */ where id in (1,2)",
+			"select * from gold_orders for iceberg ref `" + name + "`",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				switch node := stmt.(type) {
+				case *tree.SetRole:
+					require.Equal(t, strings.ToLower(name), node.Role.UserName)
+				case *tree.Select:
+					join := node.Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+					table := join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
+					require.NotNil(t, table.IcebergRef)
+					require.Equal(t, tree.Identifier(name), table.IcebergRef.RefName)
+				}
+			})
+		}
+	}
+}
+
+func TestJSONAggregateAliasCallLookahead(t *testing.T) {
+	for _, tc := range []struct{ name, args string }{
+		{"Json_Group_Array", "v"},
+		{"Json_Group_Object", "k, v"},
+	} {
+		for _, call := range []struct {
+			pattern string
+			want    tree.FuncType
+		}{
+			{"%s /* gap */ (distinct %s)", tree.FUNC_TYPE_DISTINCT},
+			{"%s -- gap\n (all %s)", tree.FUNC_TYPE_ALL},
+			{"/*!80000 %s */ (distinct %s)", tree.FUNC_TYPE_DISTINCT},
+			{"/*!80000 %s */ (all %s)", tree.FUNC_TYPE_ALL},
+			{"%s /*!80000 (distinct */ %s)", tree.FUNC_TYPE_DISTINCT},
+			{"%s /*!99999 where id in */ (all %s)", tree.FUNC_TYPE_ALL},
+		} {
+			sql := fmt.Sprintf("select "+call.pattern+" over () from t", tc.name, tc.args)
+			t.Run(sql, func(t *testing.T) {
+				stmt, err := ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+				require.Equal(t, call.want, fn.Type)
+				require.NotNil(t, fn.WindowSpec)
+			})
+		}
+	}
+}
+
+func TestJSONAggregateAliasInvalidCalls(t *testing.T) {
+	for _, sql := range []string{
+		"select json_group_array()",
+		"select json_group_array(1, 2)",
+		"select json_group_object(1)",
+		"select json_group_object(1, 2, 3)",
+		"select json_member_of(distinct 1, '[1]')",
+		"select jſon_group_array(distinct 1)",
+	} {
+		_, err := ParseOne(t.Context(), sql, 1)
+		require.Error(t, err, sql)
+	}
+}
+
+func TestJSONAggregateAliasRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		quote bool
+	}{
+		{"select json_group_array(distinct v), json_group_object(distinct k, v) from t", false},
+		{"select json_group_array, json_group_object from json_group_array", false},
+		{"show create table `json_group_array`.`json_group_object`", true},
+		{"create database `json_group_object` clone `json_group_array`", true},
+	} {
+		var opts []tree.FmtCtxOption
+		if tc.quote {
+			opts = append(opts, tree.WithQuoteIdentifier())
+		}
+		sql := tc.sql
+		for range 2 {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err, sql)
+			sql = tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+			stmt.Free()
+			require.Equal(t, tc.sql, sql)
+		}
+	}
 }
 
 var (
@@ -8041,6 +8144,47 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
 		})
 	}
+}
+
+func TestDoExpressions(t *testing.T) {
+	sql := "do @counter := 1 + 1, @next := @counter + 1, abs(-2)"
+	stmt, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	do, ok := stmt.(*tree.Do)
+	require.True(t, ok)
+	require.Len(t, do.Exprs, 3)
+	require.Equal(t, "counter", do.Exprs[0].Target.Name)
+	require.Equal(t, "next", do.Exprs[1].Target.Name)
+	require.Nil(t, do.Exprs[2].Target)
+	require.Equal(t, sql, tree.String(do, dialect.MYSQL))
+
+	for _, invalid := range []string{"do", "do 1,", "do @@autocommit := 1"} {
+		_, err := ParseOne(t.Context(), invalid, 1)
+		require.Error(t, err, invalid)
+	}
+}
+
+func TestDoParameterMarkers(t *testing.T) {
+	stmts, err := Parse(t.Context(), "do ?; do '?'; do (select ?); begin select ?; do 1; do (select ?); if ? = 1 then do 1; do (select 1 limit ?); end if; end; do 1", 1)
+	require.NoError(t, err)
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	require.Len(t, stmts, 5)
+	require.True(t, stmts[0].(*tree.Do).HasParameterMarkers)
+	require.False(t, stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, stmts[2].(*tree.Do).HasParameterMarkers)
+	body := stmts[3].(*tree.CompoundStmt)
+	require.False(t, body.Stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, body.Stmts[2].(*tree.Do).HasParameterMarkers)
+	ifStmt := body.Stmts[3].(*tree.IfStmt)
+	require.False(t, ifStmt.Body[0].(*tree.Do).HasParameterMarkers)
+	require.True(t, ifStmt.Body[1].(*tree.Do).HasParameterMarkers)
+	require.False(t, stmts[4].(*tree.Do).HasParameterMarkers)
 }
 
 func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {

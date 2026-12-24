@@ -211,7 +211,8 @@ type JoinMap struct {
 	runtimeFilter_In bool
 	valid            bool
 	hasNullKey       bool
-	rowCnt           int64 // for debug purpose
+	nullKeyRows      *bitmap.Bitmap // owned: the build rows with a NULL key (RecordNullKeyRows)
+	rowCnt           int64          // for debug purpose
 	refCnt           refs.Count
 	mpool            *mpool.MPool
 	// batchesMP is the pool the retained batches were created with; nil means
@@ -682,6 +683,22 @@ func (jm *JoinMap) HasNullKey() bool {
 	return jm != nil && jm.hasNullKey
 }
 
+// SetNullKeyRows hands over the bitmap of the build rows whose key is NULL,
+// for a null-aware RIGHT ANTI join; FreeMemory frees it.
+func (jm *JoinMap) SetNullKeyRows(rows *bitmap.Bitmap) {
+	if jm != nil {
+		jm.nullKeyRows = rows
+	}
+}
+
+// NullKeyRows returns the build rows whose key is NULL, or nil.
+func (jm *JoinMap) NullKeyRows() *bitmap.Bitmap {
+	if jm == nil {
+		return nil
+	}
+	return jm.nullKeyRows
+}
+
 func (jm *JoinMap) GetGroupCount() uint64 {
 	if jm.ihm != nil {
 		return jm.ihm.GroupCount()
@@ -814,6 +831,8 @@ func (jm *JoinMap) FreeMemory() {
 	// The join map owns delRows, which the hash builder handed over.
 	jm.delRows.Free()
 	jm.delRows = nil
+	jm.nullKeyRows.Free()
+	jm.nullKeyRows = nil
 	if jm.ihm != nil {
 		jm.ihm.Free()
 		jm.ihm = nil

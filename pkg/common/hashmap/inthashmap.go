@@ -104,6 +104,14 @@ func (m *IntHashMap) DirectIndexed() bool {
 	return m != nil && m.direct != nil
 }
 
+// AddSkippedGroups counts n groups that were left out of the input when the
+// map decides whether its keys are dense enough for the direct index.
+func (m *IntHashMap) AddSkippedGroups(n int64) {
+	if m.direct != nil && n > 0 {
+		m.direct.AddSkipped(uint64(n))
+	}
+}
+
 // leaveDirectIndex moves the keys to the hash table, with room for additional
 // more. On error the map is unchanged.
 func (m *IntHashMap) leaveDirectIndex(additional uint64) error {

@@ -1087,6 +1087,9 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
+	// primary key must have several columns, the first one an integer.
+	MarkKeyRuns bool
 }
 
 var DefaultRangesParam RangesParam = RangesParam{
@@ -1284,6 +1287,15 @@ type Reader interface {
 	//SetScanType()
 }
 
+// KeyRunReader is an optional Reader capability. LastReadHasKeyRuns reports
+// that the last batch holds rows of exactly one stored block, and that no row
+// visible to the scan outside this batch has a leading primary key value
+// strictly between the first and the last one of the batch, provided that the
+// batch is in key order. The caller must check the order.
+type KeyRunReader interface {
+	LastReadHasKeyRuns() bool
+}
+
 // ExplainDiagnosticReader is an optional Reader capability for execution
 // details that must reach EXPLAIN ANALYZE. TakeExplainDiagnostics transfers
 // ownership to the caller and must not return the same diagnostic twice.
@@ -1431,7 +1443,10 @@ type ReaderFilterRequest struct {
 	// a vector Top-N or a Select return the row id column instead.
 	SelectedRows func(info *objectio.BlockInfo, rows *bitmap.Bitmap, bat *batch.Batch) error
 	Exact        *objectio.ExactScanState
-	Observe      func(objectio.ExactScanStats)
+	// ExactWholeBlocks limits Exact to blocks whose rows are all live and
+	// asked for. Other blocks are read as without Exact.
+	ExactWholeBlocks bool
+	Observe          func(objectio.ExactScanStats)
 }
 
 // ReaderMembershipFilter is allocated only by a scan with an admitted ready

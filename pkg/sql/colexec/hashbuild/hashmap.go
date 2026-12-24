@@ -36,9 +36,14 @@ import (
 type HashmapBuilder struct {
 	needDupVec bool
 	// InputBatchRowCount is the physical retained row count published with the JoinMap.
-	InputBatchRowCount    int
-	TrackNullKeys         bool
-	HasNullKey            bool
+	InputBatchRowCount int
+	TrackNullKeys      bool
+	HasNullKey         bool
+	// RecordNullKeyRows marks the build rows whose key is NULL in NullKeyRows,
+	// for the outer build of a null-aware RIGHT ANTI join. The bitmap is
+	// allocated at the first NULL key; the join map takes it over.
+	RecordNullKeyRows     bool
+	NullKeyRows           *bitmap.Bitmap
 	curVecs               []*vector.Vector // evaluated key vecs for the current batch
 	IntHashMap            *hashmap.IntHashMap
 	StrHashMap            *hashmap.StrHashMap
@@ -145,6 +150,8 @@ func (hb *HashmapBuilder) GetJoinMap(mp *mpool.MPool) *message.JoinMap {
 	jm.SetBatchRowEnds(hb.batchRowEnds)
 	hb.batchRowEnds = nil
 	jm.SetHasNullKey(hb.HasNullKey)
+	jm.SetNullKeyRows(hb.NullKeyRows)
+	hb.NullKeyRows = nil
 	hb.IntHashMap = nil
 	hb.StrHashMap = nil
 	hb.DelRows = nil
@@ -212,6 +219,45 @@ func (hb *HashmapBuilder) observeNullKeys(keyVecs []*vector.Vector) {
 			return
 		}
 	}
+}
+
+// recordNullKeyRows marks the rows of one build batch whose key is NULL. A
+// batch without a NULL key costs one test per key column.
+func (hb *HashmapBuilder) recordNullKeyRows(keyVecs []*vector.Vector, base int64, mp *mpool.MPool) error {
+	for _, vec := range keyVecs {
+		if vec == nil || vec.Length() == 0 || !vec.IsConstNull() &&
+			(vec.IsConst() || vec.GetNulls().GetBitmap().CountRange(0, uint64(vec.Length())) == 0) {
+			continue
+		}
+		if hb.NullKeyRows == nil {
+			// As large as the build and alive during the probe: it counts
+			// against the statement's memory like the build itself.
+			if hb.mapAllocationAccount != nil {
+				var err error
+				if mp, err = mp.WithAccount(hb.mapAllocationAccount, mpool.AllocationOwnerHashBuild,
+					HashBuildAllocationSiteNullKeyRows, mpool.AllocationCapacityClassDefault); err != nil {
+					return err
+				}
+			}
+			rows := &bitmap.Bitmap{}
+			if err := rows.InitWithSize(int64(hb.Batches.RowCount()), mp); err != nil {
+				return err
+			}
+			hb.NullKeyRows = rows
+		}
+		for row := 0; row < vec.Length(); row++ {
+			if vec.IsConstNull() || vec.GetNulls().Contains(uint64(row)) {
+				hb.NullKeyRows.Add(uint64(base + int64(row)))
+			}
+		}
+	}
+	return nil
+}
+
+// freeNullKeyRows frees NullKeyRows unless the join map took it.
+func (hb *HashmapBuilder) freeNullKeyRows() {
+	hb.NullKeyRows.Free()
+	hb.NullKeyRows = nil
 }
 
 func (hb *HashmapBuilder) Prepare(
@@ -292,6 +338,7 @@ func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool)
 	hb.StrHashMap = nil
 	hb.freeIgnoreRows(proc.Mp())
 	hb.freeDelRows(proc.Mp())
+	hb.freeNullKeyRows()
 	hb.uniqueKeys.free(proc.Mp())
 	hb.uniqueKeySlots = nil
 	hb.runtimeFilterKeysRequired = false
@@ -312,6 +359,7 @@ func (hb *HashmapBuilder) Free(proc *process.Process) {
 	hb.FreeTemporaryVectors(proc)
 	hb.freeIgnoreRows(proc.Mp())
 	hb.freeDelRows(proc.Mp())
+	hb.freeNullKeyRows()
 	hb.needDupVec = false
 	hb.HasNullKey = false
 	hb.Batches.Reset()
@@ -364,6 +412,7 @@ func (hb *HashmapBuilder) FreeHashMapAndBatches(proc *process.Process) {
 	hb.Batches.Clean(proc.Mp())
 	hb.freeIgnoreRows(proc.Mp())
 	hb.freeDelRows(proc.Mp())
+	hb.freeNullKeyRows()
 	colexec.FreeOperatorMPool(&hb.bufMP)
 }
 
@@ -537,6 +586,27 @@ const (
 	ignoreReservationPriority
 	ignoreOwnerPriority
 )
+
+func (hb *HashmapBuilder) initGroupSels(proc *process.Process, identityRows int) error {
+	if err := hb.Sels.InitWithAllocation(
+		hb.InputBatchRowCount,
+		proc.Mp(),
+		hb.mapAllocationAccount,
+		mpool.AllocationOwnerHashBuild,
+		HashBuildAllocationSiteGroupSels,
+	); err != nil {
+		return err
+	}
+	for row := range identityRows {
+		if row%colexec.DefaultBatchSize == 0 {
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+		}
+		hb.Sels.Insert(int32(row), int32(row))
+	}
+	return nil
+}
 
 func (hb *HashmapBuilder) buildHashmap(
 	hashOnPK bool,
@@ -720,15 +790,14 @@ func (hb *HashmapBuilder) buildHashmap(
 		}
 	}
 
-	if needAllocateSels {
-		err = hb.Sels.InitWithAllocation(
-			hb.InputBatchRowCount,
-			proc.Mp(),
-			hb.mapAllocationAccount,
-			mpool.AllocationOwnerHashBuild,
-			HashBuildAllocationSiteGroupSels,
-		)
-		if err != nil {
+	// Ordinary joins assign successive group IDs in insertion order.
+	// Finalize discards their row map if every input added a group. Avoid
+	// charging the temporary pairs in the first place while that holds.
+	implicitRows := needAllocateSels && !hashOnPK && !hb.IsDedup &&
+		hb.AuxiliaryRowIdColIdx == 0 && hb.InputBatchRowCount <= math.MaxInt32 &&
+		hb.GetGroupCount() == 0 && hb.Sels.Size() == 0
+	if needAllocateSels && !implicitRows {
+		if err := hb.initGroupSels(proc, 0); err != nil {
 			return err
 		}
 	}
@@ -874,6 +943,11 @@ buildUnits:
 				return err
 			}
 			hb.observeNullKeys(hb.curVecs)
+			if hb.RecordNullKeyRows {
+				if err = hb.recordNullKeyRows(hb.curVecs, int64(i-vecIdx2), proc.Mp()); err != nil {
+					return err
+				}
+			}
 			lastBatch = vecIdx1
 		}
 		vals, zvals, err := itr.Insert(vecIdx2, n, hb.curVecs)
@@ -924,7 +998,20 @@ buildUnits:
 				ignoreCandidatePriority[k] = priority
 			}
 		}
-		for k, v := range vals[:n] {
+		selectionGroups := vals[:n]
+		if implicitRows {
+			if hb.GetGroupCount() == uint64(i+n) {
+				selectionGroups = nil
+			} else {
+				// The first duplicate or skipped key invalidates identity.
+				// Restore only earlier units, then handle this one normally.
+				if err := hb.initGroupSels(proc, i); err != nil {
+					return err
+				}
+				implicitRows = false
+			}
+		}
+		for k, v := range selectionGroups {
 			if hb.IsDedup && hb.OnDuplicateAction == plan.Node_UPDATE {
 				group := int32(v)
 				if zvals[k] == 0 || v == 0 {
@@ -1113,6 +1200,8 @@ buildUnits:
 		hb.InputBatchRowCount = hb.Batches.RowCount()
 		cleanupDedupScratch()
 		hb.freeDelRows(proc.Mp())
+		hb.freeNullKeyRows()
+		hb.freeNullKeyRows()
 		hb.resetHashStateForRebuild(proc)
 		needUniqueVec, err = hb.prepareCanonicalRuntimeFilterCollection(
 			runtimeFilterRequested)
@@ -1264,6 +1353,7 @@ func (hb *HashmapBuilder) resetHashStateForRebuild(proc *process.Process) {
 func (hb *HashmapBuilder) FreeHashMapOnly(proc *process.Process) {
 	hb.resetHashStateForRebuild(proc)
 	hb.freeDelRows(proc.Mp())
+	hb.freeNullKeyRows()
 }
 
 func (hb *HashmapBuilder) keepDiscardedRowsForDelete(proc *process.Process) error {

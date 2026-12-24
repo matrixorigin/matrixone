@@ -933,6 +933,24 @@ func (bat *Batch) VectorCount() int {
 
 // ExtraBuf returns the batch's opaque payload, or nil. The bytes stay owned
 // by the batch and are valid until it releases or replaces them.
+// A batch without rows whose payload says "the list has a
+// row". The list's shuffle of a null-aware ANTI join sends it to bucket 0, where the
+// outer rows with a NULL key are, instead of a list row: a row would put a key into
+// bucket 0's hash table. It travels like a batch: the local spool copies the payload,
+// the wire format carries it. A receiver that does not know it sees an empty batch
+// and drops it, as every operator does with empty batches.
+var listHasRowMarker = []byte("mo-list-has-row")
+
+// NewListHasRowMark returns a new mark for bucket 0. The payload is borrowed, so it
+// is copied at each hop and never freed.
+func NewListHasRowMark() *Batch {
+	return &Batch{extraBuf: listHasRowMarker}
+}
+
+func (bat *Batch) IsListHasRowMark() bool {
+	return bat != nil && bat.rowCount == 0 && bat.Recursive == 0 && bytes.Equal(bat.extraBuf, listHasRowMarker)
+}
+
 func (bat *Batch) ExtraBuf() []byte {
 	if bat == nil {
 		return nil
