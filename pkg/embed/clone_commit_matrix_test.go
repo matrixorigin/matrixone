@@ -163,6 +163,8 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			_, err = dbs[writerCN].ExecContext(cleanup, "drop database if exists "+db)
 			assert.NoError(t, err)
 		}
+		// The next scenario can reuse both names on the other CN.
+		waitForLatestCommit(t, cleanup, services[writerCN], services[1-writerCN])
 	}()
 	exec := func(statement string) {
 		t.Helper()
