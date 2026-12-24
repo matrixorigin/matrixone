@@ -285,6 +285,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		op.NullAware = t.NullAware
 		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
 			mailbox := dupCtx.loopJoinMailboxes[t]
 			if mailbox == nil {
@@ -690,6 +691,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ReadPolicy = t.ReadPolicy
 		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.DictOutput = t.DictOutput
+		op.GroupHaving = t.GroupHaving
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -3251,6 +3253,7 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.OwnsConstantFilterDiagnostics = containsStatementInvariantDiagnosticInList(proc, node.OnList)
 	arg.JoinType = node.JoinType
+	arg.NullAware = isNullAwareAnti(node)
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
@@ -3260,6 +3263,12 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 		panic("wrong joinmap tag!")
 	}
 	return arg
+}
+
+// isNullAwareAnti reports an ANTI join that counts an UNKNOWN condition as a
+// match. Only LoopJoin implements it, so such a join never takes a hash path.
+func isNullAwareAnti(node *plan.Node) bool {
+	return node.JoinType == plan.Node_ANTI && (node.NullAwareOuter || node.NullAwareList)
 }
 
 func constructJoinBuildOperator(

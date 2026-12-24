@@ -806,3 +806,25 @@ func TestIndexRelationCatalogAdmissionWithTemporaryShadow(t *testing.T) {
 		}
 	}
 }
+
+func TestMCAPIndexPreflightChecksLaterTarget(t *testing.T) {
+	ctx := context.Background()
+	ses := &Session{}
+	ses.SetFromRealUser(true)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "tenant", DefaultRole: "accountadmin"})
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, input: &UserInput{isBinaryProtExecute: true}}
+	stmt, err := mysql.ParseOne(ctx, "load data infile {'filepath'='r.mcap','format'='mcap'} into table normal from '/a', into table db.renamed_index from '/b'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	var seen []string
+	resolve := func(target explicitIndexTarget) error {
+		seen = append(seen, target.table)
+		if target.table == "renamed_index" {
+			require.Equal(t, "db", target.database)
+			return checkResolvedIndexRelation(execCtx, target.table, target.table, catalog.SystemIndexRel, 0)
+		}
+		return nil
+	}
+	require.ErrorContains(t, checkFrontendIndexTargetWithResolver(execCtx, stmt, resolve), "privilege")
+	require.Equal(t, []string{"normal", "renamed_index"}, seen)
+}

@@ -163,7 +163,7 @@ func selectIntoUserVariableValueAndType(value any, typ types.Type) (any, plan2.T
 // selectIntoResultIsBin reports, per result column of p, whether the final
 // projection expression is a binary literal (a hex/bit literal, a binary
 // prepared parameter or a binary user variable). Vectors carry no such flag;
-// a column reference or function result is never a binary literal.
+// an ordinary computed result or column reference does not carry the flag.
 func selectIntoResultIsBin(proc *process.Process, p *plan.Plan) ([]bool, error) {
 	query := p.GetQuery()
 	if query == nil || len(query.Steps) == 0 {

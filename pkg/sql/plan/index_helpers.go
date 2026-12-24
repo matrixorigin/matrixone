@@ -32,11 +32,18 @@ func indexTableStoresSerializedKey(idxDef *planpb.IndexDef) bool {
 	return idxDef != nil && !isSpatialIndexDef(idxDef) && len(idxDef.Parts) > 1
 }
 
+func indexTableStoresNullComponents(idxDef *planpb.IndexDef) bool {
+	return idxDef != nil && !idxDef.Unique && indexTableStoresSerializedKey(idxDef)
+}
+
 // indexTableStoredKeySerialFunc identifies the serializer used to materialize
 // an index-table key. Non-unique serialized keys retain NULL components so the
 // hidden table can represent every base-table row.
 func indexTableStoredKeySerialFunc(idxDef *planpb.IndexDef) string {
 	if idxDef != nil && idxDef.KeyFormat == collation.KeyFormatV1 {
+		if indexTableStoresNullComponents(idxDef) {
+			return "physical_serial_full"
+		}
 		return "physical_serial"
 	}
 	if idxDef != nil && !idxDef.Unique && indexTableStoresSerializedKey(idxDef) {
@@ -61,7 +68,7 @@ func bindIndexKeyExpr(ctx context.Context, idxDef *planpb.IndexDef, parts []*pla
 			}
 			return BindFuncExprImplByPlanExpr(ctx, "physical_collation_key", parts)
 		}
-		return BindFuncExprImplByPlanExpr(ctx, "physical_serial", parts)
+		return BindFuncExprImplByPlanExpr(ctx, indexTableStoredKeySerialFunc(idxDef), parts)
 	}
 	if len(parts) == 1 {
 		return parts[0], nil
@@ -84,11 +91,25 @@ func indexLookupColumnName(idxDef *planpb.IndexDef) string {
 	return catalog.IndexTableIndexColName
 }
 
-func indexPrimaryPartName(idxDef *planpb.IndexDef) string {
+func indexPrimaryRawPart(idxDef *planpb.IndexDef) string {
 	if idxDef == nil || len(idxDef.Parts) == 0 {
 		return ""
 	}
-	return catalog.ResolveAlias(idxDef.Parts[0])
+	return idxDef.Parts[0]
+}
+
+func indexPrimaryPartName(idxDef *planpb.IndexDef) string {
+	return catalog.ResolveAlias(indexPrimaryRawPart(idxDef))
+}
+
+// indexPartPrefixLength returns the declared prefix length for a raw index
+// part. Appended primary-key aliases carry the full base-row primary key and
+// are always exempt from prefix lengths declared on the same logical column.
+func indexPartPrefixLength(part string, prefixLengths map[string]int) int {
+	if catalog.IsAlias(part) || len(prefixLengths) == 0 {
+		return 0
+	}
+	return prefixLengths[part]
 }
 
 // makeIndexDedupKeyExprs preserves logical index parts for diagnostics without
@@ -112,7 +133,7 @@ func (builder *QueryBuilder) makeIndexDedupKeyExprs(
 		if !ok {
 			return nil, moerr.NewInternalErrorf(builder.GetContext(), "missing duplicate diagnostic column %s", name)
 		}
-		parts[i], err = builder.makeIndexPartExpr(inputTag, pos, name, tableDef.Cols[tableDef.Name2ColIndex[name]].Typ, prefixes)
+		parts[i], err = builder.makeIndexPartExpr(inputTag, pos, part, tableDef.Cols[tableDef.Name2ColIndex[name]].Typ, prefixes)
 		if err != nil {
 			return nil, err
 		}
