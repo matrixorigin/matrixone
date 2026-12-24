@@ -352,18 +352,20 @@ func normalizeOptimizerHint(comment string, flags SQLModeFlags) string {
 	}
 	parts := make([]string, 0, len(raw))
 	for i, tok := range raw {
-		switch tok.id {
-		case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, STRING:
-			parts = append(parts, "?")
-		case ID:
-			if i+1 < len(raw) && raw[i+1].id == '(' {
-				parts = append(parts, strings.ToUpper(tok.text))
-			} else if isHintSuffixedNumericLiteral(tok.text) {
-				parts = append(parts, "?")
-			} else {
-				parts = append(parts, quoteDigestIdent(tok.text))
+		// Hints bypass the SQL grammar. A sign starts a numeric value
+		// only at an argument boundary or after an assignment.
+		if (tok.id == '+' || tok.id == '-') && i > 0 && isHintNumericLiteral(raw[i+1:]) {
+			switch raw[i-1].id {
+			case '(', ',', '=':
+				continue
 			}
-		case QUOTE_ID:
+		}
+		switch {
+		case tok.id == STRING || isHintNumericLiteral(raw[i:]):
+			parts = append(parts, "?")
+		case tok.id == ID && i+1 < len(raw) && raw[i+1].id == '(':
+			parts = append(parts, strings.ToUpper(tok.text))
+		case tok.id == ID || tok.id == QUOTE_ID:
 			parts = append(parts, quoteDigestIdent(tok.text))
 		default:
 			if tok.text != "" {
@@ -379,7 +381,22 @@ func normalizeOptimizerHint(comment string, flags SQLModeFlags) string {
 	return "/*+ " + strings.Join(parts, " ") + " */"
 }
 
-func isHintSuffixedNumericLiteral(s string) bool {
+func isHintNumericLiteral(tokens []digestToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	switch tokens[0].id {
+	case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL:
+		return true
+	case ID:
+		// The scanner returns sizes such as 16M as identifiers.
+		if len(tokens) > 1 && tokens[1].id == '(' {
+			return false
+		}
+	default:
+		return false
+	}
+	s := tokens[0].text
 	if len(s) < 2 {
 		return false
 	}

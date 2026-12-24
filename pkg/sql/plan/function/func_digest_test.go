@@ -43,8 +43,8 @@ func TestStatementDigestFunctions(t *testing.T) {
 		arg := types.T_varchar.ToType()
 		bound, err := GetFunctionByName(t.Context(), "statement_digest_text", []types.Type{arg})
 		require.NoError(t, err)
-		// Bound expressions carry the numeric ID. 4.2-dev uses 657/0 for _collation_utf8_bin_key(VARCHAR).
-		id := EncodeOverloadID(664, 0)
+		// Bound expressions carry the numeric ID and overload ordinal.
+		id := EncodeOverloadID(665, 0)
 		require.Equal(t, id, bound.GetEncodedOverloadID())
 
 		inVec, err := vector.NewConstBytes(arg, []byte("SELECT a FROM t WHERE b = 42"), 1, mp)

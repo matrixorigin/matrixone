@@ -24992,8 +24992,9 @@ yydefault:
 	case 837:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:6104
+//line mysql_sql.y:6103
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[4].pos)
 			yyLOCAL = &tree.ShowCcprSubscriptions{TaskId: yyDollar[4].str}
 		}
 		yyVAL.union = yyLOCAL
@@ -31479,8 +31480,9 @@ yydefault:
 	case 1581:
 		yyDollar = yyS[yypt-5 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:10631
+//line mysql_sql.y:10630
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[5].pos)
 			var ifExists = yyDollar[4].boolValUnion()
 			var taskID = yyDollar[5].str
 			yyLOCAL = tree.NewDropCcprSubscription(ifExists, taskID)
@@ -31489,8 +31491,9 @@ yydefault:
 	case 1582:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:10639
+//line mysql_sql.y:10638
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[4].pos)
 			var taskID = yyDollar[4].str
 			yyLOCAL = tree.NewResumeCcprSubscription(taskID)
 		}
@@ -31498,8 +31501,9 @@ yydefault:
 	case 1583:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:10646
+//line mysql_sql.y:10645
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[4].pos)
 			var taskID = yyDollar[4].str
 			yyLOCAL = tree.NewPauseCcprSubscription(taskID)
 		}

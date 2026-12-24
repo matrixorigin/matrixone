@@ -186,6 +186,11 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlB: "SELECT /*+ set_var(sort_buffer_size = 32k) */ 2",
 		},
 		{
+			name: "optimizer hint signed worker limit",
+			sqlA: "SELECT /*+ SET_VAR(query_max_workers=+2) */ 1",
+			sqlB: "SELECT /*+ SET_VAR(query_max_workers=2) */ 1",
+		},
+		{
 			name: "hint-shaped comment outside valid hint slot is stripped",
 			sqlA: "SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */",
 			sqlB: "SELECT 1",
@@ -785,9 +790,29 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			want: "SET @? := ?",
 		},
 		{
+			name: "DO assignment followed by a literal IN list",
+			sql:  "DO @label := '?', @label IN ('one', 'two')",
+			want: "DO @? := ? , @? IN (...)",
+		},
+		{
 			name: "empty optimizer hint",
 			sql:  "SELECT /*+ */ 1",
 			want: "SELECT /*+ */ ?",
+		},
+		{
+			name: "optimizer hint signed numeric arguments",
+			sql:  "SELECT /*+ MAX_EXECUTION_TIME(+10) SET_VAR(sort_buffer_size=-16M) H(-1.5, +2e3) */ 1",
+			want: "SELECT /*+ MAX_EXECUTION_TIME ( ? ) SET_VAR ( `sort_buffer_size` = ? ) H ( ? , ? ) */ ?",
+		},
+		{
+			name: "optimizer hint binary operators and nonnumeric operands",
+			sql:  "SELECT /*+ H(1+2, n-3, -'abc', +n) */ 1",
+			want: "SELECT /*+ H ( ? + ? , `n` - ? , - ? , + `n` ) */ ?",
+		},
+		{
+			name: "optimizer hint ends with a sign",
+			sql:  "SELECT /*+ SET_VAR(query_max_workers=+ */ 1",
+			want: "SELECT /*+ SET_VAR ( `query_max_workers` = + */ ?",
 		},
 		{
 			name: "unscoped and scoped system variables",
@@ -944,6 +969,20 @@ func TestComputeStatementDigestTextNameAndSequenceOptions(t *testing.T) {
 		})
 	}
 
+	const taskID = "550e8400-e29b-41d4-a716-446655440000"
+	for _, prefix := range []string{
+		"SHOW CCPR SUBSCRIPTION", "DROP CCPR SUBSCRIPTION", "DROP CCPR SUBSCRIPTION IF EXISTS",
+		"PAUSE CCPR SUBSCRIPTION", "RESUME CCPR SUBSCRIPTION",
+	} {
+		t.Run(prefix, func(t *testing.T) {
+			got := digest(t, prefix+" '"+taskID+"'")
+			require.Equal(t, prefix+" `"+taskID+"`", got)
+			require.NotEqual(t, got, digest(t, prefix+" '550e8400-e29b-41d4-a716-446655440001'"))
+		})
+	}
+	require.Equal(t, "SHOW CCPR SUBSCRIPTIONS", digest(t, "SHOW CCPR SUBSCRIPTIONS"))
+	require.Equal(t, "SELECT ?", digest(t, "SELECT '"+taskID+"'"))
+
 	for _, statement := range []string{"CREATE SEQUENCE s ", "ALTER SEQUENCE s "} {
 		for _, option := range []string{"INCREMENT BY", "INCREMENT", "MINVALUE", "MAXVALUE", "START WITH", "START"} {
 			prefix := statement + option
@@ -1053,6 +1092,7 @@ func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 		{"syntax error", "SELECT FROM"},
 		{"parameter marker", "SELECT ?"},
 		{"parameter marker in WHERE", "SELECT * FROM t WHERE a = ?"},
+		{"parameter marker in DO assignment", "DO @label := ?"},
 	}
 
 	for _, tc := range invalidCases {

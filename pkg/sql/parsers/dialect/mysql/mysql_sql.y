@@ -6100,9 +6100,9 @@ show_subscriptions_stmt:
     }
 
 show_ccpr_subscriptions_stmt:
-    SHOW CCPR SUBSCRIPTION STRING
-    {
-	    $$ = &tree.ShowCcprSubscriptions{TaskId: $4}
+    SHOW CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
+        $$ = &tree.ShowCcprSubscriptions{TaskId: $4}
     }
 |   SHOW CCPR SUBSCRIPTIONS
     {
@@ -10627,23 +10627,23 @@ drop_publication_stmt:
     }
 
 drop_ccpr_subscription_stmt:
-    DROP CCPR SUBSCRIPTION exists_opt STRING
-    {
+    DROP CCPR SUBSCRIPTION exists_opt STRING {
+        yylex.(*Lexer).markDigestNames($<pos>5)
         var ifExists = $4
         var taskID = $5
         $$ = tree.NewDropCcprSubscription(ifExists, taskID)
     }
 
 resume_ccpr_subscription_stmt:
-    RESUME CCPR SUBSCRIPTION STRING
-    {
+    RESUME CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         var taskID = $4
         $$ = tree.NewResumeCcprSubscription(taskID)
     }
 
 pause_ccpr_subscription_stmt:
-    PAUSE CCPR SUBSCRIPTION STRING
-    {
+    PAUSE CCPR SUBSCRIPTION STRING {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         var taskID = $4
         $$ = tree.NewPauseCcprSubscription(taskID)
     }
