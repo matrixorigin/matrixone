@@ -2196,6 +2196,19 @@ func TestFileLevelFilterClassifiesBoundaryExpressions(t *testing.T) {
 	realtimeFilter := filePruningFunction("and", function.AndFunctionEncodedID, types.T_bool,
 		filePruningFunction("current_date", currentDateFn.GetEncodedOverloadID(), types.T_date), virtualFilter)
 	require.False(t, isFileLevelFilter(node, realtimeFilter), "time-dependent predicates must stay at row level")
+
+	strToDateExpr := filePruningFunction("str_to_date", function.EncodeOverloadID(function.STR_TO_DATE, 1), types.T_date,
+		virtualColumn,
+		filePruningStringLiteral("%Y-%m-%d"),
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dateval{Dateval: 0}}}},
+	)
+	isNotNullFn, err := function.GetFunctionByName(context.Background(), "isnotnull", []types.Type{types.T_date.ToType()})
+	require.NoError(t, err)
+	strToDateFilter := filePruningFunction("isnotnull", isNotNullFn.GetEncodedOverloadID(), types.T_bool, strToDateExpr)
+	require.False(t, isFileLevelFilter(node, strToDateFilter), "row-scoped diagnostic predicates must stay at row level")
+	mixedOrFilter := filePruningFunction("or", int64(function.OR)<<32, types.T_bool, virtualFilter, strToDateFilter)
+	require.False(t, isFileLevelFilter(node, mixedOrFilter), "OR with row-scoped diagnostic branch must stay at row level")
+	require.True(t, isFileLevelFilter(node, virtualFilter), "pure filepath equality remains eligible for pruning")
 }
 
 func TestFilterByAccountAndFilenameKeepsPhysicalColumnsAtRowLevel(t *testing.T) {

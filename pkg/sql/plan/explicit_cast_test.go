@@ -94,6 +94,8 @@ func TestPreparedIntegerCastPreservesDiagnostics(t *testing.T) {
 		require.Equal(t, value == "5", function.IsRuntimeConstant(rebound))
 		require.Equal(t, value == "5", ExprIsZonemappable(ctx, rebound))
 		require.Equal(t, value == "5x", evaluationCountMatters(rebound))
+		list := &Expr{Typ: rebound.Typ, Expr: &plan.Expr_List{List: &plan.ExprList{List: []*Expr{rebound}}}}
+		require.Equal(t, value == "5", canFoldExprTree(list), "scan-bound IN lists must preserve diagnostic casts")
 	}
 }
 

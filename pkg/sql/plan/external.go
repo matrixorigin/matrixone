@@ -62,7 +62,7 @@ func isSafeFileLevelFunction(fn *plan.Function) bool {
 	if !exists || overload.IsRealTimeRelated() {
 		return false
 	}
-	if !overload.CannotFold() {
+	if !overload.CannotFold() && !overload.HasRowScopedDiagnostics() {
 		return true
 	}
 

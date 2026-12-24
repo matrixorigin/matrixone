@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -984,6 +985,9 @@ type columnDomain struct {
 }
 
 func (builder *QueryBuilder) normalizeColumnDomain(filters []*plan.Expr) []*plan.Expr {
+	if slices.ContainsFunc(filters, evaluationCountMatters) {
+		return filters
+	}
 	var conjuncts []*plan.Expr
 	for _, filter := range filters {
 		flattenLogicalExpressions(filter, "and", &conjuncts)
@@ -1330,6 +1334,9 @@ func (builder *QueryBuilder) rewriteEqualByDomains(
 // rewrites have turned NOT IN / <> / not_in into IN, which can leave several
 // equivalent IN filters on the same column.
 func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr) (*plan.Expr, bool) {
+	if evaluationCountMatters(expr) {
+		return expr, false
+	}
 	conjuncts := make([]*plan.Expr, 0, 4)
 	flattenLogicalExpressions(expr, "and", &conjuncts)
 	if len(conjuncts) < 2 {
@@ -1426,6 +1433,9 @@ func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr) (*plan.Expr, bool) {
 // It runs after cast-aware rewrites, where a cast IN list may have been
 // represented as many equality disjuncts by the binder.
 func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr) (*plan.Expr, bool) {
+	if evaluationCountMatters(expr) {
+		return expr, false
+	}
 	disjuncts := make([]*plan.Expr, 0, 4)
 	flattenLogicalExpressions(expr, "or", &disjuncts)
 	if len(disjuncts) < 2 {
@@ -2140,6 +2150,9 @@ func isLosslessTemporalInValue(leftType, valueType plan.Type, value *plan.Expr) 
 }
 
 func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool, tableDef *plan.TableDef, tableTag int32, filters ...*plan.Expr) []*plan.Expr {
+	if slices.ContainsFunc(filters, evaluationCountMatters) {
+		return filters
+	}
 	sortkeyIdx := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
 	var col2filter map[int32]int
 	if lowerCompoundKey {
