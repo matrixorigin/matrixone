@@ -22,35 +22,80 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// woken reports whether the readers of f are released.
+func woken(f *ListFacts) bool {
+	select {
+	case <-f.wake:
+		return true
+	default:
+		return false
+	}
+}
+
+// bounded runs HasRows with a deadline, so a missing wake fails the test
+// instead of hanging it.
+func bounded(t *testing.T, f *ListFacts) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows := f.HasRows(ctx)
+	require.NoError(t, ctx.Err(), "HasRows returned only at the deadline")
+	return rows
+}
+
 // A reader learns "the list has a row" as soon as one bucket reports a row,
-// waits until every bucket is done otherwise, and never blocks past a
-// cancelled query. The reporting methods are safe on a nil ListFacts.
-func TestListFacts(t *testing.T) {
-	ctx := context.Background()
-
-	f := NewListFacts(3)
-	f.SawRow()
-	require.True(t, f.HasRows(ctx))
+// and otherwise only when every bucket is done: one empty bucket of several
+// must not release it.
+func TestListFactsWakesOnlyWhenEveryBucketIsDone(t *testing.T) {
+	f := NewListFacts(2)
+	require.False(t, woken(f))
 	f.Done()
-	f.SawRow()
-	require.True(t, f.HasRows(ctx))
+	require.False(t, woken(f), "one of two empty buckets must not release the readers")
+	f.Done()
+	require.True(t, woken(f))
+	require.False(t, bounded(t, f))
 
+	// A reader that waits before the buckets finish.
 	f = NewListFacts(2)
+	started := make(chan struct{})
 	got := make(chan bool, 1)
-	go func() { got <- f.HasRows(ctx) }()
+	go func() {
+		close(started)
+		got <- f.HasRows(context.Background())
+	}()
+	<-started
+	f.Done()
+	require.False(t, woken(f))
 	f.Done()
 	select {
-	case <-got:
-		t.Fatal("a reader must wait for every bucket")
-	case <-time.After(20 * time.Millisecond):
+	case rows := <-got:
+		require.False(t, rows)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reader was not released when every bucket was done")
 	}
-	f.Done()
-	require.False(t, <-got)
+}
 
-	f = NewListFacts(2)
-	cancelled, cancel := context.WithCancel(ctx)
+// A row releases the readers before any bucket is done.
+func TestListFactsWakesOnARow(t *testing.T) {
+	f := NewListFacts(3)
+	f.Done()
+	require.False(t, woken(f))
+	f.SawRow()
+	require.True(t, woken(f), "a row must release the readers at once")
+	require.True(t, bounded(t, f))
+	f.Done()
+	f.SawRow()
+	f.Done() // the last completion after the row: no second close
+	require.True(t, bounded(t, f))
+}
+
+// A cancelled query does not block, and the reporting methods are safe on a
+// nil ListFacts.
+func TestListFactsCancelAndNil(t *testing.T) {
+	f := NewListFacts(2)
+	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.False(t, f.HasRows(cancelled))
+	require.False(t, woken(f))
 
 	var none *ListFacts
 	none.SawRow()
