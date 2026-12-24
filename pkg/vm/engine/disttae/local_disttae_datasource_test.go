@@ -1262,13 +1262,19 @@ func (ls *prefetchTestLockService) GetConfig() lockservice.Config {
 
 type columnPrefetchFS struct {
 	fileservice.FileService
-	reads atomic.Int32
-	mu    sync.Mutex
-	reqs  []fileservice.ObjectPrefetch
+	reads    atomic.Int32
+	mu       sync.Mutex
+	reqs     []fileservice.ObjectPrefetch
+	readVecs []fileservice.IOVector
 }
 
 func (fs *columnPrefetchFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
 	defer fs.reads.Add(1)
+	cp := *vec
+	cp.Entries = slices.Clone(vec.Entries)
+	fs.mu.Lock()
+	fs.readVecs = append(fs.readVecs, cp)
+	fs.mu.Unlock()
 	return fs.FileService.Read(ctx, vec)
 }
 
@@ -1283,6 +1289,12 @@ func (fs *columnPrefetchFS) requests() []fileservice.ObjectPrefetch {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return slices.Clone(fs.reqs)
+}
+
+func (fs *columnPrefetchFS) recordedReads() []fileservice.IOVector {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.readVecs)
 }
 
 // waitPrefetchesAhead waits for the metadata read of the prefetch ahead of ls, then ends
@@ -1504,6 +1516,59 @@ func TestOrderedLocalScanSkipsColumnPrefetch(t *testing.T) {
 			require.Equal(t, engine.Persisted, state)
 			require.NotNil(t, block)
 			require.Empty(t, fs.requests(), "an ordered scan should issue zero column prefetches")
+		})
+	}
+}
+
+func TestSingleBlockLocalScanSkipsColumnPrefetch(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		blocks         int
+		setSingleBlock bool
+		singleBlock    bool
+		shared         bool
+		wantPrefetch   bool
+	}{
+		{name: "single_block_opt_in_skips", blocks: 1, setSingleBlock: true, singleBlock: true, wantPrefetch: false},
+		{name: "single_block_default_fails_closed", blocks: 1, setSingleBlock: false, wantPrefetch: true},
+		{name: "two_blocks_prefetches", blocks: 2, setSingleBlock: false, wantPrefetch: true},
+		{name: "single_block_shared_queue_skips", blocks: 1, setSingleBlock: true, singleBlock: true, shared: true, wantPrefetch: false},
+		{name: "multi_scan_shared_queue_one_block_shard_prefetches", blocks: 1, setSingleBlock: true, singleBlock: false, shared: true, wantPrefetch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ls, fs, stats := newColumnPrefetchSource(t, true)
+			defer ls.Close()
+			ls.rangeSlice = ls.rangeSlice.Slice(0, tc.blocks)
+			ls.table = &txnTable{db: &txnDatabase{}}
+			if tc.setSingleBlock {
+				ls.SetSingleBlockScan(tc.singleBlock)
+			}
+			ls.SetOrderBy(nil)
+			if tc.shared {
+				s := newSharedBlocks(1)
+				s.attach(0, ls)
+			}
+			ctx := fileservice.WithFileServicePolicy(context.Background(), fileservice.SkipFullFilePreloads|fileservice.ColumnPrefetch)
+			if !tc.shared {
+				ls.batchPrefetch(ctx, []uint16{0})
+			}
+			blk, state, err := ls.Next(ctx, []string{"key"}, nil, []uint16{0}, 0, &readutil.MemPKFilter{}, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, engine.Persisted, state)
+			require.NotNil(t, blk)
+			if tc.wantPrefetch {
+				require.True(t, ls.rc.prefetch.InitializedForTest())
+				require.Eventually(t, func() bool { return len(fs.requests()) == 2 }, 10*time.Second, time.Millisecond,
+					"both ahead and reach column prefetches must fire")
+				for _, req := range fs.requests() {
+					require.Equal(t, stats.ObjectName().String(), req.FilePath)
+					require.Len(t, req.Ranges, 1)
+				}
+				return
+			}
+			// Assert before Close() so cancellation of async work cannot hide an accidental ahead prefetch.
+			require.False(t, ls.rc.prefetch.InitializedForTest(), "confirmed single-block scan must never initialize prefetch state")
+			require.Empty(t, fs.requests())
 		})
 	}
 }

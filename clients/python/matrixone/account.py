@@ -24,11 +24,24 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
-from matrixone.exceptions import AccountError
+from .exceptions import AccountError, metadata_readback
+from ._sql_literals import identifier_parts, sql_identifier
 from ._utils import rows_from_result
 
 if TYPE_CHECKING:
     from matrixone.client import Client
+
+
+def _privilege_target(name):
+    """Only unquoted stars in privilege scopes are wildcards."""
+    parts = identifier_parts(name, qualified=True, preserve_quoting=True)
+
+    def wildcard(part):
+        return part == '*' and not getattr(part, 'quote', False)
+
+    if len(parts) == 2 and wildcard(parts[0]) and not wildcard(parts[1]):
+        raise ValueError('Invalid wildcard privilege scope')
+    return '.'.join('*' if wildcard(part) else sql_identifier(part, force=True) for part in parts)
 
 
 @dataclass
@@ -95,6 +108,7 @@ class Grant:
     object_type: Optional[str] = None
     object_name: Optional[str] = None
     user: Optional[str] = None
+    grant_option: bool = False
 
     def __str__(self) -> str:
         return f"Grant(privilege='{self.privilege}', object='{self.object_name}', user='{self.user}')"
@@ -176,10 +190,6 @@ class BaseAccountManager:
             sql_parts.append(f"COMMENT {self._client._escape_string(comment)}")
         return " ".join(sql_parts)
 
-    def _build_get_account_sql(self) -> str:
-        """Build SQL to get account information"""
-        return "SHOW ACCOUNTS"
-
     def _build_list_accounts_sql(self) -> str:
         """Build SQL to list all accounts"""
         return "SHOW ACCOUNTS"
@@ -256,6 +266,13 @@ class BaseAccountManager:
         columns = self._account_result_columns(result)
         return [self._row_to_account(row, columns) for row in rows_from_result(result)]
 
+    def _find_account(self, result, name):
+        key = name.lower()
+        for account in self._accounts_from_result(result):
+            if account.name.lower() == key:
+                return account
+        raise AccountError(f"Account '{name}' not found")
+
     def _row_to_account(self, row: tuple, columns=None) -> Account:
         """Convert database row to Account object"""
         return _show_accounts_row_to_account(row, columns)
@@ -266,22 +283,23 @@ class BaseAccountManager:
 
     def _parse_grant_statement(self, grant_statement: str) -> Grant:
         """Parse grant statement to extract components"""
-        try:
-            # Example: "GRANT SELECT ON TABLE table_name TO user_name"
-            pattern = r"GRANT\s+(\w+)\s+ON\s+(\w+)\s+(\w+)\s+TO\s+(\w+)"
-            match = re.match(pattern, grant_statement, re.IGNORECASE)
-            if match:
-                privilege, object_type, object_name, user = match.groups()
-                return Grant(
-                    grant_statement=grant_statement,
-                    privilege=privilege,
-                    object_type=object_type,
-                    object_name=object_name,
-                    user=user,
-                )
-        except Exception:
-            pass
-        return Grant(grant_statement=grant_statement)
+        raw = Grant(grant_statement=grant_statement)
+        match = re.fullmatch(
+            r"\s*GRANT\s+([\w ]+?)\s+ON\s+(account|database|table|function|procedure)\s+"
+            r"(\S+)\s+TO\s+(.+?)(\s+WITH\s+GRANT\s+OPTION)?\s*;?\s*",
+            grant_statement,
+            re.I,
+        )
+        if not match:
+            return raw
+        privilege, kind, target, principals, option = match.groups()
+        identifier = r"(?:`[^`]+`|'[^']+'|[\w%.-]+)"
+        principal = rf"{identifier}(?:@{identifier})?"
+        if not re.fullmatch(rf"{principal}(?:\s*,\s*{principal})*", principals):
+            return raw
+        return Grant(
+            grant_statement, privilege, kind, target, principals.replace("`", "").replace("'", ""), bool(option)
+        )
 
 
 class AccountManager(BaseAccountManager):
@@ -385,10 +403,10 @@ class AccountManager(BaseAccountManager):
         try:
             sql = self._build_create_account_sql(account_name, admin_name, password, comment)
             self._get_executor().execute(sql)
-            return self.get_account(account_name)
-
         except Exception as e:
             raise AccountError(f"Failed to create account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"create account '{account_name}'"):
+            return self.get_account(account_name)
 
     def drop_account(self, account_name: str, if_exists: bool = False) -> None:
         """
@@ -431,23 +449,16 @@ class AccountManager(BaseAccountManager):
             sql = " ".join(sql_parts)
             self._get_executor().execute(sql)
 
-            return self.get_account(account_name)
-
         except Exception as e:
             raise AccountError(f"Failed to alter account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"alter account '{account_name}'"):
+            return self.get_account(account_name)
 
     def get_account(self, account_name: str) -> Account:
         """Get account by name"""
         try:
-            sql = self._build_get_account_sql()
-            result = self._get_executor().execute(sql)
-
-            for account in self._accounts_from_result(result):
-                if account.name == account_name:
-                    return account
-
-            raise AccountError(f"Account '{account_name}' not found") from None
-
+            result = self._get_executor().execute(self._build_list_accounts_sql())
+            return self._find_account(result, account_name)
         except Exception as e:
             raise AccountError(f"Failed to get account '{account_name}': {e}") from e
 
@@ -488,6 +499,9 @@ class AccountManager(BaseAccountManager):
             sql = self._build_create_user_sql(user_name, password, comment)
             self._get_executor().execute(sql)
 
+        except Exception as e:
+            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
+        with metadata_readback(AccountError, f"create user '{user_name}'"):
             # Get current account by executing SHOW ACCOUNTS
             show_sql = self._show_accounts_sql()
             result = self._get_executor().execute(show_sql)
@@ -498,13 +512,8 @@ class AccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",  # Default host
                 account=current_account,
-                created_time=datetime.now(),
-                status="ACTIVE",
                 comment=comment,
             )
-
-        except Exception as e:
-            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
 
     def drop_user(self, user_name: str, if_exists: bool = False) -> None:
         """
@@ -565,9 +574,6 @@ class AccountManager(BaseAccountManager):
             if has_operations:
                 sql = " ".join(sql_parts)
                 self._get_executor().execute(sql)
-            else:
-                # If no operations, just return current user info
-                pass
 
             # Return updated user info
             current_account = self._get_current_account()
@@ -575,10 +581,8 @@ class AccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",  # Default host
                 account=current_account,
-                created_time=datetime.now(),
-                status="LOCKED" if lock else "ACTIVE",
+                status=None if lock is None else ("LOCKED" if lock else "ACTIVE"),
                 comment=comment,
-                locked_time=datetime.now() if lock else None,
                 locked_reason=lock_reason,
             )
 
@@ -609,9 +613,6 @@ class AccountManager(BaseAccountManager):
                 name=username,
                 host=host,
                 account=current_account,
-                created_time=None,
-                status="ACTIVE",
-                comment=None,
                 locked_time=None,
                 locked_reason=None,
             )
@@ -657,10 +658,10 @@ class AccountManager(BaseAccountManager):
             sql = f"CREATE ROLE {self._client._escape_identifier(role_name)}"
             self._get_executor().execute(sql)
 
-            return self.get_role(role_name)
-
         except Exception as e:
             raise AccountError(f"Failed to create role '{role_name}': {e}") from e
+        with metadata_readback(AccountError, f"create role '{role_name}'"):
+            return self.get_role(role_name)
 
     def drop_role(self, role_name: str, if_exists: bool = False) -> None:
         """
@@ -688,14 +689,10 @@ class AccountManager(BaseAccountManager):
             sql = "SHOW ROLES"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                raise AccountError(f"Role '{role_name}' not found") from None
-
-            for row in rows:
-                if row[0] == role_name:
+            key = role_name.lower()
+            for row in rows_from_result(result):
+                if row[0].lower() == key:
                     return self._row_to_role(row)
-
             raise AccountError(f"Role '{role_name}' not found") from None
 
         except Exception as e:
@@ -745,10 +742,8 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = to_user if to_user else to_role
 
-            sql_parts = [f"GRANT {privilege} ON {object_type} {self._client._escape_identifier(object_name)}"]
-            sql_parts.append(f"TO {self._client._escape_identifier(target)}")
-
-            sql = " ".join(sql_parts)
+            obj = _privilege_target(object_name)
+            sql = f"GRANT {privilege} ON {object_type} {obj} TO {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 
         except Exception as e:
@@ -770,10 +765,8 @@ class AccountManager(BaseAccountManager):
             # In MatrixOne, users are treated as roles
             target = from_user if from_user else from_role
 
-            sql_parts = [f"REVOKE {privilege} ON {object_type} {self._client._escape_identifier(object_name)}"]
-            sql_parts.append(f"FROM {self._client._escape_identifier(target)}")
-
-            sql = " ".join(sql_parts)
+            obj = _privilege_target(object_name)
+            sql = f"REVOKE {privilege} ON {object_type} {obj} FROM {self._client._escape_identifier(target)}"
             self._get_executor().execute(sql)
 
         except Exception as e:
@@ -826,13 +819,10 @@ class AccountManager(BaseAccountManager):
     # Helper methods
     def _get_current_account(self) -> str:
         """Get current account name"""
-        try:
-            # Try to get account from connection context
-            # This is a simplified approach - in practice, you might need to
-            # parse the connection string or use other methods
-            return "sys"  # Default account
-        except Exception:
-            return "sys"
+        info = self._client.get_login_info()
+        if isinstance(info, dict) and info.get("account"):
+            return info["account"]
+        return "sys"  # Unqualified logins use the default account.
 
     def _row_to_account(self, row: tuple, columns=None) -> Account:
         """Convert database row to Account object"""
@@ -846,31 +836,6 @@ class AccountManager(BaseAccountManager):
             created_time=row[2] if len(row) > 2 else None,
             comment=row[3] if len(row) > 3 else None,
         )
-
-    def _parse_grant_statement(self, grant_statement: str) -> Grant:
-        """Parse grant statement to extract components"""
-        # Example: "GRANT create account ON account  `root`@`localhost`"
-        try:
-            # Simple parsing - can be enhanced
-            parts = grant_statement.split()
-            privilege = parts[1] if len(parts) > 1 else None
-            object_type = parts[3] if len(parts) > 3 else None
-            object_name = parts[4] if len(parts) > 4 else None
-
-            # Extract user from the end
-            user_match = re.search(r"`([^`]+)`@`([^`]+)`", grant_statement)
-            user = f"{user_match.group(1)}@{user_match.group(2)}" if user_match else None
-
-            return Grant(
-                grant_statement=grant_statement,
-                privilege=privilege,
-                object_type=object_type,
-                object_name=object_name,
-                user=user,
-            )
-        except Exception:
-            return Grant(grant_statement=grant_statement)
-
 
 class AsyncAccountManager(BaseAccountManager):
     """
@@ -903,10 +868,10 @@ class AsyncAccountManager(BaseAccountManager):
         try:
             sql = self._build_create_account_sql(account_name, admin_name, password, comment)
             await self._get_executor().execute(sql)
-            return await self.get_account(account_name)
-
         except Exception as e:
-            raise AccountError(f"Failed to create account '{account_name}': {e}")
+            raise AccountError(f"Failed to create account '{account_name}': {e}") from e
+        with metadata_readback(AccountError, f"create account '{account_name}'"):
+            return await self.get_account(account_name)
 
     async def drop_account(self, account_name: str, if_exists: bool = False) -> None:
         """Drop account asynchronously"""
@@ -919,15 +884,8 @@ class AsyncAccountManager(BaseAccountManager):
     async def get_account(self, account_name: str) -> Account:
         """Get account by name asynchronously"""
         try:
-            sql = self._build_get_account_sql()
-            result = await self._get_executor().execute(sql)
-
-            for account in self._accounts_from_result(result):
-                if account.name == account_name:
-                    return account
-
-            raise AccountError(f"Account '{account_name}' not found")
-
+            result = await self._get_executor().execute(self._build_list_accounts_sql())
+            return self._find_account(result, account_name)
         except Exception as e:
             raise AccountError(f"Failed to get account '{account_name}': {e}")
 
@@ -948,6 +906,9 @@ class AsyncAccountManager(BaseAccountManager):
             sql = self._build_create_user_sql(user_name, password, comment)
             await self._get_executor().execute(sql)
 
+        except Exception as e:
+            raise AccountError(f"Failed to create user '{user_name}': {e}") from e
+        with metadata_readback(AccountError, f"create user '{user_name}'"):
             # Get current account by executing SHOW ACCOUNTS
             show_sql = self._show_accounts_sql()
             result = await self._get_executor().execute(show_sql)
@@ -958,13 +919,8 @@ class AsyncAccountManager(BaseAccountManager):
                 name=user_name,
                 host="%",
                 account=current_account,
-                created_time=datetime.now(),
-                status="ACTIVE",
                 comment=comment,
             )
-
-        except Exception as e:
-            raise AccountError(f"Failed to create user '{user_name}': {e}")
 
     async def drop_user(self, user_name: str, if_exists: bool = False) -> None:
         """Drop a user through the owning asynchronous client or session."""

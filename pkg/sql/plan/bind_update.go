@@ -269,8 +269,11 @@ func (builder *QueryBuilder) normalizeUpdateAssignment(
 				return nil, err
 			}
 		}
-	} else if radix := boundDecimalRadixAssignmentSource(rhs, col.Typ); radix != nil {
-		rhs = radix
+	} else {
+		rhs, err = normalizeBoundDecimalRadixAssignment(builder.GetContext(), rhs, rhs, col.Typ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rhs, err = builder.wrapLegacyTimestampAssignment(col, rhs)
 	if err != nil {
@@ -569,13 +572,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// MySQL guarantees left-to-right evaluation only for single-table UPDATE.
 	// Keep the existing simultaneous projection path for multi-target and UPDATE
 	// FROM statements, whose assignment order is not guaranteed by MySQL.
+	// A limited UPDATE must also select its row image before evaluating any
+	// assignment: otherwise a volatile RHS runs for rows discarded by LIMIT.
 	hasOnUpdateColumn := len(dmlCtx.tableDefs) == 1 && len(dmlCtx.tableDefs[0].Cols) > 0 &&
 		slices.IndexFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
 			return col != nil && col.OnUpdate != nil && col.OnUpdate.Expr != nil
 		}) >= 0
 	sequentialAssignments := !updateHasMultipleSourceTables(stmt) && len(dmlCtx.tableDefs) == 1 &&
 		len(dmlCtx.updateAssignments) == 1 &&
-		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn) && stmt.From == nil
+		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn || stmt.Limit != nil) && stmt.From == nil
 	sequentialExprs := make([][]UpdateAssignment, len(dmlCtx.aliases))
 
 	for i, alias := range dmlCtx.aliases {
@@ -980,7 +985,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	}
 	appendAutomaticAssignments := func(guard bool) error {
 		changedPredicates := make(map[string]*plan.Expr)
-		needsAutomaticConsumer := false
+		// Sequential generated recomputation must consume the materialized
+		// assignment image rather than inline a second volatile RHS copy.
+		needsAutomaticConsumer := sequentialAssignments && slices.ContainsFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
+			return col.GeneratedCol != nil
+		})
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue
@@ -2400,8 +2409,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 				var colPos int32
 				var ok bool
-				for k, colName := range idxDef.Parts {
-					colName = catalog.ResolveAlias(colName)
+				for k, rawPart := range idxDef.Parts {
+					colName := catalog.ResolveAlias(rawPart)
 					if colPos, ok = oldColName2Idx[alias+"."+colName]; !ok {
 						errMsg := fmt.Sprintf("bind update err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
@@ -2416,13 +2425,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					args[k], err = builder.makeIndexPartExprFromInputExpr(inputExpr, colName, prefixLengths)
+					args[k], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
@@ -2777,7 +2786,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if !idxDef.Unique || idxNeedUpdate[i][j] {
 				var newIdxExpr *plan.Expr
 				if !indexTableStoresSerializedKey(idxDef) {
-					realColName := indexPrimaryPartName(idxDef)
+					rawPart := indexPrimaryRawPart(idxDef)
+					realColName := catalog.ResolveAlias(rawPart)
 					colPos := int32(oldColName2Idx[alias+"."+realColName])
 					if updateIdx, ok := newColName2Idx[alias+"."+realColName]; ok {
 						colPos = int32(updateIdx)
@@ -2792,11 +2802,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					newIdxExpr, err = builder.makeIndexPartExprFromInputExpr(inputExpr, realColName, prefixLengths)
+					newIdxExpr, err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, rawPart, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{newIdxExpr})
 						if err != nil {
 							return 0, err
@@ -2821,23 +2831,19 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 								},
 							},
 						}
-						args[k], err = builder.makeIndexPartExprFromInputExpr(args[k], realColName, prefixLengths)
+						args[k], err = builder.makeDMLIndexPartExpr(args[k], tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, colName, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}
 					}
 
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 						if err != nil {
 							return 0, err
 						}
 					} else {
-						funcName := "serial"
-						if !idxDef.Unique {
-							funcName = "serial_full"
-						}
-						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), funcName, args)
+						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 						if err != nil {
 							return 0, err
 						}

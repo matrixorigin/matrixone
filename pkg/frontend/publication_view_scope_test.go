@@ -323,6 +323,15 @@ func TestValidatePublicationTableScope(t *testing.T) {
 			wantAccepted: true,
 		},
 		{
+			name: "explicit table list cannot include a sequence",
+			relations: [][]interface{}{
+				{"base", catalog.SystemOrdinaryRel, ""},
+				{"seq", catalog.SystemSequenceRel, ""},
+			},
+			tableNames: []string{"base", "seq"},
+			wantError:  "table 'seq' not exists",
+		},
+		{
 			name: "inherited table list naming a missing relation is rejected",
 			relations: [][]interface{}{
 				{"v_only", catalog.SystemViewRel, viewOnlyDef},
@@ -1070,6 +1079,8 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 
 	bh := &backgroundExecTest{}
 	bh.init()
@@ -1121,6 +1132,8 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 
 	bh := &backgroundExecTest{}
 	bh.init()
@@ -1559,6 +1572,8 @@ func TestCurrentFormatViewDefinitionWithoutDependenciesRoundTrip(t *testing.T) {
 func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 	invalidateStub := gostub.StubFunc(&invalidatePublicationViewMetadata, nil)
 	defer invalidateStub.Reset()
 
@@ -2310,6 +2325,8 @@ func TestCheckSubscriptionValidForCreateRejectsUnauthorizedForeignSource(t *test
 func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 	lockStub := gostub.StubFunc(&lockPublicationDatabase, "", nil)
 	defer lockStub.Reset()
+	memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
+	defer memberLockStub.Reset()
 	invalidateStub := gostub.StubFunc(&invalidatePublicationViewMetadata, nil)
 	defer invalidateStub.Reset()
 

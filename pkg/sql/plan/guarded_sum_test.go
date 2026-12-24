@@ -15,11 +15,44 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGuardedSumUnionDomain(t *testing.T) {
+	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	// The subtotal and the nullable CASE must have the same result type.
+	for _, col := range mock.tables["orders"].Cols {
+		if col.Name == "o_totalprice" {
+			col.Typ.NotNullable = false
+		}
+	}
+	cache := NewStatsCache()
+	cache.Set(mock.tables["orders"].TblId, &statsinfo.StatsInfo{
+		TableCnt: 1_000_000, NdvMap: map[string]float64{"o_custkey": 100},
+	})
+	cache.Set(mock.tables["customer"].TblId, &statsinfo.StatsInfo{TableCnt: 100})
+	ctx := &groupingSetStatsCompilerContext{MockCompilerContext: mock, statsCache: cache}
+
+	// UNION ALL preserves duplicates. Five 64-bit PK domains fit in the
+	// subtotal's 20 extra digits, six do not, regardless of the estimates.
+	const arm = "select o_custkey, o_totalprice from orders"
+	for _, arms := range []int{5, 6} {
+		q := buildSharedGroupingSetPlanWithContext(t, `select c_name,
+			sum(case when c_mktsegment = 'A' then o_totalprice else null end),
+			sum(case when c_mktsegment = 'B' then o_totalprice else null end)
+			from (`+arm+strings.Repeat(" union all "+arm, arms-1)+`) u
+			join customer on o_custkey = c_custkey group by c_name`, ctx)
+		partial := reachablePlanHasNode(q, func(n *plan.Node) bool {
+			return n.NodeType == plan.Node_AGG && q.Nodes[n.Children[0]].NodeType == plan.Node_UNION_ALL
+		})
+		require.Equal(t, arms == 5, partial, "UNION ALL with %d arms", arms)
+	}
+}
 
 func TestSharedConditionalMeasure(t *testing.T) {
 	for _, mode := range []string{"shared", "orphan-domain", "filtered-dimension", "non-null-else", "unbounded-input"} {

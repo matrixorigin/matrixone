@@ -979,6 +979,110 @@ func previewMissingIntHashes(
 	return next - base, nil
 }
 
+// PreviewNullableGroups uses private, transactional H8 storage for a tuple of
+// integer columns whose values fit in one word. Unlike the ordinary H8 codec,
+// a NULL is not encoded by taking bytes away from the value of the next field.
+// Use the regular group's reservation: before preview at least one full work
+// unit must fit in the table's empty slots.
+func PreviewNullableGroups(it TransactionalIterator, start, count int, vecs []*vector.Vector, base uint64, plan *InsertPlan) error {
+	itr, ok := it.(*transactionalIntIterator)
+	if !ok || itr == nil || itr.mp == nil || !itr.mp.hasNull || itr.mp.direct != nil ||
+		itr.mp.rejectNaN || plan == nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	itr.invalidatePreview()
+	plan.reset()
+	if err := validateIteratorVectors(vecs, start, count); err != nil {
+		return err
+	}
+	if count == 0 || len(vecs) > 8 {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	itr.ensureCapacity(count)
+	copy(itr.zValues, OneInt64s[:count])
+	values, tags := itr.keys[:count], itr.keyOffs[:count]
+	clear(values)
+	clear(tags)
+	shift := uint(0)
+	for col, v := range vecs {
+		id := v.GetType().Oid
+		next := shift + uint(id.FixedLength()*8)
+		if !id.IsInteger() || next > 64 {
+			return mpool.ErrAllocationAccountInvalid
+		}
+		bit := uint32(1) << uint(col)
+		switch next - shift {
+		case 8:
+			packGroupColumn[uint8](v, start, values, tags, bit, shift)
+		case 16:
+			packGroupColumn[uint16](v, start, values, tags, bit, shift)
+		case 32:
+			packGroupColumn[uint32](v, start, values, tags, bit, shift)
+		case 64:
+			packGroupColumn[uint64](v, start, values, tags, bit, shift)
+		default:
+			return mpool.ErrAllocationAccountInvalid
+		}
+		shift = next
+	}
+	// For a fixed mask, xor-shifts and odd multiplication permute the
+	// entire word. Different masks are compared explicitly in the table.
+	for row, word := range values {
+		word ^= uint64(tags[row]) * 0x9e3779b97f4a7c15
+		word ^= word >> 32
+		word *= 0xd6e8feb86659fd93
+		word ^= word >> 32
+		itr.hashes[row] = word
+	}
+	n, generation, complete, err := itr.mp.hashMap.PlanTaggedInsertBatch(
+		count, base, nil, itr.hashes[:count], nil, itr.values[:count],
+		plan.slots[:count], plan.inserted[:count], false, true, tags)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	plan.count, plan.newGroups, plan.base = count, n, base
+	plan.version, plan.epoch = generation, itr.epoch
+	plan.complete, plan.intOwner, plan.ready, plan.tagged = true, itr, true, true
+	return nil
+}
+
+func packGroupColumn[T uint8 | uint16 | uint32 | uint64](v *vector.Vector, start int, keys []uint64, tags []uint32, bit uint32, shift uint) {
+	if v.IsConst() || v.IsDict() {
+		for i := range keys {
+			if v.IsNull(uint64(start + i)) {
+				tags[i] |= bit
+			} else {
+				keys[i] |= uint64(vector.GetFixedAtNoTypeCheck[T](v, start+i)) << shift
+			}
+		}
+		return
+	}
+	data := vector.MustFixedColNoTypeCheck[T](v)[start : start+len(keys)]
+	if !v.HasNull() {
+		for i, x := range data {
+			keys[i] |= uint64(x) << shift
+		}
+		return
+	}
+	ns := v.GetNulls()
+	for i, x := range data {
+		if ns.Contains(uint64(start + i)) {
+			tags[i] |= bit
+		} else {
+			keys[i] |= uint64(x) << shift
+		}
+	}
+}
+
+// FillNullableGroupHashes pairs with PreviewNullableGroups. Only the private
+// work table uses tagged IDs; neither rows nor serialized keys contain tags.
+func (m *IntHashMap) FillNullableGroupHashes(dst []uint64) []uint64 {
+	return m.hashMap.FillTaggedGroupHashes(dst)
+}
+
 func (itr *transactionalIntIterator) CommitPreview(
 	plan *InsertPlan,
 ) ([]uint64, []int64, error) {
@@ -1017,6 +1121,10 @@ func (itr *transactionalIntIterator) CommitPreview(
 		itr.mp.hashMap.PlanResize(more)); err != nil {
 		return nil, nil, err
 	}
+	var tags []uint32
+	if plan.tagged {
+		tags = itr.keyOffs[:count]
+	}
 	if !plan.complete || plan.version != itr.mp.hashMap.Version() {
 		useRing := !itr.mp.hasNull || itr.mp.rejectNaN
 		var originalZ [UnitLimit]int64
@@ -1029,10 +1137,10 @@ func (itr *transactionalIntIterator) CommitPreview(
 			}
 		}
 		var flags [UnitLimit]uint8
-		newGroups, version, complete, err := itr.mp.hashMap.PlanInsertBatch(
+		newGroups, version, complete, err := itr.mp.hashMap.PlanTaggedInsertBatch(
 			count, plan.base, itr.zValues[:count], itr.hashes[:count], nil,
 			itr.values[:count], plan.slots[:count], flags[:count],
-			useRing, true)
+			useRing, true, tags)
 		if itr.mp.rejectNaN {
 			copy(itr.zValues[:count], originalZ[:count])
 		}
@@ -1050,10 +1158,10 @@ func (itr *transactionalIntIterator) CommitPreview(
 		plan.version = version
 		plan.complete = true
 	}
-	if err := itr.mp.hashMap.CommitInsertBatchPlan(
+	if err := itr.mp.hashMap.CommitTaggedInsertBatchPlan(
 		plan.version, plan.base, itr.hashes[:count],
 		itr.values[:count], plan.slots[:count],
-		plan.inserted[:count]); err != nil {
+		plan.inserted[:count], tags); err != nil {
 		return nil, nil, err
 	}
 	itr.mp.rows = plan.base + more
@@ -1215,4 +1323,8 @@ func updateHashTableRows(rows *uint64, hasNull bool, vs []uint64, zvs []int64) {
 		}
 	}
 	*rows = groupCount
+}
+
+func (m *IntHashMap) FillNullableGroupBuckets(dst []uint8, mult uint64, shift uint) {
+	m.hashMap.FillTaggedGroupBuckets(dst, mult, shift)
 }

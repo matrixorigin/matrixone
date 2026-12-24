@@ -1016,6 +1016,11 @@ func (c *clientConn) connectToBackendContext(
 		if _, pluginMode := c.router.(*pluginRouter); pluginMode {
 			goto skipConnCache
 		}
+		// Cache reauthentication drops connection attributes. Forward the full
+		// handshake so CN can reject lossy sequence exports by mysqldump.
+		if c.mysqlProto.GetConnectAttrs()["program_name"] == "mysqldump" {
+			goto skipConnCache
+		}
 		if contextual, ok := c.connCache.(identityContextConnCacheWithError); ok {
 			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
 			sc, cachePopErr = contextual.PopContextWithIdentityError(
@@ -1122,6 +1127,7 @@ func (c *clientConn) connectToBackendContext(
 	}
 skipConnCache:
 
+	var greetingRetry greetingRetry
 	badCNServers := make(map[string]struct{})
 	// timeoutCNServers tracks CN servers that failed due to timeout.
 	// This helps distinguish between "CN is busy" vs "CN is down".
@@ -1157,6 +1163,10 @@ skipConnCache:
 			if isTransferRefusal(err) {
 				return nil, err
 			}
+			if prevAdd == "" && err == noCNServerErr && greetingRetry.reopen(badCNServers) {
+				// Re-enter normal routing, including the context and health checks.
+				continue
+			}
 			v2.ProxyConnectRouteFailCounter.Inc()
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
@@ -1173,6 +1183,7 @@ skipConnCache:
 			return nil, err
 		}
 		// We have to set connection ID after cn is returned.
+		cn.loadUser = c.clientInfo.username
 		cn.connID = c.connID
 
 		// Set the salt value of cn server.
@@ -1204,11 +1215,15 @@ skipConnCache:
 			)
 		}
 		if err != nil {
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
 			}
 			if isRetryableErr(err) {
 				v2.ProxyConnectRetryCounter.Inc()
+				greetingRetry.record(cn.addr, err)
 				badCNServers[cn.addr] = struct{}{}
 				// Track if this failure was due to timeout.
 				if isTimeoutErr(err) {

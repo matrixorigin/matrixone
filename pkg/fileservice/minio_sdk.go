@@ -15,15 +15,21 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/xml"
 	"errors"
 	"io"
 	"iter"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	gotrace "runtime/trace"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -42,8 +48,9 @@ type MinioSDK struct {
 	bucket                 string
 	// core and client make one attempt per call; the calls on them are retried by
 	// DoWithRetryContext.
-	core   *minio.Core
-	client *minio.Client
+	core       *minio.Core
+	client     *minio.Client
+	autoRegion bool
 	// retryingClient retries within the SDK; it makes the calls DoWithRetryContext does
 	// not retry: copies, the bucket check and object reads.
 	retryingClient       *minio.Client
@@ -270,6 +277,8 @@ func (a *MinioSDK) newClients() (err error) {
 		return err
 	}
 	a.core, err = minio.NewCore(a.endpoint, &options)
+	// The SDK also populates Region from the endpoint (or its custom resolver).
+	a.autoRegion = options.Region == ""
 	return err
 }
 
@@ -338,6 +347,7 @@ func (a *MinioSDK) List(
 				if !yield(&DirEntry{
 					Name: obj.Key,
 					Size: obj.Size,
+					etag: obj.ETag,
 				}, nil) {
 					break loop1
 				}
@@ -668,6 +678,276 @@ func (a *MinioSDK) abortMultipart(ctx context.Context, key, uploadID string) err
 		return true, a.core.AbortMultipartUpload(ctx, a.bucket, key, uploadID)
 	}, maxRetryAttemps, minioRetryable())
 	return err
+}
+
+func (*MinioSDK) rangeBackend() string { return "minio" }
+
+type minioRegionCorrection struct{ minio.ErrorResponse }
+
+func (*MinioSDK) rangeRetryable() func(error, int) bool {
+	sdkRetries := minio.MaxRetry - 1
+	takeSDKRetry := func() bool {
+		if sdkRetries <= 0 {
+			return false
+		}
+		sdkRetries--
+		return true
+	}
+	corrected := false
+	return func(err error, status int) bool {
+		var urlErr *url.Error
+		if err == nil || errors.As(err, &urlErr) && (urlErr == nil || urlErr.Err == nil) ||
+			errors.Is(err, context.Canceled) {
+			return false
+		}
+		var correction minioRegionCorrection
+		if errors.As(err, &correction) {
+			if corrected || !takeSDKRetry() {
+				return false
+			}
+			corrected = true
+			return true
+		}
+		if status == 0 {
+			// A successful bucket location response can stall before the
+			// SDK issues the range GET. Charge it to this open's budget.
+			if errors.Is(err, errRangeAuxiliaryTimeout) {
+				return takeSDKRetry()
+			}
+			var apiErr minio.ErrorResponse
+			if !errors.As(err, &apiErr) {
+				if !minioRetryableNetworkError(err) {
+					return false
+				}
+				var timeout net.Error
+				if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+					// net/http and net.Dialer use concrete timeout errors
+					// that can match DeadlineExceeded via Is. Caller
+					// cancellation is checked before this policy.
+					root := sourceErrorRoot(err)
+					return root != context.DeadlineExceeded &&
+						errors.As(root, &timeout) && timeout.Timeout() && takeSDKRetry()
+				}
+				return takeSDKRetry()
+			}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		if status == http.StatusPartialContent {
+			var apiErr minio.ErrorResponse
+			if errors.As(err, &apiErr) {
+				// MinIO Core constructs local InternalError responses when
+				// parsing 206 metadata headers (Last-Modified, Expires, tags).
+				// Body-read transport errors are not minio.ErrorResponse.
+				return false
+			}
+		}
+		code, _ := objectStorageErrorCode(err)
+		sdkRetryable := minioRetryableStatus[status] || minioRetryableCodes[code]
+		if status >= 400 && status < 500 && !sdkRetryable {
+			return false
+		}
+		if sdkRetryable {
+			return takeSDKRetry()
+		}
+		return IsRetryableError(err)
+	}
+}
+
+// MinIO v7.0.99 retries HTTP transport failures before receiving headers.
+// Match its network failures here and keep cancellation, certificate and
+// wire protocol errors terminal. SDK input and credential errors are not
+// network failures.
+func minioRetryableNetworkError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var invalidCertificate x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	var record tls.RecordHeaderError
+	var alert tls.AlertError
+	var protocol *http.ProtocolError
+	if errors.As(err, &verification) || errors.As(err, &unknownCA) ||
+		errors.As(err, &invalidCertificate) || errors.As(err, &hostname) ||
+		errors.As(err, &record) || errors.As(err, &alert) || errors.As(err, &protocol) ||
+		errors.Is(err, http.ErrSchemeMismatch) {
+		return false
+	}
+	// The standard library also returns unexported framing errors and
+	// wraps TLS alerts in net.OpError.
+	message := err.Error()
+	if strings.HasPrefix(message, "tls: ") || strings.Contains(message, ": tls: ") ||
+		strings.Contains(message, "malformed HTTP") ||
+		strings.Contains(message, "server gave HTTP response to HTTPS client") ||
+		strings.Contains(message, "Client sent an HTTP request to an HTTPS server") {
+		return false
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	if errors.As(err, &op) || errors.As(err, &dns) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr) && urlErr != nil && urlErr.Err != nil &&
+		strings.HasPrefix(urlErr.Err.Error(), "Connection closed by foreign host ") ||
+		strings.Contains(message, "http2: client connection lost") ||
+		strings.Contains(message, "http2: server sent GOAWAY and closed the connection") ||
+		IsRetryableError(err)
+}
+
+// minioRangeError reads and closes the wire body under the open watchdog.
+// Keep a bounded copy for paths where Core needs to process the response.
+func minioRangeError(resp *http.Response, location bool) ([]byte, minio.ErrorResponse, error) {
+	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	var apiErr minio.ErrorResponse
+	if readErr != nil || xml.Unmarshal(raw, &apiErr) != nil {
+		apiErr = minio.ErrorResponse{Code: resp.Status, Message: resp.Status}
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			apiErr.Code = "AccessDenied"
+		case http.StatusNotFound:
+			if location {
+				apiErr.Code = "NoSuchBucket"
+			} else {
+				apiErr.Code = "NoSuchKey"
+			}
+		case http.StatusConflict:
+			apiErr.Code = "Conflict"
+		case http.StatusPreconditionFailed:
+			apiErr.Code = "PreconditionFailed"
+		}
+	}
+	apiErr.StatusCode = resp.StatusCode
+	if code := resp.Header.Get("x-minio-error-code"); code != "" {
+		apiErr.Code = code
+	}
+	if message := resp.Header.Get("x-minio-error-desc"); message != "" {
+		apiErr.Message = strings.Trim(message, `"`)
+	}
+	if apiErr.RequestID == "" {
+		apiErr.RequestID = resp.Header.Get("x-amz-request-id")
+	}
+	if apiErr.Region == "" {
+		apiErr.Region = resp.Header.Get("x-amz-bucket-region")
+	}
+	return raw, apiErr, readErr
+}
+
+func minioRetryableResponse(resp minio.ErrorResponse) bool {
+	return minioRetryableStatus[resp.StatusCode] || minioRetryableCodes[resp.Code]
+}
+
+func isRetryableMinioRangeError(err error) bool {
+	var resp minio.ErrorResponse
+	return errors.As(err, &resp) && resp.StatusCode >= 400 && minioRetryableResponse(resp)
+}
+
+func (a *MinioSDK) minioRangeResponseHandler(open *rangeOpen, requestErr *error) func(*http.Request, bool, *http.Response, error) (*http.Response, error) {
+	return func(req *http.Request, target bool, resp *http.Response, err error) (*http.Response, error) {
+		location := !target && req.Method == http.MethodGet && req.URL.Query().Has("location")
+		if !target && !location {
+			return resp, err
+		}
+		if err == nil && resp != nil && resp.StatusCode >= 300 {
+			raw, apiErr, readErr := minioRangeError(resp, location)
+			switch {
+			case location:
+				switch apiErr.Code {
+				case "AccessDenied", "AuthorizationHeaderMalformed", "InvalidRegion", "NotImplemented":
+					// Let the SDK interpret its location fallbacks.
+				default:
+					if minioRetryableResponse(apiErr) {
+						// Codes supplied by headers survive a truncated body.
+						*requestErr = apiErr
+						open.cancel(apiErr)
+						return nil, apiErr
+					}
+				}
+				var replay io.Reader = bytes.NewReader(raw)
+				if readErr != nil {
+					replay = io.MultiReader(replay, readerFunc(func([]byte) (int, error) { return 0, readErr }))
+				}
+				resp.Body = io.NopCloser(replay)
+				return resp, nil
+			case readErr != nil:
+				err = readErr
+				if !conditionalRangeConflict(apiErr.StatusCode) && apiErr.StatusCode != http.StatusRequestedRangeNotSatisfiable &&
+					minioRetryableResponse(apiErr) {
+					// A provider status or retryable header code is still
+					// authoritative when the error body is truncated.
+					err = apiErr
+				}
+			default:
+				switch apiErr.Code {
+				case "AuthorizationHeaderMalformed", "InvalidRegion", "AccessDenied":
+					if a.autoRegion && apiErr.Region != "" && !conditionalRangeConflict(apiErr.StatusCode) {
+						// Core populated the location cache when it built
+						// the target request. It never removes this bucket.
+						cached, locationErr := a.core.GetBucketLocation(req.Context(), a.bucket)
+						if locationErr == nil && cached != "" && cached != apiErr.Region {
+							// Let Core update its cache from the original response.
+							// Closing the in-memory copy stops the retry iterator
+							// before it sleeps. The outer loop reopens.
+							*requestErr = minioRegionCorrection{apiErr}
+							resp.Body = &readCloser{r: bytes.NewReader(raw), closeFunc: func() error {
+								open.cancel(apiErr)
+								return nil
+							}}
+							return resp, nil
+						}
+					}
+				}
+				err = apiErr
+			}
+		}
+		if err != nil {
+			// The SDK can replace the original error with context.Canceled
+			// after its sole iteration. Keep the error for the outer policy.
+			*requestErr = err
+			open.cancel(err)
+			return nil, err
+		}
+		return resp, nil
+	}
+}
+
+func (a *MinioSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
+	options := minio.GetObjectOptions{}
+	options.Set("Range", rangeHeader(start, end))
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		// SetMatchETag adds quotes. Preserve the strong tag verbatim.
+		options.Set("If-Match", ifMatch)
+	} else if versionID != "" {
+		options.VersionID = versionID
+	}
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Get.Add(1)
+	}, a.perfCounterSets...)
+	open, ok := ctx.Value(rangeOpenKey{}).(*rangeOpen)
+	if !ok {
+		return nil, rangeAttemptResponse{}, moerr.NewInternalErrorNoCtx("fileservice: MinIO range open requires attempt state")
+	}
+	var requestErr error
+	open.handleResponse = a.minioRangeResponseHandler(open, &requestErr)
+	body, _, header, err := a.core.GetObject(ctx, a.bucket, key, options)
+	if requestErr != nil {
+		err = requestErr
+	}
+	if err != nil {
+		if expected != nil {
+			err = mapMinioConditionalReadError(err)
+			if conditionalRangeConflict(open.status) && !errors.Is(err, ErrObjectChanged) {
+				err = errors.Join(ErrObjectChanged, err)
+			}
+		} else if open.status == http.StatusNotFound || a.is404(err) {
+			err = moerr.NewFileNotFoundNoCtx(key)
+		}
+	}
+	return body, responseRange(open.status, header, "x-amz-version-id", "x-amz-request-id"), err
 }
 
 func (a *MinioSDK) getObject(ctx context.Context, key string, min *int64, max *int64) (io.ReadCloser, error) {

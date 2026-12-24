@@ -1292,6 +1292,7 @@ func (builder *QueryBuilder) rebindScanNode(scanNode *plan.Node) {
 	oldTag := scanNode.BindingTags[0]
 	newTag := builder.genNewBindTag()
 	scanNode.BindingTags[0] = newTag
+	builder.inheritScanTableAlias(oldTag, newTag)
 	builder.addNameByColRef(newTag, scanNode.TableDef)
 	for _, expr := range scanNode.FilterList {
 		replaceColRefTag(expr, oldTag, newTag)

@@ -2016,7 +2016,7 @@ var supportedOperators = []FuncNew{
 		functionId: DIV,
 		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
 		layout:     BINARY_ARITHMETIC_OPERATOR,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+		checkFn: enumAsDouble(func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
 				has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
 				if has {
@@ -2032,7 +2032,7 @@ var supportedOperators = []FuncNew{
 				}
 			}
 			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
+		}),
 
 		Overloads: []overload{
 			{
@@ -2080,7 +2080,7 @@ var supportedOperators = []FuncNew{
 		functionId: INTEGER_DIV,
 		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
 		layout:     BINARY_ARITHMETIC_OPERATOR,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+		checkFn: enumAsExactInteger(func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
 				if targets, ok := decimalIntegerDivUnsignedTypes(inputs); ok {
 					if inputs[0].Eq(targets[0]) && inputs[1].Eq(targets[1]) {
@@ -2097,7 +2097,7 @@ var supportedOperators = []FuncNew{
 					inputs[0], inputs[1], result.finalType[0], result.finalType[1])
 			}
 			return result
-		},
+		}),
 
 		Overloads: []overload{
 			{
@@ -2546,6 +2546,13 @@ var supportedOperators = []FuncNew{
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				retType:    caseReturnType,
+				newOp: func() executeLogicOfOverload {
+					return caseFn
+				},
+			},
+			{
+				overloadId: int(plan.GuardedLiteralCaseOverload),
 				retType:    caseReturnType,
 				newOp: func() executeLogicOfOverload {
 					return caseFn

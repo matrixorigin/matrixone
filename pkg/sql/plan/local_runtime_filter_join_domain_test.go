@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -278,13 +279,18 @@ func tpchSF100PlanSQL(t *testing.T, sql string) *planpb.Query {
 // tpchSF100PlanSQLWithHints plans sql as tpchSF100PlanSQL does, under the
 // given optimizer_hints.
 func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
+	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
+		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}
+	return tpchPlanWithStats(t, sql, hints, rows, nil)
+}
+
+func tpchPlanWithStats(t *testing.T, sql, hints string, rows, columnNDV map[string]float64) *planpb.Query {
+	t.Helper()
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
 	if hints != "" {
 		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
 	}
 	cache := NewStatsCache()
-	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
-		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}
 	for name, count := range rows {
 		table := mock.tables[name]
 		require.NotNil(t, table)
@@ -299,6 +305,12 @@ func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
 				if strings.HasSuffix(col.Name, suffix) {
 					ndv = keys
 				}
+			}
+			if override, ok := columnNDV[col.Name]; ok {
+				if override == 0 {
+					continue // no statistics for this column
+				}
+				ndv = override
 			}
 			stats.NdvMap[col.Name] = ndv
 			stats.MinValMap[col.Name], stats.MaxValMap[col.Name] = 1, ndv
@@ -411,4 +423,32 @@ func TestLocalRuntimeFilterDomainsPerStep(t *testing.T) {
 func withDomains(q *planpb.Query, domains []*planpb.LocalRuntimeFilterDomain) *planpb.Query {
 	q.LocalRuntimeFilterDomains = domains
 	return q
+}
+
+// A join-build domain is sized for the build rows join ordering estimated
+// when the final estimate is lower, and that size survives the derivation
+// after folding and a deep copy.
+func TestJoinBuildDomainKeepsCapacityRows(t *testing.T) {
+	q := joinDomainTestQuery(planpb.Node_INNER, false)
+	ndv := func(*planpb.Node, string) float64 { return 100000 }
+	builder := &QueryBuilder{qry: q}
+	builder.recordCapacityRows(2)
+	require.Equal(t, 1000.0, builder.capacityRows[q.Nodes[1]])
+
+	planned := LocalRuntimeFilterDomains(q, ndv)
+	require.Len(t, planned, 1)
+	builder.sizeJoinBuildDomains(planned)
+	require.Zero(t, planned[0].BuildRows, "no capacity above the hashmap size")
+
+	builder.capacityRows[q.Nodes[1]] = 4000
+	builder.sizeJoinBuildDomains(planned)
+	require.Equal(t, 4000.0, planned[0].BuildRows)
+
+	derived := keepBuildRows(LocalRuntimeFilterDomains(q, ndv), planned)
+	require.Equal(t, 4000.0, derived[0].BuildRows, "folding derives the domain again")
+	q.LocalRuntimeFilterDomains = derived
+	require.Equal(t, 4000.0, DeepCopyQuery(q).LocalRuntimeFilterDomains[0].BuildRows)
+	remapLocalRuntimeFilterDomains(q, slices.Clone(q.Nodes))
+	require.Len(t, q.LocalRuntimeFilterDomains, 1)
+	require.Equal(t, 4000.0, q.LocalRuntimeFilterDomains[0].BuildRows, "renumbering keeps it")
 }

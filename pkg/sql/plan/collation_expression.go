@@ -650,6 +650,11 @@ func setExpressionCollation(ctx context.Context, name string, args []*Expr, typ 
 		return nil
 	}
 	if name == "binary" {
+		if function.LegacyBinaryForTableDump(ctx) && function.V42TableDumpBinding(ctx) {
+			// Only the v4.2 tree predates this coercibility provenance. Pre-PR
+			// main overload 0 and fresh SQL retain the current implicit rank.
+			return nil
+		}
 		// BINARY is a cast operator, so its result keeps MySQL's IMPLICIT
 		// coercibility (2) rather than inheriting an argument's text collation
 		// or falling to the default rank: either would let a case-insensitive

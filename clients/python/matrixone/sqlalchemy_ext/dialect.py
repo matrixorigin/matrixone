@@ -18,6 +18,7 @@ MatrixOne SQLAlchemy dialect support.
 
 import sqlalchemy
 from sqlalchemy import event
+from sqlalchemy.dialects.mysql.reflection import MySQLTableDefinitionParser
 import re
 
 from sqlalchemy.sql.elements import ClauseElement
@@ -30,6 +31,7 @@ from sqlalchemy.dialects.mysql.base import (
 
 from .vector_type import VectorType, VectorPrecision
 from .._local_infile import _physical_driver
+from .._sql_literals import INDEX_COLUMNS, index_columns, split_table_ddl
 
 
 class _Vecf32Type(VectorType):
@@ -76,20 +78,154 @@ class _Vecuint8Type(VectorType):
         super().__init__(dimension=dimension, precision='uint8')
 
 
-# Extend MySQL's ischema_names with MatrixOne-specific types
-_mo_ischema_names = mysql_ischema_names.copy()
-_mo_ischema_names["vecf32"] = _Vecf32Type
-_mo_ischema_names["vecf64"] = _Vecf64Type
-_mo_ischema_names["vecf16"] = _Vecf16Type
-_mo_ischema_names["vecf8"] = _Vecf8Type
-_mo_ischema_names["vecf4"] = _Vecf4Type
-_mo_ischema_names["vecbf16"] = _Vecbf16Type
-_mo_ischema_names["vecint8"] = _Vecint8Type
-_mo_ischema_names["vecuint8"] = _Vecuint8Type
+# Reflection and search metadata must recognize the same server types.
+_VECTOR_TYPES = {
+    'vecf32': _Vecf32Type,
+    'vecf64': _Vecf64Type,
+    'vecf16': _Vecf16Type,
+    'vecf8': _Vecf8Type,
+    'vecf4': _Vecf4Type,
+    'vecbf16': _Vecbf16Type,
+    'vecint8': _Vecint8Type,
+    'vecuint8': _Vecuint8Type,
+}
+_VECTOR_DECLARATION = re.compile(r'(vec\w+)(?:\s*\(\s*([0-9]+)\s*\))?(?=\s|$)', re.I)
+
+
+def parse_vector_type(declaration):
+    """Read the leading type from DESCRIBE or a SHOW CREATE column definition."""
+    match = _VECTOR_DECLARATION.match(declaration.lstrip())
+    if match:
+        factory = _VECTOR_TYPES.get(match[1].lower())
+        if factory is not None:
+            return factory(int(match[2]) if match[2] else None)
+    return None
+
+
+_mo_ischema_names = {**mysql_ischema_names, **_VECTOR_TYPES}
 _mo_ischema_names["bool"] = mysql_ischema_names["boolean"]
 # Older servers emit uppercase types when describing views. Keep MySQL's
 # global registry untouched while accepting both server spellings.
 _mo_ischema_names.update({name.upper(): value for name, value in tuple(_mo_ischema_names.items())})
+
+
+class _MatrixOneTableDefinitionParser(MySQLTableDefinitionParser):
+    """Handle MatrixOne's SHOW CREATE extensions before MySQL reflection."""
+
+    def _parse_column(self, line, state):
+        # MySQL strips doubled quotes but leaves MatrixOne's escaped slashes.
+        if '\\\\' in line:
+            match = self._re_column.match(line)
+            if match and match['coltype'].lower() in ('enum', 'set') and match['arg']:
+                start, end = match.span('arg')
+                line = line[:start] + match['arg'].replace('\\\\', '\\') + line[end:]
+        before = len(state.columns)
+        super()._parse_column(line, state)
+        if len(state.columns) > before:
+            column = state.columns[-1]
+            column['name'] = self.preparer._unescape_identifier(column['name'])
+
+    def _parse_keyexprs(self, identifiers):
+        # The MySQL parser leaves doubled identifier quotes in columns and keys.
+        return [
+            (self.preparer._unescape_identifier(name), length, modifiers)
+            for name, length, modifiers in super()._parse_keyexprs(identifiers)
+        ]
+
+    def parse(self, show_create, charset):
+        # Only top-level commas separate definitions. In particular the MySQL
+        # line parser must never see continuation lines from a column comment.
+        header, definitions, suffix = split_table_ddl(show_create)
+        state = super().parse(header, charset)
+        # Table options can also contain quoted newlines. Only dispatch
+        # partition clauses outside those strings to the MySQL parser.
+        lines = re.finditer(r"""(?:'[^']*'|"[^"]*"|`[^`]*`|[^'"`\r\n])+""", suffix)
+        options = next(lines)[0]
+        if options.startswith(') '):
+            self._parse_table_options(options, state)
+        for line in lines:
+            if 'PARTITION' in line[0] and hasattr(self, '_parse_partition_options'):
+                self._parse_partition_options(line[0], state)
+        constraints = {'key': state.keys, 'fk_constraint': state.fk_constraints, 'ck_constraint': state.ck_constraints}
+        for definition in definitions:
+            line = '  ' + definition
+            if definition.startswith(self.preparer.initial_quote):
+                self._parse_column(line, state)
+                continue
+            kind, spec = self._parse_constraints(line)
+            if kind in constraints:
+                constraints[kind].append(spec)
+            elif definition:
+                sqlalchemy.util.warn(f'Unknown schema content: {definition!r}')
+        return state
+
+    def _parse_constraints(self, line):
+        match = re.fullmatch(
+            r'\s*(?:KEY\s+(?P<vector>`(?:``|[^`])+`)\s+USING\s+(?P<algo>ivfflat|hnsw)'
+            rf'|FULLTEXT\s+(?P<text>`(?:``|[^`])+`))\s*\(\s*(?P<columns>{INDEX_COLUMNS})\s*\)'
+            r'\s*(?P<options>.*?)\s*,?\s*',
+            line,
+            re.I | re.S,
+        )
+        if not match:
+            kind, spec = super()._parse_constraints(line)
+            if kind == 'key':
+                if spec['name'] is not None:
+                    spec['name'] = self.preparer._unescape_identifier(spec['name'])
+                if spec.get('comment') is not None:
+                    spec['comment'] = spec['comment'][1:-1].replace("''", "'")
+            return kind, spec
+        name = match['vector'] or match['text']
+        spec = dict(
+            name=name[1:-1].replace('``', '`'),
+            columns=[(column, None, '') for column in index_columns(match['columns'])],
+            type=None if match['algo'] else 'FULLTEXT',
+            parser=None,
+        )
+        options = match['options']
+        if match['algo']:
+            from .._vector_options import vector_options
+
+            algorithm = match['algo'].lower()
+            spec['vector'] = dict(index_type=algorithm, **vector_options(options, algorithm))
+        else:
+            spec['parser'], spec['fulltext'] = self._fulltext_options(options)
+        return 'key', spec
+
+    def _fulltext_options(self, options):
+        # SHOW CREATE emits options in canonical order. Consume the entire
+        # suffix so words inside COMMENT can never become index options.
+        match = re.fullmatch(
+            rf'(?:INCLUDE\s*\(\s*(?P<include>{INDEX_COLUMNS})\s*\)\s*)?'
+            r"(?:WITH\s+PARSER\s+(?P<quote>['`]?)(?P<parser>\w+)(?P=quote)(?=\s|$)\s*)?"
+            r'(?:(?P<async>ASYNC)\b\s*)?(?:(?P<invisible>INVISIBLE)\b\s*)?'
+            r"(?:COMMENT\s+'(?P<comment>(?:''|[^'])*)')?",
+            options,
+            re.I,
+        )
+        if not match:
+            raise ValueError('Unsupported FULLTEXT index options')
+        extra = {flag: True for flag in ('async', 'invisible') if match[flag]}
+        if match['include']:
+            extra['include'] = tuple(index_columns(match['include']))
+        if match['comment'] is not None:
+            extra['comment'] = match['comment'].replace("''", "'")
+        return match['parser'], extra
+
+
+def _decode_index_comment(comment, server_version, backslash_escapes):
+    """Undo SHOW CREATE formatting after the quoted literal has been parsed."""
+    from ..version import VersionInfo, VersionManager
+
+    versions = VersionManager()
+    version = versions._parse_matrixone_version(server_version)
+    if version and versions.parse_version(version) <= VersionInfo(4, 2, 9):
+        # Released formatStr doubles backticks but leaves backslashes raw.
+        return comment.replace('``', '`')
+    if not backslash_escapes:
+        return comment
+    escapes = {'n': '\n', 'r': '\r', '0': '\0', '\\': '\\'}
+    return re.sub(r'\\([nr0\\])', lambda m: escapes[m[1]], comment)
 
 
 class MatrixOneDialect(MySQLDialect):
@@ -161,6 +297,45 @@ class MatrixOneDialect(MySQLDialect):
     # MatrixOne supports MySQL-compatible syntax
     supports_statement_cache = True
 
+    construct_arguments = [
+        (cls, dict(options, vector=None, fulltext=None, comment=None) if cls is sqlalchemy.Index else options)
+        for cls, options in MySQLDialect.construct_arguments
+    ]
+
+    @sqlalchemy.util.memoized_property
+    def _tabledef_parser(self):
+        return _MatrixOneTableDefinitionParser(self, self.identifier_preparer)
+
+    def get_indexes(self, connection, table_name, schema=None, **kw):
+        kw.setdefault("info_cache", {})
+        state = self._parsed_state_or_create(connection, table_name, schema, **kw)
+        keys = {key['name']: key for key in state.keys}
+        indexes = super().get_indexes(connection, table_name, schema, **kw)
+        for index in indexes:
+            # Older MySQL DDL compilers read the parser under mysql even
+            # when reflection and prefix compilation use the dialect name.
+            options = index.get('dialect_options', {})
+            if 'matrixone_with_parser' in options:
+                options['mysql_with_parser'] = options['matrixone_with_parser']
+            key = keys.get(index['name'], {})
+            # Never mutate the cached parser state. All index kinds use the
+            # same SHOW CREATE quoting and the same compiler for COMMENT.
+            comment = key.get('comment')
+            for kind in ('vector', 'fulltext'):
+                if key.get(kind):
+                    details = key[kind].copy()
+                    comment = details.pop('comment', None)
+                    if details:
+                        index.setdefault('dialect_options', {})['matrixone_' + kind] = details
+            if comment is not None:
+                if '\\' in comment or '``' in comment:
+                    driver = _physical_driver(connection.connection)
+                    comment = _decode_index_comment(
+                        comment, getattr(driver, 'server_version', ''), self._backslash_escapes
+                    )
+                index.setdefault('dialect_options', {})['matrixone_comment'] = comment
+        return indexes
+
     def get_table_names(self, connection, schema=None, **kw):
         """Get table names from MatrixOne database."""
         # MatrixOne doesn't use schemas, use current database if schema is None
@@ -196,12 +371,7 @@ class MatrixOneDialect(MySQLDialect):
         # Process vector columns (case-insensitive)
         for column in columns:
             if isinstance(column["type"], str):
-                type_str_lower = column["type"].lower()
-                if type_str_lower.startswith("vecf32"):
-                    column["type"] = self._create_vector_type("f32", column["type"])
-                elif type_str_lower.startswith("vecf64"):
-                    column["type"] = self._create_vector_type("f64", column["type"])
-
+                column["type"] = parse_vector_type(column["type"]) or column["type"]
         return columns
 
     def _describe_table(self, connection, table, charset=None, full_name=None):
@@ -222,36 +392,6 @@ class MatrixOneDialect(MySQLDialect):
                 spelling = 'date'
             normalized.append(tuple(row[:1]) + (spelling,) + tuple(row[2:]))
         return normalized
-
-    def _create_vector_type(self, precision: str, type_str: str):
-        """Create appropriate vector type from string."""
-        # Extract dimension from vecf32(128), VECF32(128), vecf64(256), etc.
-        # Handle case-insensitive matching
-        import re
-
-        from .vector_type import VectorType
-
-        # Clean the input string and make it lowercase for pattern matching
-        clean_type_str = type_str.strip().lower()
-
-        # Build pattern dynamically to avoid f-string issues
-        if precision == "f32":
-            pattern = r"vecf32\((\d+)\)"
-        elif precision == "f64":
-            pattern = r"vecf64\((\d+)\)"
-        else:
-            pattern = rf"vecf{precision}\((\d+)\)"
-
-        match = re.search(pattern, clean_type_str)
-
-        if match:
-            try:
-                dimension = int(match.group(1))
-                return VectorType(dimension=dimension, precision=precision)
-            except ValueError:
-                pass
-
-        return VectorType(precision=precision)
 
     def type_descriptor(self, type_):
         """Handle MatrixOne specific types."""
@@ -307,7 +447,13 @@ class MatrixOneCompiler(MySQLDialect.statement_compiler):
 
 
 class MatrixOneTypeCompiler(MySQLTypeCompiler):
-    """Inherit scalar fidelity; specialize only MatrixOne vector types."""
+    """Compile MatrixOne types consistently across supported SQLAlchemy versions."""
+
+    def _visit_enumerated_values(self, name, type_, enumerated_values):
+        # Older MySQL type compilers omit backslash escaping in ENUM and SET.
+        compiler = self.dialect.statement_compiler(self.dialect, None)
+        values = (compiler.render_literal_value(value, sqlalchemy.String()) for value in enumerated_values)
+        return self._extend_string(type_, {}, f"{name}({','.join(values)})")
 
     def visit_VECTOR(self, type_, **kw):
         return type_.get_col_spec() if hasattr(type_, 'get_col_spec') else 'VECTOR'
@@ -315,6 +461,38 @@ class MatrixOneTypeCompiler(MySQLTypeCompiler):
 
 class MatrixOneDDLCompiler(MySQLDDLCompiler):
     """Render implicit AUTO_INCREMENT only for the type this dialect sees."""
+
+    def visit_create_index(self, create, **kw):
+        index = create.element
+        vector = index.kwargs.get('matrixone_vector')
+        if vector:
+            from .vector_index import VectorIndex, _compile_vector_index
+            from .._vector_options import pop_tuning_sql
+
+            (column,) = index.columns
+            options = dict(vector)
+            quantization = options.pop('quantization', None)
+            extra = {key: options.pop(key) for key in ('include', 'comment') if key in options}
+            tuning = pop_tuning_sql(options)
+            spec = VectorIndex(index.name, column.name, **options)
+            spec.table = index.table
+            ddl = _compile_vector_index(spec, self, getattr(create, 'if_not_exists', False))
+            ddl += tuning
+            if quantization is not None:
+                ddl += ' QUANTIZATION ' + self.sql_compiler.render_literal_value(quantization, sqlalchemy.String())
+        else:
+            ddl = super().visit_create_index(create, **kw)
+            extra = index.kwargs.get('matrixone_fulltext') or {}
+        if extra.get('include'):
+            ddl += ' INCLUDE (' + ', '.join(self.preparer.quote_identifier(name) for name in extra['include']) + ')'
+        if extra.get('async'):
+            ddl += ' ASYNC'
+        if extra.get('invisible'):
+            ddl += ' INVISIBLE'
+        comment = extra.get('comment', index.kwargs.get('matrixone_comment'))
+        if comment is not None:
+            ddl += ' COMMENT ' + self.sql_compiler.render_literal_value(comment, sqlalchemy.String())
+        return ddl
 
     def get_column_specification(self, column, **kw):
         specification = super().get_column_specification(column, **kw)
@@ -393,6 +571,7 @@ def adapt_engine_dialect(engine):
             'ddl_compiler': MatrixOneDDLCompiler,
         },
     )
+    dialect.__dict__.pop("_tabledef_parser", None)
     dialect.ischema_names = dict(dialect.ischema_names, **_mo_ischema_names)
     compiler = MatrixOneTypeCompiler(dialect)
     dialect.type_compiler = compiler

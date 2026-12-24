@@ -124,6 +124,7 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 		})
 	}
 	hashJoin.siblingLookup = lookupProbeState{eligible: strictIntLookup(hashJoin)}
+	hashJoin.initPayloadProbe()
 	if hashJoin.AsofBuildLeft && hashJoin.recursiveProbe {
 		return moerr.NewInternalError(proc.Ctx,
 			"ASOF build-left does not support a recursive probe")
@@ -378,6 +379,10 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 
 			startRow := ctr.lastIdx
+			hashJoin.siblingLookup.inputRows = ctr.leftBat.RowCount() - startRow
+			if hashJoin.siblingLookup.borrow != nil {
+				hashJoin.siblingLookup.borrow.siblingLookup.payload.saved = 0
+			}
 
 			if ctr.mp == nil {
 				err = ctr.emptyProbe(hashJoin, proc, &result)
@@ -397,6 +402,9 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 
+			if hashJoin.siblingLookup.payload != nil && result.Batch != nil {
+				hashJoin.observePayload(result.Batch.RowCount(), startRow == 0 && ctr.leftBat == nil)
+			}
 			if ctr.lastIdx == startRow && ctr.leftBat != nil &&
 				(result.Batch == nil || result.Batch.IsEmpty()) {
 				return result, moerr.NewInternalErrorNoCtx("hash join hanging")
@@ -548,6 +556,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeTrackBuildMatches = hashJoin.EmitUnmatchedBuild()
 	ctr.probeSingle = hashJoin.IsSingle()
 	ctr.probeLeftSingle = hashJoin.IsLeftSingle()
+	ctr.probeLeftUnique = leftUniqueJoin(hashJoin)
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
@@ -647,7 +656,12 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 func (hashJoin *HashJoin) getInputBatch(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	if hashJoin.ctr.spillEngine == nil {
-		if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
+		if hashJoin.siblingLookup.payload != nil && hashJoin.siblingLookup.payload.active && hashJoin.ctr.mp != nil && hashJoin.ctr.itr != nil && hashJoin.ctr.leftBat == nil && !hashJoin.ctr.skipProbe {
+			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && child.siblingLookup.borrow == nil && !child.recursiveProbe {
+				child.siblingLookup.borrow = hashJoin
+				defer func() { child.siblingLookup.borrow = nil }()
+			}
+		} else if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
 			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && hashJoin.lendLookup(child) {
 				defer func() { child.siblingLookup.parent = nil }()
 			}
@@ -826,6 +840,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
 	batchMembership := hashJoin.ProbesBuildKeyOnly()
+	// A call with only a few probe rows left keeps the row path: the batch
+	// path's fixed cost per call would not pay off.
+	batchLeftUnique := ctr.probeLeftUnique && ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
+		len(areas) == 0 && !batchMembership && leftRowCnt-ctr.lastIdx >= leftUniqueGatherRows
+	ctr.leftUniqueFirst, ctr.leftUniqueRows = ctr.lastIdx, 0
+	// One test per row on the row path, as before the LEFT join path: the
+	// three chunk paths exclude one another.
+	batchChunks := batchUnique || batchMembership || batchLeftUnique
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -851,6 +873,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				}
 				if !filtered {
 					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, hashBatch, ctr.eqCondVecs)
+					if err == nil && hashJoin.siblingLookup.borrow != nil {
+						hashJoin.prunePayload(ctr.lastIdx, hashBatch)
+					}
 				}
 				if err != nil {
 					return err
@@ -858,6 +883,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.vsIdx = 0
 				ctr.probeState = psBatchRow
 			} else {
+				if batchLeftUnique {
+					if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+						return err
+					}
+				}
 				ctr.resBat.AddRowCount(resRowCnt)
 				result.Batch = ctr.resBat
 				ctr.lastIdx = 0
@@ -874,7 +904,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.probeState = psNextBatch
 				continue
 			}
-			if batchUnique || batchMembership {
+			if batchChunks {
 				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
 				if len(areas) > 0 {
 					count, full = ctr.fitFindOutput(hashJoin, areas, count, resRowCnt, batchMembership)
@@ -882,11 +912,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				if count == 0 {
 					break
 				}
-				var matched int
+				matched := count
 				var err error
-				if batchMembership {
+				switch {
+				case batchLeftUnique:
+					err = ctr.appendLeftUniqueChunk(hashJoin, resMP, count)
+				case batchMembership:
 					matched, err = ctr.appendMembershipMatches(hashJoin, proc, count)
-				} else {
+				default:
 					matched, err = ctr.appendUniqueMatches(hashJoin, proc, count)
 				}
 				if err != nil {
@@ -1154,6 +1187,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			} else {
 				ctr.probeState = psNextBatch
 			}
+		}
+	}
+	if batchLeftUnique {
+		if err := ctr.finishLeftUniqueBatch(hashJoin, resMP); err != nil {
+			return err
 		}
 	}
 	ctr.resBat.AddRowCount(resRowCnt)
@@ -2197,4 +2235,32 @@ func (hashJoin *HashJoin) resetResultBat(proc *process.Process) error {
 		}
 	}
 	return nil
+}
+
+// SetMayHoldRows implements vm.RowHolder. An inner join on keys alone returns the
+// matches of each probe row in the order of these rows, and it reads them all or, if
+// the build side is empty, none. Its own batches would be large with wide columns of the
+// build side, or with those of another join below.
+func (hashJoin *HashJoin) SetMayHoldRows(allowed bool) {
+	vm.SetChildMayHoldRows(hashJoin, 0, allowed && hashJoin.IsInner() && hashJoin.NonEqCond == nil &&
+		len(hashJoin.EqConds) > 0 && fixedColumns(hashJoin.EqConds[0]) && colexec.NarrowRows(hashJoin.RightTypes) &&
+		!joinBelow(hashJoin))
+}
+
+// joinBelow reports whether the rows of op come from another hash join of its pipeline.
+func joinBelow(op vm.Operator) bool {
+	for op.GetOperatorBase().NumChildren() > 0 {
+		op = op.GetOperatorBase().GetChildren(0)
+		if _, ok := op.(*HashJoin); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// fixedColumns reports whether the keys are plain columns of a fixed width.
+func fixedColumns(keys []*plan.Expr) bool {
+	return colexec.PlainColumns(keys) && !slices.ContainsFunc(keys, func(key *plan.Expr) bool {
+		return types.T(key.Typ.Id).ToType().IsVarlen()
+	})
 }

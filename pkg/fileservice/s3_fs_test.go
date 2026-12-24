@@ -2226,6 +2226,18 @@ func TestS3FSRangeFollowerDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 		t.Fatal("async range finalizer did not start")
 	}
 
+	// The leader can return before its buffered download is retired.
+	// A follower arriving then may legitimately join that download. Wait
+	// for retirement while keeping disk publication blocked so this case
+	// specifically exercises a new GET during finalization.
+	objects := &fs.diskCache.prefetchObjects
+	key := fs.diskCache.objectKey("foo/bar")
+	require.Eventually(t, func() bool {
+		objects.mu.Lock()
+		defer objects.mu.Unlock()
+		return len(objects.m[key]) == 0
+	}, diskCacheLifecycleTestTimeout, time.Millisecond)
+
 	follower := newVector()
 	defer follower.Release()
 	followerDone := make(chan error, 1)

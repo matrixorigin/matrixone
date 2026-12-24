@@ -1,5 +1,8 @@
 -- account
 drop account if exists acc01;
+-- Restore the pre-account cluster to retain a legacy sys-owned recovery source.
+drop snapshot if exists before_inherit;
+create snapshot before_inherit for cluster;
 create account acc01 admin_name = 'test_account' identified by '111';
 drop pitr if exists pitr01;
 create pitr pitr01 for account acc01 range 1 'h';
@@ -7,7 +10,8 @@ create pitr pitr01 for account acc01 range 1 'h';
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';
 -- @ignore:0,1
 select account_id, account_name from mo_catalog.mo_account where account_name = 'acc01';
-drop account if exists acc01;
+restore cluster{snapshot='before_inherit'};
+drop snapshot before_inherit;
 create account acc01 admin_name = 'test_account' identified by '111';
 -- @ignore:0,2,3,4,6,7,10
 select `pitr_id`, `pitr_name`, `create_account`, `create_time`, `modified_time`, `level`, `account_id`, `account_name`, `database_name`, `table_name`, `obj_id`, `pitr_length`, `pitr_unit` from mo_catalog.mo_pitr Where pitr_name != 'sys_mo_catalog_pitr';

@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -150,6 +151,7 @@ type Source struct {
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
 	allowReplayFilter  bool
+	markKeyRuns        bool // the scan has a GroupHaving
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.
@@ -247,6 +249,12 @@ type Scope struct {
 	// roleRuleRenameAdmissionChecked certifies that a complete RENAME TABLE
 	// batch passed admission before any child rename mutates catalog state.
 	roleRuleRenameAdmissionChecked bool
+	// renamedEvolvedTarget records an evolved table renamed by alterTableInplace
+	// so doAlterTable / RenameTable verifies I1 after all D/T/physical locks.
+	renamedEvolvedTarget *SchemaEvolutionTarget
+	// renamedEvolvedBatch collects evolved targets across a multi-table
+	// RENAME TABLE statement so A is acquired once after all child renames.
+	renamedEvolvedBatch *[]SchemaEvolutionTarget
 
 	// resourceExecutedLocally distinguishes a planned remote scope that fell
 	// back to MergeRun from a scope that was actually dispatched. It is
@@ -499,6 +507,13 @@ type Compile struct {
 
 	// ncpu set as system.GoRoutines() while NewCompile, instead of global static value.
 	ncpu int
+	// queryNCPU is an execution-local budget. ncpu remains the immutable
+	// physical CN capacity used for placement and identity metadata.
+	queryNCPU           int32
+	adaptiveMarker      *moruntime.QueryConcurrencyMarker
+	dopReleased         atomic.Bool
+	adaptiveWrappedCtx  context.Context
+	adaptivePreviousTop context.Context
 
 	adjustTableExtraFunc     func(*api.SchemaExtra) error
 	disableDropAutoIncrement bool

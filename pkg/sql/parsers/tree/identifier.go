@@ -48,12 +48,16 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
 	if ctx.quoteIdentifier {
-		ctx.WriteByte('`')
-		ctx.WriteString(strings.ReplaceAll(string(identifier), "`", "``"))
-		ctx.WriteByte('`')
+		ctx.writeQuotedIdentifier(string(identifier))
 		return
 	}
 	ctx.WriteString(string(identifier))
+}
+
+func (ctx *FmtCtx) writeQuotedIdentifier(name string) {
+	ctx.WriteByte('`')
+	ctx.WriteString(strings.ReplaceAll(name, "`", "``"))
+	ctx.WriteByte('`')
 }
 
 type ColumnItem struct {
