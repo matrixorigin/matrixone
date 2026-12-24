@@ -136,7 +136,7 @@ SQL parser error: You have an error in your SQL syntax; check the manual that co
 create account bbb ADMIN_NAME '' IDENTIFIED BY '123456';
 internal error: the name "" is invalid
 create account `` ADMIN_NAME 'admin' IDENTIFIED BY '123456';
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 16 near " `` ADMIN_NAME 'admin' IDENTIFIED BY '123456';";
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 16 near "'******'";
 create account aaa ADMIN_NAME 'admin' IDENTIFIED BY '';
 internal error: password is empty string
 create account test:account ADMIN_NAME 'admin' IDENTIFIED BY '123456';
