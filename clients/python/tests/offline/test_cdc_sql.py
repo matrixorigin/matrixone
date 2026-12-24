@@ -616,3 +616,38 @@ class TestAsyncCDCManagerSQLGeneration:
         assert tasks[0].err_msg == "error"
         assert tasks[0].no_full is None
         assert [(mark.database, mark.table) for mark in watermarks] == [("db", "table")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("task_id,mark_id,mark_name,age_hours,expected_late", [
+    ("old", "new", "sales", 2, False),
+    ("new", "old", "sales", 2, False),
+    ("same", "same", "sales", 2, True),
+    ("same", "same", "sales", 0, False),
+    ("same", "same", "other", 2, False),
+])
+async def test_late_watermarks_match_task_identity(
+    asynchronous, task_id, mark_id, mark_name, age_hours, expected_late
+):
+    task = CDCTaskInfo(
+        task_id=task_id, task_name="sales", source_uri=None, sink_uri=None,
+        sink_type=None, table_mapping=None, state="running", checkpoint=None,
+        err_msg=None, created_time=None,
+    )
+    mark = CDCWatermarkInfo(
+        task_id=mark_id, task_name=mark_name, database="db", table="events",
+        watermark=(datetime.datetime.now(datetime.timezone.utc) -
+                   datetime.timedelta(hours=age_hours)).isoformat(), err_msg=None,
+    )
+    if asynchronous:
+        manager = AsyncCDCManager(AsyncMock())
+        manager.list = AsyncMock(return_value=[task])
+        manager.list_watermarks = AsyncMock(return_value=[mark])
+        result = await manager.list_late_table_watermarks(default_threshold=datetime.timedelta(hours=1))
+    else:
+        manager = CDCManager(Mock())
+        manager.list = Mock(return_value=[task])
+        manager.list_watermarks = Mock(return_value=[mark])
+        result = manager.list_late_table_watermarks(default_threshold=datetime.timedelta(hours=1))
+    assert result == ([mark] if expected_late else [])

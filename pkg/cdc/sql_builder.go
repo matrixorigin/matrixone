@@ -363,7 +363,8 @@ const (
 		"AND pk." + catalog.SystemColAttr_DBID + " = tbl." + catalog.SystemRelAttr_DBID + " " +
 		"AND pk." + catalog.SystemColAttr_RelID + " = tbl." + catalog.SystemRelAttr_ID + " " +
 		"AND pk." + catalog.SystemColAttr_ConstraintType + " = 'p' " +
-		"AND pk." + catalog.SystemColAttr_Name + " <> '" + catalog.FakePrimaryKeyColName + "') AS has_user_pk " +
+		"AND pk." + catalog.SystemColAttr_Name + " <> '" + catalog.FakePrimaryKeyColName + "') AS has_user_pk, " +
+		" tbl." + catalog.SystemRelAttr_ExtraInfo + " " +
 		"FROM `mo_catalog`.`mo_tables` tbl " +
 		"WHERE " +
 		" tbl.account_id IN (%s) " +
@@ -590,6 +591,8 @@ var CDCSQLTemplates = [CDCSqlTemplateCount]struct {
 			"rel_createsql",
 			"account_id",
 			"constraint",
+			"has_user_pk",
+			"extra_info",
 		},
 	},
 	CDCGetWatermarkWhereSqlTemplate_Idx: {
