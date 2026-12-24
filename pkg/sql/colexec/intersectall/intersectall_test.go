@@ -146,3 +146,44 @@ func setProcForTest(proc *process.Process, intersetAll *IntersectAll) {
 	intersetAll.AppendChild(leftChild)
 	intersetAll.AppendChild(rightChild)
 }
+
+func TestExceptAllAcrossBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op := newIntersectAllTestCase(proc).arg
+	op.Except = true
+	makeBatch := func(values ...int64) *batch.Batch {
+		return testutil.NewBatchWithVectors([]*vector.Vector{
+			testutil.NewVector(len(values), types.T_int64.ToType(), proc.Mp(), false, values),
+		}, nil)
+	}
+	for run := 0; run < 2; run++ {
+		op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			makeBatch(1, 1), makeBatch(1, 2, 2, 3, 4),
+		}))
+		op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			makeBatch(1, 3), makeBatch(1, 3),
+		}))
+		require.NoError(t, op.Prepare(proc))
+		var got []int64
+		for {
+			result, err := vm.Exec(op, proc)
+			require.NoError(t, err)
+			if result.Batch == nil {
+				break
+			}
+			if !result.Batch.IsEmpty() {
+				got = append(got, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0])...)
+			}
+		}
+		require.Equal(t, []int64{1, 2, 2, 4}, got)
+		for _, child := range op.Children {
+			child.Reset(proc, false, nil)
+			child.Free(proc, false, nil)
+		}
+		op.Children = nil
+		op.Reset(proc, false, nil)
+	}
+	op.Free(proc, false, nil)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}

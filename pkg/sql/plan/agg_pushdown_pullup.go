@@ -599,17 +599,40 @@ func addAnyValueForNonPKInPlan(nodeID int32, exceptID int32, cols []*plan.Expr_C
 	}
 }
 
+// A selective join can discard a whole group. Both evaluating each input
+// and accumulating it must be safe to skip. Even direct columns can raise
+// errors in JSON_OBJECTAGG (NULL keys) or SUM/AVG (decimal overflow).
+func aggPullupAggregatesSafe(agg *plan.Node) bool {
+	direct := func(arg *plan.Expr) bool {
+		return arg.GetCol() != nil || arg.GetLit() != nil
+	}
+	for _, expr := range agg.AggList {
+		if aggregateHasSafeInputs(expr, direct) {
+			continue
+		}
+		// Reuse the one-scan accumulator bound, not a row-count estimate.
+		if !sumPushdownSafe(expr) || !direct(sumPushdownInput(expr)) {
+			return false
+		}
+	}
+	return true
+}
+
 func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, builder *QueryBuilder) bool {
 	//rightcol must be primary key of right table
 	// or we  add rowid in group by, implement this in the future
 	pkNames := rightScan.TableDef.Pkey.Names
 
-	if len(join.OnList) != len(pkNames) || len(join.OnList) != len(agg.GroupBy) || !builder.IsEquiJoin(join) {
+	if len(join.OnList) != len(pkNames) || len(join.OnList) != len(agg.GroupBy) {
+		return false
+	}
+	// IsEquiJoin can swap operands in place. Reject unsafe inputs first.
+	if !aggPullupAggregatesSafe(agg) || !builder.IsEquiJoin(join) {
 		return false
 	}
 
 	leftCols := make([]*plan.Expr_Col, len(join.OnList))
-	leftColPos := make([]int32, len(join.OnList))
+	rightColPos := make([]int32, len(join.OnList))
 	rightCols := make([]*plan.Expr_Col, len(join.OnList))
 	groupColsInAgg := make([]*plan.Expr_Col, len(join.OnList))
 
@@ -624,10 +647,12 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 		}
 		leftCols[i] = leftCol
 		rightCols[i] = rightCol
-		leftColPos[i] = leftCol.Col.ColPos
+		rightColPos[i] = rightCol.Col.ColPos
 		groupColsInAgg[i] = groupColInAgg
 	}
-	if !containsAllPKs(leftColPos, rightScan.TableDef) {
+	// Only the scan's join columns prove that each group matches at
+	// most one row. Group output ordinals belong to a different schema.
+	if !containsAllPKs(rightColPos, rightScan.TableDef) {
 		return false
 	}
 

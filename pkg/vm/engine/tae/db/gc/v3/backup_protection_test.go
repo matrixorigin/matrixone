@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -387,4 +388,65 @@ func TestBackupProtectionNoProtectionActive(t *testing.T) {
 	require.True(t, cleaner.checkBackupProtection(ckp1))
 	require.True(t, cleaner.checkBackupProtection(ckp2))
 	require.True(t, cleaner.checkBackupProtection(ckp3))
+}
+
+type pausedBackupDeleteFS struct {
+	fileservice.FileService
+	started, release chan struct{}
+}
+
+func (fs *pausedBackupDeleteFS) Delete(ctx context.Context, paths ...string) error {
+	close(fs.started)
+	<-fs.release
+	return fs.FileService.Delete(ctx, paths...)
+}
+
+func TestBackupProtectionMutationBarrier(t *testing.T) {
+	c := createTestCheckpointCleaner(t)
+	defer c.fs.Close(context.Background())
+	defer mpool.DeleteMPool(c.mp)
+	c.syncProtection = NewSyncProtectionManager()
+	c.options.gcEnabled.Store(true)
+	ts := types.BuildTS(100, 0)
+	fs := &pausedBackupDeleteFS{c.fs, make(chan struct{}), make(chan struct{})}
+	for _, name := range []string{"live", "dropped"} {
+		require.NoError(t, fs.Write(t.Context(), fileservice.IOVector{FilePath: name, Entries: []fileservice.IOEntry{{Size: 1, Data: []byte("x")}}}))
+	}
+	// Pause the old deletion plan after selection but before the file disappears.
+	done := make(chan error, 1)
+	go func() {
+		c.StartMutationTask("gc-process")
+		err := NewDeleter(fs).DeleteMany(t.Context(), c.TaskNameLocked(), []string{"dropped"})
+		c.StopMutationTask()
+		done <- err
+	}()
+	<-fs.started
+	err := c.SetBackupProtection(ts)
+	_, _, active := c.GetBackupProtection()
+	close(fs.release)
+	require.NoError(t, <-done)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
+	require.False(t, active)
+	_, err = fs.StatFile(t.Context(), "dropped")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+	_, err = fs.StatFile(t.Context(), "live")
+	require.NoError(t, err)
+
+	// Retry after the old plan drains. The next GC must see the lease.
+	require.NoError(t, c.SetBackupProtection(ts))
+	require.NoError(t, c.Process(t.Context(), nil))
+	got, active := c.getBackupProtectionSnapshot()
+	require.True(t, active)
+	require.Equal(t, ts, got)
+
+	c.StartMutationTask("gc-process")
+	err = c.SetBackupProtection(types.BuildTS(200, 0))
+	c.StopMutationTask()
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
+	got, _, active = c.GetBackupProtection()
+	require.True(t, active)
+	require.Equal(t, ts, got)
+	c.RemoveBackupProtection()
+	_, _, active = c.GetBackupProtection()
+	require.False(t, active)
 }
