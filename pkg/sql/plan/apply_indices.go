@@ -2476,7 +2476,7 @@ func regularIndexPrefixMetadataUsable(idxDef *IndexDef) bool {
 	for prefixPart := range prefixLengths {
 		matched := false
 		for _, part := range idxDef.Parts {
-			if prefixPart == catalog.ResolveAlias(part) {
+			if !catalog.IsAlias(part) && prefixPart == part {
 				matched = true
 				break
 			}
@@ -2607,9 +2607,29 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
 	originalFilters := node.FilterList
+	// Search prefilters invoke the early planner on copies of the scan.
+	// Their access path must not depend on a generated JSON probe.
+	_, membership := builder.vectorMembershipScans[nodeID]
+	if lateBaseStatsFinalized && !builder.isVectorRowFetchScan(nodeID) && !membership {
+		builder.addGeneratedJSONIndexFilters(node)
+	}
+	if len(node.FilterList) > len(originalFilters) && node.Stats != nil {
+		// The generated key is necessary, not independent of the residual.
+		// Bound the access estimate without multiplying their selectivities.
+		originalStats := node.Stats
+		for _, probe := range node.FilterList[len(originalFilters):] {
+			if sel := probe.Selectivity; finitePositive(sel) && sel < node.Stats.Selectivity {
+				estimate := *node.Stats
+				estimate.Selectivity = sel
+				estimate.Outcnt = min(estimate.Outcnt, estimate.TableCnt*sel)
+				node.Stats = &estimate
+			}
+		}
+		defer func() { node.Stats = originalStats }()
+	}
 	builder.addUniqueIndexOrRangeFilters(node)
 	if len(node.FilterList) != len(originalFilters) {
-		// The synthesized ranges are only for index matching. Keep them out of
+		// The synthesized predicates are only for index matching. Keep them out of
 		// the executable base scan, regardless of which access path wins.
 		defer func() { node.FilterList = originalFilters }()
 	}
@@ -3514,8 +3534,7 @@ func (builder *QueryBuilder) makeIndexLookupPartExpr(idxDef *IndexDef, partPos i
 		return nil, moerr.NewInvalidInputNoCtxf("invalid index part position %d", partPos)
 	}
 
-	partName := catalog.ResolveAlias(idxDef.Parts[partPos])
-	return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+	return builder.makeIndexPartExprFromInputExpr(inputExpr, idxDef.Parts[partPos], prefixLengths)
 }
 
 // lowerIndexComparisonLeaf lowers one proved component comparison into the
@@ -3738,7 +3757,7 @@ func indexOnlyResidualLeadingFilterPositions(idxDef *IndexDef, tableDef *plan.Ta
 
 func indexOnlyResidualLeadingFilterPositionsForPrefix(idxDef *IndexDef, tableDef *plan.TableDef, filterList []*plan.Expr, leadingPos []int32, usesPrefixComparison bool) []int32 {
 	return serializedLookupResidualLeadingFilterPositions(tableDef, filterList, leadingPos, usesPrefixComparison,
-		indexTableStoredKeySerialFunc(idxDef) == "serial_full")
+		indexTableStoresNullComponents(idxDef))
 }
 
 // Both regular indexes and compound primary/cluster keys must retain the SQL
@@ -6048,9 +6067,33 @@ func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Nod
 	return scan
 }
 
+// nameRegularIndexOnlyScan records the source binding independently of the
+// physical column names used by text EXPLAIN and scan consumers.
+func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
+	tag := scan.BindingTags[0]
+	builder.addNameByColRef(tag, scan.TableDef)
+	sourceTag := source.BindingTags[0]
+	if alias, ok := builder.scanTableAliasByTag[sourceTag]; ok {
+		builder.scanTableAliasByTag[tag] = alias
+		return
+	}
+	var tableName string
+	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
+		if binding := ctx.bindingByTag[sourceTag]; binding != nil {
+			tableName = binding.table
+		}
+	}
+	if tableName == "" && len(source.TableDef.Cols) > 0 {
+		tableName = qualifiedColumnTableName(builder.nameByColRef[[2]int32{sourceTag, 0}], source.TableDef.Cols[0].Name)
+	}
+	if tableName != "" {
+		builder.scanTableAliasByTag[tag] = tableName
+	}
+}
+
 // appendRegularIndexOnlyScan publishes an already constructed scan.
 func (builder *QueryBuilder) appendRegularIndexOnlyScan(source, scan *plan.Node) int32 {
-	builder.addNameByColRef(scan.BindingTags[0], scan.TableDef)
+	builder.nameRegularIndexOnlyScan(source, scan)
 	id := builder.appendNode(scan, builder.ctxByNode[source.NodeId])
 	builder.inheritIndexHints(id, source.NodeId)
 	forceScanNodeStatsTP(id, builder)
@@ -6102,6 +6145,7 @@ func (builder *QueryBuilder) trySpatialIndexOnlyScan(idxDef *IndexDef, node *pla
 		newFilterList = append(newFilterList, replaceColumnsForExpr(DeepCopyExpr(filter), spatialColMap))
 	}
 
+	builder.inheritScanTableAlias(node.BindingTags[0], idxTag)
 	idxScanInfo := plan.IndexScanInfo{
 		IsIndexScan:    true,
 		IndexName:      idxDef.IndexName,

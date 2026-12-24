@@ -92,6 +92,13 @@ func TestFilterRetry(t *testing.T) {
 		require.Equal(t, []int{0, 1, 2}, r.Begin(3))
 		require.Equal(t, []int{0, 1}, r.Begin(2))
 	})
+	t.Run("malformed JSON in a row", func(t *testing.T) {
+		var r FilterRetry
+		order := r.Begin(2)
+		err := moerr.NewInvalidJSONTextInParam(proc.Ctx, 1, "json_depth")
+		require.True(t, r.Postpone(proc, 0, err, columns[:2], 0, &failingExecutor{err: err}, rows(2), nil))
+		require.Equal(t, []int{1, 0}, order)
+	})
 	t.Run("two filters fail", func(t *testing.T) {
 		var r FilterRetry
 		order := r.Begin(3)

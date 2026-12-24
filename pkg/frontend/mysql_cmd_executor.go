@@ -1585,10 +1585,13 @@ func doSetVar(
 				// them separately can execute dead CASE branches and loses the
 				// AST-to-plan identity after runtime parameter specialization.
 				var leafIsBin *bool
-				// A scalar subquery result is a computed value. Only a prepared
-				// expression that already reduced to a leaf can carry this flag.
+				// A scalar subquery is a computed value. A leaf or a transparent
+				// SQL UDF argument guard can retain binary provenance.
 				switch preparedItems[index].Value.Expr.(type) {
 				case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V:
+					leafIsBin = &isBin
+				}
+				if plan.IsGuardedLiteralCase(preparedItems[index].Value.GetF()) {
 					leafIsBin = &isBin
 				}
 				value, valueType, evalErr = getExprValueWithPrepareMeta(

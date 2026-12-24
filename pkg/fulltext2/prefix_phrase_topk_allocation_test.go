@@ -20,6 +20,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
 
@@ -102,4 +103,42 @@ func measurePrefixPhrase(t *testing.T, idx *Index, slots []phraseSlot, k, want i
 		}
 	})
 	return result.AllocedBytesPerOp()
+}
+
+func TestDAATPrefixBooleanAllocation(t *testing.T) {
+	q := prefixBoolean(prefixPhraseCases(t)[1].slots)
+	measure := func(docs int, stream bool) int64 {
+		idx := loadedPrefixPhraseCorpus(t, 4, docs, 0)
+		idx.threadsSearch = 4
+		// Keep the output volume constant. The sink applies this bound after
+		// scoring, so every matching row still exercises the positional path.
+		filter := &prefilter{scoreRange: &ScoreRange{HasMax: true, Max: -1}}
+		result := testing.Benchmark(func(b *testing.B) {
+			for b.Loop() {
+				if !stream {
+					got, err := idx.SearchBoolean(q, BM25, 3, nil)
+					if err != nil || len(got) != 3 {
+						b.Fatal(err, len(got))
+					}
+					continue
+				}
+				rows := 0
+				sink := newStreamSink(idx, false, filter, func(o *vectorindex.SearchOutput) error {
+					rows += o.Keys.N
+					PutColumnBuffer(o.Keys)
+					return nil
+				})
+				if err := idx.streamBoolean(q, BM25, filter, sink); err != nil || rows != 0 {
+					b.Fatal(err, rows)
+				}
+			}
+		})
+		return result.AllocedBytesPerOp()
+	}
+	for _, stream := range []bool{false, true} {
+		small, large := measure(512, stream), measure(16384, stream)
+		t.Logf("stream=%t 32x docs: %d -> %d B/op", stream, small, large)
+		// Allow pool variance, but not per-hit slices.
+		require.LessOrEqual(t, large, small+32<<10)
+	}
 }
