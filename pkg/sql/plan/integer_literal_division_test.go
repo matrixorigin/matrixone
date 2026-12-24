@@ -156,6 +156,48 @@ func TestIntegerLiteralDivisionRoundingConsumers(t *testing.T) {
 	}
 }
 
+// A text function must produce the same string in a projection and inside a
+// comparison; only numeric consumers keep the working quotient.
+func TestIntegerLiteralDivisionTextConsumersInComparisons(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"select concat('q=', 1/3) = 'q=0.3333'", true},
+		{"select concat('q=', 1/3) = 'q=0.333333333'", false},
+		{"select concat('q=', -1/3) = 'q=-0.3333'", true},
+		{"select concat('q=', 1/512) = 'q=0.0020'", true},
+		{"select length(concat('', 1/3)) = 6", true},
+		{"select length(concat('', 1/512)) = 6", true},
+		// Numeric controls keep comparison precision.
+		{"select 1/3 = 0.3333", false},
+		{"select -1/3 = -0.333333333", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			ctx := NewMockCompilerContext(true)
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "div_precision_increment" && system && !global {
+					return int64(4), nil
+				}
+				return (&MockCompilerContext{}).ResolveVariable(name, system, global)
+			}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			builder := &QueryBuilder{compCtx: ctx}
+			binder := NewDefaultBinder(t.Context(), builder, NewBindContext(builder, nil), planpb.Type{}, nil)
+			bound, err := binder.BindExpr(expr, 0, false)
+			require.NoError(t, err)
+			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, ctx.GetProcess(), false, true)
+			require.NoError(t, err)
+			lit := folded.GetLit()
+			require.NotNil(t, lit, "expression was not folded: %v", folded)
+			require.Equal(t, tc.want, lit.GetBval())
+		})
+	}
+}
+
 func formatFoldedNumeric(t *testing.T, e *planpb.Expr) string {
 	t.Helper()
 	lit := e.GetLit()

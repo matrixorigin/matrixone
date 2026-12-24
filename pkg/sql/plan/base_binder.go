@@ -3195,8 +3195,11 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 			return result, err
 		}
 	default:
-		// Text and other non-arithmetic consumers must see the displayed value.
-		if b.division.project {
+		// Text and other non-arithmetic consumers must see the displayed value,
+		// in projections and in comparisons alike. Conditional results pass
+		// their selected value through to the comparison.
+		conditional := name == "coalesce" || numericFunctionHasSelectiveContext(name)
+		if b.division.project || (b.division.consume && !conditional) {
 			outer := b.division
 			b.division = divisionContext{}
 			defer func() { b.division = outer }()
