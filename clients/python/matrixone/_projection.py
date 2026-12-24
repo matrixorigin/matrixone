@@ -130,6 +130,41 @@ def _projection_fields(sql, modes):
     return fields
 
 
+def entity_columns(target, inspected):
+    """Include same-table descendant fields without adding another FROM."""
+    mapper = inspected.mapper
+    fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
+    if mapper.polymorphic_on is not None:
+        for child in mapper.self_and_descendants:
+            if child is mapper or child.local_table is not mapper.local_table:
+                continue
+            for prop in child.column_attrs:
+                if prop.key not in fields and isinstance(prop.columns[0], Column):
+                    column = inspected.selectable.corresponding_column(prop.columns[0])
+                    if column is not None:
+                        fields[prop.key] = column
+    return fields
+
+
+def materialize(mapper, keys, row):
+    """Populate buffered ORM state without running application constructors."""
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    values = {key: value for key, value in zip(keys, row) if key is not None}
+    if mapper.polymorphic_on is not None:
+        key = mapper.get_property_by_column(mapper.polymorphic_on).key
+        if key in values:
+            subtype = mapper.polymorphic_map.get(values[key])
+            if subtype is None or not subtype.isa(mapper):
+                raise ValueError(f"Invalid polymorphic identity for {mapper.class_.__name__}")
+            mapper = subtype
+    obj = mapper.class_manager.new_instance()
+    for key, value in values.items():
+        if key in mapper.column_attrs:
+            set_committed_value(obj, key, value)
+    return obj
+
+
 class EntitySlot:
     """One ORM result occupying consecutive columns of the SQL cursor."""
 
@@ -137,7 +172,8 @@ class EntitySlot:
         self.target = target
         self.mapper = inspected.mapper
         self.name = inspected.name if inspected.is_aliased_class else self.mapper.class_.__name__
-        self.keys = tuple(prop.key for prop in self.mapper.column_attrs)
+        self.columns = entity_columns(target, inspected)
+        self.keys = tuple(self.columns)
         self.primary = tuple(
             self.keys.index(self.mapper.get_property_by_column(col).key) for col in self.mapper.primary_key
         )
@@ -157,16 +193,12 @@ class EntitySlot:
                 # Reassignment can leave the expiration marker in place.
                 # Only fill attributes that still have no local value.
                 state = inspect(existing)
-                if not state.expired_attributes:
-                    return existing
-                missing = state.expired_attributes & state.unloaded
+                missing = state.unloaded
                 for i, key in enumerate(self.keys):
-                    if key in missing:
+                    if key in missing and key in state.mapper.column_attrs:
                         set_committed_value(existing, key, row[start + i])
                 return existing
-        obj = self.mapper.class_manager.new_instance()
-        for i, key in enumerate(self.keys):
-            set_committed_value(obj, key, row[start + i])
+        obj = materialize(self.mapper, self.keys, row[start : start + len(self.keys)])
         if session is None:
             return obj
         # Wildcards require the real cursor width before we can locate an
@@ -376,7 +408,7 @@ class Projection:
                 # Repeated entities share the first ORM mapping. Give the
                 # additional physical columns distinct positional identities.
                 for key in entity.keys:
-                    attr = getattr(entity.target, key)
+                    attr = entity.columns[key]
                     columns.append(attr.label(None) if entity.target in seen else attr)
                 seen.add(entity.target)
                 continue

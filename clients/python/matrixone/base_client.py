@@ -21,6 +21,31 @@ from functools import cached_property
 from typing import Any, List, Optional, Tuple
 
 
+def mapped_insert_rows(mapper, rows):
+    """Resolve keys before comparing batch shapes. Never silently overwrite aliases."""
+    from sqlalchemy import Column
+
+    names = {}
+    for prop in mapper.column_attrs:
+        if len(prop.columns) == 1 and isinstance(prop.columns[0], Column):
+            column = prop.columns[0]
+            for key in (prop.key, column.name):
+                if names.setdefault(key, column) is not column:
+                    names[key] = None
+    result = []
+    for row in rows:
+        values = {}
+        for name, value in row.items():
+            column = names.get(name)
+            if column is None or column in values:
+                raise ValueError(f"Unknown, ambiguous or duplicate INSERT column: {name}")
+            values[column] = value
+        if result and values.keys() != result[0].keys():
+            raise ValueError("All INSERT rows must have the same mapped columns")
+        result.append(values)
+    return result
+
+
 def insert_row_values(row, columns, *, allow_missing=False):
     """Align rows by name. Only chained builder values allow implicit NULL."""
     unexpected = set(row) - set(columns)
@@ -180,7 +205,7 @@ class BaseMatrixOneClient:
             from ._query_compilation import compile_expression
 
             mapper = inspect(table_name).mapper
-            values = {mapper.attrs[key].columns[0]: value for key, value in data.items()}
+            values = mapped_insert_rows(mapper, [data])[0]
             return compile_expression(insert(mapper.local_table).values(values))
 
         columns = list(data)
@@ -196,17 +221,14 @@ class BaseMatrixOneClient:
 
         if not data_list:
             return ""
-        columns = list(data_list[0])
         if hasattr(table_name, '__table__'):
             from sqlalchemy import insert, inspect
             from ._query_compilation import compile_expression
 
             mapper = inspect(table_name).mapper
-            rows = [
-                {mapper.attrs[key].columns[0]: value for key, value in zip(columns, values)}
-                for values in (insert_row_values(row, columns) for row in data_list)
-            ]
+            rows = mapped_insert_rows(mapper, data_list)
             return compile_expression(insert(mapper.local_table).values(rows))
+        columns = list(data_list[0])
         values = [
             "(" + ", ".join(sql_literal(value) for value in row) + ")"
             for row in (insert_row_values(record, columns) for record in data_list)

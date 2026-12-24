@@ -15,7 +15,7 @@ from sqlalchemy import inspect, select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement
-from sqlalchemy.sql.selectable import FromClause, SelectBase
+from sqlalchemy.sql.selectable import CTE, FromClause, SelectBase
 from sqlalchemy.sql.compiler import SQLCompiler
 
 from ._sql_literals import substitute_parameters
@@ -171,9 +171,25 @@ def selectable_of(source):
     return source if isinstance(source, FromClause) else None
 
 
+def cte_reference(source):
+    """Give anonymous CTEs one name across separately compiled query fragments."""
+    from sqlalchemy.sql.elements import _anonymous_label
+
+    if not isinstance(source, CTE) or not isinstance(source.name, _anonymous_label):
+        return source
+    scope = _compilation.get()
+    if source not in scope.ctes:
+        scope.ctes[source] = source.alias(f"mo_cte_{len(scope.ctes)}")
+    return scope.ctes[source]
+
+
 def compile_from(source):
     """FROM binds use the same processors and literal owner as expressions."""
+    from ._sql_literals import sql_identifier
+
     selectable = selectable_of(source)
+    if isinstance(selectable, CTE):
+        return sql_identifier(cte_reference(selectable).name)
     return compile_expression(source if selectable is None else selectable, asfrom=True)
 
 
@@ -303,6 +319,10 @@ def compile_expression(
     if target is None and alias and source is not None:
         target = source.alias(alias)
     expression = adapt_expression(expression, source, target)
+    if _bindings is not None and _bindings.ctes:
+        for relation in outer_froms:
+            if isinstance(relation, CTE) and relation in _bindings.ctes:
+                expression = adapt_expression(expression, relation, _bindings.ctes[relation])
     from .sqlalchemy_ext.dialect import MatrixOneDialect
 
     if compiler_dialect is None:
