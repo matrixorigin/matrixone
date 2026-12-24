@@ -650,6 +650,24 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't_inplace_charset' AND COLUMN_
 SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 
 -- @case
+-- @desc: COPY must preserve raw unique key identity in UPDATE and DELETE
+-- @label:bvt
+CREATE TABLE t_ci_raw (
+    id INT PRIMARY KEY,
+    k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+    v INT,
+    UNIQUE KEY uk(k)
+);
+INSERT INTO t_ci_raw VALUES (1, 'AbC', 9), (2, 'abc', 99);
+SELECT id FROM t_ci_raw WHERE k = 'abc' ORDER BY id;
+ALTER TABLE t_ci_raw ADD COLUMN extra INT;
+SELECT id FROM t_ci_raw WHERE k REGEXP '^ab' ORDER BY id;
+UPDATE t_ci_raw SET v = 100 WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+DELETE FROM t_ci_raw WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+
+-- @case
 -- @desc: Cleanup
 -- @label:bvt
 DROP DATABASE IF EXISTS charset_test;
