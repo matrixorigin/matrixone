@@ -48,10 +48,21 @@ EXECUTE json_depth_prepared USING @json_depth_input;
 DEALLOCATE PREPARE json_depth_prepared;
 SET @json_depth_input = NULL;
 
+-- A second predicate can discard a malformed row before JSON_DEPTH retries.
+DROP TABLE IF EXISTS t_json_depth_filter;
+CREATE TABLE t_json_depth_filter (doc VARCHAR(64), gate VARCHAR(64));
+INSERT INTO t_json_depth_filter VALUES ('[1]', '[2]'), ('bad', '1');
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(doc) > 1 AND JSON_DEPTH(gate) > 1;
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(gate) > 1 AND JSON_DEPTH(doc) > 1;
+UPDATE t_json_depth_filter SET gate = '[1]' WHERE doc = 'bad';
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(doc) > 1 AND JSON_DEPTH(gate) > 1;
+SELECT doc FROM t_json_depth_filter WHERE JSON_DEPTH(gate) > 1 AND JSON_DEPTH(doc) > 1;
+DROP TABLE t_json_depth_filter;
+
 -- Independent teardown residue check (DROP IF EXISTS alone can hide leftovers).
 DROP TABLE IF EXISTS t_json_depth_teardown;
 CREATE TABLE t_json_depth_teardown (id INT PRIMARY KEY, doc VARCHAR(64));
 INSERT INTO t_json_depth_teardown VALUES (1, '[]');
 SELECT JSON_DEPTH(doc) FROM t_json_depth_teardown;
 DROP TABLE t_json_depth_teardown;
-SELECT COUNT(*) AS residue FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('t_json_depth', 't_json_depth_teardown');
+SELECT COUNT(*) AS residue FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('t_json_depth', 't_json_depth_filter', 't_json_depth_teardown');
