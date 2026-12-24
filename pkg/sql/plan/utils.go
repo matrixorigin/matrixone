@@ -495,15 +495,18 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
+		// Row-scoped diagnostic expressions rely on exact left-to-right 3-valued
+		// short-circuiting and eager non-diagnostic siblings; never factor OR
+		// trees that contain them.
+		if exprImpl.F.Func.ObjName == "or" && rule.ContainsRowScopedDiagnostics(expr) {
+			return expr
+		}
 		for i, arg := range exprImpl.F.Args {
 			exprImpl.F.Args[i] = applyDistributivity(ctx, arg)
 		}
 
 		if exprImpl.F.Func.ObjName != "or" {
 			break
-		}
-		if evaluationCountMatters(expr) {
-			return expr
 		}
 
 		// Keep single-input disjunctions intact for composite key merging.

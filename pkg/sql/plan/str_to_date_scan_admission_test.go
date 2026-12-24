@@ -375,6 +375,241 @@ func TestStrToDatePlannerOrderAndRepeatGuards(t *testing.T) {
 		require.Equal(t, "or", dist.GetF().GetFunc().GetObjName())
 	})
 
+	t.Run("apply_distributivity_preserves_row_scoped_diagnostics_and_sequence_keys", func(t *testing.T) {
+		ctx := NewMockCompilerContext(true)
+		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+		leftTag := builder.genNewBindTag()
+		rightTag := builder.genNewBindTag()
+
+		lkCol := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, leftTag, 0)
+		laCol := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, leftTag, 1)
+		lRawCol := GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 64}, leftTag, 2)
+		rnCol := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, rightTag, 0)
+		rbCol := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, rightTag, 1)
+		rRawCol := GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 64}, rightTag, 2)
+
+		joinEq, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(lkCol), DeepCopyExpr(rnCol)})
+		require.NoError(t, err)
+		otherJoinEq, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(laCol), DeepCopyExpr(rbCol)})
+		require.NoError(t, err)
+		laEq1, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{DeepCopyExpr(laCol), MakePlan2Int64ConstExprWithType(1)})
+		require.NoError(t, err)
+
+		makeNextvalCmp := func(seq, op string) *planpb.Expr {
+			nv, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "nextval", []*planpb.Expr{sval(seq)})
+			require.NoError(t, bindErr)
+			casted, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "cast", []*planpb.Expr{
+				nv,
+				{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
+			})
+			require.NoError(t, bindErr)
+			cmp, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), op, []*planpb.Expr{casted, MakePlan2Int64ConstExprWithType(0)})
+			require.NoError(t, bindErr)
+			return cmp
+		}
+		makeStdPred := func(col *planpb.Expr, fn string) *planpb.Expr {
+			std, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), "str_to_date", []*planpb.Expr{DeepCopyExpr(col), sval("%Y-%m-%d")})
+			require.NoError(t, bindErr)
+			pred, bindErr := BindFuncExprImplByPlanExpr(ctx.GetContext(), fn, []*planpb.Expr{std})
+			require.NoError(t, bindErr)
+			return pred
+		}
+
+		// 1. Sequence row-values (#34799): (l.k=r.n AND nextval<0) OR (l.k=r.n AND nextval<0)
+		// must extract common l.k=r.n while retaining both nextval calls.
+		lSeqArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeNextvalCmp("or_seq", "<")})
+		require.NoError(t, err)
+		rSeqArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeNextvalCmp("or_seq", "<")})
+		require.NoError(t, err)
+		seqOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{lSeqArm, rSeqArm})
+		require.NoError(t, err)
+		distSeq := applyDistributivity(ctx.GetContext(), DeepCopyExpr(seqOr))
+		require.Equal(t, "and", distSeq.GetF().GetFunc().GetObjName())
+		require.Equal(t, "=", distSeq.GetF().Args[0].GetF().GetFunc().GetObjName())
+		remOr := distSeq.GetF().Args[1].GetF()
+		require.NotNil(t, remOr)
+		require.Equal(t, "or", remOr.Func.ObjName)
+		require.Equal(t, "<", remOr.Args[0].GetF().GetFunc().GetObjName())
+		require.Equal(t, "<", remOr.Args[1].GetF().GetFunc().GetObjName())
+
+		// 2. Leading common join key with STR_TO_DATE must NOT be factored because
+		// an UNKNOWN common predicate would let a TRUE left arm suppress right diagnostics.
+		lDiagArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeStdPred(lRawCol, "isnull")})
+		require.NoError(t, err)
+		rDiagArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeStdPred(rRawCol, "isnotnull")})
+		require.NoError(t, err)
+		diagOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{lDiagArm, rDiagArm})
+		require.NoError(t, err)
+		distDiag := applyDistributivity(ctx.GetContext(), DeepCopyExpr(diagOr))
+		require.Equal(t, "or", distDiag.GetF().GetFunc().GetObjName())
+
+		// 3. Wrapped inside IS NULL (Reproduction A): inner diagnostic OR must stay unfactored.
+		wrappedDiagOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{DeepCopyExpr(diagOr)})
+		require.NoError(t, err)
+		distWrappedDiag := applyDistributivity(ctx.GetContext(), DeepCopyExpr(wrappedDiagOr))
+		require.Equal(t, "isnull", distWrappedDiag.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distWrappedDiag.GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// 4. Mixed NEXTVAL + STR_TO_DATE under IS NULL (Reproduction B): must stay unfactored
+		// so the sequence-only arm does not fall under a diagnostic-masked outer AND.
+		lSeqGtArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeNextvalCmp("mix_seq", ">")})
+		require.NoError(t, err)
+		mixedSeqDiagOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{lSeqGtArm, DeepCopyExpr(rDiagArm)})
+		require.NoError(t, err)
+		wrappedMixedOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnull", []*planpb.Expr{mixedSeqDiagOr})
+		require.NoError(t, err)
+		distWrappedMixed := applyDistributivity(ctx.GetContext(), DeepCopyExpr(wrappedMixedOr))
+		require.Equal(t, "isnull", distWrappedMixed.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distWrappedMixed.GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// 5. Nested 3-way OR trees with diagnostics in either the inner or outer arm
+		// must leave both outer and inner OR nodes unfactored.
+		thirdDiagArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), makeStdPred(lRawCol, "isnull")})
+		require.NoError(t, err)
+		nestedAllDiag, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(diagOr), thirdDiagArm})
+		require.NoError(t, err)
+		distNestedAllDiag := applyDistributivity(ctx.GetContext(), DeepCopyExpr(nestedAllDiag))
+		require.Equal(t, "or", distNestedAllDiag.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distNestedAllDiag.GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// Inner OR is sequence-only while 3rd arm carries STR_TO_DATE: outer guard fires before recursing.
+		nestedOuterDiag, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(seqOr), DeepCopyExpr(rDiagArm)})
+		require.NoError(t, err)
+		distNestedOuterDiag := applyDistributivity(ctx.GetContext(), DeepCopyExpr(nestedOuterDiag))
+		require.Equal(t, "or", distNestedOuterDiag.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distNestedOuterDiag.GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// Inner OR has STR_TO_DATE in arm 1 while arm 2 and 3 are sequence-only.
+		nestedInnerDiagArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(lDiagArm), DeepCopyExpr(rSeqArm)})
+		require.NoError(t, err)
+		nestedInnerDiag, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{nestedInnerDiagArm, DeepCopyExpr(rSeqArm)})
+		require.NoError(t, err)
+		distNestedInnerDiag := applyDistributivity(ctx.GetContext(), DeepCopyExpr(nestedInnerDiag))
+		require.Equal(t, "or", distNestedInnerDiag.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distNestedInnerDiag.GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// 6. Top-level AND combining a non-diagnostic sequence OR with a sibling STR_TO_DATE
+		// still extracts the sequence OR's common join key.
+		topAndWithDiagSibling, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(seqOr), makeStdPred(lRawCol, "isnull")})
+		require.NoError(t, err)
+		distTopAnd := applyDistributivity(ctx.GetContext(), DeepCopyExpr(topAndWithDiagSibling))
+		require.Equal(t, "and", distTopAnd.GetF().GetFunc().GetObjName())
+		require.Equal(t, "and", distTopAnd.GetF().Args[0].GetF().GetFunc().GetObjName())
+		require.Equal(t, "=", distTopAnd.GetF().Args[0].GetF().Args[0].GetF().GetFunc().GetObjName())
+		require.Equal(t, "isnull", distTopAnd.GetF().Args[1].GetF().GetFunc().GetObjName())
+
+		// 7. Common key AFTER sensitive STR_TO_DATE predicate in right arm stays unfactored.
+		lPureArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), DeepCopyExpr(laEq1)})
+		require.NoError(t, err)
+		rAfterDiagArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{makeStdPred(rRawCol, "isnull"), DeepCopyExpr(joinEq)})
+		require.NoError(t, err)
+		rightSensitiveOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{lPureArm, rAfterDiagArm})
+		require.NoError(t, err)
+		distRightSensitive := applyDistributivity(ctx.GetContext(), DeepCopyExpr(rightSensitiveOr))
+		require.Equal(t, "or", distRightSensitive.GetF().GetFunc().GetObjName())
+
+		// 8. Duplicate leading common predicate in sequence OR matches only once.
+		lDupInner, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), DeepCopyExpr(joinEq)})
+		require.NoError(t, err)
+		lDupArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{lDupInner, makeNextvalCmp("or_seq", "<")})
+		require.NoError(t, err)
+		dupOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{lDupArm, DeepCopyExpr(rSeqArm)})
+		require.NoError(t, err)
+		distDup := applyDistributivity(ctx.GetContext(), DeepCopyExpr(dupOr))
+		require.Equal(t, "and", distDup.GetF().GetFunc().GetObjName())
+		require.Equal(t, "or", distDup.GetF().Args[1].GetF().GetFunc().GetObjName())
+		require.Equal(t, "and", distDup.GetF().Args[1].GetF().Args[0].GetF().GetFunc().GetObjName())
+
+		// 9. Absorption with sensitive sequence arm must not discard the sensitive arm;
+		// pure absorption simplifies X OR (X AND Y) => X; disjoint pure keys stay OR.
+		absorbSeqOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(joinEq), DeepCopyExpr(rSeqArm)})
+		require.NoError(t, err)
+		distAbsorbSeq := applyDistributivity(ctx.GetContext(), DeepCopyExpr(absorbSeqOr))
+		require.Equal(t, "or", distAbsorbSeq.GetF().GetFunc().GetObjName())
+
+		rPureAbsorbArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(joinEq), DeepCopyExpr(otherJoinEq)})
+		require.NoError(t, err)
+		pureAbsorbOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(joinEq), rPureAbsorbArm})
+		require.NoError(t, err)
+		distPureAbsorb := applyDistributivity(ctx.GetContext(), DeepCopyExpr(pureAbsorbOr))
+		require.Equal(t, "=", distPureAbsorb.GetF().GetFunc().GetObjName())
+
+		rDisjointArm, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(otherJoinEq), makeNextvalCmp("or_seq", "<")})
+		require.NoError(t, err)
+		disjointOr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "or", []*planpb.Expr{DeepCopyExpr(lSeqArm), rDisjointArm})
+		require.NoError(t, err)
+		distDisjoint := applyDistributivity(ctx.GetContext(), DeepCopyExpr(disjointOr))
+		require.Equal(t, "or", distDisjoint.GetF().GetFunc().GetObjName())
+	})
+
+	t.Run("build_plan_extracts_hash_join_key_for_sequence_or_predicates", func(t *testing.T) {
+		ctx := NewMockCompilerContext(false)
+		srcTbl := &planpb.TableDef{
+			TblId: 49311,
+			Name:  "seq_src_plan",
+			Cols: []*planpb.ColDef{
+				{ColId: 0, Name: "k", Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}, Primary: true},
+			},
+			Name2ColIndex: map[string]int32{"k": 0},
+			Pkey:          &planpb.PrimaryKeyDef{Names: []string{"k"}, PkeyColName: "k"},
+		}
+		dstTbl := &planpb.TableDef{
+			TblId: 49312,
+			Name:  "seq_dst_plan",
+			Cols: []*planpb.ColDef{
+				{ColId: 0, Name: "k", Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}, Primary: true},
+				{ColId: 1, Name: "n", Typ: planpb.Type{Id: int32(types.T_int64)}},
+			},
+			Name2ColIndex: map[string]int32{"k": 0, "n": 1},
+			Pkey:          &planpb.PrimaryKeyDef{Names: []string{"k"}, PkeyColName: "k"},
+		}
+		ctx.tables[srcTbl.Name] = srcTbl
+		ctx.objects[srcTbl.Name] = &planpb.ObjectRef{Obj: int64(srcTbl.TblId), ObjName: srcTbl.Name, SchemaName: "tpch"}
+		ctx.tables[dstTbl.Name] = dstTbl
+		ctx.objects[dstTbl.Name] = &planpb.ObjectRef{Obj: int64(dstTbl.TblId), ObjName: dstTbl.Name, SchemaName: "tpch"}
+
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{
+				name: "inner_join_or_seq",
+				sql: "select count(*) as n from seq_src_plan l join seq_dst_plan r on " +
+					"(l.k=r.n and cast(nextval('or_seq') as signed)<0) or (l.k=r.n and cast(nextval('or_seq') as signed)<0)",
+			},
+			{
+				name: "left_join_elim_seq",
+				sql: "select count(*) as n from seq_src_plan l left join seq_src_plan r on " +
+					"(l.k=r.k and cast(nextval('elim_seq') as signed)<0) or (l.k=r.k and cast(nextval('elim_seq') as signed)<0)",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				built, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+
+				foundJoin := false
+				for _, node := range built.GetQuery().Nodes {
+					if node.NodeType != planpb.Node_JOIN {
+						continue
+					}
+					foundJoin = true
+					hasEquiKey := false
+					for _, cond := range node.OnList {
+						if HashJoinKeySide(cond) >= 0 {
+							hasEquiKey = true
+							break
+						}
+					}
+					require.True(t, hasEquiKey, "leading common equality key must be extracted as hash join key; OnList=%v", node.OnList)
+				}
+				require.True(t, foundJoin)
+			})
+		}
+	})
+
 	t.Run("repeat_and_subquery_guards_reject_row_scoped_diagnostics", func(t *testing.T) {
 		ctx := NewMockCompilerContext(true)
 		invalidStd, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "str_to_date", []*planpb.Expr{

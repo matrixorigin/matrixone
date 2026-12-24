@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -864,6 +865,126 @@ func TestStrToDateInvalidWarning1411(t *testing.T) {
 			}, vals)
 			require.EqualValues(t, 0, wireWarnings)
 			require.Empty(t, showWarnings(t))
+		})
+
+		// 13. Sequence row-values (#33481/#34799) JOIN OR distributivity regression plus STR_TO_DATE ordering parity.
+		t.Run("sequence_row_values_join_or_distributivity", func(t *testing.T) {
+			execOK(t, "CREATE TABLE seq_src (k INT PRIMARY KEY)")
+			execOK(t, "INSERT INTO seq_src VALUES (1),(2),(3)")
+			execOK(t, "CREATE TABLE seq_dst (k INT PRIMARY KEY, n BIGINT)")
+			execOK(t, "INSERT INTO seq_dst VALUES (1,1),(2,1),(3,2),(4,2),(5,4)")
+
+			// Exact sequence_row_values.sql lines 65-73 (or_seq).
+			execOK(t, "CREATE SEQUENCE or_seq START 1")
+			vals, _ := queryStrings(t, "SELECT count(*) AS n FROM seq_src l JOIN seq_dst r ON l.k=r.k AND l.k=1 WHERE (CAST(nextval('or_seq') AS SIGNED)=2 OR CAST(nextval('or_seq') AS SIGNED)=2)")
+			require.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('or_seq') AS v")
+			require.Equal(t, []sql.NullString{{String: "3", Valid: true}}, vals)
+
+			vals, _ = queryStrings(t, "SELECT count(*) AS n FROM seq_src l JOIN seq_dst r ON l.k=r.k AND l.k=1 AND (CAST(nextval('or_seq') AS SIGNED)=5 OR CAST(nextval('or_seq') AS SIGNED)=5)")
+			require.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('or_seq') AS v")
+			require.Equal(t, []sql.NullString{{String: "6", Valid: true}}, vals)
+
+			vals, _ = queryStrings(t, "SELECT count(*) AS n FROM seq_src l JOIN seq_dst r ON (l.k=r.n AND CAST(nextval('or_seq') AS SIGNED)<0) OR (l.k=r.n AND CAST(nextval('or_seq') AS SIGNED)<0)")
+			assert.Equal(t, []sql.NullString{{String: "0", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('or_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "15", Valid: true}}, vals)
+
+			// Exact sequence_row_values.sql lines 76-78 (pair_seq).
+			execOK(t, "CREATE SEQUENCE pair_seq START 1")
+			vals, _ = queryStrings(t, "SELECT count(r.k) AS n FROM seq_src l LEFT JOIN seq_dst r ON l.k=r.n AND l.k+CAST(nextval('pair_seq') AS SIGNED)=r.n+1")
+			assert.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('pair_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "5", Valid: true}}, vals)
+
+			// Exact sequence_row_values.sql lines 81-85 (elim_seq).
+			execOK(t, "CREATE SEQUENCE elim_seq START 1")
+			vals, _ = queryStrings(t, "SELECT count(*) AS n FROM seq_src l LEFT JOIN seq_src r ON (l.k=r.k AND CAST(nextval('elim_seq') AS SIGNED)<0) OR (l.k=r.k AND CAST(nextval('elim_seq') AS SIGNED)<0)")
+			assert.Equal(t, []sql.NullString{{String: "3", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('elim_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "7", Valid: true}}, vals)
+
+			vals, _ = queryStrings(t, "SELECT count(*) AS n FROM seq_src l LEFT JOIN (SELECT k FROM seq_src WHERE CAST(nextval('elim_seq') AS SIGNED)<0) r ON l.k=r.k")
+			assert.Equal(t, []sql.NullString{{String: "3", Valid: true}}, vals)
+			vals, _ = queryStrings(t, "SELECT nextval('elim_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "11", Valid: true}}, vals)
+
+			// STR_TO_DATE parity in JOIN OR predicates:
+			// leading common key filters unmatched pairs without warnings, while
+			// non-leading key after STR_TO_DATE is NOT hoisted ahead of diagnostics.
+			execOK(t, "CREATE TABLE r7_diag_l (k INT PRIMARY KEY, raw VARCHAR(64))")
+			execOK(t, "INSERT INTO r7_diag_l VALUES (1, '2024-02-31'), (2, 'bad-unmatched')")
+			execOK(t, "CREATE TABLE r7_diag_r (k INT PRIMARY KEY, n INT, raw VARCHAR(64))")
+			execOK(t, "INSERT INTO r7_diag_r VALUES (1, 1, '2024-01-02')")
+
+			vals, wireWarnings := queryStrings(t, "SELECT count(*) FROM r7_diag_l l JOIN r7_diag_r r ON (l.k=r.n AND STR_TO_DATE(l.raw, '%Y-%m-%d') IS NULL) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NULL)")
+			require.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			require.EqualValues(t, 1, wireWarnings)
+			require.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+			}, showWarnings(t))
+
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r7_diag_l l JOIN r7_diag_r r ON (STR_TO_DATE(l.raw, '%Y-%m-%d') IS NULL AND l.k=r.n) OR (r.k=99 AND l.k=r.n)")
+			require.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			require.EqualValues(t, 2, wireWarnings)
+			require.Len(t, showWarnings(t), 2)
+
+			// Reproduction A: UNKNOWN common condition inside IS NULL must NOT factor
+			// diagnostic OR arms (both 1411 and 1292 must fire; likewise two 1411s).
+			execOK(t, "CREATE TABLE r8_review_l (id INT PRIMARY KEY, k INT NOT NULL, raw VARCHAR(64))")
+			execOK(t, "CREATE TABLE r8_review_r (id INT PRIMARY KEY, n INT NULL, raw VARCHAR(64))")
+			execOK(t, "INSERT INTO r8_review_l VALUES (1, 1, '2024-02-31')")
+			execOK(t, "INSERT INTO r8_review_r VALUES (1, NULL, '2024-01-02xyz')")
+
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r8_review_l l JOIN r8_review_r r ON l.id=r.id WHERE ((l.k=r.n AND STR_TO_DATE(l.raw, '%Y-%m-%d') IS NULL) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NOT NULL)) IS NULL")
+			assert.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			assert.EqualValues(t, 2, wireWarnings)
+			assert.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+				{Level: "Warning", Code: 1292, Message: "Truncated incorrect date value: '2024-01-02xyz'"},
+			}, showWarnings(t))
+
+			// Nested 3-way diagnostic OR with UNKNOWN common condition: all 3 warnings fire.
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r8_review_l l JOIN r8_review_r r ON l.id=r.id WHERE (((l.k=r.n AND STR_TO_DATE(l.raw, '%Y-%m-%d') IS NULL) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NOT NULL)) OR (l.k=r.n AND STR_TO_DATE('2024-02-30', '%Y-%m-%d') IS NULL)) IS NULL")
+			assert.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			assert.EqualValues(t, 3, wireWarnings)
+			assert.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+				{Level: "Warning", Code: 1292, Message: "Truncated incorrect date value: '2024-01-02xyz'"},
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-30' for function str_to_date"},
+			}, showWarnings(t))
+
+			// Second-1411 variant of Reproduction A.
+			execOK(t, "UPDATE r8_review_r SET raw='2024-02-30' WHERE id=1")
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r8_review_l l JOIN r8_review_r r ON l.id=r.id WHERE ((l.k=r.n AND STR_TO_DATE(l.raw, '%Y-%m-%d') IS NULL) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NULL)) IS NULL")
+			assert.Equal(t, []sql.NullString{{String: "1", Valid: true}}, vals)
+			assert.EqualValues(t, 2, wireWarnings)
+			assert.Equal(t, []mysqlWarningRow{
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-31' for function str_to_date"},
+				{Level: "Warning", Code: 1411, Message: "Incorrect datetime value: '2024-02-30' for function str_to_date"},
+			}, showWarnings(t))
+
+			// Reproduction B: mixed NEXTVAL + STR_TO_DATE with X=FALSE under IS NULL must
+			// keep the sequence-only arm eager (nextval=2) while skipping STR_TO_DATE (0 warnings).
+			execOK(t, "UPDATE r8_review_r SET n=2, raw='2024-01-02xyz' WHERE id=1")
+			execOK(t, "CREATE SEQUENCE r8_review_seq START 1")
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r8_review_l l JOIN r8_review_r r ON l.id=r.id WHERE ((l.k=r.n AND CAST(nextval('r8_review_seq') AS SIGNED)>0) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NOT NULL)) IS NULL")
+			assert.Equal(t, []sql.NullString{{String: "0", Valid: true}}, vals)
+			assert.EqualValues(t, 0, wireWarnings)
+			assert.Empty(t, showWarnings(t))
+			vals, _ = queryStrings(t, "SELECT nextval('r8_review_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "2", Valid: true}}, vals)
+
+			// Nested 3-way mixed OR where outer arm carries STR_TO_DATE and inner arms carry NEXTVAL:
+			// both eager sequence arms still advance (nextval=3) while STR_TO_DATE is skipped (0 warnings).
+			execOK(t, "CREATE SEQUENCE r8_nested3_seq START 1")
+			vals, wireWarnings = queryStrings(t, "SELECT count(*) FROM r8_review_l l JOIN r8_review_r r ON l.id=r.id WHERE (((l.k=r.n AND CAST(nextval('r8_nested3_seq') AS SIGNED)>0) OR (l.k=r.n AND CAST(nextval('r8_nested3_seq') AS SIGNED)>0)) OR (l.k=r.n AND STR_TO_DATE(r.raw, '%Y-%m-%d') IS NOT NULL)) IS NULL")
+			assert.Equal(t, []sql.NullString{{String: "0", Valid: true}}, vals)
+			assert.EqualValues(t, 0, wireWarnings)
+			assert.Empty(t, showWarnings(t))
+			vals, _ = queryStrings(t, "SELECT nextval('r8_nested3_seq') AS v")
+			assert.Equal(t, []sql.NullString{{String: "3", Valid: true}}, vals)
 		})
 	})
 }
