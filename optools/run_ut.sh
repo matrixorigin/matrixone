@@ -2491,10 +2491,9 @@ function remove_packages_from_scope(){
 # Build the exact binaries that the embedded stage can execute after the
 # exclusive issues fixture exits. Every artifact is indexed by the immutable
 # package order so package names containing path separators never become paths.
-# With UT_RACE_SCOPE=rotate each package also gets a binary built
-# without -race (.package.N.norace.test) for the roots outside this run's
-# rotation bucket. That build
-# is optional: on failure its jobs keep the race binary.
+# Each package has a required primary binary. Mixed packages add an optional
+# plain companion. An ordinary package with no selected race roots can use a
+# plain primary directly. Batches still enumerate roots from the race binary.
 function run_embedded_prebuild(){
     local package_scope=$1
     local package_parallel=$2
@@ -2502,7 +2501,7 @@ function run_embedded_prebuild(){
     local package_index=0
     local entry_index=0
     local next_entry=0
-    local norace=0 race_parallel=1 plain_parallel=4
+    local mode parallel race_parallel=1 plain_parallel=4
     # Without a preceding light wave, both compiler caches can be cold.
     # Share four slots across the two builds only when engine cannot overlap.
     if [[ -n "${full_cluster_scope:-}" && -z "${light_test_scope:-}" &&
@@ -2510,7 +2509,7 @@ function run_embedded_prebuild(){
         race_parallel=2
         plain_parallel=2
     fi
-    local -a entry_packages=() entry_norace=()
+    local -a entry_packages=() entry_modes=()
     local package=""
     local output_path=""
     local package_report=""
@@ -2535,10 +2534,15 @@ function run_embedded_prebuild(){
     fi
     for (( package_index=0; package_index<${#packages[@]}; package_index++ )); do
         entry_packages+=("${package_index}")
-        entry_norace+=(0)
-        if [[ "${UT_RACE_SCOPE}" == rotate ]]; then
+        package=${packages[package_index]}
+        if [[ "${pool_rotation:-}" == planned ]] && plain_pool_package "${package}"; then
+            entry_modes+=(plain)
+            continue
+        fi
+        entry_modes+=(race)
+        if [[ "${UT_RACE_SCOPE}" == rotate && "${pool_rotation:-}" != all ]]; then
             entry_packages+=("${package_index}")
-            entry_norace+=(1)
+            entry_modes+=(companion)
         fi
     done
 
@@ -2556,11 +2560,11 @@ function run_embedded_prebuild(){
         while (( next_entry < ${#entry_packages[@]} && active_count < package_parallel )); do
             entry_index=${next_entry}
             package_index=${entry_packages[entry_index]}
-            norace=${entry_norace[entry_index]}
+            mode=${entry_modes[entry_index]}
             package=${packages[package_index]}
             output_path="${report_base}.package.${package_index}.test"
             package_report="${report_base}.build.${package_index}"
-            if (( norace )); then
+            if [[ "${mode}" == companion ]]; then
                 output_path="${report_base}.package.${package_index}.norace.test"
                 package_report="${report_base}.build.${package_index}.norace"
             fi
@@ -2574,18 +2578,20 @@ function run_embedded_prebuild(){
                 return 1
             fi
             checkpoint_ut_event "start" "embedded-prebuild" "${package}" "" \
-                "package_index=${package_index} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
+                "package_index=${package_index} parallel=${package_parallel} compile_only=true mode=${mode}"
             # TERM must not observe a spawned but unregistered process group.
             term_pending=0
             trap 'term_pending=1' TERM
             set -m
-            if (( norace )); then
-                # The first build without -race compiles most of the module
-                # from a cold cache; let it use several compiler processes.
+            if [[ "${mode}" != race ]]; then
+                # A plain primary replaces one race link and keeps its
+                # compiler budget, including during the engine overlap.
+                parallel=${race_parallel}
+                if [[ "${mode}" == companion ]]; then parallel=${plain_parallel}; fi
                 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                     CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
                     go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
-                    -tags "${TAGS}" -p "${plain_parallel}" -timeout "${UT_TIMEOUT}m" \
+                    -tags "${TAGS}" -p "${parallel}" -timeout "${UT_TIMEOUT}m" \
                     -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
             else
                 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
@@ -2598,7 +2604,7 @@ function run_embedded_prebuild(){
             set +m
             restore_ut_term_trap "${wave_term_trap}"
             checkpoint_ut_event "pid-start" "embedded-prebuild" "${package}" "" \
-                "package_index=${package_index} child_pid=${child_pids[entry_index]} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
+                "package_index=${package_index} child_pid=${child_pids[entry_index]} parallel=${package_parallel} compile_only=true mode=${mode}"
             if (( term_pending != 0 )); then
                 cancel_embedded_wave
             fi
@@ -2616,9 +2622,9 @@ function run_embedded_prebuild(){
             wait_for_ut_process_group "${child_pids[entry_index]}" 20 || { trap '' TERM; exit 125; }
             child_pids[entry_index]=0
             package_index=${entry_packages[entry_index]}
-            norace=${entry_norace[entry_index]}
+            mode=${entry_modes[entry_index]}
             if (( child_status != 0 )); then
-                if (( norace )); then
+                if [[ "${mode}" == companion ]]; then
                     # Optional: the package's jobs keep the race binary, and
                     # split_pooled_jobs_by_race_need reports the fallback.
                     # The build report reaches UT_STDERR at cleanup.
@@ -2629,7 +2635,7 @@ function run_embedded_prebuild(){
             fi
             active_count=$((active_count - 1))
             checkpoint_ut_event "finish" "embedded-prebuild" "${packages[package_index]}" "${child_status}" \
-                "package_index=${package_index} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
+                "package_index=${package_index} parallel=${package_parallel} compile_only=true mode=${mode}"
             progress=1
         done
         if (( active_count > 0 && progress == 0 )); then sleep 0.05; fi
@@ -3095,8 +3101,8 @@ function run_prebuilt_embedded_tests(){
             break
         fi
     done
-    if [[ -n "${pool_rotation_dirs:-}" ]]; then
-        split_pooled_jobs_by_race_need || return 1
+    if [[ "${pool_rotation:-}" == planned ]]; then
+        split_pooled_jobs_by_race_need planned || return 1
     fi
     if (( 10#${package_parallel} > 1 )); then
         logger "INF" "Run embedded packages with bounded parallelism ${package_parallel}" >&2
@@ -3645,19 +3651,42 @@ print(n if isinstance(n, int) and n > 0 else "")' "${event}" 2>/dev/null) || num
     return 0
 }
 
-# Run the roots of prebuilt jobs (the embedded pool, the engine shards)
-# outside this run's rotation bucket without -race. The caller's job arrays are rewritten in place: every job
-# whose package has a binary built without -race (.norace.test beside its
-# race binary) switches to it and skips the package's selected roots, and each
-# package with selected roots gets additional jobs running exactly those roots
-# from the race binary, with the deadline of the package's first job. A job
-# without that binary, a racyroots failure or UT_RACE_SCOPE=all
-# leaves everything under -race. The caller orders the jobs afterwards.
+# Fill one root pattern per directory in the caller's inventory. Validate the
+# complete result before using it for either compilation or execution.
+function classify_race_roots(){
+    local position dir root roots
+    if ! roots=$(list_racy_test_roots "${dirs[@]}"); then
+        logger "WRN" "cannot select the rotation bucket; run every root under -race" >&2
+        return 1
+    fi
+    dir_roots=()
+    for dir in "${dirs[@]}"; do dir_roots+=(""); done
+    while IFS=$'\t' read -r dir root; do
+        [[ -n "${dir}${root}" ]] || continue
+        if ! race_dir_position "${dir}" || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
+            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
+            return 1
+        fi
+        dir_roots[position]+="${dir_roots[position]:+|}${root}"
+    done <<< "${roots}"
+}
+
+# Ordinary packages run as one job. The primary and batched owners still
+# need a race binary for their compiled inventory, even with an empty bucket.
+function plain_pool_package(){
+    local position
+    [[ "$1" != "${primary}" ]] && ! batched_embedded_package "$1" &&
+        race_dir_position "${BUILD_WKSP}/${1#github.com/matrixorigin/matrixone/}" &&
+        [[ -z "${dir_roots[position]}" ]]
+}
+
+# Rewrite the job arrays in place. Incremental embedded pools have already
+# classified the full inventory. Other callers classify available pairs here.
 function split_pooled_jobs_by_race_need(){
-    local index position dir root norace divisor=${UT_NORACE_COST_DIVISOR} roots="" racy_count=0 norace_jobs=0
+    local index position norace divisor=${UT_NORACE_COST_DIVISOR} norace_jobs=0
     local count=${#race_packages[@]}
-    # Parallel arrays keyed by position in dirs (Bash 3.2 has no maps).
-    local -a dirs=() dir_roots=() dir_split=()
+    local -a dir_split=()
+    [[ "${1:-}" != all ]] || return 0
     case "${UT_RACE_SCOPE}" in
         rotate) ;;
         all) return 0 ;;
@@ -3670,53 +3699,31 @@ function split_pooled_jobs_by_race_need(){
         logger "WRN" "UT_NORACE_COST_DIVISOR must be a positive integer, got '${divisor}'; use 1" >&2
         divisor=1
     fi
-    for (( index=0; index<count; index++ )); do
-        if [[ ! -x "${race_binaries[index]%.test}.norace.test" ]]; then
-            logger "WRN" "no binary without -race for ${race_packages[index]}; its job runs under -race" >&2
-            continue
-        fi
-        race_dir_position "${race_dirs[index]}" || { dirs+=("${race_dirs[index]}"); dir_roots+=(""); dir_split+=(""); }
-    done
-    (( ${#dirs[@]} > 0 )) || return 0
-    # LPT rotation must see the same source inventory as the full pool.
-    # Only selected directories have binaries and can receive jobs.
-    local -a inventory=("${dirs[@]}")
-    if [[ -n "${pool_rotation_dirs:-}" ]]; then
-        for dir in "${dirs[@]}"; do
-            if [[ $'\n'"${pool_rotation_dirs}"$'\n' != *$'\n'"${dir}"$'\n'* ]]; then
-                logger "WRN" "missing ${dir} in the pool rotation inventory; run every root under -race" >&2
-                return 0
-            fi
-        done
-        inventory=()
-        while IFS= read -r dir; do inventory+=("${dir}"); done <<< "${pool_rotation_dirs}"
-    fi
-    if ! roots=$(list_racy_test_roots "${inventory[@]}"); then
-        logger "WRN" "cannot select the rotation bucket; run every root under -race" >&2
-        return 0
-    fi
-    while IFS=$'\t' read -r dir root; do
-        [[ -n "${dir}${root}" ]] || continue
-        if ! race_dir_position "${dir}"; then
-            if [[ -n "${pool_rotation_dirs:-}" && $'\n'"${pool_rotation_dirs}"$'\n' == *$'\n'"${dir}"$'\n'* ]]; then
+    if [[ "${1:-}" != planned ]]; then
+        local -a dirs=() dir_roots=()
+        for (( index=0; index<count; index++ )); do
+            if [[ ! -x "${race_binaries[index]%.test}.norace.test" ]]; then
+                logger "WRN" "no binary without -race for ${race_packages[index]}; its job runs under -race" >&2
                 continue
             fi
-            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
-            return 0
-        fi
-        if ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
-            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
-            return 0
-        fi
-        dir_roots[position]+="${dir_roots[position]:+|}${root}"
-        racy_count=$((racy_count + 1))
-    done <<< "${roots}"
+            race_dir_position "${race_dirs[index]}" || dirs+=("${race_dirs[index]}")
+        done
+        (( ${#dirs[@]} > 0 )) || return 0
+        classify_race_roots || return 0
+    fi
     for (( index=0; index<count; index++ )); do
         norace="${race_binaries[index]%.test}.norace.test"
-        [[ -x "${norace}" ]] || continue
+        if [[ ! -x "${norace}" ]]; then
+            [[ "${1:-}" == planned ]] || continue
+            if ! plain_pool_package "${race_packages[index]}"; then
+                logger "WRN" "no binary without -race for ${race_packages[index]}; its job runs under -race" >&2
+                continue
+            fi
+            norace=${race_binaries[index]}
+        fi
         race_dir_position "${race_dirs[index]}" || return 1
         if [[ -n "${dir_roots[position]}" ]]; then
-            if [[ -z "${dir_split[position]}" ]]; then
+            if [[ -z "${dir_split[position]:-}" ]]; then
                 dir_split[position]=1
                 append_racy_root_jobs "${index}" "${dir_roots[position]}" || return 1
             fi
@@ -3728,7 +3735,7 @@ function split_pooled_jobs_by_race_need(){
         race_costs[index]=$(( ${race_costs[index]:-0} / divisor ))
         norace_jobs=$((norace_jobs + 1))
     done
-    logger "INF" "Run ${racy_count} rotated roots under -race in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
+    logger "INF" "Run rotated roots under -race in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
 }
 
 # Keep the audited embed batches from collapsing into a single long race
@@ -3990,7 +3997,7 @@ function run_race_test_batches_impl(){
             fi
             selected_index=$((selected_index + 1))
         done <<< "${prebuilt_scope}"
-        split_pooled_jobs_by_race_need || return 1
+        split_pooled_jobs_by_race_need "${pool_rotation:-}" || return 1
         if [[ -n "${UT_POOLED_BATCHED_PACKAGES}" ]]; then
             # Batched packages share this pool: start the longest jobs first.
             order_pooled_jobs_by_cost || return 1
@@ -4075,7 +4082,8 @@ function run_embedded_tests(){
     local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
     local -a batched_packages=()
     local build_scope="" primary_binary="" serial_tail_scope="" pooled_batched_specs=""
-    local primary="" primary_batches=4 primary_contract=independent pool_rotation_dirs=""
+    local primary="" primary_batches=4 primary_contract=independent pool_rotation=""
+    local -a dirs=() dir_roots=()
     if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
         for package in ${package_scope}; do
             if batched_embedded_package "${package}"; then batched_packages+=("${package}"); fi
@@ -4145,6 +4153,17 @@ function run_embedded_tests(){
                 fi
                 pooled_batched_specs+="${pooled_batched_specs:+$'\n'}${package} ${package_batches} ${main_contract}"
             done
+            # Compute the same buckets as the complete pool before linking.
+            # Keep this plan local to the pool, including during engine overlap.
+            if [[ -n "${full_cluster_scope:-}" && -n "${build_scope}" && "${UT_RACE_SCOPE}" == rotate ]]; then
+                for package in ${full_cluster_scope}; do
+                    if ! serial_cluster_package "${package}"; then
+                        dirs+=("${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}")
+                    fi
+                done
+                pool_rotation=all
+                if (( ${#dirs[@]} > 0 )) && classify_race_roots; then pool_rotation=planned; fi
+            fi
             start_embedded_prebuild "${build_scope}" 2 || return $?
             # run_tests owns the engine variables; this runs only from there.
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" && "${UT_ENGINE_DURING_PREBUILD}" == 1 &&
@@ -4189,7 +4208,8 @@ function run_embedded_tests(){
                 > "${report_base}.package.${package_index}.meta" ||
                 ! IFS=$'\t' read -r package_dir package_import \
                 < "${report_base}.package.${package_index}.meta" ||
-                [[ -z "${package_dir}" || -z "${package_import}" ]]; then
+                [[ -z "${package_dir}" || "${package_import}" != "${package}" ]] ||
+                [[ "${pool_rotation}" == planned && "${package_dir}" != "${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}" ]]; then
                 logger "WRN" "embedded prebuild metadata validation failed for ${package}; use go test"
                 prebuild_status=1
                 break
@@ -4202,14 +4222,6 @@ function run_embedded_tests(){
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
-        if (( pooled_ordinary )) && [[ -n "${full_cluster_scope:-}" ]]; then
-            for package in ${full_cluster_scope}; do
-                if serial_cluster_package "${package}"; then
-                    continue
-                fi
-                pool_rotation_dirs+="${pool_rotation_dirs:+$'\n'}${BUILD_WKSP}/${package#github.com/matrixorigin/matrixone/}"
-            done
-        fi
         if (( pooled_ordinary )) && [[ -n "${primary}" ]]; then
             UT_POOLED_BATCHED_PACKAGES=${pooled_batched_specs}
             run_ut_command embedded "pooled embedded-cluster race-test packages" \

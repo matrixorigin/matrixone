@@ -207,8 +207,12 @@ For the Linux eight-task, four-process profile, the ordinary embedded wave can
 also prebuild its packages and share the existing dispatcher. An incremental
 pool needs neither upgrade nor multi-CN. An audited batched owner can supply
 the first inventory, and a pool of ordinary packages uses the existing
-prebuilt dispatcher. Unclassified owners run serially after the pool and
-keep whole-package rotation. When neither a light
+prebuilt dispatcher. Before linking, the incremental pool selects race roots
+once from the complete inventory. An ordinary owner without selected race
+roots only needs its plain binary. Batched owners retain their race binary
+for test discovery. Invalid selection runs the pool entirely under race.
+Unclassified owners run serially after the pool and keep whole-package
+rotation. When neither a light
 wave nor concurrent engine work is present, two concurrent builds each get
 two compiler slots to warm both caches. Unsupported flags or preparation
 failures fall back before tests start.

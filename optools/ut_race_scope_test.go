@@ -100,7 +100,7 @@ if [[ "$MODE" == serial ]]; then
  full_cluster_scope=$scope
  scope="$root/first"$'\n'"$root/second"
  RACE_ROTATION_ALL=0 RACE_ROTATION_PACKAGES="$root/second"
-elif [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
+elif [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
  shard_engine=0
  full_cluster_scope=$scope
  scope="$root/arrowload"
@@ -111,9 +111,11 @@ function run_engine_stage() { ENGINE_STAGE_DONE=1; }
 # TestZ is selected in source but missing from the binary: harmless.
 function list_racy_test_roots() {
  local dir
- printf '%s\n' "$@" > "$CASE_DIR/classified"
+ printf '%s\n' "$@" >> "$CASE_DIR/classified"
+ if [[ "$MODE" == bad-plan ]]; then printf 'unknown\tTestB\n'; return 0; fi
  for dir; do
   case "${dir##*/}" in
+   arrowload) if [[ "$MODE" == rotated ]]; then printf '%s\tTestB\n' "$dir"; fi ;;
    upgrade) printf '%s\tTestB\n' "$dir" ;;
    dml) printf '%s\tTestC\n%s\tTestZ\n' "$dir" "$dir" ;;
    issues) printf '%s\tTestA\n%s\tTestH\n' "$dir" "$dir" ;;
@@ -128,16 +130,22 @@ if [[ "$MODE" == serial ]]; then
  [[ $(sort "$CASE_DIR/executed") == "$root/first 0"$'\n'"$root/second 1" ]] || exit 108
  exit 0
 fi
-if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched ]]; then
+if [[ "$MODE" == subset || "$MODE" == ordinary || "$MODE" == batched || "$MODE" == bad-plan || "$MODE" == rotated ]]; then
  # Same six directories determine the rotation. Only affected binaries
  # are linked, and no upgrade or multicn job is added to enable the pool.
  [[ $(wc -l < "$CASE_DIR/classified") == 6 ]] || exit 103
  want=$'arrowload TestA 0\narrowload TestB 0\narrowload TestC 0\narrowload TestD 0'
- builds=2
- if [[ "$MODE" == subset ]]; then
+ builds=1
+ if [[ "$MODE" == bad-plan ]]; then
+  want=$'arrowload TestA 1\narrowload TestB 1\narrowload TestC 1\narrowload TestD 1'
+ elif [[ "$MODE" == rotated ]]; then
+  want=$'arrowload TestA 0\narrowload TestB 1\narrowload TestC 0\narrowload TestD 0'
+  builds=2
+ elif [[ "$MODE" == subset ]]; then
   want+=$'\ndml TestA 0\ndml TestB 0\ndml TestC 1\ndml TestD 0'
-  builds=4
+  builds=3
  elif [[ "$MODE" == batched ]]; then
+  builds=2
   want=$'issues TestA 1\nissues TestB 0\nissues TestC 0\nissues TestD 0\nissues TestE 0\nissues TestF 0\nissues TestG 0\nissues TestH 1'
  fi
  [[ $(grep -c ' 2$' "$CASE_DIR/compiles") == "$builds" ]] || exit 105
@@ -167,7 +175,7 @@ else
 fi
 [[ "$(grep ' 1$' "$CASE_DIR/executed" | sort)" == "$expected" ]] || { sort "$CASE_DIR/executed" >&2; exit 102; }
 `
-	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched", "serial"} {
+	for _, mode := range []string{"split", "norace-build-failure", "subset", "ordinary", "batched", "rotated", "bad-plan", "serial"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			if out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode); err != nil {
