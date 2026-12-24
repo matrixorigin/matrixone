@@ -628,3 +628,43 @@ func TestCDCRunningGaugeRequiresPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestCDCStartupHeartbeatConflict(t *testing.T) {
+	ww := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	conflict := &taskservice.CDCTaskStorageError{Err: ww}
+	lost := &taskservice.CDCTaskOwnerMismatch{}
+	unknown := &taskservice.CDCTaskStorageError{Err: ww, CommitUnknown: true}
+	rollback := errors.Join(conflict, errors.New("rollback failed"))
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		want     error
+	}{
+		{"heartbeat", []error{conflict}, nil},
+		{"bounded", []error{conflict, conflict}, conflict},
+		{"takeover", []error{conflict, lost}, lost},
+		{"commit unknown", []error{unknown}, unknown},
+		{"rollback failed", []error{rollback}, rollback},
+		{"owner lost", []error{lost}, lost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &ownedStartupStorage{
+				catalog:  &cdcCatalogStateExecutor{state: cdc.CDCState_Restarting},
+				failures: tc.failures,
+			}
+			exec := &CDCTaskExecutor{taskService: store}
+			ctx, attempt := newCDCStartAttempt(t.Context(), 0)
+			require.True(t, exec.installStartAttempt(attempt))
+			defer exec.finishStartAttempt(attempt)
+			_, err := exec.publishStartupCatalogTransition(ctx, 0, true)
+			require.Empty(t, store.failures)
+			if tc.want != nil {
+				require.Same(t, tc.want, err)
+				require.Equal(t, cdc.CDCState_Restarting, store.catalog.state)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, cdc.CDCState_Running, store.catalog.state)
+		})
+	}
+}
