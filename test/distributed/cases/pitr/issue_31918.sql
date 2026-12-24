@@ -132,3 +132,59 @@ select count(*) as bound from mo_catalog.mo_pitr p join mo_catalog.mo_tables t o
 select id from t;
 drop pitr p_part31918;
 drop database part31918;
+
+-- Restoring the renamed table via PITR must not transfer its policy to the new t.
+drop snapshot if exists rs31918;
+drop pitr if exists rt31918;
+drop pitr if exists rd31918;
+drop database if exists rename31918;
+create database rename31918;
+create table rename31918.t(id int primary key);
+insert into rename31918.t values (11);
+create pitr rt31918 for table rename31918 t range 1 'h';
+create pitr rd31918 for database rename31918 range 1 'h';
+-- @capture:i31918_prior_id
+select obj_id from mo_catalog.mo_pitr where pitr_name = 'rt31918';
+rename table rename31918.t to rename31918.u;
+create table rename31918.t(id int primary key);
+insert into rename31918.t values (99);
+-- @sleep:1
+-- @capture:i31918_renamed
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+insert into rename31918.u values (12);
+restore database rename31918 table u from pitr rd31918 '{{i31918_renamed}}';
+select id from rename31918.u;
+select id from rename31918.t;
+select count(*) as retired from mo_catalog.mo_pitr where pitr_name = 'rt31918' and pitr_status = 0 and obj_id = {{i31918_prior_id}};
+select count(*) as borrowed from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'rt31918' and t.reldatabase = 'rename31918';
+drop pitr rt31918;
+drop pitr rd31918;
+drop database rename31918;
+
+-- Restoring the renamed table via SNAPSHOT must not transfer its policy to the new t.
+drop snapshot if exists rs31918;
+drop pitr if exists rt31918;
+drop pitr if exists rd31918;
+drop database if exists rename31918;
+create database rename31918;
+create table rename31918.t(id int primary key);
+insert into rename31918.t values (11);
+create pitr rt31918 for table rename31918 t range 1 'h';
+create pitr rd31918 for database rename31918 range 1 'h';
+-- @capture:i31918_prior_snapshot_id
+select obj_id from mo_catalog.mo_pitr where pitr_name = 'rt31918';
+rename table rename31918.t to rename31918.u;
+create table rename31918.t(id int primary key);
+insert into rename31918.t values (99);
+create snapshot rs31918 for account;
+insert into rename31918.u values (12);
+restore table rename31918.u{snapshot='rs31918'};
+drop snapshot rs31918;
+select id from rename31918.u;
+select id from rename31918.t;
+select count(*) as retired from mo_catalog.mo_pitr where pitr_name = 'rt31918' and pitr_status = 0 and obj_id = {{i31918_prior_snapshot_id}};
+select count(*) as borrowed from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where p.pitr_name = 'rt31918' and t.reldatabase = 'rename31918';
+drop pitr rt31918;
+drop pitr rd31918;
+drop database rename31918;

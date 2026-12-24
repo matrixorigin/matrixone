@@ -1054,12 +1054,13 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	if err = checkPitrInValidDurtion(ts, pitr, ses.GetTimeZone(), time.Now()); err != nil {
 		return stats, err
 	}
-	// A retired policy still covers its earlier generations. A new object
-	// created under the same name after DROP is outside that lifetime.
+	// Use the same inclusive retirement boundary as SHOW. Both CREATE paths
+	// stamp create_time before commit, so the UUID need not be visible at
+	// the first valid instant (create_time + 1).
 	if pitr.hasStatus && pitr.pitrStatus == 0 && (pitr.level == "database" || pitr.level == "table") {
 		rows, err := historicalLineageQuery(defines.AttachAccountId(ctx, sysAccountID), bh, fmt.Sprintf(
-			"select pitr_id from mo_catalog.mo_pitr {MO_TS = %d} where create_account = %d and pitr_id = '%s' and pitr_status = 1",
-			ts, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId)))
+			"select pitr_id from mo_catalog.mo_pitr where create_account = %d and pitr_id = '%s' and pitr_status = 0 and pitr_status_changed_time >= %d",
+			pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts))
 		if err != nil {
 			return stats, err
 		}

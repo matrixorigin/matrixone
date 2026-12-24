@@ -90,6 +90,8 @@ drop pitr if exists `$%^#`;
 create pitr `$%^#` for table test01  t1 range 1 'y';
 select * from t1;
 show create table t1;
+truncate t1;
+alter pitr `$%^#` range 1 'y';
 drop table t1;
 -- @ignore:1,2
 show pitr;

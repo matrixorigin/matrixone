@@ -452,7 +452,7 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	}
 
 	// 4. Retire terminal drops. RESTORE resolves the successor before commit.
-	if !needSkipDbs[dbName] && !deferPitrDrop(c.proc.Ctx, accountId, true, droppedDatabaseID) {
+	if !needSkipDbs[dbName] && !deferPitrDrop(c.proc.Ctx, accountId, pitrDrop{id: droppedDatabaseID, db: dbName}) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf("UPDATE `%s`.`%s` SET `%s` = %d, `%s` = %d WHERE `%s` = %d AND `%s` = '%s' AND `%s` = %d AND `%s` = %s",
 			catalog.MO_CATALOG, catalog.MO_PITR,
@@ -5381,7 +5381,7 @@ func (s *Scope) dropTableSingleResolved(
 	}
 
 	replacing := c.replacementTable.LogicalID != 0 && c.replacementTable.LogicalID == droppedObjectID
-	if !needSkipDbs[dbName] && !replacing && !deferPitrDrop(c.proc.Ctx, accountID, false, droppedRelationID) {
+	if !needSkipDbs[dbName] && !replacing && !deferPitrDrop(c.proc.Ctx, accountID, pitrDrop{id: droppedRelationID, db: dbName, table: tblName}) {
 		now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC().UnixNano()
 		updatePitrSql := fmt.Sprintf(
 			"update `%s`.`%s` set `%s` = %d, `%s` = %d where `%s` = %d and `%s` = '%s' and `%s` = '%s' and `%s` = %d and `%s` = %d",

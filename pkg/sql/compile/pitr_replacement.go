@@ -37,6 +37,10 @@ func (c *Compile) rebindTablePitr(account uint32, db, table string, oldID, newID
 }
 
 type pitrRestoreKey struct{}
+type pitrDrop struct {
+	id        uint64
+	db, table string
+}
 type pitrRestoreScope struct {
 	account  uint32
 	database bool
@@ -45,16 +49,16 @@ type pitrRestoreScope struct {
 // WithPitrRestore collects only objects actually dropped by this RESTORE.
 // Defer binding until all tables (including FK dependencies) have been rebuilt.
 func WithPitrRestore(ctx context.Context) context.Context {
-	return context.WithValue(ctx, pitrRestoreKey{}, make(map[pitrRestoreScope][]string))
+	return context.WithValue(ctx, pitrRestoreKey{}, make(map[pitrRestoreScope][]pitrDrop))
 }
 
-func deferPitrDrop(ctx context.Context, account uint32, database bool, id uint64) bool {
-	pending, ok := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]string)
-	if !ok || id == 0 {
+func deferPitrDrop(ctx context.Context, account uint32, drop pitrDrop) bool {
+	pending, ok := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
+	if !ok || drop.id == 0 {
 		return false
 	}
-	scope := pitrRestoreScope{account, database}
-	pending[scope] = append(pending[scope], strconv.FormatUint(id, 10))
+	scope := pitrRestoreScope{account, drop.table == ""}
+	pending[scope] = append(pending[scope], drop)
 	return true
 }
 
@@ -62,18 +66,30 @@ func deferPitrDrop(ctx context.Context, account uint32, database bool, id uint64
 // A table absent at the restore point has no successor. Retire its policy
 // exactly as a terminal DROP would. Never reactivate a previously retired row.
 func RebindRestoredPitrs(ctx context.Context, now int64, batchSize int, exec func(string) error) error {
-	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]string)
-	for scope, ids := range pending {
+	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
+	for scope, drops := range pending {
 		level, catalog, on, id := "table", "mo_tables", "t.reldatabase = p.database_name and t.relname = p.table_name", "t.rel_id"
 		if scope.database {
 			level, catalog, on, id = "database", "mo_database", "t.datname = p.database_name", "t.dat_id"
 		}
-		for chunk := range slices.Chunk(ids, batchSize) {
-			sql := fmt.Sprintf("update mo_catalog.mo_pitr p left join mo_catalog.%s t on t.account_id = p.account_id and %s "+
+		for chunk := range slices.Chunk(drops, batchSize) {
+			// A rename preserves the physical ID but not the bound name.
+			// Match both on the nullable side so a mismatch retires the
+			// policy without lending it to a bystander at its former name.
+			ids, matches := make([]string, len(chunk)), make([]string, len(chunk))
+			for i, drop := range chunk {
+				ids[i] = strconv.FormatUint(drop.id, 10)
+				match := fmt.Sprintf("p.obj_id = %d and p.database_name = '%s'", drop.id, sqlquote.EscapeString(drop.db))
+				if !scope.database {
+					match += " and p.table_name = '" + sqlquote.EscapeString(drop.table) + "'"
+				}
+				matches[i] = "(" + match + ")"
+			}
+			sql := fmt.Sprintf("update mo_catalog.mo_pitr p left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) "+
 				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
 				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) "+
 				"where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
-				catalog, on, id, id, id, now, scope.account, level, strings.Join(chunk, ","))
+				catalog, on, strings.Join(matches, " or "), id, id, id, now, scope.account, level, strings.Join(ids, ","))
 			if err := exec(sql); err != nil {
 				return err
 			}
