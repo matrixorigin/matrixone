@@ -176,6 +176,11 @@ func TestIssue25782BroadcastHashBuildFailsClosedUnderHardBudget(t *testing.T) {
 	// cross-pipeline result rollback. The HashJoin unit contract separately
 	// proves that every consumer of one failed shared JoinMap stops before probe.
 	execJoinSpillSQL(t, ctx, conn, "set @@max_dop = 1")
+	// The parallel EXPLAIN above must choose broadcast on its own. Pin
+	// the single-consumer protocol probe to that topology even if the
+	// background statistics refresh replaces the patched estimates.
+	execJoinSpillSQL(t, ctx, conn, `set session optimizer_hints = "forceOneCN=1,joinOrdering=1,determineShuffle=1"`)
+	checkBroadcastPlan()
 
 	spillBefore := promtestutil.ToFloat64(
 		metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1"))
