@@ -274,6 +274,74 @@ func TestSessionDependentPlansAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestExplicitRangeCollation(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set names utf8mb4 collate utf8mb4_bin")
+		require.NoError(t, err)
+		t.Run("scalar subquery in selective range", func(t *testing.T) {
+			for _, stmt := range []string{"create database range_subqueries", "create table range_subqueries.t(n int)", "insert into range_subqueries.t values (2),(5)"} {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err)
+			}
+			defer conn.ExecContext(ctx, "drop database range_subqueries")
+			rows, err := conn.QueryContext(ctx, `select n,
+ case when n>0 then (select max(n) from range_subqueries.t) not between 2 and 10 else false end,
+ (select max(n) from range_subqueries.t) not between 2 and 10
+ from range_subqueries.t order by n`)
+			require.NoError(t, err)
+			defer rows.Close()
+			for _, want := range []int{2, 5} {
+				require.True(t, rows.Next())
+				var n, conditional, plain int
+				require.NoError(t, rows.Scan(&n, &conditional, &plain))
+				require.Equal(t, []int{want, 0, 0}, []int{n, conditional, plain})
+			}
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		})
+		for _, tc := range []struct {
+			sql  string
+			want int
+		}{
+			{"(select max(n) from (select 2 n union all select 5) t) not between (select min(n) from (select 2 n union all select 5) t) and 10", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_bin and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_bin and 'b'", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_general_ci and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_general_ci and 'b'", 0},
+			{"'a\t' not between 'a ' collate utf8mb4_unicode_ci and 'b'", 1},
+			{"'a!' not between 'a ' collate utf8mb4_unicode_ci and 'b'", 0},
+			{"'a\t' < 'a ' collate utf8mb4_unicode_ci", 1},
+			{"'a\u00a0' = 'a ' collate utf8mb4_unicode_ci", 1},
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c'", 1},
+			{"'Z' between lower('a' collate utf8mb4_unicode_ci) and 'c'", 0},
+			{"'Z' not between lower('a' collate utf8mb4_unicode_ci) and 'c'", 1},
+			{"'B' not between 'a' and lower('C' collate utf8mb4_unicode_ci)", 0},
+			{"('B' not between null and lower('C' collate utf8mb4_unicode_ci)) is null", 1},
+			{"'Z' not between 'a' collate utf8mb4_unicode_ci and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c' collate utf8mb4_unicode_ci", 1},
+			{"'B' between 'a' and 'c'", 0},
+			{"'Z' not between null and 'c' collate utf8mb4_unicode_ci", 1},
+			{"('B' not between null and 'c' collate utf8mb4_unicode_ci) is null", 1},
+			{"'A' not between 'b' collate utf8mb4_general_ci and null", 1},
+			{"(null between 'b' collate utf8mb4_general_ci and 'c') is null", 1},
+		} {
+			var got int
+			require.NoError(t, conn.QueryRowContext(ctx, "select "+tc.sql).Scan(&got), tc.sql)
+			require.Equal(t, tc.want, got, tc.sql)
+		}
+	})
+}
+
 func TestDatabaseContextAcrossStatements(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

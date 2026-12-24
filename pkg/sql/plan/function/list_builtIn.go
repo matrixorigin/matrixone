@@ -15,6 +15,7 @@
 package function
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -870,7 +871,7 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `ilike`
+	// function `ilike`: slot 0 retains the released two-argument fast paths.
 	{
 		functionId: ILIKE,
 		class:      plan.Function_STRICT,
@@ -878,7 +879,7 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
 				if inputs[0].Oid.IsMySQLString() && inputs[1].Oid.IsMySQLString() {
-					return newCheckResultWithSuccess(0)
+					return newCheckResultWithSuccess(2)
 				}
 			} else if len(inputs) == 3 {
 				if inputs[0].Oid.IsMySQLString() && inputs[1].Oid.IsMySQLString() && inputs[2].Oid.IsMySQLString() {
@@ -895,11 +896,20 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInRegexp().iLikeFn
+					return newOpBuiltInRegexp().legacyILikeFn
 				},
 			},
 			{
 				overloadId: 1,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInRegexp().iLikeFn
+				},
+			},
+			{
+				overloadId: 2,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
@@ -13850,12 +13860,18 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: UNICODE_CI_KEY,
 		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
-		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCIKey }}},
+		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCIKey }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICompare }},
+			{overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return collatedBetween(compareUnicodeCI) }},
+		},
 	},
 	{
 		functionId: UNICODE_CI_LIKE,
 		class:      plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
-		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }}},
+		Overloads: []overload{
+			{overloadId: 0, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCILike }},
+			{overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_bool.ToType() }, newOp: func() executeLogicOfOverload { return unicodeCICharacterLike }},
+		},
 	},
 	{
 		functionId: ENUM_GENERAL_CI_KEY,
@@ -13879,6 +13895,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareGeneralCI) },
 		}},
 	},
 	{
@@ -13916,6 +13937,11 @@ var supportedOthersBuiltIns = []FuncNew{
 			args:       []types.T{types.T_varchar, types.T_varchar},
 			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 			newOp:      func() executeLogicOfOverload { return collationUTF8BinCompare },
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return collatedBetween(collation.CompareUTF8Bin) },
 		}},
 	},
 

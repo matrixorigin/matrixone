@@ -749,6 +749,29 @@ added  ¦  utf8mb4  ¦  utf8mb4_bin  ¦  Added payload
 SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 ➤ payload_hex[12,-1,0]  𝄀
 F09F9880
+CREATE TABLE t_ci_raw (
+id INT PRIMARY KEY,
+k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+v INT,
+UNIQUE KEY uk(k)
+);
+INSERT INTO t_ci_raw VALUES (1, 'AbC', 9), (2, 'abc', 99);
+SELECT id FROM t_ci_raw WHERE k = 'abc' ORDER BY id;
+➤ id[4,32,0]  𝄀
+2
+ALTER TABLE t_ci_raw ADD COLUMN extra INT;
+SELECT id FROM t_ci_raw WHERE k REGEXP '^ab' ORDER BY id;
+➤ id[4,32,0]  𝄀
+2
+UPDATE t_ci_raw SET v = 100 WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+➤ id[4,32,0]  ¦  k[12,-1,0]  ¦  v[4,32,0]  𝄀
+1  ¦  AbC  ¦  9  𝄀
+2  ¦  abc  ¦  100
+DELETE FROM t_ci_raw WHERE k = 'abc';
+SELECT id, k, v FROM t_ci_raw ORDER BY id;
+➤ id[4,32,0]  ¦  k[12,-1,0]  ¦  v[4,32,0]  𝄀
+1  ¦  AbC  ¦  9
 DROP DATABASE IF EXISTS charset_test;
 DROP DATABASE IF EXISTS charset_test_utf8;
 DROP DATABASE IF EXISTS charset_test_utf8mb4;

@@ -382,6 +382,9 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			builder.canProjectEnumOrdinal(expr, domain) {
 			typ = domain
 		}
+		if types.T(typ.Id) == types.T_any {
+			return nil, nil, moerr.NewNotSupportedf(ctx.GetContext(), "unresolved type for CTAS column %s", bindCtx.headings[i])
+		}
 		defaultVal.NullAbility = ctasExprCanBeNull(expr)
 		cols[i] = &plan.ColDef{
 			Name:    sqlcompat.ToLower(bindCtx.headings[i]),
@@ -487,6 +490,11 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 		return nil, err
 	} else if sub != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot create view in subscription database")
+	}
+
+	if stmt.Replace && !stmt.IfNotExists {
+		ctx.SetBuildingAlterView(true, createView.Database, string(viewName))
+		defer ctx.SetBuildingAlterView(false, "", "")
 	}
 
 	tableDef, err := genViewTableDef(ctx, stmt.AsSource, stmt.ColNames)
@@ -3744,6 +3752,13 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 	} else {
+		// Temporary tables shadow same-named permanent tables, but TRUNCATE is
+		// not supported for temporary tables. Reject the visible temporary table
+		// here so execution can never fall through to the hidden permanent table.
+		if tableDef.GetIsTemporary() {
+			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
+		}
+
 		if tableDef.TableType == catalog.SystemSourceRel {
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate source '%v' ", truncateTable.Table)
 		}
