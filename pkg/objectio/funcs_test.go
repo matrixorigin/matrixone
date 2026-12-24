@@ -1609,3 +1609,38 @@ func TestReadOneBlockAllColumnsWindowMaterializesRequestedRows(t *testing.T) {
 	mpool.DeleteMPool(queryMP)
 	mpool.DeleteMPool(writerMP)
 }
+
+func TestCopyCachedLegacyNullColumn(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, allNull := range []bool{true, false} {
+		src := vector.NewVec(types.T_text.ToType())
+		require.NoError(t, vector.AppendBytes(src, nil, true, mp))
+		require.NoError(t, vector.AppendBytes(src, []byte("value"), allNull, mp))
+		payload, err := src.MarshalBinary()
+		require.NoError(t, err)
+		src.Free(mp)
+		header := EncodeIOEntryHeader(&IOEntryHeader{Type: IOET_ColData, Version: IOET_ColumnData_V2})
+		data, err := validateVectorCacheData(fileservice.NewBytes(append(header, payload...)))
+		require.NoError(t, err)
+		dst := vector.NewVec(types.T_any.ToType())
+		require.Error(t, CopyCachedVectorRows(dst, data, []int64{2}, mp))
+		require.Zero(t, dst.Length())
+		if allNull {
+			require.NoError(t, CopyCachedVectorRows(dst, data, []int64{1}, mp))
+			require.NoError(t, CopyCachedVectorAll(dst, data, mp))
+			require.True(t, dst.AllNull())
+			require.Equal(t, 3, dst.Length())
+			dst.CleanOnlyData()
+			require.Zero(t, dst.Length())
+		} else {
+			// A selection of just NULL rows must not hide a type mismatch.
+			require.Error(t, CopyCachedVectorRows(dst, data, []int64{0}, mp))
+			require.Error(t, CopyCachedVectorAll(dst, data, mp))
+			require.Zero(t, dst.Length())
+		}
+		dst.Free(mp)
+		data.Release()
+	}
+	require.Zero(t, mp.CurrNB())
+}

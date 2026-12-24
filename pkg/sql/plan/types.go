@@ -289,6 +289,7 @@ type QueryBuilder struct {
 	viewDependencySnapshot         *Snapshot
 	resolveRestoreViewSubscription func(string) (*SubscriptionMeta, error)
 	viewBindingMode
+	activeViews                      map[string]struct{}
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
@@ -501,9 +502,10 @@ type cteOccurrence struct {
 }
 
 type CteBindState struct {
-	cte           *CTERef
-	cteBindType   int
-	recScanNodeId int32
+	cte                    *CTERef
+	cteBindType            int
+	recScanNodeId          int32
+	recursiveRefQueryBlock *BindContext
 }
 
 func (state CteBindState) masked(name string) bool {
@@ -532,7 +534,9 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	insertAlias      *insertRowAlias
+	insertAlias *insertRowAlias
+	// Structural scopes inherit their SELECT. Subqueries start a new one.
+	queryBlockOwner  *BindContext
 	queryPublication bool
 	binder           Binder
 	publishedView    *publishedViewScope
@@ -677,8 +681,6 @@ type BindContext struct {
 	snapshot *Snapshot
 	// all view keys(dbName#viewName)
 	views []string
-	//view in binding or already bound
-	boundViews map[[2]string]*tree.CreateView
 	// viewChain tracks view lineage for the current bind context.
 	viewChain []string
 	// directView tracks the outermost view referenced by the user.

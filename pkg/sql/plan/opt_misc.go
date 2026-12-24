@@ -856,6 +856,10 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 		return nil
 	}
 
+	// A later pass can change the join inputs or add another hash key.
+	if node.Stats != nil && node.Stats.HashmapStats != nil {
+		node.Stats.HashmapStats.HashOnPK = false
+	}
 	leftColMap := determineHashOnPK(node.Children[0], builder)
 	rightColMap := determineHashOnPK(node.Children[1], builder)
 	if rightColMap == nil {
@@ -882,24 +886,21 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 	exprLeftCols := make([]uint64, len(exprs))
 	exprRightCols := make([]uint64, len(exprs))
 	for i, cond := range exprs {
-		switch condImpl := cond.Expr.(type) {
-		case *plan.Expr_F:
-			expr := condImpl.F.Args[0]
-			switch exprImpl := expr.Expr.(type) {
-			case *plan.Expr_Col:
-				exprLeftCols[i] = (uint64(exprImpl.Col.RelPos) << 32) | uint64(exprImpl.Col.ColPos)
-			}
-			expr = condImpl.F.Args[1]
-			switch exprImpl := expr.Expr.(type) {
-			case *plan.Expr_Col:
-				//the nullable column ref is not primary key.
-				//can not use the hashOnPk.
-				//it assume build hashamp on right side.
-				if !expr.Typ.NotNullable {
-					return nil
-				}
-				exprRightCols[i] = (uint64(exprImpl.Col.RelPos) << 32) | uint64(exprImpl.Col.ColPos)
-			}
+		// isEquiCond has put the build key on the right. HashOnPK uses
+		// hash IDs as row positions, so even an extra key that skips a
+		// NULL row invalidates the shortcut. Require direct, non-null
+		// build columns for every equality, not just the primary key.
+		args := cond.GetF().Args
+		right := args[1].GetCol()
+		if right == nil || !args[1].Typ.NotNullable {
+			return nil
+		}
+		exprRightCols[i] = (uint64(right.RelPos) << 32) | uint64(right.ColPos)
+		if left := args[0].GetCol(); left != nil {
+			exprLeftCols[i] = (uint64(left.RelPos) << 32) | uint64(left.ColPos)
+		} else {
+			// An expression cannot establish a column equivalence with (0, 0).
+			exprLeftCols[i] = ^uint64(0)
 		}
 	}
 
