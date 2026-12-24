@@ -1464,7 +1464,9 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 		if (node.OnDuplicateAction == plan.Node_FAIL || node.OnDuplicateAction == plan.Node_IGNORE) && len(node.DedupJoinCtx.OldColList) > 0 {
 			arg.DelColIdx = node.DedupJoinCtx.OldColList[0].ColPos
 			if len(node.DedupJoinCtx.OldColList) > 1 {
-				arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				if arg.DedupBuildKeepLast {
+					arg.DedupDeleteMarkerColIdx = node.DedupJoinCtx.OldColList[1].ColPos
+				}
 				arg.DedupDeleteKeepColIdxList = dedupDeleteKeepColIdxList(node)
 			}
 		}

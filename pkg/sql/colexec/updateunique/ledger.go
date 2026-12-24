@@ -35,11 +35,6 @@ const (
 	updateLedgerIteratorScratch
 )
 
-const (
-	updateKeyOriginal uint8 = 1 << iota
-	updateKeyLive
-)
-
 // updateKeyLedgerAllocations are shared by the key ledgers of one owner.
 type updateKeyLedgerAllocations struct {
 	hash     *hashtable.AllocationAccountSelection
@@ -65,22 +60,23 @@ func newUpdateKeyLedgerAllocations(account *mpool.AllocationAccount) (*updateKey
 }
 
 // updateKeyLedger tracks one UNIQUE key domain for all rows participating in
-// one alias stage. The snapshot lookup supplies whether a proposed key exists;
+// one alias stage. The snapshot lookup supplies the number of matches;
 // this ledger distinguishes an outside owner from a participant that released
 // the key and tracks keys accepted earlier in the stage.
 //
 // All participants must be added before deciding any candidate. A ledger is
 // owned by one execution and is not safe for concurrent use.
 type updateKeyLedger struct {
-	keys    *hashmap.StrHashMap
-	iter    hashmap.Iterator
-	owners  *vector.Vector
-	flags   *vector.Vector
-	keyType types.Type
-	hasType bool
+	keys     *hashmap.StrHashMap
+	iter     hashmap.Iterator
+	original *vector.Vector
+	live     *vector.Vector
+	keyType  types.Type
+	hasType  bool
 }
 
-func newUpdateKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
+// INSERT only needs set membership. UPDATE adds owner counts for releases.
+func newInsertKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
 	if mp == nil || alloc == nil || alloc.hash == nil || alloc.vector == nil || alloc.iterator == nil {
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
@@ -88,18 +84,23 @@ func newUpdateKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*up
 	if err != nil {
 		return nil, err
 	}
-	owners, err := vector.NewOffHeapVecWithTypeAndAllocation(types.T_Rowid.ToType(), alloc.vector)
+	return &updateKeyLedger{keys: keys, iter: keys.NewIterator()}, nil
+}
+
+func newUpdateKeyLedger(mp *mpool.MPool, alloc *updateKeyLedgerAllocations) (*updateKeyLedger, error) {
+	l, err := newInsertKeyLedger(mp, alloc)
 	if err != nil {
-		keys.Free()
 		return nil, err
 	}
-	flags, err := vector.NewOffHeapVecWithTypeAndAllocation(types.T_uint8.ToType(), alloc.vector)
+	l.original, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
+	if err == nil {
+		l.live, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), alloc.vector)
+	}
 	if err != nil {
-		owners.Free(mp)
-		keys.Free()
+		l.close(mp)
 		return nil, err
 	}
-	return &updateKeyLedger{keys: keys, iter: keys.NewIterator(), owners: owners, flags: flags}, nil
+	return l, nil
 }
 
 func (l *updateKeyLedger) close(mp *mpool.MPool) {
@@ -114,13 +115,13 @@ func (l *updateKeyLedger) close(mp *mpool.MPool) {
 		l.keys.Free()
 		l.keys = nil
 	}
-	if l.owners != nil {
-		l.owners.Free(mp)
-		l.owners = nil
+	if l.original != nil {
+		l.original.Free(mp)
+		l.original = nil
 	}
-	if l.flags != nil {
-		l.flags.Free(mp)
-		l.flags = nil
+	if l.live != nil {
+		l.live.Free(mp)
+		l.live = nil
 	}
 }
 
@@ -153,7 +154,10 @@ func (l *updateKeyLedger) find(key *vector.Vector, row int) (int, error) {
 		return -1, nil
 	}
 	group := int(groups[0] - 1)
-	if group < 0 || group >= l.owners.Length() || group >= l.flags.Length() {
+	if l.original == nil {
+		return group, nil
+	}
+	if group < 0 || group >= l.original.Length() || group >= l.live.Length() {
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE key owner")
 	}
 	return group, nil
@@ -174,116 +178,122 @@ func (l *updateKeyLedger) insert(mp *mpool.MPool, key *vector.Vector, row int) (
 		return -1, nil
 	}
 	group := int(groups[0] - 1)
-	if group == l.owners.Length() {
-		if err = vector.AppendFixed(l.owners, types.Rowid{}, false, mp); err != nil {
+	if l.original == nil {
+		return group, nil
+	}
+	if group == l.original.Length() {
+		if err = vector.AppendFixed(l.original, int64(0), false, mp); err != nil {
 			return -1, err
 		}
-		if err = vector.AppendFixed(l.flags, uint8(0), false, mp); err != nil {
+		if err = vector.AppendFixed(l.live, int64(0), false, mp); err != nil {
 			return -1, err
 		}
 	}
-	if group < 0 || group >= l.owners.Length() || group >= l.flags.Length() {
+	if group < 0 || group >= l.original.Length() || group >= l.live.Length() {
 		return -1, moerr.NewInternalErrorNoCtx("invalid repeated UPDATE key owner")
 	}
 	return group, nil
 }
 
-// addParticipant registers the snapshot and current key of a physical row.
-// A duplicate non-NULL key indicates invalid input to the stage.
-func (l *updateKeyLedger) addParticipant(mp *mpool.MPool, original, current *vector.Vector, row int, owner types.Rowid) error {
-	group, err := l.insert(mp, original, row)
-	if err != nil {
+// The input has one row per physical participant. Distinct legacy rows can
+// share a normalized floating key, including when only some of them move.
+func (l *updateKeyLedger) addParticipant(mp *mpool.MPool, original, current *vector.Vector, row int, counted bool) error {
+	if err := l.addOwner(mp, original, row, l.original, counted); err != nil {
 		return err
 	}
-	if group >= 0 {
-		flags := vector.GetFixedAtNoTypeCheck[uint8](l.flags, group)
-		if flags&updateKeyOriginal != 0 {
-			return moerr.NewInternalErrorNoCtx("duplicate original repeated UPDATE key")
-		}
-		if err = vector.SetFixedAtNoTypeCheck(l.flags, group, flags|updateKeyOriginal); err != nil {
-			return err
-		}
-	}
-	group, err = l.insert(mp, current, row)
+	return l.addOwner(mp, current, row, l.live, counted)
+}
+
+func (l *updateKeyLedger) addOwner(mp *mpool.MPool, key *vector.Vector, row int, counts *vector.Vector, counted bool) error {
+	group, err := l.insert(mp, key, row)
 	if err != nil || group < 0 {
 		return err
 	}
-	flags := vector.GetFixedAtNoTypeCheck[uint8](l.flags, group)
-	if flags&updateKeyLive != 0 && vector.GetFixedAtNoTypeCheck[types.Rowid](l.owners, group) != owner {
-		return moerr.NewInternalErrorNoCtx("duplicate current repeated UPDATE key")
+	n := vector.GetFixedAtNoTypeCheck[int64](counts, group)
+	if !counted && n != 0 {
+		return moerr.NewInternalErrorNoCtx("duplicate repeated UPDATE key")
 	}
-	if err = vector.SetFixedAtNoTypeCheck(l.owners, group, owner); err != nil {
-		return err
-	}
-	return vector.SetFixedAtNoTypeCheck(l.flags, group, flags|updateKeyLive)
-}
-
-func (l *updateKeyLedger) conflicts(proposed *vector.Vector, row int, owner types.Rowid, snapshotHit bool) (bool, error) {
-	group, err := l.find(proposed, row)
-	if err != nil || proposed.IsNull(uint64(row)) {
-		return false, err
-	}
-	if group < 0 {
-		return snapshotHit, nil
-	}
-	flags := vector.GetFixedAtNoTypeCheck[uint8](l.flags, group)
-	if flags&updateKeyLive != 0 && vector.GetFixedAtNoTypeCheck[types.Rowid](l.owners, group) != owner {
-		return true, nil
-	}
-	return snapshotHit && flags&updateKeyOriginal == 0, nil
-}
-
-func (l *updateKeyLedger) move(mp *mpool.MPool, current, proposed *vector.Vector, row int, owner types.Rowid) error {
-	group, err := l.find(current, row)
-	if err != nil {
-		return err
-	}
-	if group < 0 && !current.IsNull(uint64(row)) {
-		return moerr.NewInternalErrorNoCtx("missing current repeated UPDATE key")
-	}
-	if group >= 0 {
-		flags := vector.GetFixedAtNoTypeCheck[uint8](l.flags, group)
-		if flags&updateKeyLive == 0 || vector.GetFixedAtNoTypeCheck[types.Rowid](l.owners, group) != owner {
-			return moerr.NewInternalErrorNoCtx("invalid current repeated UPDATE key owner")
-		}
-		if err = vector.SetFixedAtNoTypeCheck(l.flags, group, flags&^updateKeyLive); err != nil {
-			return err
-		}
-	}
-	group, err = l.insert(mp, proposed, row)
-	if err != nil || group < 0 {
-		return err
-	}
-	flags := vector.GetFixedAtNoTypeCheck[uint8](l.flags, group)
-	if flags&updateKeyLive != 0 && vector.GetFixedAtNoTypeCheck[types.Rowid](l.owners, group) != owner {
-		return moerr.NewInternalErrorNoCtx("repeated UPDATE key was not admitted")
-	}
-	if err = vector.SetFixedAtNoTypeCheck(l.owners, group, owner); err != nil {
-		return err
-	}
-	return vector.SetFixedAtNoTypeCheck(l.flags, group, flags|updateKeyLive)
+	return vector.SetFixedAtNoTypeCheck(counts, group, n+1)
 }
 
 type updateKeyCandidate struct {
-	ledger      *updateKeyLedger
-	current     *vector.Vector
-	proposed    *vector.Vector
-	row         int
-	snapshotHit bool
+	ledger       *updateKeyLedger
+	current      *vector.Vector
+	proposed     *vector.Vector
+	row          int
+	snapshotHits int64
+}
+
+func (c updateKeyCandidate) conflicts() (bool, error) {
+	l := c.ledger
+	group, err := l.find(c.proposed, c.row)
+	if err != nil || c.proposed.IsNull(uint64(c.row)) {
+		return false, err
+	}
+	if group < 0 {
+		return c.snapshotHits > 0, nil
+	}
+	if c.current == nil {
+		return true, nil
+	}
+	// Snapshot owners outside this stage cannot have released the key.
+	if c.snapshotHits > vector.GetFixedAtNoTypeCheck[int64](l.original, group) {
+		return true, nil
+	}
+	live := vector.GetFixedAtNoTypeCheck[int64](l.live, group)
+	if live != 1 {
+		return live > 0, nil
+	}
+	// Exactly one decision per participant, so its own current key is
+	// still reserved until this candidate has passed every constraint.
+	current, err := l.find(c.current, c.row)
+	return current != group, err
+}
+
+func (c updateKeyCandidate) move(mp *mpool.MPool) error {
+	l := c.ledger
+	if c.current == nil {
+		_, err := l.insert(mp, c.proposed, c.row)
+		return err
+	}
+	group, err := l.find(c.current, c.row)
+	if err != nil {
+		return err
+	}
+	if group < 0 && !c.current.IsNull(uint64(c.row)) {
+		return moerr.NewInternalErrorNoCtx("missing current repeated UPDATE key")
+	}
+	if group >= 0 {
+		n := vector.GetFixedAtNoTypeCheck[int64](l.live, group)
+		if n == 0 {
+			return moerr.NewInternalErrorNoCtx("invalid current repeated UPDATE key owner")
+		}
+		if err = vector.SetFixedAtNoTypeCheck(l.live, group, n-1); err != nil {
+			return err
+		}
+	}
+	group, err = l.insert(mp, c.proposed, c.row)
+	if err != nil || group < 0 {
+		return err
+	}
+	if vector.GetFixedAtNoTypeCheck[int64](l.live, group) != 0 {
+		return moerr.NewInternalErrorNoCtx("repeated UPDATE key was not admitted")
+	}
+	return vector.SetFixedAtNoTypeCheck(l.live, group, int64(1))
 }
 
 // acceptUpdateKeys checks all constraints before releasing or reserving any
 // key. If an allocation fails while applying an accepted candidate, the caller
 // must discard the stage without publishing its output.
-func acceptUpdateKeys(mp *mpool.MPool, owner types.Rowid, candidates []updateKeyCandidate) (bool, error) {
+func acceptUpdateKeys(mp *mpool.MPool, candidates []updateKeyCandidate) (bool, error) {
 	for _, candidate := range candidates {
-		conflict, err := candidate.ledger.conflicts(candidate.proposed, candidate.row, owner, candidate.snapshotHit)
+		conflict, err := candidate.conflicts()
 		if err != nil || conflict {
 			return false, err
 		}
 	}
 	for _, candidate := range candidates {
-		if err := candidate.ledger.move(mp, candidate.current, candidate.proposed, candidate.row, owner); err != nil {
+		if err := candidate.move(mp); err != nil {
 			return false, err
 		}
 	}

@@ -232,7 +232,7 @@ select run_id from pk_prefix_execution where user_id='owner' and run_id='root';
 
 -- SQL equality merges signed zeros even though serialized index keys differ.
 create table pk_prefix_float(a int not null,id int not null,d double,payload int,
-  primary key(a,id),unique key uq_ad(a,d));
+  primary key(a,id),unique key uq_ad(a,d,id));
 insert into pk_prefix_float values
 (1,1,cast('0' as double),100),(1,2,cast('-0' as double),200);
 select payload from pk_prefix_float ignore index(uq_ad) where a=1 and d=0 order by payload;

@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package updateunique admits the contributions of one alias in a repeated
-// UPDATE target. Its input must contain exactly one row per physical target.
+// Package updateunique admits whole DML rows across unique constraints.
 package updateunique
 
 import (
@@ -31,9 +30,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// Key identifies the input columns for one constraint. SnapshotHit says if
-// the proposed key existed at the statement snapshot, including keys owned by
-// other participating rows. The planner must use the writer's key encoding.
+// Key identifies the input columns for one constraint. SnapshotHit is a
+// boolean for single-owner keys or an INT64 count when the same normalized
+// key can match multiple stored rows. Both include participating owners.
 type Key struct {
 	Original, Current, Proposed, SnapshotHit int
 }
@@ -49,7 +48,10 @@ type Check struct {
 	NotNull bool
 }
 
-// UpdateUnique appends an accepted boolean to each input row. The producer
+// For INSERT IGNORE, RowID == -1 identifies an ordered stream with all
+// snapshot conflicts removed. Only Proposed key positions are used.
+//
+// For UPDATE, UpdateUnique appends an accepted boolean to each input row. The producer
 // supplies original and current keys for every participant, including rows
 // whose Active flag is false. Only active rows can change key ownership.
 //
@@ -141,19 +143,23 @@ func (op *UpdateUnique) Prepare(proc *process.Process) error {
 		op.ctr.prepared = true
 		return nil
 	}
-	op.ctr.source = materialized.NewSource(2)
-	if err := op.ctr.source.Begin(proc.Mp(), op.SpillConfig); err != nil {
-		op.cleanup(proc)
-		return err
-	}
-	var err error
-	op.ctr.decisions, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_bool.ToType(), op.alloc.vector)
-	if err != nil {
-		op.cleanup(proc)
-		return err
+	newLedger := newInsertKeyLedger
+	if op.RowID >= 0 {
+		newLedger = newUpdateKeyLedger
+		op.ctr.source = materialized.NewSource(2)
+		if err := op.ctr.source.Begin(proc.Mp(), op.SpillConfig); err != nil {
+			op.cleanup(proc)
+			return err
+		}
+		var err error
+		op.ctr.decisions, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_bool.ToType(), op.alloc.vector)
+		if err != nil {
+			op.cleanup(proc)
+			return err
+		}
 	}
 	for range op.Keys {
-		ledger, err := newUpdateKeyLedger(proc.Mp(), op.alloc)
+		ledger, err := newLedger(proc.Mp(), op.alloc)
 		if err != nil {
 			op.cleanup(proc)
 			return err
@@ -172,8 +178,8 @@ func (op *UpdateUnique) Call(proc *process.Process) (vm.CallResult, error) {
 	if op.ctr.done {
 		return vm.CallResult{Status: vm.ExecStop}, nil
 	}
-	if len(op.Keys) == 0 {
-		return op.callWithoutKeys(proc)
+	if len(op.Keys) == 0 || op.RowID < 0 {
+		return op.callStreaming(proc)
 	}
 	if !op.ctr.decided {
 		if err := op.collectAndDecide(proc); err != nil {
@@ -217,9 +223,8 @@ func (op *UpdateUnique) Call(proc *process.Process) (vm.CallResult, error) {
 	return vm.CallResult{Batch: bat, Status: vm.ExecNext}, nil
 }
 
-// Without changed constraints each present role is accepted. This path can
-// stream instead of retaining and replaying all participants.
-func (op *UpdateUnique) callWithoutKeys(proc *process.Process) (vm.CallResult, error) {
+// Inserts and updates without key transitions need no owner replay.
+func (op *UpdateUnique) callStreaming(proc *process.Process) (vm.CallResult, error) {
 	input, err := vm.ChildrenCall(op.GetChildren(0), proc, op.OpAnalyzer)
 	if err != nil {
 		return vm.CancelResult, err
@@ -235,6 +240,12 @@ func (op *UpdateUnique) callWithoutKeys(proc *process.Process) (vm.CallResult, e
 		return vm.CancelResult, moerr.NewInternalErrorNoCtx("unexpected recursive batch in update unique")
 	}
 	if input.Batch.IsEmpty() {
+		return input, nil
+	}
+	if op.RowID < 0 {
+		if input.Batch, err = op.admitInserts(proc, input.Batch); err != nil {
+			return vm.CancelResult, err
+		}
 		return input, nil
 	}
 	if err = op.validate(input.Batch); err != nil {
@@ -349,9 +360,10 @@ func (op *UpdateUnique) collectAndDecide(proc *process.Process) error {
 			if idVec.IsNull(uint64(row)) {
 				return moerr.NewInternalErrorNoCtx("null repeated UPDATE participant")
 			}
-			owner := vector.GetFixedAtNoTypeCheck[types.Rowid](idVec, row)
 			for i, key := range op.Keys {
-				if err = op.ctr.ledgers[i].addParticipant(proc.Mp(), input.Batch.Vecs[key.Original], input.Batch.Vecs[key.Current], row, owner); err != nil {
+				vecs := input.Batch.Vecs
+				counted := vecs[key.SnapshotHit].GetType().Oid == types.T_int64
+				if err = op.ctr.ledgers[i].addParticipant(proc.Mp(), vecs[key.Original], vecs[key.Current], row, counted); err != nil {
 					return err
 				}
 			}
@@ -407,14 +419,19 @@ func (op *UpdateUnique) decideBatch(proc *process.Process, bat *batch.Batch) err
 				if hit.IsNull(uint64(row)) {
 					return moerr.NewInternalErrorNoCtx("null repeated UPDATE snapshot hit")
 				}
+				var hits int64
+				if hit.GetType().Oid == types.T_int64 {
+					hits = vector.GetFixedAtNoTypeCheck[int64](hit, row)
+				} else if vector.GetFixedAtNoTypeCheck[bool](hit, row) {
+					hits = 1
+				}
 				candidates[i] = updateKeyCandidate{
 					ledger: op.ctr.ledgers[i], current: bat.Vecs[key.Current], proposed: bat.Vecs[key.Proposed],
-					row: row, snapshotHit: vector.GetFixedAtNoTypeCheck[bool](hit, row),
+					row: row, snapshotHits: hits,
 				}
 			}
-			owner := vector.GetFixedAtNoTypeCheck[types.Rowid](bat.Vecs[op.RowID], row)
 			var err error
-			accepted, err = acceptUpdateKeys(proc.Mp(), owner, candidates)
+			accepted, err = acceptUpdateKeys(proc.Mp(), candidates)
 			if err != nil {
 				return err
 			}
@@ -452,7 +469,7 @@ func (op *UpdateUnique) validate(bat *batch.Batch) error {
 	}
 	for _, key := range op.Keys {
 		if !check(key.Original, types.T_any) || !check(key.Current, types.T_any) ||
-			!check(key.Proposed, types.T_any) || !check(key.SnapshotHit, types.T_bool) {
+			!check(key.Proposed, types.T_any) || (!check(key.SnapshotHit, types.T_bool) && !check(key.SnapshotHit, types.T_int64)) {
 			return moerr.NewInternalErrorNoCtx("invalid repeated UPDATE key columns")
 		}
 	}
@@ -497,3 +514,57 @@ func (op *UpdateUnique) cleanup(proc *process.Process) {
 
 func (op *UpdateUnique) Reset(proc *process.Process, _ bool, _ error) { op.cleanup(proc) }
 func (op *UpdateUnique) Free(proc *process.Process, _ bool, _ error)  { op.cleanup(proc) }
+
+// INSERT IGNORE has no previous owners to release. Snapshot conflicts have
+// already been removed, so only keys of earlier accepted rows need to survive
+// between batches. No replay or decision vector is needed.
+func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*batch.Batch, error) {
+	candidates := make([]updateKeyCandidate, len(op.Keys))
+	for i, k := range op.Keys {
+		if k.Proposed < 0 || k.Proposed >= len(bat.Vecs) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid INSERT IGNORE key column")
+		}
+		candidates[i] = updateKeyCandidate{ledger: op.ctr.ledgers[i], proposed: bat.Vecs[k.Proposed]}
+	}
+	sels := vector.GetSels()
+	defer vector.PutSels(sels)
+	for row := 0; row < bat.RowCount(); row++ {
+		if row%256 == 0 {
+			if err := context.Cause(proc.Ctx); err != nil {
+				return nil, err
+			}
+		}
+		for i := range candidates {
+			candidates[i].row = row
+		}
+		ok, err := acceptUpdateKeys(proc.Mp(), candidates)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			sels = append(sels, int64(row))
+		}
+	}
+	switch len(sels) {
+	case 0:
+		return batch.EmptyBatch, nil
+	case bat.RowCount():
+		return bat, nil
+	}
+	// A projection can reuse the same vector in multiple slots. Never shrink
+	// the borrowed child batch in place.
+	out := batch.NewWithSize(len(bat.Vecs))
+	op.ctr.output = out
+	out.Attrs = bat.Attrs
+	for i, v := range bat.Vecs {
+		col, err := vector.NewOffHeapVecWithTypeAndAllocation(*v.GetType(), op.alloc.vector)
+		if err != nil {
+			return nil, err
+		}
+		out.Vecs[i] = col
+	}
+	if err := out.Union(bat, sels, proc.Mp()); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

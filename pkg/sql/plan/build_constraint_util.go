@@ -2108,7 +2108,15 @@ func appendPrimaryConstraintPlan(
 	var lastNodeId int32
 	var err error
 
-	// need more comments here to explain checkCondition, for example, why updatePkCol is needed
+	// Hidden UNIQUE tables have a single packed column. Their source
+	// types, when present, describe the original key parts.
+	packed := tableDef.Pkey != nil && len(tableDef.Pkey.Names) > 1 && hasFloatPart(tableDef, tableDef.Pkey.Names)
+	if isUpdate && len(indexSourceColTypes) > 1 {
+		for _, typ := range indexSourceColTypes {
+			packed = packed || types.T(typ.Id).IsFloat()
+		}
+	}
+
 	// we should not checkInsertPkDup any more, insert into t values (1) checkInsertPkDup is false, however it may still conflict with pk already exists
 	if pkPos, pkTyp := getPkPos(tableDef, true); pkPos != -1 {
 		// needCheck := true
@@ -2132,7 +2140,7 @@ func appendPrimaryConstraintPlan(
 					},
 				},
 			}
-			pkColExpr, err = bindPrimaryKeyIdentityExpr(builder, pkColExpr, pkTyp)
+			pkColExpr, err = bindPrimaryKeyIdentityExpr(builder, foldConstraintKey(pkColExpr, packed), pkTyp)
 			if err != nil {
 				return err
 			}
@@ -2411,7 +2419,7 @@ func appendPrimaryConstraintPlan(
 						},
 					},
 				}
-				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{pkColExpr, rightExpr})
+				condExpr, err := bindStoredKeyEquality(builder, foldConstraintKey(pkColExpr, packed), foldConstraintKey(rightExpr, packed), pkTyp)
 				if err != nil {
 					return err
 				}
@@ -2452,6 +2460,7 @@ func appendPrimaryConstraintPlan(
 					buildExpr,
 					false,
 				)
+				hasRuntimeFilter = hasRuntimeFilter && !packed && !types.T(pkTyp.Id).IsFloat()
 				if hasRuntimeFilter {
 					scanNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
 				}
@@ -2625,9 +2634,8 @@ func bindPrimaryKeyIdentityExpr(builder *QueryBuilder, expr *Expr, typ plan.Type
 	if pkType != types.T_float32 && pkType != types.T_float64 {
 		return expr, nil
 	}
-	// FLOAT/DOUBLE primary-key identity is bit-preserving. Feed serial()
-	// encodings to duplicate-check paths so NaN payloads and signed zero are
-	// neither collapsed nor matched inconsistently by scalar-key hash joins.
+	// Preserve physical identity, including NaN payloads. Admission callers
+	// fold signed zero before serialization; old-row probes must not.
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*Expr{expr})
 }
 

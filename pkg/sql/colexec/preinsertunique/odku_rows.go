@@ -206,8 +206,7 @@ func (preInsertUnique *PreInsertUnique) publishODKUAction(proc *process.Process,
 			if index.index == nil || index.iterator == nil || index.rows == nil {
 				return -1, 0, moerr.NewInternalError(proc.Ctx, "invalid ODKU action key")
 			}
-			// The sole owner already claims every retained key. Identical
-			// physical keys require no index transition, history or copying.
+			// Identical admission keys require no index transition or copy.
 			// GROUPING has its own hash grammar and must use the full path.
 			keysUnchanged = keysUnchanged && !current.HasGrouping() && !proposed.HasGrouping() &&
 				sameODKUKey(current, int(owner), proposed, 0)
@@ -216,7 +215,10 @@ func (preInsertUnique *PreInsertUnique) publishODKUAction(proc *process.Process,
 	if !keysUnchanged {
 		defer clear(rows.changes) // Do not retain borrowed expression results, even on failure.
 		for i := range rows.changes {
-			rows.changes[i] = odkuKeyChange{next: keys.Vecs[i]}
+			// A legacy pair shares a normalized key. Registering either
+			// original as its sole owner would mask the other on a later lookup.
+			key := keys.Vecs[i]
+			rows.changes[i] = odkuKeyChange{next: key, snapshot: origin != nil && preInsertUnique.ctr.acceptedKeys[i].mayAliasZero(key, 0)}
 			if !inserting {
 				rows.changes[i].old = rows.keys.Vecs[i]
 				rows.changes[i].oldRow = int(owner)

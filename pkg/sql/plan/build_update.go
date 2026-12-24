@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -102,18 +103,60 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	builder.legacyDMLSource = true
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 	queryBindCtx := NewBindContext(builder, nil)
-	if hasRepeatedUpdateTarget(tblInfo) {
+	admit := false
+	if stmt.Ignore {
+		admit, err = builder.needsKeyAdmission(queryBindCtx, tblInfo.tableDefs, tblInfo.updateKeys, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hasRepeatedUpdateTarget(tblInfo) || admit && (tblInfo.needAggFilter || len(tblInfo.tableDefs) > 1) {
 		return buildRepeatedUpdatePlan(stmt, ctx, builder, queryBindCtx, tblInfo)
 	}
 	lastNodeId, updatePlanCtxs, err := selectUpdateTables(builder, queryBindCtx, stmt, tblInfo, nil)
 	if err != nil {
 		return nil, err
 	}
+	if admit {
+		// Keep the old image intact. An implicit ON UPDATE is a proposal too.
+		up := updatePlanCtxs[0]
+		input := builder.qry.Nodes[lastNodeId]
+		for _, col := range up.tableDef.Cols {
+			if _, ok := up.updateColPosMap[col.Name]; ok || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+				continue
+			}
+			expr := DeepCopyExpr(col.OnUpdate.Expr)
+			if err = replaceFuncId(builder.GetContext(), expr); err != nil {
+				return nil, err
+			}
+			up.updateColPosMap[col.Name] = len(input.ProjectList)
+			up.updateColLength++
+			input.ProjectList = append(input.ProjectList, expr)
+		}
+	}
 	err = rewriteUpdateQueryLastNode(builder, updatePlanCtxs, lastNodeId, stmt.Ignore)
 	if err != nil {
 		return nil, err
 	}
-	lastNodeId = appendGeneratedColumnsForUpdate(builder, queryBindCtx, updatePlanCtxs, lastNodeId, stmt.Ignore)
+	// A single-table UPDATE already produces one row per target. Feed that
+	// projection directly into the same admission stage as joined updates.
+	// Snapshot lookups can reorder it, so carry an explicit ORDER BY through.
+	ordinal := -1
+	if !admit {
+		lastNodeId = appendGeneratedColumnsForUpdate(builder, queryBindCtx, updatePlanCtxs, lastNodeId, stmt.Ignore)
+	} else if len(stmt.OrderBy) > 0 {
+		input := builder.qry.Nodes[lastNodeId]
+		project := getProjectionByLastNodeWithTag(builder, lastNodeId, input.BindingTags[0])
+		ordinal = len(project)
+		window, seq, e := builder.numberDMLRows(queryBindCtx, lastNodeId)
+		if e != nil {
+			return nil, e
+		}
+		lastNodeId = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_PROJECT, Children: []int32{window},
+			BindingTags: []int32{builder.genNewBindTag()}, ProjectList: append(project, seq),
+		}, queryBindCtx)
+	}
 	if stmt.From != nil && len(stmt.From.Tables) > 0 && tblInfo.needAggFilter {
 		partitionCols := fallbackUpdateFromDedupPartitionCols(updatePlanCtxs)
 		// A single target needs one match per row ID. Multiple targets
@@ -150,10 +193,23 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 
 	beginIdx := 0
 	checkMode := assertUpdateCheck
-	if stmt.Ignore {
+	countChanges := shouldCountClientUpdateChanges(ctx, tblInfo.objRef)
+	if admit {
+		up := updatePlanCtxs[0]
+		values := slices.Sorted(maps.Values(up.updateColPosMap))
+		sourceStep, err = appendRepeatedImages(builder, NewBindContext(builder, nil), sourceStep, updatePlanCtxs,
+			[]int{up.rowIdPos}, [][]int{values}, stmt.Ignore, countChanges, ordinal)
+		if err != nil {
+			return nil, err
+		}
+		up.uniqueKeysAdmitted = true
+		// needsKeyAdmission excludes changes on both sides of every FK.
+		// Rechecking an untouched reference could reject a legacy orphan.
+		up.skipForeignKeyChecks = true
+		checkMode = skipUpdateCheck
+	} else if stmt.Ignore {
 		checkMode = filterUpdateCheck
 	}
-	countChanges := shouldCountClientUpdateChanges(ctx, tblInfo.objRef)
 	var detectSqls []string
 	for i, tableDef := range tblInfo.tableDefs {
 		upPlanCtx := updatePlanCtxs[i]
@@ -178,6 +234,9 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 			return nil, err
 		}
 		putDmlPlanCtx(upPlanCtx)
+		if admit {
+			continue
+		}
 		sqls, err := genSqlsForCheckFKSelfRefer(ctx.GetContext(),
 			tblInfo.objRef[i].SchemaName, tableDef.Name, tableDef.Cols, tableDef.Fkeys)
 		if err != nil {
@@ -198,6 +257,58 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 			Query: query,
 		},
 	}, err
+}
+
+// Legacy joined UPDATE needs row admission even for a single changed
+// constraint. The regular planner already handles one key on its own.
+func (builder *QueryBuilder) needsKeyAdmission(bindCtx *BindContext, tables []*plan.TableDef, changes []map[string]tree.Expr, minimum int) (bool, error) {
+	needed := false
+	for i, t := range tables {
+		if len(changes[i]) == 0 {
+			continue
+		}
+		// Keep FK actions, partition routing and generated auto-increment
+		// values with their existing writers. These require more than row filtering.
+		if t.Partition != nil {
+			return false, nil
+		}
+		names := slices.Collect(maps.Keys(changes[i]))
+		for _, c := range t.Cols {
+			if _, ok := changes[i][c.Name]; ok && c.Typ.AutoIncr {
+				return false, nil
+			}
+			if c.OnUpdate != nil && c.OnUpdate.Expr != nil {
+				names = append(names, c.Name)
+			}
+		}
+		affected := odkuAffectedColumns(t, names)
+		changed := func(parts []string) bool {
+			for _, part := range parts {
+				if affected[catalog.ResolveAlias(part)] {
+					return true
+				}
+			}
+			return false
+		}
+		n := 0
+		if t.Pkey != nil && changed(t.Pkey.Names) {
+			n++
+		}
+		for _, idx := range t.Indexes {
+			if idx.Unique && changed(idx.Parts) {
+				n++
+			}
+		}
+		if n < minimum && len(tables) == 1 {
+			return false, nil
+		}
+		dependent, err := builder.changesForeignKey(bindCtx, t, func(name string) bool { return affected[name] })
+		if err != nil || dependent {
+			return false, err
+		}
+		needed = needed || n >= minimum
+	}
+	return needed, nil
 }
 
 // hasRepeatedUpdateTarget is called after generated-column DEFAULT assignments

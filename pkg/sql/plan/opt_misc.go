@@ -298,7 +298,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DELETE {
 		return false
 	}
-	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
+	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_UPDATE_UNIQUE || parentType == plan.Node_PRE_INSERT_SK {
 		return false
 	}
 	for _, expr := range node.ProjectList {
@@ -1730,6 +1730,12 @@ func (builder *QueryBuilder) lockTableIfLockNoRowsAtTheEndForDelAndUpdate() (err
 		return
 	}
 	tableDef := baseNode.TableDef
+	// The no-row fallback locks scalar PK values from the predicate.
+	// A component is not a packed key. Do not derive missing-row locks
+	// from an optimizer-generated composite scan predicate either.
+	if tableDef.Pkey == nil || len(tableDef.Pkey.Names) != 1 {
+		return
+	}
 	objRef := baseNode.ObjRef
 	tableIDs := make(map[uint64]bool)
 	tableIDs[tableDef.TblId] = true
@@ -1768,38 +1774,24 @@ func (builder *QueryBuilder) lockTableIfLockNoRowsAtTheEndForDelAndUpdate() (err
 
 	if lockTarget != nil {
 		var lockRows *Expr
-		pkName := tableDef.Name + "." + tableDef.Pkey.Names[0]
-		checkIsPkColExpr := func(e *plan.Expr) bool {
-			if col_expr, ok := e.Expr.(*plan.Expr_Col); ok {
-				if col_expr.Col.Name == pkName {
-					return true
-				}
-			}
-			return false
-		}
-
+		pkName := tableDef.Name + "." + tableDef.Pkey.PkeyColName
 		for _, expr := range baseNode.FilterList {
-			if e, ok := expr.Expr.(*plan.Expr_F); ok {
-				if e.F.Func.GetObjName() == "=" {
-					//update t1 set a = 1 where pk = 1; then we allays lock rows pk=1, even pk=1 is not exists
-					//delete from where pk = 1; then we allays lock rows pk=1, even pk=1 is not exists
-					if checkIsPkColExpr(e.F.Args[0]) && rule.IsConstant(e.F.Args[1], true) {
-						lockRows = e.F.Args[1]
-					} else if checkIsPkColExpr(e.F.Args[1]) && rule.IsConstant(e.F.Args[0], true) {
-						lockRows = e.F.Args[0]
-					}
-				} else if e.F.Func.GetObjName() == "in" {
-					//update t1 set a = 1 where pk in (1,2); then we allays lock rows pk in (1,2), even pk=1 is not exists
-					//delete from where pk in (1,2); then we allays lock rows pk in (1,2), even pk in (1,2) is not exists
-					if checkIsPkColExpr(e.F.Args[0]) && rule.IsConstant(e.F.Args[1], true) {
-						lockRows = e.F.Args[1]
-					} else if checkIsPkColExpr(e.F.Args[1]) && rule.IsConstant(e.F.Args[0], true) {
-						lockRows = e.F.Args[0]
-					}
-				}
+			f := expr.GetF()
+			if f == nil || len(f.Args) != 2 {
+				continue
+			}
+			op := f.Func.GetObjName()
+			if op != "=" && op != "in" {
+				continue
+			}
+			key, value := f.Args[0], f.Args[1]
+			if op == "=" && key.GetCol() == nil {
+				key, value = value, key
+			}
+			if col := key.GetCol(); col != nil && col.Name == pkName && rule.IsConstant(value, true) {
+				lockRows = value
 			}
 		}
-
 		lockTarget.LockRows = lockRows
 		lockTarget.LockTableAtTheEnd = false
 	}

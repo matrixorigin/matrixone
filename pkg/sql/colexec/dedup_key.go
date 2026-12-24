@@ -37,6 +37,21 @@ func ValidateDedupAction(action plan.Node_OnDuplicateAction) error {
 	}
 }
 
+// MayMatchBothZeroSigns checks a normalized constraint key. For packed
+// keys a payload hit only causes an extra physical comparison.
+func MayMatchBothZeroSigns(v *vector.Vector, row int) bool {
+	switch v.GetType().Oid {
+	case types.T_float32:
+		return vector.GetFixedAtNoTypeCheck[float32](v, row) == 0
+	case types.T_float64:
+		return vector.GetFixedAtNoTypeCheck[float64](v, row) == 0
+	case types.T_varchar, types.T_varbinary:
+		return types.MayContainConstraintZero(v.GetBytesAt(row))
+	default:
+		return false
+	}
+}
+
 // FormatDedupKey formats a duplicate key from the expression vector used by a
 // DEDUP join. FLOAT/DOUBLE primary-key identity expressions are serial(...)
 // encodings, so decode those bytes with the original column types instead of

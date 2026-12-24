@@ -587,14 +587,14 @@ func TestFetchUint64RowsWithFilterAll(t *testing.T) {
 }
 
 func TestFetchFloat32Rows(t *testing.T) {
-	values := []float32{0.1, 0.0}
+	values := []float32{0.1, float32(math.Copysign(0, -1))}
 	expectRangeValues := []float32{0.0, 0.1}
 	runFetchRowsTest(
 		t,
 		types.New(types.T_float32, 0, 0),
 		values,
 		lock.Granularity_Row,
-		values,
+		[]float32{0.1, 0},
 		expectRangeValues,
 		[]float32{-math.MaxFloat32, math.MaxFloat32},
 		func(packer *types.Packer, v float32) {
@@ -647,14 +647,14 @@ func TestFetchFloat32RowsWithFilterAll(t *testing.T) {
 }
 
 func TestFetchFloat64Rows(t *testing.T) {
-	values := []float64{0.1, 0.0}
+	values := []float64{0.1, float64(math.Copysign(0, -1))}
 	expectRangeValues := []float64{0.0, 0.1}
 	runFetchRowsTest(
 		t,
 		types.New(types.T_float64, 0, 0),
 		values,
 		lock.Granularity_Row,
-		values,
+		[]float64{0.1, 0},
 		expectRangeValues,
 		[]float64{-math.MaxFloat64, math.MaxFloat64},
 		func(packer *types.Packer, v float64) {

@@ -17,7 +17,43 @@ package function
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// ConstraintKeyInput returns the stored expression beneath the planner's
+// comparison key. Only this function folds the signs of packed floats.
+func ConstraintKeyInput(e *plan.Expr) *plan.Expr {
+	f := e.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 1 {
+		return nil
+	}
+	if id, _ := DecodeOverloadID(f.Func.Obj); id != CONSTRAINT_KEY {
+		return nil
+	}
+	return f.Args[0]
+}
+
+// SerializedFloatColumn recognizes only a one-column physical identity or
+// its signed-zero-normalized counterpart. Either equality implies membership
+// in the original column's float filter when both zero signs are included.
+func SerializedFloatColumn(e *plan.Expr) *plan.Expr {
+	f := e.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 1 {
+		return nil
+	}
+	if id, _ := DecodeOverloadID(f.Func.Obj); id != SERIAL {
+		return nil
+	}
+	col := f.Args[0]
+	if raw := ConstraintKeyInput(col); raw != nil {
+		col = raw
+	}
+	if col.GetCol() == nil || col.GetCol().ColPos < 0 || !types.T(col.Typ.Id).IsFloat() {
+		return nil
+	}
+	return col
+}
 
 type opSerial struct {
 	packer *types.Packer
@@ -45,4 +81,19 @@ func (op *opSerial) RetainedBytes() uint64 {
 		return 0
 	}
 	return op.packer.Allocated()
+}
+
+func constraintKeyType(t []types.Type) types.Type { return t[0] }
+
+func floatConstraintKey[T float32 | float64](args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, sel *FunctionSelectList) error {
+	return opUnaryFixedToFixed(args, result, proc, length, func(v T) T {
+		if v == 0 {
+			return 0
+		}
+		return v
+	}, sel)
+}
+
+func tupleConstraintKey(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, sel *FunctionSelectList) error {
+	return opUnaryBytesToBytesWithErrorCheck(args, result, proc, length, types.ConstraintTupleKey, sel)
 }

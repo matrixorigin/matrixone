@@ -560,6 +560,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			&plan.ObjectRef{ObjName: "idx_body"},
 			indexTableDef,
 			&plan.IndexDef{
+				Unique:          true,
 				Parts:           []string{"body"},
 				IndexAlgoParams: `{"prefix_lengths":"body:8"}`,
 			},
@@ -567,7 +568,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			posMap,
 			lastNodeID,
 			nil,
-			true,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -614,6 +615,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			&plan.ObjectRef{ObjName: "idx_body_tenant"},
 			indexTableDef,
 			&plan.IndexDef{
+				Unique:          true,
 				Parts:           []string{"body", "tenant"},
 				IndexAlgoParams: `{"prefix_lengths":"body:8"}`,
 			},
@@ -621,7 +623,7 @@ func TestAppendDeleteIndexTablePlanUsesPrefixLookupKey(t *testing.T) {
 			posMap,
 			lastNodeID,
 			nil,
-			true,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -839,4 +841,33 @@ func TestIndexNeedsRewriteForUpdateIvfColumns(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestMultiTargetUpdateLocksPackedFloatClaim(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	// emp has UNIQUE(ename,job). Force the legacy multi-target route.
+	emp := mock.ctxt.tables["emp"]
+	emp.Name2ColIndex = make(map[string]int32, len(emp.Cols))
+	for i, col := range emp.Cols {
+		emp.Name2ColIndex[col.Name] = int32(i)
+	}
+	FindColumn(emp.Cols, "job").Typ = plan.Type{Id: int32(types.T_float64)}
+	stmt, err := runOneStmt(mock, t, "update constraint_test.emp e join constraint_test.dept d on e.deptno=d.deptno set e.job=0, d.dname='test'")
+	require.NoError(t, err)
+	nodes := stmt.GetQuery().Nodes
+	for _, lock := range nodes {
+		if lock.NodeType != plan.Node_LOCK_OP {
+			continue
+		}
+		child := nodes[lock.Children[0]]
+		if child.NodeType != plan.Node_PROJECT || len(child.Children) != 1 || nodes[child.Children[0]].NodeType != plan.Node_PRE_INSERT_UK {
+			continue
+		}
+		slot := lock.LockTargets[0].PrimaryColIdxInBat
+		require.Equal(t, "_constraint_key", child.ProjectList[slot].GetF().GetFunc().GetObjName())
+		require.Equal(t, int32(0), child.ProjectList[slot].GetF().Args[0].GetCol().ColPos)
+		require.NotNil(t, child.ProjectList[0].GetCol(), "keep the storage key untouched")
+		return
+	}
+	t.Fatal("missing lock on the new unique key")
 }
