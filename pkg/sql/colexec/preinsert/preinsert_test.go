@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -1144,7 +1145,7 @@ func TestGenAutoIncrColCoordinatesParallelFirstGeneratedID(t *testing.T) {
 
 func resetChildren(arg *PreInsert, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat := colexec.MakeMockBatchsWithNullVec(m)
+	bat := testbatch.WithNulls(m, 0, 1)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)
@@ -1152,8 +1153,8 @@ func resetChildren(arg *PreInsert, m *mpool.MPool) {
 
 func resetChildren2(arg *PreInsert, m *mpool.MPool) {
 	colexec.FreeMockChildren(arg)
-	bat1 := colexec.MakeMockBatchs(m)
-	bat2 := colexec.MakeMockBatchs(m)
+	bat1 := testbatch.Mixed(m)
+	bat2 := testbatch.Mixed(m)
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2})
 	arg.Children = nil
 	arg.AppendChild(op)

@@ -31,6 +31,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/internal/testbatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -187,7 +188,7 @@ func freeTestChildren(arg *Deletion, proc *process.Process) {
 
 func resetChildren(arg *Deletion, m *mpool.MPool) {
 	op := colexec.NewMockOperator()
-	bat := colexec.MakeMockBatchsWithRowID(m)
+	bat := testbatch.WithRowID(m)
 	op.WithBatchs([]*batch.Batch{bat})
 	arg.Children = nil
 	arg.AppendChild(op)
