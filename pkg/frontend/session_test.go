@@ -1716,17 +1716,18 @@ func TestRetireTemporaryTableRemovesUnknownIndexAliases(t *testing.T) {
 	for _, generated := range []bool{true, false} {
 		t.Run(fmt.Sprint(generated), func(t *testing.T) {
 			ses := &Session{}
+			ses.service = "cn_alias"
 			prefix := ""
 			if generated {
 				prefix = uuid.NewString() + "_"
 			}
-			root := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"root")
-			index := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"index")
-			siblingIndex := defines.GenTempTableName(ses.GetSessId(), "db", uuid.NewString()+"_other_index")
+			root := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"root")
+			index := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"index")
+			siblingIndex := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", uuid.NewString()+"_other_index")
 			ses.PublishTemporaryTable("db", "root", root, nil)
 			ses.AddTempIndexTable("db", "index", index)
 			ses.AddTempIndexTable("db", "other_index", siblingIndex)
-			sibling := defines.GenTempTableName(ses.GetSessId(), "db", prefix+"sibling")
+			sibling := defines.GenTempTableNameForCN(ses.service, ses.GetSessId(), "db", prefix+"sibling")
 			ses.PublishTemporaryTable("db", "sibling", sibling, nil)
 			ses.addTempIndexTable("other_db", "index", index+"_other", "txn", "stmt")
 			ses.RetireTemporaryTable("db", "root", root, nil)
@@ -2307,6 +2308,7 @@ func TestSessionCloseDropsTemporaryTablesAsOwningTenant(t *testing.T) {
 	)
 	require.Equal(t, uint32(42), exec.opts.AccountID())
 	require.True(t, exec.opts.HasAccountID())
+	require.Equal(t, int64(0), exec.opts.LowerCaseTableNames())
 	statementOpts := exec.opts.StatementOption()
 	require.True(t, statementOpts.HasAccountID())
 	require.Equal(t, uint32(42), statementOpts.AccountID())
