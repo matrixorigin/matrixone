@@ -15,6 +15,7 @@
 package function
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -24,16 +25,32 @@ import (
 )
 
 func viewSQL(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int, selected *FunctionSelectList) error {
-	return opUnaryStrToStr(args, result, proc, rows, viewSQLWithoutComments, selected)
+	if len(args) == 1 {
+		return opUnaryStrToStr(args, result, proc, rows, func(sql string) string {
+			return viewSQLWithoutComments(sql, nil)
+		}, selected)
+	}
+	return opBinaryBytesBytesToBytesWithErrorCheck(args, result, proc, rows, func(sql, viewDef []byte) ([]byte, error) {
+		return []byte(viewSQLWithoutComments(string(sql), viewDef)), nil
+	}, selected)
 }
 
 // Scan catalog SQL at read time so existing views need no metadata rewrite.
 // Comments separate tokens. Quoted comment markers are part of their token.
-func viewSQLWithoutComments(sql string) string {
-	if !strings.Contains(sql, "--") && !strings.Contains(sql, "/*") && !strings.Contains(sql, "#") {
+func viewSQLWithoutComments(sql string, viewDef []byte) string {
+	if !strings.Contains(sql, "--") && !strings.Contains(sql, "/*") && !strings.Contains(sql, "//") && !strings.Contains(sql, "#") {
 		return sql
 	}
-	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	// Match view binding: comments depend on the creator's quoting rules,
+	// never on the session reading information_schema.views.
+	mode := "PIPES_AS_CONCAT"
+	var metadata struct {
+		SQLMode *string `json:"sql_mode"`
+	}
+	if len(viewDef) != 0 && json.Unmarshal(viewDef, &metadata) == nil && metadata.SQLMode != nil {
+		mode = *metadata.SQLMode
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
 	defer mysql.PutScanner(scanner)
 	var out strings.Builder
 	start := 0

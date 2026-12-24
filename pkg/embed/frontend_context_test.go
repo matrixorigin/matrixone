@@ -74,6 +74,22 @@ func TestPartitionPrefixAndQuotedViewHeader(t *testing.T) {
 			require.Equal(t, body, def)
 		}
 		exec("create table string_filter(i int, code varchar(20))")
+		// The reader's mode differs from the creator's. A backslash is the
+		// final character of the string, not an escape for the closing quote.
+		body := `SELECT i FROM string_filter WHERE code='a\'`
+		exec("set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec("CREATE VIEW real_option AS " + body + " WITH /*policy*/ LOCAL CHECK OPTION")
+		exec("CREATE VIEW fake_option AS " + body + " -- WITH LOCAL CHECK OPTION\n;")
+		exec("CREATE VIEW slash_option AS " + body + " // WITH CHECK OPTION\n;")
+		exec("set sql_mode=''")
+		for _, tc := range []struct{ name, want string }{
+			{"real_option", "LOCAL"}, {"fake_option", "NONE"}, {"slash_option", "NONE"},
+		} {
+			var def, option string
+			require.NoError(t, db.QueryRowContext(ctx, "select view_definition, check_option from information_schema.views where table_schema='prefix_headers' and table_name=?", tc.name).Scan(&def, &option))
+			require.Equal(t, tc.want, option, tc.name)
+			require.Equal(t, body, def, tc.name)
+		}
 		for j, gap := range []string{"", " "} {
 			name := fmt.Sprintf("literal%d", j)
 			body := "SELECT i FROM string_filter WHERE code='active'"
