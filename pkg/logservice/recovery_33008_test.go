@@ -55,7 +55,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "exported-snapshot")
-		configs[i].FS = vfs.Default
+		configs[i].FS = recoveryFS()
 		configs[i].LogDBDisablePrealloc = true
 		configs[i].RPC.MaxMessageSize = DefaultConfig().RPC.MaxMessageSize
 		seeds = append(seeds, getTestGossipAddress(configs[i].GossipPort))

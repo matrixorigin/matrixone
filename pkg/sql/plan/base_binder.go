@@ -1384,13 +1384,22 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
 	zeroScalarValidationSpecial := b.builder.zeroScalarValidationSpecialGeneration
+	// Only the direct SELECT list of EXISTS can discard a call. A DISTINCT
+	// with OFFSET can consume its values to determine whether a row survives.
+	bindExists := func(sel *tree.Select) {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && astExpr.Exists {
+			subCtx.discardSQLUDFProjection = !clause.Distinct || sel.Limit == nil || sel.Limit.Offset == nil
+		}
+	}
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
+		bindExists(subquery.Select)
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
 		if err != nil {
 			return nil, err
 		}
 	case *tree.Select:
+		bindExists(subquery)
 		nodeID, err = b.builder.bindSelect(subquery, subCtx, false)
 		if err != nil {
 			return nil, err
@@ -5209,7 +5218,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 					}
 				}
 			} else {
+				previous := b.conditionalSQLUDFCall
+				if idx > 0 && conditionallyEvaluatesScalarArgument(&plan.ObjectRef{ObjName: name}) {
+					b.conditionalSQLUDFCall = true
+				}
 				expr, err = b.impl.BindExpr(arg, depth, false)
+				b.conditionalSQLUDFCall = previous
 			}
 			b.suppressDefaultValueBindType = previousSuppressDefaultValueBindType
 			b.inetNtoaNumericLiteralContext = previousInetNtoaNumericLiteralContext
@@ -6553,6 +6567,13 @@ func bindFuncExprImplUdf(
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 			}
 		}
+		// The body may never reference an argument, or a later rewrite may
+		// remove the entire call. Preserve its sources before either happens.
+		if b.builder != nil {
+			if err := b.builder.retainSQLUDFSources(boundArgs); err != nil {
+				return nil, err
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -6590,11 +6611,12 @@ func bindFuncExprImplUdf(
 				return bound(expr)
 			}
 		}
-		if requiresUDFSourceValidation {
+		var unused []*plan.Expr
+		if requiresUDFSourceValidation || len(udfArgs) < len(boundArgs) {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
 				used[arg] = struct{}{}
-				if !queryBody {
+				if !requiresUDFSourceValidation || !queryBody {
 					continue
 				}
 				needsRemap, err := udfArgumentNeedsZeroScalarRemap(b.builder, arg)
@@ -6605,13 +6627,12 @@ func bindFuncExprImplUdf(
 					return nil, moerr.NewNYI(b.GetContext(), "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 				}
 			}
-			var unused []*plan.Expr
 			for _, arg := range boundArgs {
 				if _, ok := used[arg]; !ok {
 					unused = append(unused, arg)
 				}
 			}
-			if len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
+			if requiresUDFSourceValidation && len(unused) != 0 && b.builder.zeroScalarPolicy != zeroScalarDisabled {
 				sources, err := collectUDFArgumentAuthorizationSources(b.builder, unused, nil)
 				if err != nil {
 					return nil, err
@@ -6626,6 +6647,25 @@ func bindFuncExprImplUdf(
 					b.builder.zeroScalarRetentionGeneration++
 				}
 			}
+		}
+		finishSQLCall := func(expr *plan.Expr) (*plan.Expr, error) {
+			result, err := validateBoundResult(expr)
+			if err != nil {
+				return nil, err
+			}
+			_, project := b.impl.(*ProjectionBinder)
+			if project && b.ctx != nil && b.ctx.discardSQLUDFProjection {
+				// Keep diagnostics and dependencies, but don't let flattening
+				// turn the discarded call's subqueries into executable joins.
+				if err := b.builder.retainSQLUDFSources([]*plan.Expr{result}); err != nil {
+					return nil, err
+				}
+				null := makePlan2NullConstExprWithType()
+				null.Typ = result.Typ
+				null.Typ.NotNullable = false
+				return null, nil
+			}
+			return b.evaluateUnusedSQLUDFArgs(unused, result)
 		}
 		if valueBinder, ok := b.impl.(*DefaultBinder); ok && valueBinder.allowSubquery &&
 			b.builder != nil && b.builder.valuesSubqueryBinding.rows != nil {
@@ -6654,7 +6694,7 @@ func bindFuncExprImplUdf(
 			if err != nil {
 				return nil, err
 			}
-			return validateBoundResult(expr)
+			return finishSQLCall(expr)
 		}
 		query := substmts[0]
 		if valueQuery != nil {
@@ -6665,7 +6705,7 @@ func bindFuncExprImplUdf(
 				if err != nil {
 					return nil, err
 				}
-				return validateBoundResult(expr)
+				return finishSQLCall(expr)
 			}
 			query = valueQuery
 		}
@@ -6673,7 +6713,7 @@ func bindFuncExprImplUdf(
 		if err != nil {
 			return nil, err
 		}
-		return validateBoundResult(expr)
+		return finishSQLCall(expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
@@ -6689,6 +6729,79 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+func (builder *QueryBuilder) retainSQLUDFSources(args []*plan.Expr) error {
+	for _, arg := range args {
+		if !hasSubquery(arg) && arg.GetDependent() == nil {
+			continue
+		}
+		sources, err := collectUDFArgumentAuthorizationSources(builder, args, nil)
+		if err != nil {
+			return err
+		}
+		return builder.retainZeroScalarAuthorizationSources(sources)
+	}
+	return nil
+}
+
+// Use a searched CASE with a total, non-null condition for each omitted
+// argument. IS NULL always returns a boolean, even for a NULL input. Its
+// IS NOT NULL test therefore demands the input without changing the body
+// value, duplicating the body or casting unrelated argument types together.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	var guard *plan.Expr
+	for _, arg := range args {
+		if arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		if sub := arg.GetSub(); sub != nil && b.builder != nil && b.builder.scalarRootZeroNeedsDependent(sub) {
+			continue
+		}
+		// A join would check cardinality even for rows that skip this call
+		// or a conditional branch inside the argument itself.
+		if hasSubquery(arg) {
+			var err error
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			if err != nil {
+				return nil, err
+			}
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	result, err := BindFuncExprImplByPlanExpr(b.GetContext(), "case", []*plan.Expr{guard, body})
+	if err != nil {
+		return nil, err
+	}
+	// Binary provenance can be known at bind time (a literal) or arise at
+	// execution (a parameter or user variable). Only transparent leaf values
+	// need the internal overload.
+	source := plan.GuardedValueSource(body)
+	if source.GetLit().GetIsBin() || source.GetP() != nil || source.GetV() != nil {
+		if err := RequirePersistedProtocolVersion(b.GetContext(), b.GetProcess(), defines.MORPCVersion135); err != nil {
+			return nil, err
+		}
+		result.GetF().Func.Obj = function.EncodeOverloadID(function.CASE, plan.GuardedLiteralCaseOverload)
+	}
+	return result, nil
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is
@@ -9421,8 +9534,12 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
-	return bindFuncExprImplByPlanExpr(
+	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)
+	if err == nil && plan.IsGuardedLiteralCase(original) {
+		bound.GetF().Func.Obj = original.Func.Obj
+	}
+	return bound, err
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -9624,7 +9741,9 @@ func bindFuncExprImplByPlanExpr(
 		return datetimeRangeExpr, nil
 	}
 	if strings.EqualFold(name, "inet_ntoa") {
-		normalizeInetNtoaBinaryPlanLiteral(args)
+		if err := normalizeInetNtoaBinaryPlanLiteral(ctx, args); err != nil {
+			return nil, err
+		}
 	}
 	// HEX/BIT literals are stored as raw bytes in a VARCHAR-shaped plan
 	// expression. BIN and CONV treat non-empty values up to eight bytes as
@@ -9639,7 +9758,7 @@ func bindFuncExprImplByPlanExpr(
 	// and materialize the wide case as zero; routing either through the binary
 	// cast would otherwise return an error or turn the empty value into 0.
 	if (name == "bin" || name == "conv") && len(args) > 0 && isBinaryNumericLiteral(args[0]) {
-		literal := args[0].GetLit()
+		literal := plan.NumericLiteralSource(args[0])
 		payloadLen := len(literal.GetSval())
 		switch {
 		case payloadLen == 0:
@@ -9649,7 +9768,10 @@ func bindFuncExprImplByPlanExpr(
 			// A raw HEX/BIT value wider than uint64 evaluates to zero for these
 			// functions in MySQL. The result is independent of the requested
 			// base, so a typed zero is sufficient and avoids a cast error.
-			args[0] = makePlan2Uint64ConstExprWithType(0)
+			args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(0))
+			if err != nil {
+				return nil, err
+			}
 		default:
 			target := types.T_uint64.ToType()
 			if name == "conv" {
@@ -10901,7 +11023,7 @@ func bindFuncExprImplByPlanExpr(
 		// IsBin. Integral seconds retain TIME(0) metadata even when overload
 		// resolution casts them to FLOAT, whose result advertises TIME(6).
 		if len(args) == 3 {
-			if literal := args[2].GetLit(); literal != nil && literal.IsBin {
+			if literal := plan.NumericLiteralSource(args[2]); literal != nil && literal.IsBin {
 				returnType.Scale = 0
 			} else if types.T(args[2].Typ.Id).IsInteger() {
 				returnType.Scale = 0
@@ -14698,7 +14820,7 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 		// arithmetic already gives these literals. Binary introducer strings are
 		// excluded on purpose; they keep ordinary string truthiness.
 		if isBinaryNumericLiteral(expr) {
-			if literal := expr.GetLit(); literal != nil && !literal.Isnull {
+			if literal := plan.NumericLiteralSource(expr); literal != nil && !literal.Isnull {
 				nonzero := false
 				for _, b := range []byte(literal.GetSval()) {
 					if b != 0 {
@@ -14708,7 +14830,8 @@ func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType 
 				}
 				// The folded BOOL constant is already the boolean value; the
 				// pending cast must not wrap it again.
-				return makePlan2BoolConstExprWithType(nonzero), true, nil
+				replacement, err := replaceGuardedLiteral(ctx, expr, makePlan2BoolConstExprWithType(nonzero))
+				return replacement, true, err
 			}
 		}
 		// Boolean contracts (WHERE/HAVING/ON predicates, AND/OR/NOT, CASE WHEN,
@@ -15755,11 +15878,26 @@ func isCanonicalStringLiteralCast(expr *plan.Expr) bool {
 		types.T(expr.Typ.Id) == types.T_varchar
 }
 
+// replaceGuardedLiteral substitutes a binder-computed value without dropping
+// the UDF argument evaluations that produce it. The replacement is computed,
+// so it uses an ordinary CASE rather than the literal-provenance overload.
+func replaceGuardedLiteral(ctx context.Context, source, replacement *Expr) (*Expr, error) {
+	if !plan.IsGuardedLiteralCase(source.GetF()) {
+		return replacement, nil
+	}
+	args := source.GetF().Args
+	body, err := replaceGuardedLiteral(ctx, args[1], replacement)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{args[0], body})
+}
+
 func isBinaryNumericLiteral(expr *Expr) bool {
 	if expr == nil {
 		return false
 	}
-	literal := expr.GetLit()
+	literal := plan.NumericLiteralSource(expr)
 	if literal == nil || !literal.IsBin {
 		return false
 	}
@@ -15778,21 +15916,23 @@ func isBinaryNumericLiteral(expr *Expr) bool {
 // value has leading zero bytes. Binary introducer strings are deliberately not
 // included: unlike HEX/BIT literals, they retain ordinary string-prefix
 // semantics in INET_NTOA.
-func normalizeInetNtoaBinaryPlanLiteral(args []*Expr) {
+func normalizeInetNtoaBinaryPlanLiteral(ctx context.Context, args []*Expr) error {
 	if len(args) != 1 || !isBinaryNumericLiteral(args[0]) {
-		return
+		return nil
 	}
-	literal := args[0].GetLit()
+	literal := plan.NumericLiteralSource(args[0])
 	payload := []byte(literal.GetSval())
 	if len(payload) == 0 {
-		return
+		return nil
 	}
 	value := new(big.Int).SetBytes(payload)
+	number := value.Uint64()
 	if value.BitLen() > 64 {
-		args[0] = makePlan2Uint64ConstExprWithType(math.MaxUint64)
-		return
+		number = math.MaxUint64
 	}
-	args[0] = makePlan2Uint64ConstExprWithType(value.Uint64())
+	var err error
+	args[0], err = replaceGuardedLiteral(ctx, args[0], makePlan2Uint64ConstExprWithType(number))
+	return err
 }
 
 func stripNameConstParens(expr tree.Expr) tree.Expr {

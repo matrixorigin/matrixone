@@ -103,6 +103,15 @@ func (i *IOVector) cachePath() (Path, error) {
 	if i.versionedPath != nil {
 		return *i.versionedPath, nil
 	}
+	return i.parsedFilePath()
+}
+
+// parsedFilePath is ParsePath(FilePath), taken from the file service's Read
+// of this vector when it has parsed the same string.
+func (i *IOVector) parsedFilePath() (Path, error) {
+	if i.parsedFor != "" && i.parsedFor == i.FilePath {
+		return i.parsed, nil
+	}
 	return ParsePath(i.FilePath)
 }
 

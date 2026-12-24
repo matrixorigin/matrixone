@@ -945,6 +945,12 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		if requiredVersions[i] != 0 && len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
+		if features.GuardedLiteralCase {
+			if len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
+				return moerr.GetOkExpectedNotSafeToStartTransfer()
+			}
+			requiredVersions[i] = defines.MORPCVersion135
+		}
 		// The migration payload cannot preserve execution-resolved FIELD
 		// return types. Reject under the request owner before exporting handles.
 		if st.fieldTypes != nil {

@@ -37,7 +37,7 @@ func isDAATBoolean(q BoolQuery) bool {
 			case clausePhrase:
 				if isLonePrefixPhrase(c.phrase) {
 					nonDeferrablePrefix = nonDeferrablePrefix || !c.canDeferPhraseIDF()
-				} else if !exactPhraseSlots(c.phrase) {
+				} else if len(c.phrase) == 0 {
 					return false
 				}
 			default:
@@ -299,6 +299,7 @@ func (s *daatPositionScratch) close() {
 // daatPhraseIter intersects the slots of a multi-slot phrase before decoding
 // positions. It latches only the current hit and its uncapped phrase frequency.
 type daatPhraseIter struct {
+	mixed   *daatPrefixPhrase
 	cursors []*phraseCursor
 	scratch *daatPositionScratch
 	allow   Membership
@@ -309,8 +310,12 @@ type daatPhraseIter struct {
 }
 
 func (s *Segment) newDAATPhraseIter(slots []phraseSlot, scratch *daatPositionScratch, allow Membership) *daatPhraseIter {
+	return s.newDAATPhraseIterUntil(slots, scratch, allow, nil)
+}
+
+func (s *Segment) newDAATPhraseIterUntil(slots []phraseSlot, scratch *daatPositionScratch, allow Membership, stop func() bool) *daatPhraseIter {
 	it := &daatPhraseIter{
-		cursors: make([]*phraseCursor, len(slots)), scratch: scratch, allow: allow, ord: -1, missDoc: -1,
+		stop: stop, cursors: make([]*phraseCursor, len(slots)), scratch: scratch, allow: allow, ord: -1, missDoc: -1,
 	}
 	ready := false
 	defer func() {
@@ -318,6 +323,13 @@ func (s *Segment) newDAATPhraseIter(slots []phraseSlot, scratch *daatPositionScr
 			it.close()
 		}
 	}()
+	if !exactPhraseSlots(slots) {
+		ready = it.initPrefixPhrase(s, slots)
+		if !ready {
+			return nil
+		}
+		return it
+	}
 	for i, slot := range slots {
 		c := s.newPhraseCursor(slot.term)
 		if c == nil {
@@ -335,16 +347,31 @@ func (s *Segment) newDAATPhraseIter(slots []phraseSlot, scratch *daatPositionScr
 
 func (it *daatPhraseIter) doc() int64 { return it.ord }
 func (it *daatPhraseIter) tf() int    { return it.count }
-func (it *daatPhraseIter) df() int    { return it.cursors[0].df }
+func (it *daatPhraseIter) df() int {
+	if it.mixed != nil {
+		return it.mixed.slots[0].df
+	}
+	return it.cursors[0].df
+}
 
 func (it *daatPhraseIter) skipTo(target int64) {
 	if it.ord < target {
+		if it.mixed != nil {
+			it.seekPrefixPhrase(target, false)
+			return
+		}
 		it.cursors[0].skipTo(target)
 		it.find()
 	}
 }
 
 func (it *daatPhraseIter) advance() {
+	if it.mixed != nil {
+		if it.ord != daatEOF {
+			it.seekPrefixPhrase(it.ord+1, false)
+		}
+		return
+	}
 	it.cursors[0].idx++
 	it.find()
 }
@@ -357,6 +384,9 @@ func (it *daatPhraseIter) probeDoc(target int64) (bool, int64) {
 	}
 	if it.missDoc == target {
 		return false, target + 1
+	}
+	if it.mixed != nil {
+		return it.seekPrefixPhrase(target, true)
 	}
 	for _, c := range it.cursors {
 		doc := seekDAATSlot(c, target)
@@ -518,6 +548,9 @@ func (c *daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAl
 				df, ok = gs.dfUntil(c.terms[0], stop)
 			}
 		} else if gs == nil {
+			if len(c.phrase) > 1 && !exactPhraseSlots(c.phrase) {
+				scratch.close()
+			}
 			s.visitPhraseUntil(c.phrase, stop, func(int64, int) { df++ })
 			ok = stop == nil || !stop()
 		} else {
@@ -538,11 +571,25 @@ func (c *daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAl
 }
 
 func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+	if _, mixed := positionalPrefixWorkers(q); mixed {
+		h := newTopKHeap(k, s.N)
+		s.scanBooleanDAATInto(q, algo, allow, gs, h, 0)
+		return heapToResults(s, h)
+	}
 	var top daatTopK
 	s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
 		top.add(k, daatHit{ord: ord, score: score})
 	})
 	return top.results([]*Segment{s})
+}
+
+// Multi-slot prefixes used to feed the dense heap in document order.
+// Its score-only eviction can displace an earlier tie when a better hit
+// arrives. A segment/ordinal tie-break in daatTopK changes that membership.
+func (s *Segment) scanBooleanDAATInto(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
+	s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+		h.Push(segKey(si, ord), -score)
+	})
 }
 
 func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, offer func(int64, float32)) {
@@ -661,8 +708,7 @@ func (s *Segment) scanBooleanDAATIn(q BoolQuery, algo ScoreAlgo, allow Membershi
 						}
 					}
 				case daatKeyPhrase:
-					if it := s.newDAATPhraseIter(c.phrase, &positions, allow); it != nil {
-						it.stop = stop
+					if it := s.newDAATPhraseIterUntil(c.phrase, &positions, allow, stop); it != nil {
 						state.it = it
 					}
 				}
@@ -1120,6 +1166,19 @@ func (idx *Index) daatAllow(si int, filter *prefilter) Membership {
 func (idx *Index) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter, gs *globalStats) []Result {
 	var top daatTopK
 	workers := idx.daatWorkers(q)
+	if _, mixed := positionalPrefixWorkers(q); mixed {
+		// Keep the dense visit order across segments too. Only the nested
+		// DF pass runs in parallel, after releasing the scan's positions.
+		gs.prefixDFWorkers = workers
+		h := newTopKHeap(k, idx.globalN)
+		if c, ok := singleBooleanPhrase(q); ok && idx.collectPrefixPhrase(c, algo, filter, gs, workers, h) {
+			return idx.mergeTopK([]*topKHeap{h}, k)
+		}
+		for si, seg := range idx.segments {
+			seg.scanBooleanDAATInto(q, algo, idx.daatAllow(si, filter), gs, h, si)
+		}
+		return idx.mergeTopK([]*topKHeap{h}, k)
+	}
 	gs.parallelPhraseDF = true
 	if workers == 1 {
 		for si, seg := range idx.segments {

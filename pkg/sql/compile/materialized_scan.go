@@ -26,8 +26,9 @@ func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
 	if node.Stats == nil || c.IsTpQuery() {
 		return 1
 	}
-	batches := int(min(node.Stats.Outcnt/objectio.BlockMaxRows, float64(c.ncpu)))
-	workers := min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop), batches)
+	ncpu := int(c.effectiveNCPU())
+	batches := int(min(node.Stats.Outcnt/objectio.BlockMaxRows, float64(ncpu)))
+	workers := min(c.capFanoutByMaxDop(ncpu), int(node.Stats.Dop), batches)
 	if workers <= 1 || c.materializedScanIsSerial(nodeIdx) {
 		return 1
 	}

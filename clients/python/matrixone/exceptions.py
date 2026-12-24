@@ -16,6 +16,8 @@
 MatrixOne SDK Exceptions
 """
 
+import asyncio
+from contextlib import contextmanager
 from typing import Optional
 
 
@@ -160,3 +162,20 @@ def annotate_execution_error(error, *, phase, rows=None, committed=None):
         error.rows = rows
     error.committed = committed
     return error
+
+
+@contextmanager
+def metadata_readback(error_type, operation):
+    """The statement returned successfully. Its transaction may still be open."""
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        exc.statement_acknowledged = True
+        exc.phase = "metadata_readback"
+        raise
+    except Exception as exc:
+        raise error_type(
+            f"{operation} acknowledged; metadata readback failed: {exc}",
+            phase="metadata_readback",
+            statement_acknowledged=True,
+        ) from exc

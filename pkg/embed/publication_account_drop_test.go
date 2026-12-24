@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,10 +128,19 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			require.Zero(t, number(ctx, left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b'"))
 			exec(ctx, right, addB)
 		}
+		// Check the grant at its writer, then require the other CN to see
+		// the same committed state. Do not retry a missing subscription.
+		const granted = "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b' and status=0"
+		require.Equal(t, 1, number(ctx, right, granted))
+		writer, err := c.GetCNService(1)
+		require.NoError(t, err)
+		reader, err := c.GetCNService(0)
+		require.NoError(t, err)
+		waitForLatestCommit(t, ctx, writer.RawService().(cnservice.Service), reader.RawService().(cnservice.Service))
 		where := fmt.Sprintf(" from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_id=%d", id)
 		require.Zero(t, number(ctx, left, "select count(*)"+where))
 		require.Zero(t, number(ctx, left, "select count(*) from mo_catalog.mo_account where account_name='race32900a'"))
-		require.Equal(t, 1, number(ctx, left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b' and status=0"))
+		require.Equal(t, 1, number(ctx, left, granted))
 		require.Equal(t, 7, number(ctx, keep, "select id from race32900sub.t"))
 		// Both DDL results have been received. Give the independent reuse
 		// check its own deadline without extending either concurrent DDL.
