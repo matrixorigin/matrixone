@@ -965,7 +965,7 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 }
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
-	ctx = compile.WithPitrRestore(trackQueryPublicationRestore(ctx))
+	ctx = trackQueryPublicationRestore(ctx)
 	opts := &BackgroundExecOption{forcePessimisticRC: true}
 	if stmt.Level != tree.RESTORELEVELTABLE {
 		// Publication replay can acquire admission in this restore transaction.
@@ -1057,10 +1057,13 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	// Use the same inclusive retirement boundary as SHOW. Both CREATE paths
 	// stamp create_time before commit, so the UUID need not be visible at
 	// the first valid instant (create_time + 1).
-	if pitr.hasStatus && pitr.pitrStatus == 0 && (pitr.level == "database" || pitr.level == "table") {
+	if pitr.hasStatus && (pitr.level == "database" || pitr.level == "table") {
+		source, id := compile.PitrRestoreSource(pitr.level == "database", ts)
 		rows, err := historicalLineageQuery(defines.AttachAccountId(ctx, sysAccountID), bh, fmt.Sprintf(
-			"select pitr_id from mo_catalog.mo_pitr where create_account = %d and pitr_id = '%s' and pitr_status = 0 and pitr_status_changed_time >= %d",
-			pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts))
+			"select p.pitr_id from mo_catalog.mo_pitr p %s"+
+				"where p.create_account = %d and p.pitr_id = '%s' and (p.pitr_status = 1 or p.pitr_status_changed_time >= %d) "+
+				"and (%s is null or %s = ifnull(h.obj_id,p.obj_id))",
+			source, pitr.createAccount, sqlquote.EscapeString(pitr.pitrId), ts, id, id))
 		if err != nil {
 			return stats, err
 		}
@@ -1100,6 +1103,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
 			return stats, err
+		}
+		if targetExists && targetAccount == uint32(accountRecord.accountId) {
+			ctx = compile.WithPitrRestore(ctx)
 		}
 		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
@@ -1172,6 +1178,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 
+	ctx = compile.WithPitrRestore(ctx)
 	restoreLevel = stmt.Level
 
 	// restore self account

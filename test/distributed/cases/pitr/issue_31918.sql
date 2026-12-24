@@ -188,3 +188,71 @@ select count(*) as borrowed from mo_catalog.mo_pitr p join mo_catalog.mo_tables 
 drop pitr rt31918;
 drop pitr rd31918;
 drop database rename31918;
+
+-- Rename back before PITR restore. Only the sibling belongs to its source policy.
+drop snapshot if exists back31918;
+drop pitr if exists pt31918;
+drop pitr if exists ps31918;
+drop pitr if exists pd31918;
+drop database if exists back31918;
+create database back31918;
+create table back31918.t (id int primary key);
+create table back31918.s (id int primary key);
+insert into back31918.t values (11);
+insert into back31918.s values (33);
+create pitr pt31918 for table back31918 t range 1 'h';
+create pitr ps31918 for table back31918 s range 1 'h';
+create pitr pd31918 for database back31918 range 1 'h';
+-- @capture:i31918_old_pitr
+select obj_id from mo_catalog.mo_pitr where pitr_name = 'pt31918';
+rename table back31918.t to back31918.u;
+create table back31918.t (id int primary key);
+insert into back31918.t values (99);
+-- @sleep:1
+-- @capture:i31918_back
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+-- @sleep:1
+drop table back31918.t;
+rename table back31918.u to back31918.t;
+truncate table back31918.s;
+restore database back31918 from pitr pd31918 '{{i31918_back}}';
+select t.id as unrelated, u.id as original, s.id as sibling from back31918.t t cross join back31918.u u cross join back31918.s s;
+select count(*) as retired from mo_catalog.mo_pitr where pitr_name = 'pt31918' and pitr_status = 0 and obj_id = {{i31918_old_pitr}};
+select count(*) as protected_sibling from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where t.reldatabase = 'back31918' and t.relname = 's' and p.pitr_name = 'ps31918' and p.pitr_status = 1;
+drop pitr pt31918;
+drop pitr ps31918;
+drop pitr pd31918;
+drop database back31918;
+
+-- Rename back before SNAPSHOT restore. Only the sibling belongs to its source policy.
+drop snapshot if exists back31918;
+drop pitr if exists pt31918;
+drop pitr if exists ps31918;
+drop pitr if exists pd31918;
+drop database if exists back31918;
+create database back31918;
+create table back31918.t (id int primary key);
+create table back31918.s (id int primary key);
+insert into back31918.t values (11);
+insert into back31918.s values (33);
+create pitr pt31918 for table back31918 t range 1 'h';
+create pitr ps31918 for table back31918 s range 1 'h';
+create pitr pd31918 for database back31918 range 1 'h';
+-- @capture:i31918_old_snapshot
+select obj_id from mo_catalog.mo_pitr where pitr_name = 'pt31918';
+rename table back31918.t to back31918.u;
+create table back31918.t (id int primary key);
+insert into back31918.t values (99);
+create snapshot back31918 for account;
+drop table back31918.t;
+rename table back31918.u to back31918.t;
+truncate table back31918.s;
+restore database back31918{snapshot='back31918'};
+drop snapshot back31918;
+select t.id as unrelated, u.id as original, s.id as sibling from back31918.t t cross join back31918.u u cross join back31918.s s;
+select count(*) as retired from mo_catalog.mo_pitr where pitr_name = 'pt31918' and pitr_status = 0 and obj_id = {{i31918_old_snapshot}};
+select count(*) as protected_sibling from mo_catalog.mo_pitr p join mo_catalog.mo_tables t on p.obj_id = t.rel_id where t.reldatabase = 'back31918' and t.relname = 's' and p.pitr_name = 'ps31918' and p.pitr_status = 1;
+drop pitr pt31918;
+drop pitr ps31918;
+drop pitr pd31918;
+drop database back31918;

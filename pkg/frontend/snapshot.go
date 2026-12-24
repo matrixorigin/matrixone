@@ -922,15 +922,19 @@ func shouldInvalidateTimestampSnapshotBindings(
 }
 
 func rebindRestoredPitrs(ctx context.Context, bh BackgroundExec) error {
+	history, ok := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
+	if !ok {
+		return nil
+	}
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	return compile.RebindRestoredPitrs(ctx, time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
+	return compile.RebindRestoredPitrs(ctx, history.snapshot.Physical(), time.Now().UnixNano(), restoreHistoryBatchLimit(ctx), func(sql string) error {
 		bh.ClearExecResultSet()
 		return bh.Exec(sysCtx, sql)
 	})
 }
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
-	ctx = compile.WithPitrRestore(trackQueryPublicationRestore(ctx))
+	ctx = trackQueryPublicationRestore(ctx)
 	opts := &BackgroundExecOption{forcePessimisticRC: true}
 	if stmt.Level != tree.RESTORELEVELTABLE {
 		// Publication replay can acquire admission in this restore transaction.
@@ -1022,6 +1026,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
 			return stats, err
 		}
+	}
+	if restoreAccount == toAccountId {
+		ctx = compile.WithPitrRestore(ctx)
 	}
 	if ctx, err = withRestoreBranchHistory(ctx, bh, snapshot.ts); err != nil {
 		return stats, err

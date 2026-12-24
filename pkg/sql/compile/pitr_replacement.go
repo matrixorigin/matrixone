@@ -62,16 +62,28 @@ func deferPitrDrop(ctx context.Context, account uint32, drop pitrDrop) bool {
 	return true
 }
 
+// PitrRestoreSource joins the name and the policy UUID at the clone timestamp.
+// Before the CREATE commits only the unchanged physical ID can prove continuity.
+func PitrRestoreSource(database bool, at int64) (joins, id string) {
+	catalog, name, id := "mo_tables", "s.reldatabase = p.database_name and s.relname = p.table_name", "s.rel_id"
+	if database {
+		catalog, name, id = "mo_database", "s.datname = p.database_name", "s.dat_id"
+	}
+	return fmt.Sprintf("left join mo_catalog.mo_pitr {MO_TS = %d} h on h.pitr_id = p.pitr_id and h.account_id = p.account_id "+
+		"left join mo_catalog.%s {MO_TS = %d} s on s.account_id = p.account_id and %s ", at, catalog, at, name), id
+}
+
 // RebindRestoredPitrs resolves the final target inside the restore transaction.
 // A table absent at the restore point has no successor. Retire its policy
 // exactly as a terminal DROP would. Never reactivate a previously retired row.
-func RebindRestoredPitrs(ctx context.Context, now int64, batchSize int, exec func(string) error) error {
+func RebindRestoredPitrs(ctx context.Context, at, now int64, batchSize int, exec func(string) error) error {
 	pending, _ := ctx.Value(pitrRestoreKey{}).(map[pitrRestoreScope][]pitrDrop)
 	for scope, drops := range pending {
 		level, catalog, on, id := "table", "mo_tables", "t.reldatabase = p.database_name and t.relname = p.table_name", "t.rel_id"
 		if scope.database {
 			level, catalog, on, id = "database", "mo_database", "t.datname = p.database_name", "t.dat_id"
 		}
+		source, sourceID := PitrRestoreSource(scope.database, at)
 		for chunk := range slices.Chunk(drops, batchSize) {
 			// A rename preserves the physical ID but not the bound name.
 			// Match both on the nullable side so a mismatch retires the
@@ -85,11 +97,12 @@ func RebindRestoredPitrs(ctx context.Context, now int64, batchSize int, exec fun
 				}
 				matches[i] = "(" + match + ")"
 			}
-			sql := fmt.Sprintf("update mo_catalog.mo_pitr p left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) "+
+			sql := fmt.Sprintf("update mo_catalog.mo_pitr p %s"+
+				"left join mo_catalog.%s t on t.account_id = p.account_id and %s and (%s) and %s = ifnull(h.obj_id,p.obj_id) "+
 				"set p.obj_id = ifnull(%s,p.obj_id), p.pitr_status = if(%s is null,0,1), "+
 				"p.pitr_status_changed_time = if(%s is null,%d,p.pitr_status_changed_time) "+
 				"where p.account_id = %d and p.level = '%s' and p.pitr_status = 1 and p.obj_id in (%s)",
-				catalog, on, strings.Join(matches, " or "), id, id, id, now, scope.account, level, strings.Join(ids, ","))
+				source, catalog, on, strings.Join(matches, " or "), sourceID, id, id, id, now, scope.account, level, strings.Join(ids, ","))
 			if err := exec(sql); err != nil {
 				return err
 			}

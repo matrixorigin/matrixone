@@ -329,6 +329,76 @@ func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 	})
 }
 
+func TestRestoreTableAfterRenameBack(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		for _, mode := range []string{"pitr", "snapshot"} {
+			t.Run(mode, func(t *testing.T) {
+				exec := func(q string) {
+					t.Helper()
+					_, err := db.ExecContext(ctx, q)
+					require.NoError(t, err, q)
+				}
+				cleanup := func() {
+					exec("drop snapshot if exists snap31918")
+					exec("drop pitr if exists table31918")
+					exec("drop pitr if exists db31918")
+					exec("drop database if exists recovery_window_34635")
+				}
+				cleanup()
+				defer cleanup()
+				exec("set time_zone = '+00:00'")
+				exec("create database recovery_window_34635")
+				exec("create table recovery_window_34635.t(id int primary key)")
+				exec("insert into recovery_window_34635.t values (11)")
+				exec("create pitr table31918 for table recovery_window_34635 t range 1 'h'")
+				exec("create pitr db31918 for database recovery_window_34635 range 1 'h'")
+				var original, after uint64
+				const policy = "select obj_id from mo_catalog.mo_pitr where pitr_name = 'table31918'"
+				require.NoError(t, db.QueryRowContext(ctx, policy).Scan(&original))
+				exec("rename table recovery_window_34635.t to recovery_window_34635.u")
+				exec("create table recovery_window_34635.t(id int primary key)")
+				exec("insert into recovery_window_34635.t values (99)")
+				var at string
+				require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&at))
+				if mode == "snapshot" {
+					exec("create snapshot snap31918 for account")
+				}
+				exec("drop table recovery_window_34635.t")
+				exec("rename table recovery_window_34635.u to recovery_window_34635.t")
+				restore := "restore database recovery_window_34635 table t from pitr "
+				_, err := db.ExecContext(ctx, restore+"table31918 '"+at+"'")
+				require.ErrorContains(t, err, "was not active")
+				var id int
+				const read = "select id from recovery_window_34635.t"
+				require.NoError(t, db.QueryRowContext(ctx, read).Scan(&id))
+				require.Equal(t, 11, id)
+				if mode == "snapshot" {
+					exec("restore table recovery_window_34635.t{snapshot='snap31918'}")
+					exec("drop snapshot snap31918")
+				} else {
+					exec(restore + "db31918 '" + at + "'")
+				}
+				require.NoError(t, db.QueryRowContext(ctx, read).Scan(&id))
+				require.Equal(t, 99, id)
+				require.NoError(t, db.QueryRowContext(ctx, policy+" and pitr_status=0").Scan(&after))
+				require.Equal(t, original, after)
+				unrelated, err := time.Parse("2006-01-02 15:04:05.999999", at)
+				require.NoError(t, err)
+				windows := readRecoveryWindowPolicies(t, ctx, db, recoveryWindowQueries("t")[2], "sys", "t")
+				require.NotEmpty(t, windows["table31918"])
+				for _, window := range windows["table31918"] {
+					require.False(t, window.covers(unrelated))
+				}
+			})
+		}
+	})
+}
+
 func TestRetiredPitrRecoveryWindowEndpoints(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
