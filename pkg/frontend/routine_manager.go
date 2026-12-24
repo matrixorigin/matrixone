@@ -57,6 +57,11 @@ type RoutineManager struct {
 	service          string
 	sessionManager   *queryservice.SessionManager
 	cancel           context.CancelFunc
+
+	// Disconnect DROPs can still be submitted after rm.ctx is cancelled.
+	tempTableCleanupCtx    context.Context
+	cancelTempTableCleanup context.CancelFunc
+	tempTableCleanupWG     sync.WaitGroup
 }
 
 type AccountRoutineManager struct {
@@ -671,6 +676,8 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 		cancel()
 		return nil, moerr.NewInternalErrorf(ctx, "parameter unit mismatch for service %q", service)
 	}
+
+	rm.tempTableCleanupCtx, rm.cancelTempTableCleanup = context.WithCancel(context.Background())
 
 	// add kill connect routine
 	interval := time.Duration(sv.KillRountinesInterval) * time.Second

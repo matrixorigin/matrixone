@@ -1406,13 +1406,13 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				for _, def := range indexInfo.IndexTables {
 					orig := def.Name
 					if !defines.IsTempTableName(orig) {
-						def.Name = defines.GenTempTableName(c.proc.Base.SessionInfo.SessionId, tmpDb, orig)
+						def.Name = defines.GenTempTableNameForCN(c.proc.GetService(), c.proc.Base.SessionInfo.SessionId, tmpDb, orig)
 					}
 					def.TableType = catalog.SystemTemporaryTable
 					def.IsTemporary = true
 					indexNameMap[orig] = def.Name
 				}
-				stage := &temporaryDDLSession{Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
+				stage := &temporaryDDLSession{service: c.proc.GetService(), Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
 					aliases: make(map[temporaryTableAlias]string, len(indexNameMap))}
 				for alias, name := range indexNameMap {
 					stage.AddTempIndexTable(tmpDb, alias, name)
@@ -2903,7 +2903,7 @@ func physicalTemporaryTableName(proc *process.Process, dbName, alias string) str
 	if names, ok := proc.GetSession().(interface{ TemporaryTableName(string, string) string }); ok {
 		return names.TemporaryTableName(dbName, alias)
 	}
-	return defines.GenTempTableName(proc.Base.SessionInfo.SessionId, dbName, alias)
+	return defines.GenTempTableNameForCN(proc.GetService(), proc.Base.SessionInfo.SessionId, dbName, alias)
 }
 
 // temporaryIndexTableName keeps independently-created temporary indexes in
@@ -3457,7 +3457,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 				idx.IndexTableName = renamed
 			}
 		}
-		stage := &temporaryDDLSession{Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
+		stage := &temporaryDDLSession{service: c.proc.GetService(), Session: session, sessionID: c.proc.GetSessionInfo().SessionId,
 			aliases: make(map[temporaryTableAlias]string, len(indexNameMap))}
 		for alias, name := range indexNameMap {
 			stage.AddTempIndexTable(qry.Database, alias, name)

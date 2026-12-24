@@ -378,14 +378,16 @@ func TestRenameTableIgnoresTemporaryAliases(t *testing.T) {
 		value(owner, "select y from a", 22)
 
 		// The new operation must not turn owned physical temporary roots into
-		// ordinary tables or expose another session's physical root. The short
-		// ALTER alias also keeps the physical name within the destination identifier limit.
+		// ordinary tables or expose another session's physical root.
 		var physical string
 		require.NoError(t, owner.QueryRowContext(ctx, "select relname from mo_catalog.mo_tables where reldatabase='rename_shadow' and relkind='temporary_table' and relname like '%_a'").Scan(&physical))
 		qualified := "`rename_shadow`.`" + physical + "`"
 		fails(owner, "rename table "+qualified+" to illicit", 20102)
 		fails(observer, "rename table "+qualified+" to illicit", 1146)
-		fails(owner, "rename table final_base to "+qualified, 1050)
+		// The CN-tagged physical name exceeds the user identifier limit.
+		// RENAME rejects the destination before resolving its occupancy.
+		require.Greater(t, len(physical), 64)
+		fails(owner, "rename table final_base to "+qualified, 1059)
 		value(observer, "select x from final_base", 11)
 		value(owner, "select y from a", 22)
 		for _, name := range []string{"a", "occupied", "target", "intermediate", "final_name", "prepared_name"} {
