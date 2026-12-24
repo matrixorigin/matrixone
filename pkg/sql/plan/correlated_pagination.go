@@ -1217,7 +1217,7 @@ func paginationPreservableExpr(expr *plan.Expr) bool {
 		}
 		overloadID := item.F.Func.Obj & function.DistinctMask
 		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
-		if !ok || overload.CannotFold() {
+		if !ok || overload.CannotFold() || overload.HasRowScopedDiagnostics() {
 			return false
 		}
 		for _, arg := range item.F.Args {
