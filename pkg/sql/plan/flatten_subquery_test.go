@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -1255,24 +1256,435 @@ func TestScalarUnionProjectsAfterCorrelation(t *testing.T) {
 	}
 }
 
+// A new session only populates the cache when Stats is called.
+type coldSetStatsContext struct {
+	*perTableStatsCompilerContext
+	cache *StatsCache
+}
+
+func (ctx *coldSetStatsContext) GetStatsCache() *StatsCache { return ctx.cache }
+
+func (ctx *coldSetStatsContext) Stats(obj *ObjectRef, snapshot *Snapshot) (*statsinfo.StatsInfo, error) {
+	stats, err := ctx.perTableStatsCompilerContext.Stats(obj, snapshot)
+	if stats != nil {
+		ctx.cache.Set(uint64(obj.Obj), stats)
+	}
+	return stats, err
+}
+
+func TestUnionExistsRuntimeFilterChoice(t *testing.T) {
+	// A hashable correlation alone does not justify building a MARK join
+	// over the entire inner table. Each arm can probe a small outer domain.
+	for _, tc := range []struct {
+		name, predicate, set, page, hints string
+		rows, ndv                         float64
+		filter                            bool
+	}{
+		{"unpaged", "exists", "union", "", "", 128, 200000, true},
+		{"unpaged anti", "not exists", "union all", "", "", 128, 200000, true},
+		{"first page", "exists", "union", " limit 1", "", 128, 200000, true},
+		{"first page anti", "not exists", "union all", " limit 3 offset 0", "", 128, 200000, true},
+		{"disabled", "exists", "union all", " limit 1", "runtimeFilter=1", 128, 200000, false},
+		{"dense keys", "exists", "union", " limit 1", "", 128, 128, false},
+		{"outside filter budget", "exists", "union all", " limit 1", "", float64(InFilterCardLimitNonPK + 1), 200000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &coldSetStatsContext{
+				perTableStatsCompilerContext: &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()},
+				cache:                        NewStatsCache(),
+			}
+			defaults := NewMockCompilerContext(true)
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "optimizer_hints" {
+					return tc.hints, nil
+				}
+				return defaults.ResolveVariable(name, system, global)
+			}
+			outer, inner := NewStatsInfo(), NewStatsInfo()
+			outer.TableCnt = tc.rows
+			outer.NdvMap["n_nationkey"], outer.NdvMap["n_regionkey"] = tc.rows, tc.rows
+			inner.TableCnt, inner.NdvMap["o_custkey"] = 1200000, tc.ndv
+			ctx.statsCache.Set(ctx.tables["nation"].TblId, outer)
+			ctx.statsCache.Set(ctx.tables["orders"].TblId, inner)
+			sql := "select n.n_nationkey from tpch.nation n where " + tc.predicate + ` (
+				select a.o_shippriority from tpch.orders a where a.o_custkey=n.n_regionkey ` + tc.set + `
+				select b.o_shippriority from tpch.orders b where b.o_custkey=n.n_nationkey` + tc.page + ")"
+			stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			logical, err := BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			scans := 0
+			for id := range reachablePlanNodes(q) {
+				scan := q.Nodes[id]
+				if scan.NodeType == plan.Node_TABLE_SCAN && scan.TableDef.GetName() == "orders" {
+					require.Equal(t, tc.filter, len(scan.RuntimeFilterProbeList) > 0)
+					scans++
+				}
+			}
+			require.Equal(t, 2, scans)
+			if !tc.filter {
+				require.True(t, hasJoinType(q, plan.Node_MARK))
+			}
+		})
+	}
+}
+
+func TestCorrelatedUnionPageCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		set        string
+		offset     string
+		wantCounts int
+		wantScans  int
+	}{
+		{"different keys", "union all select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_nationkey", "offset 2", 2, 1},
+		{"identical arms", "union all select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey", "offset 1", 2, 1},
+		{"constant arm", "union all select null", "offset 1", 1, 1},
+		{"deduplicate first", "union select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_nationkey", "offset 1", 1, 3},
+		{"overlapping arms", "union all select null union select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_nationkey", "offset 3", 1, 4},
+		{"existence only", "union all select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_nationkey", "", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "select n.n_regionkey, exists (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey " + tc.set + " limit 1 " + tc.offset + ") from tpch.nation n"
+			logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			counts, scans, windows := 0, 0, 0
+			for id := range reachablePlanNodes(q) {
+				n := q.Nodes[id]
+				switch n.NodeType {
+				case plan.Node_WINDOW:
+					windows++
+				case plan.Node_TABLE_SCAN:
+					if n.GetTableDef().GetName() == "nation" {
+						scans++
+					}
+				case plan.Node_AGG:
+					for _, agg := range n.AggList {
+						if agg.GetF().GetFunc().GetObjName() == "starcount" {
+							counts++
+						}
+					}
+				}
+			}
+			require.Equal(t, tc.wantCounts, counts)
+			require.Zero(t, windows)
+			require.Equal(t, tc.wantScans, scans)
+		})
+	}
+}
+
+func TestCorrelatedUnionPageHaving(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+	ctx := NewBindContext(builder, nil)
+	one := makePlan2Int64ConstExprWithType(1)
+	tag := builder.genNewBindTag()
+	source := builder.appendNode(&plan.Node{NodeType: plan.Node_VALUE_SCAN}, ctx)
+	page := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{source}, BindingTags: []int32{tag},
+		ProjectList: []*Expr{one}, Limit: makePlan2Uint64ConstExprWithType(1), Offset: makePlan2Uint64ConstExprWithType(1),
+	}, ctx)
+	root, key, err := builder.filterExistentialSetPage(page, GetColExpr(one.Typ, tag, 0), ctx)
+	require.NoError(t, err)
+	inferred, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{key, one})
+	require.NoError(t, err)
+
+	// A semi join pushes an inferred key first, then visits the same input
+	// again with the local predicates. Only the latter replaces the child.
+	builder.pushdownFilters(root, []*Expr{inferred}, false)
+	root, residual := builder.pushdownFilters(root, nil, false)
+	require.Empty(t, residual)
+	agg := builder.qry.Nodes[root]
+	require.Equal(t, plan.Node_AGG, agg.NodeType)
+	require.Len(t, agg.FilterList, 1)
+	require.Equal(t, agg.BindingTags[1], agg.FilterList[0].GetF().Args[0].GetCol().RelPos)
+}
+
+func TestCorrelatedUnionCountProbe(t *testing.T) {
+	const sql = `select n.n_nationkey from tpch.nation n where exists (
+		select a.r_regionkey from tpch.nation2 a where a.r_regionkey=n.n_regionkey
+		union all select b.r_regionkey from tpch.nation2 b where b.r_regionkey=n.n_nationkey
+		limit 1 offset 1)`
+	for _, tc := range []struct {
+		name   string
+		rows   float64
+		probes int
+	}{
+		{"small domain", 100, 2},
+		{"above exact IN limit", float64(InFilterCardLimitNonPK + 1), 0},
+		{"large domain", 500000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()}
+			for table, rows := range map[string]float64{"nation2": 600000, "nation": tc.rows} {
+				stats := NewStatsInfo()
+				stats.TableCnt = rows
+				for _, col := range ctx.tables[table].Cols {
+					stats.NdvMap[col.Name] = rows
+				}
+				ctx.statsCache.Set(ctx.tables[table].TblId, stats)
+			}
+			stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			logical, err := BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			probes := 0
+			for id := range reachablePlanNodes(q) {
+				n := q.Nodes[id]
+				if n.NodeType != plan.Node_TABLE_SCAN {
+					continue
+				}
+				if n.TableDef.Name != "nation2" {
+					require.Empty(t, n.RuntimeFilterProbeList, "the outer rows must be preserved")
+					continue
+				}
+				for _, spec := range n.RuntimeFilterProbeList {
+					col := spec.Expr.GetCol()
+					require.NotNil(t, col)
+					require.Equal(t, "r_regionkey", n.TableDef.Cols[col.ColPos].Name, "the probe must read the grouping column")
+					require.True(t, n.Stats.ForceOneCN)
+					probes++
+				}
+			}
+			require.Equal(t, tc.probes, probes)
+		})
+	}
+}
+
+func TestSetCountDomainUsesKeyRange(t *testing.T) {
+	ctx := &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()}
+	table := ctx.tables["nation"]
+	pk := table.Pkey.PkeyColName
+	table.Name2ColIndex = map[string]int32{pk: 0}
+	stats := NewStatsInfo()
+	stats.TableCnt = 60000
+	stats.MinValMap[pk], stats.MaxValMap[pk] = 1, stats.TableCnt
+	stats.DataTypeMap[pk] = uint64(table.Cols[0].Typ.Id)
+	ctx.statsCache.Set(table.TblId, stats)
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	tag := builder.genNewBindTag()
+	scan := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{tag}, TableDef: table,
+		Stats: &plan.Stats{TableCnt: stats.TableCnt},
+	}
+	builder.qry.Nodes = []*plan.Node{scan}
+	builder.tag2Table[tag], builder.tag2NodeID[tag] = table, 0
+	key := GetColExpr(table.Cols[2].Typ, tag, 2)
+	for _, tc := range []struct {
+		last int32
+		want bool
+	}{
+		{100, true},
+		{60000, false}, // An inclusive upper bound at the maximum covers the full domain.
+	} {
+		filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=", []*Expr{
+			GetColExpr(table.Cols[0].Typ, tag, 0), makePlan2Int32ConstExprWithType(tc.last),
+		})
+		require.NoError(t, err)
+		scan.FilterList = []*Expr{filter}
+		require.Equal(t, tc.want, builder.smallSetCountDomain(key, 1000), "upper bound %d", tc.last)
+	}
+}
+
+func TestDistinctSetPageProbe(t *testing.T) {
+	const sql = `select n.n_nationkey from tpch.nation n where exists (
+		select a.o_shippriority from tpch.orders a where a.o_custkey=n.n_regionkey
+		union select b.o_shippriority from tpch.orders b where n.n_nationkey=b.o_custkey
+		limit 1 offset 1)`
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"distinct", sql, 2},
+		{"all", strings.Replace(sql, "union select", "union all select", 1), 0},
+		{"computed arm", strings.ReplaceAll(sql, "o_shippriority from", "o_shippriority is null from"), 0},
+		{"non-equality", strings.ReplaceAll(sql, "=", ">"), 0},
+		{"unrelated union", `select a.o_shippriority from tpch.orders a join tpch.nation n on a.o_custkey=n.n_regionkey
+			union select b.o_shippriority from tpch.orders b`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Both columns repeat but every (customer, priority) pair can be
+			// distinct. A filter may also exceed its budget at execution time.
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()}
+			outer, inner := NewStatsInfo(), NewStatsInfo()
+			outer.TableCnt = float64(InFilterCardLimitNonPK + 1)
+			outer.NdvMap["n_nationkey"], outer.NdvMap["n_regionkey"] = outer.TableCnt, outer.TableCnt
+			inner.TableCnt = 1200000
+			inner.NdvMap["o_custkey"], inner.NdvMap["o_shippriority"] = 200000, 6
+			ctx.statsCache.Set(ctx.tables["nation"].TblId, outer)
+			ctx.statsCache.Set(ctx.tables["orders"].TblId, inner)
+			stmts, err := mysql.Parse(ctx.GetContext(), tc.query, 1)
+			require.NoError(t, err)
+			logical, err := BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			probes, unions := 0, 0
+			for id := range reachablePlanNodes(q) {
+				node := q.Nodes[id]
+				if node.NodeType == plan.Node_UNION {
+					unions++
+				}
+				if node.ExtraOptions == UnionDistinctProbe {
+					require.Equal(t, plan.Node_JOIN, node.NodeType)
+					require.Equal(t, plan.Node_INNER, node.JoinType)
+					require.Equal(t, plan.Node_TABLE_SCAN, q.Nodes[node.Children[0]].NodeType)
+					probes++
+				}
+			}
+			require.Equal(t, tc.want, probes)
+			if tc.want > 0 {
+				require.Equal(t, 1, unions)
+			}
+		})
+	}
+}
+
+// Computed projections keep the planner fallback, including its NDV and key checks.
+func TestDistinctSetPageGrouping(t *testing.T) {
+	const sql = `select o.n_nationkey, exists (
+		select a.n_regionkey is null from tpch.nation a where a.n_regionkey=o.n_regionkey
+		union select b.n_regionkey is null from tpch.nation b where b.n_regionkey=o.n_nationkey
+		limit 1 offset 1) from tpch.nation o`
+	for _, tc := range []struct {
+		name       string
+		ndv        float64
+		wantGroups int
+	}{
+		{"no estimate", 0, 0},
+		{"invalid estimate", math.NaN(), 0},
+		{"repeated inner keys", 10, 2},
+		{"nearly unique inner keys", 990, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()}
+			stats := NewStatsInfo()
+			stats.TableCnt = 1000
+			stats.NdvMap["n_regionkey"] = tc.ndv
+			stats.NdvMap["n_nationkey"] = 1000
+			ctx.statsCache.Set(ctx.tables["nation"].TblId, stats)
+			stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			logical, err := BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			groups := 0
+			for id := range reachablePlanNodes(q) {
+				node := q.Nodes[id]
+				if node.NodeType == plan.Node_AGG && len(node.GroupBy) > 0 && len(node.AggList) == 0 && q.Nodes[node.Children[0]].NodeType == plan.Node_TABLE_SCAN {
+					require.Len(t, node.GroupBy, 1, "a key used in both the filter and projection must be grouped only once")
+					groups++
+				}
+			}
+			require.Equal(t, tc.wantGroups, groups)
+		})
+	}
+}
+
+func TestDistinctSetPageFiltersBeforeGrouping(t *testing.T) {
+	// All outer rows can use the same customer key even if the inner
+	// table is nearly unique. The projection still distinguishes priorities.
+	const sql = `select n.n_nationkey from tpch.nation n where exists (
+		select a.o_shippriority is null from tpch.orders a where a.o_custkey=n.n_regionkey
+		union select b.o_shippriority is null from tpch.orders b where b.o_custkey=n.n_nationkey
+		limit 1 offset 1)`
+	for _, tc := range []struct {
+		name           string
+		rows, ndv      float64
+		groups, probes int
+		unique         []string
+	}{
+		{"small domain", 128, 30001, 2, 2, nil},
+		{"nearly unique with a hot key", 128, 118801, 2, 2, nil},
+		{"outside filter budget", float64(InFilterCardLimitNonPK + 1), 30001, 2, 0, nil},
+		{"nearly unique outside filter budget", float64(InFilterCardLimitNonPK + 1), 118801, 0, 0, nil},
+		{"unique input", 128, 120000, 0, 0, nil},
+		{"full declared key", 128, 30001, 0, 0, []string{"o_custkey", "o_shippriority"}},
+		{"partial declared key", 128, 30001, 2, 2, []string{"o_custkey", "o_orderkey"}},
+		{"nullable projected key", 128, 30001, 2, 2, []string{"o_shippriority"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: NewMockCompilerContext(true), statsCache: NewStatsCache()}
+			outer := NewStatsInfo()
+			outer.TableCnt = tc.rows
+			outer.NdvMap["n_nationkey"], outer.NdvMap["n_regionkey"] = tc.rows, 1
+			ctx.statsCache.Set(ctx.tables["nation"].TblId, outer)
+			orders := ctx.tables["orders"]
+			if tc.unique != nil {
+				orders.Indexes = []*plan.IndexDef{{Unique: true, Parts: tc.unique}}
+				orders.Name2ColIndex = make(map[string]int32)
+				for i, col := range orders.Cols {
+					orders.Name2ColIndex[col.Name] = int32(i)
+				}
+				orders.Cols[orders.Name2ColIndex["o_custkey"]].Typ.NotNullable = false
+				orders.Cols[orders.Name2ColIndex["o_shippriority"]].Typ.NotNullable = len(tc.unique) > 1
+			}
+			inner := NewStatsInfo()
+			inner.TableCnt = 120000
+			inner.NdvMap["o_custkey"], inner.NdvMap["o_shippriority"] = tc.ndv, tc.ndv
+			ctx.statsCache.Set(orders.TblId, inner)
+			stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			logical, err := BuildPlan(ctx, stmts[0], false)
+			require.NoError(t, err)
+			q := logical.GetQuery()
+			groups, probes := 0, 0
+			for id := range reachablePlanNodes(q) {
+				node := q.Nodes[id]
+				if node.NodeType != plan.Node_AGG || len(node.AggList) != 0 {
+					continue
+				}
+				scan := q.Nodes[node.Children[0]]
+				if scan.GetTableDef().GetName() != "orders" {
+					continue
+				}
+				require.Len(t, node.GroupBy, 2)
+				groups++
+				for _, spec := range scan.RuntimeFilterProbeList {
+					col := spec.Expr.GetCol()
+					require.NotNil(t, col)
+					require.Equal(t, "o_custkey", scan.TableDef.Cols[col.ColPos].Name)
+					require.True(t, scan.Stats.ForceOneCN)
+					probes++
+				}
+			}
+			require.Equal(t, tc.groups, groups)
+			require.Equal(t, tc.probes, probes)
+		})
+	}
+}
+
 func TestIndependentUnionMembershipDoesNotReplicateOuterScan(t *testing.T) {
-	for _, op := range []string{"union all", "union"} {
-		t.Run(op, func(t *testing.T) {
+	for _, arm := range []string{
+		"union all select r.r_regionkey from tpch.region r where r.r_regionkey>1",
+		"union select r.r_regionkey from tpch.region r where r.r_regionkey>1",
+		"union all select null",
+		"union select null",
+	} {
+		t.Run(arm, func(t *testing.T) {
 			sql := `select n.n_regionkey in (
-				select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey ` + op + `
-				select r.r_regionkey from tpch.region r where r.r_regionkey>1
+				select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey ` + arm + `
 			) from tpch.nation n`
 			logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
 			require.NoError(t, err)
 			query := logical.GetQuery()
 			require.NotNil(t, query)
 			outerScans := 0
+			hashKey := false
 			for id := range reachablePlanNodes(query) {
 				node := query.Nodes[id]
+				if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_MARK && len(node.OnList) == 1 {
+					eq := node.OnList[0].GetF()
+					if eq.GetFunc().GetObjName() == "=" && len(eq.Args) == 2 && eq.Args[0].GetF().GetFunc().GetObjName() == "serial" {
+						hashKey = true
+					}
+				}
 				if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "nation" {
 					outerScans++
 				}
 			}
+			require.Equal(t, strings.HasSuffix(arm, "select null"), hashKey)
 			require.Equal(t, 1, outerScans, "the independent arm must not be joined with an outer-row copy")
 		})
 	}

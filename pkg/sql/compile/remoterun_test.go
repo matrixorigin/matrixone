@@ -380,6 +380,20 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.Equal(t, original.SingleDistinctKey, restored.(*loopjoin.LoopJoin).SingleDistinctKey)
 	})
 
+	t.Run("HashDistinctProbe", func(t *testing.T) {
+		for _, enabled := range []bool{true, false} {
+			original := hashjoin.NewArgument()
+			original.JoinType = planpb.Node_INNER
+			original.DistinctProbe = enabled
+			typ := plan.MakePlan2Int64ConstExprWithType(0).Typ
+			original.EqConds = [][]*planpb.Expr{{plan.GetColExpr(typ, 0, 0)}, {plan.GetColExpr(typ, 1, 0)}}
+			restored := roundTrip(t, original)
+			require.Equal(t, enabled, restored.(*hashjoin.HashJoin).DistinctProbe)
+			restored.Release()
+			original.Release()
+		}
+	})
+
 	t.Run("HashSingleDistinctKey", func(t *testing.T) {
 		original := hashjoin.NewArgument()
 		defer original.Release()
