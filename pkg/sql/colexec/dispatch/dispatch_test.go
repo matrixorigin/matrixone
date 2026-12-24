@@ -1553,6 +1553,65 @@ func TestSendToAllRemoteFunc_ReceiverFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "data loss may occur", "error should mention data loss")
 }
 
+func TestSendToAnyLastRemoteDone(t *testing.T) {
+	colexec.NewServer("")
+	for _, tc := range []struct {
+		name    string
+		stopped bool
+	}{
+		{"certified stop", true},
+		{"unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			local := process.NewPipelineEdge(2, 1)
+			uid := uuid.Must(uuid.NewV7())
+			remoteInfo := make(process.RemotePipelineInformationChannel, 1)
+			remoteInfo <- &process.WrapCs{
+				Uid:             uid,
+				ReceiverDone:    true,
+				ReceiverStopped: func() bool { return tc.stopped },
+			}
+			d := &Dispatch{
+				FuncId:     SendToAnyFunc,
+				LocalRegs:  []*process.WaitRegister{local},
+				RemoteRegs: []colexec.ReceiveInfo{{Uuid: uid}},
+				ctr:        &container{remoteInfo: remoteInfo},
+			}
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+				newDispatchSpoolTestBatch(t, proc.Mp(), 1),
+				newDispatchSpoolTestBatch(t, proc.Mp(), 2),
+			})
+			defer child.Free(proc, false, nil)
+			d.AppendChild(child)
+			require.NoError(t, d.Prepare(proc))
+			defer d.Free(proc, false, nil)
+			receiver := process.InitPipelineSignalReceiver(proc.Ctx, d.LocalRegs)
+			defer func() {
+				d.Reset(proc, true, context.Canceled)
+				receiver.WaitingEnd()
+			}()
+
+			// Round robin sends the first batch locally and selects the remote next.
+			for rows := 1; rows <= 2; rows++ {
+				result, err := d.Call(proc)
+				if rows == 2 && !tc.stopped {
+					require.ErrorContains(t, err, "unavailable")
+					require.Empty(t, local.Ch2)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, vm.ExecNext, result.Status)
+				require.Len(t, local.Ch2, 1)
+				got, err := receiver.GetNextBatch(nil)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				require.Equal(t, rows, got.RowCount())
+			}
+		})
+	}
+}
+
 // TestSendToAnyRemoteFunc_ReceiverFailure tests SendToAny scenario with receiver failure
 func TestSendToAnyRemoteFunc_ReceiverFailure(t *testing.T) {
 	proc := testutil.NewProcess(t)
