@@ -72,16 +72,16 @@ agg_pullup_input.c  ¦  analyze  ¦  status  ¦  OK
 select d.k, d.j
 from (select k, json_objectagg(object_key, v) as j from c group by k) d
 join b on d.k = b.k where b.v = 1;
-invalid input: json_objectagg key cannot be NULL
+Data truncation: JSON documents may not contain NULL member names.
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  20301  ¦  invalid input: json_objectagg key cannot be NULL
+Error  ¦  3158  ¦  JSON documents may not contain NULL member names.
 create table dst(k int, j json);
 insert into dst
 select d.k, d.j
 from (select k, json_objectagg(object_key, v) as j from c group by k) d
 join b on d.k = b.k where b.v = 1;
-invalid input: json_objectagg key cannot be NULL
+Data truncation: JSON documents may not contain NULL member names.
 select count(*) from dst;
 ➤ count(*)[-5,64,0]  𝄀
 0

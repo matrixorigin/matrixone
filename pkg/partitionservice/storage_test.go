@@ -31,9 +31,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -448,9 +450,10 @@ func (s *repartitionTestIncrService) DiscardOffsetReset(_ context.Context, table
 
 type repartitionTestExecutor struct {
 	executor.SQLExecutor
-	run     func(string, executor.StatementOption) (executor.Result, error)
-	execRun func(string, executor.Options) (executor.Result, error)
-	txnOp   client.TxnOperator
+	run       func(string, executor.StatementOption) (executor.Result, error)
+	execRun   func(string, executor.Options) (executor.Result, error)
+	onExecTxn func(executor.Options)
+	txnOp     client.TxnOperator
 }
 
 func (e repartitionTestExecutor) Exec(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
@@ -460,7 +463,10 @@ func (e repartitionTestExecutor) Exec(_ context.Context, sql string, opts execut
 	return executor.Result{}, nil
 }
 
-func (e repartitionTestExecutor) ExecTxn(_ context.Context, run func(executor.TxnExecutor) error, _ executor.Options) error {
+func (e repartitionTestExecutor) ExecTxn(_ context.Context, run func(executor.TxnExecutor) error, opts executor.Options) error {
+	if e.onExecTxn != nil {
+		e.onExecTxn(opts)
+	}
 	return run(repartitionTestTxn{run: e.run, txnOp: e.txnOp})
 }
 
@@ -901,4 +907,62 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 		require.False(t, created)
 		require.False(t, dropped)
 	})
+}
+
+func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	const (
+		parentID    = uint64(5001)
+		newPartID   = uint64(6002)
+		partTblName = "%!%p0%!%p1"
+	)
+
+	var capturedOpts executor.Options
+	var executedSQL []string
+	st := &storage{
+		exec: repartitionTestExecutor{
+			onExecTxn: func(opts executor.Options) {
+				capturedOpts = opts
+			},
+			run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+				executedSQL = append(executedSQL, sql)
+				if strings.HasPrefix(sql, "select rel_id from mo_catalog.mo_tables") {
+					return makeUint64ScalarResult(t, mp, newPartID), nil
+				}
+				return executor.Result{}, nil
+			},
+		},
+	}
+
+	def := &plan.TableDef{TblId: parentID, DbName: "db1", Name: "p1"}
+	meta := partition.PartitionMetadata{
+		TableID:      parentID,
+		TableName:    "p1",
+		DatabaseName: "db1",
+		Partitions: []partition.Partition{
+			{Name: "p0", PartitionTableName: partTblName, PartitionID: 5500},
+		},
+	}
+
+	require.NoError(t, st.TruncatePartitions(ctx, def, meta, []string{"p0"}, nil))
+
+	adjustFn := capturedOpts.AdjustTableExtraFunc()
+	require.NotNil(t, adjustFn)
+	extra := &api.SchemaExtra{}
+	require.NoError(t, adjustFn(extra))
+	require.True(t, features.IsPartition(extra.FeatureFlag))
+	require.Equal(t, parentID, extra.ParentTableID)
+
+	require.Len(t, executedSQL, 3)
+	require.Equal(t, "truncate table `%!%p0%!%p1`", executedSQL[0])
+	require.Contains(t, executedSQL[1], "select rel_id from mo_catalog.mo_tables")
+	require.Contains(t, executedSQL[2], fmt.Sprintf("set partition_id = %d", newPartID))
+	require.Contains(t, executedSQL[2], fmt.Sprintf("primary_table_id = %d", parentID))
+
+	err := st.TruncatePartitions(ctx, def, meta, []string{"missing_part"}, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "partition missing_part not found")
 }
