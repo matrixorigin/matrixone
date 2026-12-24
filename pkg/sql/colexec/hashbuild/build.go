@@ -116,6 +116,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.hashmapBuilder.DedupKeyExprs = hashBuild.DedupKeyExprs
 	hashBuild.ctr.hashmapBuilder.AuxiliaryRowIdColIdx = hashBuild.AuxiliaryRowIdColIdx
 	hashBuild.ctr.hashmapBuilder.TrackNullKeys = hashBuild.TrackNullKeys
+	hashBuild.ctr.hashmapBuilder.RecordNullKeyRows = hashBuild.NullAwareOuter
 	hashBuild.ctr.hashmapBuilder.joinDiagnostic = hashBuild.JoinDiagnostic
 	if hashBuild.JoinDiagnostic != nil {
 		hashBuild.JoinDiagnostic.Prepare(proc)
@@ -208,6 +209,10 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			defer builder.FreeExecutors()
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
 			return err == nil, err
+		}
+		if input.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
+			continue
 		}
 		if input.Batch.IsEmpty() {
 			continue
@@ -520,6 +525,9 @@ func (hashBuild *HashBuild) build(
 		}
 		if result.Batch == nil {
 			break
+		}
+		if result.Batch.IsListHasRowMark() {
+			hashBuild.ctr.listHasRow = true
 		}
 		if result.Batch.IsEmpty() {
 			continue
@@ -1038,6 +1046,16 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 	if hashBuild.JoinDiagnostic != nil && !hashBuild.RuntimeFilterSpec.MustApply {
 		// Probe input cardinality activates ON diagnostics. An optional filter
 		// from this join must not erase every probe row before that point.
+		runtimeFilter := message.RuntimeFilterMessage{
+			Tag: hashBuild.RuntimeFilterSpec.Tag,
+			Typ: message.RuntimeFilter_PASS,
+		}
+		hashBuild.sendRuntimeFilter(runtimeFilter, hashBuild.RuntimeFilterSpec, proc)
+		return nil
+	}
+	if hashBuild.NullAwareOuter && ctr.hashmapBuilder.HasNullKey {
+		// The outer build of a null-aware RIGHT ANTI join has a NULL key: such a row stays only when
+		// the list is empty, so the join must see whether the list has a row.
 		runtimeFilter := message.RuntimeFilterMessage{
 			Tag: hashBuild.RuntimeFilterSpec.Tag,
 			Typ: message.RuntimeFilter_PASS,

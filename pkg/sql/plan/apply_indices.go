@@ -734,7 +734,7 @@ func (builder *QueryBuilder) applyLogicalVectorIndexForSortContext(
 
 func joinCanConsumeIndexHints(node *plan.Node) bool {
 	return node != nil && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_RIGHT ||
-		node.JoinType == plan.Node_SEMI || (node.JoinType == plan.Node_ANTI && node.IsRightJoin))
+		node.JoinType == plan.Node_SEMI || (node.JoinType == plan.Node_ANTI && node.IsRightJoin && !node.NullAwareList))
 }
 
 func (builder *QueryBuilder) applyIndicesForFilters(nodeID int32, node *plan.Node,
@@ -6715,8 +6715,10 @@ func (builder *QueryBuilder) applyIndicesForJoins(nodeID int32, node *plan.Node,
 		return nodeID, err
 	}
 
+	// An index join on the list of a RIGHT ANTI join filters it by the outer
+	// keys and drops NULL list keys, which a null-aware join must see.
 	if node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_RIGHT && node.JoinType != plan.Node_SEMI &&
-		(node.JoinType != plan.Node_ANTI || !node.IsRightJoin) {
+		(node.JoinType != plan.Node_ANTI || !node.IsRightJoin || node.NullAwareList) {
 		return nodeID, nil
 	}
 	leftForcesJoin := builder.scanForcesJoinIndex(node.Children[0])

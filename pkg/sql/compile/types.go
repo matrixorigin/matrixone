@@ -306,6 +306,10 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	// nullAwarePlain maps a null-aware ANTI join that runs as main's plain
+	// ANTI join on a reused shuffle (nullAwareStaysPlainOnReuse) to the copy
+	// of its node that its operators are built from.
+	nullAwarePlain map[*plan.Node]*plan.Node
 	// Unprepared source metadata owners, never scheduled or run.
 	dependentSourceScopes []*Scope
 	scopes                []*Scope

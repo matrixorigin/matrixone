@@ -180,7 +180,7 @@ func (dispatch *Dispatch) Call(proc *process.Process) (vm.CallResult, error) {
 	case 2:
 		// End is a recursive control marker, not data for the next round.
 	default:
-		if whichToSend.IsEmpty() {
+		if whichToSend.IsEmpty() && !whichToSend.IsListHasRowMark() { // the mark has no rows and is sent
 			return result, nil
 		}
 		if dispatch.RecSink {

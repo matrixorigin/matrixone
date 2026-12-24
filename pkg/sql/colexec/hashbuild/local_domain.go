@@ -55,6 +55,12 @@ func (hashBuild *HashBuild) addLocalDomainKeys(proc *process.Process, bat *batch
 		hashBuild.completeLocalDomain(true)
 		return nil
 	}
+	if key := bat.Vecs[pos]; hashBuild.NullAwareOuter && (key.IsConstNull() || !key.IsConst() && key.GetNulls().Any()) {
+		// The outer build of a null-aware RIGHT ANTI join has a NULL key: such a row stays only when
+		// the list is empty, so the list's scan must not lose its rows.
+		hashBuild.completeLocalDomain(true)
+		return nil
+	}
 	start := time.Now()
 	err := source.AddVector(proc.Ctx, bat.Vecs[pos], bat.RowCount())
 	hashBuild.ctr.domainElapsed += time.Since(start)

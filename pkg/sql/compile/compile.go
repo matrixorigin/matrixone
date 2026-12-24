@@ -539,6 +539,7 @@ func (c *Compile) clear() {
 		c.anal.release()
 	}
 	c.productL2IgnoredOf = nil
+	c.nullAwarePlain = nil
 	// Materialized sources own allocation-account-backed retained and decoded
 	// batches but are not VM operators. Close their compile-owned safety nets
 	// before sealing the execution account, especially on partial-run failures
@@ -7155,8 +7156,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) ||
-			isNullAwareAnti(node) {
+		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		} else {
@@ -7322,6 +7322,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
+	if nullAwareStaysPlainOnReuse(node, reuse, false) {
+		node = plainNullAwareJoin(node)
+	}
 	// Every bucket of a local shuffle has its consumer on this CN. Counting
 	// the query workers again would add buckets that no consumer owns when
 	// the caller pinned the join to the coordinator.
@@ -7380,6 +7383,35 @@ func constructShuffleJoinOP(
 		c, shuffleJoins, node, left, right, sharedPool, false)
 }
 
+// nullAwareStaysPlainOnReuse reports whether a null-aware RIGHT ANTI join
+// whose list reuses the shuffle of the join below runs as main's plain ANTI
+// join, with main's reuse and main's answer. A reused shuffle cannot tell
+// the other buckets that the list has a NULL key (in bucket 0 only), and
+// across CNs nothing carries "the list has a row" for it.
+func nullAwareStaysPlainOnReuse(node *plan.Node, reuse, remote bool) bool {
+	return reuse && isNullAwareAnti(node) && node.IsRightJoin &&
+		(node.NullAwareList || node.NullAwareOuter && remote)
+}
+
+// plainNullAwareJoin returns a copy of node without the null-aware facts,
+// for building operators; the plan itself, which a prepared statement may
+// run again on another layout, keeps them.
+func plainNullAwareJoin(node *plan.Node) *plan.Node {
+	plain := *node
+	plain.NullAwareOuter, plain.NullAwareList = false, false
+	return &plain
+}
+
+// scopesRunInThisProcess reports whether every scope runs on this CN.
+func (c *Compile) scopesRunInThisProcess(ss []*Scope) bool {
+	for _, s := range ss {
+		if !sameExecutionAddr(s.NodeInfo.Addr, c.addr) {
+			return false
+		}
+	}
+	return len(ss) > 0
+}
+
 func constructShuffleJoinOPWithBuildLeft(
 	c *Compile,
 	shuffleJoins []*Scope,
@@ -7401,8 +7433,17 @@ func constructShuffleJoinOPWithBuildLeft(
 	switch node.JoinType {
 	case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_OUTER, plan.Node_MARK,
 		plan.Node_ASOF, plan.Node_ASOF_LEFT:
+		// The buckets of a null-aware ANTI join share "the list has a row"
+		// when all of them run in this process. A local shuffle join gets the
+		// object when its operator is copied (dupOperator); here every bucket
+		// has an operator of its own. Otherwise the list's shuffle sends a mark.
+		var facts *hashjoin.ListFacts
+		if !sharedPool && isNullAwareAnti(node) && node.NullAwareOuter && c.scopesRunInThisProcess(shuffleJoins) {
+			facts = hashjoin.NewListFacts(len(shuffleJoins))
+		}
 		for i := range shuffleJoins {
 			op := constructHashJoin(node, left, leftTypes, rightTypes, c.proc)
+			op.Facts = facts
 			op.AsofBuildLeft = asofBuildLeft
 			op.ShuffleIdx = int32(i)
 			if sharedPool {
@@ -7460,6 +7501,9 @@ func (c *Compile) compileDistributedShuffleJoin(
 	}
 	shuffleJoins := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
+	if plain, ok := c.nullAwarePlain[node]; ok {
+		node = plain
+	}
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -7588,7 +7632,7 @@ func (c *Compile) broadcastJoinUsesHash(node *plan.Node) bool {
 	if isMixedJSONNumericAsof(node) {
 		return true
 	}
-	isEq := plan2.IsEquiJoin2(node.OnList) && !isNullAwareAnti(node)
+	isEq := plan2.IsEquiJoin2(node.OnList)
 	if isEq && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT ||
 		node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_SEMI ||
 		node.JoinType == plan.Node_ANTI || node.JoinType == plan.Node_SINGLE ||
@@ -10696,6 +10740,17 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
 		reuse = false
 	}
+	// A bucket on another CN cannot share "the list has a row" through one
+	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
+	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
+	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
+		plain := plainNullAwareJoin(node)
+		if c.nullAwarePlain == nil {
+			c.nullAwarePlain = make(map[*plan.Node]*plan.Node)
+		}
+		c.nullAwarePlain[node] = plain
+		node = plain
+	}
 	if !reuse {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
@@ -10766,6 +10821,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 			}
 			shuffleProbeOp.DrainAllBuckets = true
+			shuffleProbeOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+				isNullAwareListShuffle(node, probeIsLogicalLeft)
 			//shuffleProbeOp.SetIdx(c.anal.curNodeIdx)
 			shuffleProbeOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			probeScopes[i].setRootOperator(shuffleProbeOp)
@@ -10791,6 +10848,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 			shuffleBuildOp.RuntimeFilterSpec = nil
 		}
 		shuffleBuildOp.DrainAllBuckets = true
+		shuffleBuildOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
+			isNullAwareListShuffle(node, !probeIsLogicalLeft)
 		//shuffleBuildOp.SetIdx(c.anal.curNodeIdx)
 		shuffleBuildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		buildScopes[i].setRootOperator(shuffleBuildOp)

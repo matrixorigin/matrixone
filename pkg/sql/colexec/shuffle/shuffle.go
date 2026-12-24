@@ -188,6 +188,15 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 
 	for {
 		result := vm.NewCallResult()
+		if shuffle.ctr.rowMarkPending {
+			// SendRowMark: "the list has a row", for bucket 0.
+			shuffle.ctr.rowMarkPending = false
+			if err := shuffle.handleRuntimeFilter(proc); err != nil {
+				return vm.CancelResult, err
+			}
+			result.Batch = batch.NewListHasRowMark()
+			return result, nil
+		}
 		tmpBat := getFull()
 		if tmpBat != nil { // find a full batch
 			shuffle.ctr.buf = tmpBat
@@ -258,6 +267,9 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		} else if bat.Last() {
 			return result, nil
 		} else if !bat.IsEmpty() {
+			if shuffle.SendRowMark && !shuffle.ctr.rowMarkSent {
+				shuffle.ctr.rowMarkSent, shuffle.ctr.rowMarkPending = true, true
+			}
 			if len(shuffle.ShuffleKeyColumns) > 0 {
 				bat, err = shuffle.shuffleCompleteKey(bat, proc)
 			} else if shuffle.ctr.exprExec != nil {
@@ -1138,6 +1150,9 @@ func (shuffle *Shuffle) evalAndShuffle(bat *batch.Batch, proc *process.Process) 
 		return nil, err
 	}
 
+	if shuffle.nullKeyCopyPending(vec) {
+		return shuffle.routeWithNullKeyCopy(bat, vec, true, proc)
+	}
 	if vec.IsConstNull() {
 		return shuffle.routeSingleBucket(bat, 0, proc)
 	}
@@ -1168,6 +1183,59 @@ func (shuffle *Shuffle) evalAndShuffle(bat *batch.Batch, proc *process.Process) 
 
 	err = shuffle.enqueueBySels(bat, proc)
 	return nil, err
+}
+
+// nullKeyCopyPending reports whether this batch carries the producer's first
+// row with a NULL key, which CopyNullKey sends to every bucket. A batch costs
+// one flag test once the row is sent, and one NULL test before.
+func (shuffle *Shuffle) nullKeyCopyPending(key *vector.Vector) bool {
+	return shuffle.CopyNullKey && !shuffle.ctr.nullKeySent &&
+		(key.IsConstNull() || !key.IsConst() && key.GetNulls().Any())
+}
+
+// routeWithNullKeyCopy routes one batch by row lists, as the ordinary mixed
+// route does, and adds its first NULL-key row to every bucket.
+func (shuffle *Shuffle) routeWithNullKeyCopy(bat *batch.Batch, key *vector.Vector, byExpr bool, proc *process.Process) (*batch.Batch, error) {
+	rows := bat.RowCount()
+	partition := bucketSelections{sels: shuffle.clearSels()}
+	rangeMode := shuffle.ShuffleType == int32(plan.ShuffleType_Range)
+	switch {
+	case key.IsConstNull():
+		partition.first = 0
+	case key.IsConst() && rangeMode:
+		partition.first = rangeShuffleConstVec(shuffle, key)
+	case key.IsConst():
+		partition.first = shuffleConstVectorByHash(shuffle, key)
+	case rangeMode && byExpr:
+		rangeShuffleVec(shuffle, &partition, key)
+	case rangeMode && key.HasNull():
+		getShuffledSelsByRangeWithNull(shuffle, bat, &partition)
+	case rangeMode:
+		getShuffledSelsByRangeWithoutNull(shuffle, bat, &partition)
+	case key.HasNull():
+		getShuffledSelsByHashWithNull(shuffle, key, &partition)
+	default:
+		getShuffledSelsByHashWithoutNull(shuffle, key, &partition)
+	}
+	if !partition.mixed {
+		partition.startMixed(rows)
+	}
+	null := int64(0)
+	if !key.IsConstNull() {
+		for row := 0; row < rows; row++ {
+			if key.GetNulls().Contains(uint64(row)) {
+				null = int64(row)
+				break
+			}
+		}
+	}
+	for bucket, sels := range partition.sels {
+		if at, found := slices.BinarySearch(sels, null); !found {
+			partition.sels[bucket] = slices.Insert(sels, at, null)
+		}
+	}
+	shuffle.ctr.nullKeySent = true
+	return nil, shuffle.enqueueBySels(bat, proc)
 }
 
 func (shuffle *Shuffle) routeSingleBucket(bat *batch.Batch, shuffleIdx int32, proc *process.Process) (*batch.Batch, error) {
@@ -1612,6 +1680,9 @@ func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.B
 			return ap.shuffleGroupKey(bat, groupByVec, proc)
 		}
 		ap.ctr.shufflePool.useGroupHash(false)
+	}
+	if ap.nullKeyCopyPending(groupByVec) {
+		return ap.routeWithNullKeyCopy(bat, groupByVec, false, proc)
 	}
 	if groupByVec.IsConstNull() {
 		return ap.routeSingleBucket(bat, 0, proc)
@@ -2215,6 +2286,9 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 func rangeShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
 	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	if ap.nullKeyCopyPending(groupByVec) {
+		return ap.routeWithNullKeyCopy(bat, groupByVec, false, proc)
+	}
 	if groupByVec.GetSorted() || groupByVec.IsConst() {
 		ok, regIndex := allBatchInOneRange(ap, bat)
 		if ok {
