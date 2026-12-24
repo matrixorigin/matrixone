@@ -53,7 +53,12 @@ def people():
     client.Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO people VALUES (1,'Ann','employee',100,NULL),(2,'Ben','person',NULL,NULL)")
-        client.execute = lambda sql, params=None, **kw: conn.exec_driver_sql(sql, tuple(params or ()))
+        def execute(sql, params=None, **kw):
+            if isinstance(sql, str):
+                return conn.exec_driver_sql(sql, tuple(params or ()))
+            return conn.execute(sql)
+
+        client.execute = execute
         yield client, Person, Employee
     engine.dispose()
 
@@ -121,7 +126,7 @@ def test_mapped_inserts_preserve_polymorphic_identity(people):
     }
 
 
-def test_legacy_insert_uses_mapped_bind_processor(people):
+def test_legacy_mapped_processors_run_once(people):
     client, _, _ = people
 
     class Tagged(sa.TypeDecorator):
@@ -130,6 +135,9 @@ def test_legacy_insert_uses_mapped_bind_processor(people):
 
         def process_bind_param(self, value, dialect):
             return "tag:" + value
+
+        def process_result_value(self, value, dialect):
+            return "read:" + value
 
     class Item(client.Base):
         __tablename__ = "items"
@@ -146,6 +154,40 @@ def test_legacy_insert_uses_mapped_bind_processor(people):
         ("tag:c",),
         ("tag:d",),
     ]
+    assert Query(Item, client).filter_by(id=1).one().name == "read:tag:a"
+    assert Query(Item, client).filter_by(name="b").one_or_none().id == 2
+    Query(Item, client).filter_by(name="b").update(name="updated").execute()
+    assert client.execute("SELECT stored_name FROM items WHERE id=2").scalar() == "tag:updated"
+    assert Query(Item, client).select(Item.name).filter_by(id=2).first().name == "read:tag:updated"
+    assert Query(Item, client).select(Item.name).filter_by(id=2).scalar() == "read:tag:updated"
+
+    # A typed executor already applied the result processor.
+    typed = client.execute(sa.select(Item.__table__).where(Item.id == 2))
+    client.execute = Mock(return_value=typed)
+    assert Query(Item, client).one().name == "read:tag:updated"
+
+
+def test_legacy_enum_and_json(people):
+    from decimal import Decimal
+    from enum import Enum
+
+    client, _, _ = people
+
+    class Status(Enum):
+        ACTIVE = 1
+
+    class Record(client.Base):
+        __tablename__ = "records"
+        id = sa.Column(sa.Integer, primary_key=True)
+        status = sa.Column(sa.Enum(Status))
+        payload = sa.Column(sa.JSON)
+        amount = sa.Column(sa.Numeric(8, 2))
+
+    client.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, status TEXT, payload TEXT, amount NUMERIC)")
+    Query(Record, client).insert(id=1, status=Status.ACTIVE, payload={"n": 3}, amount=2.75).execute()
+    row = Query(Record, client).filter_by(status=Status.ACTIVE).one()
+    assert row.status is Status.ACTIVE and row.payload == {"n": 3}
+    assert isinstance(row.amount, Decimal) and row.amount == Decimal("2.75")
 
 
 @pytest.mark.parametrize("name", ["derived", None])
@@ -386,3 +428,55 @@ async def test_vector_dimensions(precision):
         assert values == [1, 2]
         if precision in ("int8", "uint8"):
             assert all(type(v) is int for v in values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_joined_base_loads_subtype_state(asynchronous):
+    client = AsyncClient() if asynchronous else Client()
+    base = sa.orm.declarative_base()
+
+    class Person(base):
+        __tablename__ = "people"
+        id = sa.Column(sa.Integer, primary_key=True)
+        kind = sa.Column(sa.String)
+        __mapper_args__ = {"polymorphic_on": kind, "polymorphic_identity": "person"}
+
+    class Employee(Person):
+        __tablename__ = "employees"
+        id = sa.Column(sa.ForeignKey(Person.id), primary_key=True)
+        salary = sa.Column(sa.Integer)
+        __mapper_args__ = {"polymorphic_identity": "employee"}
+
+    engine = sa.create_engine("sqlite://")
+    try:
+        base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(Person.__table__.insert(), [{"id": 1, "kind": "employee"}, {"id": 2, "kind": "person"}])
+            conn.execute(Employee.__table__.insert(), {"id": 1, "salary": 100})
+
+            def execute(sql, params=None, **kwargs):
+                return conn.exec_driver_sql(sql, tuple(params or ()))
+
+            client.execute = AsyncMock(side_effect=execute) if asynchronous else execute
+            result = client.query(Person).order_by(Person.id).all()
+            rows = await result if asynchronous else result
+            assert [type(row) for row in rows] == [Employee, Person]
+            assert rows[0].salary == 100
+
+            mixed = client.query(Person, Person.kind).alias("p").order_by(Person.id)
+            result = mixed.all()
+            rows = await result if asynchronous else result
+            assert rows[0].Person.salary == 100 and rows[0][1] == "employee"
+            assert type(rows[1][0]) is Person
+            assert "JOIN" not in client.query(Person).select(Person.id)._build_sql()[0]
+
+            if not asynchronous:
+                from matrixone.client import Session
+
+                with Session(bind=conn, client=client) as session:
+                    employee = session.query(Person).order_by(Person.id).first()
+                    assert type(employee) is Employee and "salary" not in sa.inspect(employee).unloaded
+                    assert employee.salary == 100
+    finally:
+        engine.dispose()

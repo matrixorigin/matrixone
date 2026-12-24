@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 from ._query_compilation import (
+    adapt_expression,
     compile_expression,
     compile_predicate,
     conjoin_conditions,
@@ -157,7 +158,7 @@ def _projection_scope(statement, source, model=None):
             yield predicate
 
 
-def _project_columns(columns):
+def _project_columns(columns, query):
     projected, keys, entities = [], {}, {}
     for col in columns:
         if isinstance(col, (TableClause, NativeCTE)):
@@ -165,7 +166,10 @@ def _project_columns(columns):
             continue
         inspected = _entity_info(col)
         if inspected is not None:
-            entity = EntitySlot(col, inspected)
+            target = query._read_entity if col is query.model_class else col
+            entity = EntitySlot(target, _entity_info(target) if target is not col else inspected)
+            if target is not col:
+                entity.name = col.__name__
             entities[len(projected)] = entity
             projected.extend(_project(column) for column in entity.columns.values())
         else:
@@ -194,7 +198,7 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
     if model is not None and len(columns) == 1:
         return query
-    query._projection = _project_columns(columns)
+    query.select(*columns)
     projection = query._projection.columns
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
@@ -223,6 +227,39 @@ def _assignments(args, kwargs):
     if len(args) != 1 or not isinstance(args[0], Mapping) or kwargs:
         raise TypeError("Pass one UPDATE mapping or keyword assignments")
     return dict(args[0])
+
+
+def _result_dialect(client, result=None):
+    from sqlalchemy.engine.interfaces import Dialect
+    from .sqlalchemy_ext.dialect import MatrixOneDialect
+
+    dialect = getattr(result, '_matrixone_dialect', None)
+    if not isinstance(dialect, Dialect):
+        dialect = getattr(getattr(result, 'context', None), 'dialect', None)
+    if not isinstance(dialect, Dialect):
+        dialect = getattr(getattr(client, '_engine', None), 'dialect', None)
+    return dialect if isinstance(dialect, Dialect) else MatrixOneDialect()
+
+
+def _process_rows(result, rows, expressions, dialect):
+    """Decode raw cursor values once. SQLAlchemy already decoded typed results."""
+    compiled = getattr(getattr(result, 'context', None), 'compiled', None)
+    if getattr(result, '_matrixone_typed', False) or getattr(compiled, '_result_columns', ()):
+        return rows
+    processors = []
+    description = getattr(result, '_matrixone_description', None)
+    if description is None:
+        description = getattr(getattr(result, 'cursor', None), 'description', None)
+    for position, expression in enumerate(expressions):
+        dtype = getattr(expression, 'type', None)
+        code = description[position][1] if description is not None and position < len(description) else None
+        processors.append(dtype._cached_result_processor(dialect, code) if dtype is not None else None)
+    if any(processor is not None for processor in processors):
+        rows = [
+            tuple(process(value) if process is not None else value for process, value in zip(processors, row))
+            for row in rows
+        ]
+    return rows
 
 
 class Query:
@@ -322,6 +359,14 @@ class Query:
             if len(prop.columns) == 1 and table.columns.contains_column(prop.columns[0])
         }
 
+    def _bind_value(self, key, value):
+        mapper = getattr(self.model_class, '__mapper__', None)
+        if mapper is None:
+            return value
+        column = mapper.column_attrs[key].columns[0]
+        processor = column.type._cached_bind_processor(_result_dialect(self.client))
+        return processor(value) if processor else value
+
     def filter_by(self, **kwargs) -> "Query":
         """Add named predicates; reject unknown fields before modifying the query."""
         columns = self._mapped_columns()
@@ -341,7 +386,7 @@ class Query:
                 predicates.append(f'{sql_identifier(column)} IS NULL')
             else:
                 predicates.append(f'{sql_identifier(column)} = ?')
-                values.append(value)
+                values.append(self._bind_value(key, value))
         self._where_conditions.extend(predicates)
         self._where_params.extend(values)
         return self
@@ -569,13 +614,23 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        dialect = getattr(result, '_matrixone_dialect', None)
+        dialect = _result_dialect(self.client, result)
+        slots = projection.bind(columns, [table])
         attributes = projection.attributes(
             columns, self.model_class, mapped, getattr(result, '_matrixone_sources', None),
-            joins=self._join_names,
-            reserved=dialect.identifier_preparer.reserved_words if dialect is not None else (),
+            joins=self._join_names, slots=slots,
+            reserved=dialect.identifier_preparer.reserved_words,
         )
-        return [materialize(self.model_class.__mapper__, attributes, row) for row in result.rows]
+        mapper = self.model_class.__mapper__
+        expressions = []
+        for slot, key in zip(slots, attributes):
+            expression = slot.expression
+            if key is not None and not hasattr(expression, 'type'):
+                prop = mapper.column_attrs[key] if isinstance(key, str) else key
+                expression = prop.columns[0]
+            expressions.append(expression)
+        rows = _process_rows(result, result.rows, expressions, dialect)
+        return [materialize(mapper, attributes, row) for row in rows]
 
     def first(self) -> Optional:
         """Execute query and return first result"""
@@ -697,8 +752,13 @@ class Query:
             # by position before model construction loses that distinction.
             query = _first_query(self)
             sql, params = query._build_select_sql()
-            rows = rows_from_result(query._execute(sql, params))
-            return rows[0][0] if rows else None
+            result = query._execute(sql, params)
+            rows = rows_from_result(result)
+            if not rows:
+                return None
+            expression = self._projection.fields[0].expression
+            dialect = _result_dialect(self.client, result)
+            return _process_rows(result, rows, [expression], dialect)[0][0]
 
         result = self.first()
         if result is None:
@@ -770,7 +830,10 @@ class Query:
             for key in kwargs:
                 if key not in columns:
                     raise ValueError(f'Unknown model field: {key}')
-            kwargs = {sql_identifier(columns[key], force=True): value for key, value in kwargs.items()}
+            kwargs = {
+                sql_identifier(columns[key], force=True): self._bind_value(key, value)
+                for key, value in kwargs.items()
+            }
         self._query_type = "UPDATE"
         self._update_values.update(kwargs)
         return self
@@ -968,7 +1031,6 @@ class BaseMatrixOneQuery:
                 self._table_name = None if inspected.is_aliased_class else _model_table_name(model_class)
                 mapper = inspected.mapper
                 self._columns = {prop.key: getattr(model_class, prop.key) for prop in mapper.column_attrs}
-                self._read_columns = entity_columns(model_class, inspected, self._columns)
                 predicate = _subtype_predicate(model_class)
                 if predicate is not None:
                     self.filter(predicate)
@@ -981,6 +1043,37 @@ class BaseMatrixOneQuery:
         if self._root_selectable is not None:
             return compile_from(self._root_selectable)
         return self._table_name
+
+    @cached_property
+    def _read_entity(self):
+        """Let SQLAlchemy own joined inheritance conditions for buffered entity reads."""
+        from sqlalchemy.orm import with_polymorphic
+
+        inspected = _entity_info(self.model_class)
+        mapper = inspected.mapper
+        if inspected.is_aliased_class or mapper.polymorphic_on is None:
+            return self.model_class
+        children = [
+            child.class_
+            for child in mapper.self_and_descendants
+            if not child.concrete and child.local_table is not mapper.local_table
+        ]
+        return with_polymorphic(self.model_class, children) if children else self.model_class
+
+    @cached_property
+    def _read_columns(self):
+        return entity_columns(self.model_class, _entity_info(self._read_entity), self._columns)
+
+    def _select_from(self):
+        # Scalar projections and mutations keep their original physical source.
+        if not self._is_sqlalchemy_model or self._read_entity is self.model_class:
+            return self._table_target()
+        if self._projection and not any(
+            field.entity and field.entity.target is self._read_entity for field in self._projection.fields
+        ):
+            return self._table_target()
+        source = selectable_of(self._read_entity)
+        return compile_from(adapt_expression(source, self._source_selectable, self._root_selectable))
 
     def _table_target(self):
         table = self._qualified_table_name()
@@ -1204,7 +1297,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._projection = _project_columns(columns)
+        self._projection = _project_columns(columns, self)
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1532,7 +1625,7 @@ class BaseMatrixOneQuery:
             builder.select_all()
 
         # Build FROM clause with optional table alias and snapshot
-        builder._from_table = self._table_target()
+        builder._from_table = self._select_from()
 
         builder._from_snapshot = None
 
@@ -1633,7 +1726,7 @@ class BaseMatrixOneQuery:
                 physical_name = self._columns[key].name if self._is_sqlalchemy_model else key
                 set_columns.append(
                     lambda key=physical_name, value=value: f"{sql_identifier(key)} = "
-                    + self._compile(value, dialect=self._result_dialect()),
+                    + self._compile(value, dialect=_result_dialect(self.client)),
                 )
             elif self._is_sqlalchemy_model:
                 from sqlalchemy import bindparam
@@ -1643,7 +1736,7 @@ class BaseMatrixOneQuery:
                     sql_identifier(column.name)
                     + ' = '
                     + compile_expression(
-                        bindparam(None, value, type_=column.type), compiler_dialect=self._result_dialect()
+                        bindparam(None, value, type_=column.type), compiler_dialect=_result_dialect(self.client)
                     )
                 )
             else:  # Simple value
@@ -1715,17 +1808,6 @@ class BaseMatrixOneQuery:
         )
 
     # MatrixOne Snapshot Query Builder - SQLAlchemy style
-    def _result_dialect(self, result=None):
-        from sqlalchemy.engine.interfaces import Dialect
-        from .sqlalchemy_ext.dialect import MatrixOneDialect
-
-        dialect = getattr(result, '_matrixone_dialect', None)
-        if not isinstance(dialect, Dialect):
-            dialect = getattr(getattr(result, 'context', None), 'dialect', None)
-        if not isinstance(dialect, Dialect):
-            dialect = getattr(getattr(self.client, '_engine', None), 'dialect', None)
-        return dialect if isinstance(dialect, Dialect) else MatrixOneDialect()
-
     def _scalar_from_result(self, result):
         rows = self._materialize(result)
         if not rows:
@@ -1753,7 +1835,7 @@ class BaseMatrixOneQuery:
                 return None
             targets, columns = projected
         else:
-            targets, columns = [self.model_class], self._read_columns.values()
+            targets, columns = [self._read_entity], self._read_columns.values()
         literal = session_literal(self.client, sql, params)
         source = literal.columns(*columns)
         # The builder selected every mapped column. Consume deferred values
@@ -1765,7 +1847,7 @@ class BaseMatrixOneQuery:
         rows = result.rows if hasattr(result, 'rows') else result.fetchall()
         if not rows:
             return []
-        dialect = self._result_dialect(result)
+        dialect = _result_dialect(self.client, result)
         mapped = not self._projection and self._is_sqlalchemy_model
         columns = self._read_columns if mapped else self._columns
         if mapped:
@@ -1802,25 +1884,7 @@ class BaseMatrixOneQuery:
                     raise ValueError('Mapped query result is missing declared columns or has ambiguous labels')
                 attributes = [by_name.get(name) for name in names]
             expressions = [columns.get(key) for key in attributes]
-        # These buffered builders execute raw SQL, so SQLAlchemy has no typed
-        # result metadata. Apply each declared processor exactly once here.
-        processors = []
-        description = getattr(result, '_matrixone_description', None)
-        if description is None:
-            description = getattr(getattr(result, 'cursor', None), 'description', None)
-        compiled = getattr(getattr(result, 'context', None), 'compiled', None)
-        typed = getattr(result, '_matrixone_typed', False) or bool(getattr(compiled, '_result_columns', ()))
-        for position, expression in enumerate(expressions):
-            dtype = getattr(expression, 'type', None)
-            code = description[position][1] if description is not None and position < len(description) else None
-            processors.append(
-                dtype._cached_result_processor(dialect, code) if dtype is not None and not typed else None
-            )
-        if any(processor is not None for processor in processors):
-            rows = [
-                tuple(process(value) if process is not None else value for process, value in zip(processors, row))
-                for row in rows
-            ]
+        rows = _process_rows(result, rows, expressions, dialect)
         if self._projection:
             return self._projection.rows(rows, slots, names, self._buffered_session())
         if isinstance(self.model_class, str):

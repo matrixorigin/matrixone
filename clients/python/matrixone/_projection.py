@@ -131,14 +131,14 @@ def _projection_fields(sql, modes):
 
 
 def entity_columns(target, inspected, fields=None):
-    """Include same-table descendant fields without adding another FROM."""
+    """Include only descendant fields provided by the selected inheritance source."""
     mapper = inspected.mapper
     if fields is None:
         fields = {prop.key: getattr(target, prop.key) for prop in mapper.column_attrs}
     if mapper.polymorphic_on is not None:
         fields = fields.copy()
         for child in mapper.self_and_descendants:
-            if child is mapper or child.local_table is not mapper.local_table:
+            if child is mapper or child.concrete:
                 continue
             for prop in child.column_attrs:
                 if prop.key not in fields and prop not in fields and isinstance(prop.columns[0], Column):
@@ -487,7 +487,7 @@ class Projection:
             labels.append(name)
         return labels
 
-    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
+    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=(), slots=None):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
@@ -501,7 +501,8 @@ class Projection:
         folded = {}
         for name in declared:
             folded.setdefault(name.lower(), []).append(name)
-        slots = self.bind(names, [table])
+        if slots is None:
+            slots = self.bind(names, [table])
         if sources is not None and len(sources) != len(names):
             raise ValueError('Column origin metadata does not match projection width')
         attributes = []
