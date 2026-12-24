@@ -15,6 +15,7 @@
 package geo
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -255,4 +256,43 @@ func TestRingMeasuresThinShell(t *testing.T) {
 	c, ok := Centroid(g)
 	require.True(t, ok)
 	require.Equal(t, Coord{n / 2, n / 2}, c)
+}
+
+// The squared scale estimates can overflow or underflow even though all
+// determinants and first moments are ordinary finite numbers.
+func TestRingScaleRange(t *testing.T) {
+	for _, size := range []float64{1e-100, 1e100} {
+		ring := []Coord{{0, 0}, {size, 0}, {0, size}, {0, 0}}
+		var g Geometry = Polygon{Rings: [][]Coord{ring}}
+		require.InEpsilon(t, size*size/2, CartesianArea(g), 1e-14)
+		c, ok := Centroid(g)
+		require.True(t, ok)
+		require.InEpsilon(t, size/3, c.X, 1e-14)
+		require.InEpsilon(t, size/3, c.Y, 1e-14)
+		require.Zero(t, testing.AllocsPerRun(10, func() { CartesianArea(g); Centroid(g) }))
+	}
+}
+
+func BenchmarkCartesianRingMeasures(b *testing.B) {
+	for _, n := range []int{4, 32, 1024, 16384} {
+		r := make([]Coord, n+1)
+		for i := range n {
+			sin, cos := math.Sincos(2 * math.Pi * float64(i) / float64(n))
+			r[i] = Coord{1e8 + cos, 1e8 + sin}
+		}
+		r[n] = r[0]
+		var g Geometry = Polygon{Rings: [][]Coord{r}}
+		b.Run(fmt.Sprintf("area/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				CartesianArea(g)
+			}
+		})
+		b.Run(fmt.Sprintf("centroid/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Centroid(g)
+			}
+		})
+	}
 }

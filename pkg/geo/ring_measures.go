@@ -26,41 +26,76 @@ type ringMeasures struct {
 	scale, sx, sy float64
 }
 
+// Use the edge itself as the second vector. Two long spokes would
+// nearly cancel on every short edge of a finely sampled ring.
+func fanProducts(o, a, b Coord) (float64, float64) {
+	return (a.X - o.X) * (b.Y - a.Y), (a.Y - o.Y) * (b.X - a.X)
+}
+
 // Use a local triangle fan to avoid cancellation from a common translation.
-// The sum of absolute products bounds the scale of the operands *before*
-// determinant cancellation, including rounding in the coordinate differences.
 func measureRing(r []Coord, moments bool) ringMeasures {
 	if len(r) < 3 {
 		return ringMeasures{}
 	}
 	o := r[0]
-	var area, scale, x, y, sx, sy float64
+	// The closing edge through the origin contributes no area or moment.
+	if r[len(r)-1] == o {
+		r = r[:len(r)-1]
+	}
+	var area, x, y, products2, tx2, ty2 float64
 	for i := 2; i < len(r); i++ {
 		a, b := r[i-1], r[i]
-		ax, ay := a.X-o.X, a.Y-o.Y
-		// Use the edge itself as the second vector. Two long spokes
-		// would nearly cancel on every short edge of a finely sampled ring.
-		bx, by := b.X-a.X, b.Y-a.Y
-		p, q := ax*by, bx*ay
+		p, q := fanProducts(o, a, b)
 		cross := p - q
-		size := math.Abs(p) + math.Abs(q)
 		area += cross
-		scale += size
+		products2 += p*p + q*q
 		if moments {
 			tx, ty := a.X+b.X, a.Y+b.Y
 			x += tx * cross
 			y += ty * cross
-			sx += math.Abs(tx) * size
-			sy += math.Abs(ty) * size
+			tx2 += tx * tx
+			ty2 += ty * ty
 		}
 	}
+	// Cauchy-Schwarz bounds sum(|p|+|q|) by sqrt(2*n*sum(p²+q²)).
+	// For moments replace n with sum(tx²) or sum(ty²). This keeps abs
+	// and square roots out of the edge loop without ignoring cancellation.
+	n := float64(len(r) - 2)
+	norm := math.Sqrt(2 * products2)
+	scale := norm * math.Sqrt(n)
+	var sx, sy float64
 	if moments {
+		sx = norm * math.Sqrt(tx2)
+		sy = norm * math.Sqrt(ty2)
 		x += o.X * area
 		y += o.Y * area
+	}
+	// Squaring can overflow or underflow even when the unsquared
+	// products are well scaled. Recover the tighter absolute sums in
+	// float64 before considering high precision.
+	if !(products2 >= 0x1p-1022 && norm < math.MaxFloat64) ||
+		moments && !(tx2 >= 0x1p-1022 && ty2 >= 0x1p-1022 && sx+sy < math.MaxFloat64) {
+		scale, sx, sy = absoluteScales(r, moments)
+	}
+	if moments {
 		sx += math.Abs(o.X) * scale
 		sy += math.Abs(o.Y) * scale
 	}
 	return ringMeasures{area, x, y, scale, sx, sy}
+}
+
+func absoluteScales(r []Coord, moments bool) (scale, sx, sy float64) {
+	for i := 2; i < len(r); i++ {
+		a, b := r[i-1], r[i]
+		p, q := fanProducts(r[0], a, b)
+		size := math.Abs(p) + math.Abs(q)
+		scale += size
+		if moments {
+			sx += math.Abs(a.X+b.X) * size
+			sy += math.Abs(a.Y+b.Y) * size
+		}
+	}
+	return
 }
 
 // Fall back when cancellation costs ten or more bits, or when subnormal
@@ -104,6 +139,9 @@ func (m *ringMeasures) addPolygon(p Polygon, moments bool) bool {
 }
 
 func polygonArea(p Polygon) float64 {
+	if len(p.Rings) == 1 {
+		return math.Abs(ringSignedArea(p.Rings[0]))
+	}
 	var m ringMeasures
 	if m.addPolygon(p, false) && reliableSum(m.area, m.scale) {
 		return math.Max(0, m.area/2)
@@ -142,14 +180,23 @@ func reliableMoment(sum, scale, area float64) bool {
 
 func surfaceCentroid(g Geometry) (Coord, bool) {
 	var m ringMeasures
-	if visitPolygons(g, func(p Polygon) bool { return m.addPolygon(p, true) }) {
+	if p, ok := g.(Polygon); ok && len(p.Rings) == 1 {
+		m = measureRing(p.Rings[0], true)
+	} else {
+		if !visitPolygons(g, func(p Polygon) bool { return m.addPolygon(p, true) }) {
+			return preciseSurfaceCentroid(g)
+		}
 		if m.scale == 0 {
 			return Coord{}, false
 		}
-		if reliableSum(m.area, m.scale) && reliableMoment(m.x, m.sx, m.area) && reliableMoment(m.y, m.sy, m.area) && math.Abs(m.area) <= math.MaxFloat64/3 {
-			return Coord{m.x / (3 * m.area), m.y / (3 * m.area)}, true
-		}
 	}
+	if reliableSum(m.area, m.scale) && reliableMoment(m.x, m.sx, m.area) && reliableMoment(m.y, m.sy, m.area) && math.Abs(m.area) <= math.MaxFloat64/3 {
+		return Coord{m.x / (3 * m.area), m.y / (3 * m.area)}, true
+	}
+	return preciseSurfaceCentroid(g)
+}
+
+func preciseSurfaceCentroid(g Geometry) (Coord, bool) {
 	var exact exactMeasures
 	visitPolygons(g, func(p Polygon) bool { exact.addPolygon(p, true); return true })
 	if exact.area.Sign() == 0 {
